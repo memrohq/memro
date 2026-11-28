@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { CLIENTS, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
+import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
+import { localFile, readLocal } from "./local.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
@@ -35,6 +36,9 @@ Usage
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
                              reads it at its next prompt or when it stops
+  npx memro-cli local on|off|status
+                             Coordinate this machine's agents locally: claims take
+                             milliseconds and only a summary syncs to Memro
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -108,7 +112,7 @@ export function parseArgs(argv) {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (opts.command === "send" || opts.command === "rules") {
+    } else if (opts.command === "send" || opts.command === "rules" || opts.command === "local") {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -838,6 +842,36 @@ function formatPath(filePath, scope, cwd) {
   return tilde(filePath);
 }
 
+/** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
+async function local(opts) {
+  const [action = "status"] = opts.args;
+  const settings = readLocal();
+  if (action === "on" || action === "off") {
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: action === "on" }, null, 2) + "\n", { mode: 0o600 });
+    if (action === "on") {
+      // Tools connected before this version have the hook but not the coordinator.
+      fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
+      fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
+      ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
+      ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
+    } else {
+      if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+      ui.line("Local coordination is off. Hooks claim files through Memro directly again.");
+    }
+    return;
+  }
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status");
+  let running = false;
+  if (settings.port) {
+    const res = await fetch(`http://127.0.0.1:${settings.port}/health`, { signal: AbortSignal.timeout(500) }).catch(() => null);
+    running = !!res?.ok;
+  }
+  ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
+  if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
+  if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
+}
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   switch (opts.command) {
@@ -850,6 +884,7 @@ export async function main(argv) {
     case "send": return send(opts);
     case "rules": return rules(opts);
     case "land": return land(opts);
+    case "local": return local(opts);
     case null:
     case "help": console.log(HELP); return;
     default: throw new Error(`Unknown command "${opts.command}". Try \`npx memro-cli --help\`.`);

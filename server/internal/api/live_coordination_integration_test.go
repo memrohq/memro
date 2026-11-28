@@ -178,3 +178,56 @@ func TestValidBurstSkipsAddressLimit(t *testing.T) {
 		t.Fatalf("public route with a credential header after the limit = %d, want 429", code)
 	}
 }
+
+// Two machines' local coordinators sync; each sees the other's files, the
+// board shows both, and a cloud claim on a held file is granted with a warning.
+func TestCoordinationSyncAcrossMachines(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	sync := func(machine string, leases []map[string]any) map[string][]map[string]any {
+		code, b := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"machine_id": machine, "changed": true, "leases": leases,
+			"events": []map[string]any{{"session": "s", "outcome": "waited", "resource": "r/x.js"}}}), nil)
+		e.must(200, code, b, "sync "+machine)
+		var out map[string][]map[string]any
+		_ = json.Unmarshal(b, &out)
+		return out
+	}
+	sync("m1", []map[string]any{
+		{"resource": "repo/a.js", "session": "claude-code:aa", "intent": "fix [/w@mac]"},
+		{"resource": "agents/claude-code:aa", "session": "claude-code:aa", "intent": "working · repo — fix"},
+	})
+	got := sync("m2", []map[string]any{{"resource": "repo/b.js", "session": "codex:bb", "intent": "refactor [/w@linux]"}})
+	if len(got["presence"]) != 2 || got["presence"][0]["machine"] != "m1" {
+		t.Fatalf("m2 should see m1's two claims, got %+v", got["presence"])
+	}
+	if got := sync("m1", []map[string]any{{"resource": "repo/a.js", "session": "claude-code:aa", "intent": "fix [/w@mac]"}}); len(got["presence"]) != 1 || got["presence"][0]["resource"] != "repo/b.js" {
+		t.Fatalf("m1 should see only m2's file, got %+v", got["presence"])
+	}
+
+	code, b := e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, b, "board")
+	if !strings.Contains(string(b), `"machine":"m1"`) || !strings.Contains(string(b), `"machine":"m2"`) {
+		t.Fatalf("the board should list both machines: %s", b)
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": "repo/a.js", "intent": "edit", "session_id": "cursor:cc"}), nil)
+	e.must(200, code, b, "cloud claim on a file m1 holds")
+	var claim claimResponse
+	var raw map[string]any
+	_ = json.Unmarshal(b, &claim)
+	_ = json.Unmarshal(b, &raw)
+	if !claim.Granted || raw["elsewhere"] == nil {
+		t.Fatalf("other machines are advisory: want granted with elsewhere, got %s", b)
+	}
+
+	sync("m1", nil) // m1 lets go of everything
+	code, b = e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, b, "board after m1 emptied")
+	if strings.Contains(string(b), `"machine":"m1"`) {
+		t.Fatalf("m1 holds nothing now: %s", b)
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"leases": []any{}}), nil)
+	e.must(400, code, b, "sync without machine_id")
+}

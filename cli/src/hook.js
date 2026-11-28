@@ -29,11 +29,11 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 3000;
@@ -188,17 +188,63 @@ export function loadConfig(env = process.env) {
 }
 
 // The session also goes in X-Session-Id, so each window has its own rate limit.
+// What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
+// else (rules, search, memory) goes to the cloud.
+const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events"]);
+const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
+let localTarget; // this process's answer: { url, token }, or null for the cloud
+export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
+
+/** The local coordinator when `memro local on` enabled it, started on demand. */
+async function localCoordinator() {
+  if (localTarget !== undefined) return localTarget;
+  const settings = () => { try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8")); } catch { return {}; } };
+  if (!settings().enabled) return (localTarget = null);
+  const reach = async () => {
+    const { port, token } = settings();
+    if (!port || !token) return null;
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
+    return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
+  };
+  let t = await reach();
+  if (!t) {
+    try {
+      spawn(process.execPath, [fileURLToPath(LOCAL_SCRIPT)], { detached: true, stdio: "ignore" }).unref();
+    } catch { /* fall back to the cloud */ }
+    // shortcut: if it doesn't come up in ~1.5 s this call goes to the cloud, so
+    // claims made meanwhile live in two places until both expire.
+    for (let i = 0; i < 15 && !t; i++) {
+      await new Promise((done) => setTimeout(done, 100));
+      t = await reach();
+    }
+  }
+  return (localTarget = t);
+}
+
 async function call(cfg, route, json, session = json?.session_id) {
-  const res = await fetch(cfg.api + route, {
+  const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
+  const send = () => fetch((local ? local.url : cfg.api) + route, {
     method: json ? "POST" : "GET",
     headers: {
-      Authorization: `Bearer ${cfg.apiKey}`,
+      Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
       ...(json ? { "Content-Type": "application/json" } : {}),
       ...(session ? { "X-Session-Id": session } : {}),
     },
     body: json ? JSON.stringify(json) : undefined,
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+  // A burst can make the local coordinator drop a connection; retrying is cheap
+  // and beats letting the edit through unclaimed.
+  let res;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await send();
+      break;
+    } catch (err) {
+      if (!local || attempt >= 4) throw err;
+      await new Promise((done) => setTimeout(done, 25 * 2 ** attempt));
+    }
+  }
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
   return res.json();
 }
@@ -661,6 +707,16 @@ async function claimFile(cfg, file, cwd, session, tool) {
     if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
+    // Granted here, but another machine's agent has it too: advisory, since
+    // separate checkouts only meet at merge time.
+    const other = r.elsewhere?.[0];
+    if (other) {
+      log({ tool, session, resource, outcome: "warn", holder: other.holder_session });
+      return {
+        warn: `Memro: ${other.holder_session} is also changing ${other.resource}${other.intent ? ` (${untagged(other.intent)})` : ""} on another machine` +
+          `${whereOf(other.intent) ? ` (${whereOf(other.intent)})` : ""}. Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.`,
+      };
+    }
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };

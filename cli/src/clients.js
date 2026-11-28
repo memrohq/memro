@@ -328,6 +328,8 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
+  // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
+  fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
   const target = hookSettingsFile(scope, cwd, tool);
   if (t.plugin) {
     fs.mkdirSync(path.dirname(target), { recursive: true });

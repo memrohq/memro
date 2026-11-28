@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, brokenRules, briefing, flushReports, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, hookSettingsFile, installHooks, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -566,4 +566,32 @@ test("the first edit of a file shows what Memro holds about it, once", async () 
   assert.match(out.hookSpecificOutput.additionalContext, /remembers this about .*\n- a\.js parses dates as UTC$/);
   const again = await handle(edit(A), cfg);
   assert.equal(again, null, "shown once per session");
+});
+
+test("with `memro local on`, claims go to the local coordinator; other machines' work only warns", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: true, port: 47999, token: "tok" }));
+  forgetLocalCoordinator();
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    seen.push({ url, auth: init.headers?.Authorization });
+    if (url === "http://127.0.0.1:47999/health") return { ok: true, json: async () => ({ ok: true }) };
+    if (url.endsWith("/coordination/claim")) {
+      return { ok: true, json: async () => ({ granted: true, elsewhere: [{ holder_session: "codex:9", resource: A, intent: "refactor [/other@laptop]", machine: "m2" }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    const out = await handle(edit("/x/a.js"), cfg);
+    const claim = seen.find((c) => c.url.endsWith("/coordination/claim"));
+    assert.equal(claim.url, "http://127.0.0.1:47999/coordination/claim");
+    assert.equal(claim.auth, "Bearer tok");
+    assert.ok(seen.some((c) => c.url.startsWith(cfg.api)), "rules and memory still come from the cloud");
+    const note = out.hookSpecificOutput.additionalContext;
+    assert.match(note, /codex:9 is also changing .* on another machine \(\/other@laptop\)\. Your edit goes ahead/);
+    assert.equal(out.hookSpecificOutput.permissionDecision, undefined, "another machine never blocks");
+  } finally {
+    fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
+    forgetLocalCoordinator();
+  }
 });
