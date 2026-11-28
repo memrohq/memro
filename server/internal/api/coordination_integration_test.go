@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/api"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/store"
 )
@@ -883,5 +884,62 @@ func TestCoordination_PurgeKeepsActiveLeases(t *testing.T) {
 	var n int
 	if err := e.st.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM coordination_leases WHERE scope_key = $1`, scope).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("after purge %d rows (err %v), want only the active lease", n, err)
+	}
+}
+
+// With per-path locks, a folder and a file inside it claimed at the same
+// moment by two sessions must still never both be granted.
+func TestCoordination_ConcurrentFolderAndFileClaims(t *testing.T) {
+	e := setup(t)
+	agent := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), agent.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		folder := fmt.Sprintf("race/%d", i)
+		var wg sync.WaitGroup
+		granted := make([]bool, 2)
+		for k, res := range []string{folder, folder + "/deep/file.go"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				code, b := e.do(&agent, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": res, "intent": "race", "session_id": fmt.Sprintf("s%d", k)}), nil)
+				if code != 200 {
+					t.Errorf("claim %s = %d: %s", res, code, b)
+				}
+				var r claimResponse
+				_ = json.Unmarshal(b, &r)
+				granted[k] = r.Granted
+			}()
+		}
+		wg.Wait()
+		if granted[0] == granted[1] {
+			t.Fatalf("race %d: folder granted=%v, file inside granted=%v; want exactly one", i, granted[0], granted[1])
+		}
+	}
+}
+
+// Each session of a key has its own coordination allowance, so many agents on
+// one key don't run each other out.
+func TestCoordination_RateLimitPerSession(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.RateLimitMax = 3 })
+	agent := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), agent.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(session string, i int) int {
+		code, _ := e.do(&agent, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": fmt.Sprintf("%s/%d", session, i), "intent": "edit", "session_id": session}), nil)
+		return code
+	}
+	for i := range 3 {
+		if code := claim("a", i); code != 200 {
+			t.Fatalf("claim %d as a = %d, want 200", i, code)
+		}
+	}
+	if code := claim("a", 3); code != 429 {
+		t.Fatalf("4th claim as a = %d, want 429", code)
+	}
+	if code := claim("b", 0); code != 200 {
+		t.Fatalf("first claim as b = %d, want 200: sessions must not share a limit", code)
 	}
 }

@@ -98,10 +98,27 @@ func sessionOrDefault(s string) string {
 }
 
 // overlapsSQL matches leases and intents on resource $2 itself, a folder
-// containing it, or a path inside it: a claim on "bench" covers
-// "bench/run.py", and the reverse. URLs only ever match exactly.
-const overlapsSQL = `(resource = $2 OR (position('://' in resource) = 0 AND position('://' in $2) = 0 AND
-	(starts_with($2, resource || '/') OR starts_with(resource, $2 || '/'))))`
+// containing it ($5, from containingFolders), or a path inside it: a claim on
+// "bench" covers "bench/run.py", and the reverse. URLs only ever match exactly.
+// Each arm is an index lookup; paths inside $2 are the byte range
+// [$2 + "/", $2 + "0"), since '0' follows '/'.
+const overlapsSQL = `(resource = $2 OR resource = ANY($5::text[]) OR
+	(position('://' in $2) = 0 AND resource COLLATE "C" >= $2 || '/' AND resource COLLATE "C" < $2 || '0' AND position('://' in resource) = 0))`
+
+// containingFolders lists the folders overlapsSQL treats as containing r,
+// outermost first: "a/b/c.go" -> ["a", "a/b"]. URLs have none.
+func containingFolders(r string) []string {
+	if strings.Contains(r, "://") {
+		return nil
+	}
+	var folders []string
+	for i := 1; i < len(r); i++ {
+		if r[i] == '/' {
+			folders = append(folders, r[:i])
+		}
+	}
+	return folders
+}
 
 // CoordinationScopeKey derives the isolation scope:
 // 1. Tenant/Space UUID when TenantID != uuid.Nil
@@ -145,9 +162,16 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	}
 	defer tx.Rollback(ctx)
 
-	// Claims in one scope go one at a time, so two overlapping claims (a
-	// folder and a file in it) can't both pass the overlap check below.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('coordination:' || $1))`, scopeKey); err != nil {
+	// Overlapping claims (a folder and a file in it) go one at a time, so they
+	// can't both pass the overlap check below; claims side by side run in
+	// parallel. A claim locks each folder above it shared and its own path
+	// exclusively, last, so a waiting claim never holds an exclusive lock.
+	for _, folder := range containingFolders(resource) {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, folder); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource); err != nil {
 		return nil, err
 	}
 
@@ -227,7 +251,7 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		FROM coordination_leases
 		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
 			AND NOT (holder_agent_id = $3 AND holder_session = $4)
-		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID).
+		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID, containingFolders(resource)).
 		Scan(&ov.holder, &ov.session, &ov.intent, &ov.expiresAt, &ov.resource)
 	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
@@ -461,7 +485,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
 			AND NOT (holder_agent_id = $3 AND holder_session = $4)
 		ORDER BY (resource = $2) DESC, created_at LIMIT 1`,
-		scopeKey, resource, agentID, sessionID).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource)
+		scopeKey, resource, agentID, sessionID, containingFolders(resource)).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource)
 
 	if err == nil {
 		reason := fmt.Sprintf("Resource '%s' is currently claimed by session '%s'.", resource, holderSession)
@@ -487,7 +511,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 	rows, err := s.Pool.Query(ctx, `SELECT agent_id, intent, expires_at 
 		FROM coordination_intents 
 		WHERE scope_key = $1 AND `+overlapsSQL+` AND NOT (agent_id = $3 AND session = $4) AND expires_at > NOW()`,
-		scopeKey, resource, agentID, sessionID)
+		scopeKey, resource, agentID, sessionID, containingFolders(resource))
 	if err != nil {
 		return nil, err
 	}

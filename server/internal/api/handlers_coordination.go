@@ -9,6 +9,11 @@ import (
 	"github.com/memrohq/memro/server/internal/store"
 )
 
+// coordinationSessionsPerKey is how many sessions' worth of coordination calls
+// one key may make in a window: room for about 100 agents at the full
+// per-session rate, or 1000 at a tenth of it.
+const coordinationSessionsPerKey = 100
+
 // coordinationSession identifies which session of an agent is acting, so two
 // tools sharing one agent (Claude Code and Cursor on one account) are
 // different holders: the request's session_id, else X-Session-Id, else the
