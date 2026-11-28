@@ -245,8 +245,12 @@ export const repoOf = (cwd = process.cwd()) => {
 const RULE = /\b(never|always|from now on|as a rule)\b|\b(don't|do not)\s+(use|import|install)\b/i;
 
 /** The prompt's rule sentences ("never…", "always…", "don't use…"), each with the sentence after it, which usually says why. */
+// Text in a prompt that the user didn't write: notices and reports the tool
+// injects (a subagent's findings once became a "rule"), and pasted documents.
+const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1>/g;
+
 export function statedRules(prompt = "") {
-  const sentences = String(prompt).split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const sentences = String(prompt).replace(NOT_TYPED, "\n").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
   return sentences.flatMap((x, i) => (RULE.test(x) && x.length >= 12 ? [`${x}${sentences[i + 1] ? ` ${sentences[i + 1]}` : ""}`.slice(0, 400)] : []));
 }
 

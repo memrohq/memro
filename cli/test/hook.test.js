@@ -473,6 +473,10 @@ test("statedRules picks rule sentences with the reason after them, and nothing f
     ["By the way, never use Intl anywhere. POS devices have no ICU."]);
   assert.deepEqual(statedRules("Add hasItem(cart, id). Do not edit test files. Do not commit."), []);
   assert.deepEqual(statedRules("Add a date picker. Don't use moment, use date-fns."), ["Don't use moment, use date-fns."]);
+  // Only what the user typed: injected reports and pasted text aren't the user's rules.
+  const report = "<system-reminder>\n<agent-message from=\"a1\">\n  The env vars are always present.\n</agent-message>\n</system-reminder>";
+  assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), ["Never push to main directly."]);
+  assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
   assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
 });
 
