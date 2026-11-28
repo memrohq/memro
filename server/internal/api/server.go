@@ -59,9 +59,8 @@ type Server struct {
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
 
-	push       *push.FCM // nil when no Firebase account is configured
-	waitPushMu sync.Mutex
-	waitPushed map[string]time.Time
+	push   *push.FCM // nil when no Firebase account is configured
+	stream *broker
 
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -150,6 +149,7 @@ func NewServer(d Deps) *Server {
 	if d.Config.MetricsToken == "" {
 		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
 	}
+	s.stream = &broker{pool: d.Store.Pool}
 	if d.Config.FCMServiceAccountJSON != "" {
 		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
 			slog.Error("push notifications off", "err", err)
@@ -163,7 +163,7 @@ func NewServer(d Deps) *Server {
 // Handler returns the full HTTP handler with middleware applied.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	public := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, h) }
+	public := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.chargeIP(h)) }
 	protected := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.requireAgent(h)) }
 
 	public("GET /health", s.health)
@@ -282,11 +282,14 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("POST /coordination/intent", s.coordinationIntent)
+	protected("POST /coordination/events", s.coordinationEventsPost)
+	protected("GET /coordination/events", s.coordinationEventsList)
+	protected("GET /coordination/stream", s.coordinationStream)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 
 	for pattern, h := range s.extra {
-		mux.Handle(pattern, h)
+		mux.Handle(pattern, s.chargeIP(h))
 	}
 
 	var h http.Handler = mux
@@ -340,14 +343,14 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		agent, raw, status, msg := s.authenticate(r)
 		if status != 0 {
+			// Only failed credentials use up the address's limit (see rateLimitIP).
+			if ipDeferred(r) && !s.ipLimiter.Allow(s.clientIP(r)) {
+				metrics.RateLimitHits.Inc()
+				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
+				return
+			}
 			httpError(w, status, msg)
 			return
-		}
-		// A valid key gives back its address hit and is limited below instead: a
-		// customer's backend sends all its end users' requests from a few
-		// addresses (ADR 0025), and one machine can run hundreds of agents.
-		if s.ipLimiter != nil {
-			s.ipLimiter.Refund(s.clientIP(r))
 		}
 		// A suspended person or organisation can do nothing (ADR 0029).
 		if is, reason := s.suspended(r.Context(), agent); is {
@@ -566,10 +569,40 @@ var signedWebhooks = map[string]bool{
 	"/connectors/gitlab/webhook": true,
 }
 
+type ipDeferredKeyType struct{}
+
+var ipDeferredKey ipDeferredKeyType
+
+func ipDeferred(r *http.Request) bool { return r.Context().Value(ipDeferredKey) != nil }
+
+// rateLimitIP limits requests per client address. A request carrying
+// credentials is counted later instead: on a protected route only if its
+// credentials fail (requireAgent), so a customer's backend or a machine running
+// hundreds of agents isn't held to one address's limit, and a burst of valid
+// requests can't trip it before any are checked; on any other route always
+// (chargeIP), so adding a credential header never skips the limit.
 func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.ipLimiter != nil && (r.Header.Get("Authorization") != "" || r.Header.Get("X-Agent-Id") != "") {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ipDeferredKey, true)))
+			return
+		}
 		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
 		if r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && s.ipLimiter != nil && !s.ipLimiter.Allow(s.clientIP(r)) {
+			metrics.RateLimitHits.Inc()
+			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// chargeIP counts a deferred request (see rateLimitIP) against its address on
+// routes that don't authenticate through requireAgent.
+func (s *Server) chargeIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		if ipDeferred(r) && r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
 			return
@@ -616,6 +649,9 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap lets http.ResponseController reach the real writer (flushing a stream).
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
@@ -702,15 +738,6 @@ type window struct {
 
 func NewRateLimiter(max int, w time.Duration) *RateLimiter {
 	return &RateLimiter{max: max, window: w, hits: map[string]*window{}}
-}
-
-// Refund takes back one hit counted by Allow.
-func (l *RateLimiter) Refund(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if w, ok := l.hits[key]; ok && w.count > 0 {
-		w.count--
-	}
 }
 
 func (l *RateLimiter) Allow(key string) bool {

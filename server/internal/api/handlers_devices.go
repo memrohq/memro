@@ -68,26 +68,19 @@ func (s *Server) pushIfWaiting(scopeKey, resource, intent string) {
 	if s.push == nil || !ok || !strings.HasPrefix(intent, "waiting for you") {
 		return
 	}
-	// shortcut: remembered per server process, so with several instances a
-	// phone can get one push per instance; move to the database if that shows up.
-	key := scopeKey + "\x00" + session
-	s.waitPushMu.Lock()
-	if s.waitPushed == nil {
-		s.waitPushed = map[string]time.Time{}
-	}
-	if time.Since(s.waitPushed[key]) < waitPushEvery {
-		s.waitPushMu.Unlock()
-		return
-	}
-	s.waitPushed[key] = time.Now()
-	s.waitPushMu.Unlock()
-
 	// "waiting for you · repo — task" → "repo — task"
 	what := strings.TrimSpace(strings.TrimPrefix(statusTags.ReplaceAllString(intent, ""), "waiting for you"))
 	what = strings.TrimSpace(strings.TrimPrefix(what, "·"))
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		// Shared by every server instance, so a phone buzzes once per wait.
+		if ok, err := s.store.ClaimPushWait(ctx, scopeKey, session, waitPushEvery); err != nil || !ok {
+			if err != nil {
+				slog.Error("push wait", "err", err)
+			}
+			return
+		}
 		tokens, err := s.store.PushTokens(ctx, scopeKey)
 		if err != nil {
 			slog.Error("push tokens", "err", err)

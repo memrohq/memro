@@ -149,6 +149,13 @@ People running many agents need to see them without a terminal, and to hear when
 - **Push**: phones register their FCM token with `POST /devices` (`DELETE /devices` on sign-out), stored per coordination scope in `push_devices` (migration 0041). When a claim on `agents/<session>` is granted with a status starting "waiting for you", the server sends an FCM push to the scope's phones, at most once per 10 minutes per session per server process, and forgets tokens FCM reports as unregistered. Off unless `FCM_SERVICE_ACCOUNT_JSON` is set.
 - No new coordination data: the apps read what the hooks already write.
 
+### 11. Amendment (2026-11-29): live, across machines
+The apps polled every 5 seconds and read conflicts from one Mac's hook log. Now:
+- **Events**: the hooks also send each refusal, wait, worktree warning, blocked git wipe and rule warning to `POST /coordination/events` (stored in `coordination_events`, migration 0042, purged with the other coordination rows). `GET /coordination/events` lists them, so conflicts from every machine show in the apps. A hook waits for its reports before exiting; a failed report is dropped, never fatal.
+- **Stream**: `GET /coordination/stream` is Server-Sent Events. It sends `change` whenever a scope's board or events change (claims granted, releases, handoffs, intents, events); clients then refetch. Changes travel through Postgres `NOTIFY` on `memro_coordination`, so a change made through any server instance reaches streams on every instance. Each instance holds one dedicated `LISTEN` connection outside the pool (a pooled one held forever blocks closing the pool). The stream lifts the server's write timeout for itself and sends a comment every 25 s so proxies keep it open.
+- **Push dedupe** moved to the database (`push_waits`), so a phone buzzes once per wait however many instances run.
+- **Address limit for bursts**: §9's "a valid key gives back its address hit" still counted each request on arrival, so 1,000 agents on one machine got 3,604 429s on staging before any request was checked. A request carrying credentials is now counted against its address only if its credentials fail (protected routes) or on routes that don't authenticate it (public and extension routes), so a credential header never skips the limit.
+
 ## Consequences
 - Multi-agent teams sharing a tenant space or user account work safely without collision or race conditions.
 - Abandoned leases from crashed agents or sessions automatically expire after the TTL without blocking resources.
