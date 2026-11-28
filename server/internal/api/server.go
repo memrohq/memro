@@ -27,6 +27,7 @@ import (
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/auth"
 	"github.com/memrohq/memro/server/internal/connectors"
+	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/email"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/engine"
@@ -60,6 +61,7 @@ type Server struct {
 	promHandler         http.Handler
 
 	push   *push.FCM // nil when no Firebase account is configured
+	auth   authCache
 	stream *broker
 
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
@@ -293,6 +295,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	var h http.Handler = mux
+	h = s.forgetCredentials(h)
 	h = s.limitBody(h)
 	h = s.rateLimitIP(h)
 	h = s.cors(h)
@@ -408,9 +411,23 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	}
 
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
-		id, keyID, tenantID, err := s.store.AgentForAPIKey(ctx, auth.HashToken(strings.TrimPrefix(h, "Bearer ")))
-		if err != nil {
-			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		type apiKeyOwner struct {
+			id              *domain.AgentIdentity
+			keyID, tenantID uuid.UUID
+		}
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		var id *domain.AgentIdentity
+		var keyID, tenantID uuid.UUID
+		if v, ok := s.auth.get("k:" + hash); ok {
+			o := v.(apiKeyOwner)
+			id, keyID, tenantID = o.id, o.keyID, o.tenantID
+		} else {
+			if id, keyID, tenantID, err = s.store.AgentForAPIKey(ctx, hash); err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if keyID != uuid.Nil {
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID})
+			}
 		}
 		if keyID == uuid.Nil {
 			return Agent{}, nil, http.StatusUnauthorized, "Invalid or revoked API key"
@@ -436,24 +453,35 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	}
 
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		ses, err := s.store.GetSessionByTokenHash(ctx, auth.HashToken(strings.TrimPrefix(h, "Bearer ")))
-		if err != nil {
-			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		type sessionOwner struct {
+			expires time.Time
+			id      *domain.AgentIdentity
 		}
-		if ses == nil {
-			return Agent{}, nil, http.StatusUnauthorized, "Invalid session token"
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		v, ok := s.auth.get("s:" + hash)
+		if !ok {
+			ses, err := s.store.GetSessionByTokenHash(ctx, hash)
+			if err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if ses == nil {
+				return Agent{}, nil, http.StatusUnauthorized, "Invalid session token"
+			}
+			id, err := s.store.GetIdentityByUser(ctx, ses.UserID)
+			if err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if id == nil {
+				return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
+			}
+			v = sessionOwner{ses.ExpiresAt, id}
+			s.auth.put("s:"+hash, v)
 		}
-		if time.Now().After(ses.ExpiresAt) {
+		o := v.(sessionOwner)
+		if time.Now().After(o.expires) {
 			return Agent{}, nil, http.StatusUnauthorized, "Session expired"
 		}
-		id, err := s.store.GetIdentityByUser(ctx, ses.UserID)
-		if err != nil {
-			return Agent{}, nil, http.StatusInternalServerError, "Database error"
-		}
-		if id == nil {
-			return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
-		}
-		return Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "session"}, raw, 0, ""
+		return Agent{ID: o.id.ID, UserID: o.id.UserID, TenantID: o.id.TenantID, Via: "session"}, raw, 0, ""
 	}
 
 	agentID, sig, ts := r.Header.Get("X-Agent-Id"), r.Header.Get("X-Signature"), r.Header.Get("X-Timestamp")
@@ -493,19 +521,29 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	if err != nil {
 		return Agent{}, nil, http.StatusUnauthorized, "Invalid X-Key-Id"
 	}
-	identity, err := s.store.GetIdentity(ctx, agentID)
-	if err != nil {
-		return Agent{}, nil, http.StatusInternalServerError, "Database error"
+	type signerOwner struct {
+		identity *domain.AgentIdentity
+		role     string
 	}
-	if identity == nil {
-		return Agent{}, nil, http.StatusUnauthorized, "Agent identity not registered"
-	}
-	role, err := s.store.ActiveKeyRole(ctx, agentID, keyHex)
-	if err != nil {
-		return Agent{}, nil, http.StatusInternalServerError, "Database error"
-	}
-	if role == "" {
-		return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
+	var identity *domain.AgentIdentity
+	var role string
+	if v, ok := s.auth.get("g:" + agentID + "/" + keyHex); ok {
+		o := v.(signerOwner)
+		identity, role = o.identity, o.role
+	} else {
+		if identity, err = s.store.GetIdentity(ctx, agentID); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if identity == nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Agent identity not registered"
+		}
+		if role, err = s.store.ActiveKeyRole(ctx, agentID, keyHex); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if role == "" {
+			return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
+		}
+		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role})
 	}
 
 	switch r.Header.Get("X-Signature-Version") {

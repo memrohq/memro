@@ -156,6 +156,14 @@ The apps polled every 5 seconds and read conflicts from one Mac's hook log. Now:
 - **Push dedupe** moved to the database (`push_waits`), so a phone buzzes once per wait however many instances run.
 - **Address limit for bursts**: §9's "a valid key gives back its address hit" still counted each request on arrival, so 1,000 agents on one machine got 3,604 429s on staging before any request was checked. A request carrying credentials is now counted against its address only if its credentials fail (protected routes) or on routes that don't authenticate it (public and extension routes), so a credential header never skips the limit.
 
+### 12. Amendment (2026-11-29): claim throughput
+Profiling a local load test (1,000 sessions, 6,000 claims; `PPROF_ADDR` and `pg_stat_statements`) showed the Go server used about a third of a core; claims waited on Postgres. Changes:
+- A claim sends its folder locks and all four reads as one pipelined batch (pgx `SendBatch`): 4 round trips instead of about 10. The overlap read is two index lookups (folders above, paths below); the resource itself is the existing-lease read.
+- The last handoff note for a file was found by scanning every lease the account ever held (14 ms at 26k rows); migration 0043 indexes handoffs by file.
+- Who a credential belongs to (API key, session, signing key) is cached for 30 s, saving 2–3 queries per request. A write to `/identity`, `/api-keys`, `/tenant/`, `/admin/` or `/auth/logout` clears the cache on that instance; other instances may accept a revoked credential for up to 30 s.
+
+Same machine, before and after: 490 → 620–720 claims/s, p99 3.9 s → 2.2–2.4 s, every claim answered. The remaining time is Postgres CPU inside Docker on a Mac, so the next measurement needs a Linux host.
+
 ## Consequences
 - Multi-agent teams sharing a tenant space or user account work safely without collision or race conditions.
 - Abandoned leases from crashed agents or sessions automatically expire after the TTL without blocking resources.
