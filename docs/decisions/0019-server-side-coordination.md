@@ -141,6 +141,13 @@ Goal: an account running 1000 agents at once stays coordinated. Three things sto
 - **Every claim in an account waited for one lock.** Claims now lock each containing folder shared and their own path exclusive (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `hashtextextended`), so only overlapping claims wait. A claim takes its exclusive lock last, so it never waits while holding one. The overlap check is now index lookups (exact path, containing folders, and a byte-ordered range for paths inside), using migration 0040, instead of reading every active lease.
 
 Measured locally (one laptop, one Postgres): 1000 sessions on one key, 5 claims each, at once: 5000/5000 granted, no 429s; 71s with the account lock, 36s with path locks, 26s with the indexes, against 14.5s for 5000 plain authenticated requests. `TestCoordination_ConcurrentFolderAndFileClaims` fails without the locks.
+### 10. Amendment (2026-11-29): desktop and phone apps
+People running many agents need to see them without a terminal, and to hear when one needs them.
+- The apps live in the private repo `memrohq/memro-app`.
+- **Desktop** (Go + Wails v3 like Sayki): a menu-bar board that polls `/coordination/active` with the key `memro-cli connect` saved, shows each session's status and held files, notifies when an agent newly waits, and sends messages as `inbox/<session>` intents (what `memro send` does).
+- **iOS** (Flutter): the same board after email-code sign-in (a session token in the Keychain). Android comes later.
+- **Push**: phones register their FCM token with `POST /devices` (`DELETE /devices` on sign-out), stored per coordination scope in `push_devices` (migration 0041). When a claim on `agents/<session>` is granted with a status starting "waiting for you", the server sends an FCM push to the scope's phones, at most once per 10 minutes per session per server process, and forgets tokens FCM reports as unregistered. Off unless `FCM_SERVICE_ACCOUNT_JSON` is set.
+- No new coordination data: the apps read what the hooks already write.
 
 ## Consequences
 - Multi-agent teams sharing a tenant space or user account work safely without collision or race conditions.

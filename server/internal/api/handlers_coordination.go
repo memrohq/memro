@@ -73,6 +73,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, agent, "coordination.claim", &req.Resource)
+	if result.Granted {
+		s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
