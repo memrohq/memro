@@ -486,6 +486,7 @@ function firstSighting(session, key) {
 export async function handle(input, cfg, tool = "claude-code") {
   if (!TOOLS[tool]) return null;
   if (!cfg) return rulesOnly(input, tool);
+  reportTo = cfg;
   const session = sessionOf(input, tool);
 
   const event = input.hook_event_name;
@@ -612,14 +613,25 @@ async function othersHere(cfg, cwd, session) {
 
 const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).checkout;
 
+// Where events are reported, and reports still in flight (main waits for them).
+let reportTo = null;
+const reports = [];
+
 /** Append one coordination event to ~/.memro/hooks/log.jsonl, for `memro`
- * and the benchmark to count waits and refusals. Never fails the hook. */
+ * and the benchmark to count waits and refusals, and report it to Memro so the
+ * apps show conflicts from every machine. Never fails the hook. */
 function log(event) {
   try {
     fs.mkdirSync(path.join(os.homedir(), ".memro", "hooks"), { recursive: true });
     fs.appendFileSync(path.join(os.homedir(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
+  if (!reportTo) return;
+  const { session, tool, outcome, resource = "", holder = "", command, term } = event;
+  reports.push(call(reportTo, "/coordination/events", { events: [{ session, tool, outcome, resource, holder, detail: command || term || "" }] }, session).catch(() => {}));
 }
+
+/** Wait for event reports still in flight, so a short-lived hook doesn't drop them. */
+export const flushReports = () => Promise.allSettled(reports.splice(0));
 
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
 async function claimFile(cfg, file, cwd, session, tool) {
@@ -683,6 +695,7 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
   } catch {
     // fail open: see the top of this file
   }
+  await flushReports();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) await main();

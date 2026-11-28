@@ -75,6 +75,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, agent, "coordination.claim", &req.Resource)
 	if result.Granted {
 		s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
+		s.changed(scopeKey)
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -143,6 +144,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, agent, "coordination.release", &req.Resource)
+	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"released": true,
 		"resource": req.Resource,
@@ -186,6 +188,7 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, agent, "coordination.handoff", &req.Resource)
+	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"handed_off": true,
 		"resource":   req.Resource,
@@ -295,5 +298,6 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to log intent: "+err.Error())
 		return
 	}
+	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, it)
 }

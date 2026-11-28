@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, brokenRules, briefing, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, brokenRules, briefing, flushReports, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, hookSettingsFile, installHooks, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -92,12 +92,20 @@ test("a held file in the same checkout is waited for, then claimed", async () =>
   process.env.MEMRO_HOOK_WAIT_SECONDS = "5";
   try {
     let n = 0;
-    serve((route) => (route.startsWith("/search") ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
+    serve((route) => (route !== "/coordination/claim" ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
     assert.equal(await handle(edit("/x/a.js"), cfg), null);
     assert.equal(n, 2, "claimed on the second try");
   } finally {
     process.env.MEMRO_HOOK_WAIT_SECONDS = "0";
   }
+});
+
+test("refusals and waits are reported to Memro, so every machine's conflicts show in the apps", async () => {
+  serve((route) => (route === "/coordination/claim" ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : {}));
+  await handle(edit("/x/a.js"), cfg);
+  await flushReports();
+  const sent = calls.filter((c) => c.route === "/coordination/events").map((c) => c.body.events[0]);
+  assert.deepEqual(sent, [{ session: "claude-code:abcdef12", tool: "claude-code", outcome: "deny", resource: A, holder: "codex:1", detail: "" }]);
 });
 
 test("a holder in another worktree only warns about a merge conflict", async () => {

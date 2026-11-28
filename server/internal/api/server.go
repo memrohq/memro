@@ -59,9 +59,8 @@ type Server struct {
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
 
-	push       *push.FCM // nil when no Firebase account is configured
-	waitPushMu sync.Mutex
-	waitPushed map[string]time.Time
+	push   *push.FCM // nil when no Firebase account is configured
+	stream *broker
 
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -150,6 +149,7 @@ func NewServer(d Deps) *Server {
 	if d.Config.MetricsToken == "" {
 		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
 	}
+	s.stream = &broker{pool: d.Store.Pool}
 	if d.Config.FCMServiceAccountJSON != "" {
 		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
 			slog.Error("push notifications off", "err", err)
@@ -282,6 +282,9 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("POST /coordination/intent", s.coordinationIntent)
+	protected("POST /coordination/events", s.coordinationEventsPost)
+	protected("GET /coordination/events", s.coordinationEventsList)
+	protected("GET /coordination/stream", s.coordinationStream)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 
@@ -616,6 +619,9 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap lets http.ResponseController reach the real writer (flushing a stream).
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {

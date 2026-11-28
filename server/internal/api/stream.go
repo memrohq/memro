@@ -1,0 +1,135 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/memrohq/memro/server/internal/store"
+)
+
+// broker fans Postgres notifications on store.CoordinationChannel out to the
+// SSE streams open on this server, so a change made through any instance
+// reaches every watcher within a second.
+type broker struct {
+	pool *pgxpool.Pool
+	once sync.Once
+	mu   sync.Mutex
+	subs map[string]map[chan struct{}]struct{} // scope key → open streams
+}
+
+func (b *broker) subscribe(scopeKey string) (<-chan struct{}, func()) {
+	b.once.Do(func() { go b.listen() })
+	ch := make(chan struct{}, 1)
+	b.mu.Lock()
+	if b.subs == nil {
+		b.subs = map[string]map[chan struct{}]struct{}{}
+	}
+	if b.subs[scopeKey] == nil {
+		b.subs[scopeKey] = map[chan struct{}]struct{}{}
+	}
+	b.subs[scopeKey][ch] = struct{}{}
+	b.mu.Unlock()
+	return ch, func() {
+		b.mu.Lock()
+		delete(b.subs[scopeKey], ch)
+		if len(b.subs[scopeKey]) == 0 {
+			delete(b.subs, scopeKey)
+		}
+		b.mu.Unlock()
+	}
+}
+
+func (b *broker) publish(scopeKey string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.subs[scopeKey] {
+		select {
+		case ch <- struct{}{}:
+		default: // a change is already pending for this stream; one is enough
+		}
+	}
+}
+
+// listen holds one connection on LISTEN for the life of the process,
+// reconnecting after errors. The connection is its own, outside the pool:
+// a pooled one held forever would make closing the pool wait for ever.
+func (b *broker) listen() {
+	ctx := context.Background()
+	for {
+		if err := b.listenOnce(ctx); err != nil {
+			slog.Warn("coordination stream listener", "err", err)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func (b *broker) listenOnce(ctx context.Context) error {
+	conn, err := pgx.ConnectConfig(ctx, b.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "LISTEN "+store.CoordinationChannel); err != nil {
+		return err
+	}
+	for {
+		n, err := conn.WaitForNotification(ctx)
+		if err != nil {
+			return err
+		}
+		b.publish(n.Payload)
+	}
+}
+
+// changed tells every watcher of scopeKey's board that it changed.
+func (s *Server) changed(scopeKey string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.store.NotifyCoordination(ctx, scopeKey); err != nil {
+			slog.Warn("coordination notify", "err", err)
+		}
+	}()
+}
+
+const streamPing = 25 * time.Second
+
+// GET /coordination/stream: Server-Sent Events. "change" means the board or
+// the conflict log changed; clients then refetch /coordination/active or
+// /coordination/events. A comment every 25 s keeps proxies from closing it.
+func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	// The server's write timeout is for ordinary requests; a stream stays open.
+	_ = rc.SetWriteDeadline(time.Time{})
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	ch, done := s.stream.subscribe(coordinationScope(agentFrom(r)))
+	defer done()
+
+	if _, err := fmt.Fprint(w, "event: ready\ndata: {}\n\n"); err != nil || rc.Flush() != nil {
+		return
+	}
+	ping := time.NewTicker(streamPing)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ch:
+			fmt.Fprint(w, "event: change\ndata: {}\n\n")
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+	}
+}
