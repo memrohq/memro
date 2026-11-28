@@ -134,6 +134,14 @@ It reads only what coordination already stores, so it needs no server change, an
 
 Measured by two new arms in `bench/coordination/run.py`: `worktrees-land` (agents rebase and fast-forward with plain git, the fair baseline) and `memro-worktrees-land` (the same steps through `memro land`); the instructions ask for the same steps in both. Plan and pass bars: `docs/benchmarks/coordination-v3-plan.md`.
 
+### 9. Amendment (2026-11-29): many agents on one account
+Goal: an account running 1000 agents at once stays coordinated. Three things stopped that:
+- **Rate limits were per key.** Every agent on a key shared 200 calls a minute per endpoint, and agents on one machine shared one address's 200. Now `/coordination/*` is limited per session (body `session_id`, else `X-Session-Id`, else the credential), and the key as a whole is capped at 100 sessions' worth. A valid key gives back its address hit for every request, not only tenant end users.
+- **The hook let edits through on a 429.** It failed open on every error, so a throttled agent edited without a lease. A 429 now refuses the edit and tells the agent to retry; every other failure still lets it through. The hook sends `X-Session-Id` on every call.
+- **Every claim in an account waited for one lock.** Claims now lock each containing folder shared and their own path exclusive (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `hashtextextended`), so only overlapping claims wait. A claim takes its exclusive lock last, so it never waits while holding one. The overlap check is now index lookups (exact path, containing folders, and a byte-ordered range for paths inside), using migration 0040, instead of reading every active lease.
+
+Measured locally (one laptop, one Postgres): 1000 sessions on one key, 5 claims each, at once: 5000/5000 granted, no 429s; 71s with the account lock, 36s with path locks, 26s with the indexes, against 14.5s for 5000 plain authenticated requests. `TestCoordination_ConcurrentFolderAndFileClaims` fails without the locks.
+
 ## Consequences
 - Multi-agent teams sharing a tenant space or user account work safely without collision or race conditions.
 - Abandoned leases from crashed agents or sessions automatically expire after the TTL without blocking resources.

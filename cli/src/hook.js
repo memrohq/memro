@@ -25,7 +25,9 @@
 // SessionEnd: release every lease this session holds.
 //
 // Any failure (no key, offline, slow server) lets the edit through: a memory
-// service being down must never stop someone's work.
+// service being down must never stop someone's work. The one exception is the
+// server saying "too many requests": the edit is refused with a retry, since
+// letting it through unclaimed is how agents overwrite each other at scale.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -185,14 +187,19 @@ export function loadConfig(env = process.env) {
   return apiKey ? { api, apiKey } : null;
 }
 
-async function call(cfg, route, json) {
+// The session also goes in X-Session-Id, so each window has its own rate limit.
+async function call(cfg, route, json, session = json?.session_id) {
   const res = await fetch(cfg.api + route, {
     method: json ? "POST" : "GET",
-    headers: { Authorization: `Bearer ${cfg.apiKey}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+    headers: {
+      Authorization: `Bearer ${cfg.apiKey}`,
+      ...(json ? { "Content-Type": "application/json" } : {}),
+      ...(session ? { "X-Session-Id": session } : {}),
+    },
     body: json ? JSON.stringify(json) : undefined,
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`${route}: ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
   return res.json();
 }
 
@@ -409,7 +416,7 @@ const deny = (reason) => ({
 
 /** Release this session's file leases, and its status too when `all`. */
 async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
-  const { claims = [] } = await call(cfg, "/coordination/active");
+  const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
   const held = claims.filter((c) => c.session_id === session && (all || !c.resource.startsWith("agents/"))).map((c) => c.resource);
   // Files this turn edited whose short holds already ran out still get the note
   // (the server records a handoff without an active lease).
@@ -511,7 +518,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const stated = event === "UserPromptSubmit" ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
     const rules = event === "UserPromptSubmit" ? rulesFor(cfg, repo).catch(() => []) : [];
-    const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active"), rules]);
+    const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules]);
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
       if (inbox.length) return { decision: "block", reason: formatMessages(inbox, session) };
@@ -547,7 +554,11 @@ export async function handle(input, cfg, tool = "claude-code") {
   }
   const warnings = ruleWarnings(input, tool, session);
   for (const file of command ? shellFiles(command) : TOOLS[tool].files(input)) {
-    const verdict = await claimFile(cfg, file, input.cwd, session, tool);
+    const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
+      if (err.status !== 429) throw err;
+      log({ tool, session, resource: locate(file, input.cwd).resource, outcome: "busy" });
+      return { deny: "Memro is busy (too many requests) and couldn't claim this file. Wait a few seconds, then retry this same edit. Don't stop or ask the user." };
+    });
     if (verdict?.deny) return deny(verdict.deny);
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
@@ -572,6 +583,8 @@ const GIT_WIPES = /\bgit\s+(?:-C\s+\S+\s+)?(?:stash(?!\s+(?:list|show)\b)|reset\
  * writes by other programs (cp, mv, scripts) go unclaimed. */
 export function shellFiles(command = "") {
   const files = [];
+  // A heredoc's body is input to a command, not shell: its "> x" and words aren't writes.
+  command = command.replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
   for (const seg of command.split(/&&|\|\||[;|\n]/)) {
     for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(m[1]);
     const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
@@ -587,7 +600,7 @@ export function shellFiles(command = "") {
  * has its status there (an idle agent's uncommitted edits are still on disk). */
 async function othersHere(cfg, cwd, session) {
   const here = checkoutOf(cwd);
-  const { claims = [] } = await call(cfg, "/coordination/active");
+  const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
   const others = claims.filter((c) => c.session_id !== session && whereOf(c.reason) === here);
   const who = new Map();
   for (const c of others) {

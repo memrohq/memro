@@ -74,6 +74,20 @@ test("an edit to a file another session holds is denied, naming the holder", asy
   assert.match(why, /Don't stop or ask the user yet: do the rest of your task first, then retry this same edit/);
 });
 
+test("an edit is refused with a retry when Memro is rate limiting, never let through unclaimed", async () => {
+  const headers = [];
+  globalThis.fetch = async (url, init) => (headers.push(init.headers), { ok: false, status: 429 });
+  const out = await handle(edit("/x/a.js"), cfg);
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /busy.*retry this same edit/);
+  assert.equal(headers[0]["X-Session-Id"], "claude-code:abcdef12");
+});
+
+test("an edit goes ahead when Memro is down: the error reaches main, which fails open", async () => {
+  globalThis.fetch = async () => ({ ok: false, status: 503 });
+  await assert.rejects(handle(edit("/x/a.js"), cfg), { status: 503 });
+});
+
 test("a held file in the same checkout is waited for, then claimed", async () => {
   process.env.MEMRO_HOOK_WAIT_SECONDS = "5";
   try {
@@ -236,6 +250,9 @@ test("shellFiles finds what a command writes or deletes", () => {
   assert.deepEqual(shellFiles("sed -i '' 's/a/b/' src/x.js src/y.js"), ["src/x.js", "src/y.js"]);
   assert.deepEqual(shellFiles("sed -i.bak -e s/a/b/ f.txt"), ["f.txt"]);
   assert.deepEqual(shellFiles("rm -rf build/out.js; ls > /dev/null"), ["build/out.js"]);
+  // Heredoc bodies are data: only the command's own redirect counts.
+  assert.deepEqual(shellFiles("cat > notes.md <<'EOF'\nRefused > nothing; rm everything\nsed -i x y\nEOF\necho done > log.txt"), ["notes.md", "log.txt"]);
+  assert.deepEqual(shellFiles("python3 - <<EOF\nprint('a > b')\nEOF"), []);
   assert.deepEqual(shellFiles("ls -la && node --test 2>&1 && echo $HOME > *.txt"), []);
 });
 

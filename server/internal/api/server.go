@@ -48,13 +48,15 @@ type Server struct {
 	quota   extension.QuotaPolicy
 	extra   map[string]http.Handler
 
-	connectors      *connectors.Manager
-	ipLimiter       *RateLimiter
-	agentLimiter    *RateLimiter
-	otpLimiter      *RateLimiter // sign-in codes requested per email
-	identityLimiter *RateLimiter // agents registered per client address
-	meeLimiters     map[string]*RateLimiter
-	promHandler     http.Handler
+	connectors   *connectors.Manager
+	ipLimiter    *RateLimiter
+	agentLimiter *RateLimiter
+	// coordinationLimiter caps one key's coordination calls across all its sessions.
+	coordinationLimiter *RateLimiter
+	otpLimiter          *RateLimiter // sign-in codes requested per email
+	identityLimiter     *RateLimiter // agents registered per client address
+	meeLimiters         map[string]*RateLimiter
+	promHandler         http.Handler
 
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -124,10 +126,11 @@ func NewServer(d Deps) *Server {
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
 		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT,
-		ipLimiter:       NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
-		agentLimiter:    NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
-		otpLimiter:      NewRateLimiter(otpCodesPerHour, time.Hour),
-		identityLimiter: NewRateLimiter(identitiesPerHour, time.Hour),
+		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
+		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
+		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
 			"/mee/reason":  NewRateLimiter(20, time.Minute),
@@ -326,10 +329,10 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			httpError(w, status, msg)
 			return
 		}
-		// A customer's backend sends all its end users' requests from a few
-		// addresses (ADR 0025), so a valid tenant key gives back its address hit;
-		// each end user is limited below instead.
-		if agent.EndUser != "" && s.ipLimiter != nil {
+		// A valid key gives back its address hit and is limited below instead: a
+		// customer's backend sends all its end users' requests from a few
+		// addresses (ADR 0025), and one machine can run hundreds of agents.
+		if s.ipLimiter != nil {
 			s.ipLimiter.Refund(s.clientIP(r))
 		}
 		// A suspended person or organisation can do nothing (ADR 0029).
@@ -348,7 +351,19 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			return
 		}
 		key := agent.ID + ":" + r.URL.Path
-		if !s.agentLimiter.Allow(key) {
+		allowed := false
+		if strings.HasPrefix(r.URL.Path, "/coordination/") {
+			// Every agent on a key claims on every edit, so each session gets its
+			// own allowance; the key as a whole is capped at coordinationSessionsPerKey times that.
+			var req struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			allowed = s.agentLimiter.Allow(key+":"+coordinationSession(r, agent, req.SessionID)) && s.coordinationLimiter.Allow(key)
+		} else {
+			allowed = s.agentLimiter.Allow(key)
+		}
+		if !allowed {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
 			return
