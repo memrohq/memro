@@ -7,13 +7,16 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/api"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
@@ -124,5 +127,54 @@ func TestClaimPushWaitOncePerWindow(t *testing.T) {
 	}
 	if ok, _ := e.st.ClaimPushWait(ctx, scope, "codex:bb", 0); !ok {
 		t.Fatal("once the window has passed, the agent may push again")
+	}
+}
+
+// A burst of valid requests from one address, far over its limit, all pass:
+// only failed credentials count against an address. Seen on staging, where
+// 1,000 agents on one machine got 429s before any request was checked.
+func TestValidBurstSkipsAddressLimit(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.RateLimitMax = 5 })
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	codes := make(chan int, 60)
+	var wg sync.WaitGroup
+	for i := range 60 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := signed(e, a, "POST", "/coordination/claim", j(map[string]any{"resource": fmt.Sprintf("burst/%d.go", i), "intent": "edit", "session_id": fmt.Sprintf("s%d", i)}))
+			req.Header.Set("Content-Type", "application/json")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			res.Body.Close()
+			codes <- res.StatusCode
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != 200 {
+			t.Fatalf("a valid request in the burst got %d, want 200", c)
+		}
+	}
+	// Bad credentials still use up the address: 401 until the limit, then 429.
+	var bad []int
+	for range 7 {
+		code, _ := e.do(nil, "", "GET", "/auth/whoami", nil, map[string]string{"Authorization": "Bearer memro_sk_wrong"})
+		bad = append(bad, code)
+	}
+	if bad[0] != 401 || bad[len(bad)-1] != 429 {
+		t.Fatalf("bad credentials got %v, want 401s then 429", bad)
+	}
+	// A credential header doesn't skip the limit on public routes.
+	code, _ := e.do(nil, "", "POST", "/auth/login", j(map[string]any{"email": "x@example.com"}), map[string]string{"Authorization": "Bearer anything"})
+	if code != 429 {
+		t.Fatalf("public route with a credential header after the limit = %d, want 429", code)
 	}
 }
