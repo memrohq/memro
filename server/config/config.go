@@ -85,6 +85,11 @@ type Config struct {
 	// emails them when SMTP is configured), so local development and staging
 	// smoke tests can sign in. Never enable it in production.
 	DevLogOTP bool
+
+	// FCMServiceAccountJSON is a Firebase service account key file's contents.
+	// Set, phones signed in to the mobile app get a push when an agent waits
+	// for the user.
+	FCMServiceAccountJSON string
 }
 
 func Load() Config {
@@ -121,6 +126,7 @@ func Load() Config {
 		UnclaimedCapHint:          strings.TrimSpace(os.Getenv("UNCLAIMED_CAP_HINT")),
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
+		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),
 		Connectors: ConnectorsConfig{

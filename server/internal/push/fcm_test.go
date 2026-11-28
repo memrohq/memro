@@ -1,0 +1,74 @@
+package push
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestFCMSendsAndCachesTokenAndReportsUnregistered(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	tokens, sends := 0, 0
+	var last map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			tokens++
+			_ = r.ParseForm()
+			if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" || strings.Count(r.Form.Get("assertion"), ".") != 2 {
+				t.Errorf("bad token request: %v", r.Form)
+			}
+			_, _ = io.WriteString(w, `{"access_token":"at","expires_in":3600}`)
+		case "/send":
+			sends++
+			if r.Header.Get("Authorization") != "Bearer at" {
+				t.Errorf("auth = %q", r.Header.Get("Authorization"))
+			}
+			_ = json.NewDecoder(r.Body).Decode(&last)
+			if strings.Contains(last["message"].(map[string]any)["token"].(string), "gone") {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sa, _ := json.Marshal(map[string]string{
+		"project_id": "p", "client_email": "a@p.iam.gserviceaccount.com", "token_uri": srv.URL + "/token",
+		"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+	})
+	f, err := NewFCM(string(sa))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sendURL = srv.URL + "/send"
+	ctx := context.Background()
+	if err := f.Send(ctx, "phone-1", "agent is waiting", "fix tests", map[string]string{"session": "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := last["message"].(map[string]any)["notification"].(map[string]any)["title"]; got != "agent is waiting" {
+		t.Fatalf("title = %v", got)
+	}
+	if err := f.Send(ctx, "phone-gone", "t", "b", nil); !errors.Is(err, ErrUnregistered) {
+		t.Fatalf("removed app: err = %v, want ErrUnregistered", err)
+	}
+	if tokens != 1 || sends != 2 {
+		t.Fatalf("token requests = %d (want 1, cached), sends = %d", tokens, sends)
+	}
+}
+
+func TestNewFCMRejectsIncompleteAccount(t *testing.T) {
+	if _, err := NewFCM(`{"project_id":"p"}`); err == nil {
+		t.Fatal("want an error for a key file without client_email and private_key")
+	}
+}

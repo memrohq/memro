@@ -1,0 +1,105 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/memrohq/memro/server/internal/push"
+)
+
+// POST /devices: the mobile app registers this phone's push token, so it is
+// told when one of the account's agents waits for the user.
+func (s *Server) registerDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token    string `json:"token"`
+		Platform string `json:"platform"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+		return
+	}
+	req.Token = strings.TrimSpace(req.Token)
+	if req.Token == "" || len(req.Token) > 4096 {
+		httpError(w, http.StatusBadRequest, "token is required (at most 4096 characters)")
+		return
+	}
+	if req.Platform != "ios" && req.Platform != "android" {
+		httpError(w, http.StatusBadRequest, `platform must be "ios" or "android"`)
+		return
+	}
+	if err := s.store.SavePushDevice(r.Context(), coordinationScope(agentFrom(r)), req.Token, req.Platform); err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to register device")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// DELETE /devices: the app signs out on this phone.
+func (s *Server) unregisterDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil || req.Token == "" {
+		httpError(w, http.StatusBadRequest, "token is required")
+		return
+	}
+	if err := s.store.DeletePushDevice(r.Context(), coordinationScope(agentFrom(r)), req.Token); err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to remove device")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// statusTags are the " [checkout] [herdr …]" tags the hooks append to a status.
+var statusTags = regexp.MustCompile(`( \[[^\]]+\])+$`)
+
+// waitPushEvery keeps an agent that stays waiting from buzzing the phone again.
+const waitPushEvery = 10 * time.Minute
+
+// pushIfWaiting tells the account's phones when an agent's status (a lease on
+// agents/<session>, set by the hooks) turns to "waiting for you".
+func (s *Server) pushIfWaiting(scopeKey, resource, intent string) {
+	session, ok := strings.CutPrefix(resource, "agents/")
+	if s.push == nil || !ok || !strings.HasPrefix(intent, "waiting for you") {
+		return
+	}
+	// shortcut: remembered per server process, so with several instances a
+	// phone can get one push per instance; move to the database if that shows up.
+	key := scopeKey + "\x00" + session
+	s.waitPushMu.Lock()
+	if s.waitPushed == nil {
+		s.waitPushed = map[string]time.Time{}
+	}
+	if time.Since(s.waitPushed[key]) < waitPushEvery {
+		s.waitPushMu.Unlock()
+		return
+	}
+	s.waitPushed[key] = time.Now()
+	s.waitPushMu.Unlock()
+
+	// "waiting for you · repo — task" → "repo — task"
+	what := strings.TrimSpace(strings.TrimPrefix(statusTags.ReplaceAllString(intent, ""), "waiting for you"))
+	what = strings.TrimSpace(strings.TrimPrefix(what, "·"))
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		tokens, err := s.store.PushTokens(ctx, scopeKey)
+		if err != nil {
+			slog.Error("push tokens", "err", err)
+			return
+		}
+		for _, t := range tokens {
+			err := s.push.Send(ctx, t, session+" is waiting for you", what, map[string]string{"session": session})
+			if errors.Is(err, push.ErrUnregistered) {
+				_ = s.store.DeletePushDevice(ctx, "", t)
+			} else if err != nil {
+				slog.Warn("push", "err", err)
+			}
+		}
+	}()
+}

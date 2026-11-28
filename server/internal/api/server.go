@@ -32,6 +32,7 @@ import (
 	"github.com/memrohq/memro/server/internal/engine"
 	"github.com/memrohq/memro/server/internal/filestore"
 	"github.com/memrohq/memro/server/internal/metrics"
+	"github.com/memrohq/memro/server/internal/push"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
@@ -57,6 +58,10 @@ type Server struct {
 	identityLimiter     *RateLimiter // agents registered per client address
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
+
+	push       *push.FCM // nil when no Firebase account is configured
+	waitPushMu sync.Mutex
+	waitPushed map[string]time.Time
 
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -144,6 +149,13 @@ func NewServer(d Deps) *Server {
 	}
 	if d.Config.MetricsToken == "" {
 		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
+	}
+	if d.Config.FCMServiceAccountJSON != "" {
+		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
+			slog.Error("push notifications off", "err", err)
+		} else {
+			s.push = f
+		}
 	}
 	return s
 }
@@ -270,6 +282,8 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("POST /coordination/intent", s.coordinationIntent)
+	protected("POST /devices", s.registerDevice)
+	protected("DELETE /devices", s.unregisterDevice)
 
 	for pattern, h := range s.extra {
 		mux.Handle(pattern, h)
