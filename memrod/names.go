@@ -47,7 +47,11 @@ func locate(file, cwd string) (resource, checkout string) {
 	if top == "" {
 		return filepath.ToSlash(abs), checkout
 	}
+	// Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
 	repo := filepath.Base(top)
+	if common := git(top, "rev-parse", "--path-format=absolute", "--git-common-dir"); common != "" {
+		repo = filepath.Base(filepath.Dir(common))
+	}
 	if remote := git(top, "remote", "get-url", "origin"); remote != "" {
 		parts := regexp.MustCompile(`[/:]`).Split(strings.TrimSuffix(remote, ".git"), -1)
 		repo = cmp(parts[len(parts)-1], repo)

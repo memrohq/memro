@@ -272,6 +272,17 @@ func TestLocateNamesFilesLikeTheHook(t *testing.T) {
 	if repoOf(filepath.Join(repo, "src")) != "shop" {
 		t.Fatalf("repoOf = %s", repoOf(repo))
 	}
+	// Without a remote, a worktree still names the repo, not its own folder.
+	if out, err := exec.Command("git", "-C", repo, "remote", "remove", "origin").CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	wt := filepath.Join(t.TempDir(), "fix-login-ab12")
+	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "-q", wt).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	if got := repoOf(wt); got != "shop" {
+		t.Fatalf("worktree without a remote: repoOf = %s", got)
+	}
 	if dir := t.TempDir(); repoOf(dir) != filepath.ToSlash(dir) {
 		t.Fatalf("outside git: %s", repoOf(dir))
 	}

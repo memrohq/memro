@@ -155,7 +155,9 @@ export function locate(file, cwd = process.cwd()) {
   const checkout = `${posix(top || dir)}@${os.hostname()}`;
   if (!top) return { resource: posix(abs), checkout };
   const remote = git(top, "remote", "get-url", "origin");
-  const repo = (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(top);
+  // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
+  const common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const repo = (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top);
   // Git gives the folder's place in the repo itself: comparing paths breaks on
   // /private/var vs /var (macOS) and short vs long names (Windows).
   const prefix = git(dir, "rev-parse", "--show-prefix");
