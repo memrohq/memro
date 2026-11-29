@@ -48,7 +48,7 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	}
 
 	// One reader for the terminal, so an answer typed there reaches whichever prompt is open.
-	lines := make(chan string)
+	lines := make(chan string, 16) // buffered, so drain sees everything typed so far
 	if terminal != nil {
 		go func() {
 			sc := bufio.NewScanner(terminal)
@@ -72,6 +72,7 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		was := cmp(readTask(session), taskOf(o.task))
 		writeTask(session, "Approve: "+what)
 		_ = m.setStatus(ctx, session, cwd, "waiting for you", "Approve: "+what)
+		drain(lines) // only what's typed after the question answers it
 		fmt.Fprintf(stdout, "  %s\n  Allow? [y/n, or type an instruction]\n", what)
 		a := waitForAnswer(ctx, m, session, lines, stdout)
 		writeTask(session, was)
@@ -117,13 +118,26 @@ func waitForAnswer(ctx context.Context, m *memro, session string, lines <-chan s
 		case <-ctx.Done():
 			return answer{message: "The run was stopped."}
 		case t := <-lines:
-			return parseAnswer(cmp(strings.TrimSpace(t), "no"))
+			if strings.TrimSpace(t) != "" { // a bare Enter isn't an answer
+				return parseAnswer(t)
+			}
 		case <-tick.C:
 			msgs, err := m.unread(ctx, session)
 			if err == nil && len(msgs) > 0 {
 				fmt.Fprintf(stdout, "  answered from %s: %s\n", msgs[0].From, msgs[0].Text)
 				return parseAnswer(msgs[0].Text)
 			}
+		}
+	}
+}
+
+// drain drops terminal lines typed before a prompt opened.
+func drain(lines <-chan string) {
+	for {
+		select {
+		case <-lines:
+		default:
+			return
 		}
 	}
 }

@@ -204,7 +204,10 @@ func TestCodexRunDeniesWithTheUsersInstruction(t *testing.T) {
 func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
 	_, _ = setup(t, "")
 	m, _ := loadConfig()
-	lines := make(chan string, 1)
+	lines := make(chan string, 3)
+	lines <- "stray line typed while the agent worked"
+	drain(lines) // as ask does when a prompt opens
+	lines <- ""  // a bare Enter isn't an answer
 	lines <- "no, use pnpm"
 	if a := waitForAnswer(context.Background(), m, "s", lines, &bytes.Buffer{}); a.allow || a.message != "The user denied this and said: no, use pnpm" {
 		t.Fatalf("terminal answer = %+v", a)
