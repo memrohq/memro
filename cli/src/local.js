@@ -24,6 +24,8 @@ const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for
 const MAX_EVENTS = 1000;
 
 export const localFile = () => path.join(os.homedir(), ".memro", "local.json");
+// Claims survive a restart: saved shortly after each change and on shutdown.
+const stateFile = () => path.join(os.homedir(), ".memro", "local-state.json");
 export function readLocal() {
   try { return JSON.parse(fs.readFileSync(localFile(), "utf8")); } catch { return {}; }
 }
@@ -67,13 +69,17 @@ const foldersOf = (r) => {
 };
 
 /** The coordinator's state and API, without the network, so tests drive it directly. */
-export function createCoordinator({ now = () => Date.now(), shareIntents = true } = {}) {
+export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {} } = {}) {
   const leases = new Map(); // resource → lease
   const below = new Map(); // folder → resources held inside it, so overlap checks cost one lookup per level
   const handoffs = new Map(); // resource → { summary, from }
   let events = [];
   let remote = { presence: [], intents: [] };
   let dirty = true;
+  const changed = () => {
+    dirty = true;
+    onChange();
+  };
 
   const iso = (t) => new Date(t).toISOString();
   const drop = (r) => {
@@ -89,6 +95,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true 
     for (const f of foldersOf(l.resource)) (below.get(f) || below.set(f, new Set()).get(f)).add(l.resource);
   };
   const alive = (l) => (l && l.expires > now() ? l : (l && drop(l.resource), null));
+  for (const l of initial.leases || []) if (l.expires > now()) add({ ...l });
+  for (const [r, h] of initial.handoffs || []) handoffs.set(r, h);
   const live = () => {
     for (const l of [...leases.values()]) alive(l);
     return [...leases.values()];
@@ -121,7 +129,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true 
     const fresh = !l;
     if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent });
     else add((l = { id: crypto.randomUUID(), resource, session, intent, created: t, heartbeat: t, expires }));
-    if (fresh || intent) dirty = true;
+    if (fresh || intent) changed();
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
     if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
@@ -136,7 +144,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true 
     const l = alive(leases.get(resource));
     if (!l || l.session !== session) return [404, "Active lease not found or not owned by caller"];
     drop(resource);
-    dirty = true;
+    changed();
     return [200, { released: true, resource }];
   }
 
@@ -146,7 +154,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true 
     if (l && l.session !== session) return [409, "Resource is held by another agent or session"];
     drop(resource);
     handoffs.set(resource, { summary, from: session });
-    dirty = true;
+    changed();
     return [200, { handed_off: true, resource }];
   }
 
@@ -196,7 +204,17 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true 
     "GET /coordination/active": active,
     "POST /coordination/events": addEvents,
   };
-  return { routes, syncPayload, isDirty: () => dirty || events.length > 0 };
+  /** Take over a claim this machine made in the cloud while the coordinator was down. */
+  function adopt({ resource, session, intent = "", expires }) {
+    resource = normalize(resource);
+    if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
+    add({ id: crypto.randomUUID(), resource, session, intent, created: now(), heartbeat: now(), expires });
+    changed();
+    return true;
+  }
+
+  const snapshot = () => ({ leases: live(), handoffs: [...handoffs] });
+  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0 };
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
@@ -204,7 +222,19 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const settings = readLocal();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
   const machine = settings.machine_id || crypto.randomUUID();
-  const c = createCoordinator({ shareIntents: settings.share_intents !== false });
+  let saved = {};
+  try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
+  let saveTimer = null;
+  const save = () => {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try { fs.writeFileSync(stateFile(), JSON.stringify(c.snapshot()), { mode: 0o600 }); } catch { /* best effort */ }
+  };
+  const c = createCoordinator({
+    shareIntents: settings.share_intents !== false,
+    initial: saved,
+    onChange: () => { saveTimer ||= setTimeout(save, 200); },
+  });
 
   const server = http.createServer(async (req, res) => {
     const send = (code, body) => {
@@ -252,8 +282,41 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   };
   const timer = setInterval(tick, SYNC_EVERY_MS);
   timer.unref?.();
+  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
   tick();
-  return { server, coordinator: c, port: server.address().port, token, machine, tick, close: () => { clearInterval(timer); server.close(); } };
+  return {
+    server, coordinator: c, port: server.address().port, token, machine, tick,
+    close: () => { clearInterval(timer); save(); server.close(); },
+  };
+}
+
+/** The checkout tag ("<folder>@<host>") on a claim's intent, as the hook writes it. */
+const checkoutTag = (intent = "") =>
+  [...((intent.match(TAGS)?.[0] || "").matchAll(/\[([^\]]+)\]/g))].map((m) => m[1]).find((t) => !t.startsWith("herdr ")) || "";
+
+/** While the coordinator was down, this machine's hooks claimed through the
+ * cloud. Take those claims over and release the cloud copies, so each file is
+ * held in one place. Claims are this machine's when their checkout is on this host. */
+export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.hostname()) {
+  const headers = { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" };
+  let claims = [];
+  try {
+    const res = await fetchImpl(`${cloud.api}/coordination/active`, { headers, signal: AbortSignal.timeout(5000) });
+    if (res.ok) ({ claims = [] } = await res.json());
+  } catch { return 0; }
+  let adopted = 0;
+  for (const cl of claims) {
+    if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
+    const expires = Date.parse(cl.expires_at);
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires })) continue;
+    adopted++;
+    await fetchImpl(`${cloud.api}/coordination/release`, {
+      method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
+      body: JSON.stringify({ resource: cl.resource, session_id: cl.session_id, status: "completed" }),
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
+  }
+  return adopted;
 }
 
 /** The cloud key memro connect saved, like the hook's loadConfig. */
@@ -265,7 +328,10 @@ export function cloudConfig(env = process.env) {
   return apiKey ? { api, apiKey } : null;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+// realpath: see hook.js; without it a symlinked path exited at once and never listened.
+if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
-  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT }).catch(() => process.exit(0));
+  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT }).then((s) => {
+    for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
+  }, () => process.exit(0));
 }

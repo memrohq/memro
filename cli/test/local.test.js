@@ -8,7 +8,7 @@ import path from "node:path";
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
-const { createCoordinator, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { adoptCloudClaims, createCoordinator, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
 
@@ -104,5 +104,66 @@ test("the server needs the local token, and syncs to the cloud", async () => {
     assert.deepEqual(last.body.leases.map((l) => l.resource), ["r/a.js"]);
   } finally {
     s.close();
+  }
+});
+
+test("claims survive a restart of the coordinator", async () => {
+  const claim = (s, session) => fetch(`http://127.0.0.1:${s.port}/coordination/claim`, {
+    method: "POST", headers: { Authorization: `Bearer ${s.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ resource: "r/keep.js", session_id: session }),
+  }).then((r) => r.json());
+  const first = await serve({ port: 0, cloud: null });
+  assert.equal((await claim(first, "s1")).granted, true);
+  first.close(); // saves on close, as on SIGTERM
+  const second = await serve({ port: 0, cloud: null });
+  try {
+    const r = await claim(second, "s2");
+    assert.equal(r.granted, false, "s1 still holds the file after the restart");
+    assert.equal(r.holder_session, "s1");
+  } finally {
+    second.close();
+    fs.rmSync(path.join(HOME, ".memro", "local-state.json"), { force: true });
+  }
+});
+
+test("on start, this machine's claims made through the cloud are taken over and released there", async () => {
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const released = [];
+  const cloud = async (url, init = {}) => {
+    if (url.endsWith("/coordination/active")) {
+      return { ok: true, json: async () => ({ claims: [
+        { resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
+        { resource: "r/theirs.js", session_id: "codex:bb", reason: "editing [/w@other-host]", expires_at: later },
+        { resource: "r/synced.js", session_id: "x", reason: "editing [/w@this-host]", expires_at: later, machine: "m9" },
+      ] }) };
+    }
+    released.push(JSON.parse(init.body).resource);
+    return { ok: true, json: async () => ({}) };
+  };
+  const c = createCoordinator();
+  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 1);
+  assert.deepEqual(released, ["r/mine.js"]);
+  const [, other] = c.routes["POST /coordination/claim"]({ resource: "r/mine.js", session_id: "codex:zz" });
+  assert.equal(other.granted, false, "the adopted claim now blocks locally");
+  // A claim already held locally isn't overwritten by a cloud copy.
+  assert.equal(c.adopt({ resource: "r/mine.js", session: "claude-code:other", expires: Date.now() + 60_000 }), false);
+});
+
+test("the coordinator starts when run through a symlinked path", async () => {
+  const link = path.join(HOME, "linked-local.mjs");
+  fs.symlinkSync(new URL("../src/local.js", import.meta.url).pathname, link);
+  const port = 47000 + Math.floor(Math.random() * 900);
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
+  try {
+    let ok = false;
+    for (let i = 0; i < 40 && !ok; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      ok = (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok === true;
+    }
+    assert.ok(ok, "listening, not exited at once");
+  } finally {
+    child.kill();
+    fs.rmSync(link, { force: true });
   }
 });

@@ -758,4 +758,5 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
   await flushReports();
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) await main();
+// realpath: import.meta.url is resolved, argv[1] isn't, so a symlinked path (macOS /tmp, a linked home) skipped main() and allowed every edit.
+if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) await main();

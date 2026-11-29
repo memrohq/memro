@@ -37,9 +37,9 @@ later, at merge time, as conflicts or duplicate work.
   holds is granted with `elsewhere`, and the hook tells the agent to expect a
   merge conflict. Cloud claims (MCP tools, machines without a coordinator) get
   `elsewhere` from presence the same way.
-- **Privacy.** `share_intents: false` in `local.json` sends only the checkout
-  tag, not what the agent is doing; file paths always sync, since they are what
-  other machines need.
+- **Privacy.** `npx memro-cli local share off` (`share_intents: false` in
+  `local.json`) sends only the checkout tag, not what the agent is doing; file
+  paths always sync, since they are what other machines need.
 
 ## Measured (2026-11-29, one Mac)
 1,000 sessions claiming 6 files each, all at once (5 own, 1 of 20 shared):
@@ -56,8 +56,11 @@ later, at merge time, as conflicts or duplicate work.
 - Two machines can edit the same file at once by design; the merge queue and
   conflict prediction are where that is handled.
 - While the coordinator starts, or if it can't, a claim can go to the cloud
-  instead, so for a moment a file can be held in both places. They expire on
-  their own; the next step is the coordinator pulling cloud claims for its
-  machine on start.
-- The coordinator's state is in memory: a restart forgets claims, which the
-  hooks re-make on the next edit.
+  instead. On start the coordinator takes over this machine's cloud claims
+  (those whose checkout tag names this host) and releases the cloud copies, so
+  each file ends up held in one place.
+- Claims survive a restart: the coordinator saves them to
+  `~/.memro/local-state.json` shortly after each change and on shutdown.
+- Checked end to end in CI (`cli/e2e/local-coordination.mjs`): two machines
+  with the installed hook against a real server, covering strict locks on one
+  machine, warnings across machines, events, restarts and the start-up takeover.

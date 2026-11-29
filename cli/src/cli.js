@@ -39,6 +39,8 @@ Usage
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
+  npx memro-cli local share on|off
+                             Whether what each agent is doing syncs (file names always do)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -861,7 +863,19 @@ async function local(opts) {
     }
     return;
   }
-  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status");
+  if (action === "share") {
+    const share = opts.args[1];
+    if (share !== "on" && share !== "off") throw new Error("Usage: npx memro-cli local share on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, share_intents: share === "on" }, null, 2) + "\n", { mode: 0o600 });
+    // The coordinator reads this when it starts; the next edit starts it again.
+    if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+    ui.line(share === "on"
+      ? "Your agents' tasks sync to Memro with their files, so teammates see what each is doing."
+      : "Only file names and folders leave this machine now; what each agent is doing stays here.");
+    return;
+  }
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
   let running = false;
   if (settings.port) {
     const res = await fetch(`http://127.0.0.1:${settings.port}/health`, { signal: AbortSignal.timeout(500) }).catch(() => null);
