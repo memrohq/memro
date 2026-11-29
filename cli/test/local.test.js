@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Isolate HOME so tests never touch the real ~/.memro.
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
@@ -149,9 +150,10 @@ test("on start, this machine's claims made through the cloud are taken over and 
   assert.equal(c.adopt({ resource: "r/mine.js", session: "claude-code:other", expires: Date.now() + 60_000 }), false);
 });
 
-test("the coordinator starts when run through a symlinked path", async () => {
+// Windows needs admin rights for symlinks, and its paths don't go through /tmp-style links.
+test("the coordinator starts when run through a symlinked path", { skip: process.platform === "win32" }, async () => {
   const link = path.join(HOME, "linked-local.mjs");
-  fs.symlinkSync(new URL("../src/local.js", import.meta.url).pathname, link);
+  fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
   const port = 47000 + Math.floor(Math.random() * 900);
   const { spawn } = await import("node:child_process");
   const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
