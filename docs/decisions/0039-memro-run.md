@@ -64,8 +64,9 @@ ran, answered from a Memro message, and cleared their status at the end.
   started by hand still only report status.
 - Answers travel as messages, so an approval takes up to one poll (2 s) plus
   the app's refresh.
-- Approvals are plain-text replies for now; buttons in the apps and lock-screen
-  actions come next, on the same channel.
+- The apps answer with the same messages: Approve and Deny on the agent's card
+  (iPhone and Mac) and in the Mac notification, which also takes a typed
+  instruction. iPhone lock-screen actions wait for push (Firebase and APNs).
 - Each CLI's headless protocol can change between versions; CI drives both
   through fakes of each protocol, and only a live run checks the real CLIs.
 - Until a release carries the binaries, `memro run` needs `memrod` built or
