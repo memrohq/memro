@@ -144,6 +144,8 @@ type fakeMemro struct {
 	statuses []string
 	released bool
 	reply    string
+	share    bool           // the account shares agent activity
+	activity []activityLine // what memrod sent
 }
 
 func (f *fakeMemro) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +160,18 @@ func (f *fakeMemro) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/coordination/release":
 		f.released = true
 		_, _ = w.Write([]byte(`{}`))
+	case "/coordination/settings":
+		_ = json.NewEncoder(w).Encode(map[string]any{"share_activity": f.share})
+	case "/coordination/activity":
+		if !f.share {
+			http.Error(w, "not shared", http.StatusForbidden)
+			return
+		}
+		b, _ := json.Marshal(body["activity"])
+		var lines []activityLine
+		_ = json.Unmarshal(b, &lines)
+		f.activity = append(f.activity, lines...)
+		w.WriteHeader(http.StatusNoContent)
 	case "/coordination/active":
 		session := r.Header.Get("X-Session-Id")
 		_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}, "intents": []any{
@@ -294,6 +308,30 @@ func TestAQuestionWaitsForTheReplyAndPassesItOn(t *testing.T) {
 				t.Fatalf("statuses = %q", f.statuses)
 			}
 		})
+	}
+}
+
+func TestActivityIsSentOnlyWhenTheAccountSharesIt(t *testing.T) {
+	for _, share := range []bool{true, false} {
+		f, _ := setup(t, "yes")
+		f.share = share
+		t.Setenv("MEMROD_FAKE", "claude")
+		var out bytes.Buffer
+		if err := run(context.Background(), runOptions{agent: "claude", task: "fetch", here: true}, nil, &out); err != nil {
+			t.Fatalf("run: %v\n%s", err, out.String())
+		}
+		f.mu.Lock()
+		got := f.activity
+		f.mu.Unlock()
+		if !share {
+			if len(got) != 0 || strings.Contains(out.String(), "Sharing this agent") {
+				t.Fatalf("sharing off, yet sent %+v", got)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].Kind != "message" || got[0].Text != "bash=allow memro=allow" || !strings.HasPrefix(got[0].Session, "claude-code:") {
+			t.Fatalf("activity = %+v", got)
+		}
 	}
 }
 

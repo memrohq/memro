@@ -209,3 +209,57 @@ func (m *memro) unread(ctx context.Context, session string) ([]message, error) {
 	}
 	return fresh, nil
 }
+
+// sharesActivity reports whether the account turned on activity sharing; off
+// (or unknown) means nothing about what the agent does leaves this machine.
+func (m *memro) sharesActivity(ctx context.Context) bool {
+	var s struct {
+		ShareActivity bool `json:"share_activity"`
+	}
+	return m.call(ctx, "/coordination/settings", nil, "", &s) == nil && s.ShareActivity
+}
+
+type activityLine struct {
+	Session string `json:"session"`
+	Kind    string `json:"kind"` // "step" or "message"
+	Text    string `json:"text"`
+}
+
+// activity batches what a run's agent does and says, and sends it every 2 s
+// while the account shares activity.
+type activity struct {
+	m       *memro
+	mu      sync.Mutex
+	pending []activityLine
+	off     bool // the server refused: sharing was turned off
+}
+
+func (a *activity) add(kind, text string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.off {
+		a.pending = append(a.pending, activityLine{Kind: kind, Text: text})
+	}
+}
+
+// flush sends what's pending as session, in batches the server accepts.
+func (a *activity) flush(ctx context.Context, session string) {
+	a.mu.Lock()
+	lines := a.pending
+	a.pending = nil
+	a.mu.Unlock()
+	for len(lines) > 0 {
+		n := min(len(lines), 50)
+		for i := range lines[:n] {
+			lines[i].Session = session
+		}
+		err := a.m.call(ctx, "/coordination/activity", map[string]any{"activity": lines[:n]}, session, nil)
+		if err != nil && strings.Contains(err.Error(), ": 403") {
+			a.mu.Lock()
+			a.off, a.pending = true, nil
+			a.mu.Unlock()
+			return
+		}
+		lines = lines[n:]
+	}
+}

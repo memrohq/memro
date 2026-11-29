@@ -93,7 +93,20 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	question := func(text string) string {
 		return wait("Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:")
 	}
+	// What the agent does and says reaches the apps only if the account shares activity.
+	var act *activity
+	if m.sharesActivity(ctx) {
+		act = &activity{m: m}
+		fmt.Fprintln(stdout, "Sharing this agent's steps and messages with your Memro apps (turn it off in the apps' settings).")
+	}
 	out := func(text string, quiet bool) {
+		if act != nil {
+			kind := "message"
+			if quiet {
+				kind = "step"
+			}
+			act.add(kind, strings.TrimPrefix(text, "› "))
+		}
 		if quiet && isTerminal(stdout) {
 			text = "\x1b[2m" + text + "\x1b[0m"
 		}
@@ -111,10 +124,29 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		<-ctx.Done()
 		agent.stop()
 	}()
+	stopSharing := make(chan struct{})
+	if act != nil {
+		go func() {
+			tick := time.NewTicker(2 * time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-tick.C:
+					act.flush(ctx, session)
+				case <-stopSharing:
+					return
+				}
+			}
+		}()
+	}
 
 	err = agent.wait()
+	close(stopSharing)
 	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if act != nil {
+		act.flush(cleanup, session) // the last lines
+	}
 	_ = m.clearStatus(cleanup, session)
 	if !o.here {
 		fmt.Fprintf(stdout, "\nDone. The work is on branch memro/%s in %s; from there, `npx memro-cli land` lands it.\n", slug, cwd)

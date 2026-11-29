@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/api"
@@ -231,3 +232,57 @@ func TestCoordinationSyncAcrossMachines(t *testing.T) {
 	code, b = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"leases": []any{}}), nil)
 	e.must(400, code, b, "sync without machine_id")
 }
+
+func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
+	e := setup(t)
+	a, other := newAgent(t), newAgent(t)
+	for _, x := range []agent{a, other} {
+		if err := e.st.CreateIdentity(context.Background(), x.id, nil, uuid.Nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line := j(map[string]any{"activity": []map[string]any{
+		{"session": "claude-code:aa", "kind": "step", "text": "Bash npm test"},
+		{"session": "claude-code:aa", "kind": "message", "text": "Tests pass. Should I open a PR?" + strings.Repeat("é", 1500)},
+	}})
+	code, b := e.do(&a, "v2", "GET", "/coordination/settings", nil, nil)
+	e.must(200, code, b, "settings")
+	if !strings.Contains(string(b), `"share_activity":false`) {
+		t.Fatalf("sharing must be off by default: %s", b)
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(403, code, b, "activity while sharing is off")
+
+	code, b = e.do(&a, "v2", "PUT", "/coordination/settings", j(map[string]any{"share_activity": true}), nil)
+	e.must(200, code, b, "turn sharing on")
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(204, code, b, "activity while sharing is on")
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", j(map[string]any{"activity": []map[string]any{{"kind": "transcript", "text": "x"}}}), nil)
+	e.must(400, code, b, "unknown kind")
+
+	list := func(who *agent) []store.Activity {
+		code, b := e.do(who, "v2", "GET", "/coordination/activity?session=claude-code:aa", nil, nil)
+		e.must(200, code, b, "list activity")
+		var res struct{ Activity []store.Activity }
+		_ = json.Unmarshal(b, &res)
+		return res.Activity
+	}
+	got := list(&a)
+	if len(got) != 2 || got[0].Text != "Bash npm test" || got[1].Kind != "message" || len(got[1].Text) > maxActivityTextForTest || !utf8.ValidString(got[1].Text) {
+		t.Fatalf("activity = %+v", got)
+	}
+	if len(list(&other)) != 0 {
+		t.Fatal("another account must not see this activity")
+	}
+
+	// Turning sharing off deletes what was shared, and refuses more.
+	code, b = e.do(&a, "v2", "PUT", "/coordination/settings", j(map[string]any{"share_activity": false}), nil)
+	e.must(200, code, b, "turn sharing off")
+	if len(list(&a)) != 0 {
+		t.Fatal("activity must be deleted when sharing is turned off")
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(403, code, b, "activity after sharing is off")
+}
+
+const maxActivityTextForTest = 2000
