@@ -25,6 +25,10 @@ func TestMain(m *testing.M) {
 		fakeClaude()
 	case "codex":
 		fakeCodex()
+	case "claude-question":
+		fakeClaudeQuestion()
+	case "codex-question":
+		fakeCodexQuestion()
 	default:
 		os.Exit(m.Run())
 	}
@@ -62,6 +66,46 @@ func fakeClaude() {
 	emit(map[string]any{"type": "result", "subtype": "success"})
 	for {
 		next() // until stdin closes
+	}
+}
+
+// fakeClaudeQuestion ends its first turn on a question, then reports the reply.
+func fakeClaudeQuestion() {
+	next := lineReader()
+	say := func(text string) {
+		emit(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}})
+		emit(map[string]any{"type": "result", "subtype": "success"})
+	}
+	next()
+	say("I looked at the schema.\n\nShould I use **Postgres or SQLite**?")
+	say("using " + str(obj(next()["message"])["content"]))
+	for {
+		next()
+	}
+}
+
+// fakeCodexQuestion does the same over app-server: a question, then the reply.
+func fakeCodexQuestion() {
+	next := lineReader()
+	turns := 0
+	for {
+		m := next()
+		switch m["method"] {
+		case "initialize", "turn/start":
+			emit(map[string]any{"id": m["id"], "result": map[string]any{}})
+			if m["method"] == "initialize" {
+				continue
+			}
+			text := "Postgres or SQLite?"
+			if turns++; turns > 1 {
+				input, _ := obj(m["params"])["input"].([]any)
+				text = "using " + str(obj(input[0])["text"])
+			}
+			emit(map[string]any{"method": "item/completed", "params": map[string]any{"item": map[string]any{"type": "agentMessage", "text": text}}})
+			emit(map[string]any{"method": "turn/completed", "params": map[string]any{}})
+		case "thread/start":
+			emit(map[string]any{"id": m["id"], "result": map[string]any{"thread": map[string]any{"id": "0123456789ab"}}})
+		}
 	}
 }
 
@@ -209,8 +253,8 @@ func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
 	drain(lines) // as ask does when a prompt opens
 	lines <- ""  // a bare Enter isn't an answer
 	lines <- "no, use pnpm"
-	if a := waitForAnswer(context.Background(), m, "s", lines, &bytes.Buffer{}); a.allow || a.message != "The user denied this and said: no, use pnpm" {
-		t.Fatalf("terminal answer = %+v", a)
+	if r := waitForReply(context.Background(), m, "s", lines, &bytes.Buffer{}); r != "no, use pnpm" {
+		t.Fatalf("terminal reply = %q", r)
 	}
 	// A message is delivered once: the hook reads the same seen file.
 	first, _ := m.unread(context.Background(), "claude-code:aa")
@@ -223,7 +267,42 @@ func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
 	}
 }
 
+func TestAQuestionWaitsForTheReplyAndPassesItOn(t *testing.T) {
+	for _, agent := range []string{"claude", "codex"} {
+		t.Run(agent, func(t *testing.T) {
+			f, _ := setup(t, "SQLite, it's a demo")
+			t.Setenv("MEMROD_FAKE", agent+"-question")
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				done <- run(context.Background(), runOptions{agent: agent, task: "add a database", here: true}, nil, &out)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("run: %v\n%s", err, out.String())
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatalf("run didn't finish:\n%s", out.String())
+			}
+			if s := out.String(); !strings.Contains(s, "using SQLite, it's a demo") || !strings.Contains(s, "Reply to continue") {
+				t.Fatalf("output:\n%s", s)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.statuses) == 0 || !strings.Contains(f.statuses[0], "waiting for you · shop — Question: ") || !strings.Contains(f.statuses[0], "Postgres or SQLite") {
+				t.Fatalf("statuses = %q", f.statuses)
+			}
+		})
+	}
+}
+
 func TestAnswersAndNames(t *testing.T) {
+	for s, want := range map[string]bool{"Done. Added tests.": false, "Which one?": true, "Pick one:\n\nShould I use **A or B?**": true, "Done (any questions?)": true, "": false} {
+		if asksUser(s) != want {
+			t.Errorf("asksUser(%q) = %v", s, !want)
+		}
+	}
 	for _, s := range []string{"y", "Yes", "ok", "approve", "go ahead", "yes!"} {
 		if !parseAnswer(s).allow {
 			t.Errorf("%q should allow", s)

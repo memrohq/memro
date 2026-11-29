@@ -33,6 +33,7 @@ type driverArgs struct {
 	extra     []string
 	here      bool
 	ask       func(what string) answer // blocks until the user answers
+	question  func(text string) string // blocks until the user replies; "" ends the run
 	out       func(text string, quiet bool)
 }
 
@@ -104,6 +105,14 @@ func (p *proc) wait() error {
 	return nil
 }
 
+// asksUser tells a turn that ends on a question for the user from one that's done.
+// shortcut: the last line ends with "?"; a turn that asks in passing and then
+// stops ends the run, and the user can start another.
+func asksUser(text string) bool {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	return strings.HasSuffix(strings.TrimRight(lines[len(lines)-1], " *_`)"), "?")
+}
+
 // Memro's own tools: the user already chose to connect them.
 func ownTool(name string) bool { return strings.HasPrefix(name, "mcp__memro__") }
 
@@ -131,6 +140,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 	if err != nil {
 		return nil, err
 	}
+	lastText := "" // the turn's latest message, to tell a question from a finished task
 	p.read(func(m map[string]any) {
 		switch m["type"] {
 		case "control_request":
@@ -160,13 +170,26 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 				case "text":
 					if t := strings.TrimSpace(str(c["text"])); t != "" {
 						a.out(t, false)
+						lastText = t
 					}
 				case "tool_use":
 					a.out("› "+describe(str(c["name"]), obj(c["input"])), true)
 				}
 			}
 		case "result":
-			p.done() // Claude Code then exits by itself, running its SessionEnd hooks
+			text := lastText
+			lastText = ""
+			if !asksUser(text) {
+				p.done() // Claude Code then exits by itself, running its SessionEnd hooks
+				return
+			}
+			go func() {
+				if reply := a.question(text); reply != "" {
+					p.send(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": reply}})
+				} else {
+					p.done()
+				}
+			}()
 		}
 	})
 	p.send(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": a.task}})
@@ -189,8 +212,11 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		mu       sync.Mutex
 		next     int
 		pending  = map[int]chan map[string]any{}
-		finished = make(chan struct{}) // the turn completed, the run was stopped, or Codex exited
+		finished = make(chan struct{}) // the task completed, the run was stopped, or Codex exited
 		once     sync.Once
+		thread   string // set under mu once thread/start answers
+		lastText string // the turn's latest message, read only by the reader
+		rpc      func(method string, params any) (map[string]any, error)
 	)
 	finish := func() { once.Do(func() { close(finished) }) }
 	reply := func(id any, result any) { p.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}) }
@@ -246,16 +272,35 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 			case "agentMessage":
 				if t := strings.TrimSpace(str(item["text"])); t != "" {
 					a.out(t, false)
+					lastText = t
 				}
 			case "commandExecution":
 				a.out("› "+describe("Bash", map[string]any{"command": item["command"]}), true)
 			}
 		case "turn/completed":
-			finish()
+			text := lastText
+			lastText = ""
+			if !asksUser(text) {
+				finish()
+				return
+			}
+			go func() {
+				reply := a.question(text)
+				mu.Lock()
+				id := thread
+				mu.Unlock()
+				if reply == "" {
+					finish()
+					return
+				}
+				if _, err := rpc("turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": reply}}}); err != nil {
+					finish()
+				}
+			}()
 		}
 	})
 	go func() { exited <- p.wait(); finish() }()
-	rpc := func(method string, params any) (map[string]any, error) {
+	rpc = func(method string, params any) (map[string]any, error) {
 		mu.Lock()
 		next++
 		id, ch := next, make(chan map[string]any, 1)
@@ -289,6 +334,9 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		if len(id) < 8 {
 			return "", fmt.Errorf("codex thread/start: no thread id in %v", t)
 		}
+		mu.Lock()
+		thread = id
+		mu.Unlock()
 		_, err = rpc("turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": a.task}}})
 		return id, err
 	}()
