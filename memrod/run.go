@@ -133,7 +133,7 @@ func waitForAnswer(ctx context.Context, m *memro, session string, lines <-chan s
 func worktree(cwd, slug string) (string, error) {
 	root := git(cwd, "rev-parse", "--show-toplevel")
 	if root == "" {
-		return "", fmt.Errorf("%s isn't in a git repo: run there with --here", cwd)
+		return "", fmt.Errorf("%s isn't a git repo, so there's no branch to start the task's worktree from: cd into a repo, or add --here to run in this folder", cwd)
 	}
 	dir := memroDir("worktrees", filepath.Base(root)+"-"+slug)
 	cmd := exec.Command("git", "worktree", "add", "-q", "-b", "memro/"+slug, dir)
