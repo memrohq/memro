@@ -7,6 +7,9 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+- **App Store review sign-in** (`server`): with `REVIEW_LOGIN_EMAIL` and `REVIEW_LOGIN_CODE` set, that one account signs in with the fixed code instead of an emailed one, so app reviewers can get in. The code must be 12+ characters, the usual attempt limits apply, and it's off unless both are set.
+
 ### Fixed
 - **`memro connect` no longer dead-ends on a separate project memory** (`memro-cli`): choosing "Separate for this project" without a key in hand cancelled the whole setup. It now says where to create a key (app.memro.co → API keys), and pressing Enter uses shared memory instead.
 

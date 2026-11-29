@@ -38,8 +38,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "A valid email is required")
 		return
 	}
+	// The App Store review account signs in with its fixed code, and nothing is emailed.
+	review := s.cfg.ReviewEmail != "" && email == s.cfg.ReviewEmail
 	devLog := s.cfg.DevLogOTP
-	if !s.email.Configured() && !devLog {
+	if !s.email.Configured() && !devLog && !review {
 		httpError(w, http.StatusServiceUnavailable, "Email login is not configured on this server")
 		return
 	}
@@ -47,6 +49,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to generate code")
 		return
+	}
+	if review {
+		code = s.cfg.ReviewCode
 	}
 	if !s.otpLimiter.Allow(email) {
 		httpError(w, http.StatusTooManyRequests, "Too many sign-in codes requested. Try again later.")
@@ -61,6 +66,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetUserOTP(ctx, email, tenant, auth.HashOTP(email, code), time.Now().Add(otpTTL)); err != nil {
 		slog.Error("set otp", "err", err)
 		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if review {
+		slog.Info("review account sign-in requested", "email", email)
+		writeJSON(w, http.StatusOK, authMessage{true, "OTP sent to email"})
 		return
 	}
 	if devLog {
