@@ -49,6 +49,24 @@ current checkout). Memro has no agent loop of its own.
   binary once, checks it, and keeps it in `~/.memro/bin`. `go install
   github.com/memrohq/memro/memrod@latest` works too.
 
+## Questions and activity (amendment, 2026-11-29)
+- **Questions:** a turn whose last line ends with "?" no longer ends the run.
+  The agent shows as `waiting for you · <repo> — Question: <text>`, and the
+  first reply (apps, `memro send`, terminal) goes back to it as its next
+  message. shortcut: a question asked in passing, with the turn ending on
+  other text, still ends the run.
+- **Activity, opt-in:** Memro so far promised to carry no transcripts. A user
+  running agents from the phone needs to see what an agent is doing and why it
+  stopped, so an account can turn on "Share agent activity" (`PUT
+  /coordination/settings`, off by default). Then `memrod` sends the agent's
+  steps (tool and target, e.g. "Bash npm test") and its messages; never
+  command output or file contents. The server refuses activity while sharing
+  is off, checked in the insert's transaction; rows are deleted after 24 h
+  (migration 0045), and turning sharing off deletes them at once. The promise
+  becomes: no transcripts unless you turn on activity sharing, and then only
+  agents' steps and messages, kept a day. The website and privacy policy must
+  say so before this ships.
+
 ## Measured (2026-11-29, this Mac, Memro Cloud)
 First with a Node version, then again with `memrod`: Claude Code and Codex both
 ran, answered from a Memro message, and cleared their status at the end.
