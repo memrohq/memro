@@ -173,15 +173,18 @@ func (m *memro) clearStatus(ctx context.Context, session string) error {
 }
 
 type message struct {
-	ID      string `json:"id"`
-	From    string `json:"session_id"`
-	Text    string `json:"intent"`
-	Address string `json:"resource"`
+	ID         string `json:"id"`
+	From       string `json:"session_id"`
+	Text       string `json:"intent"`
+	Address    string `json:"resource"`
+	FromPerson bool   `json:"from_person"` // sent by a person signed in to the apps, not with an agent's key
 }
 
-// unread returns messages to the session that it hasn't seen, and marks them
-// seen in the same file the hook uses, so the hook doesn't deliver them again.
-func (m *memro) unread(ctx context.Context, session string) ([]message, error) {
+// answers returns messages a person sent the session that it hasn't seen, and
+// marks them seen in the same file the hook uses, so the hook doesn't deliver
+// them again. Messages from agents' keys are left for the hook: an agent,
+// perhaps a prompt-injected one, must not approve another agent's prompt.
+func (m *memro) answers(ctx context.Context, session string) ([]message, error) {
 	var active struct {
 		Intents []message `json:"intents"`
 	}
@@ -195,7 +198,7 @@ func (m *memro) unread(ctx context.Context, session string) ([]message, error) {
 	}
 	var fresh []message
 	for _, msg := range active.Intents {
-		if msg.Address == "inbox/"+session && !slices.Contains(seen, msg.ID) {
+		if msg.Address == "inbox/"+session && msg.FromPerson && !slices.Contains(seen, msg.ID) {
 			fresh = append(fresh, msg)
 			seen = append(seen, msg.ID)
 		}

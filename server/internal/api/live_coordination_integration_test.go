@@ -286,3 +286,39 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 }
 
 const maxActivityTextForTest = 2000
+
+// Only a message a signed-in person sent may answer a memro run agent's prompt
+// (memrod checks from_person), so an agent's key can't approve another agent.
+func TestMessagesSayWhetherAPersonSentThem(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("from-person"))
+	key := e.createKey(session)
+	send := func(auth map[string]string, text string) {
+		code, b := e.do(nil, "", "POST", "/coordination/intent", j(map[string]any{"resource": "inbox/claude-code:aa", "intent": text, "session_id": "user"}), auth)
+		e.must(200, code, b, "send "+text)
+	}
+	send(bearer(session), "yes from the phone")
+	send(bearer(key), "yes from an agent's key")
+	fromPerson := map[string]bool{}
+	code, b := e.do(nil, "", "GET", "/coordination/active", nil, bearer(session))
+	e.must(200, code, b, "board")
+	var res struct {
+		Intents []struct {
+			Intent     string `json:"intent"`
+			FromPerson bool   `json:"from_person"`
+		}
+	}
+	_ = json.Unmarshal(b, &res)
+	for _, it := range res.Intents {
+		fromPerson[it.Intent] = it.FromPerson
+	}
+	if !fromPerson["yes from the phone"] || fromPerson["yes from an agent's key"] || len(fromPerson) != 2 {
+		t.Fatalf("from_person = %v", fromPerson)
+	}
+	// The local coordinator gets the inbox through sync; it must carry the flag too.
+	code, b = e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"machine_id": "m1", "changed": true, "leases": []any{}}), bearer(key))
+	e.must(200, code, b, "sync")
+	if !strings.Contains(string(b), `"from_person":true`) || !strings.Contains(string(b), `"from_person":false`) {
+		t.Fatalf("sync inbox lacks from_person: %s", b)
+	}
+}

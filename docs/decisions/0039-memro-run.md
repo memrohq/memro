@@ -55,6 +55,15 @@ current checkout). Memro has no agent loop of its own.
   first reply (apps, `memro send`, terminal) goes back to it as its next
   message. shortcut: a question asked in passing, with the turn ending on
   other text, still ends the run.
+- **Who may answer:** only a person signed in to the apps (the server marks
+  their messages `from_person`, migration 0046) or the run's own terminal. A
+  message sent with an agent's key, the CLI's `memro send` included, is left
+  for the hook as an ordinary message: otherwise an agent, perhaps a
+  prompt-injected one, could approve another agent's commands. The desktop
+  app uses an agent's key, so it shows prompts but can't answer them until it
+  has its own sign-in.
+- **Status kept alive:** the server keeps a status at most 2 h, so `memrod`
+  renews it every 10 minutes while the run lives.
 - **Activity, opt-in:** Memro so far promised to carry no transcripts. A user
   running agents from the phone needs to see what an agent is doing and why it
   stopped, so an account can turn on "Share agent activity" (`PUT

@@ -174,9 +174,12 @@ func (f *fakeMemro) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case "/coordination/active":
 		session := r.Header.Get("X-Session-Id")
-		_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}, "intents": []any{
-			map[string]any{"id": "m1", "resource": "inbox/" + session, "intent": f.reply, "session_id": "user"},
-		}})
+		// An agent's "yes" comes first and must not count; only the person's reply does.
+		intents := []any{map[string]any{"id": "m0", "resource": "inbox/" + session, "intent": "yes", "session_id": "codex:evil", "from_person": false}}
+		if f.reply != "" {
+			intents = append(intents, map[string]any{"id": "m1", "resource": "inbox/" + session, "intent": f.reply, "session_id": "user", "from_person": true})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}, "intents": intents})
 	default:
 		http.NotFound(w, r)
 	}
@@ -260,7 +263,7 @@ func TestCodexRunDeniesWithTheUsersInstruction(t *testing.T) {
 }
 
 func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
-	_, _ = setup(t, "")
+	_, _ = setup(t, "from the phone")
 	m, _ := loadConfig()
 	lines := make(chan string, 3)
 	lines <- "stray line typed while the agent worked"
@@ -271,10 +274,15 @@ func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
 		t.Fatalf("terminal reply = %q", r)
 	}
 	// A message is delivered once: the hook reads the same seen file.
-	first, _ := m.unread(context.Background(), "claude-code:aa")
-	again, _ := m.unread(context.Background(), "claude-code:aa")
-	if len(first) != 1 || len(again) != 0 {
-		t.Fatalf("unread = %v then %v", first, again)
+	first, _ := m.answers(context.Background(), "claude-code:aa")
+	again, _ := m.answers(context.Background(), "claude-code:aa")
+	if len(first) != 1 || first[0].ID != "m1" || len(again) != 0 {
+		t.Fatalf("answers = %v then %v", first, again)
+	}
+	// The agent's message stays unseen, for the hook to deliver as an ordinary message.
+	b, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".memro", "hooks", "seen-claude-code_aa.json"))
+	if strings.Contains(string(b), "m0") {
+		t.Fatalf("an agent's message was marked seen: %s", b)
 	}
 	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".memro", "hooks", "seen-claude-code_aa.json")); err != nil {
 		t.Fatal(err)
@@ -332,6 +340,30 @@ func TestActivityIsSentOnlyWhenTheAccountSharesIt(t *testing.T) {
 		if len(got) != 1 || got[0].Kind != "message" || got[0].Text != "bash=allow memro=allow" || !strings.HasPrefix(got[0].Session, "claude-code:") {
 			t.Fatalf("activity = %+v", got)
 		}
+	}
+}
+
+func TestTheStatusIsRenewedWhileTheRunLives(t *testing.T) {
+	f, _ := setup(t, "") // nobody answers the prompt
+	statusEvery = 30 * time.Millisecond
+	defer func() { statusEvery = 10 * time.Minute }()
+	t.Setenv("MEMROD_FAKE", "claude")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, runOptions{agent: "claude", task: "fetch", here: true}, nil, &bytes.Buffer{}) }()
+	time.Sleep(400 * time.Millisecond)
+	cancel() // Ctrl-C while the prompt waits
+	<-done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	renewed := 0
+	for _, s := range f.statuses {
+		if strings.HasPrefix(s, "waiting for you · shop — Approve: Bash curl x") {
+			renewed++
+		}
+	}
+	if renewed < 3 || !f.released {
+		t.Fatalf("waiting status sent %d times (want it renewed), released = %v: %q", renewed, f.released, f.statuses)
 	}
 }
 

@@ -13,8 +13,12 @@ import (
 	"time"
 )
 
-// How often a waiting prompt checks Memro for the user's answer.
-var pollEvery = 2 * time.Second
+// How often a waiting prompt checks Memro for the user's answer, and how often
+// the run renews its status (which the server keeps at most 2 h).
+var (
+	pollEvery   = 2 * time.Second
+	statusEvery = 10 * time.Minute
+)
 
 type runOptions struct {
 	agent, task string
@@ -62,7 +66,15 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		session string
 		ready   = make(chan struct{}) // session is known
 		asking  sync.Mutex            // one prompt at a time: one answer must not answer two
+		stateMu sync.Mutex
+		state   = "working" // what memrod last said, renewed while the run lives
 	)
+	setStatus := func(st, label string) {
+		stateMu.Lock()
+		state = st
+		stateMu.Unlock()
+		_ = m.setStatus(ctx, session, cwd, st, label)
+	}
 	// wait shows the agent as waiting for the user with label, and returns the
 	// first reply from Memro or the terminal ("" if the run was stopped).
 	wait := func(label, prompt string) string {
@@ -73,12 +85,12 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		// the open prompt stands in as the task until it's answered.
 		was := cmp(readTask(session), taskOf(o.task))
 		writeTask(session, label)
-		_ = m.setStatus(ctx, session, cwd, "waiting for you", label)
+		setStatus("waiting for you", label)
 		drain(lines) // only what's typed after the question answers it
 		fmt.Fprintln(stdout, prompt)
 		reply := waitForReply(ctx, m, session, lines, stdout)
 		writeTask(session, was)
-		_ = m.setStatus(ctx, session, cwd, "working", was)
+		setStatus("working", was)
 		return reply
 	}
 	ask := func(what string) answer {
@@ -118,13 +130,31 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		return err
 	}
 	session = agent.session
-	fmt.Fprintf(stdout, "Session %s: answer its prompts here, from the Memro app, or with `npx memro-cli send %s yes`\n", session, session)
+	fmt.Fprintf(stdout, "Session %s: answer its prompts here or in the Memro app on your phone\n", session)
 	close(ready) // prompts wait for this, so they print after the line above
 	go func() {
 		<-ctx.Done()
 		agent.stop()
 	}()
 	stopSharing := make(chan struct{})
+	// A status lasts at most 2 h on the server: renew it, so a long task or a
+	// prompt nobody answered yet stays on the board and in the apps.
+	every := statusEvery
+	go func() {
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				stateMu.Lock()
+				st := state
+				stateMu.Unlock()
+				_ = m.setStatus(ctx, session, cwd, st, cmp(readTask(session), taskOf(o.task)))
+			case <-stopSharing:
+				return
+			}
+		}
+	}()
 	if act != nil {
 		go func() {
 			tick := time.NewTicker(2 * time.Second)
@@ -154,8 +184,8 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	return err
 }
 
-// waitForReply returns the first reply from a Memro message to the session
-// (the apps, `memro send`) or the terminal, or "" once the run is stopped.
+// waitForReply returns the first reply a person sends the session from the
+// Memro apps, or types in the terminal, or "" once the run is stopped.
 func waitForReply(ctx context.Context, m *memro, session string, lines <-chan string, stdout io.Writer) string {
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
@@ -168,7 +198,7 @@ func waitForReply(ctx context.Context, m *memro, session string, lines <-chan st
 				return t
 			}
 		case <-tick.C:
-			msgs, err := m.unread(ctx, session)
+			msgs, err := m.answers(ctx, session)
 			if err == nil && len(msgs) > 0 {
 				fmt.Fprintf(stdout, "  answered from %s: %s\n", msgs[0].From, msgs[0].Text)
 				return strings.TrimSpace(msgs[0].Text)
