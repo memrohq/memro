@@ -34,6 +34,7 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	if err != nil {
 		return err
 	}
+	stdout = &lockedWriter{w: stdout} // prompts and the agent's output print from different goroutines
 	slug := slugOf(o.task)
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -89,8 +90,8 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		return err
 	}
 	session = agent.session
-	close(ready)
 	fmt.Fprintf(stdout, "Session %s: answer its prompts here, from the Memro app, or with `npx memro-cli send %s yes`\n", session, session)
+	close(ready) // prompts wait for this, so they print after the line above
 	go func() {
 		<-ctx.Done()
 		agent.stop()
@@ -143,7 +144,21 @@ func worktree(cwd, slug string) (string, error) {
 	return dir, nil
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
 func isTerminal(w io.Writer) bool {
+	if l, ok := w.(*lockedWriter); ok {
+		w = l.w
+	}
 	f, ok := w.(*os.File)
 	if !ok {
 		return false

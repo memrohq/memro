@@ -185,7 +185,9 @@ func TestCodexRunDeniesWithTheUsersInstruction(t *testing.T) {
 	t.Setenv("MEMROD_FAKE", "codex")
 	var out bytes.Buffer
 	done := make(chan error, 1)
-	go func() { done <- run(context.Background(), runOptions{agent: "codex", task: "fetch", here: true}, nil, &out) }()
+	go func() {
+		done <- run(context.Background(), runOptions{agent: "codex", task: "fetch", here: true}, nil, &out)
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
