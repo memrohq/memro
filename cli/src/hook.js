@@ -168,7 +168,7 @@ const posix = (p) => p.split(path.sep).join("/");
 // shortcut: where a holder works travels at the end of its free-text intent as
 // "[<checkout>]", and its herdr pane as "[herdr …]", until leases get a
 // metadata field.
-export const tagged = (text, ...tags) => text + tags.filter(Boolean).map((t) => ` [${t}]`).join("");
+const tagged = (text, ...tags) => text + tags.filter(Boolean).map((t) => ` [${t}]`).join("");
 const tagsOf = (intent = "") => [...(intent.match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
 export const whereOf = (intent) => tagsOf(intent).find((t) => !t.startsWith("herdr ")) || "";
 export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herdr ")) || "";
@@ -221,7 +221,7 @@ async function localCoordinator() {
   return (localTarget = t);
 }
 
-export async function call(cfg, route, json, session = json?.session_id) {
+async function call(cfg, route, json, session = json?.session_id) {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
   const send = () => fetch((local ? local.url : cfg.api) + route, {
     method: json ? "POST" : "GET",
@@ -256,8 +256,8 @@ const readSeen = (session) => { try { return JSON.parse(fs.readFileSync(seenFile
 // The window's current task, kept beside the hook so Stop and Notification
 // statuses still say what the agent was doing.
 const taskFile = (session) => path.join(os.homedir(), ".memro", "hooks", `task-${session.replace(/[^\w-]/g, "_")}.txt`);
-export const readTask = (session) => { try { return fs.readFileSync(taskFile(session), "utf8"); } catch { return ""; } };
-export function writeTask(session, task) {
+const readTask = (session) => { try { return fs.readFileSync(taskFile(session), "utf8"); } catch { return ""; } };
+function writeTask(session, task) {
   try {
     fs.mkdirSync(path.dirname(taskFile(session)), { recursive: true });
     fs.writeFileSync(taskFile(session), task);
@@ -444,7 +444,7 @@ export function briefing(claims, session, repo, prompt = "") {
 }
 
 /** Messages for this window that it hasn't seen yet, marked as seen. */
-export function unread(intents, session) {
+function unread(intents, session) {
   const seen = readSeen(session);
   const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
   if (fresh.length) {
@@ -663,7 +663,7 @@ async function othersHere(cfg, cwd, session) {
   return [...who].map(([s, what]) => `${s} (${what.join(", ")})`);
 }
 
-export const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).checkout;
+const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).checkout;
 
 // Where events are reported, and reports still in flight (main waits for them).
 let reportTo = null;

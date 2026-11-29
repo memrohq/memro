@@ -1,0 +1,273 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The test binary also plays the agent CLIs: MEMROD_FAKE=claude or codex.
+func TestMain(m *testing.M) {
+	switch os.Getenv("MEMROD_FAKE") {
+	case "claude":
+		fakeClaude()
+	case "codex":
+		fakeCodex()
+	default:
+		os.Exit(m.Run())
+	}
+	os.Exit(0)
+}
+
+func lineReader() func() map[string]any {
+	r := bufio.NewReader(os.Stdin)
+	return func() map[string]any {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			os.Exit(0) // stdin closed: the run is over
+		}
+		var m map[string]any
+		_ = json.Unmarshal(line, &m)
+		return m
+	}
+}
+
+func emit(v any) { b, _ := json.Marshal(v); fmt.Println(string(b)) }
+
+// fakeClaude asks to run a command and to use one of Memro's tools, then
+// reports what it was told.
+func fakeClaude() {
+	next := lineReader()
+	next() // the task
+	emit(map[string]any{"type": "control_request", "request_id": "r1", "request": map[string]any{"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": "curl x"}}})
+	emit(map[string]any{"type": "control_request", "request_id": "r2", "request": map[string]any{"subtype": "can_use_tool", "tool_name": "mcp__memro__recall", "input": map[string]any{"query": "q"}}})
+	got := map[string]string{}
+	for range 2 {
+		r := obj(next()["response"])
+		got[str(r["request_id"])] = str(obj(r["response"])["behavior"])
+	}
+	emit(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "bash=" + got["r1"] + " memro=" + got["r2"]}}}})
+	emit(map[string]any{"type": "result", "subtype": "success"})
+	for {
+		next() // until stdin closes
+	}
+}
+
+// fakeCodex starts a thread, asks for a command, a Memro tool call and an
+// unsupported request, then reports the answers and completes the turn.
+func fakeCodex() {
+	next := lineReader()
+	for {
+		m := next()
+		switch m["method"] {
+		case "initialize":
+			emit(map[string]any{"id": m["id"], "result": map[string]any{}})
+		case "thread/start":
+			emit(map[string]any{"id": m["id"], "result": map[string]any{"thread": map[string]any{"id": "0123456789ab"}}})
+		case "turn/start":
+			emit(map[string]any{"id": m["id"], "result": map[string]any{}})
+			emit(map[string]any{"id": 100, "method": "item/commandExecution/requestApproval", "params": map[string]any{"command": "curl x"}})
+			emit(map[string]any{"id": 101, "method": "mcpServer/elicitation/request", "params": map[string]any{"serverName": "memro"}})
+			emit(map[string]any{"id": 102, "method": "item/tool/requestUserInput", "params": map[string]any{}})
+			got := map[float64]string{}
+			for range 3 {
+				r := next()
+				res := obj(r["result"])
+				got[r["id"].(float64)] = cmp(str(res["decision"]), str(res["action"]), fmt.Sprint(obj(r["error"])["code"]))
+			}
+			text := fmt.Sprintf("cmd=%s mcp=%s other=%s", got[100], got[101], got[102])
+			emit(map[string]any{"method": "item/completed", "params": map[string]any{"item": map[string]any{"type": "agentMessage", "text": text}}})
+			emit(map[string]any{"method": "turn/completed", "params": map[string]any{}})
+		}
+	}
+}
+
+// fakeMemro records status claims and answers the first poll for messages with reply.
+type fakeMemro struct {
+	mu       sync.Mutex
+	statuses []string
+	released bool
+	reply    string
+}
+
+func (f *fakeMemro) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	switch r.URL.Path {
+	case "/coordination/claim":
+		f.statuses = append(f.statuses, str(body["intent"]))
+		_, _ = w.Write([]byte(`{"granted":true}`))
+	case "/coordination/release":
+		f.released = true
+		_, _ = w.Write([]byte(`{}`))
+	case "/coordination/active":
+		session := r.Header.Get("X-Session-Id")
+		_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}, "intents": []any{
+			map[string]any{"id": "m1", "resource": "inbox/" + session, "intent": f.reply, "session_id": "user"},
+		}})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// setup isolates HOME, points memrod at a fake Memro and the fake agents, and
+// returns a git repo to run in.
+func setup(t *testing.T, reply string) (*fakeMemro, string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	f := &fakeMemro{reply: reply}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	t.Setenv("MEMRO_API_URL", srv.URL)
+	t.Setenv("MEMRO_API_KEY", "k")
+	t.Setenv("MEMROD_FAKE", "")
+	self, _ := os.Executable()
+	claudeBin, codexBin, pollEvery = self, self, 10*time.Millisecond
+	repo := filepath.Join(home, "shop")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "git@github.com:acme/shop.git"}, {"-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	t.Chdir(repo)
+	return f, repo
+}
+
+func TestClaudeRunAsksThroughMemro(t *testing.T) {
+	f, _ := setup(t, "yes")
+	t.Setenv("MEMROD_FAKE", "claude") // inherited by the fake CLI only
+	var out bytes.Buffer
+	if err := run(context.Background(), runOptions{agent: "claude", task: "fetch the page"}, nil, &out); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "bash=allow memro=allow") {
+		t.Fatalf("the agent wasn't allowed both:\n%s", s)
+	}
+	if !strings.Contains(s, "answered from user: yes") || strings.Count(s, "Allow?") != 1 {
+		t.Fatalf("expected one prompt (Memro's own tool doesn't ask), answered from Memro:\n%s", s)
+	}
+	wt := regexp.MustCompile(`Worktree: (\S+)`).FindStringSubmatch(s)
+	if wt == nil || !strings.HasPrefix(wt[1], filepath.Join(os.Getenv("HOME"), ".memro", "worktrees", "shop-fetch-the-page-")) {
+		t.Fatalf("worktree: %v", wt)
+	}
+	if git(wt[1], "branch", "--show-current") != "memro/"+strings.TrimPrefix(filepath.Base(wt[1]), "shop-") {
+		t.Fatalf("branch: %s", git(wt[1], "branch", "--show-current"))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.statuses) != 2 || !regexp.MustCompile(`^waiting for you · shop — Approve: Bash curl x \[.+@.+\]$`).MatchString(f.statuses[0]) ||
+		!strings.HasPrefix(f.statuses[1], "working · shop — fetch the page [") || !f.released {
+		t.Fatalf("statuses = %q, released = %v", f.statuses, f.released)
+	}
+}
+
+func TestCodexRunDeniesWithTheUsersInstruction(t *testing.T) {
+	_, _ = setup(t, "no, use the cached copy")
+	t.Setenv("MEMROD_FAKE", "codex")
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- run(context.Background(), runOptions{agent: "codex", task: "fetch", here: true}, nil, &out) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v\n%s", err, out.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("codex run didn't finish:\n%s", out.String())
+	}
+	if s := out.String(); !strings.Contains(s, "cmd=decline mcp=accept other=-32601") || !strings.Contains(s, "Session codex:01234567") {
+		t.Fatalf("output:\n%s", s)
+	}
+}
+
+func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
+	_, _ = setup(t, "")
+	m, _ := loadConfig()
+	lines := make(chan string, 1)
+	lines <- "no, use pnpm"
+	if a := waitForAnswer(context.Background(), m, "s", lines, &bytes.Buffer{}); a.allow || a.message != "The user denied this and said: no, use pnpm" {
+		t.Fatalf("terminal answer = %+v", a)
+	}
+	// A message is delivered once: the hook reads the same seen file.
+	first, _ := m.unread(context.Background(), "claude-code:aa")
+	again, _ := m.unread(context.Background(), "claude-code:aa")
+	if len(first) != 1 || len(again) != 0 {
+		t.Fatalf("unread = %v then %v", first, again)
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".memro", "hooks", "seen-claude-code_aa.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnswersAndNames(t *testing.T) {
+	for _, s := range []string{"y", "Yes", "ok", "approve", "go ahead", "yes!"} {
+		if !parseAnswer(s).allow {
+			t.Errorf("%q should allow", s)
+		}
+	}
+	for s, want := range map[string]string{"no": "The user denied this.", "stop.": "The user denied this.", "yes but only src": "The user denied this and said: yes but only src"} {
+		if a := parseAnswer(s); a.allow || a.message != want {
+			t.Errorf("%q = %+v", s, a)
+		}
+	}
+	if s := slugOf("Fix the login bug in auth.js, then add tests"); !regexp.MustCompile(`^fix-the-login-bug-in-auth-js-the-[0-9a-f]{4}$`).MatchString(s) {
+		t.Errorf("slug = %s", s)
+	}
+	if s := slugOf("!!!"); !regexp.MustCompile(`^task-[0-9a-f]{4}$`).MatchString(s) {
+		t.Errorf("slug = %s", s)
+	}
+	if d := describe("Bash", map[string]any{"command": "npm   install\nleft-pad"}); d != "Bash npm install left-pad" {
+		t.Errorf("describe = %q", d)
+	}
+	if d := describe("Bash", map[string]any{"command": strings.Repeat("x", 300)}); len([]rune(d)) != 120 {
+		t.Errorf("describe is %d runes", len([]rune(d)))
+	}
+	if task := taskOf("\n  Add   coupons\nmore"); task != "Add coupons" {
+		t.Errorf("taskOf = %q", task)
+	}
+}
+
+func TestParseArgs(t *testing.T) {
+	o, err := parseArgs([]string{"run", "codex", "add", "tests", "--here", "--", "--model", "o3", "--here"})
+	if err != nil || o.agent != "codex" || o.task != "add tests" || !o.here || strings.Join(o.extra, " ") != "--model o3 --here" {
+		t.Fatalf("%+v %v", o, err)
+	}
+	if _, err := parseArgs([]string{"run", "gpt", "x"}); err == nil {
+		t.Fatal("unknown agent accepted")
+	}
+}
+
+func TestLocateNamesFilesLikeTheHook(t *testing.T) {
+	_, repo := setup(t, "")
+	_ = os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	res, checkout := locate("src/cart.js", repo)
+	host, _ := os.Hostname()
+	if res != "shop/src/cart.js" || !strings.HasSuffix(checkout, "@"+host) {
+		t.Fatalf("locate = %s %s", res, checkout)
+	}
+	if repoOf(filepath.Join(repo, "src")) != "shop" {
+		t.Fatalf("repoOf = %s", repoOf(repo))
+	}
+	if dir := t.TempDir(); repoOf(dir) != filepath.ToSlash(dir) {
+		t.Fatalf("outside git: %s", repoOf(dir))
+	}
+}

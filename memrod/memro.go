@@ -1,0 +1,211 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The files below live next to the hooks (cli/src/hook.js) and mean the same
+// there: an agent started here is one session to both.
+func memroDir(parts ...string) string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(append([]string{home, ".memro"}, parts...)...)
+}
+
+var unsafeChars = regexp.MustCompile(`[^\w-]`)
+
+func sessionFile(kind, session, ext string) string {
+	return memroDir("hooks", kind+"-"+unsafeChars.ReplaceAllString(session, "_")+ext)
+}
+
+func readTask(session string) string {
+	b, _ := os.ReadFile(sessionFile("task", session, ".txt"))
+	return string(b)
+}
+
+func writeTask(session, task string) {
+	_ = os.MkdirAll(memroDir("hooks"), 0o755)
+	_ = os.WriteFile(sessionFile("task", session, ".txt"), []byte(task), 0o644)
+}
+
+// memro talks to the Memro server, or to this machine's coordinator for the
+// routes it answers when `memro local on` enabled it (ADR 0038).
+type memro struct {
+	api, key string
+	client   *http.Client
+
+	mu        sync.Mutex
+	local     *localTarget
+	checkedAt time.Time
+}
+
+type localTarget struct{ url, token string }
+
+var localRoutes = map[string]bool{"/coordination/claim": true, "/coordination/release": true, "/coordination/active": true}
+
+// loadConfig reads the key `memro connect` saved, or $MEMRO_API_KEY / $MEMRO_API_URL.
+func loadConfig() (*memro, error) {
+	var creds struct {
+		APIKey string `json:"api_key"`
+		APIURL string `json:"api_url"`
+	}
+	if b, err := os.ReadFile(memroDir("credentials.json")); err == nil {
+		_ = json.Unmarshal(b, &creds)
+	}
+	key := cmp(os.Getenv("MEMRO_API_KEY"), creds.APIKey)
+	if key == "" {
+		return nil, errors.New("not connected: run `npx memro-cli connect` first, so approvals can reach your phone")
+	}
+	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), creds.APIURL, "https://api.memro.co"), "/")
+	return &memro{api: api, key: key, client: &http.Client{Timeout: 10 * time.Second}}, nil
+}
+
+func cmp(v ...string) string {
+	for _, s := range v {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// localCoordinator is the running local coordinator, if enabled. The hooks
+// start it; a missing one is looked for again at most every 10 s.
+func (m *memro) localCoordinator(ctx context.Context) *localTarget {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.local != nil || time.Since(m.checkedAt) < 10*time.Second {
+		return m.local
+	}
+	m.checkedAt = time.Now()
+	var s struct {
+		Enabled bool   `json:"enabled"`
+		Port    int    `json:"port"`
+		Token   string `json:"token"`
+	}
+	b, err := os.ReadFile(memroDir("local.json"))
+	if err != nil || json.Unmarshal(b, &s) != nil || !s.Enabled || s.Port == 0 || s.Token == "" {
+		return nil
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d", s.Port)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url+"/health", nil)
+	if res, err := m.client.Do(req); err == nil {
+		res.Body.Close()
+		if res.StatusCode == http.StatusOK {
+			m.local = &localTarget{url: url, token: s.Token}
+		}
+	}
+	return m.local
+}
+
+// call sends a request as `session` (also in X-Session-Id, as the hooks do)
+// and decodes the JSON answer into out.
+func (m *memro) call(ctx context.Context, route string, body any, session string, out any) error {
+	base, token := m.api, m.key
+	if localRoutes[route] {
+		if l := m.localCoordinator(ctx); l != nil {
+			base, token = l.url, l.token
+		}
+	}
+	method, reader := http.MethodGet, io.Reader(nil)
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		method, reader = http.MethodPost, bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+route, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if session != "" {
+		req.Header.Set("X-Session-Id", session)
+	}
+	res, err := m.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return fmt.Errorf("%s: %d %s", route, res.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// setStatus claims agents/<session> with "<state> · <repo> — <text> [<checkout>]",
+// as the hooks label a window; "waiting for you" also pushes to the phone.
+func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string) error {
+	return m.call(ctx, "/coordination/claim", map[string]any{
+		"resource":    "agents/" + session,
+		"session_id":  session,
+		"intent":      fmt.Sprintf("%s · %s — %s [%s]", state, repoOf(cwd), text, checkoutOf(cwd)),
+		"ttl_seconds": 7200,
+	}, session, nil)
+}
+
+func (m *memro) clearStatus(ctx context.Context, session string) error {
+	return m.call(ctx, "/coordination/release", map[string]any{
+		"resource": "agents/" + session, "session_id": session, "status": "completed",
+	}, session, nil)
+}
+
+type message struct {
+	ID      string `json:"id"`
+	From    string `json:"session_id"`
+	Text    string `json:"intent"`
+	Address string `json:"resource"`
+}
+
+// unread returns messages to the session that it hasn't seen, and marks them
+// seen in the same file the hook uses, so the hook doesn't deliver them again.
+func (m *memro) unread(ctx context.Context, session string) ([]message, error) {
+	var active struct {
+		Intents []message `json:"intents"`
+	}
+	if err := m.call(ctx, "/coordination/active", nil, session, &active); err != nil {
+		return nil, err
+	}
+	file := sessionFile("seen", session, ".json")
+	var seen []string
+	if b, err := os.ReadFile(file); err == nil {
+		_ = json.Unmarshal(b, &seen)
+	}
+	var fresh []message
+	for _, msg := range active.Intents {
+		if msg.Address == "inbox/"+session && !slices.Contains(seen, msg.ID) {
+			fresh = append(fresh, msg)
+			seen = append(seen, msg.ID)
+		}
+	}
+	if len(fresh) > 0 {
+		// Messages expire within two hours, so the newest 200 ids are plenty.
+		seen = seen[max(0, len(seen)-200):]
+		b, _ := json.Marshal(seen)
+		_ = os.MkdirAll(memroDir("hooks"), 0o755)
+		_ = os.WriteFile(file, b, 0o644)
+	}
+	return fresh, nil
+}

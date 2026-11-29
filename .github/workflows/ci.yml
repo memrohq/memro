@@ -153,6 +153,20 @@ jobs:
       - name: Build Docker image
         run: docker build -f mcp/Dockerfile -t memro-mcp:ci .
 
+  memrod:
+    name: memrod (agent runtime)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: memrod/go.mod
+      - run: go vet ./... && go test -race ./...
+        working-directory: memrod
+
   cli:
     name: CLI (npx memro-cli)
     runs-on: ${{ matrix.os }}

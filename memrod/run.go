@@ -1,0 +1,153 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// How often a waiting prompt checks Memro for the user's answer.
+var pollEvery = 2 * time.Second
+
+type runOptions struct {
+	agent, task string
+	here        bool
+	extra       []string // the agent's own flags
+}
+
+// run starts an agent on a task in its own worktree (or here) and answers its
+// permission prompts with the user's replies from Memro or this terminal
+// (ADR 0039). Memro has no agent loop of its own.
+func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer) error {
+	drive := drivers[o.agent]
+	if drive == nil || strings.TrimSpace(o.task) == "" {
+		return fmt.Errorf("usage: memrod run <claude|codex> \"<task>\" [--here] [-- <agent flags>]")
+	}
+	m, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	slug := slugOf(o.task)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if !o.here {
+		if cwd, err = worktree(cwd, slug); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Worktree: %s\n", cwd)
+	}
+
+	// One reader for the terminal, so an answer typed there reaches whichever prompt is open.
+	lines := make(chan string)
+	if terminal != nil {
+		go func() {
+			sc := bufio.NewScanner(terminal)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+		}()
+	}
+
+	var (
+		session string
+		ready   = make(chan struct{}) // session is known
+		asking  sync.Mutex            // one prompt at a time: one answer must not answer two
+	)
+	ask := func(what string) answer {
+		<-ready
+		asking.Lock()
+		defer asking.Unlock()
+		// The hook's own "waiting for you" status names the session's task, so
+		// the open prompt stands in as the task until it's answered.
+		was := cmp(readTask(session), taskOf(o.task))
+		writeTask(session, "Approve: "+what)
+		_ = m.setStatus(ctx, session, cwd, "waiting for you", "Approve: "+what)
+		fmt.Fprintf(stdout, "  %s\n  Allow? [y/n, or type an instruction]\n", what)
+		a := waitForAnswer(ctx, m, session, lines, stdout)
+		writeTask(session, was)
+		_ = m.setStatus(ctx, session, cwd, "working", was)
+		return a
+	}
+	out := func(text string, quiet bool) {
+		if quiet && isTerminal(stdout) {
+			text = "\x1b[2m" + text + "\x1b[0m"
+		}
+		fmt.Fprintln(stdout, text)
+	}
+
+	agent, err := drive(ctx, driverArgs{cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, out: out})
+	if err != nil {
+		return err
+	}
+	session = agent.session
+	close(ready)
+	fmt.Fprintf(stdout, "Session %s: answer its prompts here, from the Memro app, or with `npx memro-cli send %s yes`\n", session, session)
+	go func() {
+		<-ctx.Done()
+		agent.stop()
+	}()
+
+	err = agent.wait()
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = m.clearStatus(cleanup, session)
+	if !o.here {
+		fmt.Fprintf(stdout, "\nDone. The work is on branch memro/%s in %s; from there, `npx memro-cli land` lands it.\n", slug, cwd)
+	}
+	return err
+}
+
+// waitForAnswer returns the first answer from a Memro message to the session
+// (the apps, `memro send`) or the terminal. Stopping the run denies.
+func waitForAnswer(ctx context.Context, m *memro, session string, lines <-chan string, stdout io.Writer) answer {
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return answer{message: "The run was stopped."}
+		case t := <-lines:
+			return parseAnswer(cmp(strings.TrimSpace(t), "no"))
+		case <-tick.C:
+			msgs, err := m.unread(ctx, session)
+			if err == nil && len(msgs) > 0 {
+				fmt.Fprintf(stdout, "  answered from %s: %s\n", msgs[0].From, msgs[0].Text)
+				return parseAnswer(msgs[0].Text)
+			}
+		}
+	}
+}
+
+// worktree makes a new worktree for the task off the current branch, outside
+// the repo so it never shows up in its git status.
+func worktree(cwd, slug string) (string, error) {
+	root := git(cwd, "rev-parse", "--show-toplevel")
+	if root == "" {
+		return "", fmt.Errorf("%s isn't in a git repo: run there with --here", cwd)
+	}
+	dir := memroDir("worktrees", filepath.Base(root)+"-"+slug)
+	cmd := exec.Command("git", "worktree", "add", "-q", "-b", "memro/"+slug, dir)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = root, os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git worktree add: %w", err)
+	}
+	return dir, nil
+}
+
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}

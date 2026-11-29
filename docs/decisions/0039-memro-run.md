@@ -14,7 +14,7 @@ T3 Code and herdr, and make people switch agents. Owning the process of the
 agent they already use is enough.
 
 ## Decision
-`npx memro-cli run <claude|codex> "<task>"` starts the user's own agent CLI on
+`npx memro-cli run <claude|codex> "<task>"` (or `memrod run …`) starts the user's own agent CLI on
 the task in its headless control mode, in a new git worktree
 (`~/.memro/worktrees/<repo>-<slug>`, branch `memro/<slug>`; `--here` uses the
 current checkout). Memro has no agent loop of its own.
@@ -39,8 +39,19 @@ current checkout). Memro has no agent loop of its own.
   server or app change was needed.
 - Codex requests the apps can't answer yet (extra sandbox permissions,
   questions for the user) are refused.
+- **Written in Go** (`memrod/`, standard library only), not in the Node CLI:
+  it supervises long-running processes, and it becomes the per-machine daemon
+  that starts agents from the phone (Phase 4) and later takes over the local
+  coordinator (ADR 0038). One binary needs no Node, which neither Claude
+  Code's native install nor Codex guarantees. Each release attaches
+  `memrod-{darwin,linux}-{arm64,amd64}` with a `.sha256`; `memro-cli run` uses
+  `$MEMROD_BIN`, else `memrod` on PATH, else downloads the latest release's
+  binary once, checks it, and keeps it in `~/.memro/bin`. `go install
+  github.com/memrohq/memro/memrod@latest` works too.
 
 ## Measured (2026-11-29, this Mac, Memro Cloud)
+First with a Node version, then again with `memrod`: Claude Code and Codex both
+ran, answered from a Memro message, and cleared their status at the end.
 - Claude Code (Haiku): a `curl` prompt showed on the CLI board and the iPhone
   app as waiting for you with its command; a "yes" message ran it, and "no,
   instead write … into page.html" made the agent do that instead.
@@ -55,5 +66,7 @@ current checkout). Memro has no agent loop of its own.
   the app's refresh.
 - Approvals are plain-text replies for now; buttons in the apps and lock-screen
   actions come next, on the same channel.
-- Each CLI's headless protocol can change between versions; both are covered by
-  a live run, not by CI.
+- Each CLI's headless protocol can change between versions; CI drives both
+  through fakes of each protocol, and only a live run checks the real CLIs.
+- Until a release carries the binaries, `memro run` needs `memrod` built or
+  installed with Go.
