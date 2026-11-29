@@ -328,6 +328,10 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   await handle(ev("Stop"), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^idle · .* — Add discount support/);
   assert.equal(taskOf("x".repeat(100)).length, 80);
+  // A prompt that is only a background-task notice keeps the task.
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^working · .* — Add discount support/);
 });
 
 test("a prompt is briefed on other agents in the same repo, with clashes flagged", () => {

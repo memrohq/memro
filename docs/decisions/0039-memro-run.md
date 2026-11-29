@@ -1,0 +1,59 @@
+# ADR 0039: `memro run`, a supervisor for the agents people already use
+
+Status: Proposed (2026-11-29)
+
+## Context
+Coordination runs through each tool's hooks. Hooks can only see what a tool
+chooses to report, they let an edit through when they fail, and they can't
+answer a permission prompt from somewhere else: a waiting agent waits until the
+user is back at its terminal. Phase 4 of the coordination plan (approvals from
+the phone, launch and steer) needs Memro to own the agent's process.
+
+A runtime with its own agent loop would compete with Claude Code, Codex, Orca,
+T3 Code and herdr, and make people switch agents. Owning the process of the
+agent they already use is enough.
+
+## Decision
+`npx memro-cli run <claude|codex> "<task>"` starts the user's own agent CLI on
+the task in its headless control mode, in a new git worktree
+(`~/.memro/worktrees/<repo>-<slug>`, branch `memro/<slug>`; `--here` uses the
+current checkout). Memro has no agent loop of its own.
+
+- **Claude Code:** `claude -p` with stream-json in and out and
+  `--permission-prompt-tool stdio`; prompts arrive as `can_use_tool` control
+  requests. In its own worktree it runs with `acceptEdits`; with `--here`, every
+  edit asks.
+- **Codex:** `codex app-server` (JSON-RPC); command, file-change and MCP
+  approvals arrive as requests, with `approvalPolicy: on-request` and a
+  `workspace-write` sandbox (`read-only` with `--here`).
+- **Approvals:** a prompt sets the agent's status to `waiting for you · <repo> —
+  Approve: <what>`, which already pushes to the phone (ADR 0019 §10), and stands
+  in as the session's task so the hook's own waiting status says the same.
+  The answer is the first of: a Memro message to the agent (the app's message
+  box, the desktop, `memro send`) or the terminal. "yes" allows, "no" denies,
+  anything else denies and goes to the agent as the user's instruction.
+  Prompts are answered one at a time. Memro's own MCP tools are allowed without
+  asking.
+- **Everything else is the hooks':** they run inside the agent as in any window,
+  so file claims, status, messages and handoff notes need nothing new, and no
+  server or app change was needed.
+- Codex requests the apps can't answer yet (extra sandbox permissions,
+  questions for the user) are refused.
+
+## Measured (2026-11-29, this Mac, Memro Cloud)
+- Claude Code (Haiku): a `curl` prompt showed on the CLI board and the iPhone
+  app as waiting for you with its command; a "yes" message ran it, and "no,
+  instead write … into page.html" made the agent do that instead.
+- Codex: a prompt for Memro's MCP tool was answered from a message; its
+  sandbox blocked `curl`'s network without asking (pass
+  `-- -c sandbox_workspace_write.network_access=true` to allow it).
+
+## Consequences
+- Agents started with `memro run` can be unblocked from the phone; agents
+  started by hand still only report status.
+- Answers travel as messages, so an approval takes up to one poll (2 s) plus
+  the app's refresh.
+- Approvals are plain-text replies for now; buttons in the apps and lock-screen
+  actions come next, on the same channel.
+- Each CLI's headless protocol can change between versions; both are covered by
+  a live run, not by CI.
