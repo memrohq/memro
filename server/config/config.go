@@ -86,11 +86,6 @@ type Config struct {
 	// smoke tests can sign in. Never enable it in production.
 	DevLogOTP bool
 
-	// ReviewEmail and ReviewCode let one account sign in with a fixed code and
-	// no email, for App Store review: reviewers can't receive the emailed code.
-	// Both set, or it's off. Remove them once the app is approved.
-	ReviewEmail, ReviewCode string
-
 	// FCMServiceAccountJSON is a Firebase service account key file's contents.
 	// Set, phones signed in to the mobile app get a push when an agent waits
 	// for the user.
@@ -131,8 +126,6 @@ func Load() Config {
 		UnclaimedCapHint:          strings.TrimSpace(os.Getenv("UNCLAIMED_CAP_HINT")),
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
-		ReviewEmail:               strings.ToLower(strings.TrimSpace(os.Getenv("REVIEW_LOGIN_EMAIL"))),
-		ReviewCode:                strings.TrimSpace(os.Getenv("REVIEW_LOGIN_CODE")),
 		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),
@@ -197,13 +190,6 @@ func Load() Config {
 func (c Config) Validate() error {
 	if c.MetricsToken != "" && len(c.MetricsToken) < 32 {
 		return errors.New("METRICS_TOKEN must be at least 32 characters")
-	}
-	// The code never expires and anyone may try it, so it must be hard to guess.
-	if (c.ReviewEmail == "") != (c.ReviewCode == "") {
-		return errors.New("set both REVIEW_LOGIN_EMAIL and REVIEW_LOGIN_CODE, or neither")
-	}
-	if c.ReviewCode != "" && len(c.ReviewCode) < 12 {
-		return errors.New("REVIEW_LOGIN_CODE must be at least 12 characters")
 	}
 	return nil
 }

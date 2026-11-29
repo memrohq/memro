@@ -73,7 +73,6 @@ All settings are environment variables. The common ones:
 | `FILE_STORAGE_PATH` | `./data/files` | Uploaded files; back this up |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_FROM` | | SMTP for dashboard sign-in codes |
 | `DEV_LOG_OTP` | `false` | Also log sign-in codes; development only |
-| `REVIEW_LOGIN_EMAIL`, `REVIEW_LOGIN_CODE` | unset | One account that signs in with a fixed code (12+ characters) and no email, for App Store review. Set both or neither; remove them after approval |
 | `MIGRATE_ON_STARTUP` | `true` | Apply database migrations at start |
 | `CONNECTOR_ENCRYPTION_KEY`, `SLACK_*`, `GITHUB_*` | | Slack and GitHub connectors; see [Connectors](connectors.md#setting-up-the-connectors-self-hosting) |
 

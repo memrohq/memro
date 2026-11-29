@@ -17,21 +17,3 @@ func TestConnectorCallbackDefault(t *testing.T) {
 		t.Fatalf("callback base %q", got)
 	}
 }
-
-func TestReviewLoginNeedsBothSettingsAndALongCode(t *testing.T) {
-	for _, c := range []struct {
-		email, code string
-		ok          bool
-	}{
-		{"", "", true},
-		{"appreview@memro.co", "k7Q2-vX9p-Lm4R", true},
-		{"appreview@memro.co", "", false},
-		{"", "k7Q2-vX9p-Lm4R", false},
-		{"appreview@memro.co", "123456", false},
-	} {
-		err := Config{ReviewEmail: c.email, ReviewCode: c.code}.Validate()
-		if (err == nil) != c.ok {
-			t.Errorf("email %q code %q: err = %v", c.email, c.code, err)
-		}
-	}
-}

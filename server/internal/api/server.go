@@ -62,7 +62,8 @@ type Server struct {
 	push   *push.FCM // nil when no Firebase account is configured
 	stream *broker
 
-	lookupTXT func(ctx context.Context, name string) ([]string, error)
+	lookupTXT   func(ctx context.Context, name string) ([]string, error)
+	signInCodes extension.SignInCodes
 
 	suspMu sync.Mutex
 	susp   map[string]suspension // suspended accounts, see suspended()
@@ -84,6 +85,8 @@ type Deps struct {
 	Usage  extension.UsageMeter
 	Quota  extension.QuotaPolicy
 	Routes map[string]http.Handler // extra unauthenticated routes, e.g. billing webhooks
+	// SignInCodes gives chosen accounts a fixed sign-in code instead of an emailed one.
+	SignInCodes extension.SignInCodes
 
 	// Connectors syncs Slack and GitHub into memory. When nil, NewServer
 	// builds one from Config whose background jobs are not started.
@@ -129,7 +132,7 @@ func NewServer(d Deps) *Server {
 		connectors: conns,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
-		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT,
+		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),

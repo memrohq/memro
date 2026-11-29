@@ -38,10 +38,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "A valid email is required")
 		return
 	}
-	// The App Store review account signs in with its fixed code, and nothing is emailed.
-	review := s.cfg.ReviewEmail != "" && email == s.cfg.ReviewEmail
+	// An account an extension gives a fixed code signs in with it, and nothing is emailed.
+	var fixed string
+	if s.signInCodes != nil {
+		if c, ok := s.signInCodes.FixedCode(email); ok && c != "" {
+			fixed = c
+		}
+	}
 	devLog := s.cfg.DevLogOTP
-	if !s.email.Configured() && !devLog && !review {
+	if !s.email.Configured() && !devLog && fixed == "" {
 		httpError(w, http.StatusServiceUnavailable, "Email login is not configured on this server")
 		return
 	}
@@ -50,8 +55,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to generate code")
 		return
 	}
-	if review {
-		code = s.cfg.ReviewCode
+	if fixed != "" {
+		code = fixed
 	}
 	if !s.otpLimiter.Allow(email) {
 		httpError(w, http.StatusTooManyRequests, "Too many sign-in codes requested. Try again later.")
@@ -68,8 +73,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
-	if review {
-		slog.Info("review account sign-in requested", "email", email)
+	if fixed != "" {
+		slog.Info("fixed-code sign-in requested", "email", email)
 		writeJSON(w, http.StatusOK, authMessage{true, "OTP sent to email"})
 		return
 	}

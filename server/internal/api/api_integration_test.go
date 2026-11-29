@@ -640,10 +640,14 @@ func TestDevLogOTPSignIn(t *testing.T) {
 	}
 }
 
-func TestReviewAccountSignsInWithItsFixedCode(t *testing.T) {
+type fixedCodes map[string]string
+
+func (f fixedCodes) FixedCode(email string) (string, bool) { c, ok := f[email]; return c, ok }
+
+func TestAnExtensionsFixedSignInCode(t *testing.T) {
 	const email, fixed = "appreview@memro.co", "k7Q2-vX9p-Lm4R"
-	// No email is configured: the review account still gets in, nobody else does.
-	e := setup(t, func(d *api.Deps) { d.Config.ReviewEmail, d.Config.ReviewCode = email, fixed })
+	// No email is configured: the account with a fixed code still gets in, nobody else does.
+	e := setup(t, func(d *api.Deps) { d.SignInCodes = fixedCodes{email: fixed} })
 	code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "someone@example.com"}), nil)
 	e.must(503, code, body, "an ordinary email without email configured")
 
