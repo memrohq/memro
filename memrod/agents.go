@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -34,6 +35,7 @@ type driverArgs struct {
 	here      bool
 	ask       func(what string) answer // blocks until the user answers
 	question  func(text string) string // blocks until the user replies; "" ends the run
+	idle      func() string            // nil unless --listen: blocks until the next message; "" ends the run
 	out       func(text string, quiet bool)
 }
 
@@ -54,7 +56,7 @@ func start(ctx context.Context, cwd, bin string, args []string) (*proc, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
 	cmd.Stderr = os.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.Cancel = func() error { return interrupt(cmd.Process) }
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -74,6 +76,16 @@ func (p *proc) send(v any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, _ = p.stdin.Write(append(b, '\n'))
+}
+
+// interrupt asks the agent to stop. Windows has no interrupt signal for
+// another process, so there it is killed (Ctrl-C in the console still reaches
+// it first and lets it end its session cleanly).
+func interrupt(p *os.Process) error {
+	if runtime.GOOS == "windows" {
+		return p.Kill()
+	}
+	return p.Signal(os.Interrupt)
 }
 
 // done closes stdin, which tells the CLI to finish and exit on its own.
@@ -179,12 +191,16 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 		case "result":
 			text := lastText
 			lastText = ""
+			next := func() string { return a.question(text) }
 			if !asksUser(text) {
-				p.done() // Claude Code then exits by itself, running its SessionEnd hooks
-				return
+				if a.idle == nil {
+					p.done() // Claude Code then exits by itself, running its SessionEnd hooks
+					return
+				}
+				next = a.idle
 			}
 			go func() {
-				if reply := a.question(text); reply != "" {
+				if reply := next(); reply != "" {
 					p.send(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": reply}})
 				} else {
 					p.done()
@@ -196,7 +212,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 	return &agentRun{
 		session: "claude-code:" + id[:8],
 		wait:    p.wait,
-		stop:    func() { _ = p.cmd.Process.Signal(os.Interrupt) },
+		stop:    func() { _ = interrupt(p.cmd.Process) },
 	}, nil
 }
 
@@ -280,12 +296,16 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		case "turn/completed":
 			text := lastText
 			lastText = ""
+			next := func() string { return a.question(text) }
 			if !asksUser(text) {
-				finish()
-				return
+				if a.idle == nil {
+					finish()
+					return
+				}
+				next = a.idle
 			}
 			go func() {
-				reply := a.question(text)
+				reply := next()
 				mu.Lock()
 				id := thread
 				mu.Unlock()
@@ -340,7 +360,7 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		_, err = rpc("turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": a.task}}})
 		return id, err
 	}()
-	stop := func() { p.done(); _ = p.cmd.Process.Signal(os.Interrupt) }
+	stop := func() { p.done(); _ = interrupt(p.cmd.Process) }
 	if err != nil {
 		stop()
 		<-exited

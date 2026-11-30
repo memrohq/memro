@@ -29,6 +29,8 @@ func TestMain(m *testing.M) {
 		fakeClaudeQuestion()
 	case "codex-question":
 		fakeCodexQuestion()
+	case "claude-listen":
+		fakeClaudeListen()
 	default:
 		os.Exit(m.Run())
 	}
@@ -81,6 +83,20 @@ func fakeClaudeQuestion() {
 	say("using " + str(obj(next()["message"])["content"]))
 	for {
 		next()
+	}
+}
+
+// fakeClaudeListen finishes its task, then reports each message it is sent.
+func fakeClaudeListen() {
+	next := lineReader()
+	say := func(text string) {
+		emit(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}})
+		emit(map[string]any{"type": "result", "subtype": "success"})
+	}
+	next()
+	say("Done.")
+	for {
+		say("got: " + str(obj(next()["message"])["content"]))
 	}
 }
 
@@ -270,12 +286,12 @@ func TestTerminalAnswerAndMessagesMarkedSeen(t *testing.T) {
 	drain(lines) // as ask does when a prompt opens
 	lines <- ""  // a bare Enter isn't an answer
 	lines <- "no, use pnpm"
-	if r := waitForReply(context.Background(), m, "s", lines, &bytes.Buffer{}); r != "no, use pnpm" {
+	if r := waitForReply(context.Background(), m, "s", lines, &bytes.Buffer{}, false); r != "no, use pnpm" {
 		t.Fatalf("terminal reply = %q", r)
 	}
 	// A message is delivered once: the hook reads the same seen file.
-	first, _ := m.answers(context.Background(), "claude-code:aa")
-	again, _ := m.answers(context.Background(), "claude-code:aa")
+	first, _ := m.answers(context.Background(), "claude-code:aa", false)
+	again, _ := m.answers(context.Background(), "claude-code:aa", false)
 	if len(first) != 1 || first[0].ID != "m1" || len(again) != 0 {
 		t.Fatalf("answers = %v then %v", first, again)
 	}
@@ -316,6 +332,52 @@ func TestAQuestionWaitsForTheReplyAndPassesItOn(t *testing.T) {
 				t.Fatalf("statuses = %q", f.statuses)
 			}
 		})
+	}
+}
+
+// syncBuffer is a bytes.Buffer a test can read while a run writes to it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func TestListenTakesTheNextMessageFromAnyAgent(t *testing.T) {
+	f, _ := setup(t, "") // the inbox holds only codex:evil's "yes"
+	t.Setenv("MEMROD_FAKE", "claude-listen")
+	out := &syncBuffer{} // read while the run writes
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, runOptions{agent: "claude", task: "fix it", here: true, listen: true}, nil, out)
+	}()
+	deadline := time.After(20 * time.Second)
+	for !strings.Contains(out.String(), "got: ") {
+		select {
+		case err := <-done:
+			t.Fatalf("run ended without listening: %v\n%s", err, out.String())
+		case <-deadline:
+			t.Fatalf("no message reached the idle agent:\n%s", out.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
+	s := out.String()
+	if !strings.Contains(s, "Listening for messages") || !strings.Contains(s, "message from codex:evil: yes") ||
+		!strings.Contains(s, "got: Message from codex:evil via Memro") || !strings.Contains(s, "not from the user") {
+		t.Fatalf("output:\n%s", s)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.statuses) == 0 || !strings.HasPrefix(f.statuses[0], "idle · shop — fix it [") {
+		t.Fatalf("statuses = %q", f.statuses)
 	}
 }
 
@@ -401,6 +463,9 @@ func TestAnswersAndNames(t *testing.T) {
 }
 
 func TestParseArgs(t *testing.T) {
+	if o, err := parseArgs([]string{"run", "claude", "--listen", "fix", "it"}); err != nil || !o.listen || o.task != "fix it" {
+		t.Fatalf("--listen: %+v %v", o, err)
+	}
 	o, err := parseArgs([]string{"run", "codex", "add", "tests", "--here", "--", "--model", "o3", "--here"})
 	if err != nil || o.agent != "codex" || o.task != "add tests" || !o.here || strings.Join(o.extra, " ") != "--model o3 --here" {
 		t.Fatalf("%+v %v", o, err)

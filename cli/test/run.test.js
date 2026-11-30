@@ -31,7 +31,8 @@ const github = ({ tag = "v0.1.9", body = "#!/bin/sh\necho memrod\n", sum } = {})
 test("each machine gets its release asset", () => {
   assert.equal(assetName("darwin", "arm64"), "memrod-darwin-arm64");
   assert.equal(assetName("linux", "x64"), "memrod-linux-amd64");
-  assert.equal(assetName("win32", "x64"), null);
+  assert.equal(assetName("win32", "x64"), "memrod-windows-amd64.exe");
+  assert.equal(assetName("freebsd", "x64"), null);
 });
 
 test("MEMROD_BIN wins over everything", async () => {
@@ -60,13 +61,13 @@ test("offline, the copy already downloaded is used", { skip: !asset }, async () 
   fs.rmSync(binDir, { recursive: true, force: true });
   await findMemrod({ env: {}, fetchImpl: github({ tag: "v0.1.9" }).fetchImpl });
   const offline = async () => { throw new Error("offline"); };
-  assert.equal(await findMemrod({ env: {}, fetchImpl: offline }), path.join(binDir, "memrod-v0.1.9"));
+  assert.equal(await findMemrod({ env: {}, fetchImpl: offline }), path.join(binDir, `memrod-v0.1.9${process.platform === "win32" ? ".exe" : ""}`));
   fs.rmSync(binDir, { recursive: true, force: true });
   await assert.rejects(findMemrod({ env: {}, fetchImpl: offline }), /go install github.com\/memrohq\/memro\/memrod@latest/);
 });
 
-test("run takes the agent, the task, --here and the agent's own flags after --", () => {
-  const o = parseArgs(["run", "codex", "add", "tests", "--here", "--", "--model", "o3", "--here"]);
-  assert.deepEqual([o.command, o.args, o.here, o.passthrough], ["run", ["codex", "add", "tests"], true, ["--model", "o3", "--here"]]);
+test("run takes the agent, the task, --here, --listen and the agent's own flags after --", () => {
+  const o = parseArgs(["run", "codex", "add", "tests", "--here", "--listen", "--", "--model", "o3", "--here"]);
+  assert.deepEqual([o.command, o.args, o.here, o.listen, o.passthrough], ["run", ["codex", "add", "tests"], true, true, ["--model", "o3", "--here"]]);
   assert.throws(() => parseArgs(["agents", "--here"]), /Unexpected argument/);
 });
