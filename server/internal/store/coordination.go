@@ -67,6 +67,8 @@ type ClaimResult struct {
 	Intent         string `json:"intent,omitempty"`
 	HandoffSummary string `json:"handoff_summary,omitempty"`
 	HandoffFrom    string `json:"handoff_from,omitempty"`
+	// Elsewhere is who holds it on other machines (advisory, ADR 0038).
+	Elsewhere []Presence `json:"elsewhere,omitempty"`
 }
 
 type CheckResult struct {
@@ -691,7 +693,12 @@ func (s *Store) PurgeCoordination(ctx context.Context, olderThan time.Duration) 
 	if err != nil {
 		return 0, err
 	}
-	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected(), nil
+	// A machine's presence is stale after 30 s; a day is plenty to keep it.
+	e, err := s.Pool.Exec(ctx, `DELETE FROM coordination_presence WHERE updated_at < NOW() - INTERVAL '1 day'`)
+	if err != nil {
+		return 0, err
+	}
+	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected(), nil
 }
 
 // RunCoordinationPurge purges old coordination rows every hour until ctx ends.

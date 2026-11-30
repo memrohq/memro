@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,6 +77,13 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	if result.Granted {
 		s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
 		s.changed(scopeKey)
+		// Machines with a local coordinator hold files the cloud only sees as
+		// presence: advisory, so the claim stands and the caller is told.
+		if !strings.HasPrefix(req.Resource, "agents/") {
+			if others, err := s.store.PresenceOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil && len(others) > 0 {
+				result.Elsewhere = others
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -263,6 +271,19 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"intent":     it.Intent,
 			"created_at": it.CreatedAt,
 			"expires_at": it.ExpiresAt,
+		}
+	}
+
+	// Every machine's local coordinator, from its last sync (ADR 0038).
+	if presence, err := s.store.FreshPresence(r.Context(), scopeKey, ""); err == nil {
+		for _, p := range presence {
+			if prefix != "" && p.Resource != prefix && !strings.HasPrefix(p.Resource, prefix+"/") {
+				continue
+			}
+			claims = append(claims, map[string]any{
+				"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent,
+				"session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
+			})
 		}
 	}
 

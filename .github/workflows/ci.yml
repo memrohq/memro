@@ -133,6 +133,8 @@ jobs:
       - name: Go SDK
         working-directory: sdk/go
         run: go test -race ./...
+      - name: Local-first coordination (two machines, the installed hook)
+        run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: API log on failure
         if: failure()
         run: cat /tmp/api.log

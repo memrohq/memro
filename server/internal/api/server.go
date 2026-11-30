@@ -287,6 +287,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/events", s.coordinationEventsPost)
 	protected("GET /coordination/events", s.coordinationEventsList)
 	protected("GET /coordination/stream", s.coordinationStream)
+	protected("POST /coordination/sync", s.coordinationSync)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 

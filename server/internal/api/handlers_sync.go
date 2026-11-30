@@ -1,0 +1,91 @@
+package api
+
+import (
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/memrohq/memro/server/internal/store"
+)
+
+const (
+	maxSyncLeases = 5000
+	maxSyncEvents = 200
+)
+
+// POST /coordination/sync: a machine's local coordinator (ADR 0038) reports
+// everything it holds and its conflict events in one batch, every few seconds
+// instead of per edit, and gets back what other machines hold (advisory) and
+// messages for its agents.
+func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MachineID string                    `json:"machine_id"`
+		Changed   bool                      `json:"changed"`
+		Leases    []store.Presence          `json:"leases"`
+		Events    []store.CoordinationEvent `json:"events"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+		return
+	}
+	if req.MachineID == "" || len(req.MachineID) > 100 {
+		httpError(w, http.StatusBadRequest, "machine_id is required (at most 100 characters)")
+		return
+	}
+	if len(req.Leases) > maxSyncLeases || len(req.Events) > maxSyncEvents {
+		httpError(w, http.StatusBadRequest, "at most 5000 leases and 200 events per sync")
+		return
+	}
+	agent := agentFrom(r)
+	scopeKey := coordinationScope(agent)
+	ctx := r.Context()
+
+	for _, e := range req.Events {
+		if !eventOutcomes[e.Outcome] {
+			httpError(w, http.StatusBadRequest, "unknown outcome in events")
+			return
+		}
+	}
+	if err := s.store.ReplacePresence(ctx, scopeKey, req.MachineID, req.Leases); err != nil {
+		slog.Error("sync presence", "err", err)
+		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
+		return
+	}
+	if len(req.Events) > 0 {
+		if err := s.store.AddCoordinationEvents(ctx, scopeKey, agent.ID, req.Events); err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to record events")
+			return
+		}
+	}
+	for _, l := range req.Leases {
+		if strings.HasPrefix(l.Resource, "agents/") {
+			s.pushIfWaiting(scopeKey, l.Resource, l.Intent) // deduped in push_waits
+		}
+	}
+	if req.Changed || len(req.Events) > 0 {
+		s.changed(scopeKey)
+	}
+
+	presence, err := s.store.FreshPresence(ctx, scopeKey, req.MachineID)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to read other machines")
+		return
+	}
+	// Cloud leases (MCP tools, agents without a local coordinator) count as
+	// another machine too.
+	leases, intents, err := s.store.ActiveCoordination(ctx, scopeKey, "")
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to read the board")
+		return
+	}
+	for _, l := range leases {
+		presence = append(presence, store.Presence{Machine: "cloud", Session: l.HolderSession, Resource: l.Resource, Intent: l.Intent, Since: l.CreatedAt, UpdatedAt: l.HeartbeatAt})
+	}
+	inbox := []map[string]any{}
+	for _, it := range intents {
+		if strings.HasPrefix(it.Resource, "inbox/") {
+			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox})
+}
