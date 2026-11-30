@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/api"
@@ -230,4 +231,94 @@ func TestCoordinationSyncAcrossMachines(t *testing.T) {
 	}
 	code, b = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"leases": []any{}}), nil)
 	e.must(400, code, b, "sync without machine_id")
+}
+
+func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
+	e := setup(t)
+	a, other := newAgent(t), newAgent(t)
+	for _, x := range []agent{a, other} {
+		if err := e.st.CreateIdentity(context.Background(), x.id, nil, uuid.Nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line := j(map[string]any{"activity": []map[string]any{
+		{"session": "claude-code:aa", "kind": "step", "text": "Bash npm test"},
+		{"session": "claude-code:aa", "kind": "message", "text": "Tests pass. Should I open a PR?" + strings.Repeat("é", 1500)},
+	}})
+	code, b := e.do(&a, "v2", "GET", "/coordination/settings", nil, nil)
+	e.must(200, code, b, "settings")
+	if !strings.Contains(string(b), `"share_activity":false`) {
+		t.Fatalf("sharing must be off by default: %s", b)
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(403, code, b, "activity while sharing is off")
+
+	code, b = e.do(&a, "v2", "PUT", "/coordination/settings", j(map[string]any{"share_activity": true}), nil)
+	e.must(200, code, b, "turn sharing on")
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(204, code, b, "activity while sharing is on")
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", j(map[string]any{"activity": []map[string]any{{"kind": "transcript", "text": "x"}}}), nil)
+	e.must(400, code, b, "unknown kind")
+
+	list := func(who *agent) []store.Activity {
+		code, b := e.do(who, "v2", "GET", "/coordination/activity?session=claude-code:aa", nil, nil)
+		e.must(200, code, b, "list activity")
+		var res struct{ Activity []store.Activity }
+		_ = json.Unmarshal(b, &res)
+		return res.Activity
+	}
+	got := list(&a)
+	if len(got) != 2 || got[0].Text != "Bash npm test" || got[1].Kind != "message" || len(got[1].Text) > maxActivityTextForTest || !utf8.ValidString(got[1].Text) {
+		t.Fatalf("activity = %+v", got)
+	}
+	if len(list(&other)) != 0 {
+		t.Fatal("another account must not see this activity")
+	}
+
+	// Turning sharing off deletes what was shared, and refuses more.
+	code, b = e.do(&a, "v2", "PUT", "/coordination/settings", j(map[string]any{"share_activity": false}), nil)
+	e.must(200, code, b, "turn sharing off")
+	if len(list(&a)) != 0 {
+		t.Fatal("activity must be deleted when sharing is turned off")
+	}
+	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
+	e.must(403, code, b, "activity after sharing is off")
+}
+
+const maxActivityTextForTest = 2000
+
+// Only a message a signed-in person sent may answer a memro run agent's prompt
+// (memrod checks from_person), so an agent's key can't approve another agent.
+func TestMessagesSayWhetherAPersonSentThem(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("from-person"))
+	key := e.createKey(session)
+	send := func(auth map[string]string, text string) {
+		code, b := e.do(nil, "", "POST", "/coordination/intent", j(map[string]any{"resource": "inbox/claude-code:aa", "intent": text, "session_id": "user"}), auth)
+		e.must(200, code, b, "send "+text)
+	}
+	send(bearer(session), "yes from the phone")
+	send(bearer(key), "yes from an agent's key")
+	fromPerson := map[string]bool{}
+	code, b := e.do(nil, "", "GET", "/coordination/active", nil, bearer(session))
+	e.must(200, code, b, "board")
+	var res struct {
+		Intents []struct {
+			Intent     string `json:"intent"`
+			FromPerson bool   `json:"from_person"`
+		}
+	}
+	_ = json.Unmarshal(b, &res)
+	for _, it := range res.Intents {
+		fromPerson[it.Intent] = it.FromPerson
+	}
+	if !fromPerson["yes from the phone"] || fromPerson["yes from an agent's key"] || len(fromPerson) != 2 {
+		t.Fatalf("from_person = %v", fromPerson)
+	}
+	// The local coordinator gets the inbox through sync; it must carry the flag too.
+	code, b = e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"machine_id": "m1", "changed": true, "leases": []any{}}), bearer(key))
+	e.must(200, code, b, "sync")
+	if !strings.Contains(string(b), `"from_person":true`) || !strings.Contains(string(b), `"from_person":false`) {
+		t.Fatalf("sync inbox lacks from_person: %s", b)
+	}
 }

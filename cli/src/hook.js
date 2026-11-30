@@ -155,7 +155,9 @@ export function locate(file, cwd = process.cwd()) {
   const checkout = `${posix(top || dir)}@${os.hostname()}`;
   if (!top) return { resource: posix(abs), checkout };
   const remote = git(top, "remote", "get-url", "origin");
-  const repo = (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(top);
+  // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
+  const common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const repo = (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top);
   // Git gives the folder's place in the repo itself: comparing paths breaks on
   // /private/var vs /var (macOS) and short vs long names (Windows).
   const prefix = git(dir, "rev-parse", "--show-prefix");
@@ -552,8 +554,10 @@ export async function handle(input, cfg, tool = "claude-code") {
 
   if (STATES[event]) {
     const repo = repoOf(input.cwd);
-    // The task is the prompt's first line; later states keep showing it.
-    if (event === "UserPromptSubmit") writeTask(session, taskOf(input.prompt));
+    // The task is the prompt's first typed line; later states keep showing it.
+    // A prompt that is only a notice (a background task finishing) keeps the last task.
+    const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";
+    if (typed) writeTask(session, typed);
     const task = readTask(session);
     const label = `${STATES[event]} · ${repo}${task ? ` — ${task}` : ""}`;
     const status = call(cfg, "/coordination/claim", {

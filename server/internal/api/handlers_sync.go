@@ -84,7 +84,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	inbox := []map[string]any{}
 	for _, it := range intents {
 		if strings.HasPrefix(it.Resource, "inbox/") {
-			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt})
+			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox})

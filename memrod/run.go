@@ -1,0 +1,258 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// How often a waiting prompt checks Memro for the user's answer, and how often
+// the run renews its status (which the server keeps at most 2 h).
+var (
+	pollEvery   = 2 * time.Second
+	statusEvery = 10 * time.Minute
+)
+
+type runOptions struct {
+	agent, task string
+	here        bool
+	extra       []string // the agent's own flags
+}
+
+// run starts an agent on a task in its own worktree (or here) and answers its
+// permission prompts with the user's replies from Memro or this terminal
+// (ADR 0039). Memro has no agent loop of its own.
+func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer) error {
+	drive := drivers[o.agent]
+	if drive == nil || strings.TrimSpace(o.task) == "" {
+		return fmt.Errorf("usage: memrod run <claude|codex> \"<task>\" [--here] [-- <agent flags>]")
+	}
+	m, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	stdout = &lockedWriter{w: stdout} // prompts and the agent's output print from different goroutines
+	slug := slugOf(o.task)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if !o.here {
+		if cwd, err = worktree(cwd, slug); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Worktree: %s\n", cwd)
+	}
+
+	// One reader for the terminal, so an answer typed there reaches whichever prompt is open.
+	lines := make(chan string, 16) // buffered, so drain sees everything typed so far
+	if terminal != nil {
+		go func() {
+			sc := bufio.NewScanner(terminal)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+		}()
+	}
+
+	var (
+		session string
+		ready   = make(chan struct{}) // session is known
+		asking  sync.Mutex            // one prompt at a time: one answer must not answer two
+		stateMu sync.Mutex
+		state   = "working" // what memrod last said, renewed while the run lives
+	)
+	setStatus := func(st, label string) {
+		stateMu.Lock()
+		state = st
+		stateMu.Unlock()
+		_ = m.setStatus(ctx, session, cwd, st, label)
+	}
+	// wait shows the agent as waiting for the user with label, and returns the
+	// first reply from Memro or the terminal ("" if the run was stopped).
+	wait := func(label, prompt string) string {
+		<-ready
+		asking.Lock()
+		defer asking.Unlock()
+		// The hook's own "waiting for you" status names the session's task, so
+		// the open prompt stands in as the task until it's answered.
+		was := cmp(readTask(session), taskOf(o.task))
+		writeTask(session, label)
+		setStatus("waiting for you", label)
+		drain(lines) // only what's typed after the question answers it
+		fmt.Fprintln(stdout, prompt)
+		reply := waitForReply(ctx, m, session, lines, stdout)
+		writeTask(session, was)
+		setStatus("working", was)
+		return reply
+	}
+	ask := func(what string) answer {
+		reply := wait("Approve: "+what, fmt.Sprintf("  %s\n  Allow? [y/n, or type an instruction]", what))
+		if reply == "" {
+			return answer{message: "The run was stopped."}
+		}
+		return parseAnswer(reply)
+	}
+	// An agent that ends its turn on a question waits for the user's reply,
+	// which goes back to it as its next message ("" ends the run).
+	question := func(text string) string {
+		return wait("Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:")
+	}
+	// What the agent does and says reaches the apps only if the account shares activity.
+	var act *activity
+	if m.sharesActivity(ctx) {
+		act = &activity{m: m}
+		fmt.Fprintln(stdout, "Sharing this agent's steps and messages with your Memro apps (turn it off in the apps' settings).")
+	}
+	out := func(text string, quiet bool) {
+		if act != nil {
+			kind := "message"
+			if quiet {
+				kind = "step"
+			}
+			act.add(kind, strings.TrimPrefix(text, "› "))
+		}
+		if quiet && isTerminal(stdout) {
+			text = "\x1b[2m" + text + "\x1b[0m"
+		}
+		fmt.Fprintln(stdout, text)
+	}
+
+	agent, err := drive(ctx, driverArgs{cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, out: out})
+	if err != nil {
+		return err
+	}
+	session = agent.session
+	fmt.Fprintf(stdout, "Session %s: answer its prompts here or in the Memro app on your phone\n", session)
+	close(ready) // prompts wait for this, so they print after the line above
+	go func() {
+		<-ctx.Done()
+		agent.stop()
+	}()
+	stopSharing := make(chan struct{})
+	// A status lasts at most 2 h on the server: renew it, so a long task or a
+	// prompt nobody answered yet stays on the board and in the apps.
+	every := statusEvery
+	go func() {
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				stateMu.Lock()
+				st := state
+				stateMu.Unlock()
+				_ = m.setStatus(ctx, session, cwd, st, cmp(readTask(session), taskOf(o.task)))
+			case <-stopSharing:
+				return
+			}
+		}
+	}()
+	if act != nil {
+		go func() {
+			tick := time.NewTicker(2 * time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-tick.C:
+					act.flush(ctx, session)
+				case <-stopSharing:
+					return
+				}
+			}
+		}()
+	}
+
+	err = agent.wait()
+	close(stopSharing)
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if act != nil {
+		act.flush(cleanup, session) // the last lines
+	}
+	_ = m.clearStatus(cleanup, session)
+	if !o.here {
+		fmt.Fprintf(stdout, "\nDone. The work is on branch memro/%s in %s; from there, `npx memro-cli land` lands it.\n", slug, cwd)
+	}
+	return err
+}
+
+// waitForReply returns the first reply a person sends the session from the
+// Memro apps, or types in the terminal, or "" once the run is stopped.
+func waitForReply(ctx context.Context, m *memro, session string, lines <-chan string, stdout io.Writer) string {
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ""
+		case t := <-lines:
+			if t = strings.TrimSpace(t); t != "" { // a bare Enter isn't an answer
+				return t
+			}
+		case <-tick.C:
+			msgs, err := m.answers(ctx, session)
+			if err == nil && len(msgs) > 0 {
+				fmt.Fprintf(stdout, "  answered from %s: %s\n", msgs[0].From, msgs[0].Text)
+				return strings.TrimSpace(msgs[0].Text)
+			}
+		}
+	}
+}
+
+// drain drops terminal lines typed before a prompt opened.
+func drain(lines <-chan string) {
+	for {
+		select {
+		case <-lines:
+		default:
+			return
+		}
+	}
+}
+
+// worktree makes a new worktree for the task off the current branch, outside
+// the repo so it never shows up in its git status.
+func worktree(cwd, slug string) (string, error) {
+	root := git(cwd, "rev-parse", "--show-toplevel")
+	if root == "" {
+		return "", fmt.Errorf("%s isn't a git repo, so there's no branch to start the task's worktree from: cd into a repo, or add --here to run in this folder", cwd)
+	}
+	dir := memroDir("worktrees", filepath.Base(root)+"-"+slug)
+	cmd := exec.Command("git", "worktree", "add", "-q", "-b", "memro/"+slug, dir)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = root, os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git worktree add: %w", err)
+	}
+	return dir, nil
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func isTerminal(w io.Writer) bool {
+	if l, ok := w.(*lockedWriter); ok {
+		w = l.w
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}

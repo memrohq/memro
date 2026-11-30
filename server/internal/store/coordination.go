@@ -53,6 +53,8 @@ type Intent struct {
 	Intent    string    `json:"intent"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// FromPerson: sent by a person signed in (a session), not with an agent's key.
+	FromPerson bool `json:"from_person"`
 }
 
 type ClaimResult struct {
@@ -610,12 +612,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 	var intentRows pgx.Rows
 	if resourcePrefix != "" {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -628,7 +630,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	intents := []Intent{}
 	for intentRows.Next() {
 		var it Intent
-		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt); err != nil {
+		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson); err != nil {
 			return nil, nil, err
 		}
 		intents = append(intents, it)
@@ -641,7 +643,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 }
 
 // LogIntent records a soft, non-blocking intent.
-func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration) (*Intent, error) {
+func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool) (*Intent, error) {
 	sessionID = sessionOrDefault(sessionID)
 	resource = NormalizeResource(resource)
 	if resource == "" {
@@ -651,22 +653,23 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6)
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8)
 		RETURNING created_at, expires_at`,
-		id, scopeKey, resource, agentID, intent, ttl, sessionID).Scan(&createdAt, &expiresAt)
+		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson).Scan(&createdAt, &expiresAt)
 	if err != nil {
 		return nil, err
 	}
 	return &Intent{
-		ID:        id,
-		ScopeKey:  scopeKey,
-		Resource:  resource,
-		AgentID:   agentID,
-		Session:   sessionID,
-		Intent:    intent,
-		CreatedAt: createdAt,
-		ExpiresAt: expiresAt,
+		ID:         id,
+		ScopeKey:   scopeKey,
+		Resource:   resource,
+		AgentID:    agentID,
+		Session:    sessionID,
+		Intent:     intent,
+		CreatedAt:  createdAt,
+		ExpiresAt:  expiresAt,
+		FromPerson: fromPerson,
 	}, nil
 }
 
@@ -698,7 +701,11 @@ func (s *Store) PurgeCoordination(ctx context.Context, olderThan time.Duration) 
 	if err != nil {
 		return 0, err
 	}
-	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected(), nil
+	f, err := s.Pool.Exec(ctx, `DELETE FROM coordination_activity WHERE created_at < NOW() - $1::interval`, activityRetention)
+	if err != nil {
+		return 0, err
+	}
+	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected(), nil
 }
 
 // RunCoordinationPurge purges old coordination rows every hour until ctx ends.

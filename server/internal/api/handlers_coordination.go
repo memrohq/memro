@@ -264,13 +264,14 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 	intentList := make([]map[string]any, len(intents))
 	for i, it := range intents {
 		intentList[i] = map[string]any{
-			"id":         it.ID,
-			"agent":      it.AgentID,
-			"session_id": it.Session,
-			"resource":   it.Resource,
-			"intent":     it.Intent,
-			"created_at": it.CreatedAt,
-			"expires_at": it.ExpiresAt,
+			"id":          it.ID,
+			"agent":       it.AgentID,
+			"session_id":  it.Session,
+			"resource":    it.Resource,
+			"intent":      it.Intent,
+			"created_at":  it.CreatedAt,
+			"expires_at":  it.ExpiresAt,
+			"from_person": it.FromPerson,
 		}
 	}
 
@@ -314,7 +315,8 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
-	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl)
+	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
+	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session")
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to log intent: "+err.Error())
 		return

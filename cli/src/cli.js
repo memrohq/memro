@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
+import { run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
@@ -48,6 +49,11 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli run <claude|codex> "<task>"
+                             Start an agent on a task in a new git worktree; its
+                             permission prompts go to your phone and desktop, and
+                             you answer with yes, no or an instruction
+                             (--here: in this checkout; -- <flags>: the agent's own)
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you
@@ -71,13 +77,18 @@ Options
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null };
+  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--client" || a === "--clients") {
+    if (a === "--" && opts.command === "run") {
+      opts.passthrough = argv.slice(i + 1); // the agent's own flags
+      break;
+    } else if (a === "--here" && opts.command === "run") {
+      opts.here = true;
+    } else if (a === "--client" || a === "--clients") {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {
       opts.yes = true;
@@ -114,7 +125,7 @@ export function parseArgs(argv) {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (opts.command === "send" || opts.command === "rules" || opts.command === "local") {
+    } else if (["send", "rules", "local", "run"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -899,6 +910,7 @@ export async function main(argv) {
     case "rules": return rules(opts);
     case "land": return land(opts);
     case "local": return local(opts);
+    case "run": return run(opts, { dim: ui.c.dim });
     case null:
     case "help": console.log(HELP); return;
     default: throw new Error(`Unknown command "${opts.command}". Try \`npx memro-cli --help\`.`);

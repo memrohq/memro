@@ -52,6 +52,17 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(outside), P(outside));
 });
 
+test("without a remote, a worktree names the repo, not its own folder", () => {
+  const repo = path.join(TEST_DIR, "shop");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: repo });
+  const wt = path.join(TEST_DIR, "shop-fix-login-ab12");
+  execFileSync("git", ["worktree", "add", "-q", wt], { cwd: repo });
+  assert.equal(resourceFor("a.js", wt), "shop/a.js");
+  assert.equal(resourceFor("a.js", repo), "shop/a.js");
+});
+
 const edit = (file, extra = {}) => ({
   hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: TEST_DIR, tool_name: "Edit", tool_input: { file_path: file }, ...extra,
 });
@@ -328,6 +339,10 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   await handle(ev("Stop"), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^idle · .* — Add discount support/);
   assert.equal(taskOf("x".repeat(100)).length, 80);
+  // A prompt that is only a background-task notice keeps the task.
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^working · .* — Add discount support/);
 });
 
 test("a prompt is briefed on other agents in the same repo, with clashes flagged", () => {
