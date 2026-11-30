@@ -7,6 +7,9 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+- **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
+
 ### Fixed
 - **An agent's task no longer shows as `<task-notification>`** (`memro-cli`): a prompt that is only a notice from the tool (a background task finishing) keeps the task the user typed.
 - **`memro connect` no longer dead-ends on a separate project memory** (`memro-cli`): choosing "Separate for this project" without a key in hand cancelled the whole setup. It now says where to create a key (app.memro.co → API keys), and pressing Enter uses shared memory instead.

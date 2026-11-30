@@ -640,6 +640,41 @@ func TestDevLogOTPSignIn(t *testing.T) {
 	}
 }
 
+type fixedCodes map[string]string
+
+func (f fixedCodes) FixedCode(email string) (string, bool) { c, ok := f[email]; return c, ok }
+
+func TestAnExtensionsFixedSignInCode(t *testing.T) {
+	const email, fixed = "appreview@memro.co", "k7Q2-vX9p-Lm4R"
+	// No email is configured: the account with a fixed code still gets in, nobody else does.
+	e := setup(t, func(d *api.Deps) { d.SignInCodes = fixedCodes{email: fixed} })
+	code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "someone@example.com"}), nil)
+	e.must(503, code, body, "an ordinary email without email configured")
+
+	signIn := func() string {
+		code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "AppReview@memro.co "}), nil)
+		e.must(200, code, body, "review login")
+		code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": fixed}), nil)
+		e.must(200, code, body, "review verify")
+		var out struct{ Token string }
+		_ = json.Unmarshal(body, &out)
+		return out.Token
+	}
+	if signIn() == "" {
+		t.Fatal("no session token")
+	}
+	// The code works again on the next sign-in (the reviewer may come back) ...
+	if signIn() == "" {
+		t.Fatal("second sign-in")
+	}
+	// ... but each code is used once, and wrong codes count toward the limit as usual.
+	code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": fixed}), nil)
+	e.must(401, code, body, "the code was already used")
+	e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": email}), nil)
+	code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "000000"}), nil)
+	e.must(401, code, body, "wrong code")
+}
+
 // dashboardSession creates a user with an agent and a session token, as the
 // email login would.
 func (e *env) dashboardSession(email string) (agent, string) {

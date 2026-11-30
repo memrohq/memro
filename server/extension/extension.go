@@ -113,3 +113,13 @@ func (c PerAgentCap) AllowMemoryWrite(_ context.Context, _ uuid.UUID, _ string, 
 }
 
 func (c PerAgentCap) SoftLimit(context.Context, uuid.UUID, string) int { return c.Max }
+
+// SignInCodes lets a distribution give chosen accounts a fixed sign-in code
+// instead of an emailed one, e.g. a demo account for an app store's reviewers,
+// who can't receive the email. The code still goes through the usual checks:
+// expiry, the attempt limit, single use.
+type SignInCodes interface {
+	// FixedCode returns the account's code and true to skip the email, or false
+	// to email a random code as usual. email is lower-case and trimmed.
+	FixedCode(email string) (code string, ok bool)
+}
