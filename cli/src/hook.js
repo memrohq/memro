@@ -711,14 +711,17 @@ async function claimFile(cfg, file, cwd, session, tool) {
     if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
-    // Granted here, but another machine's agent has it too: advisory, since
-    // separate checkouts only meet at merge time.
+    // Granted here, but someone else has it too: another machine's coordinator,
+    // or an agent that edited it anyway in another checkout (advisory, since
+    // separate checkouts only meet at merge time).
     const other = r.elsewhere?.[0];
     if (other) {
-      log({ tool, session, resource, outcome: "warn", holder: other.holder_session });
+      const who = other.holder_session || other.session; // the local coordinator's name for it, or the server's
+      const where = whereOf(other.intent);
+      log({ tool, session, resource, outcome: "warn", holder: who });
       return {
-        warn: `Memro: ${other.holder_session} is also changing ${other.resource}${other.intent ? ` (${untagged(other.intent)})` : ""} on another machine` +
-          `${whereOf(other.intent) ? ` (${whereOf(other.intent)})` : ""}. Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.`,
+        warn: `Memro: ${who} is also changing ${other.resource}${other.intent ? ` (${untagged(other.intent)})` : ""} ${other.machine ? "on another machine" : "in another checkout"}` +
+          `${where ? ` (${where})` : ""}. Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.`,
       };
     }
     const note = r.handoff_summary;
@@ -734,6 +737,14 @@ async function claimFile(cfg, file, cwd, session, tool) {
   const doing = r.intent ? ` (${untagged(r.intent)})` : "";
   if (theirs && theirs !== checkout) {
     log({ tool, session, resource, outcome: "warn", holder });
+    // Leave a trace for the holder: its next edit of the file is told this
+    // agent is changing it too (the server adds intents to "elsewhere").
+    await call(cfg, "/coordination/intent", {
+      resource,
+      session_id: session,
+      intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
+      ttl_seconds: holdSeconds(),
+    }).catch(() => {});
     return {
       warn: `Memro: ${holder} is also changing ${what}${doing} in another checkout (${theirs}). ` +
         "Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.",

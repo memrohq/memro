@@ -124,6 +124,18 @@ test("a holder in another worktree only warns about a merge conflict", async () 
   const out = await handle(edit("/x/a.js"), cfg);
   assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
   assert.ok(out.hookSpecificOutput.additionalContext.includes(`also changing ${A} (Codex editing a.js) in another checkout (/other/worktree@laptop)`));
+  // It leaves an intent, so the holder hears about it too.
+  const intent = calls.find((c) => c.route === "/coordination/intent");
+  assert.equal(intent.body.resource, A);
+  assert.equal(intent.body.session_id, "claude-code:abcdef12");
+  assert.equal(whereOf(intent.body.intent), ROOT_CHECKOUT);
+});
+
+test("the holder is told when an agent in another checkout edits its file anyway", async () => {
+  serve(() => ({ granted: true, elsewhere: [{ session: "codex:win", resource: A, intent: "Codex editing a.js [/win/memro@pc]" }] }));
+  const out = await handle(edit("/x/a.js"), cfg);
+  assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
+  assert.ok(out.hookSpecificOutput.additionalContext.includes(`codex:win is also changing ${A} (Codex editing a.js) in another checkout (/win/memro@pc)`));
 });
 
 test("a claim from the shared Claude Code MCP session doesn't block", async () => {

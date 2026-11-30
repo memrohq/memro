@@ -322,3 +322,36 @@ func TestMessagesSayWhetherAPersonSentThem(t *testing.T) {
 		t.Fatalf("sync inbox lacks from_person: %s", b)
 	}
 }
+
+// An agent that edits a held file in another checkout leaves an intent; the
+// holder's next claim is told about it, the editor's own claims and inbox
+// messages are not.
+func TestCoordinationIntentOnAHeldFileReachesTheHolder(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(session string) map[string]any {
+		code, b := e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": "repo/a.js", "intent": "edit [/mac@m]", "session_id": session}), nil)
+		e.must(200, code, b, "claim as "+session)
+		var out map[string]any
+		_ = json.Unmarshal(b, &out)
+		return out
+	}
+	if got := claim("claude-code:mac"); got["granted"] != true || got["elsewhere"] != nil {
+		t.Fatalf("first claim: %v", got)
+	}
+	code, b := e.do(&a, "v2", "POST", "/coordination/intent", j(map[string]any{"resource": "repo/a.js", "intent": "Codex editing a.js [/win@pc]", "session_id": "codex:win"}), nil)
+	e.must(200, code, b, "intent from the other checkout")
+	code, b = e.do(&a, "v2", "POST", "/coordination/intent", j(map[string]any{"resource": "inbox/claude-code:mac", "intent": "hi", "session_id": "codex:win"}), nil)
+	e.must(200, code, b, "a message")
+	got := claim("claude-code:mac")
+	others, _ := got["elsewhere"].([]any)
+	if got["granted"] != true || len(others) != 1 {
+		t.Fatalf("the holder should hear of codex:win only: %v", got)
+	}
+	if o := others[0].(map[string]any); o["session"] != "codex:win" || o["resource"] != "repo/a.js" || !strings.Contains(o["intent"].(string), "/win@pc") {
+		t.Fatalf("elsewhere = %v", o)
+	}
+}

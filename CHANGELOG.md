@@ -8,6 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Added
+- **Both editors of a file hear about each other** (`memro-cli` hooks, `server`): when an agent in another clone or worktree edits a file someone holds, it gets a merge-conflict warning as before, and the holder's next edit of that file now gets one too, naming who and where. Before, only the second editor knew. A granted claim lists other sessions' live intents on the file in `elsewhere`, next to other machines' presence.
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed
