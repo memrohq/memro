@@ -8,9 +8,14 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Added
+- **`memro release <file>`** (`memro-cli`): frees a file a closed or crashed window left held, instead of waiting for its claim to expire. `memro agents` points to it when a window without a status still holds files. It's for people; agents told a file is taken are still told to ask.
+- **A note when the checkout is behind** (`memro-cli` hooks): at the first prompt of a session, a checkout 10 or more commits behind its upstream (as of the last fetch) tells the agent to tell you before building on it, and not to pull without asking.
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed
+- **Shell commands no longer claim pieces of code as files** (`memro-cli` hooks): a `>` inside quotes (`python -c 'a > b'`, `awk '$1 > 3'`, `--jq '{…}'`) isn't a write, `< file` and `2> file` don't make their words into files for `tee` and `rm`, and after `cd` relative paths land in that folder (or are skipped when the folder is a variable). Before, an agent could hold names like `memro/{` or `memro/2>`, and every such name fetched unrelated memories.
+- **No memories for files outside a repo** (`memro-cli` hooks): editing a scratch file no longer searches Memro for its temp path.
+- **Briefings flag only real file names** (`memro-cli` hooks): a held file counts as mentioned only when the prompt names it as a whole word and it looks like a file (`a.js`), so "f" or "=" in a prompt no longer warns about a clash. The note also says that a held file waits only in the same checkout; in another clone or worktree the edit goes ahead with a warning.
 - **An agent's task no longer shows as `<task-notification>`** (`memro-cli`): a prompt that is only a notice from the tool (a background task finishing) keeps the task the user typed.
 - **`memro connect` no longer dead-ends on a separate project memory** (`memro-cli`): choosing "Separate for this project" without a key in hand cancelled the whole setup. It now says where to create a key (app.memro.co → API keys), and pressing Enter uses shared memory instead.
 
