@@ -155,6 +155,7 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	}
 	ttl = clampTTL(ttl)
 	sessionID = sessionOrDefault(sessionID)
+	folders := containingFolders(resource)
 
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -162,32 +163,42 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	}
 	defer tx.Rollback(ctx)
 
-	// Overlapping claims (a folder and a file in it) go one at a time, so they
-	// can't both pass the overlap check below; claims side by side run in
-	// parallel. A claim locks each folder above it shared and its own path
-	// exclusively, last, so a waiting claim never holds an exclusive lock.
-	for _, folder := range containingFolders(resource) {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, folder); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource); err != nil {
-		return nil, err
-	}
-
-	// 1. Atomically mark expired leases released (status 'expired') in this scope & resource
-	tag, err := tx.Exec(ctx, `UPDATE coordination_leases 
+	// The locks and every read a claim needs go in one round trip (pgx
+	// pipelines a batch; Postgres runs it in order). Overlapping claims (a
+	// folder and a file in it) go one at a time, so they can't both pass the
+	// overlap check; claims side by side run in parallel. A claim locks each
+	// folder above it shared and its own path exclusively, last, so a waiting
+	// claim never holds an exclusive lock.
+	b := &pgx.Batch{}
+	b.Queue(`SELECT count(pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || f, 0))) FROM unnest($2::text[]) AS f`, scopeKey, folders)
+	b.Queue(`SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource)
+	// Leases on this resource that ran out are marked released ('expired').
+	b.Queue(`UPDATE coordination_leases
 		SET released_at = NOW(), release_status = 'expired'
-		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at <= NOW()`,
-		scopeKey, resource)
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() > 0 {
-		metrics.CoordinationExpirations.Add(float64(tag.RowsAffected()))
-	}
+		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at <= NOW()`, scopeKey, resource)
+	b.Queue(`SELECT id, holder_agent_id, holder_session, intent, expires_at
+		FROM coordination_leases
+		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL
+		FOR UPDATE`, scopeKey, resource)
+	// A folder containing this resource, or a path inside it, held by someone
+	// else (the resource itself is the read above). Two plain index lookups,
+	// not overlapsSQL's three-way OR, which cost 5 ms a claim under load.
+	b.Queue(`SELECT holder_agent_id, holder_session, intent, expires_at, resource FROM (
+			(SELECT * FROM coordination_leases
+				WHERE scope_key = $1 AND released_at IS NULL AND resource = ANY($5::text[]))
+			UNION ALL
+			(SELECT * FROM coordination_leases
+				WHERE scope_key = $1 AND released_at IS NULL AND position('://' in $2) = 0
+					AND resource COLLATE "C" >= $2 || '/' AND resource COLLATE "C" < $2 || '0'
+					AND position('://' in resource) = 0)
+		) o
+		WHERE expires_at > NOW() AND NOT (holder_agent_id = $3 AND holder_session = $4)
+		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID, folders)
+	b.Queue(`SELECT handoff_summary, holder_agent_id, handoff_to
+		FROM coordination_leases
+		WHERE scope_key = $1 AND resource = $2 AND release_status = 'handoff'
+		ORDER BY released_at DESC LIMIT 1`, scopeKey, resource)
 
-	// 2. Check for active lease
 	var existing struct {
 		id            uuid.UUID
 		holderAgentID string
@@ -195,36 +206,64 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		intent        string
 		expiresAt     time.Time
 	}
-	err = tx.QueryRow(ctx, `SELECT id, holder_agent_id, holder_session, intent, expires_at 
-		FROM coordination_leases 
-		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL 
-		FOR UPDATE`, scopeKey, resource).Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt)
+	var ov struct {
+		holder, session, intent, resource string
+		expiresAt                         time.Time
+	}
+	var prevHandoffSummary, prevHolder, prevHandoffTo *string
+	br := tx.SendBatch(ctx, b)
+	var errExisting, errOverlap, errHandoff error
+	for step, run := range []func() error{
+		func() error { _, err := br.Exec(); return err },
+		func() error { _, err := br.Exec(); return err },
+		func() error {
+			tag, err := br.Exec()
+			if err == nil && tag.RowsAffected() > 0 {
+				metrics.CoordinationExpirations.Add(float64(tag.RowsAffected()))
+			}
+			return err
+		},
+		func() error {
+			errExisting = br.QueryRow().Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt)
+			return nil
+		},
+		func() error {
+			errOverlap = br.QueryRow().Scan(&ov.holder, &ov.session, &ov.intent, &ov.expiresAt, &ov.resource)
+			return nil
+		},
+		func() error {
+			errHandoff = br.QueryRow().Scan(&prevHandoffSummary, &prevHolder, &prevHandoffTo)
+			return nil
+		},
+	} {
+		if err := run(); err != nil {
+			br.Close()
+			return nil, fmt.Errorf("claim step %d: %w", step, err)
+		}
+	}
+	if err := br.Close(); err != nil {
+		return nil, err
+	}
 
-	if err == nil {
+	if errExisting == nil {
 		// Active lease exists
 		if existing.holderAgentID == agentID && existing.holderSession == sessionID {
 			// Re-claiming your own active lease extends it (idempotent). Another
 			// session of the same agent (say Cursor and Claude Code on one
 			// account) is a different holder and is denied below.
 			var newExpires time.Time
-			updateSQL := `UPDATE coordination_leases 
+			if err := tx.QueryRow(ctx, `UPDATE coordination_leases
 				SET expires_at = NOW() + $2, heartbeat_at = NOW(),
 					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END
-				WHERE id = $1 RETURNING expires_at`
-			if err := tx.QueryRow(ctx, updateSQL, existing.id, ttl, intent).Scan(&newExpires); err != nil {
+				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent).Scan(&newExpires); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
 			metrics.CoordinationClaims.WithLabelValues("granted").Inc()
-			return &ClaimResult{
-				Granted:   true,
-				LeaseID:   &existing.id,
-				ExpiresAt: &newExpires,
-			}, nil
+			return &ClaimResult{Granted: true, LeaseID: &existing.id, ExpiresAt: &newExpires}, nil
 		}
-
 		// Held by another agent
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
@@ -237,23 +276,11 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			Intent:        existing.intent,
 			ExpiresAt:     &existing.expiresAt,
 		}, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errExisting, pgx.ErrNoRows) {
+		return nil, errExisting
 	}
 
-	// 2b. A folder containing this resource, or a path inside it, held by
-	// someone else blocks the claim too.
-	var ov struct {
-		holder, session, intent, resource string
-		expiresAt                         time.Time
-	}
-	err = tx.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent, expires_at, resource
-		FROM coordination_leases
-		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
-			AND NOT (holder_agent_id = $3 AND holder_session = $4)
-		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID, containingFolders(resource)).
-		Scan(&ov.holder, &ov.session, &ov.intent, &ov.expiresAt, &ov.resource)
-	if err == nil {
+	if errOverlap == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
 		}
@@ -266,26 +293,21 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			Intent:         ov.intent,
 			ExpiresAt:      &ov.expiresAt,
 		}, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errOverlap, pgx.ErrNoRows) {
+		return nil, errOverlap
 	}
 
-	// 3. No active lease: check if there was a previous handoff for this resource
+	// No active lease: pass on the last handoff note for this resource.
 	var handoffSummary, handoffFrom string
-	var prevHandoffSummary, prevHolder, prevHandoffTo *string
-	err = tx.QueryRow(ctx, `SELECT handoff_summary, holder_agent_id, handoff_to 
-		FROM coordination_leases 
-		WHERE scope_key = $1 AND resource = $2 AND release_status = 'handoff' 
-		ORDER BY released_at DESC LIMIT 1`, scopeKey, resource).Scan(&prevHandoffSummary, &prevHolder, &prevHandoffTo)
-	if err == nil {
+	if errHandoff == nil {
 		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID) {
 			handoffSummary = *prevHandoffSummary
 			if prevHolder != nil {
 				handoffFrom = *prevHolder
 			}
 		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errHandoff, pgx.ErrNoRows) {
+		return nil, errHandoff
 	}
 
 	// 4. Insert new lease
