@@ -618,7 +618,12 @@ export async function handle(input, cfg, tool = "claude-code") {
     return null;
   }
 
-  if (STATES[event]) {
+  // Claude Code also notifies when an idle agent has sat a minute at its prompt
+  // ("waiting for your input") and after a sign-in; neither changes its state, and
+  // reading them as "waiting for you" kept idle agents from being woken.
+  const notice = event === "Notification" &&
+    (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
+  if (STATES[event] && !notice) {
     const repo = repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.

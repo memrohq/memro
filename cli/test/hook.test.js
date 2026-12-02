@@ -187,6 +187,15 @@ test("a stop with no messages releases this window's files but keeps its status"
   assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
 });
 
+test("an idle agent's one-minute 'waiting for your input' notice leaves it idle; a permission prompt doesn't", async () => {
+  serve(inbox([]));
+  await handle(ev("Notification", { notification_type: "idle_prompt", message: "Claude is waiting for your input" }), cfg);
+  await handle(ev("Notification", { message: "Claude is waiting for your input" }), cfg); // older Claude Code: no type
+  assert.equal(calls.filter((c) => c.route === "/coordination/claim").length, 0);
+  await handle(ev("Notification", { notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" }), cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^waiting for you/);
+});
+
 test("inside T3 Code the status records the thread, apart from the checkout", async () => {
   process.env.T3CODE_THREAD_ID = "mcp:0824fdba";
   try {
