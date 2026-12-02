@@ -13,7 +13,7 @@ process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
 process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
-const { CLIENTS, MCP_REMOTE_VERSION, findClient, stripCodexServer, withSession } = await import("../src/clients.js");
+const { CLIENTS, MCP_REMOTE_VERSION, MEMORY_TOOLS, allowMemoryTools, findClient, hookSettingsFile, installHooks, removeHooks, removeMemoryTools, stripCodexServer, withSession } = await import("../src/clients.js");
 const conn = { mcpUrl: "https://mcp.memro.co/mcp", apiKey: "memro_sk_test" };
 
 beforeEach(() => {
@@ -142,4 +142,121 @@ test("each tool's MCP URL carries its own coordination session", () => {
   findClient("antigravity").add({ ...conn, mcpUrl: withSession(conn.mcpUrl, "antigravity") });
   const cfg = JSON.parse(fs.readFileSync(findClient("antigravity").file(), "utf8"));
   assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity");
+});
+
+// --- Pre-approved memory tools (Claude Code permissions.allow) -------------------
+
+const settings = (scope = "user", cwd = HOME) => hookSettingsFile(scope, cwd, "claude-code");
+const writeSettings = (obj, file = settings()) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof obj === "string" ? obj : JSON.stringify(obj, null, 2));
+};
+const readSettings = (file = settings()) => JSON.parse(fs.readFileSync(file, "utf8"));
+
+test("memory tools: with no settings file, both are allowed and nothing else is written", () => {
+  assert.deepEqual(MEMORY_TOOLS, ["mcp__memro__remember", "mcp__memro__recall"]);
+  assert.deepEqual(allowMemoryTools(), MEMORY_TOOLS);
+  assert.deepEqual(readSettings(), { permissions: { allow: MEMORY_TOOLS } });
+});
+
+test("memory tools: the user's settings, rules and hooks stay as they were, in order", () => {
+  const before = {
+    model: "opus",
+    permissions: { allow: ["Bash(npm test:*)", "Read"], deny: ["Bash(rm -rf:*)"], defaultMode: "acceptEdits" },
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "say done" }] }] },
+  };
+  writeSettings(before);
+  allowMemoryTools();
+  const after = readSettings();
+  assert.deepEqual(after.permissions.allow, ["Bash(npm test:*)", "Read", ...MEMORY_TOOLS]);
+  assert.deepEqual({ ...after, permissions: { ...after.permissions, allow: before.permissions.allow } }, before);
+});
+
+test("memory tools: running connect again adds nothing and leaves the file alone", () => {
+  allowMemoryTools();
+  const text = fs.readFileSync(settings(), "utf8");
+  const mtime = fs.statSync(settings()).mtimeMs;
+  assert.deepEqual(allowMemoryTools(), []);
+  assert.equal(fs.readFileSync(settings(), "utf8"), text);
+  assert.equal(fs.statSync(settings()).mtimeMs, mtime);
+});
+
+test("memory tools: a tool the user denies or wants to be asked about is left as they set it", () => {
+  writeSettings({ permissions: { deny: ["mcp__memro__remember"], ask: ["mcp__memro__recall"] } });
+  assert.deepEqual(allowMemoryTools(), []);
+  assert.deepEqual(readSettings(), { permissions: { deny: ["mcp__memro__remember"], ask: ["mcp__memro__recall"] } });
+
+  writeSettings({ permissions: { deny: ["mcp__memro__remember"] } });
+  assert.deepEqual(allowMemoryTools(), ["mcp__memro__recall"]);
+  assert.deepEqual(readSettings().permissions, { deny: ["mcp__memro__remember"], allow: ["mcp__memro__recall"] });
+});
+
+test("memory tools: a rule for the whole Memro server already covers them", () => {
+  for (const rules of [{ allow: ["mcp__memro"] }, { allow: ["mcp__memro__*"] }, { deny: ["mcp__memro"] }]) {
+    writeSettings({ permissions: rules });
+    assert.deepEqual(allowMemoryTools(), [], JSON.stringify(rules));
+    assert.deepEqual(readSettings(), { permissions: rules });
+  }
+});
+
+test("memory tools: another server's tools of the same name don't count", () => {
+  writeSettings({ permissions: { allow: ["mcp__other__remember", "mcp__memro_old__recall"] } });
+  assert.deepEqual(allowMemoryTools(), MEMORY_TOOLS);
+});
+
+test("memory tools: a permissions block in an unexpected shape is not touched", () => {
+  for (const permissions of [["mcp__memro__remember"], "allow all", { allow: "mcp__memro__remember" }, { deny: { x: 1 } }]) {
+    writeSettings({ permissions });
+    assert.deepEqual(allowMemoryTools(), [], JSON.stringify(permissions));
+    assert.deepEqual(readSettings(), { permissions });
+    assert.equal(removeMemoryTools(), false, JSON.stringify(permissions));
+  }
+});
+
+test("memory tools: settings with comments are refused, not rewritten", () => {
+  const jsonc = '{\n  // mine\n  "model": "opus"\n}\n';
+  writeSettings(jsonc);
+  assert.throws(() => allowMemoryTools(), /not plain JSON/);
+  assert.equal(fs.readFileSync(settings(), "utf8"), jsonc);
+});
+
+test("memory tools: project scope uses the project's local settings, not the user's", () => {
+  const project = path.join(HOME, "work", "shop");
+  fs.mkdirSync(project, { recursive: true });
+  allowMemoryTools({ scope: "project", cwd: project });
+  assert.equal(settings("project", project), path.join(project, ".claude", "settings.local.json"));
+  assert.deepEqual(readSettings(settings("project", project)).permissions.allow, MEMORY_TOOLS);
+  assert.equal(fs.existsSync(settings()), false);
+});
+
+test("memory tools: disconnect removes only Memro's entries, and connect + disconnect leaves the file as it was", () => {
+  const before = { model: "opus", permissions: { allow: ["Read"], deny: ["Bash(rm -rf:*)"] } };
+  writeSettings(before);
+  allowMemoryTools();
+  assert.equal(removeMemoryTools(), true);
+  assert.deepEqual(readSettings(), before);
+  assert.equal(removeMemoryTools(), false);
+
+  // Settings that had no permissions block get none back.
+  writeSettings({ model: "opus" });
+  allowMemoryTools();
+  removeMemoryTools();
+  assert.deepEqual(readSettings(), { model: "opus" });
+  // Nothing to remove when there is no settings file at all.
+  fs.rmSync(settings());
+  assert.equal(removeMemoryTools(), false);
+  assert.equal(fs.existsSync(settings()), false);
+});
+
+test("memory tools and edit hooks share the file without undoing each other", () => {
+  installHooks();
+  allowMemoryTools();
+  const both = readSettings();
+  assert.ok(both.hooks.PreToolUse.length && both.permissions.allow.length);
+  assert.equal(removeHooks(), true);
+  assert.deepEqual(readSettings().permissions.allow, MEMORY_TOOLS, "removing hooks kept the permissions");
+  installHooks();
+  assert.equal(removeMemoryTools(), true);
+  assert.ok(readSettings().hooks.PreToolUse.length, "removing permissions kept the hooks");
+  assert.equal(readSettings().permissions, undefined);
 });

@@ -439,6 +439,51 @@ export function removeHooks({ scope = "user", cwd = process.cwd(), tool = "claud
   return removed;
 }
 
+// Memro's memory tools, pre-approved in Claude Code. Claude Code asks before an
+// agent first uses any MCP tool, so a new user's first save stopped on a prompt:
+// answered "no", or never answered in a headless run, it was silently lost. Only
+// these two, which read and write the user's own memory; the coordination tools
+// are approved by the hook (hook.js MEMRO_COORDINATION).
+export const MEMORY_TOOLS = [`mcp__${SERVER_NAME}__remember`, `mcp__${SERVER_NAME}__recall`];
+
+/** A permission rule that already covers `tool`: the tool itself, or the whole server. */
+const coversTool = (rule, tool) => rule === tool || rule === `mcp__${SERVER_NAME}` || rule === `mcp__${SERVER_NAME}__*`;
+
+/** Add MEMORY_TOOLS to Claude Code's permissions.allow, next to its hooks
+ * (user or project-local settings). A tool the user already allows, asks for
+ * or denies is left as the user set it, and a permissions block that isn't the
+ * shape Claude Code documents is not touched. Returns the tools added. */
+export function allowMemoryTools({ scope = "user", cwd = process.cwd() } = {}) {
+  const target = hookSettingsFile(scope, cwd, "claude-code");
+  const cfg = readJSON(target);
+  const perms = cfg.permissions ?? {};
+  if (typeof perms !== "object" || Array.isArray(perms)) return [];
+  const lists = ["allow", "ask", "deny"].map((k) => perms[k] ?? []);
+  if (!lists.every(Array.isArray)) return [];
+  const added = MEMORY_TOOLS.filter((tool) => !lists.some((list) => list.some((rule) => coversTool(rule, tool))));
+  if (!added.length) return [];
+  cfg.permissions = { ...perms, allow: [...lists[0], ...added] };
+  writeJSON(target, cfg);
+  return added;
+}
+
+/** Take MEMORY_TOOLS out of Claude Code's permissions.allow; true if any were
+ * there. Other rules, and an emptied permissions block's other keys, stay. */
+export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) {
+  const target = hookSettingsFile(scope, cwd, "claude-code");
+  if (!fs.existsSync(target)) return false;
+  const cfg = readJSON(target);
+  const allow = cfg.permissions?.allow;
+  if (!Array.isArray(allow)) return false;
+  const keep = allow.filter((rule) => !MEMORY_TOOLS.includes(rule));
+  if (keep.length === allow.length) return false;
+  if (keep.length) cfg.permissions.allow = keep;
+  else delete cfg.permissions.allow;
+  if (!Object.keys(cfg.permissions).length) delete cfg.permissions;
+  writeJSON(target, cfg);
+  return true;
+}
+
 export const CLIENTS = [
   claudeCode,
   codex,

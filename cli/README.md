@@ -64,6 +64,13 @@ npx memro-cli connect --project
 
    Untick "Teach these tools…" in the list, or pass `--no-instructions`, to
    skip it. `disconnect` removes the note and leaves the rest of the file.
+
+   In Claude Code, `connect` also pre-approves Memro's `remember` and `recall`
+   tools (`permissions.allow` in `~/.claude/settings.json`, or the project's
+   `.claude/settings.local.json`), so the first save doesn't stop on a
+   permission prompt: unanswered, as in a headless run, it was lost. A tool you
+   already allow, deny or set to ask is left as you set it, and `disconnect`
+   removes only these two entries.
 4. **Claim each file before it is edited** (Claude Code, Codex, Cursor, Gemini
    CLI, OpenCode). A hook in `~/.claude/settings.json` (or
    `./.claude/settings.local.json` for a project), `~/.codex/hooks.json`,
