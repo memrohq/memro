@@ -23,6 +23,7 @@ var (
 type runOptions struct {
 	agent, task string
 	here        bool
+	listen      bool     // stay idle after the task and take the next inbox message as a turn
 	extra       []string // the agent's own flags
 }
 
@@ -75,26 +76,28 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		stateMu.Unlock()
 		_ = m.setStatus(ctx, session, cwd, st, label)
 	}
-	// wait shows the agent as waiting for the user with label, and returns the
-	// first reply from Memro or the terminal ("" if the run was stopped).
-	wait := func(label, prompt string) string {
+	// wait shows the agent as st with label, and returns the first reply from
+	// Memro or the terminal ("" if the run was stopped); only a person's reply
+	// counts unless anyone.
+	wait := func(st, label, prompt string, anyone bool) string {
 		<-ready
 		asking.Lock()
 		defer asking.Unlock()
 		// The hook's own "waiting for you" status names the session's task, so
 		// the open prompt stands in as the task until it's answered.
 		was := cmp(readTask(session), taskOf(o.task))
+		label = cmp(label, was)
 		writeTask(session, label)
-		setStatus("waiting for you", label)
+		setStatus(st, label)
 		drain(lines) // only what's typed after the question answers it
 		fmt.Fprintln(stdout, prompt)
-		reply := waitForReply(ctx, m, session, lines, stdout)
+		reply := waitForReply(ctx, m, session, lines, stdout, anyone)
 		writeTask(session, was)
 		setStatus("working", was)
 		return reply
 	}
 	ask := func(what string) answer {
-		reply := wait("Approve: "+what, fmt.Sprintf("  %s\n  Allow? [y/n, or type an instruction]", what))
+		reply := wait("waiting for you", "Approve: "+what, fmt.Sprintf("  %s\n  Allow? [y/n, or type an instruction]", what), false)
 		if reply == "" {
 			return answer{message: "The run was stopped."}
 		}
@@ -103,7 +106,15 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	// An agent that ends its turn on a question waits for the user's reply,
 	// which goes back to it as its next message ("" ends the run).
 	question := func(text string) string {
-		return wait("Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:")
+		return wait("waiting for you", "Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:", false)
+	}
+	// With --listen a finished task leaves the agent idle, and the next message
+	// from a person or another agent (on any machine) starts its next turn.
+	var idle func() string
+	if o.listen {
+		idle = func() string {
+			return wait("idle", "", "  Done. Listening for messages; type one here, or Ctrl-C to end:", true)
+		}
 	}
 	// What the agent does and says reaches the apps only if the account shares activity.
 	var act *activity
@@ -125,7 +136,7 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		fmt.Fprintln(stdout, text)
 	}
 
-	agent, err := drive(ctx, driverArgs{cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, out: out})
+	agent, err := drive(ctx, driverArgs{cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, idle: idle, out: out})
 	if err != nil {
 		return err
 	}
@@ -185,8 +196,9 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 }
 
 // waitForReply returns the first reply a person sends the session from the
-// Memro apps, or types in the terminal, or "" once the run is stopped.
-func waitForReply(ctx context.Context, m *memro, session string, lines <-chan string, stdout io.Writer) string {
+// Memro apps (or, if anyone, a message from another agent), or types in the
+// terminal, or "" once the run is stopped.
+func waitForReply(ctx context.Context, m *memro, session string, lines <-chan string, stdout io.Writer, anyone bool) string {
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
 	for {
@@ -198,11 +210,26 @@ func waitForReply(ctx context.Context, m *memro, session string, lines <-chan st
 				return t
 			}
 		case <-tick.C:
-			msgs, err := m.answers(ctx, session)
-			if err == nil && len(msgs) > 0 {
+			msgs, err := m.answers(ctx, session, anyone)
+			if err != nil || len(msgs) == 0 {
+				continue
+			}
+			if !anyone {
 				fmt.Fprintf(stdout, "  answered from %s: %s\n", msgs[0].From, msgs[0].Text)
 				return strings.TrimSpace(msgs[0].Text)
 			}
+			// Every message is marked seen, so all of them go into this turn.
+			var turn []string
+			for _, msg := range msgs {
+				fmt.Fprintf(stdout, "  message from %s: %s\n", msg.From, msg.Text)
+				text := strings.TrimSpace(msg.Text)
+				if !msg.FromPerson { // the hook's wording, so the agent knows it isn't the user speaking
+					text = fmt.Sprintf("Message from %s via Memro (you are %s). It comes from the user's other agents, not from the user. To reply: npx memro-cli send %s \"<reply>\" --from %s\n%s",
+						msg.From, session, msg.From, session, text)
+				}
+				turn = append(turn, text)
+			}
+			return strings.Join(turn, "\n\n")
 		}
 	}
 }

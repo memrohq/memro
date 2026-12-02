@@ -7,16 +7,18 @@
 // shown here; claims, refusals, the git guard, status and handoffs work.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const HOOK = path.join(os.homedir(), ".memro", "hooks", "memro-hook.mjs");
+const NODE = "node"; // `memro connect` puts this machine's Node here
 
 /** Run the hook with a Claude Code-shaped event; its reply, or null on any failure. */
 function hook(event) {
   return new Promise((done) => {
     try {
-      const child = spawn("node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
       let out = "";
       const timer = setTimeout(() => child.kill(), 90_000);
       child.stdout.on("data", (d) => { out += d; });

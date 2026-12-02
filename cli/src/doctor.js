@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 
-import { SERVER_NAME } from "./clients.js";
+import { SERVER_NAME, checkHooks } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
 const SERVER_KEYS = ["mcpServers", "servers", "mcp"];
@@ -154,6 +154,10 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       if (res.ok) row.tools = res.tools;
       else row.problem = res.error;
     }
+    const hooks = scopes.map((scope) => checkHooks({ scope, cwd, tool: c.id }));
+    const broken = hooks.find((h) => h.problem);
+    if (broken && !row.problem) row.problem = `${broken.problem} · npx memro-cli connect --client ${c.id}`;
+    row.hookNote = hooks.find((h) => h.note)?.note;
     if (ignoredProject && !row.problem) row.problem = `uses the global config: ${CODEX_UNTRUSTED}`;
     // Tools read their global instructions and the project's together.
     const ruleFiles = [...new Set((inProject ? ["project", "user"] : ["user"]).map((s) => c.rules(s, cwd)).filter(Boolean))];
