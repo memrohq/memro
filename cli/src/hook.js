@@ -168,14 +168,14 @@ export function locate(file, cwd = process.cwd()) {
 const posix = (p) => p.split(path.sep).join("/");
 
 // shortcut: where a holder works travels at the end of its free-text intent as
-// "[<checkout>]", and its herdr pane or T3 Code thread as "[herdr …]" / "[t3 …]",
-// until leases get a metadata field.
+// "[<checkout>]", and its herdr pane, T3 Code thread or Orca terminal as
+// "[herdr …]" / "[t3 …]" / "[orca …]", until leases get a metadata field.
 const tagged = (text, ...tags) => text + tags.filter(Boolean).map((t) => ` [${t}]`).join("");
 const tagsOf = (intent = "") => [...(intent.match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
-const WORKSPACE = /^(herdr|t3) /; // tags naming where to wake an agent, not its checkout
+const WORKSPACE = /^(herdr|t3|orca) /; // tags naming where to wake an agent, not its checkout
 export const whereOf = (intent) => tagsOf(intent).find((t) => !WORKSPACE.test(t)) || "";
 export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herdr ")) || "";
-export const t3Of = (intent) => tagsOf(intent).find((t) => t.startsWith("t3 ")) || "";
+export const appOf = (intent) => tagsOf(intent).find((t) => /^(t3|orca) /.test(t)) || "";
 export const untagged = (intent = "") => intent.replace(/( \[[^\]]+\])+$/, "");
 
 /** This pane inside herdr, as "herdr <session> <pane>@<host>", or "". */
@@ -184,6 +184,9 @@ export const herdrPane = (env = process.env) =>
 
 /** This T3 Code thread, as "t3 <thread>@<host>", or "". T3 sets the id in its agents' environment. */
 export const t3Thread = (env = process.env) => (env.T3CODE_THREAD_ID ? `t3 ${env.T3CODE_THREAD_ID}@${os.hostname()}` : "");
+
+/** This Orca terminal, as "orca <handle>@<host>", or "". Orca exports the handle into its terminals. */
+export const orcaTerminal = (env = process.env) => (env.ORCA_TERMINAL_HANDLE ? `orca ${env.ORCA_TERMINAL_HANDLE}@${os.hostname()}` : "");
 
 /** The saved key and API: $MEMRO_API_KEY / $MEMRO_API_URL, else memro connect's credentials. */
 export function loadConfig(env = process.env) {
@@ -627,7 +630,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       resource: `agents/${session}`,
       session_id: session,
       // The checkout lets the git guard see agents with uncommitted work here.
-      intent: tagged(label, checkoutOf(input.cwd), herdrPane(), t3Thread()),
+      intent: tagged(label, checkoutOf(input.cwd), herdrPane(), t3Thread(), orcaTerminal()),
       ttl_seconds: STATUS_TTL,
     });
     // A stop that a message already restarted doesn't check again, so two

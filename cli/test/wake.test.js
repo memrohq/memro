@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
-const { wakeInHerdr, wakeInT3 } = await import("../src/cli.js");
+const { wakeInHerdr, wakeInApp } = await import("../src/cli.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
 const board = (to, reason) => {
@@ -77,21 +77,35 @@ test("an idle agent in a T3 Code thread on this machine gets the wake as its nex
   const calls = [];
   const run = (bin, args) => { calls.push([bin, ...args.slice(0, 3)]); return ""; };
   board("claude-code:bbb5f032", `idle · shop — x [/w@${os.hostname()}] [t3 mcp:0824@${os.hostname()}]`);
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), true);
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => false), false, "no T3 installed");
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => true), "T3 Code thread");
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => false), "", "no T3 installed");
   // `npx t3` installs T3 under ~/.t3 without putting it on PATH: the newest version is used.
   for (const v of ["0.1.9", "0.1.13"]) {
     fs.mkdirSync(path.join(os.homedir(), ".t3", "runtime", "versions", v), { recursive: true });
     fs.writeFileSync(path.join(os.homedir(), ".t3", "runtime", "versions", v, process.platform === "win32" ? "t3.exe" : "t3"), "");
   }
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => false), true);
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => false), "T3 Code thread");
   assert.deepEqual(calls.map((c) => c[0].includes("0.1.13") ? "installed" : c[0]), ["t3", "installed"]);
   // Working, on another machine, or not in T3: left to its inbox.
   board("claude-code:bbb5f032", `working · shop — x [/w@${os.hostname()}] [t3 mcp:0824@${os.hostname()}]`);
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => true), "");
   board("claude-code:bbb5f032", "idle · shop — x [/w@elsewhere] [t3 mcp:0824@elsewhere]");
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => true), "");
   board("claude-code:bbb5f032", `idle · shop — x [/w@${os.hostname()}]`);
-  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => true), "");
   assert.equal(calls.length, 2);
+});
+
+test("an idle agent in an Orca terminal on this machine is prompted through Orca's CLI", async () => {
+  const calls = [];
+  const run = (bin, args) => { calls.push([bin, ...args]); return ""; };
+  const cli = process.platform === "linux" ? "orca-ide" : "orca";
+  board("claude-code:ccc5f032", `idle · shop — x [/w@${os.hostname()}] [orca term_7@${os.hostname()}]`);
+  if (process.platform === "win32") return assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, () => true), "");
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, (b) => b === cli), "Orca terminal");
+  assert.deepEqual(calls[0].slice(0, 4), [cli, "terminal", "send", "--terminal"]);
+  assert.equal(calls[0][4], "term_7");
+  assert.deepEqual([calls[0][5], calls[0][7]], ["--text", "--enter"]);
+  board("claude-code:ccc5f032", `working · shop — x [/w@${os.hostname()}] [orca term_7@${os.hostname()}]`);
+  assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, () => true), "");
 });

@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, t3Of, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -193,7 +193,7 @@ test("inside T3 Code the status records the thread, apart from the checkout", as
     serve(inbox([]));
     await handle(ev("UserPromptSubmit"), cfg);
     const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
-    assert.equal(t3Of(intent), `t3 mcp:0824fdba@${os.hostname()}`);
+    assert.equal(appOf(intent), `t3 mcp:0824fdba@${os.hostname()}`);
     assert.equal(whereOf(intent), rootOf("/w/memro"));
     // T3 ends the process after every turn: that frees the files but keeps the status.
     serve((route) => (route === "/coordination/active"
@@ -203,6 +203,19 @@ test("inside T3 Code the status records the thread, apart from the checkout", as
     assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
   } finally {
     delete process.env.T3CODE_THREAD_ID;
+  }
+});
+
+test("inside Orca the status records the terminal handle", async () => {
+  process.env.ORCA_TERMINAL_HANDLE = "term_7";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit"), cfg);
+    const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
+    assert.equal(appOf(intent), `orca term_7@${os.hostname()}`);
+    assert.equal(whereOf(intent), rootOf("/w/memro"));
+  } finally {
+    delete process.env.ORCA_TERMINAL_HANDLE;
   }
 });
 

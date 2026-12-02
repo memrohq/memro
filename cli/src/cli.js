@@ -6,7 +6,7 @@ import path from "node:path";
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
 import { run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, t3Of, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
@@ -677,7 +677,8 @@ async function send(opts) {
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
   if (await wakeInHerdr(api, key, to)) return console.log(`Sent to ${to}, and woke it in its herdr pane.`);
-  if (await wakeInT3(api, key, to)) return console.log(`Sent to ${to}, and woke it in its T3 Code thread.`);
+  const app = await wakeInApp(api, key, to);
+  if (app) return console.log(`Sent to ${to}, and woke it in its ${app}.`);
   console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
 }
 
@@ -827,21 +828,25 @@ export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath
   }
 }
 
-/** The same for an idle agent in a T3 Code thread on this machine: `t3 thread send`
- * gives the thread its next turn. Uses T3's CLI from PATH, else the newest executable
- * T3's launcher installed (`npx t3` doesn't put one on PATH). */
-export async function wakeInT3(api, key, to, run = execFileSync, has = onPath) {
+/** The same for an idle agent in a T3 Code thread or an Orca terminal on this machine:
+ * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
+const APPS = {
+  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
+  orca: { where: "Orca terminal", bin: (has) => orcaCli(has), args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
+};
+export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
-  const m = t3Of(status?.reason).match(/^t3 (\S+)@(.+)$/);
-  if (!m || m[2] !== os.hostname() || !status.reason.startsWith("idle")) return false;
-  const bin = has("t3") ? "t3" : t3Installed();
-  if (!bin) return false;
+  const m = appOf(status?.reason).match(/^(t3|orca) (\S+)@(.+)$/);
+  if (!m || m[3] !== os.hostname() || !status.reason.startsWith("idle")) return "";
+  const app = APPS[m[1]];
+  const bin = app.bin(has);
+  if (!bin) return "";
   try {
-    run(bin, ["thread", "send", m[1], WAKE], { stdio: "ignore", timeout: 30_000 });
-    return true;
+    run(bin, app.args(m[2]), { stdio: "ignore", timeout: 30_000 });
+    return app.where;
   } catch {
-    return false; // T3 isn't running or the thread is gone: the message still waits in its inbox
+    return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
   }
 }
 const t3Installed = () => {
@@ -850,6 +855,16 @@ const t3Installed = () => {
   try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
   const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
   return exe || "";
+};
+// Orca's CLI is `orca-ide` on Linux (plain `orca` there is the GNOME screen reader); the
+// macOS app carries it inside the bundle when it isn't linked onto PATH.
+// shortcut: Windows' orca.cmd needs a shell to run, so Orca agents there aren't woken yet.
+const orcaCli = (has) => {
+  if (process.platform === "win32") return "";
+  const name = process.platform === "linux" ? "orca-ide" : "orca";
+  if (has(name)) return name;
+  const bundled = "/Applications/Orca.app/Contents/Resources/bin/orca";
+  return process.platform === "darwin" && fs.existsSync(bundled) ? bundled : "";
 };
 const sameDir = (a = "", b = "") => {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
