@@ -48,6 +48,19 @@ test("on another machine it is found by its session id among herdr's saved machi
   assert.ok(!h.calls.some((a) => a.includes("m-dis")), "disabled machines are skipped");
 });
 
+test("without herdr's integration (no session id), the pane and its folder pick the agent", async () => {
+  board("claude-code:aaa5f032", "idle · memro — x [C:/Users/subal/memro@winpc] [herdr main w1:p1@winpc]");
+  const h = herdr({
+    machines: [{ id: "m-mac" }, { id: "m-win" }],
+    agents: {
+      "m-mac": [{ pane_id: "w1:p1", cwd: "/Users/freya" }], // same pane id, other folder
+      "m-win": [{ pane_id: "w1:p1", cwd: "C:\\Users\\subal\\memro\\" }],
+    },
+  });
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), true);
+  assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--machine", "m-win", "agent", "prompt", "w1:p1"]]);
+});
+
 test("nothing is prompted when the agent is busy, unknown, or herdr is missing", async () => {
   board("claude-code:aaa5f032", "working · memro — x [herdr main w1:p1@winpc]");
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);

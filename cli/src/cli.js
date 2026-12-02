@@ -6,7 +6,7 @@ import path from "node:path";
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
 import { run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
@@ -803,12 +803,18 @@ export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath
     }
     const id = to.split(":")[1] || "";
     if (id.length < 8) return false;
+    const checkout = whereOf(status.reason);
+    const dir = checkout.slice(0, checkout.lastIndexOf("@")); // "<folder>@<host>" → folder
     const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
     for (const machine of machines.filter((x) => x.enabled !== false)) {
       const where = ["--machine", machine.id || machine.label];
       try {
         const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }));
-        const agent = result?.agents?.find((a) => String(a.agent_session?.value || "").includes(id));
+        // By session id when herdr's integration for the tool reports it; otherwise by the
+        // pane Memro recorded together with the folder the agent works in, since a pane id
+        // alone repeats from machine to machine.
+        const agent = result?.agents?.find((a) => String(a.agent_session?.value || "").includes(id)) ||
+          result?.agents?.find((a) => a.pane_id === m[2] && dir && sameDir(a.cwd, dir));
         if (!agent) continue;
         prompt(where, agent.pane_id);
         return true;
@@ -819,6 +825,10 @@ export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath
     return false; // the pane closed or the agent is blocked: the message still waits in its inbox
   }
 }
+const sameDir = (a = "", b = "") => {
+  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+};
 const WAKE = "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop.";
 
 async function doctor(opts) {
