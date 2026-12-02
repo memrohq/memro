@@ -594,6 +594,10 @@ test("statedRules picks rule sentences with the reason after them, and nothing f
   assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), ["Never push to main directly."]);
   assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
   assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
+  // A ban that names nothing in particular is an instruction for this task, not a rule.
+  assert.deepEqual(statedRules("Reply with exactly one word: ready. Do not use any tools."), []);
+  assert.deepEqual(statedRules("Answer from memory. Don't use the internet. Do not install anything."), []);
+  assert.deepEqual(statedRules("Do not use `Intl` in cart code."), ["Do not use `Intl` in cart code."]);
 });
 
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {

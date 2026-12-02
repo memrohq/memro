@@ -289,8 +289,13 @@ export const repoOf = (cwd = process.cwd()) => {
 // skipped `remember` or searched with words the rule didn't share, and a
 // notes file read whole beat Memro (2026-11-18).
 // "Don't use X" is a rule too, but "do not commit" or "do not edit tests" is a
-// task instruction, so only a ban on using something counts.
-const RULE = /\b(never|always|from now on|as a rule)\b|\b(don't|do not)\s+(use|import|install)\b/i;
+// task instruction, so only a ban on using something counts, and only when it
+// names that thing: "do not use any tools" is an instruction for this one task
+// (it once became a repo rule every later agent obeyed).
+const STANDING = /\b(never|always|from now on|as a rule)\b/i;
+const DONT_USE = /\b(?:don't|do not)\s+(?:use|import|install)\s+(\S+)/i;
+const GENERIC = /^(?:any|anything|the|a|an|this|that|these|those|it|them|tools?|other|more|extra|external|your|my|our|web|internet|network|subagents?)\b/i;
+const isRule = (x) => STANDING.test(x) || (DONT_USE.test(x) && !GENERIC.test(x.match(DONT_USE)[1].replace(/^[`"']/, "")));
 
 /** The prompt's rule sentences ("never…", "always…", "don't use…"), each with the sentence after it, which usually says why. */
 // Text in a prompt that the user didn't write: notices and reports the tool
@@ -299,7 +304,7 @@ const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_cont
 
 export function statedRules(prompt = "") {
   const sentences = String(prompt).replace(NOT_TYPED, "\n").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
-  return sentences.flatMap((x, i) => (RULE.test(x) && x.length >= 12 ? [`${x}${sentences[i + 1] ? ` ${sentences[i + 1]}` : ""}`.slice(0, 400)] : []));
+  return sentences.flatMap((x, i) => (isRule(x) && x.length >= 12 ? [`${x}${sentences[i + 1] ? ` ${sentences[i + 1]}` : ""}`.slice(0, 400)] : []));
 }
 
 export const rulePrefix = (repo) => `Rule for ${repo}: `;
