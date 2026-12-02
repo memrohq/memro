@@ -53,7 +53,9 @@ Usage
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
                              you answer with yes, no or an instruction
-                             (--here: in this checkout; -- <flags>: the agent's own)
+                             (--here: in this checkout; --listen: when done, stay
+                             idle and take the next memro send as a new turn;
+                             -- <flags>: the agent's own)
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you
@@ -77,7 +79,7 @@ Options
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, passthrough: [] };
+  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
@@ -88,6 +90,8 @@ export function parseArgs(argv) {
       break;
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
+    } else if (a === "--listen" && opts.command === "run") {
+      opts.listen = true;
     } else if (a === "--client" || a === "--clients") {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {

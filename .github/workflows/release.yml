@@ -160,8 +160,9 @@ jobs:
         working-directory: memrod
         run: |
           mkdir -p dist
-          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
             name="memrod-${target%/*}-${target#*/}"
+            [ "${target%/*}" = windows ] && name="$name.exe"
             CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -ldflags "-s -w" -o "dist/$name" .
             (cd dist && sha256sum "$name" | cut -d' ' -f1 > "$name.sha256")
           done

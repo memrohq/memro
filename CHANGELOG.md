@@ -8,6 +8,8 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Added
+- **`memro run --listen`: an idle agent acts on messages from any machine** (`memrod`, `memro-cli`): when its task is done the agent stays idle, and the next message sent to its session (`memro send` from another machine, another agent or the apps) starts its next turn. Messages from other agents are marked as not from you, and their permission prompts still come to you. Before, an idle window only read its inbox when someone typed a prompt in it, or through herdr on the same machine.
+- **`memro run` on Windows** (`memrod`, `memro-cli`): each release now carries `memrod-windows-amd64.exe` and `memrod-windows-arm64.exe`.
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed
