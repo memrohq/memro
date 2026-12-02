@@ -810,6 +810,7 @@ async function doctor(opts) {
     const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
     (r.problem ? ui.fail : ui.ok)(name, detail);
     for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
+    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote} · npx memro-cli connect --client ${r.client.id}`));
     if (r.instructions === false) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no Memro note in its instructions: it uses Memro only when asked`));
   }
   ui.gap();
@@ -817,7 +818,7 @@ async function doctor(opts) {
   process.exitCode = broken ? 1 : 0;
   ui.outro(
     broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "Everything checks out.",
-    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config.",
+    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }
 

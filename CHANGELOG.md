@@ -11,6 +11,7 @@ and every release and package raises only the last number of its version (see RE
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed
+- **Hooks run even when the tool can't see Node** (`memro-cli`): they called a bare `node`, so in a tool opened before Node was installed, or from the Dock with nvm, every hook failed and no file was claimed. `memro connect` now records where Node is, and `memro doctor` reports hooks that can't run and notes ones that still depend on the tool's PATH. Run `npx memro-cli connect` again to update existing hooks.
 - **An agent's task no longer shows as `<task-notification>`** (`memro-cli`): a prompt that is only a notice from the tool (a background task finishing) keeps the task the user typed.
 - **`memro connect` no longer dead-ends on a separate project memory** (`memro-cli`): choosing "Separate for this project" without a key in hand cancelled the whole setup. It now says where to create a key (app.memro.co → API keys), and pressing Enter uses shared memory instead.
 
