@@ -88,7 +88,7 @@ npx memro-cli connect --project
 
    A message is added to the agent's next prompt, or wakes it when it stops,
    within two hours. An idle agent running in a [herdr](https://herdr.dev) pane
-   on the same machine is prompted right away through herdr. An agent told a file is taken gets the command to ask the
+   is prompted right away through herdr: on the same machine, or on another one you saved in herdr (`herdr machine add <ssh-target>`), where it is found by its session. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work

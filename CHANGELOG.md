@@ -8,6 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Added
+- **`memro send` wakes idle agents on your other machines through herdr** (`memro-cli`): an idle agent in a herdr pane on another computer is prompted through herdr's saved SSH machines (`herdr machine add`), found by its own session id. Memro opens no SSH connection itself; machines that are offline or not saved are skipped, and the message still waits in the agent's inbox.
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed

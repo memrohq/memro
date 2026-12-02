@@ -759,22 +759,40 @@ async function land(opts) {
 }
 
 /** An idle agent runs no hooks, so it would only see the message at its next
- * prompt. If it sits in a herdr pane on this machine, prompt it there; its
- * prompt hook then shows it the message. */
-export async function wakeInHerdr(api, key, to, run = execFileSync) {
+ * prompt. If it sits in a herdr pane, prompt it there; its prompt hook then
+ * shows it the message. A pane on another machine is reached through herdr's
+ * saved SSH machines (`herdr machine add`), found by the agent's own session
+ * id, since pane ids repeat from machine to machine. */
+export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
   const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m || m[3] !== os.hostname() || !status.reason.startsWith("idle") || !onPath("herdr")) return false;
+  if (!m || !status.reason.startsWith("idle") || !has("herdr")) return false;
+  const prompt = (where, pane) => run("herdr", [...where, "agent", "prompt", pane, WAKE], { stdio: "ignore", timeout: 15_000 });
   try {
-    run("herdr", ["--session", m[1], "agent", "prompt", m[2],
-      "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop."],
-      { stdio: "ignore", timeout: 15_000 });
-    return true;
+    if (m[3] === os.hostname()) {
+      prompt(["--session", m[1]], m[2]);
+      return true;
+    }
+    const id = to.split(":")[1] || "";
+    if (id.length < 8) return false;
+    const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
+    for (const machine of machines.filter((x) => x.enabled !== false)) {
+      const where = ["--machine", machine.id || machine.label];
+      try {
+        const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }));
+        const agent = result?.agents?.find((a) => String(a.agent_session?.value || "").includes(id));
+        if (!agent) continue;
+        prompt(where, agent.pane_id);
+        return true;
+      } catch { /* that machine is offline or has an older herdr: try the next */ }
+    }
+    return false;
   } catch {
     return false; // the pane closed or the agent is blocked: the message still waits in its inbox
   }
 }
+const WAKE = "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop.";
 
 async function doctor(opts) {
   const root = resolveProjectRoot(process.cwd());
