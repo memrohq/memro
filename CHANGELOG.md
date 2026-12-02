@@ -8,6 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Added
+- **`memro send` wakes idle agents on your other machines through herdr** (`memro-cli`): an idle agent in a herdr pane on another computer is prompted through herdr's saved SSH machines (`herdr machine add`), found by its own session id. Memro opens no SSH connection itself; machines that are offline or not saved are skipped, and the message still waits in the agent's inbox.
 - **`memro release <file>`** (`memro-cli`): frees a file a closed or crashed window left held, instead of waiting for its claim to expire. `memro agents` points to it when a window without a status still holds files. It's for people; agents told a file is taken are still told to ask.
 - **A note when the checkout is behind** (`memro-cli` hooks): at the first prompt of a session, a checkout 10 or more commits behind its upstream (as of the last fetch) tells the agent to tell you before building on it, and not to pull without asking.
 - **`memro run --listen`: an idle agent acts on messages from any machine** (`memrod`, `memro-cli`): when its task is done the agent stays idle, and the next message sent to its session (`memro send` from another machine, another agent or the apps) starts its next turn. Messages from other agents are marked as not from you, and their permission prompts still come to you. Before, an idle window only read its inbox when someone typed a prompt in it, or through herdr on the same machine.

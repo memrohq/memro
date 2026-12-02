@@ -1,0 +1,61 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
+const { wakeInHerdr } = await import("../src/cli.js");
+
+/** A Memro API whose board has `to`'s status as `reason`. */
+const board = (to, reason) => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ claims: reason ? [{ resource: `agents/${to}`, reason }] : [] }), { status: 200 });
+};
+
+/** A fake herdr: answers machine list and agent list, records prompts. */
+const herdr = ({ machines = [], agents = {} } = {}) => {
+  const calls = [];
+  const run = (bin, args) => {
+    calls.push(args);
+    if (args[0] === "machine") return JSON.stringify(machines);
+    if (args[2] === "agent" && args[3] === "list") {
+      if (!agents[args[1]]) throw new Error("offline");
+      return JSON.stringify({ id: "x", result: { type: "agent_list", agents: agents[args[1]] } });
+    }
+    return "";
+  };
+  return { calls, run, prompts: () => calls.filter((a) => a.includes("prompt")) };
+};
+
+test("an idle agent in a herdr pane on this machine is prompted in its session", async () => {
+  board("claude-code:aaa5f032", `idle · memro — x [/w@${os.hostname()}] [herdr main w1:p2@${os.hostname()}]`);
+  const h = herdr();
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), true);
+  assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--session", "main", "agent", "prompt", "w1:p2"]]);
+});
+
+test("on another machine it is found by its session id among herdr's saved machines", async () => {
+  board("claude-code:aaa5f032", "idle · memro — x [C:/w@winpc] [herdr main w1:p1@winpc]");
+  const h = herdr({
+    machines: [{ id: "m-off", label: "old" }, { id: "m-mac", label: "mac" }, { id: "m-win", label: "win" }, { id: "m-dis", enabled: false }],
+    agents: {
+      "m-mac": [{ pane_id: "w1:p1", agent_session: { value: "11111111-2222" } }], // same pane id, another agent
+      "m-win": [{ pane_id: "w2:p3", agent_session: { kind: "id", value: "aaa5f032-9c1e-4b7a" } }],
+    },
+  });
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), true);
+  assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--machine", "m-win", "agent", "prompt", "w2:p3"]]);
+  assert.ok(!h.calls.some((a) => a.includes("m-dis")), "disabled machines are skipped");
+});
+
+test("nothing is prompted when the agent is busy, unknown, or herdr is missing", async () => {
+  board("claude-code:aaa5f032", "working · memro — x [herdr main w1:p1@winpc]");
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);
+  board("claude-code:aaa5f032", "idle · memro — x [herdr main w1:p1@winpc]");
+  const h = herdr({ machines: [{ id: "m-win" }], agents: { "m-win": [{ pane_id: "w1:p1", agent_session: { value: "bbbbbbbb" } }] } });
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), false);
+  assert.equal(h.prompts().length, 0);
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => false), false);
+  board("claude-code:aaa5f032", "idle · memro — x [/w@h]"); // not in herdr
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);
+});
