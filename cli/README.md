@@ -89,7 +89,10 @@ npx memro-cli connect --project
    A message is added to the agent's next prompt, or wakes it when it stops,
    within two hours. An idle agent running in a [herdr](https://herdr.dev) pane
    is prompted right away through herdr: on the same machine, or on another one you saved in herdr
-   (`herdr machine add <ssh-target>`), where it is found by its session. One started
+   (`herdr machine add <ssh-target>`), where it is found by its session. An idle agent in a
+   [T3 Code](https://github.com/pingdotgg/t3code) thread on the same machine gets the message as
+   its thread's next turn (`t3 thread send`), and one in an [Orca](https://github.com/stablyai/orca)
+   terminal is prompted through `orca terminal send`. One started
    with `memro run … --listen` takes the message as its next turn on any machine. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,

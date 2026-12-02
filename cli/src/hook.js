@@ -168,17 +168,25 @@ export function locate(file, cwd = process.cwd()) {
 const posix = (p) => p.split(path.sep).join("/");
 
 // shortcut: where a holder works travels at the end of its free-text intent as
-// "[<checkout>]", and its herdr pane as "[herdr …]", until leases get a
-// metadata field.
+// "[<checkout>]", and its herdr pane, T3 Code thread or Orca terminal as
+// "[herdr …]" / "[t3 …]" / "[orca …]", until leases get a metadata field.
 const tagged = (text, ...tags) => text + tags.filter(Boolean).map((t) => ` [${t}]`).join("");
 const tagsOf = (intent = "") => [...(intent.match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
-export const whereOf = (intent) => tagsOf(intent).find((t) => !t.startsWith("herdr ")) || "";
+const WORKSPACE = /^(herdr|t3|orca) /; // tags naming where to wake an agent, not its checkout
+export const whereOf = (intent) => tagsOf(intent).find((t) => !WORKSPACE.test(t)) || "";
 export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herdr ")) || "";
+export const appOf = (intent) => tagsOf(intent).find((t) => /^(t3|orca) /.test(t)) || "";
 export const untagged = (intent = "") => intent.replace(/( \[[^\]]+\])+$/, "");
 
 /** This pane inside herdr, as "herdr <session> <pane>@<host>", or "". */
 export const herdrPane = (env = process.env) =>
   (env.HERDR_ENV === "1" && env.HERDR_PANE_ID ? `herdr ${env.HERDR_SESSION || "default"} ${env.HERDR_PANE_ID}@${os.hostname()}` : "");
+
+/** This T3 Code thread, as "t3 <thread>@<host>", or "". T3 sets the id in its agents' environment. */
+export const t3Thread = (env = process.env) => (env.T3CODE_THREAD_ID ? `t3 ${env.T3CODE_THREAD_ID}@${os.hostname()}` : "");
+
+/** This Orca terminal, as "orca <handle>@<host>", or "". Orca exports the handle into its terminals. */
+export const orcaTerminal = (env = process.env) => (env.ORCA_TERMINAL_HANDLE ? `orca ${env.ORCA_TERMINAL_HANDLE}@${os.hostname()}` : "");
 
 /** The saved key and API: $MEMRO_API_KEY / $MEMRO_API_URL, else memro connect's credentials. */
 export function loadConfig(env = process.env) {
@@ -597,6 +605,10 @@ export async function handle(input, cfg, tool = "claude-code") {
   const event = input.hook_event_name;
 
   if (event === "SessionEnd") {
+    // T3 Code ends the process after each turn and resumes the same session on the
+    // next, so there the session isn't over: free its files, keep its idle status
+    // (so `memro send` can wake the thread) and its notes.
+    if (t3Thread()) return releaseFiles(cfg, session).then(() => null);
     await releaseFiles(cfg, session, { all: true });
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
@@ -606,7 +618,12 @@ export async function handle(input, cfg, tool = "claude-code") {
     return null;
   }
 
-  if (STATES[event]) {
+  // Claude Code also notifies when an idle agent has sat a minute at its prompt
+  // ("waiting for your input") and after a sign-in; neither changes its state, and
+  // reading them as "waiting for you" kept idle agents from being woken.
+  const notice = event === "Notification" &&
+    (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
+  if (STATES[event] && !notice) {
     const repo = repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
@@ -618,7 +635,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       resource: `agents/${session}`,
       session_id: session,
       // The checkout lets the git guard see agents with uncommitted work here.
-      intent: tagged(label, checkoutOf(input.cwd), herdrPane()),
+      intent: tagged(label, checkoutOf(input.cwd), herdrPane(), t3Thread(), orcaTerminal()),
       ttl_seconds: STATUS_TTL,
     });
     // A stop that a message already restarted doesn't check again, so two
