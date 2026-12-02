@@ -6,7 +6,7 @@ import path from "node:path";
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
 import { run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, t3Of, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
@@ -677,6 +677,7 @@ async function send(opts) {
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
   if (await wakeInHerdr(api, key, to)) return console.log(`Sent to ${to}, and woke it in its herdr pane.`);
+  if (await wakeInT3(api, key, to)) return console.log(`Sent to ${to}, and woke it in its T3 Code thread.`);
   console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
 }
 
@@ -825,6 +826,31 @@ export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath
     return false; // the pane closed or the agent is blocked: the message still waits in its inbox
   }
 }
+
+/** The same for an idle agent in a T3 Code thread on this machine: `t3 thread send`
+ * gives the thread its next turn. Uses T3's CLI from PATH, else the newest executable
+ * T3's launcher installed (`npx t3` doesn't put one on PATH). */
+export async function wakeInT3(api, key, to, run = execFileSync, has = onPath) {
+  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
+  const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+  const m = t3Of(status?.reason).match(/^t3 (\S+)@(.+)$/);
+  if (!m || m[2] !== os.hostname() || !status.reason.startsWith("idle")) return false;
+  const bin = has("t3") ? "t3" : t3Installed();
+  if (!bin) return false;
+  try {
+    run(bin, ["thread", "send", m[1], WAKE], { stdio: "ignore", timeout: 30_000 });
+    return true;
+  } catch {
+    return false; // T3 isn't running or the thread is gone: the message still waits in its inbox
+  }
+}
+const t3Installed = () => {
+  const dir = path.join(os.homedir(), ".t3", "runtime", "versions");
+  let versions = [];
+  try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
+  const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
+  return exe || "";
+};
 const sameDir = (a = "", b = "") => {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return norm(a) === norm(b);

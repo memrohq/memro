@@ -292,7 +292,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
 
 /** The checkout tag ("<folder>@<host>") on a claim's intent, as the hook writes it. */
 const checkoutTag = (intent = "") =>
-  [...((intent.match(TAGS)?.[0] || "").matchAll(/\[([^\]]+)\]/g))].map((m) => m[1]).find((t) => !t.startsWith("herdr ")) || "";
+  [...((intent.match(TAGS)?.[0] || "").matchAll(/\[([^\]]+)\]/g))].map((m) => m[1]).find((t) => !/^(herdr|t3) /.test(t)) || "";
 
 /** While the coordinator was down, this machine's hooks claimed through the
  * cloud. Take those claims over and release the cloud copies, so each file is

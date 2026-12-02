@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, t3Of, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -185,6 +185,25 @@ test("a stop with no messages releases this window's files but keeps its status"
     : route.startsWith("/coordination/active") ? { intents: [] } : { granted: true }));
   await handle(ev("Stop"), cfg);
   assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
+});
+
+test("inside T3 Code the status records the thread, apart from the checkout", async () => {
+  process.env.T3CODE_THREAD_ID = "mcp:0824fdba";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit"), cfg);
+    const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
+    assert.equal(t3Of(intent), `t3 mcp:0824fdba@${os.hostname()}`);
+    assert.equal(whereOf(intent), rootOf("/w/memro"));
+    // T3 ends the process after every turn: that frees the files but keeps the status.
+    serve((route) => (route === "/coordination/active"
+      ? { claims: [{ resource: "memro/a.js", session_id: "claude-code:feedbeef" }, { resource: "agents/claude-code:feedbeef", session_id: "claude-code:feedbeef" }] }
+      : { granted: true }));
+    await handle(ev("SessionEnd"), cfg);
+    assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
+  } finally {
+    delete process.env.T3CODE_THREAD_ID;
+  }
 });
 
 test("inside herdr the status records the pane", async () => {

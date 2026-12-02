@@ -7,6 +7,9 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+- **`memro send` wakes idle agents in T3 Code** (`memro-cli`): an agent in a T3 Code thread records the thread (T3 sets `T3CODE_THREAD_ID`), and `memro send` gives an idle thread the message as its next turn through `t3 thread send`, using `t3` from PATH or the copy T3's launcher installed under `~/.t3`. Since T3 ends Claude Code after every turn and resumes the same session on the next, the end of a turn there frees the agent's files but keeps it on the board as idle. Memory, rules and file claims already worked inside T3 without this, as in any tool that runs Claude Code or Codex.
+
 ## [v0.1.3] - 2026-12-03
 
 ### Added

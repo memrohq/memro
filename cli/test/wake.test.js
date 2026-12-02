@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
-const { wakeInHerdr } = await import("../src/cli.js");
+const { wakeInHerdr, wakeInT3 } = await import("../src/cli.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
 const board = (to, reason) => {
@@ -71,4 +71,27 @@ test("nothing is prompted when the agent is busy, unknown, or herdr is missing",
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => false), false);
   board("claude-code:aaa5f032", "idle · memro — x [/w@h]"); // not in herdr
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);
+});
+
+test("an idle agent in a T3 Code thread on this machine gets the wake as its next turn", async () => {
+  const calls = [];
+  const run = (bin, args) => { calls.push([bin, ...args.slice(0, 3)]); return ""; };
+  board("claude-code:bbb5f032", `idle · shop — x [/w@${os.hostname()}] [t3 mcp:0824@${os.hostname()}]`);
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), true);
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => false), false, "no T3 installed");
+  // `npx t3` installs T3 under ~/.t3 without putting it on PATH: the newest version is used.
+  for (const v of ["0.1.9", "0.1.13"]) {
+    fs.mkdirSync(path.join(os.homedir(), ".t3", "runtime", "versions", v), { recursive: true });
+    fs.writeFileSync(path.join(os.homedir(), ".t3", "runtime", "versions", v, process.platform === "win32" ? "t3.exe" : "t3"), "");
+  }
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => false), true);
+  assert.deepEqual(calls.map((c) => c[0].includes("0.1.13") ? "installed" : c[0]), ["t3", "installed"]);
+  // Working, on another machine, or not in T3: left to its inbox.
+  board("claude-code:bbb5f032", `working · shop — x [/w@${os.hostname()}] [t3 mcp:0824@${os.hostname()}]`);
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  board("claude-code:bbb5f032", "idle · shop — x [/w@elsewhere] [t3 mcp:0824@elsewhere]");
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  board("claude-code:bbb5f032", `idle · shop — x [/w@${os.hostname()}]`);
+  assert.equal(await wakeInT3("http://api", "k", "claude-code:bbb5f032", run, () => true), false);
+  assert.equal(calls.length, 2);
 });
