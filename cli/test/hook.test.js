@@ -605,7 +605,17 @@ test("statedRules picks rule sentences with the reason after them, and nothing f
   const report = "<system-reminder>\n<agent-message from=\"a1\">\n  The env vars are always present.\n</agent-message>\n</system-reminder>";
   assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), ["Never push to main directly."]);
   assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
+  assert.deepEqual(statedRules('<system-reminder id="a1">Snapshots never add commits.</system-reminder id="a1">\nShip it.'), []);
   assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
+  // A ban that names nothing in particular is an instruction for this task, not a rule.
+  assert.deepEqual(statedRules("Reply with exactly one word: ready. Do not use any tools."), []);
+  assert.deepEqual(statedRules("Answer from memory. Don't use the internet. Do not install anything."), []);
+  assert.deepEqual(statedRules("Do not use `Intl` in cart code."), ["Do not use `Intl` in cart code."]);
+  // Rule words in quotes are being discussed, and a question isn't a decision.
+  assert.deepEqual(statedRules('Bug found: my test prompt, "Do not use any tools", was saved as a rule. It treats "don\'t use X" as a rule.'), []);
+  assert.deepEqual(statedRules('Capture only standing wording ("never", "always", "from now on")? Should we never deploy on Fridays?'), []);
+  assert.deepEqual(statedRules('Never use “moment” here. It is too big.'), ['Never use “moment” here. It is too big.']); // "never" itself is unquoted
+  assert.deepEqual(statedRules("Never deploy on Fridays. Ops is offline."), ["Never deploy on Fridays. Ops is offline."]);
 });
 
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {
