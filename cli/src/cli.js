@@ -34,6 +34,9 @@ Usage
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli agents       Show your agents: what each is doing and the files it holds
+  npx memro-cli release <file>
+                             Free a file an agent left held (a closed or crashed
+                             window), by its name in \`agents\`, e.g. memro/README.md
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
                              reads it at its next prompt or when it stops
@@ -129,7 +132,7 @@ export function parseArgs(argv) {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (["send", "rules", "local", "run"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -640,6 +643,26 @@ async function agents(opts) {
     console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
   }
+  if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
+    console.log(ui.c.dim("\nA file held by a window that's gone stays held until its claim expires; free it with `npx memro-cli release <file>`."));
+  }
+}
+
+/** Free a file whatever session holds it. For the person: an agent told a file
+ * is taken is told to ask, never to run this. */
+async function release(opts) {
+  const [file] = opts.args;
+  if (!file || file.startsWith("agents/")) throw new Error("Usage: npx memro-cli release <file>  (a file name from `npx memro-cli agents`, e.g. memro/README.md)");
+  const { api, key } = account(opts);
+  const res = await request(api, "/coordination/active", { key });
+  if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
+  const held = (res.data?.claims || []).filter((c) => c.resource === file);
+  if (!held.length) return console.log(`Nobody holds ${file}.`);
+  for (const c of held) {
+    const r = await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: c.lease_id, status: "abandoned" } });
+    if (!r.ok) throw new Error(`Couldn't release ${file} from ${c.session_id}: ${r.data?.message || r.status}`);
+    console.log(`Released ${file} (held by ${c.session_id}).`);
+  }
 }
 
 async function send(opts) {
@@ -912,6 +935,7 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "agents": return agents(opts);
     case "send": return send(opts);
+    case "release": return release(opts);
     case "rules": return rules(opts);
     case "land": return land(opts);
     case "local": return local(opts);

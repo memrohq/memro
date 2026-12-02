@@ -420,6 +420,8 @@ async function memoriesAbout(cfg, resource) {
 
 /** Who else works in this repo right now, for the agent to plan around before
  * it starts; null when nobody does. */
+const WAITS = "an edit to a held file waits for it in the same checkout, and goes ahead with a merge-conflict warning in another clone or worktree.";
+
 export function briefing(claims, session, repo, prompt = "") {
   const who = new Map();
   const entry = (s) => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
@@ -434,13 +436,16 @@ export function briefing(claims, session, repo, prompt = "") {
   if (!who.size) return null;
   const lines = [...who].map(([s, { status, files }]) =>
     `- ${s}: ${status || "editing"}${files.length ? `; holds ${files.join(", ")}` : ""}`);
-  // A file the task names (by path or file name) that someone holds.
+  // A file the task names (by path or file name) that someone holds. Only names
+  // that look like files (x.y), as whole words: "f" or "=" mustn't match any text.
   const text = String(prompt);
+  const named = (name) => /\w\.\w/.test(name) &&
+    new RegExp(`(^|[^\\w./-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^\\w/-])`).test(text);
   const clashes = [...who].flatMap(([s, { files }]) => files
-    .filter((f) => text.includes(f.slice(repo.length + 1)) || text.includes(path.posix.basename(f)))
-    .map((f) => `⚠ Your task mentions ${f}, which ${s} holds right now: do other parts first and come back to it; an edit to it waits for it to free up.`));
+    .filter((f) => named(f.slice(repo.length + 1)) || named(path.posix.basename(f)))
+    .map((f) => `⚠ Your task mentions ${f}, which ${s} holds right now: do other parts first and come back to it; ${WAITS}`));
   return [
-    `Memro: other agents are working in ${repo} right now. Go ahead with your task: files nobody holds are free, and an edit to a held file waits for it. ${NAMES}`,
+    `Memro: other agents are working in ${repo} right now. Go ahead with your task: files nobody holds are free, and ${WAITS} ${NAMES}`,
     ...lines, ...clashes,
   ].join("\n");
 }
@@ -521,6 +526,18 @@ export function lastAssistantText(file) {
   return "";
 }
 
+/** A note when this checkout is BEHIND or more commits behind its upstream (as
+ * of the last fetch), once a session: agents otherwise build on old code. */
+const BEHIND = 10;
+export function behind(cwd, session) {
+  const [, count] = git(cwd, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split(/\s+/).map(Number);
+  if (!(count >= BEHIND)) return null;
+  const upstream = git(cwd, "rev-parse", "--abbrev-ref", "@{upstream}");
+  if (!firstSighting(session, `behind ${upstream}`)) return null;
+  return `Memro: this checkout is ${count} commits behind ${upstream} (as of the last fetch), so code merged since may be missing here. ` +
+    "Tell the user before building on it; pull only if they agree (other agents may share this checkout).";
+}
+
 // Handoff notes this window has already been shown, as "<resource> <note>".
 const notesFile = (session) => path.join(os.homedir(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
 function firstSighting(session, key) {
@@ -585,6 +602,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const notes = [
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
+      event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
     return notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
@@ -618,7 +636,8 @@ export async function handle(input, cfg, tool = "claude-code") {
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
     const { resource } = locate(file, input.cwd);
-    if (firstSighting(session, `memories ${resource}`)) {
+    // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
+    if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
       const known = await memoriesAbout(cfg, resource).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
@@ -640,16 +659,33 @@ export function shellFiles(command = "") {
   const files = [];
   // A heredoc's body is input to a command, not shell: its "> x" and words aren't writes.
   command = command.replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
+  // Inside quotes, > < ; | & and newlines are text (python -c 'a > b', awk '$1 > 3',
+  // grep "a\|b"): hide them until the file names are picked out.
+  command = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => q.replace(/[<>;|&\n]/g, (c) => QUOTED[c]));
+  let dir = ""; // where a cd moved the command: "" not moved, null somewhere we can't know
+  const at = (f) => (path.isAbsolute(f) || /^[A-Za-z]:[\\/]/.test(f) ? f : dir === null ? "" : dir ? path.join(dir, f) : f);
   for (const seg of command.split(/&&|\|\||[;|\n]/)) {
-    for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(m[1]);
     const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
-    const args = words.slice(1).filter((w) => !w.startsWith("-"));
-    if (words[0] === "tee" || words[0] === "rm") files.push(...args);
+    for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(at(m[1]));
+    const args = [];
+    for (let i = 1; i < words.length; i++) {
+      if (/^\d*(?:<|>>?)&?$/.test(words[i])) i++; // "< in", "2> err": the next word belongs to the redirect
+      else if (!words[i].startsWith("-") && !/[<>]/.test(words[i])) args.push(words[i]);
+    }
+    if (words[0] === "tee" || words[0] === "rm") files.push(...args.map(at));
     // sed -i [''] 'script' file…: the files are what follows the script.
-    if (words[0] === "sed" && words.some((w) => /^-[a-zA-Z]*i/.test(w))) files.push(...args.filter((w) => w !== "").slice(1));
+    if (words[0] === "sed" && words.some((w) => /^-[a-zA-Z]*i/.test(w))) files.push(...args.filter((w) => w !== "").slice(1).map(at));
+    if (words[0] === "cd") {
+      const to = args[0] || "";
+      dir = !to || to === "-" || /[$`~*?]/.test(to) || dir === null ? null : path.isAbsolute(to) ? to : path.join(dir || ".", to);
+    }
   }
-  return files.map((f) => f.replace(/^(["'])(.*)\1$/, "$2")).filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
+  return files
+    .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
+    .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
 }
+const QUOTED = { "<": "\uE000", ">": "\uE001", ";": "\uE002", "|": "\uE003", "&": "\uE004", "\n": "\uE005" };
+const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k]));
 
 /** Other agents with work in the checkout at `cwd`: who holds files there, or
  * has its status there (an idle agent's uncommitted edits are still on disk). */

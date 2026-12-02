@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -62,6 +62,17 @@ test("without a remote, a worktree names the repo, not its own folder", () => {
   assert.equal(resourceFor("a.js", wt), "shop/a.js");
   assert.equal(resourceFor("a.js", repo), "shop/a.js");
 });
+
+/** A file in a git repo with an origin, named memro/<file>: memories are looked up only for those. */
+const inRepo = (file) => {
+  const repo = path.join(TEST_DIR, "memories-repo");
+  if (!fs.existsSync(path.join(repo, ".git"))) {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
+  }
+  return path.join(repo, file);
+};
 
 const edit = (file, extra = {}) => ({
   hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: TEST_DIR, tool_name: "Edit", tool_input: { file_path: file }, ...extra,
@@ -331,6 +342,31 @@ test("shellFiles finds what a command writes or deletes", () => {
   assert.deepEqual(shellFiles("cat > notes.md <<'EOF'\nRefused > nothing; rm everything\nsed -i x y\nEOF\necho done > log.txt"), ["notes.md", "log.txt"]);
   assert.deepEqual(shellFiles("python3 - <<EOF\nprint('a > b')\nEOF"), []);
   assert.deepEqual(shellFiles("ls -la && node --test 2>&1 && echo $HOME > *.txt"), []);
+  // Quoted > < ; | are text, not shell; an input redirect's file isn't written.
+  assert.deepEqual(shellFiles("python3 -c 'print(1 > 0)' && awk '{ if ($1 > 3) print }' f.txt"), []);
+  assert.deepEqual(shellFiles(`grep -v "^+++\\|^---" x | gh pr view 1 --jq '{a; b > c}'`), []);
+  assert.deepEqual(shellFiles("tee -a b.log < in.txt && rm -f old.txt 2> err.log"), ["b.log", "old.txt"]);
+  assert.deepEqual(shellFiles(`echo "a > b" > "my notes.md"`), ["my notes.md"]);
+  // A cd moves where relative paths land; a cd to somewhere unknown drops them.
+  assert.deepEqual(shellFiles("cd sub && echo x > a.txt > /abs/b.txt"), [path.join("sub", "a.txt"), "/abs/b.txt"]);
+  assert.deepEqual(shellFiles(`S=$(mktemp -d) && cd "$S" && node x.js > p.json; rm q.txt`), []);
+});
+
+test("behind warns once a session when the checkout lags its upstream", () => {
+  const g = (cwd, ...args) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...args], { cwd, stdio: "pipe" });
+  const up = fs.mkdtempSync(path.join(TEST_DIR, "up-"));
+  g(up, "init", "-q", "-b", "main");
+  g(up, "commit", "-q", "--allow-empty", "-m", "0");
+  const clone = path.join(TEST_DIR, `clone-${Date.now()}`);
+  g(TEST_DIR, "clone", "-q", up, clone);
+  for (let i = 1; i < 10; i++) g(up, "commit", "-q", "--allow-empty", "-m", String(i));
+  g(clone, "fetch", "-q");
+  assert.equal(behind(clone, "claude-code:behind1"), null); // 9 behind: not worth a note
+  g(up, "commit", "-q", "--allow-empty", "-m", "10");
+  g(clone, "fetch", "-q");
+  assert.match(behind(clone, "claude-code:behind1"), /10 commits behind origin\/main .*Tell the user/);
+  assert.equal(behind(clone, "claude-code:behind1"), null); // once a session
+  assert.equal(behind(TEST_DIR, "claude-code:behind2"), null); // not a repo
 });
 
 const bash = (command, extra = {}) => ({ hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: "/w/memro", tool_name: "Bash", tool_input: { command }, ...extra });
@@ -417,6 +453,11 @@ test("a prompt is briefed on other agents in the same repo, with clashes flagged
   assert.match(note, /⚠ Your task mentions shop\/src\/cart\.js, which codex:1 holds/);
   assert.ok(!note.includes("claude-code:2") && !note.includes("claude-code:me"));
   assert.equal(briefing(claims.slice(2), "claude-code:me", "shop", ""), null);
+  // Names that don't look like files, or appear inside other words, aren't a mention.
+  const junk = [{ resource: "shop/f", session_id: "codex:1", reason: "" }, { resource: "shop/=", session_id: "codex:1", reason: "" },
+    { resource: "shop/a.js", session_id: "codex:1", reason: "" }];
+  assert.doesNotMatch(briefing(junk, "claude-code:me", "shop", "fix f = data.json and the format"), /Your task mentions/);
+  assert.match(briefing(junk, "claude-code:me", "shop", "then fix a.js."), /Your task mentions shop\/a\.js/);
 });
 
 test("a turn hands its files off with a note: who, the task and what it said", async () => {
@@ -637,10 +678,13 @@ test("the first edit of a file shows what Memro holds about it, once", async () 
   serve((route) => (route.startsWith("/search")
     ? { results: [{ content: "a.js parses dates as UTC", similarity: 0.62 }, { content: "unrelated", similarity: 0.2 }] }
     : { granted: true }));
-  const out = await handle(edit(A), cfg);
-  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about .*\n- a\.js parses dates as UTC$/);
-  const again = await handle(edit(A), cfg);
+  const out = await handle(edit(inRepo("a.js")), cfg);
+  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/a\.js:\n- a\.js parses dates as UTC$/);
+  const again = await handle(edit(inRepo("a.js")), cfg);
   assert.equal(again, null, "shown once per session");
+  // A scratch file outside any repo: no lookup, so no unrelated memories.
+  assert.equal(await handle(edit(A), cfg), null);
+  assert.ok(!calls.some((c) => c.route.startsWith("/search") && c.route.includes("x%2Fa.js")));
 });
 
 test("with `memro local on`, claims go to the local coordinator; other machines' work only warns", async () => {
@@ -657,7 +701,7 @@ test("with `memro local on`, claims go to the local coordinator; other machines'
     return { ok: true, json: async () => ({}) };
   };
   try {
-    const out = await handle(edit("/x/a.js"), cfg);
+    const out = await handle(edit(inRepo("a.js")), cfg);
     const claim = seen.find((c) => c.url.endsWith("/coordination/claim"));
     assert.equal(claim.url, "http://127.0.0.1:47999/coordination/claim");
     assert.equal(claim.auth, "Bearer tok");
