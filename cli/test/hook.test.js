@@ -1,6 +1,6 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +13,7 @@ process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
-const { HOOK_FILE, hookSettingsFile, installHooks, removeHooks } = await import("../src/clients.js");
+const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 // How the hook names a file outside git: resolved against the agent's folder
@@ -226,6 +226,64 @@ test("installHooks is idempotent, keeps the user's own hooks, and removeHooks un
   assert.equal(removeHooks(), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { model: "opus", hooks: { PreToolUse: [mine] } });
   assert.equal(removeHooks(), false);
+});
+
+test("the installed hook runs in every shell a tool may use, with no Node on the tool's PATH", () => {
+  const { hooks } = JSON.parse(fs.readFileSync(installHooks(), "utf8"));
+  const { command } = hooks.Stop[0].hooks[0];
+  const win = process.platform === "win32";
+  const root = process.env.SystemRoot || "C:\\Windows";
+  const env = { ...process.env, MEMRO_API_KEY: "" };
+  for (const k of Object.keys(env)) if (k.toLowerCase() === "path") delete env[k];
+  env.PATH = win ? path.join(root, "System32") : "/nonexistent";
+  const shells = win
+    ? [[path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", command]],
+      [path.join(root, "System32", "cmd.exe"), [`/d /c ${command}`], { windowsVerbatimArguments: true }],
+      ["C:\\Program Files\\Git\\bin\\bash.exe", ["-c", command]]].filter(([sh]) => fs.existsSync(sh))
+    : [["/bin/sh", ["-c", command]]];
+  for (const [sh, args, opts] of shells) {
+    const r = spawnSync(sh, args, { input: "{}", env, encoding: "utf8", ...opts });
+    assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
+    // The same shell can't run a bare `node`, or this would prove nothing.
+    assert.notEqual(spawnSync(sh, args.map((a) => a.replace(nodeCommand(), "node")), { input: "{}", env, ...opts }).status, 0, sh);
+  }
+  removeHooks();
+});
+
+test("nodeDir prefers the PATH folder that links to this Node, not a folder made for this run", () => {
+  const exe = path.basename(process.execPath);
+  const dir = path.join(TEST_DIR, "linked");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.symlinkSync(path.dirname(process.execPath), dir, "junction");
+  const other = path.join(TEST_DIR, "other");
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, exe), ""); // another Node, earlier on PATH
+  const onPathAs = (...dirs) => nodeDir({ env: { PATH: dirs.join(path.delimiter) } });
+  assert.equal(onPathAs(other, dir), dir);
+  const temp = path.join(TEST_DIR, "fnm_multishells");
+  fs.mkdirSync(temp, { recursive: true });
+  fs.symlinkSync(path.dirname(process.execPath), path.join(temp, "1"), "junction");
+  assert.equal(onPathAs(path.join(temp, "1")), path.dirname(fs.realpathSync.native(process.execPath)));
+});
+
+test("nodeCommand quotes a folder for sh", { skip: process.platform === "win32" }, () => {
+  assert.equal(nodeCommand("/a b/it's"), `PATH="$PATH":'/a b/it'\\''s' node`);
+});
+
+test("checkHooks: fine when installed, a note for a bare node, a problem when Node or the script is gone", () => {
+  assert.deepEqual(checkHooks({ tool: "claude-code" }), {});
+  const file = installHooks();
+  assert.deepEqual(checkHooks({ tool: "claude-code" }), {});
+  const text = fs.readFileSync(file, "utf8");
+  const swap = (node) => fs.writeFileSync(file, text.replaceAll(JSON.stringify(nodeCommand()).slice(1, -1), node));
+  swap("node");
+  assert.match(checkHooks({ tool: "claude-code" }).note, /need Node on the PATH/);
+  swap("/gone/bin/node");
+  assert.match(checkHooks({ tool: "claude-code" }).problem, /no Node at \/gone\/bin\/node/);
+  fs.writeFileSync(file, text);
+  fs.rmSync(HOOK_FILE());
+  assert.match(checkHooks({ tool: "claude-code" }).problem, /hook script is gone/);
+  removeHooks();
 });
 
 const PATCH = `*** Begin Patch
@@ -502,7 +560,9 @@ test("installers: Gemini nests with ms timeouts, Cursor is flat with a version, 
   assert.equal(JSON.parse(fs.readFileSync(cfile, "utf8")).hooks, undefined);
   const plugin = installHooks({ tool: "opencode" });
   assert.equal(plugin, path.join(HOME, ".config", "opencode", "plugins", "memro.js"));
-  assert.ok(fs.readFileSync(plugin, "utf8").includes("export const MemroPlugin"));
+  const code = fs.readFileSync(plugin, "utf8");
+  assert.ok(code.includes("export const MemroPlugin"));
+  assert.ok(fs.existsSync(JSON.parse(code.match(/^const NODE = (".*?");/m)[1])), "names this machine's Node");
   assert.equal(removeHooks({ tool: "opencode" }), true);
   assert.equal(fs.existsSync(plugin), false);
 });
