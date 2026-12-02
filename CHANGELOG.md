@@ -7,7 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.3] - 2026-12-03
+
 ### Added
+- **A commit or `git add` can't take another session's uncommitted edits** (`memro-cli` hooks): in a shared checkout, `git commit` commits the whole index and `git add -A` stages everything, so one agent could commit another agent's unfinished work under its own name. Now, if another live session edited a file and hasn't committed it, adding or committing that file is refused with who it belongs to and how to commit only your own files (`git commit -- <your files>`, `git reset -q -- <file>` to unstage theirs). Each session keeps a small list of its uncommitted edits in `~/.memro/hooks`, pruned when it commits and removed when it ends; a window that's gone doesn't block anyone.
 - **Both editors of a file hear about each other** (`memro-cli` hooks, `server`): when an agent in another clone or worktree edits a file someone holds, it gets a merge-conflict warning as before, and the holder's next edit of that file now gets one too, naming who and where. Before, only the second editor knew. A granted claim lists other sessions' live intents on the file in `elsewhere`, next to other machines' presence.
 - **`memro send` wakes idle agents on your other machines through herdr** (`memro-cli`): an idle agent in a herdr pane on another computer is prompted through herdr's saved SSH machines (`herdr machine add`), found by its own session id. Memro opens no SSH connection itself; machines that are offline or not saved are skipped, and the message still waits in the agent's inbox.
 - **`memro release <file>`** (`memro-cli`): frees a file a closed or crashed window left held, instead of waiting for its claim to expire. `memro agents` points to it when a window without a status still holds files. It's for people; agents told a file is taken are still told to ask.
@@ -17,6 +20,7 @@ and every release and package raises only the last number of its version (see RE
 - **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
 
 ### Fixed
+- **Pasted text no longer becomes rules** (`memro-cli` hooks): a long prompt (over 1,200 characters or 15 lines) is treated as pasted material, and no rules are saved from it. Pasting a GitHub thread once saved 17 of its sentences to `.memro/rules.md`. Add rules from long prompts with `memro rules` or by editing the file.
 - **A one-off "do not use any tools" is no longer saved as a repo rule** (`memro-cli` hooks): "don't use / import / install X" becomes a rule only when it names something specific (`moment`, lodash, `Intl`); "any tools", "anything", "the internet" and the like are instructions for that task. Words inside quotation marks and sentences that end in a question mark don't count either (quoting a bug report about rule capture once saved three of its sentences as rules), and "as a rule" counts only as "As a rule, …".
 - **Shell commands no longer claim pieces of code as files** (`memro-cli` hooks): a `>` inside quotes (`python -c 'a > b'`, `awk '$1 > 3'`, `--jq '{…}'`) isn't a write, `< file` and `2> file` don't make their words into files for `tee` and `rm`, and after `cd` relative paths land in that folder (or are skipped when the folder is a variable). Before, an agent could hold names like `memro/{` or `memro/2>`, and every such name fetched unrelated memories.
 - **No memories for files outside a repo** (`memro-cli` hooks): editing a scratch file no longer searches Memro for its temp path.
