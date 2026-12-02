@@ -427,7 +427,7 @@ test("a commit or add that would take another live session's uncommitted edits i
   const live = [{ resource: "agents/claude-code:fff00000", session_id: "claude-code:fff00000", reason: "idle · shop" }];
   serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
   const me = (command) => ({ ...bash(command), cwd: repo });
-  for (const cmd of ["git add -A", "git add .", "git add a.js", "git commit -am wip"]) {
+  for (const cmd of ["git add -A", "git add .", "git add a.js", "git add *.js", "git add -- ./", `git -C ${repo} add a.js`, "git commit -am wip"]) {
     const out = await handle(me(cmd), cfg);
     assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /claude-code:fff00000 \(shop\/a\.js\).*git reset -q -- <file>/, cmd);
@@ -440,11 +440,35 @@ test("a commit or add that would take another live session's uncommitted edits i
   // A window that's gone (no status on the board) doesn't block anyone.
   serve((route) => (route.startsWith("/coordination/active") ? { claims: [] } : { granted: true }));
   assert.equal(await handle(me("git commit -am wip"), cfg), null);
-  // Once the other session commits a.js itself, its ledger no longer lists it.
-  serve((route) => (route.startsWith("/coordination/active") ? { claims: [] } : { granted: true }));
-  await handle({ ...bash("git commit -am theirs"), session_id: "fff0000011112222", cwd: repo }, cfg);
+  // Its commit attempt alone doesn't clear the ledger (the commit could still fail)…
   serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  const them = (event, extra = {}) => ({ hook_event_name: event, session_id: "fff0000011112222", cwd: repo, ...extra });
+  await handle({ ...bash("git commit -am theirs"), session_id: "fff0000011112222", cwd: repo }, cfg);
+  assert.equal((await handle(me("git add a.js"), cfg))?.hookSpecificOutput.permissionDecision, "deny");
+  // …but once a.js is committed, the end of its turn drops it.
+  g("commit", "-q", "-am", "theirs");
+  await handle(them("Stop", { last_assistant_message: "done" }), cfg);
+  fs.writeFileSync(path.join(repo, "a.js"), "mine now");
   assert.equal(await handle(me("git add a.js"), cfg), null);
+});
+
+test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
+  const repo = path.join(TEST_DIR, "rejected-edit");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  g("init", "-q"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.mkdirSync(path.join(repo, "src")); fs.writeFileSync(path.join(repo, "src", "c.js"), "1");
+  g("add", "."); g("commit", "-q", "-m", "init");
+  const live = [{ resource: "agents/claude-code:eee00000", session_id: "claude-code:eee00000", reason: "idle · shop" }];
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  await handle({ ...edit(path.join(repo, "src", "c.js")), session_id: "eee0000011112222", cwd: repo }, cfg); // claimed, then the user said no
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "mine");
+  const me = (command) => ({ ...bash(command), cwd: repo });
+  assert.equal((await handle(me("git add src/"), cfg))?.hookSpecificOutput.permissionDecision, "deny", "a folder matches the file inside it");
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "1"); // their side: the file was never changed
+  await handle({ hook_event_name: "Stop", session_id: "eee0000011112222", cwd: repo, last_assistant_message: "ok" }, cfg);
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "mine");
+  assert.equal(await handle(me("git add src/"), cfg), null);
 });
 
 test("a long, pasted prompt saves no rules", () => {

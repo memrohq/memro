@@ -630,6 +630,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules]);
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
+      pruneEdits(session);
       if (inbox.length) return { decision: "block", reason: formatMessages(inbox, session) };
       await releaseFiles(cfg, session, { note: handoffNote(session, task, input.last_assistant_message || lastAssistantText(input.transcript_path)) });
       return null;
@@ -736,45 +737,64 @@ const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k
 // this session's commit (anthropics/claude-code#88862: attribution lost, pushed).
 const GIT_STAGES = /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|add)\b/;
 
-/** The files a `git add` or `git commit` in `cwd` would stage or commit, as absolute paths.
+/** The files a `git add` or `git commit` would stage or commit, as absolute paths, and
+ * the folder git runs in (`-C <dir>` moves it). Paths, folders and patterns are resolved
+ * by git itself, so `git add src/` and `git add *.js` match what git will take.
  * shortcut: reads the first add/commit in the command; `git commit <paths>` without `--`
  * is treated as committing the index. */
 export function filesStaged(command, cwd) {
-  const top = git(cwd, "rev-parse", "--show-toplevel");
-  if (!top) return [];
-  const lines = (...args) => git(cwd, ...args).split("\n").map((l) => l.trim()).filter(Boolean);
   const seg = command.split(/&&|\|\||[;|\n]/).find((x) => GIT_STAGES.test(x)) || "";
-  const words = seg.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+  const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
+  const c = words.indexOf("-C");
+  if (c >= 0 && words[c + 1]) cwd = path.resolve(cwd, words[c + 1]);
+  const top = git(cwd, "rev-parse", "--show-toplevel");
+  if (!top) return { files: [], cwd };
   const at = words.findIndex((w) => w === "commit" || w === "add");
-  const verb = words[at];
   const rest = words.slice(at + 1);
   const dash = rest.indexOf("--");
-  const fromTop = (l) => l.map((f) => path.join(top, f));
   // Porcelain lines are "XY path" and the status columns can start with a space, so read them untrimmed.
-  const changed = () => {
+  const changed = (specs = []) => {
     let out = "";
-    try { out = execFileSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }); } catch { /* not a repo */ }
-    return fromTop(out.split("\n").filter(Boolean).map((l) => l.slice(3).replace(/^.* -> /, "")));
+    try { out = execFileSync("git", ["status", "--porcelain", "--", ...specs], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }); } catch { /* not a repo */ }
+    return out.split("\n").filter(Boolean).map((l) => path.join(top, l.slice(3).replace(/^.* -> /, "")));
   };
-  if (verb === "add") {
-    const args = (dash >= 0 ? rest.slice(dash + 1) : rest).filter((w) => !w.startsWith("-") || w === "-A");
-    if (rest.some((w) => w === "-A" || w === "--all" || w === "-u" || w === "--update") || args.includes(".")) return changed();
-    return args.filter((w) => w !== "-A").map((w) => path.resolve(cwd, w.replace(/^(["'])(.*)\1$/, "$2")));
+  const fromTop = (...args) => git(cwd, ...args).split("\n").filter(Boolean).map((f) => path.join(top, f.trim()));
+  const specs = dash >= 0 ? rest.slice(dash + 1) : [];
+  if (words[at] === "add") {
+    const args = dash >= 0 ? specs : rest.filter((w) => !w.startsWith("-"));
+    const everything = rest.some((w) => ["-A", "--all", "-u", "--update"].includes(w)) || args.includes(".");
+    return { files: everything ? changed() : args.length ? changed(args) : [], cwd };
   }
-  if (dash >= 0) return rest.slice(dash + 1).map((w) => path.resolve(cwd, w.replace(/^(["'])(.*)\1$/, "$2")));
-  const staged = fromTop(lines("diff", "--cached", "--name-only"));
+  if (specs.length) return { files: changed(specs), cwd };
+  const staged = fromTop("diff", "--cached", "--name-only");
   const all = rest.some((w) => w === "--all" || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(w));
-  return all ? [...new Set([...staged, ...fromTop(lines("diff", "--name-only"))])] : staged;
+  return { files: all ? [...new Set([...staged, ...fromTop("diff", "--name-only")])] : staged, cwd };
+}
+
+/** Keep only ledger entries whose file is still changed on disk: a committed or
+ * reverted file drops out, and so does one whose edit the user rejected. Run when the
+ * turn ends, not at commit time, since a commit can still fail. */
+function pruneEdits(session) {
+  const edits = readEdits(session);
+  if (!edits.length) return;
+  const dirty = new Map(); // checkout -> Set of resources still changed
+  const keep = edits.filter((e) => {
+    if (!dirty.has(e.checkout)) {
+      const dir = e.checkout.slice(0, e.checkout.lastIndexOf("@"));
+      dirty.set(e.checkout, new Set(filesStaged("git add -A", dir).files.map((f) => locate(f, dir).resource)));
+    }
+    return dirty.get(e.checkout).has(e.resource);
+  });
+  if (keep.length !== edits.length) writeEdits(session, keep);
 }
 
 /** Refusal text when an add or commit would take files another live session in
- * this checkout edited and hasn't committed, or null. Also clears this session's
- * ledger for the files it commits. */
+ * this checkout edited and hasn't committed, or null. */
 async function commitCheck(cfg, command, cwd, session) {
-  const files = filesStaged(command, cwd);
-  if (!files.length) return null;
-  const here = checkoutOf(cwd);
-  const mine = new Set(files.map((f) => locate(f, cwd).resource));
+  const staged = filesStaged(command, cwd);
+  if (!staged.files.length) return null;
+  const here = checkoutOf(staged.cwd);
+  const mine = new Set(staged.files.map((f) => locate(f, staged.cwd).resource));
   const dir = path.join(os.homedir(), ".memro", "hooks");
   const theirs = new Map(); // session -> resources
   let names = [];
@@ -787,7 +807,6 @@ async function commitCheck(cfg, command, cwd, session) {
     const hit = list.filter((e) => e.checkout === here && mine.has(e.resource)).map((e) => e.resource);
     if (hit.length) theirs.set(n.slice("edits-".length, -".json".length), hit);
   }
-  if (/\bcommit\b/.test(command)) writeEdits(session, readEdits(session).filter((e) => !(e.checkout === here && mine.has(e.resource))));
   if (!theirs.size) return null;
   // Only sessions still running count: a window that crashed left its ledger behind.
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
