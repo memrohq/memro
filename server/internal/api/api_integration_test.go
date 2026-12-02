@@ -85,6 +85,7 @@ type env struct {
 	t   *testing.T
 	srv *httptest.Server
 	st  *store.Store
+	api *api.Server
 }
 
 type agent struct {
@@ -143,7 +144,7 @@ func setup(t *testing.T, customize ...func(*api.Deps)) *env {
 	srv := api.NewServer(deps)
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	return &env{t, hs, st}
+	return &env{t, hs, st, srv}
 }
 
 // do sends a request; sign is "", "v1" or "v2".
