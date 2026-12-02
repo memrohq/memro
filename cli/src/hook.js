@@ -292,10 +292,19 @@ export const repoOf = (cwd = process.cwd()) => {
 // task instruction, so only a ban on using something counts, and only when it
 // names that thing: "do not use any tools" is an instruction for this one task
 // (it once became a repo rule every later agent obeyed).
-const STANDING = /\b(never|always|from now on|as a rule)\b/i;
+const STANDING = /\b(never|always|from now on)\b|\bas a rule\s*,/i; // "as a rule, …", not "treats X as a rule"
 const DONT_USE = /\b(?:don't|do not)\s+(?:use|import|install)\s+(\S+)/i;
 const GENERIC = /^(?:any|anything|the|a|an|this|that|these|those|it|them|tools?|other|more|extra|external|your|my|our|web|internet|network|subagents?)\b/i;
-const isRule = (x) => STANDING.test(x) || (DONT_USE.test(x) && !GENERIC.test(x.match(DONT_USE)[1].replace(/^[`"']/, "")));
+// Words in quotation marks are being talked about, not said ("treats \"don't use X\"
+// as a rule"), and a question asks rather than decides: quoting a bug report
+// about rule capture once saved three of its sentences as rules.
+const QUOTED_WORDS = /"[^"\n]*"|“[^”\n]*”/g;
+const isRule = (sentence) => {
+  const x = sentence.replace(QUOTED_WORDS, "");
+  if (/\?\s*$/.test(x)) return false;
+  const banned = x.match(DONT_USE);
+  return STANDING.test(x) || (!!banned && !GENERIC.test(banned[1].replace(/^[`']/, "")));
+};
 
 /** The prompt's rule sentences ("never…", "always…", "don't use…"), each with the sentence after it, which usually says why. */
 // Text in a prompt that the user didn't write: notices and reports the tool
