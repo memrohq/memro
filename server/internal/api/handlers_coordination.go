@@ -78,10 +78,14 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
 		s.changed(scopeKey)
 		// Machines with a local coordinator hold files the cloud only sees as
-		// presence: advisory, so the claim stands and the caller is told.
+		// presence, and an agent editing it anyway in another checkout leaves an
+		// intent: both advisory, so the claim stands and the caller is told.
 		if !strings.HasPrefix(req.Resource, "agents/") {
-			if others, err := s.store.PresenceOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil && len(others) > 0 {
-				result.Elsewhere = others
+			if others, err := s.store.PresenceOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil {
+				result.Elsewhere = append(result.Elsewhere, others...)
+			}
+			if others, err := s.store.IntentsOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil {
+				result.Elsewhere = append(result.Elsewhere, others...)
 			}
 		}
 	}

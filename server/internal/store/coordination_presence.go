@@ -90,3 +90,28 @@ func (s *Store) PresenceOverlapping(ctx context.Context, scopeKey, resource, ses
 	}
 	return out, rows.Err()
 }
+
+// IntentsOverlapping lists other sessions' live intents on resource (or a
+// folder holding it, or a file inside it), as presence: how an agent editing
+// a held file in another checkout tells the holder it is there too.
+func (s *Store) IntentsOverlapping(ctx context.Context, scopeKey, resource, session string) ([]Presence, error) {
+	resource = NormalizeResource(resource)
+	rows, err := s.Pool.Query(ctx, `SELECT session, resource, intent, created_at
+		FROM coordination_intents
+		WHERE scope_key = $1 AND expires_at > NOW() AND session <> $3 AND resource NOT LIKE $4 AND `+overlapsSQL+`
+		ORDER BY created_at DESC LIMIT 5`, scopeKey, resource, session, "inbox/%", containingFolders(resource))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Presence{}
+	for rows.Next() {
+		var p Presence
+		if err := rows.Scan(&p.Session, &p.Resource, &p.Intent, &p.Since); err != nil {
+			return nil, err
+		}
+		p.UpdatedAt = p.Since
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
