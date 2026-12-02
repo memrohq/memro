@@ -15,6 +15,7 @@ const { parseArgs } = await import("../src/cli.js");
 
 const binDir = path.join(HOME, ".memro", "bin");
 const asset = assetName();
+const EXE = process.platform === "win32" ? ".exe" : "";
 
 /** A fake GitHub: the latest release is `tag`, its asset is `body`, its checksum `sum`. */
 const github = ({ tag = "v0.1.9", body = "#!/bin/sh\necho memrod\n", sum } = {}) => {
@@ -43,8 +44,8 @@ test("the latest release is downloaded once, checked against its checksum, and r
   fs.rmSync(binDir, { recursive: true, force: true });
   const gh = github();
   const file = await findMemrod({ env: {}, fetchImpl: gh.fetchImpl });
-  assert.equal(file, path.join(binDir, "memrod-v0.1.9"));
-  assert.equal(fs.statSync(file).mode & 0o111, 0o111, "executable");
+  assert.equal(file, path.join(binDir, `memrod-v0.1.9${EXE}`));
+  if (!EXE) assert.equal(fs.statSync(file).mode & 0o111, 0o111, "executable"); // Windows has no execute bit
   assert.ok(gh.calls.some((u) => u.endsWith(`/releases/download/v0.1.9/${asset}`)));
   const again = github();
   assert.equal(await findMemrod({ env: {}, fetchImpl: again.fetchImpl }), file);
@@ -54,14 +55,14 @@ test("the latest release is downloaded once, checked against its checksum, and r
 test("a binary that doesn't match its checksum is not kept or run", { skip: !asset }, async () => {
   fs.rmSync(binDir, { recursive: true, force: true });
   await assert.rejects(findMemrod({ env: {}, fetchImpl: github({ tag: "v0.2.0", sum: "0".repeat(64) }).fetchImpl }), /didn't match its checksum/);
-  assert.equal(fs.existsSync(path.join(binDir, "memrod-v0.2.0")), false);
+  assert.equal(fs.existsSync(path.join(binDir, `memrod-v0.2.0${EXE}`)), false);
 });
 
 test("offline, the copy already downloaded is used", { skip: !asset }, async () => {
   fs.rmSync(binDir, { recursive: true, force: true });
   await findMemrod({ env: {}, fetchImpl: github({ tag: "v0.1.9" }).fetchImpl });
   const offline = async () => { throw new Error("offline"); };
-  assert.equal(await findMemrod({ env: {}, fetchImpl: offline }), path.join(binDir, `memrod-v0.1.9${process.platform === "win32" ? ".exe" : ""}`));
+  assert.equal(await findMemrod({ env: {}, fetchImpl: offline }), path.join(binDir, `memrod-v0.1.9${EXE}`));
   fs.rmSync(binDir, { recursive: true, force: true });
   await assert.rejects(findMemrod({ env: {}, fetchImpl: offline }), /go install github.com\/memrohq\/memro\/memrod@latest/);
 });

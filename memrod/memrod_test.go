@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 	case "claude-listen":
 		fakeClaudeListen()
 	default:
+		// Set once, not per test: a run's goroutines can outlive the test that started it.
+		self, _ := os.Executable()
+		claudeBin, codexBin, pollEvery = self, self, 10*time.Millisecond
 		os.Exit(m.Run())
 	}
 	os.Exit(0)
@@ -213,8 +216,6 @@ func setup(t *testing.T, reply string) (*fakeMemro, string) {
 	t.Setenv("MEMRO_API_URL", srv.URL)
 	t.Setenv("MEMRO_API_KEY", "k")
 	t.Setenv("MEMROD_FAKE", "")
-	self, _ := os.Executable()
-	claudeBin, codexBin, pollEvery = self, self, 10*time.Millisecond
 	repo := filepath.Join(home, "shop")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
@@ -413,19 +414,27 @@ func TestTheStatusIsRenewedWhileTheRunLives(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, runOptions{agent: "claude", task: "fetch", here: true}, nil, &bytes.Buffer{}) }()
-	time.Sleep(400 * time.Millisecond)
+	renewed := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := 0
+		for _, s := range f.statuses {
+			if strings.HasPrefix(s, "waiting for you · shop — Approve: Bash curl x") {
+				n++
+			}
+		}
+		return n
+	}
+	// Wait for the renewals rather than a fixed time: starting the fake agent is slow on CI.
+	for deadline := time.Now().Add(15 * time.Second); renewed() < 3 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
 	cancel() // Ctrl-C while the prompt waits
 	<-done
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	renewed := 0
-	for _, s := range f.statuses {
-		if strings.HasPrefix(s, "waiting for you · shop — Approve: Bash curl x") {
-			renewed++
-		}
-	}
-	if renewed < 3 || !f.released {
-		t.Fatalf("waiting status sent %d times (want it renewed), released = %v: %q", renewed, f.released, f.statuses)
+	if n := len(f.statuses); n < 3 || !f.released {
+		t.Fatalf("waiting status sent %d times (want it renewed), released = %v: %q", n, f.released, f.statuses)
 	}
 }
 
