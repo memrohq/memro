@@ -311,8 +311,17 @@ const isRule = (sentence) => {
 // injects (a subagent's findings once became a "rule"), and pasted documents.
 const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/g; // closing tags can carry an id too
 
+// A long prompt is mostly pasted material (a bug report, a thread, a doc) that the
+// hook can't tell from typed text, and pasting one once saved 17 of its sentences
+// as rules. A missed rule costs little (it can be added with `memro rules`); a
+// wrong one is obeyed by every agent.
+const PASTED_LENGTH = 1200;
+const PASTED_LINES = 15;
+
 export function statedRules(prompt = "") {
-  const sentences = String(prompt).replace(NOT_TYPED, "\n").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const typed = String(prompt).replace(NOT_TYPED, "\n");
+  if (typed.length > PASTED_LENGTH || typed.split("\n").length > PASTED_LINES) return [];
+  const sentences = typed.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
   return sentences.flatMap((x, i) => (isRule(x) && x.length >= 12 ? [`${x}${sentences[i + 1] ? ` ${sentences[i + 1]}` : ""}`.slice(0, 400)] : []));
 }
 
@@ -502,6 +511,19 @@ async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
 }
 
 // The files this turn edited, for the handoff note at its end.
+// Files a session edited and hasn't committed yet, as { resource, checkout }. Unlike
+// the touched list it outlives the turn, since an idle session's uncommitted edits
+// are still on disk; it is pruned when the session commits them and removed at
+// SessionEnd. The commit check reads other sessions' ledgers on this machine.
+const editsFile = (session) => path.join(os.homedir(), ".memro", "hooks", `edits-${session.replace(/[^\w-]/g, "_")}.json`);
+const readEdits = (session) => { try { return JSON.parse(fs.readFileSync(editsFile(session), "utf8")); } catch { return []; } };
+function writeEdits(session, list) {
+  try {
+    fs.mkdirSync(path.dirname(editsFile(session)), { recursive: true });
+    fs.writeFileSync(editsFile(session), JSON.stringify(list.slice(-500)));
+  } catch { /* the commit check then misses this edit */ }
+}
+
 const touchedFile = (session) => path.join(os.homedir(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
 const readTouched = (session) => { try { return JSON.parse(fs.readFileSync(touchedFile(session), "utf8")); } catch { return []; } };
 function writeTouched(session, list) {
@@ -580,6 +602,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
+    fs.rmSync(editsFile(session), { force: true });
     return null;
   }
 
@@ -607,6 +630,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules]);
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
+      pruneEdits(session);
       if (inbox.length) return { decision: "block", reason: formatMessages(inbox, session) };
       await releaseFiles(cfg, session, { note: handoffNote(session, task, input.last_assistant_message || lastAssistantText(input.transcript_path)) });
       return null;
@@ -637,6 +661,13 @@ export async function handle(input, cfg, tool = "claude-code") {
         `Memro: \`${command.match(GIT_WIPES)[0]}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. ` +
         "Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.",
       );
+    }
+  }
+  if (command && GIT_STAGES.test(command)) {
+    const verdict = await commitCheck(cfg, command, input.cwd, session);
+    if (verdict) {
+      log({ tool, session, outcome: "commit-deny", command: command.slice(0, 200) });
+      return deny(verdict);
     }
   }
   const warnings = ruleWarnings(input, tool, session);
@@ -701,6 +732,93 @@ export function shellFiles(command = "") {
 const QUOTED = { "<": "\uE000", ">": "\uE001", ";": "\uE002", "|": "\uE003", "&": "\uE004", "\n": "\uE005" };
 const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k]));
 
+// git add and git commit act on the whole index, not on the caller's own files:
+// in a shared checkout they can sweep another session's uncommitted edits into
+// this session's commit (anthropics/claude-code#88862: attribution lost, pushed).
+const GIT_STAGES = /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|add)\b/;
+
+/** The files a `git add` or `git commit` would stage or commit, as absolute paths, and
+ * the folder git runs in (`-C <dir>` moves it). Paths, folders and patterns are resolved
+ * by git itself, so `git add src/` and `git add *.js` match what git will take.
+ * shortcut: reads the first add/commit in the command; `git commit <paths>` without `--`
+ * is treated as committing the index. */
+export function filesStaged(command, cwd) {
+  const seg = command.split(/&&|\|\||[;|\n]/).find((x) => GIT_STAGES.test(x)) || "";
+  const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
+  const c = words.indexOf("-C");
+  if (c >= 0 && words[c + 1]) cwd = path.resolve(cwd, words[c + 1]);
+  const top = git(cwd, "rev-parse", "--show-toplevel");
+  if (!top) return { files: [], cwd };
+  const at = words.findIndex((w) => w === "commit" || w === "add");
+  const rest = words.slice(at + 1);
+  const dash = rest.indexOf("--");
+  // Porcelain lines are "XY path" and the status columns can start with a space, so read them untrimmed.
+  const changed = (specs = []) => {
+    let out = "";
+    try { out = execFileSync("git", ["status", "--porcelain", "--", ...specs], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }); } catch { /* not a repo */ }
+    return out.split("\n").filter(Boolean).map((l) => path.join(top, l.slice(3).replace(/^.* -> /, "")));
+  };
+  const fromTop = (...args) => git(cwd, ...args).split("\n").filter(Boolean).map((f) => path.join(top, f.trim()));
+  const specs = dash >= 0 ? rest.slice(dash + 1) : [];
+  if (words[at] === "add") {
+    const args = dash >= 0 ? specs : rest.filter((w) => !w.startsWith("-"));
+    const everything = rest.some((w) => ["-A", "--all", "-u", "--update"].includes(w)) || args.includes(".");
+    return { files: everything ? changed() : args.length ? changed(args) : [], cwd };
+  }
+  if (specs.length) return { files: changed(specs), cwd };
+  const staged = fromTop("diff", "--cached", "--name-only");
+  const all = rest.some((w) => w === "--all" || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(w));
+  return { files: all ? [...new Set([...staged, ...fromTop("diff", "--name-only")])] : staged, cwd };
+}
+
+/** Keep only ledger entries whose file is still changed on disk: a committed or
+ * reverted file drops out, and so does one whose edit the user rejected. Run when the
+ * turn ends, not at commit time, since a commit can still fail. */
+function pruneEdits(session) {
+  const edits = readEdits(session);
+  if (!edits.length) return;
+  const dirty = new Map(); // checkout -> Set of resources still changed
+  const keep = edits.filter((e) => {
+    if (!dirty.has(e.checkout)) {
+      const dir = e.checkout.slice(0, e.checkout.lastIndexOf("@"));
+      dirty.set(e.checkout, new Set(filesStaged("git add -A", dir).files.map((f) => locate(f, dir).resource)));
+    }
+    return dirty.get(e.checkout).has(e.resource);
+  });
+  if (keep.length !== edits.length) writeEdits(session, keep);
+}
+
+/** Refusal text when an add or commit would take files another live session in
+ * this checkout edited and hasn't committed, or null. */
+async function commitCheck(cfg, command, cwd, session) {
+  const staged = filesStaged(command, cwd);
+  if (!staged.files.length) return null;
+  const here = checkoutOf(staged.cwd);
+  const mine = new Set(staged.files.map((f) => locate(f, staged.cwd).resource));
+  const dir = path.join(os.homedir(), ".memro", "hooks");
+  const theirs = new Map(); // session -> resources
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.startsWith("edits-") && n.endsWith(".json")); } catch { /* no ledgers */ }
+  const own = path.basename(editsFile(session));
+  for (const n of names) {
+    if (n === own) continue;
+    let list = [];
+    try { list = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")); } catch { continue; }
+    const hit = list.filter((e) => e.checkout === here && mine.has(e.resource)).map((e) => e.resource);
+    if (hit.length) theirs.set(n.slice("edits-".length, -".json".length), hit);
+  }
+  if (!theirs.size) return null;
+  // Only sessions still running count: a window that crashed left its ledger behind.
+  const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
+  const live = new Map(claims.filter((c) => c.resource.startsWith("agents/") && c.session_id !== session).map((c) => [c.session_id.replace(/[^\w-]/g, "_"), c.session_id]));
+  const who = [...theirs].filter(([k]) => live.has(k)).map(([k, rs]) => `${live.get(k)} (${rs.join(", ")})`);
+  if (!who.length) return null;
+  const verb = /\bcommit\b/.test(command) ? "commit" : "add";
+  return `Memro: \`git ${verb}\` would take files another agent in this checkout changed and hasn't committed: ${who.join("; ")}. ` +
+    "Their work would land in your commit under your name. Commit only your own files by path (git commit -m \"…\" -- <your files>), " +
+    "and unstage theirs with git reset -q -- <file>. If the user wants them committed together, ask the user.";
+}
+
 /** Other agents with work in the checkout at `cwd`: who holds files there, or
  * has its status there (an idle agent's uncommitted edits are still on disk). */
 async function othersHere(cfg, cwd, session) {
@@ -761,6 +879,8 @@ async function claimFile(cfg, file, cwd, session, tool) {
     if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
+    const edits = readEdits(session);
+    if (!edits.some((e) => e.resource === resource && e.checkout === checkout)) writeEdits(session, [...edits, { resource, checkout }]);
     // Granted here, but someone else has it too: another machine's coordinator,
     // or an agent that edited it anyway in another checkout (advisory, since
     // separate checkouts only meet at merge time).

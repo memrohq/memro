@@ -94,7 +94,8 @@ npx memro-cli connect --project
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
-   in the folder. Codex runs a new hook only after you trust it once: open Codex and
+   in the folder. `git add` and `git commit` are refused when they'd take files
+   another live agent changed and hasn't committed; commit your own by path. Codex runs a new hook only after you trust it once: open Codex and
    run `/hooks`. Pass `--no-hooks` to skip all of this; `disconnect` removes it.
 
 Existing settings and other servers are kept; the original file is saved
