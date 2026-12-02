@@ -593,6 +593,7 @@ test("statedRules picks rule sentences with the reason after them, and nothing f
   const report = "<system-reminder>\n<agent-message from=\"a1\">\n  The env vars are always present.\n</agent-message>\n</system-reminder>";
   assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), ["Never push to main directly."]);
   assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
+  assert.deepEqual(statedRules('<system-reminder id="a1">Snapshots never add commits.</system-reminder id="a1">\nShip it.'), []);
   assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
   // A ban that names nothing in particular is an instruction for this task, not a rule.
   assert.deepEqual(statedRules("Reply with exactly one word: ready. Do not use any tools."), []);

@@ -309,7 +309,7 @@ const isRule = (sentence) => {
 /** The prompt's rule sentences ("never…", "always…", "don't use…"), each with the sentence after it, which usually says why. */
 // Text in a prompt that the user didn't write: notices and reports the tool
 // injects (a subagent's findings once became a "rule"), and pasted documents.
-const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1>/g;
+const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/g; // closing tags can carry an id too
 
 export function statedRules(prompt = "") {
   const sentences = String(prompt).replace(NOT_TYPED, "\n").split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
