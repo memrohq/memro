@@ -2,7 +2,7 @@
 // the client keeps its MCP config, how to tell it is installed, and how to add
 // or remove the Memro server in that file's format.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -289,6 +289,68 @@ const xdgConfig = () => process.env.XDG_CONFIG_HOME || path.join(home(), ".confi
 const ours = (h) => h?.command?.includes(".memro/hooks/");
 const isOurs = (group) => ours(group) || group?.hooks?.some(ours);
 
+/** The folder of this Node that will still hold it after an upgrade: the one on
+ * PATH (Homebrew's is a link to the versioned folder), except a folder that is
+ * only there for this run. */
+export function nodeDir({ env = process.env, execPath = process.execPath } = {}) {
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
+  const self = real(execPath) || execPath;
+  const exe = process.platform === "win32" ? "node.exe" : "node";
+  const dirs = (env.PATH || env.Path || "").split(path.delimiter)
+    .filter((d) => path.isAbsolute(d) && !/[\\/](node_modules|fnm_multishells)[\\/]/.test(d + path.sep));
+  return dirs.find((d) => real(path.join(d, exe)) === self) || path.dirname(self);
+}
+
+const PLAIN = /^[^\s"'`$%&|<>^()!;,]+$/; // needs no quotes in any Windows shell
+
+/** A Windows path as one unquoted word, or null: PowerShell takes a quoted
+ * command for text and `cmd /c` mangles it, so spaces go by the 8.3 name. */
+function plainWindowsPath(file) {
+  let p = file;
+  if (!PLAIN.test(p)) {
+    if (/["%]/.test(p)) return null;
+    const r = spawnSync(process.env.ComSpec || "cmd.exe", [`/d /s /c "for %I in ("${p}") do @echo %~sI"`], { encoding: "utf8", windowsVerbatimArguments: true, timeout: 5000 });
+    p = (r.stdout || "").trim();
+  }
+  return PLAIN.test(p) && fs.existsSync(p) ? p.replaceAll("\\", "/") : null;
+}
+
+/** How a hook starts Node. A tool can run without Node on its PATH (opened
+ * before Node was installed, or from the Dock with nvm), and then a bare
+ * `node` silently claims nothing. Windows gets the full path, since its hooks
+ * may run in bash, PowerShell or cmd; elsewhere PATH's own node still wins and
+ * this Node's folder is the fallback. */
+export function nodeCommand(dir = nodeDir()) {
+  if (process.platform === "win32") return plainWindowsPath(path.join(dir, "node.exe")) || "node";
+  return `PATH="$PATH":'${dir.replaceAll("'", "'\\''")}' node`;
+}
+
+/** A tool's hooks: {} when fine or not installed, else { problem } (they can't
+ * run) or { note } (they run only while the tool has Node on its PATH). Reads
+ * the settings only: a project's could come from anyone, so nothing is run. */
+export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
+  const t = HOOK_TARGETS[tool];
+  const target = t && hookSettingsFile(scope, cwd, tool);
+  if (!target || !fs.existsSync(target)) return {};
+  let note;
+  if (!t.plugin) {
+    let cfg;
+    try { cfg = readJSON(target); } catch { return {}; }
+    const commands = Object.values(cfg.hooks || {}).flat().flatMap((g) => [g, ...(g?.hooks || [])])
+      .filter((h) => typeof h?.command === "string" && ours(h)).map((h) => h.command);
+    if (!commands.length) return {};
+    for (const command of commands) {
+      const exe = command.match(/^(\S+[\\/]node(?:\.exe)?) /)?.[1];
+      const dir = command.match(/^PATH="\$PATH":'(.*)' node /)?.[1].replaceAll("'\\''", "'");
+      if (exe && !fs.existsSync(exe)) return { problem: `its hooks can't run: no Node at ${exe}` };
+      if (!exe && !onPath("node") && !(dir && fs.existsSync(path.join(dir, "node")))) return { problem: "its hooks can't run: Node isn't found" };
+      if (!exe && !dir) note = "its hooks need Node on the PATH it was opened with";
+    }
+  }
+  if (!fs.existsSync(HOOK_FILE())) return { problem: "its hooks can't run: the hook script is gone" };
+  return note ? { note } : {};
+}
+
 /** Where each tool keeps its hooks and which events Memro hooks into (event →
  * matcher). The project Claude Code file is the local, uncommitted one because
  * the command names a path on this machine. Timeouts are in seconds unless
@@ -333,13 +395,15 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const target = hookSettingsFile(scope, cwd, tool);
   if (t.plugin) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(new URL("./opencode-plugin.js", import.meta.url), target);
+    const plugin = fs.readFileSync(new URL("./opencode-plugin.js", import.meta.url), "utf8");
+    const exe = path.join(nodeDir(), process.platform === "win32" ? "node.exe" : "node");
+    fs.writeFileSync(target, plugin.replace('const NODE = "node";', () => `const NODE = ${JSON.stringify(exe)};`));
     return target;
   }
   const cfg = readJSON(target);
   if (t.flat) cfg.version ??= 1;
   cfg.hooks ||= {};
-  const command = `node ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}`;
+  const command = `${nodeCommand()} ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}`;
   for (const [event, matcher] of Object.entries(t.events)) {
     // A tool-call hook may wait up to 60 s for a held file (hook.js waitMs).
     const seconds = t.timeouts?.[event] || (/tool|shell/i.test(event) ? 90 : 10);

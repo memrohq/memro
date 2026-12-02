@@ -53,7 +53,9 @@ Usage
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
                              you answer with yes, no or an instruction
-                             (--here: in this checkout; -- <flags>: the agent's own)
+                             (--here: in this checkout; --listen: when done, stay
+                             idle and take the next memro send as a new turn;
+                             -- <flags>: the agent's own)
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you
@@ -77,7 +79,7 @@ Options
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, passthrough: [] };
+  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
@@ -88,6 +90,8 @@ export function parseArgs(argv) {
       break;
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
+    } else if (a === "--listen" && opts.command === "run") {
+      opts.listen = true;
     } else if (a === "--client" || a === "--clients") {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {
@@ -810,6 +814,7 @@ async function doctor(opts) {
     const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
     (r.problem ? ui.fail : ui.ok)(name, detail);
     for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
+    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote} · npx memro-cli connect --client ${r.client.id}`));
     if (r.instructions === false) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no Memro note in its instructions: it uses Memro only when asked`));
   }
   ui.gap();
@@ -817,7 +822,7 @@ async function doctor(opts) {
   process.exitCode = broken ? 1 : 0;
   ui.outro(
     broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "Everything checks out.",
-    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config.",
+    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }
 
