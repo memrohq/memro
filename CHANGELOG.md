@@ -7,6 +7,8 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.5] - 2026-12-04
+
 ### Fixed
 - **Agents can save to Memro in Claude Code without a permission prompt** (`memro-cli`): `connect` pre-approves Memro's `remember` and `recall` tools in Claude Code's `permissions.allow`. Before, the first save asked the user, and in a headless run, or when the user said no, the memory was silently never saved. Tools the user already allows, denies or sets to ask are left as they are; `disconnect` removes only these two entries.
 
