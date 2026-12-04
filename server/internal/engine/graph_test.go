@@ -157,6 +157,8 @@ func TestExpandGraph(t *testing.T) {
 	}
 
 	// 4b. Graph neighbours pass the search filters, and the total respects limit.
+	// A coordination entry is filtered out; an old memory is not (search covers
+	// memories of any age).
 	claimID, oldID := uuid.New(), uuid.New()
 	for _, m := range []struct {
 		id       uuid.UUID
@@ -175,7 +177,7 @@ func TestExpandGraph(t *testing.T) {
 	}
 	resFiltered, _ := eng.ExpandGraph(ctx, qBounded, tenantID, hybridResults)
 	for _, r := range resFiltered {
-		if r.MemoryID == claimID.String() || r.MemoryID == oldID.String() {
+		if r.MemoryID == claimID.String() {
 			t.Errorf("graph expansion returned %s, which search filters exclude", r.MemoryID)
 		}
 	}

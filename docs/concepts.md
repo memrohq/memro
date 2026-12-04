@@ -66,7 +66,7 @@ server classifies the text for you.
 | `semantic` | Embedding similarity only | Paraphrased questions ("who runs infra?") |
 | `keyword` | Postgres full-text rank | Exact names, IDs, error strings |
 
-Search covers memories from the last 90 days. Semantic search needs an
+Search covers all of an agent's memories, however old. Semantic search needs an
 embedding provider. Memro Cloud has one; a self-hosted server without one
 falls back to keyword search. A newly stored memory is searchable by keyword
 at once and by meaning a moment later, once its embedding is computed.

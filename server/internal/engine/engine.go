@@ -59,8 +59,8 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 
 // --- Search -----------------------------------------------------------------
 
-// Search runs hybrid semantic + keyword search over an agent's memories from
-// the last 90 days. Semantic and keyword candidates are combined with
+// Search runs hybrid semantic + keyword search over all of an agent's
+// memories, however old. Semantic and keyword candidates are combined with
 // Reciprocal Rank Fusion (fuseRRF).
 func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, error) {
 	start := e.now()
@@ -318,10 +318,11 @@ func fuseRRF(semantic, keyword []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UU
 	return order, scores
 }
 
-// searchableFilter limits search to the last 90 days and leaves out task
-// coordination entries. Every search path, graph expansion included, uses it.
+// searchableFilter leaves out task coordination entries. Every search path,
+// graph expansion included, uses it. Memories of any age are searched: a
+// 90-day cutoff carried over from the Rust backend hid every older rule and
+// decision from recall (ADR 0036, P0).
 const searchableFilter = `
-		  AND m.created_at > NOW() - INTERVAL '90 days'
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))`
 
 // searchableIDs returns the ids that the search filters (agent, tenant,
