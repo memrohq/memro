@@ -759,6 +759,20 @@ test("brokenRules flags a never-rule's backticked term, as a whole term, and ign
   assert.deepEqual(brokenRules(rules, "git push --force origin main").map((b) => b.term), ["git push --force"]);
 });
 
+test("brokenRules doesn't flag the replacement a never-rule recommends", () => {
+  const term = (rule, text) => brokenRules([rule], text).map((b) => b.term);
+  const router = "Never use `next/router`: use `next/navigation`.";
+  assert.deepEqual(term(router, 'import { useRouter } from "next/navigation"'), [], "the recommended import");
+  assert.deepEqual(term(router, 'import { useRouter } from "next/router"'), ["next/router"]);
+  assert.deepEqual(term("Don't use `moment`, use `date-fns` instead.", "import { format } from 'date-fns'"), []);
+  assert.deepEqual(term("Never use `requests`; prefer `httpx`.", "httpx.get(url)"), []);
+  assert.deepEqual(term("Avoid `interface{}` (use `any`).", "func f(v any) {}"), []);
+  assert.deepEqual(term("Never use `var` - use `const`.", "const x = 1"), []);
+  assert.deepEqual(term("Never call `res.use()` in handlers.", "app.res.use()"), ["res.use()"], "a backticked .use stays whole");
+  assert.deepEqual(term("Never use `getServerSideProps` or `getStaticProps`: this project uses the App Router.", "export function getStaticProps() {}"), ["getStaticProps"], "every banned name before the clause");
+  assert.deepEqual(term("Never deploy on Fridays: use `make release` on Monday.", "make release"), [], "only a replacement is backticked");
+});
+
 test("brokenRules reads one bare word after the ban, and names nothing when the ban is a phrase", () => {
   const term = (rule, text) => brokenRules([rule], text).map((b) => b.term);
   assert.deepEqual(term("Never use Intl in cart code. POS has no ICU.", "new Intl.NumberFormat()"), ["Intl"]);
