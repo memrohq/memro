@@ -232,7 +232,9 @@ class MeasurableEvalRunner:
         print("=" * 70)
 
 def main():
-    base_url = os.environ.get("MEMRO_BASE_URL", "https://api.memro.co")
+    # A local server unless told otherwise: a run against production leaves its
+    # test agents there (the 2026-10-22 run left 21).
+    base_url = os.environ.get("MEMRO_BASE_URL", "http://localhost:8081")
     if len(sys.argv) > 1 and sys.argv[1].startswith("http"):
         base_url = sys.argv[1]
 

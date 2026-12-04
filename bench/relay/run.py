@@ -57,7 +57,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FIXTURE = HERE.parent / "coordination" / "fixture"
 MEMRO_MCP = ROOT / "mcp" / ".venv" / "bin" / "memro-mcp"
-MEMRO_API = os.environ.get("MEMRO_API_URL", "https://api.memro.co")  # a local server for runs past the 1,000-memory cap
+# A local server unless MEMRO_API_URL says otherwise: a run against production
+# leaves its agents and memories there (the 2026-11-18 run left 1,000).
+MEMRO_API = os.environ.get("MEMRO_API_URL", "http://localhost:8081")
 # The CLI whose hooks the memro-hooks arm installs (MEMRO_CLI: another checkout's cli/).
 MEMRO_CLI = Path(os.environ.get("MEMRO_CLI", ROOT / "cli")).resolve()
 
