@@ -1,24 +1,25 @@
-# Memro: rules your AI coding agents actually follow
+# Memro: long-term memory and coordination for coding agents
 
-**Tell one agent a rule once; every agent follows it.** Say "never use `Intl` in cart code" to Claude Code, and Codex, Cursor, Gemini CLI and OpenCode see it at every prompt, on every clone, and get a warning when an edit breaks it.
+**Your coding agents remember what earlier sessions learned, follow the rules you set in every tool, and stop overwriting each other's files.** Claude Code, Codex, Cursor, Gemini CLI and OpenCode, in a plain terminal or in herdr, T3 Code and Orca.
 
 ```bash
-npx memro-cli init      # no account: rules in .memro/rules.md, hooks in every agent tool
-npx memro-cli connect   # optional: shared memory and coordination across machines and teammates
+npx memro-cli connect   # memory and coordination: pick your tools, one sign-in
+npx memro-cli init      # or no account: rules in .memro/rules.md, hooks in every agent tool
 ```
 
-- **Caught as you say it:** "never…", "always…", "from now on…", "don't use…" in a prompt is saved to `.memro/rules.md` in your words. See it in `git diff`, fix it by editing a line, share it by committing.
-- **Shown to every agent, every prompt:** no search to miss it. In our [benchmark](docs/benchmarks/journal/2026-11-19-relay-rule-depth.md), with the rule buried among 3,000 facts, agents shown the rules this way avoided the trap 150/150 times; a notes file they were told to read, 139/150 (not a significant difference at our pre-set bar); search alone, 58/150.
-- **Checked on every edit:** name the thing to avoid ("never use Intl in cart code", or in backticks for anything longer than a word) and an edit or command that uses it gets a warning with the rule (Claude Code and Codex; warn only, never blocks).
-- **Memory and coordination too:** with an account, agents share long-term memory across tools and machines, and claim files so two agents don't edit one at once. Sync Slack, GitHub, Linear, Notion and [40+ more](https://memro.co/docs/connectors.html), hosted or self-hosted with Docker.
+<p align="center">
+  <img src="docs/assets/memro-coordination.gif" width="720" alt="Agents in herdr, T3 Code and Orca reach for the same file. Memro lets one edit it and tells the other who holds it, so it waits its turn instead of overwriting.">
+</p>
+
+- **Remembers across sessions and tools:** a decision, fix or preference saved in one tool comes back in the next session, in any tool. On LongMemEval's 496 questions, Memro's search puts every past conversation an answer needs in its top 10 results 90% of the time ([retrieval only, method and caveats](https://github.com/memrohq/memro/pull/131#issuecomment-7363305992)).
+- **Rules every agent follows:** "never…", "always…", "from now on…" in a prompt is saved to `.memro/rules.md` in your words and shown to every agent at every prompt. With the rule buried among 3,000 facts, agents shown it this way avoided the trap 150/150 times; search alone, 58/150 ([benchmark](docs/benchmarks/journal/2026-11-19-relay-rule-depth.md)).
+- **No collisions:** agents claim a file before editing it. A second agent in the same checkout waits and is told who holds it; `git stash`, `reset --hard` and an `add -A` that would sweep up another agent's unfinished work are refused; agents in other worktrees get a merge-conflict warning.
+- **See and message every agent:** `npx memro-cli agents` lists them with their status and files; `send` delivers a message, and wakes an idle agent in its herdr pane, T3 Code thread or Orca terminal.
+- **Your team's context too:** Slack, GitHub, Linear, Notion and [40+ more](https://memro.co/docs/connectors.html), hosted or self-hosted with Docker.
 
 <p align="center">
   <img src="docs/assets/memro-aha.gif" width="720" alt="Cursor forgets the deploy day decided in Claude Code; with Memro, a new Cursor session recalls it: Tuesdays, decided with Claude Code on Monday.">
 </p>
-
-```bash
-npx memro-cli rules     # list this repo's rules; rules edit <n> <text>, rules delete <n>
-```
 
 ⭐ **If Memro saves you from re-explaining your project, star the repo (top right): it helps other developers find it.**
 
@@ -34,6 +35,7 @@ npx memro-cli rules     # list this repo's rules; rules edit <n> <text>, rules d
 [![PyPI](https://img.shields.io/pypi/v/memro?label=pypi%20memro)](https://pypi.org/project/memro/)
 [![CI](https://github.com/memrohq/memro/actions/workflows/ci.yml/badge.svg)](https://github.com/memrohq/memro/actions/workflows/ci.yml)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/ykTeRFRpQP)
+[![Memro MCP server on Glama](https://glama.ai/mcp/servers/memrohq/memro/badge)](https://glama.ai/mcp/servers/memrohq/memro)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg)](LICENSE)
 
 **Source-available:** free for personal, research and other non-commercial use, including self-hosting; commercial use runs on [Memro Cloud](https://memro.co/pricing/) or a commercial license.
