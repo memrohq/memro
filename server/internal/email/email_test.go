@@ -116,3 +116,30 @@ func TestSignInEmailEscapesHTML(t *testing.T) {
 		t.Fatal("template did not escape its input")
 	}
 }
+
+func TestInviteAndNoticeEmailsUseTheLayout(t *testing.T) {
+	invite := page{Kicker: "Invitation", Title: "Join <b>Acme</b> ", TitleEm: "on Memro.", To: "ana@example.com",
+		Org: `<script>x</script>`, Role: "admin", Link: "https://app.memro.co/invite/abc", Button: "Accept invitation"}
+	withApp(&invite, invite.Link)
+	html, err := render(inviteHTML, invite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`href="https://app.memro.co/invite/abc"`, "Accept invitation", "https://app.memro.co/memro-mark.png", "Instrument Serif", tagline} {
+		if !strings.Contains(html, want) {
+			t.Errorf("invite html is missing %q", want)
+		}
+	}
+	if strings.Contains(html, "<script>x") || strings.Contains(html, "<b>Acme") {
+		t.Error("invite template did not escape its input")
+	}
+	notice := page{Title: "Your trial ends in 3 days", Text: "Add a plan to keep saving.", Link: "http://localhost:5173/org", Button: "Open your organisation"}
+	withApp(&notice, "http://localhost:5173")
+	html, err = render(noticeHTML, notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(html, "Add a plan to keep saving.") || strings.Contains(html, "<img") {
+		t.Error("notice: text missing, or an image from a non-https app URL")
+	}
+}

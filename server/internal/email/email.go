@@ -16,6 +16,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -66,9 +67,8 @@ func (s *Sender) signInMessage(to, code, appURL string, now time.Time) (msg []by
 		return nil, "", errors.New("invalid recipient")
 	}
 	e := signInEmail{Code: code, To: to}
-	if strings.HasPrefix(appURL, "https://") {
-		e.AppURL = strings.TrimRight(appURL, "/")
-		e.LogoURL = e.AppURL + "/memro-mark.png"
+	if base := appBase(appURL); base != "" {
+		e.AppURL, e.LogoURL = base, base+"/memro-mark.png"
 	}
 	html, err := e.HTML()
 	if err != nil {
@@ -207,15 +207,22 @@ func (s *Sender) SendInvite(to, org, role, link string) error {
 		"",
 		"The link works once and expires in 7 days. Didn't expect this? You can ignore it.",
 	}, "\n")
-	var html bytes.Buffer
-	if err := inviteHTML.Execute(&html, map[string]string{"Org": org, "Role": role, "To": to, "Link": link}); err != nil {
-		return fmt.Errorf("render invite email: %w", err)
+	p := page{
+		Preheader: "Join " + org + " on Memro as " + role + ". The link works once and expires in 7 days.",
+		Kicker:    "Invitation", Title: "Join " + org + " ", TitleEm: "on Memro.",
+		To: to, Org: org, Role: role, Link: link, Button: "Accept invitation",
+		Reason: "Sent to " + to + " because someone in " + org + " invited this address.",
+	}
+	withApp(&p, link)
+	html, err := render(inviteHTML, p)
+	if err != nil {
+		return err
 	}
 	from, envelope, err := s.fromAddress()
 	if err != nil {
 		return err
 	}
-	msg, err := buildMessage(from, envelope, to, "You're invited to "+org+" on Memro", text, html.String(), time.Now())
+	msg, err := buildMessage(from, envelope, to, "You're invited to "+org+" on Memro", text, html, time.Now())
 	if err != nil {
 		return err
 	}
@@ -234,17 +241,40 @@ func (s *Sender) SendNotice(to, subject, text, appURL string) error {
 	}
 	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
 	link := strings.TrimRight(appURL, "/") + "/org"
-	var html bytes.Buffer
-	if err := noticeHTML.Execute(&html, map[string]string{"Subject": subject, "Text": text, "Link": link}); err != nil {
-		return fmt.Errorf("render notice email: %w", err)
+	p := page{
+		Preheader: text, Kicker: "Your organisation", Title: subject,
+		To: to, Text: text, Link: link, Button: "Open your organisation",
+		Reason: "Sent to " + to + " as an owner of this organisation on Memro.",
+	}
+	withApp(&p, appURL)
+	html, err := render(noticeHTML, p)
+	if err != nil {
+		return err
 	}
 	from, envelope, err := s.fromAddress()
 	if err != nil {
 		return err
 	}
-	msg, err := buildMessage(from, envelope, to, subject, text+"\n\nYour organisation: "+link, html.String(), time.Now())
+	msg, err := buildMessage(from, envelope, to, subject, text+"\n\nYour organisation: "+link, html, time.Now())
 	if err != nil {
 		return err
 	}
 	return s.send(envelope, to, msg)
+}
+
+// appBase is the app's origin from any of its URLs, or "" unless it is served
+// over https: mail clients don't load images from plain http or localhost.
+func appBase(u string) string {
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return ""
+	}
+	return "https://" + parsed.Host
+}
+
+// withApp fills the page's app link and logo from a URL inside the app.
+func withApp(p *page, appURL string) {
+	if base := appBase(appURL); base != "" {
+		p.AppURL, p.LogoURL = base, base+"/memro-mark.png"
+	}
 }
