@@ -38,17 +38,18 @@ import (
 )
 
 type Server struct {
-	cfg     config.Config
-	store   *store.Store
-	engine  *engine.Engine
-	embed   *embed.Provider
-	indexer engine.Indexer
-	files   *filestore.Local
-	email   *email.Sender
-	replay  *auth.ReplayCache
-	meter   extension.UsageMeter
-	quota   extension.QuotaPolicy
-	extra   map[string]http.Handler
+	requests requestLog // authenticated requests not yet written to request_log
+	cfg      config.Config
+	store    *store.Store
+	engine   *engine.Engine
+	embed    *embed.Provider
+	indexer  engine.Indexer
+	files    *filestore.Local
+	email    *email.Sender
+	replay   *auth.ReplayCache
+	meter    extension.UsageMeter
+	quota    extension.QuotaPolicy
+	extra    map[string]http.Handler
 
 	connectors   *connectors.Manager
 	ipLimiter    *RateLimiter
@@ -405,7 +406,12 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 		ctx = context.WithValue(ctx, bodyKey, raw)
 		r = r.WithContext(ctx)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
-		next(w, r)
+		sw := &statusWriter{ResponseWriter: w}
+		next(sw, r)
+		if sw.status == 0 {
+			sw.status = http.StatusOK
+		}
+		s.requests.record(agent, r, sw.status, time.Now())
 	})
 }
 

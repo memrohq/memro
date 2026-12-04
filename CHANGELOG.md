@@ -14,6 +14,9 @@ and every release and package raises only the last number of its version (see RE
 - **Emails match memro.co** (`server`): the sign-in, invitation and organisation notice emails share one layout in the site's style (Geist with an Instrument Serif italic in the title, a mono label, the brand gradient, the site's dark theme in dark mode). Invitations and notices were plain HTML before. The footer says what Memro is now: long-term memory and coordination for coding agents.
 - **Keyword search ranks with BM25, and hybrid search uses it** (`server`): a memory with the question's rare words now outranks memories that only share its common words, and a memory with just some of the words is found. Before, keyword-only search ranked every word alike, and hybrid search only matched memories containing all of the words, so its keyword half rarely added anything (LongMemEval: hybrid returned the same sessions as vector-only search on 100 of 100 questions).
 
+### Added
+- **A request log that survives deploys** (`server`): per agent and day, how often each route answered with each status, and from which client (`request_log`, migration 0047). It answers "what did this account do?" after container logs are gone. Counts only, no request content, queries or IP addresses; kept 90 days. Counts are gathered in memory and written every 5 seconds.
+
 ## [v0.1.5] - 2026-12-04
 
 ### Fixed
