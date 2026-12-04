@@ -35,6 +35,7 @@ npx memro-cli init      # or no account: rules in .memro/rules.md, hooks in ever
 [![PyPI](https://img.shields.io/pypi/v/memro?label=pypi%20memro)](https://pypi.org/project/memro/)
 [![CI](https://github.com/memrohq/memro/actions/workflows/ci.yml/badge.svg)](https://github.com/memrohq/memro/actions/workflows/ci.yml)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/ykTeRFRpQP)
+[![Memro MCP server on Glama](https://glama.ai/mcp/servers/memrohq/memro/badge)](https://glama.ai/mcp/servers/memrohq/memro)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg)](LICENSE)
 
 **Source-available:** free for personal, research and other non-commercial use, including self-hosting; commercial use runs on [Memro Cloud](https://memro.co/pricing/) or a commercial license.
