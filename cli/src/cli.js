@@ -73,9 +73,7 @@ Options
   --yes, -y                  Don't ask: use every detected tool
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
-  --no-hooks                 Don't add the hooks that claim each file before it is
-                             edited, so two agents never edit one file (Claude Code,
-                             Codex, Cursor, Gemini CLI, OpenCode)
+  --no-hooks                 Skip agent reporting and file coordination hooks
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
@@ -551,11 +549,12 @@ async function connect(opts) {
       }
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
-        if (opts.key && !envKey) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no edit hooks: they can't read a --key; add --env-key`));
-        else {
+        if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
+          ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
+        } else {
           const file = installHooks({ scope, cwd, tool: c.id });
-          // Codex skips a new hook until the user trusts it.
-          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  claims each file before editing${c.id === "codex" ? " · trust it once in Codex: /hooks" : ""}`);
+          const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
+          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  agent reporting${trust}`);
         }
       }
       if (opts.instructions && c.rules) {
@@ -906,21 +905,22 @@ async function doctor(opts) {
   for (const r of rows) {
     const name = r.client.name.padEnd(width);
     if (r.problem === "not connected") {
-      ui.fail(name, `installed, Memro not added · npx memro-cli connect --client ${r.client.id}`);
-      continue;
+      ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
+    } else {
+      const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
+      const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
+      (r.problem ? ui.fail : ui.ok)(name, detail);
+      for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
     }
-    const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
-    const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
-    (r.problem ? ui.fail : ui.ok)(name, detail);
-    for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
-    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote} · npx memro-cli connect --client ${r.client.id}`));
+    if (r.hookProblem) ui.fail("".padEnd(width), r.hookProblem);
+    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote}`));
     if (r.instructions === false) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no Memro note in its instructions: it uses Memro only when asked`));
   }
   ui.gap();
-  const broken = rows.filter((r) => r.problem && r.problem !== "not connected").length;
+  const broken = rows.filter((r) => r.hookProblem || (r.problem && r.problem !== "not connected")).length;
   process.exitCode = broken ? 1 : 0;
   ui.outro(
-    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "Everything checks out.",
+    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "No errors found in configured integrations.",
     "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }

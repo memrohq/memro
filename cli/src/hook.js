@@ -30,6 +30,7 @@
 // letting it through unclaimed is how agents overwrite each other at scale.
 
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,7 +50,7 @@ const waitMs = () => Number(process.env.MEMRO_HOOK_WAIT_SECONDS ?? 60) * 1000;
 // stays protected from git by the agent's status, not by its file holds.
 const holdSeconds = () => Number(process.env.MEMRO_HOOK_HOLD_SECONDS ?? 45);
 const POLL_MS = 3000;
-const STATES = { UserPromptSubmit: "working", Notification: "waiting for you", Stop: "idle" };
+const STATES = { SessionStart: "idle", UserPromptSubmit: "working", Notification: "waiting for you", Stop: "idle" };
 
 /** The files an apply_patch edit touches, from its "*** Add/Update/Delete File:" and "*** Move to:" lines. */
 export const patchFiles = (patch = "") => [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)].map((m) => m[1].trim());
@@ -66,7 +67,8 @@ export const TOOLS = {
   },
 };
 // These tools' adapters (below) turn their events into Claude Code's shape.
-for (const [id, name] of [["gemini-cli", "Gemini CLI"], ["cursor", "Cursor"], ["opencode", "OpenCode"]]) {
+for (const [id, name] of [["gemini-cli", "Gemini CLI"], ["cursor", "Cursor"], ["opencode", "OpenCode"],
+  ["antigravity", "Antigravity"], ["vscode", "VS Code / Copilot"], ["windsurf", "Windsurf"]]) {
   // OpenCode's patch tool arrives as apply_patch, like Codex's.
   TOOLS[id] = { name, files: (i) => (i.tool_name === "apply_patch" ? patchFiles(i.tool_input?.command) : TOOLS["claude-code"].files(i)) };
 }
@@ -81,19 +83,44 @@ const editInput = (args) => ({ file_path: first(args.file_path, args.filePath, a
 export const ADAPTERS = {
   "gemini-cli": {
     in(raw) {
-      const event = { BeforeTool: "PreToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
+      const event = { SessionStart: "SessionStart", BeforeTool: "PreToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
       if (!event) return null;
       const args = asObject(raw.tool_input);
       const tool = raw.tool_name === "run_shell_command" ? "Bash" : ["write_file", "replace"].includes(raw.tool_name) ? "Edit" : raw.tool_name;
       return { ...raw, hook_event_name: event, tool_name: tool, tool_input: tool === "Bash" ? { command: args.command } : tool === "Edit" ? editInput(args) : args };
     },
     out(event, r) {
+      if (!r) return null;
       const h = r.hookSpecificOutput;
       if (h?.permissionDecision === "deny") return { decision: "deny", reason: h.permissionDecisionReason };
       // AfterAgent: a denied response goes back to the agent as a new prompt.
       if (r.decision === "block") return { decision: "deny", reason: r.reason };
       if (event === "UserPromptSubmit" && h?.additionalContext) return { hookSpecificOutput: { hookEventName: "BeforeAgent", additionalContext: h.additionalContext } };
       return null;
+    },
+  },
+  antigravity: {
+    in(raw) {
+      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", Stop: "Stop" }[raw.hookEventName];
+      if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
+      return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
+        prompt: first(raw.lastUserInput), status_only: true };
+    },
+    out(event) {
+      return event === "Stop" ? { decision: "allow" } : null;
+    },
+  },
+  vscode: {
+    in(raw) {
+      return raw.session_id && !raw.parent_agent_id ? { ...raw, status_only: true } : null;
+    },
+  },
+  windsurf: {
+    in(raw) {
+      const event = { pre_user_prompt: "UserPromptSubmit", post_cascade_response: "Stop" }[raw.agent_action_name];
+      if (!event || !raw.trajectory_id) return null;
+      return { hook_event_name: event, session_id: raw.trajectory_id, cwd: first(raw.cwd, raw.tool_info?.cwd),
+        prompt: first(raw.tool_info?.user_prompt), status_only: true };
     },
   },
   cursor: {
@@ -111,6 +138,7 @@ export const ADAPTERS = {
       }
     },
     out(event, r) {
+      if (!r) return null;
       const h = r.hookSpecificOutput;
       if (h?.permissionDecision === "deny") return { permission: "deny", agent_message: h.permissionDecisionReason, user_message: h.permissionDecisionReason };
       // stop: a follow-up message is submitted as the next prompt.
@@ -124,14 +152,20 @@ export const ADAPTERS = {
 export async function run(raw, cfg, tool) {
   const adapter = ADAPTERS[tool];
   const input = adapter ? adapter.in(raw) : raw;
-  if (!input) return null;
-  const out = await handle(input, cfg, tool);
-  return out && adapter ? adapter.out(input.hook_event_name, out) : out;
+  const out = input ? await handle(input, cfg, tool) : null;
+  return adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
 }
 
 /** This window as a lease holder: two windows are two holders. Every window's
  * MCP tools share the bare tool id (the MCP URL's ?session_id=<tool>). */
-export const sessionOf = (input, tool = "claude-code") => `${tool}:${String(input.session_id || "unknown").replace(/^ses_/, "").slice(0, 8)}`;
+export function sessionOf(input, tool = "claude-code") {
+  const id = String(input.session_id || "unknown");
+  // UUIDv7 and OpenCode's sortable IDs start with a timestamp, not random bits.
+  const sortable = /^[a-f\d]{8}-[a-f\d]{4}-7[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(id)
+    || (tool === "opencode" && /^ses_[a-z\d]{16,}$/i.test(id));
+  const short = sortable ? createHash("sha256").update(id).digest("hex").slice(0, 12) : id.replace(/^ses_/, "").slice(0, 8);
+  return `${tool}:${short}`;
+}
 
 const git = (cwd, ...args) => {
   try {
@@ -623,7 +657,8 @@ export async function handle(input, cfg, tool = "claude-code") {
   // reading them as "waiting for you" kept idle agents from being woken.
   const notice = event === "Notification" &&
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
-  if (STATES[event] && !notice) {
+  const compacting = event === "SessionStart" && input.source === "compact";
+  if (STATES[event] && !notice && !compacting) {
     const repo = repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
@@ -638,8 +673,11 @@ export async function handle(input, cfg, tool = "claude-code") {
       intent: tagged(label, checkoutOf(input.cwd), herdrPane(), t3Thread(), orcaTerminal()),
       ttl_seconds: STATUS_TTL,
     });
-    // A stop that a message already restarted doesn't check again, so two
-    // agents can't keep waking each other forever.
+    if (event === "SessionStart" || input.status_only) {
+      await status;
+      return null;
+    }
+    // A stop that a message already restarted doesn't check again.
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
     const stated = event === "UserPromptSubmit" ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }

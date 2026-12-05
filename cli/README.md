@@ -83,9 +83,19 @@ npx memro-cli connect --project
    is its own holder, a file is named `<repo>/<path>` so every worktree of a repo
    agrees, and files are held only while the agent works: they are released when
    its turn ends. If Memro can't be reached the edit goes ahead.
-   The same hooks report each window's status (working, waiting for you,
-   idle) and deliver messages, so agents can see and talk to each other:
+   The Memro desktop Agents tab reads session status reported by the hooks.
+   On macOS, Windows and Linux, run `npx memro-cli connect` on each host
+   where an agent runs, including each WSL distro or remote host. Reopen the
+   coding tool after setup and use `npx memro-cli doctor` there to check for
+   missing or disabled reporting hooks. Codex requires trust for new or changed
+   hooks in `/hooks`.
 
+   Claude Code, Codex, Cursor, Gemini CLI and OpenCode report activity and
+   coordinate file edits. Antigravity (App, IDE and CLI), VS Code with the
+   Copilot harness, and Windsurf Cascade report activity. An MCP connection by
+   itself provides memory. Live agent status requires lifecycle events from the
+   coding tool. Clients without a Memro reporting adapter remain available for
+   memory.
    ```bash
    npx memro-cli agents                      # who is doing what, and the files each holds
    npx memro-cli send claude-code:1a2b3c4d "please release memro/cli"
@@ -105,8 +115,9 @@ npx memro-cli connect --project
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
-   another live agent changed and hasn't committed; commit your own by path. Codex runs a new hook only after you trust it once: open Codex and
-   run `/hooks`. Pass `--no-hooks` to skip all of this; `disconnect` removes it.
+   another live agent changed and hasn't committed; commit your own by path.
+   Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
+   registrations.
 
 Existing settings and other servers are kept; the original file is saved
 once as `<file>.memro-backup`. Restart the tool afterwards.
