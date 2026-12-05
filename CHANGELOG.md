@@ -8,6 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Fixed
+- **A rule's recommended replacement no longer triggers its warning** (`memro-cli`): in "Never use `next/router`: use `next/navigation`", both backticked names counted as banned, so the correct import was warned about too. Names after ": use", ", prefer", "instead" or "rather than" are now the replacement, and only the names before them are checked.
 - **Search finds memories of any age** (`server`): search, keyword and hybrid alike, and graph expansion only looked at memories saved in the last 90 days, so every older rule and decision was stored but could never be recalled. The cutoff came over from the old Rust backend with no recorded reason (ADR 0036, P0 "Historical recall"). Nothing was ever deleted. A recency weight chosen by benchmark is still to come.
 
 ### Changed
