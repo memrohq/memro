@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -326,7 +326,7 @@ test("nodeCommand quotes a folder for sh", { skip: process.platform === "win32" 
 test("checkHooks: fine when installed, a note for a bare node, a problem when Node or the script is gone", () => {
   assert.deepEqual(checkHooks({ tool: "claude-code" }), {});
   const file = installHooks();
-  assert.deepEqual(checkHooks({ tool: "claude-code" }), {});
+  assert.equal(checkHooks({ tool: "claude-code" }).configured, true);
   const text = fs.readFileSync(file, "utf8");
   const swap = (node) => fs.writeFileSync(file, text.replaceAll(JSON.stringify(nodeCommand()).slice(1, -1), node));
   swap("node");
@@ -337,6 +337,43 @@ test("checkHooks: fine when installed, a note for a bare node, a problem when No
   fs.rmSync(HOOK_FILE());
   assert.match(checkHooks({ tool: "claude-code" }).problem, /hook script is gone/);
   removeHooks();
+});
+
+test("reconnecting Codex preserves the hook positions used by /hooks trust", () => {
+  const file = installHooks({ tool: "codex" });
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  const herdr = { hooks: [{ type: "command", command: "herdr integration callback" }] };
+  config.hooks.UserPromptSubmit.push(herdr);
+  fs.writeFileSync(file, JSON.stringify(config));
+  installHooks({ tool: "codex" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).hooks.UserPromptSubmit, config.hooks.UserPromptSubmit);
+});
+
+test("agent reporting adapters register and remove their own hooks", () => {
+  for (const tool of ["claude-code", "codex", "antigravity", "opencode", "cursor", "gemini-cli", "vscode", "windsurf"]) {
+    installHooks({ tool });
+    assert.equal(checkHooks({ tool }).configured, true, tool);
+    assert.equal(removeHooks({ tool }), true, tool);
+    assert.deepEqual(checkHooks({ tool }), {}, tool);
+  }
+});
+
+test("Antigravity publishes working then idle without ending while background work is active", async () => {
+  const base = { conversationId: "2454a9b8-d5b5-49de-8fe9-e08a78b7f305", cwd: TEST_DIR, lastUserInput: "Build the desktop app" };
+  serve(() => ({ granted: true }));
+  await run({ ...base, hookEventName: "SessionStart" }, cfg, "antigravity");
+  await run({ ...base, hookEventName: "PreInvocation" }, cfg, "antigravity");
+  await run({ ...base, hookEventName: "Stop", fullyIdle: false }, cfg, "antigravity");
+  assert.deepEqual(await run({ ...base, hookEventName: "Stop", fullyIdle: true }, cfg, "antigravity"), { decision: "allow" });
+  assert.deepEqual(calls.map(({ route }) => route), Array(3).fill("/coordination/claim"));
+  assert.deepEqual(calls.map(({ body }) => body.intent.split(" · ")[0]), ["idle", "working", "idle"]);
+  assert.ok(calls.every(({ body }) => body.resource === "agents/antigravity:2454a9b8"));
+});
+
+test("simultaneous Codex and OpenCode sessions have different agent IDs", () => {
+  const session = (session_id, tool) => sessionOf({ session_id }, tool);
+  assert.notEqual(session("01a24732-f3cc-7442-9e6d-699c4e44c5c9", "codex"), session("01a24732-f3cc-7442-9e6d-699c4e44c5c8", "codex"));
+  assert.notEqual(session("ses_0123456789abcdef1", "opencode"), session("ses_0123456789abcdef2", "opencode"));
 });
 
 const PATCH = `*** Begin Patch
@@ -377,7 +414,7 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   const file = installHooks({ tool: "codex" });
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(Object.keys(hooks), ["PreToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
+  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
   assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Bash$|^mcp__memro__");
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
@@ -614,7 +651,6 @@ test("lastAssistantText reads the final assistant message from a transcript", ()
   assert.equal(lastAssistantText(path.join(TEST_DIR, "missing.jsonl")), "");
 });
 
-const { run } = await import("../src/hook.js");
 const { toolEvent } = (await import("../src/opencode-plugin.js")).MemroPlugin;
 const pluginExports = Object.keys(await import("../src/opencode-plugin.js"));
 const heldHere = () => serve(() => ({ granted: false, holder_session: "codex:9", intent: `x [${rootOf("/w")}]` }));

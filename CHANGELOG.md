@@ -7,7 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.6] - 2026-12-05
+
 ### Fixed
+- **Coding agents show up as separate sessions** (`memro-cli`): Codex and OpenCode sessions opened close together keep distinct IDs. `memro doctor` reports missing or disabled reporting hooks and missing Codex approvals. Reconnecting keeps existing hook positions so an unchanged Codex hook keeps its approval.
 - **A rule's recommended replacement no longer triggers its warning** (`memro-cli`): in "Never use `next/router`: use `next/navigation`", both backticked names counted as banned, so the correct import was warned about too. Names after ": use", ", prefer", "instead" or "rather than" are now the replacement, and only the names before them are checked.
 - **Search finds memories of any age** (`server`): search, keyword and hybrid alike, and graph expansion only looked at memories saved in the last 90 days, so every older rule and decision was stored but could never be recalled. The cutoff came over from the old Rust backend with no recorded reason (ADR 0036, P0 "Historical recall"). Nothing was ever deleted. A recency weight chosen by benchmark is still to come.
 
@@ -16,6 +19,7 @@ and every release and package raises only the last number of its version (see RE
 - **Keyword search ranks with BM25, and hybrid search uses it** (`server`): a memory with the question's rare words now outranks memories that only share its common words, and a memory with just some of the words is found. Before, keyword-only search ranked every word alike, and hybrid search only matched memories containing all of the words, so its keyword half rarely added anything (LongMemEval: hybrid returned the same sessions as vector-only search on 100 of 100 questions).
 
 ### Added
+- **Agent activity for more tools** (`memro-cli`): Antigravity, VS Code with GitHub Copilot, and Windsurf Cascade can report activity to the Memro Agents tab. Claude Code, Codex, Gemini CLI, and OpenCode also report when a session starts. Run `npx memro-cli connect` on each machine to update existing setups. Reopen the tool and review new entries in Codex with `/hooks`.
 - **A request log that survives deploys** (`server`): per agent and day, how often each route answered with each status, and from which client (`request_log`, migration 0047). It answers "what did this account do?" after container logs are gone. Counts only, no request content, queries or IP addresses; kept 90 days. Counts are gathered in memory and written every 5 seconds.
 
 ## [v0.1.5] - 2026-12-04

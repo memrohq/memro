@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
+process.env.USERPROFILE = process.env.HOME;
 const { wakeInHerdr, wakeInApp } = await import("../src/cli.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
