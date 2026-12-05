@@ -424,9 +424,18 @@ export function addedText(i) {
 const BARE_BAN = /\b(?:(?:never|don't|do not|must not|mustn't|no longer)\s+(?:use|import|call|install)|stop using|avoid(?:\s+using)?)\s+([A-Za-z_$@][\w$@/.-]*?)\.?(?=\s*$|\s*[,;:!?)]|\.\s|\s+(?:in|for|on|anywhere|here|inside|within|when|because|unless|or|and|again)\b)/gi;
 const NOT_TERMS = new Set(["the", "a", "an", "this", "that", "it", "them", "these", "those"]);
 
-/** What a "never…" rule names: its backticked terms, else the one word after "never use" and the like. */
+// "Never use `next/router`: use `next/navigation`." The clause from ": use",
+// ", prefer", "instead" or "rather than" on names the replacement, which must
+// not warn. Searched with backticked spans blanked, so `x.use()` stays whole.
+const REPLACEMENT = /[:;,.(—–]\s*(?:use|prefer|write|call|import|switch to|try)\b|\s-\s*(?:use|prefer)\b|\binstead\b|\brather than\b/i;
+const banClause = (rule) => {
+  const at = rule.replace(/`[^`]*`/g, (m) => " ".repeat(m.length)).search(REPLACEMENT);
+  return at < 0 ? rule : rule.slice(0, at);
+};
+
+/** What a "never…" rule names: its backticked terms before any replacement clause, else the one word after "never use" and the like. */
 const bannedTerms = (rule) => {
-  const ticked = [...rule.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim());
+  const ticked = [...banClause(rule).matchAll(/`([^`]+)`/g)].map((m) => m[1].trim());
   return ticked.length ? ticked : [...rule.matchAll(BARE_BAN)].map((m) => m[1]).filter((t) => !NOT_TERMS.has(t.toLowerCase()));
 };
 

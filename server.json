@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.memrohq/memro",
+  "title": "Memro",
+  "description": "Long-term memory and file coordination for coding agents, shared across tools and sessions.",
+  "repository": {
+    "url": "https://github.com/memrohq/memro",
+    "source": "github"
+  },
+  "websiteUrl": "https://memro.co",
+  "version": "0.1.5",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.memro.co/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Memro API key from https://app.memro.co, sent as: Bearer <key>",
+          "value": "Bearer {memro_api_key}",
+          "isRequired": true,
+          "isSecret": true,
+          "variables": {
+            "memro_api_key": {
+              "description": "Your Memro API key",
+              "isRequired": true,
+              "isSecret": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
