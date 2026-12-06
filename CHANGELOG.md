@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+
+- **Hermes Agent memory provider** (`memro` Python SDK): recall shared memories and agent messages, mirror primary-session turns and built-in memory writes, expose Memro coordination tools, and report Hermes sessions on the Agents board.
+
 ### Fixed
 
 - An agent that keeps working without a new prompt (a Codex goal, a `/loop`) now shows as working on the board instead of idle, and its status no longer expires during runs longer than two hours.
