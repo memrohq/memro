@@ -308,6 +308,29 @@ function writeTask(session, task) {
   } catch { /* the status just won't name the task */ }
 }
 
+// The last status this window reported and when, so a tool call can tell
+// whether the board still says it is working.
+const stateFile = (session) => path.join(os.homedir(), ".memro", "hooks", `state-${session.replace(/[^\w-]/g, "_")}.json`);
+const readState = (session) => { try { return JSON.parse(fs.readFileSync(stateFile(session), "utf8")); } catch { return { state: "", at: 0 }; } };
+// Well inside STATUS_TTL, so a long run without prompts never drops off the board.
+const STATUS_REFRESH_MS = 30 * 60 * 1000;
+
+/** Report this window's status as a lease on agents/<session>. */
+function postStatus(cfg, session, state, repo, task, cwd) {
+  const label = `${state} · ${repo}${task ? ` — ${task}` : ""}`;
+  try {
+    fs.mkdirSync(path.dirname(stateFile(session)), { recursive: true });
+    fs.writeFileSync(stateFile(session), JSON.stringify({ state, at: Date.now() }));
+  } catch { /* the next tool call reports again */ }
+  return call(cfg, "/coordination/claim", {
+    resource: `agents/${session}`,
+    session_id: session,
+    // The checkout lets the git guard see agents with uncommitted work here.
+    intent: tagged(label, checkoutOf(cwd), herdrPane(), t3Thread(), orcaTerminal()),
+    ttl_seconds: STATUS_TTL,
+  });
+}
+
 // Agents took "shop/src/cart.js" for a different file than their src/cart.js.
 const NAMES = "(Memro names files <repo>/<path in repo>, the same in every clone and worktree: it is the file in your checkout too.)";
 
@@ -655,6 +678,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     await releaseFiles(cfg, session, { all: true });
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
+    fs.rmSync(stateFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
@@ -674,14 +698,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";
     if (typed) writeTask(session, typed);
     const task = readTask(session);
-    const label = `${STATES[event]} · ${repo}${task ? ` — ${task}` : ""}`;
-    const status = call(cfg, "/coordination/claim", {
-      resource: `agents/${session}`,
-      session_id: session,
-      // The checkout lets the git guard see agents with uncommitted work here.
-      intent: tagged(label, checkoutOf(input.cwd), herdrPane(), t3Thread(), orcaTerminal()),
-      ttl_seconds: STATUS_TTL,
-    });
+    const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd);
     if (event === "SessionStart" || input.status_only) {
       await status;
       return null;
@@ -711,6 +728,15 @@ export async function handle(input, cfg, tool = "claude-code") {
   }
 
   if (event !== "PreToolUse") return null;
+  // An agent can work with no prompt typed: Codex goals and `/loop` continue on
+  // their own after a Stop, so their last status says idle while they run tools.
+  // A tool call means it is working; say so, and keep the status from expiring.
+  // A window from before this hook has a task file but no state file yet.
+  const last = readState(session);
+  const reported = last.at || fs.existsSync(taskFile(session));
+  if (reported && (last.state !== "working" || Date.now() - last.at > STATUS_REFRESH_MS)) {
+    await postStatus(cfg, session, "working", repoOf(input.cwd), readTask(session), input.cwd).catch(() => {});
+  }
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
