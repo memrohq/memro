@@ -10,7 +10,7 @@ import (
 
 // eventOutcomes are the moments the hooks report (see cli/src/hook.js log()).
 var eventOutcomes = map[string]bool{
-	"deny": true, "waited": true, "warn": true, "shared-edit": true, "git-deny": true, "busy": true, "rule-warn": true,
+	"deny": true, "waited": true, "warn": true, "shared-edit": true, "git-deny": true, "busy": true, "rule-warn": true, "rule-shown": true,
 }
 
 const maxEventsPerPost = 50

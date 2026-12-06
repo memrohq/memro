@@ -718,6 +718,9 @@ export async function handle(input, cfg, tool = "claude-code") {
     }
     const earlier = [...new Set([...(event === "UserPromptSubmit" ? readRules(input.cwd) : []), ...(older || []).map((r) => r.text)])]
       .filter((r) => !stated.some((s) => r === s.replace(/\s+/g, " ").trim()));
+    // Count rule reminders without sending the rule text or prompt to the
+    // server. This powers the weekly value digest.
+    if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
     const notes = [
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
