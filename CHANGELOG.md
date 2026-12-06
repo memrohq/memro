@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+
+- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. Agent status includes a capped branch-change path list, and task labels redact common credentials.
+
 ### Fixed
 
 - An agent that keeps working without a new prompt (a Codex goal, a `/loop`) now shows as working on the board instead of idle, and its status no longer expires during runs longer than two hours.

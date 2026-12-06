@@ -328,3 +328,38 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, it)
 }
+
+// POST /coordination/conflict-notice sends one cross-worktree inbox notice per
+// unordered agent pair and resource per hour and records it as a board event.
+func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Request) {
+	agent := agentFrom(r)
+	var req struct {
+		Resource     string `json:"resource"`
+		OtherSession string `json:"other_session"`
+		Message      string `json:"message"`
+		SessionID    string `json:"session_id"`
+		Tool         string `json:"tool"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+		return
+	}
+	session := coordinationSession(r, agent, req.SessionID)
+	if req.Resource == "" || req.OtherSession == "" || req.Message == "" || req.OtherSession == session || strings.ContainsAny(req.OtherSession, `/\.`) {
+		httpError(w, http.StatusBadRequest, "resource and message are required; other_session must be another session ID")
+		return
+	}
+	if len(req.Resource) > 500 || len(req.Message) > 500 || len(req.OtherSession) > 200 || len(req.Tool) > 100 {
+		httpError(w, http.StatusBadRequest, "conflict notice fields are too long")
+		return
+	}
+	notified, err := s.store.NotifyConflictPair(r.Context(), coordinationScope(agent), agent.ID, session, req.OtherSession, req.Resource, req.Tool, req.Message)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to notify conflict pair")
+		return
+	}
+	if notified {
+		s.changed(coordinationScope(agent))
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"notified": notified})
+}

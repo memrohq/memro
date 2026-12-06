@@ -35,8 +35,11 @@ later, at merge time, as conflicts or duplicate work.
   presence, cloud leases and inbox messages. A machine silent for 30 s drops out.
 - **Warnings, not locks, between machines.** A claim on a file another machine
   holds is granted with `elsewhere`, and the hook tells the agent to expect a
-  merge conflict. Cloud claims (MCP tools, machines without a coordinator) get
-  `elsewhere` from presence the same way.
+  merge conflict. The hook also sends the other session one inbox notice per
+  file pair per hour, recorded as a conflict-pair event. Commit and push checks
+  compare their paths with cross-checkout holds and active branches, and warn
+  with branch names and shared paths. Cloud claims (MCP tools, machines without
+  a coordinator) get `elsewhere` from presence the same way.
 - **Privacy.** `npx memro-cli local share off` (`share_intents: false` in
   `local.json`) sends only the checkout tag, not what the agent is doing; file
   paths always sync, since they are what other machines need.

@@ -528,6 +528,10 @@ test("a commit or add that would take another live session's uncommitted edits i
     assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /claude-code:fff00000 \(shop\/a\.js\).*git reset -q -- <file>/, cmd);
   }
+  await flushReports();
+  const refusal = calls.find((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "wip-commit-refused");
+  assert.ok(refusal, "the refusal is reported as an event");
+  assert.doesNotMatch(JSON.stringify(refusal.body), /theirs|mine|git commit/);
   // My own file, or naming it by path, goes through.
   assert.equal(await handle(me("git add b.js"), cfg), null);
   g("add", "b.js");
@@ -546,6 +550,58 @@ test("a commit or add that would take another live session's uncommitted edits i
   await handle(them("Stop", { last_assistant_message: "done" }), cfg);
   fs.writeFileSync(path.join(repo, "a.js"), "mine now");
   assert.equal(await handle(me("git add a.js"), cfg), null);
+});
+
+test("a cross-worktree edit tells the holder once and names its branch and PR", async () => {
+  const repo = path.join(TEST_DIR, "cross-worktree-edit");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd: repo });
+  const other = "codex:other123";
+  const live = [{ resource: `agents/${other}`, session_id: other, reason: `working · shop [${rootOf(path.join(TEST_DIR, "other-wt"))}] [memro-branch:feat%2Fpr-74-sandbox]` }];
+  serve((route) => {
+    if (route === "/coordination/claim") return { granted: true, elsewhere: [{ session: other, resource: "shop/sandbox/docker.go", intent: "Codex editing docker.go", machine: "buildbox" }] };
+    if (route === "/coordination/active") return { claims: live };
+    if (route === "/coordination/conflict-notice") return { notified: true };
+    return {};
+  });
+  const out = await handle({ ...edit(path.join(repo, "sandbox", "docker.go")), cwd: repo }, cfg);
+  assert.match(out.hookSpecificOutput.additionalContext, /codex:other123 on feat\/pr-74-sandbox \(#74\)/);
+  const notices = calls.filter((c) => c.route === "/coordination/conflict-notice");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].body.other_session, other);
+  assert.match(notices[0].body.message, /claude-code:abcdef12 on .*branch .* is also changing shop\/sandbox\/docker\.go/);
+  assert.match(notices[0].body.message, /Coordinate: one of you should rebase on the other, or split the work/);
+});
+
+test("push overlap warnings identify the other branch and changed paths", async () => {
+  const repo = path.join(TEST_DIR, "push-overlap");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  const bare = path.join(TEST_DIR, "push-overlap-origin.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  g("init", "-q", "-b", "main"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.writeFileSync(path.join(repo, "docker.go"), "base\n"); g("add", "."); g("commit", "-q", "-m", "base");
+  g("remote", "set-url", "origin", bare); g("push", "-q", "-u", "origin", "main");
+  g("branch", "feat/current"); g("checkout", "feat/current");
+  fs.writeFileSync(path.join(repo, "docker.go"), "mine\n"); g("add", "docker.go"); g("commit", "-q", "-m", "mine");
+  g("branch", "--set-upstream-to", "origin/main", "feat/current");
+  const checkout = rootOf(path.join(TEST_DIR, "other-wt"));
+  const overlapPath = resourceFor("docker.go", repo);
+  const other = { resource: "agents/codex:other123", session_id: "codex:other123", reason: `working · ${overlapPath.split("/")[0]} [${checkout}] [memro-branch:feat%2Fpr-74-sandbox] [memro-files:${encodeURIComponent(overlapPath)}]` };
+  fs.writeFileSync(path.join(repo, "docker.go"), "staged overlap\n"); g("add", "docker.go");
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const commitOut = await handle({ ...bash("git commit -m overlap"), cwd: repo }, cfg);
+  assert.ok(commitOut.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
+  assert.match(commitOut.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const out = await handle({ ...bash("git push"), cwd: repo }, cfg);
+  assert.ok(out.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
+  assert.match(out.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  const status = calls.find((c) => c.route === "/coordination/claim").body.intent;
+  assert.match(status, /\[memro-branch:feat%2Fcurrent\]/);
+  assert.ok(status.includes(`[memro-files:${encodeURIComponent(overlapPath)}]`));
+  assert.ok(calls.some((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "push-overlap-warned"));
 });
 
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
@@ -610,6 +666,19 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^working · .* — Add discount support/);
+});
+
+test("a later user prompt replaces the status task and redacts credentials", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "First task" }), cfg);
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Second task token=ghp_abcdefghijklmnopqrstuvwxyz123456" }), cfg);
+  const status = calls.find((c) => c.route === "/coordination/claim").body.intent;
+  assert.match(status, /Second task token=\[redacted\]/);
+  assert.doesNotMatch(status, /ghp_/);
+  serve(inbox([]));
+  await handle({ ...bash("git status"), plan: [{ step: "Review the current branch", status: "in_progress" }] }, cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /Review the current branch/);
 });
 
 test("a prompt is briefed on other agents in the same repo, with clashes flagged", () => {

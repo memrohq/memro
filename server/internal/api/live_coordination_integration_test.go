@@ -64,6 +64,69 @@ func TestCoordinationEventsRecordAndList(t *testing.T) {
 	}
 }
 
+func TestCoordinationConflictNoticeIsPairAndFileRateLimited(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	post := func(session, other, resource string) bool {
+		code, b := e.do(&a, "v2", "POST", "/coordination/conflict-notice", j(map[string]any{
+			"session_id": session, "other_session": other, "resource": resource, "tool": "codex",
+			"message": "codex:one on host, branch feature/x, is also changing repo/a.go. Coordinate: one of you should rebase on the other, or split the work.",
+		}), nil)
+		e.must(200, code, b, "conflict notice")
+		var res struct {
+			Notified bool `json:"notified"`
+		}
+		if err := json.Unmarshal(b, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.Notified
+	}
+	if !post("codex:one", "claude:two", "repo/a.go") {
+		t.Fatal("first pair notice should send")
+	}
+	if post("claude:two", "codex:one", "repo/a.go") {
+		t.Fatal("reverse race should be deduplicated")
+	}
+	if !post("codex:one", "claude:two", "repo/b.go") {
+		t.Fatal("a different file should have its own notice")
+	}
+	code, b := e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, b, "active inbox")
+	var active activeResponse
+	if err := json.Unmarshal(b, &active); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, in := range active.Intents {
+		if in.Resource == "inbox/claude:two" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("inbox entries = %d, want one per file", count)
+	}
+	code, b = e.do(&a, "v2", "GET", "/coordination/events", nil, nil)
+	e.must(200, code, b, "conflict events")
+	var events struct {
+		Events []store.CoordinationEvent `json:"events"`
+	}
+	if err := json.Unmarshal(b, &events); err != nil {
+		t.Fatal(err)
+	}
+	count = 0
+	for _, event := range events.Events {
+		if event.Outcome == "conflict-pair-notified" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("conflict events = %d, want 2", count)
+	}
+}
+
 // A watcher's stream says "change" within a second of a claim made by another session.
 func TestCoordinationStreamSignalsChanges(t *testing.T) {
 	e := setup(t)
