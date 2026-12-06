@@ -179,6 +179,24 @@ test("prompt, notification and stop set this window's status", async () => {
   }
 });
 
+test("a tool call after a stop sets the status back to working, once (Codex goals continue without a prompt)", async () => {
+  const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.intent.split(" · ")[0]);
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "ship it" }), cfg);
+  await handle(ev("Stop"), cfg);
+  const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
+  await handle(tool, cfg);
+  await handle(tool, cfg);
+  assert.deepEqual(statuses(), ["working", "idle", "working"], "the second tool call doesn't report again");
+  assert.ok(calls.findLast((c) => c.body?.resource === "agents/claude-code:feedbeef").body.intent.includes("— ship it"), "the task is kept");
+});
+
+test("a tool call in a session with no status yet doesn't report one", async () => {
+  serve(() => ({ granted: true }));
+  await handle(ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "ls" } }), cfg);
+  assert.equal(calls.filter((c) => c.body?.resource?.startsWith("agents/")).length, 0);
+});
+
 test("a stop with no messages releases this window's files but keeps its status", async () => {
   serve((route) => (route === "/coordination/active"
     ? { claims: [{ resource: "memro/a.js", session_id: "claude-code:feedbeef" }, { resource: "agents/claude-code:feedbeef", session_id: "claude-code:feedbeef" }, { resource: "memro/b.js", session_id: "codex" }] }
