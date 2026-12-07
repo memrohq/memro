@@ -22,7 +22,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 delete process.env.HERDR_ENV;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -64,6 +64,31 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
   assert.equal(resourceFor(outside), P(outside));
+});
+
+test("locate preserves Git's prefix through Windows 8.3 paths and POSIX symlinks", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-path-alias-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repository");
+  const nested = path.join(repo, "nested");
+  fs.mkdirSync(nested, { recursive: true });
+  const g = (...args) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  g("init", "-q", "-b", "main");
+  g("config", "user.email", "test@example.com");
+  g("config", "user.name", "Test");
+  fs.writeFileSync(path.join(nested, "file.txt"), "content\n");
+  g("add", "."); g("commit", "-qm", "base");
+  const long = locate("nested/file.txt", repo).resource;
+  if (process.platform === "win32") {
+    const short = execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/c", `for %I in (${repo}) do @echo %~sI`], { encoding: "utf8" }).trim();
+    if (!short || path.resolve(short).toLowerCase() === path.resolve(repo).toLowerCase()) return t.skip("8.3 short-name paths are disabled");
+    assert.equal(locate("nested/file.txt", short).resource, long);
+  } else if (process.platform !== "win32") {
+    const alias = path.join(root, "repository-link");
+    try { fs.symlinkSync(repo, alias, "junction"); } catch { return t.skip("directory symlinks are unavailable"); }
+    assert.equal(locate("nested/file.txt", alias).resource, long);
+  }
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test("repository identity is stable across checkout paths and remote URL spelling", () => {

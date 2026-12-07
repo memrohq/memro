@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { changedRanges, readState, setConflicts, stateFile } from "../src/status.js";
+import { changedRanges, changedRangesAsync, readState, setConflicts, stateFile } from "../src/status.js";
 import { isolateGit } from "../test-support/git-env.js";
 
 const GIT_TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-git-"));
@@ -49,7 +49,7 @@ test("changedRanges reports changed paths and line spans without diff contents",
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("changedRanges excludes edits inherited from a stacked parent branch", () => {
+test("changedRanges excludes edits inherited from a stacked parent branch in sync and async paths", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stacked-ranges-"));
   const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
   try {
@@ -60,6 +60,7 @@ test("changedRanges excludes edits inherited from a stacked parent branch", () =
     git("checkout", "-b", "child"); git("config", "branch.child.memro.base", "parent");
     fs.writeFileSync(path.join(dir, "child.txt"), "child edit\n"); git("commit", "-am", "child edit");
     const ranges = changedRanges(dir);
+    assert.deepEqual(await changedRangesAsync(dir), ranges);
     assert.equal(ranges.length, 1);
     assert.match(ranges[0].path, /child\.txt$/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

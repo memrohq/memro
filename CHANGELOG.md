@@ -9,6 +9,7 @@ and every release and package raises only the last number of its version (see RE
 
 ### Changed
 
+- **Hook status Git work is parallel and cached** (`memro-cli`): PreToolUse, PostToolUse and UserPromptSubmit p95 on Windows fell below 1.3 seconds in a 50-event-per-hook run; CI now applies a 30-second per-test timeout, and the full CLI suite completes in under two minutes on this machine.
 - Local-first coordination is enabled by `memro connect` by default, with a
   one-time migration for existing installs and `memro local off` as an opt-out.
 - Same-repository peers trigger fast sync and stream updates; sync mode appears

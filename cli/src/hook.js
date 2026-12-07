@@ -29,13 +29,13 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { changedRanges, readState, setConflicts, stateFile, writeState } from "./status.js";
+import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
 import { detectWorkspace, workspaceTag } from "./workspace.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -176,6 +176,10 @@ const git = (cwd, ...args) => {
     return "";
   }
 };
+const gitAsync = (cwd, ...args) => new Promise((resolve) => execFile("git", args, {
+  cwd: cwd || process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  timeout: 1000, windowsHide: true,
+}, (_error, stdout) => resolve(String(stdout || "").trim())));
 
 // Repository identity is stable while hook events stream through one process.
 // Keep locate() from repeating Git probes for the same checkout on each event.
@@ -191,8 +195,11 @@ function repoLocation(dir) {
   const top = fs.existsSync(path.join(probe, ".git")) ? git(probe, "rev-parse", "--show-toplevel") : "";
   const remote = top ? git(top, "remote", "get-url", "origin") : "";
   const common = top ? git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") : "";
+  // Ask Git for the prefix using this exact path spelling. Git resolves short
+  // names and symlinks itself; path.relative(top, dir) can cross path aliases.
+  const prefix = top ? git(dir, "rev-parse", "--show-prefix") : "";
   const info = { at: Date.now(), top, remote, repo: (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top),
-    checkout: `${posix(top || existing)}@${os.hostname()}` };
+    prefix, checkout: `${posix(top || existing)}@${os.hostname()}` };
   repoLocationCache.set(key, info);
   return info;
 }
@@ -208,12 +215,10 @@ export function locate(file, cwd = process.cwd()) {
   let dir = path.dirname(abs);
   while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir); // Write may create folders
   const info = repoLocation(dir);
-  const { top, repo, checkout } = info;
+  const { top, repo, checkout, prefix } = info;
   if (!top) return { resource: posix(abs), checkout };
   // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
-  // Git gives the folder's place in the repo itself: comparing paths breaks on
-  // /private/var vs /var (macOS) and short vs long names (Windows).
-  const prefix = posix(path.relative(top, dir) + (path.relative(top, dir) ? path.sep : ""));
+  // Git gives the folder's place in the repo itself, accounting for path aliases.
   return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout };
 }
 
@@ -373,7 +378,7 @@ function writeTask(session, task) {
 const STATUS_REFRESH_MS = 30 * 60 * 1000;
 
 /** Report this window's status as a lease on agents/<session>. */
-function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
+async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
   const now = Date.now();
   const previous = readState(session);
   const stateSince = previous.state === state && previous.state_since ? previous.state_since : new Date(now).toISOString();
@@ -385,26 +390,25 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
     localEnabled = prefs.enabled !== false;
   } catch { /* defaults on */ }
   const statusCwd = path.resolve(cwd || process.cwd());
-  // Branch and commit counts can lag by up to 30s (the board accuracy limit).
-  // The changed file ranges below still refresh independently within 10s.
+  // Branch, commit and changed-file data can lag by up to 30s (the board
+  // accuracy limit); `now` and tool state still update within ten seconds.
   const gitFresh = previous.git_status_cwd === statusCwd && now - Number(previous.git_status_at || 0) < 30_000;
-  const branch = String(gitFresh ? previous.branch || "" : branchAt(cwd)).slice(0, 120);
-  const head = gitFresh ? previous.head_commit || "" : git(cwd, "rev-parse", "HEAD");
+  const branch = String(gitFresh ? previous.branch || "" : await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD")).slice(0, 120);
+  const head = gitFresh ? previous.head_commit || "" : await gitAsync(cwd, "rev-parse", "HEAD");
   const startCommit = previous.start_commit || head;
   const baseCommit = previous.base_commit || head;
   const commits = gitFresh ? Number(previous.commit_count || 0)
-    : startCommit && head ? Number(git(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
-  const repoName = gitFresh ? previous.repo || "" : (repo || repoOf(cwd));
-  const checkout = gitFresh ? previous.checkout || "" : checkoutOf(cwd);
-  const repoId = shareIntents ? (gitFresh ? previous.repo_id || "" : repoIdentity(cwd)) : "";
+    : startCommit && head ? Number(await gitAsync(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
+  const repoName = repo || previous.repo || repoOf(cwd);
+  const checkout = previous.git_status_cwd === statusCwd ? previous.checkout || "" : checkoutOf(cwd);
+  const repoId = shareIntents ? (previous.git_status_cwd === statusCwd ? previous.repo_id || "" : repoIdentity(cwd)) : "";
   let changed = previous.changed_files || [];
   let changedAt = Number(previous.changed_files_at || 0);
   // A hook process starts for every event. Persist the last content-free diff
-  // snapshot per session and debounce it to the promised ten-second window;
-  // status events around Pre/PostToolUse otherwise launch a dozen git child
-  // processes apiece on Windows.
-  if (previous.changed_files_cwd !== statusCwd || now - changedAt >= 10_000) {
-    changed = changedRanges(cwd); changedAt = now;
+  // snapshot per session, and share a short-lived local Git snapshot across
+  // sessions in this checkout.
+  if (previous.changed_files_cwd !== statusCwd || now - changedAt >= 30_000) {
+    changed = await changedRangesAsync(cwd); changedAt = now;
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
@@ -916,7 +920,11 @@ export async function handle(input, cfg, tool = "claude-code") {
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
   const compacting = event === "SessionStart" && input.source === "compact";
   if (STATES[event] && !notice && !compacting) {
-    const repo = repoOf(input.cwd);
+    const statusCwd = path.resolve(input.cwd || process.cwd());
+    const cachedStatus = readState(session);
+    const repoFresh = cachedStatus.git_status_cwd === statusCwd
+      && Date.now() - Number(cachedStatus.git_status_at || 0) < 30_000;
+    const repo = repoFresh ? cachedStatus.repo : repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
     const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";

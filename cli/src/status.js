@@ -3,7 +3,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(os.homedir(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
@@ -60,13 +61,17 @@ export function changedRanges(cwd) {
   const top = git("rev-parse", "--show-toplevel").trim();
   if (!top) return [];
   const branch = git("branch", "--show-current").trim();
-  let base = branch ? git("config", `branch.${branch}.memro.base`).trim() : "";
-  if (base && !git("rev-parse", "--verify", `${base}^{commit}`).trim()) base = "";
-  if (!base) base = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").trim();
-  if (!base) base = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").trim();
-  if (!base) base = git("rev-parse", "--verify", "origin/main").trim() ? "origin/main" : "";
-  if (!base) return [];
-  const mergeBase = git("merge-base", base, "HEAD").trim();
+  const configured = branch ? git("config", `branch.${branch}.memro.base`).trim() : "";
+  let mergeBase = configured ? git("merge-base", configured, "HEAD").trim() : "";
+  if (!mergeBase) {
+    const upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").trim();
+    if (upstream) mergeBase = git("merge-base", upstream, "HEAD").trim();
+  }
+  if (!mergeBase) {
+    const originHead = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").trim();
+    if (originHead) mergeBase = git("merge-base", originHead, "HEAD").trim();
+  }
+  if (!mergeBase) mergeBase = git("merge-base", "origin/main", "HEAD").trim();
   if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
@@ -94,6 +99,84 @@ export function changedRanges(cwd) {
   // Untracked files have no diff yet. Record only their names and line spans.
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
   for (const rel of git("ls-files", "--others", "--exclude-standard").split(/\r?\n/).filter(Boolean)) {
+    if (out.length >= 100) break;
+    const clean = rel.replaceAll("\\", "/");
+    if (tracked.has(clean)) continue;
+    let count = 0;
+    try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
+    out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
+  }
+  return out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) }));
+}
+
+const changedRangesInFlight = new Map();
+/** Parallel Git variant for hooks. It keeps a status refresh from serially
+ * waiting on each independent Git probe on Windows and shares one local-only
+ * content-free snapshot across windows in the same checkout. */
+export async function changedRangesAsync(cwd) {
+  const root = path.resolve(cwd || process.cwd());
+  const cacheSession = `git-cache:${createHash("sha256").update(root).digest("hex").slice(0, 24)}`;
+  const cached = readState(cacheSession);
+  if (cached.git_cache_cwd === root && Date.now() - Number(cached.git_cache_at || 0) < 30_000) return cached.git_cache_files || [];
+  if (changedRangesInFlight.has(root)) return changedRangesInFlight.get(root);
+  const task = computeChangedRangesAsync(root).then((files) => {
+    writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files });
+    return files;
+  }).finally(() => changedRangesInFlight.delete(root));
+  changedRangesInFlight.set(root, task);
+  return task;
+}
+
+async function computeChangedRangesAsync(root) {
+  let dir = root;
+  while (path.dirname(dir) !== dir && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
+  if (!fs.existsSync(path.join(dir, ".git"))) return [];
+  const git = (...args) => new Promise((resolve) => execFile("git", args, {
+    cwd: root, encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024,
+    windowsHide: true,
+  }, (_error, stdout) => resolve(stdout || "")));
+  const [topRaw, branchRaw, remoteRaw] = await Promise.all([
+    git("rev-parse", "--show-toplevel"), git("branch", "--show-current"), git("remote", "get-url", "origin"),
+  ]);
+  const top = topRaw.trim();
+  if (!top) return [];
+  const branch = branchRaw.trim();
+  const [configuredRaw, upstreamRaw, originHeadRaw] = await Promise.all([
+    branch ? git("config", `branch.${branch}.memro.base`) : "",
+    git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"),
+    git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
+  ]);
+  const candidates = [...new Set([configuredRaw.trim(), upstreamRaw.trim(), originHeadRaw.trim(), "origin/main"].filter(Boolean))];
+  const bases = await Promise.all(candidates.map((base) => git("merge-base", base, "HEAD")));
+  const mergeBase = bases.map((b) => b.trim()).find(Boolean);
+  if (!mergeBase) return [];
+  const [diff, untracked] = await Promise.all([
+    git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
+    git("ls-files", "--others", "--exclude-standard"),
+  ]);
+  const remote = remoteRaw.trim();
+  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
+  const out = [];
+  let current = null;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ b/")) {
+      if (current && current.lines.length) out.push(current);
+      const rel = line.slice(6).replaceAll("\\", "/");
+      current = rel === "/dev/null" ? null : { path: `${repo}/${rel}`, lines: [] };
+    } else if (current && line.startsWith("@@ ")) {
+      const m = line.match(/\+(\d+)(?:,(\d+))?/);
+      if (!m) continue;
+      const start = Number(m[1]);
+      const count = Number(m[2] ?? 1);
+      const lo = count ? start : Math.max(1, start - 1);
+      const hi = count ? start + count - 1 : lo;
+      const range = `${lo}-${hi}`;
+      if (!current.lines.includes(range)) current.lines.push(range);
+    }
+  }
+  if (current && current.lines.length) out.push(current);
+  const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
+  for (const rel of untracked.split(/\r?\n/).filter(Boolean)) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
