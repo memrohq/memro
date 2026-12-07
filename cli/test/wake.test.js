@@ -6,12 +6,12 @@ import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
 process.env.USERPROFILE = process.env.HOME;
-const { wakeInHerdr, wakeInApp } = await import("../src/cli.js");
+const { wakeInHerdr, wakeInHerdrResult, wakeInApp } = await import("../src/cli.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
-const board = (to, reason) => {
+const board = (to, reason, structured) => {
   const match = String(reason || "").match(/\[(herdr|t3|orca) (?:\S+ )?([^\]@]+)@([^\]]+)\]/);
-  const status = match ? { machine: match[3], workspace: { kind: match[1], id: match[2], verified: true } } : undefined;
+  const status = structured === false ? undefined : (structured || (match ? { machine: match[3], workspace: { kind: match[1], id: match[2], verified: true } } : undefined));
   globalThis.fetch = async () => new Response(JSON.stringify({ claims: reason ? [{ resource: `agents/${to}`, reason, status }] : [] }), { status: 200 });
 };
 
@@ -65,6 +65,25 @@ test("without herdr's integration (no session id), the pane is not trusted", asy
   });
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), false);
   assert.equal(h.prompts().length, 0);
+});
+
+test("Herdr wake requires a verified workspace ID and an exact matching session and pane", async () => {
+  const h = herdr({ agents: { main: [{ pane_id: "w1:p2", agent_session: { value: "aaa5f032-9c1e-4b7a" } }] } });
+  const reason = `idle · memro — x [/w@${os.hostname()}] [herdr main w1:p2@${os.hostname()}]`;
+  for (const structured of [
+    false,
+    { machine: os.hostname(), workspace: { kind: "herdr", id: "w1:p1", verified: true } },
+    { machine: os.hostname(), workspace: { kind: "herdr", id: "w1:p2", verified: false } },
+  ]) {
+    board("claude-code:aaa5f032", reason, structured);
+    assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), false);
+  }
+  assert.equal(h.prompts().length, 0, "unverified or mismatched pane metadata never wakes a guessed pane");
+  board("claude-code:aaa5f032", reason, { machine: os.hostname(), workspace: { kind: "herdr", id: "w1:p2", verified: true } });
+  const wrongSession = herdr({ agents: { main: [{ pane_id: "w1:p2", agent_session: { value: "aaa5f033-9c1e-4b7a" } }] } });
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", wrongSession.run, () => true), false);
+  assert.equal(wrongSession.prompts().length, 0);
+  assert.match((await wakeInHerdrResult("http://api", "k", "claude-code:aaa5f032", wrongSession.run, () => true)).reason, /could not verify/);
 });
 
 test("nothing is prompted when the agent is busy, unknown, or herdr is missing", async () => {
