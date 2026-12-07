@@ -12,7 +12,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -50,6 +50,18 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
   assert.equal(resourceFor(outside), P(outside));
+});
+
+test("repository identity is stable across checkout paths and remote URL spelling", () => {
+  const make = (name, remote) => {
+    const repo = path.join(TEST_DIR, name);
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repo });
+    return repoIdentity(repo);
+  };
+  assert.equal(make("identity-ssh", "git@github.com:MemroHQ/Memro.git"), make("identity-https", "https://github.com/memrohq/memro"));
+  assert.equal(repoIdentity(TEST_DIR), "", "repositories without a remote remain local only");
 });
 
 test("without a remote, a worktree names the repo, not its own folder", () => {
@@ -975,6 +987,47 @@ test("with `memro local on`, claims go to the local coordinator; other machines'
     const note = out.hookSpecificOutput.additionalContext;
     assert.match(note, /codex:9 is also changing .* on another machine \(\/other@laptop\)\. Your edit goes ahead/);
     assert.equal(out.hookSpecificOutput.permissionDecision, undefined, "another machine never blocks");
+  } finally {
+    fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
+    forgetLocalCoordinator();
+  }
+});
+
+test("an existing install without an enabled setting migrates to local-first once", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  const settingsFile = path.join(HOME, ".memro", "local.json");
+  fs.writeFileSync(settingsFile, JSON.stringify({ port: 47998, token: "tok" }));
+  forgetLocalCoordinator();
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    seen.push(String(url));
+    if (url === "http://127.0.0.1:47998/health") return { ok: true };
+    if (String(url).endsWith("/coordination/claim")) return { ok: true, json: async () => ({ granted: true }) };
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    await handle(edit(inRepo("migration.js")), cfg);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, "utf8")).enabled, true);
+    assert.ok(seen.includes("http://127.0.0.1:47998/coordination/claim"));
+  } finally {
+    fs.rmSync(settingsFile, { force: true });
+    forgetLocalCoordinator();
+  }
+});
+
+test("an explicit local off remains an opt-out", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
+  forgetLocalCoordinator();
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, json: async () => ({ granted: true }) };
+  };
+  try {
+    await handle(edit(inRepo("opt-out.js")), cfg);
+    assert.ok(urls.some((url) => url.startsWith(cfg.api + "/coordination/claim")));
+    assert.ok(!urls.some((url) => url.startsWith("http://127.0.0.1")));
   } finally {
     fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
     forgetLocalCoordinator();

@@ -288,6 +288,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			claims = append(claims, map[string]any{
 				"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent,
 				"session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
+				"repo_id": p.RepoID, "sync_mode": p.SyncMode,
 			})
 		}
 	}

@@ -127,6 +127,56 @@ func TestCoordinationConflictNoticeIsPairAndFileRateLimited(t *testing.T) {
 	}
 }
 
+func TestOfflineSyncOverlapNotifiesBothSessions(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	syncMachine := func(machine, session, resource string, reconnected bool) (int, []byte) {
+		return e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+			"machine_id":  machine,
+			"changed":     true,
+			"reconnected": reconnected,
+			"leases": []map[string]any{{
+				"session": session, "resource": resource, "repo_id": "stable-shop-id", "sync_mode": "fast", "intent": "editing cart",
+			}},
+		}), nil)
+	}
+	code, body := syncMachine("machine-a", "session-a", "shop/cart.js", false)
+	e.must(200, code, body, "first machine sync")
+	// Establish a recent heartbeat for B, then tell the server it went offline
+	// before reconnecting with an overlapping local claim.
+	code, body = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"machine_id": "machine-b", "leases": []any{}}), nil)
+	e.must(200, code, body, "second machine initial heartbeat")
+	code, body = syncMachine("machine-b", "session-b", "shop/cart.js", true)
+	e.must(200, code, body, "reconnecting machine sync")
+	var syncResult struct {
+		Presence []store.Presence `json:"presence"`
+	}
+	if err := json.Unmarshal(body, &syncResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(syncResult.Presence) == 0 || syncResult.Presence[0].RepoID != "stable-shop-id" || syncResult.Presence[0].SyncMode != "fast" {
+		t.Fatalf("sync presence lost repository metadata: %+v", syncResult.Presence)
+	}
+	code, body = e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, body, "active board after reconnect")
+	var active activeResponse
+	if err := json.Unmarshal(body, &active); err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, intent := range active.Intents {
+		if strings.HasPrefix(intent.Resource, "inbox/session-") && strings.Contains(intent.Intent, "Offline coordination conflict") {
+			found[intent.Resource] = true
+		}
+	}
+	if !found["inbox/session-a"] || !found["inbox/session-b"] {
+		t.Fatalf("both sessions should receive offline conflict notices, found %v in %+v", found, active.Intents)
+	}
+}
+
 // A watcher's stream says "change" within a second of a claim made by another session.
 func TestCoordinationStreamSignalsChanges(t *testing.T) {
 	e := setup(t)

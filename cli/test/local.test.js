@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
-const { adoptCloudClaims, createCoordinator, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { adoptCloudClaims, createCoordinator, createSyncModeController, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
 
@@ -78,6 +78,32 @@ test("with share_intents off, only the checkout tag leaves the machine", () => {
   assert.equal(c.syncPayload("m").payload.leases[0].intent, "[/w@mac]");
 });
 
+test("adaptive sync follows same-repo peers, tolerates flaps, then returns to batch after five quiet minutes", () => {
+  let now = 10_000;
+  const mode = createSyncModeController({ now: () => now });
+  const own = [{ repo_id: "repo-A" }];
+  assert.equal(mode.mode(), "batch");
+  assert.equal(mode.observe([{ machine: "m2", repo_id: "repo-B" }], own, "m1"), "batch", "different repo does not accelerate");
+  assert.equal(mode.observe([{ machine: "m2", repo_id: "repo-A" }], own, "m1"), "fast");
+  now += 4 * 60_000;
+  assert.equal(mode.observe([], own, "m1"), "fast", "a peer flap does not drop fast mode early");
+  now += 61_000;
+  assert.equal(mode.mode(), "batch", "five minutes without a peer returns to batch");
+  assert.equal(mode.observe([{ machine: "m1", repo_id: "repo-A" }], own, "m1"), "batch", "self is ignored");
+});
+
+test("offline events remain queued and dirty until a successful sync acknowledges them", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/events", { events: [{ session: "s1", outcome: "warn", resource: "repo/a" }] });
+  const pending = c.syncPayload("m1");
+  assert.equal(pending.payload.events.length, 1);
+  assert.equal(c.isDirty(), true);
+  // No done() while offline means the durable queue still includes the event.
+  assert.equal(c.snapshot().events.length, 1);
+  pending.done({ presence: [], intents: [] });
+  assert.equal(c.snapshot().events.length, 0);
+});
+
 test("the server needs the local token, and syncs to the cloud", async () => {
   const sent = [];
   const fakeCloud = async (url, init) => {
@@ -98,11 +124,42 @@ test("the server needs the local token, and syncs to the cloud", async () => {
       body: JSON.stringify({ resource: "r/a.js", session_id: "s1" }),
     });
     assert.equal((await res.json()).granted, true);
-    await s.tick();
+    await s.tick(true);
+    for (let i = 0; i < 20 && !sent.some((entry) => entry.body.leases.some((lease) => lease.resource === "r/a.js")); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     const last = sent.at(-1);
     assert.equal(last.url, "https://api.test/coordination/sync");
     assert.equal(last.auth, "Bearer memro_sk_test");
     assert.deepEqual(last.body.leases.map((l) => l.resource), ["r/a.js"]);
+  } finally {
+    s.close();
+  }
+});
+
+test("offline sync backs off without dropping the queued local claims", async () => {
+  const attempts = [];
+  let online = false;
+  const s = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    attempts.push(payload);
+    return online ? { ok: true, json: async () => ({ presence: [], intents: [] }) } : { ok: false, status: 503 };
+  } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30)); // initial sync attempt
+    call(s.coordinator, "POST /coordination/claim", { resource: "repo/offline.js", repo_id: "repo-id", session_id: "s1" });
+    await s.tick(true);
+    const failureCount = attempts.length;
+    assert.ok(failureCount >= 1);
+    online = true;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await s.tick(true);
+    for (let i = 0; i < 20 && !attempts.some((payload) => payload.leases.some((lease) => lease.resource === "repo/offline.js")); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const reconnected = attempts.find((payload) => payload.leases.some((lease) => lease.resource === "repo/offline.js"));
+    assert.ok(reconnected, "the queued claim is sent after reconnect");
+    assert.equal(reconnected.reconnected, true, "the API can distinguish reconnect reconciliation from live overlap");
   } finally {
     s.close();
   }
@@ -116,11 +173,17 @@ test("claims survive a restart of the coordinator", async () => {
   const first = await serve({ port: 0, cloud: null });
   assert.equal((await claim(first, "s1")).granted, true);
   first.close(); // saves on close, as on SIGTERM
-  const second = await serve({ port: 0, cloud: null });
+  const synced = [];
+  const second = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
+    synced.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({ presence: [], intents: [] }) };
+  } });
   try {
     const r = await claim(second, "s2");
     assert.equal(r.granted, false, "s1 still holds the file after the restart");
     assert.equal(r.holder_session, "s1");
+    for (let i = 0; i < 20 && !synced.length; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(synced[0]?.reconnected, true, "a restart with restored claims is reported as a reconnect");
   } finally {
     second.close();
     fs.rmSync(path.join(HOME, ".memro", "local-state.json"), { force: true });

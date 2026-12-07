@@ -42,8 +42,8 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 	return tx.Commit(ctx)
 }
 
-// NotifyConflictPair atomically rate limits a cross-worktree notice, sends the
-// holder an inbox message, and records the event. The key is per unordered
+// NotifyConflictPair atomically rate limits a cross-worktree notice, sends both
+// editors an inbox message, and records the event. The key is per unordered
 // session pair and file, so both sides racing to notify still produce one inbox
 // message per hour across all machines.
 func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, session, otherSession, resource, tool, message string) (bool, error) {
@@ -70,6 +70,12 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
 		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
 		uuid.New(), scopeKey, "inbox/"+otherSession, agentID, session, message); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+		uuid.New(), scopeKey, "inbox/"+session, agentID, otherSession, message); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events

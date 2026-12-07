@@ -246,8 +246,18 @@ export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for
 /** The local coordinator when `memro local on` enabled it, started on demand. */
 async function localCoordinator() {
   if (localTarget !== undefined) return localTarget;
-  const settings = () => { try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8")); } catch { return {}; } };
-  if (!settings().enabled) return (localTarget = null);
+  const settingsFile = path.join(os.homedir(), ".memro", "local.json");
+  const settings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
+  let local = settings();
+  // Existing connects predate local-first defaults. Migrate once on the first
+  // hook run; an explicit local off remains an opt-out.
+  if (!Object.hasOwn(local, "enabled")) {
+    local = { ...local, enabled: true };
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify(local, null, 2) + "\n", { mode: 0o600 });
+    process.stderr.write("Memro local-first sync is on by default; run npx memro-cli local off to opt out.\n");
+  }
+  if (!local.enabled) return (localTarget = null);
   const reach = async () => {
     const { port, token } = settings();
     if (!port || !token) return null;
@@ -361,6 +371,7 @@ function postStatus(cfg, session, state, repo, task, cwd) {
     resource: `agents/${session}`,
     session_id: session,
     // The checkout lets the git guard see agents with uncommitted work here.
+    repo_id: repoIdentity(cwd),
     intent: label,
     ttl_seconds: STATUS_TTL,
   });
@@ -416,6 +427,30 @@ export const repoOf = (cwd = process.cwd()) => {
   const folder = posix(path.resolve(cwd));
   return resource.startsWith(folder) ? folder : resource.split("/")[0];
 };
+
+/** Stable opaque identity shared by clones of one Git remote, independent of
+ * checkout path and remote credentials. Repositories without a remote remain
+ * local-only for adaptive sync. */
+export function repoIdentity(cwd = process.cwd()) {
+  const remote = git(cwd, "remote", "get-url", "origin");
+  if (!remote) return "";
+  let host = "", repoPath = "";
+  try {
+    if (/^[^/]+@[^:]+:.+/.test(remote)) {
+      const match = remote.match(/^[^@]+@([^:]+):(.+)$/);
+      host = match?.[1] || "";
+      repoPath = match?.[2] || "";
+    } else {
+      const parsed = new URL(remote);
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return "";
+      host = parsed.hostname;
+      repoPath = parsed.pathname;
+    }
+  } catch { return ""; }
+  repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+  if (!host || !repoPath || repoPath.split("/").length < 2) return "";
+  return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
+}
 
 // Rules the user states in a prompt are saved for every later agent in the
 // repo, and shown to each at every prompt: in the relay benchmark agents
@@ -1119,6 +1154,7 @@ async function claimFile(cfg, file, cwd, session, tool) {
   const { resource, checkout } = locate(file, cwd);
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
+    repo_id: repoIdentity(cwd),
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
     ttl_seconds: holdSeconds(),
