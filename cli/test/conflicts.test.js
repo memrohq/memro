@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, ownedWorktreeWrite, parseDiffRanges, rangeOverlaps, rangesOverlap, shellCommand } from "../src/conflicts.js";
+import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { readState } from "../src/status.js";
 
@@ -119,8 +119,11 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
   const base = git(repo, "rev-parse", "main");
   assert.equal(git(worktrees["agent-b"].dir, "rev-parse", "HEAD"), base, "second agent has not committed its conflicting edits");
   assert.notEqual(git(worktrees["agent-b"].dir, "status", "--porcelain"), "", "second agent's edits are live in the worktree");
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  const pairFiles = await predictLocalPair({ cwd: worktrees["agent-b"].dir, first: statusAgent(claims[1]),
+    second: statusAgent(claims[0]), repo: "repo", deadline: Date.now() + 10_000 });
+  assert.ok(pairFiles?.length, "the real merge-tree detects the uncommitted conflict before agent B commits");
   for (const kind of ["plain_terminal", "orca", "t3", "herdr"]) {
-    const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
     for (const item of claims) item.status = { ...JSON.parse(item.reason), workspace: { kind } };
     const saved = new Map();
     const notices = [];
@@ -129,6 +132,8 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
       cwd: worktrees["agent-a"].dir,
       sessionId: "agent-b",
       claims,
+      budgetMs: 1500,
+      predictPair: async () => pairFiles,
       now: Date.UTC(2026, 11, 7),
       setConflicts(session, conflicts) { saved.set(session, conflicts); },
       async notify(message) { notices.push(message); return true; },
@@ -168,6 +173,7 @@ test("cloud-only mode predicts conflicts at the next prompt, updates both inboxe
   fs.mkdirSync(path.dirname(localFile()), { recursive: true });
   fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
   const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  claims[0].status = { ...JSON.parse(claims[0].reason), checkout: "/remote/repo@remote-host" };
   const calls = [];
   const oldFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
@@ -192,9 +198,65 @@ test("cloud-only mode predicts conflicts at the next prompt, updates both inboxe
     assert.match(out.hookSpecificOutput.additionalContext, /real merge conflict with agent-a/);
     assert.equal(calls.filter((call) => call.route === "/coordination/conflict-notice").length, 1);
     assert.equal(calls.filter((call) => call.route === "/coordination/intent").length, 1);
+    const peerNotice = calls.find((call) => call.route === "/coordination/conflict-notice");
+    assert.equal(peerNotice.body.other_session, "agent-a", "the cloud delivers the pair to the remote agent's inbox");
+    assert.match(peerNotice.body.message, /Dockerfile/);
     assert.equal(statusUpdates, 1);
     assert.equal(readState("agent-b").conflicts[0].with, "agent-a");
-    assert.equal(readState("agent-a").conflicts[0].with, "agent-b");
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
+test("cloud-only long turns detect after an edit and deliver the peer inbox on its next tool call", async () => {
+  const { worktrees } = setup("cloud-long-turn", { uncommittedSession: "agent-b", multiFile: false });
+  const oldHome = process.env.MEMRO_HOME;
+  const home = path.join(TEMP, "cloud-long-turn-state");
+  process.env.MEMRO_HOME = home;
+  fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  claims[0].status = { ...JSON.parse(claims[0].reason), checkout: "/remote/repo@remote-host" };
+  const calls = [];
+  const intents = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const route = new URL(url).pathname;
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ route, body });
+    if (route === "/coordination/conflict-notice") {
+      for (const recipient of [body.session_id, body.other_session]) {
+        const sender = recipient === body.session_id ? body.other_session : body.session_id;
+        intents.push({ id: `notice-${recipient}`, resource: `inbox/${recipient}`, session_id: sender,
+          intent: body.message });
+      }
+    }
+    return { ok: true, json: async () => route === "/coordination/active" ? { claims, intents } : { notified: true } };
+  };
+  let statusUpdates = 0;
+  try {
+    const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
+      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-b", publishStatus: async () => { statusUpdates++; },
+    });
+    assert.match(post.hookSpecificOutput.additionalContext, /real merge conflict with agent-a/);
+    assert.ok(statusUpdates > 0, "the detecting agent refreshes its board status");
+    const detectedAt = readState("agent-b").conflict_tool_scan_at;
+    const beforeThrottledCall = calls.length;
+    await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Bash", cwd: worktrees["agent-b"].dir }, null, {
+      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-b",
+    });
+    assert.equal(calls.length, beforeThrottledCall, "a second tool event is suppressed for 60 seconds");
+    assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
+
+    const peer = await onToolStart({ hook_event_name: "PreToolUse", tool_name: "Edit", cwd: worktrees["agent-a"].dir }, {
+      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-a", tool: "codex",
+    });
+    assert.match(peer.context, /inbox\/agent-a/);
+    assert.match(peer.context, /from agent-b: Memro predicts a real merge conflict/);
+    assert.equal(calls.filter((call) => call.route === "/coordination/active").length, 2,
+      "no new prompt was needed; the next tool hook reads the inbox");
   } finally {
     globalThis.fetch = oldFetch;
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
@@ -219,6 +281,48 @@ test("same-file edits with clean merge-tree results are silent", async () => {
   assert.equal(notices.length, 0);
   assert.deepEqual(saved.get("agent-a"), []);
   assert.deepEqual(saved.get("agent-b"), []);
+});
+
+test("the scan budget keeps found conflicts and logs live agents skipped after the budget", async () => {
+  const { worktrees } = setup("scan-budget", { multiFile: false });
+  const logDir = path.join(TEMP, "scan-budget-log");
+  const previousLogDir = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = logDir;
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  claims.push({ resource: "agents/codex:remote", session_id: "codex:remote", repo_id: "repo-id",
+    reason: JSON.stringify({ branch: "work/remote", checkout: "/remote/repo@other-host", repo_id: "repo-id",
+      changed_files: [{ path: "repo/Dockerfile", lines: ["1-1"] }] }) });
+  const saved = new Map();
+  const notices = [];
+  let fakeTime = 0;
+  let pairCalls = 0;
+  try {
+    const result = await detectConflicts({
+      cwd: worktrees["agent-a"].dir,
+      sessionId: "agent-a",
+      claims,
+      budgetMs: 1500,
+      clock: () => fakeTime,
+      predictPair() {
+        pairCalls++;
+        fakeTime = 1500;
+        return [{ path: "repo/Dockerfile", lines: ["1-1"], functions: [] }];
+      },
+      setConflicts(session, conflicts) { saved.set(session, conflicts); },
+      async notify(message) { notices.push(message); return true; },
+      async notifySelf() { return true; },
+    });
+    assert.equal(pairCalls, 1, "later agents are not inspected after the budget expires");
+    assert.equal(result.conflicts[0].with, "agent-b");
+    assert.equal(saved.get("agent-a")[0].with, "agent-b", "the result found before the cutoff is retained");
+    assert.equal(notices.length, 1, "the already-found pair is still notified");
+    const log = fs.readFileSync(path.join(logDir, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.ok(log.some((entry) => entry.operation === "scan-budget" && /skipped 1 remaining live agents/.test(entry.detail)));
+    assert.ok(log.some((entry) => entry.operation === "scan-budget" && /started conflict inbox delivery/.test(entry.detail)));
+  } finally {
+    if (previousLogDir === undefined) delete process.env.MEMRO_HOOKS_DIR;
+    else process.env.MEMRO_HOOKS_DIR = previousLogDir;
+  }
 });
 
 test("remote worktrees use changed line ranges only", async () => {

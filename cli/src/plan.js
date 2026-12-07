@@ -127,6 +127,38 @@ export function planLeaseIdentity(repoID, branch, checkout) {
 /** Stable remote identity, or a local git-common-dir identity for private repos. */
 export function planRepoKey(repoID, cwd = process.cwd()) {
   if (repoID) return repoID;
+  let common = "";
+  try {
+    let gitDir = path.join(cwd, ".git");
+    if (fs.statSync(gitDir).isFile()) {
+      const pointer = fs.readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1];
+      if (pointer) {
+        gitDir = path.resolve(cwd, pointer);
+        const commonDir = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+        if (commonDir) gitDir = path.resolve(gitDir, commonDir);
+      }
+    }
+    common = gitDir;
+    const config = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+    const section = config.match(/^\s*\[remote "origin"\]([^[]*)/m)?.[1] || "";
+    const remote = section.match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim() || "";
+    if (remote) {
+      let host = "", repoPath = "";
+      if (/^[^/]+@[^:]+:.+/.test(remote)) {
+        const match = remote.match(/^[^@]+@([^:]+):(.+)$/);
+        host = match?.[1] || "";
+        repoPath = match?.[2] || "";
+      } else {
+        const parsed = new URL(remote);
+        host = parsed.hostname;
+        repoPath = parsed.pathname;
+      }
+      repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+      if (host && repoPath && repoPath.split("/").length >= 2)
+        return crypto.createHash("sha256").update(`${host.toLowerCase()}/${repoPath}`).digest("hex");
+    }
+  } catch { /* fall back for unusual Git config layouts */ }
+  if (common) return `local-${crypto.createHash("sha256").update(common.toLowerCase()).digest("hex").slice(0, 20)}`;
   try {
     const remote = execFileSync("git", ["remote", "get-url", "origin"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500 }).trim();
     let host = "", repoPath = "";

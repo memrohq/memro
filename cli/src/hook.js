@@ -961,7 +961,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, publishStatus: () => postStatus(cfg, session, "working", repo, task, input.cwd, tool) });
+    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, claims: active.claims || [], publishStatus: () => postStatus(cfg, session, "working", repo, task, input.cwd, tool) });
   }
 
   if (event === "PostToolUse") {
@@ -974,7 +974,9 @@ export async function handle(input, cfg, tool = "claude-code") {
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
-    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool));
+    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), {
+      cfg, session, publishStatus: () => postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool),
+    });
   }
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
@@ -991,7 +993,9 @@ export async function handle(input, cfg, tool = "claude-code") {
   if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
     await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
   }
-  const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool }); if (ownerDeny) return ownerDeny;
+  const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
+  if (ownerDeny?.hookSpecificOutput?.permissionDecision) return ownerDeny;
+  const coordinationContext = ownerDeny?.context || "";
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
@@ -1005,7 +1009,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     if (task && !readTask(session)) writeTask(session, task);
     await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd).catch(() => {});
   }
-  const warnings = ruleWarnings(input, tool, session);
+  const warnings = [...ruleWarnings(input, tool, session), coordinationContext].filter(Boolean);
   if (command && GIT_WIPES.test(command)) {
     const why = await othersHere(cfg, input.cwd, session);
     if (why.length) {
