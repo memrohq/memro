@@ -120,6 +120,17 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(query))
+	// Counts returned memory IDs only. Search text and prompt content are not
+	// retained, and the account coordination scope separates tenants/users.
+	recalled := make([]uuid.UUID, 0, len(resp.Results))
+	for _, result := range resp.Results {
+		if id, err := uuid.Parse(result.MemoryID); err == nil {
+			recalled = append(recalled, id)
+		}
+	}
+	if err := s.store.AddMemoryRecalls(r.Context(), coordinationScope(a), a.ID, recalled, time.Now()); err != nil {
+		slog.Warn("record memory recalls", "err", err)
+	}
 	out := *resp
 	out.LatencyMS = time.Since(start).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
@@ -170,6 +181,15 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 		slog.Error("temporal search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Temporal search failed")
 		return
+	}
+	recalled := make([]uuid.UUID, 0, len(items))
+	for _, item := range items {
+		if id, err := uuid.Parse(item.MemoryID); err == nil {
+			recalled = append(recalled, id)
+		}
+	}
+	if err := s.store.AddMemoryRecalls(r.Context(), coordinationScope(a), a.ID, recalled, time.Now()); err != nil {
+		slog.Warn("record temporal memory recalls", "err", err)
 	}
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(tq.Query))

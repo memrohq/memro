@@ -269,6 +269,7 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /hooks/{event_type}", s.getHooks)
 	protected("DELETE /hooks", s.deleteHook)
 	protected("GET /auth/whoami", s.whoami)
+	protected("GET /me/digest", s.meDigest)
 	protected("GET /auth/device", s.deviceInfo)
 	protected("POST /auth/device/approve", s.deviceApprove)
 	protected("GET /api-keys", s.listAPIKeys)
