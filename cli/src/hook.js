@@ -159,6 +159,8 @@ export async function run(raw, cfg, tool) {
 /** This window as a lease holder: two windows are two holders. Every window's
  * MCP tools share the bare tool id (the MCP URL's ?session_id=<tool>). */
 export function sessionOf(input, tool = "claude-code") {
+  const hosted = process.env.MEMRO_SESSION_ID;
+  if (/^memro-hosted:[0-9a-f-]{36}$/i.test(hosted || "")) return hosted;
   const id = String(input.session_id || "unknown");
   // UUIDv7 and OpenCode's sortable IDs start with a timestamp, not random bits.
   const sortable = /^[a-f\d]{8}-[a-f\d]{4}-7[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(id)
@@ -612,8 +614,8 @@ export async function rulesFor(cfg, repo) {
 }
 
 /** What Memro holds about a file, shown the first time a session edits it. */
-async function memoriesAbout(cfg, resource) {
-  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "3" })}`);
+async function memoriesAbout(cfg, resource, repoID = "") {
+  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "3", ...(repoID && { repo_id: repoID }) })}`);
   // Below 0.4 a hit is as likely unrelated as not (ADR 0033); rules are shown at every prompt already.
   return results.filter((m) => (m.similarity ?? 0) >= 0.4 && !m.content.startsWith("Rule for ")).map((m) => m.content);
 }
@@ -891,7 +893,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const { resource } = locate(file, input.cwd);
     // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
     if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource).catch(() => []);
+      const known = await memoriesAbout(cfg, resource, repoIdentity(input.cwd)).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }

@@ -104,6 +104,17 @@ test("an edit claims the file for this window and passes when granted", async ()
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });
 
+test("hosted run identity overrides per-tool session ids", () => {
+  const previous = process.env.MEMRO_SESSION_ID;
+  process.env.MEMRO_SESSION_ID = "memro-hosted:12345678-1234-4234-8234-123456789abc";
+  try {
+    assert.equal(sessionOf({ session_id: "tool-generated-session" }, "codex"), process.env.MEMRO_SESSION_ID);
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_SESSION_ID;
+    else process.env.MEMRO_SESSION_ID = previous;
+  }
+});
+
 test("an edit to a file another session holds is denied, naming the holder", async () => {
   serve(() => ({ granted: false, holder_session: "codex", holder_resource: "/x", intent: `refactor x [${ROOT_CHECKOUT}]` }));
   const out = await handle(edit("/x/a.js"), cfg);
