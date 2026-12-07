@@ -17,6 +17,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { startConflictMonitor } from "./conflicts.js";
+import { readState, setConflicts as persistConflicts } from "./status.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -286,6 +288,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
   let saveTimer = null;
+  let conflictMonitor = null;
   const save = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -294,7 +297,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
-    onChange: () => { saveTimer ||= setTimeout(save, 200); },
+    onChange: () => { saveTimer ||= setTimeout(save, 200); conflictMonitor?.changed({}); },
   });
   const syncMode = createSyncModeController();
 
@@ -310,6 +313,10 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
+    if (req.method === "POST" && url.pathname === "/coordination/conflicts/changed") {
+      conflictMonitor?.changed({});
+      return send(200, { accepted: true });
+    }
     const route = c.routes[`${req.method} ${url.pathname}`];
     if (!route) return send(404, "Not served by the local coordinator");
     let body = {};
@@ -327,6 +334,22 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     server.listen({ port, host: "127.0.0.1", backlog: 4096 }, resolve);
   });
   writeLocal({ port: server.address().port, token, machine_id: machine, pid: process.pid });
+  conflictMonitor = startConflictMonitor({
+    getClaims: () => c.routes["GET /coordination/active"]({})[1].claims,
+    cloud,
+    fetchImpl,
+    setConflicts(session, conflicts) {
+      persistConflicts(session, conflicts);
+      const claims = c.routes["GET /coordination/active"]({})[1].claims;
+      const current = claims.find((item) => item.session_id === session && item.resource === `agents/${session}`);
+      if (!current) return;
+      const savedStatus = readState(session);
+      const status = { ...(current.status || {}), conflicts: savedStatus.conflicts || [], waiting_reason: savedStatus.waiting_reason || null };
+      if (JSON.stringify(status) === JSON.stringify(current.status || {})) return;
+      c.routes["POST /coordination/claim"]({ resource: current.resource, session_id: session, repo_id: current.repo_id,
+        intent: current.reason, status, ttl_seconds: 7200 });
+    },
+  });
 
   let last = 0;
   let retryAt = 0;
@@ -434,7 +457,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   tick();
   return {
     server, coordinator: c, port: server.address().port, token, machine, tick,
-    close: () => { closing = true; clearInterval(timer); streamController?.abort(); save(); server.close(); },
+    close: () => { closing = true; clearInterval(timer); streamController?.abort(); conflictMonitor.stop(); save(); server.close(); },
   };
 }
 

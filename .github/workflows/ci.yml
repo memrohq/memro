@@ -183,6 +183,20 @@ jobs:
       - run: node bin/memro.js --help
         working-directory: cli
 
+  coordination-worktrees:
+    name: Coordination v3 (fake worktree agents)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python bench/coordination/worktrees_v3.py --runs 20 --out bench/runs/coordination/ci-worktrees-v3/results.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coordination-v3-fake-worktrees
+          path: bench/runs/coordination/ci-worktrees-v3/results.jsonl
+
   dashboard:
     name: Dashboard
     runs-on: ubuntu-latest

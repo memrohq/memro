@@ -37,6 +37,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
 import { detectWorkspace, workspaceTag } from "./workspace.js";
+import * as coordination from "./conflicts.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -267,7 +268,7 @@ export function loadConfig(env = process.env) {
 // The session also goes in X-Session-Id, so each window has its own rate limit.
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
-const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events"]);
+const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
@@ -887,7 +888,7 @@ function firstSighting(session, key) {
 /** What to print for one hook event: a hook response, or null to stay silent. */
 export async function handle(input, cfg, tool = "claude-code") {
   if (!TOOLS[tool]) return null;
-  if (!cfg) return rulesOnly(input, tool);
+  if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
 
@@ -959,7 +960,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
+    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session });
   }
 
   if (event === "PostToolUse") {
@@ -972,7 +973,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
-    return postToolResult(input, cfg, session, tool);
+    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool));
   }
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
@@ -989,6 +990,7 @@ export async function handle(input, cfg, tool = "claude-code") {
   if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
     await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
   }
+  const ownerDeny = await coordination.onToolStart(input, { cfg, session }); if (ownerDeny) return ownerDeny;
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
@@ -1318,20 +1320,6 @@ async function claimFile(cfg, file, cwd, session, tool) {
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
     const edits = readEdits(session);
     if (!edits.some((e) => e.resource === resource && e.checkout === checkout)) writeEdits(session, [...edits, { resource, checkout }]);
-    // Granted here, but someone else has it too: another machine's coordinator,
-    // or an agent that edited it anyway in another checkout (advisory, since
-    // separate checkouts only meet at merge time).
-    const other = r.elsewhere?.[0];
-    if (other) {
-      const who = other.holder_session || other.session; // the local coordinator's name for it, or the server's
-      const where = whereOf(other.intent);
-      const overlap = await notifyConflictPair(cfg, session, who, resource, cwd, tool).catch(() => null);
-      log({ tool, session, resource, outcome: "warn", holder: who });
-      return {
-        warn: `Memro: ${who}${overlap?.branch ? ` on ${overlap.branch}${overlap.pr ? ` (#${overlap.pr})` : ""}` : ""} is also changing ${other.resource}${other.intent ? ` (${untagged(other.intent)})` : ""} ${other.machine ? "on another machine" : "in another checkout"}` +
-          `${where ? ` (${where})` : ""}. Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.`,
-      };
-    }
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
@@ -1344,20 +1332,8 @@ async function claimFile(cfg, file, cwd, session, tool) {
   const theirs = whereOf(r.intent);
   const doing = r.intent ? ` (${untagged(r.intent)})` : "";
   if (theirs && theirs !== checkout) {
-    log({ tool, session, resource, outcome: "warn", holder });
-    // Leave a trace for the holder: its next edit of the file is told this
-    // agent is changing it too (the server adds intents to "elsewhere").
-    await call(cfg, "/coordination/intent", {
-      resource,
-      session_id: session,
-      intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
-      ttl_seconds: holdSeconds(),
-    }).catch(() => {});
-    const overlap = await notifyConflictPair(cfg, session, holder, resource, cwd, tool).catch(() => null);
-    return {
-      warn: `Memro: ${holder}${overlap?.branch ? ` on ${overlap.branch}${overlap.pr ? ` (#${overlap.pr})` : ""}` : ""} is also changing ${what}${doing} in another checkout (${theirs}). ` +
-        "Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.",
-    };
+    log({ tool, session, resource, outcome: "cross-checkout-open", holder });
+    return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
   }
   log({ tool, session, resource, outcome: "deny", holder });
   return {

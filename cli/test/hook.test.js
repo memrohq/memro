@@ -26,6 +26,7 @@ const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoord
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
+const { encodePlan, planRepoKey } = await import("../src/plan.js");
 // How the hook names a file outside git: resolved against the agent's folder
 // (on Windows that can be another drive than this process's), forward slashes.
 // The checkout of /x/a.js is the root: /x doesn't exist, so the nearest folder.
@@ -173,6 +174,32 @@ test("a held file in the same checkout is waited for, then claimed", async () =>
   }
 });
 
+test("live worktree ownership denies git writes and a user-approved retry proceeds", async () => {
+  const repo = path.join(TEST_DIR, "owned-live-worktree");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd: repo, stdio: "ignore" });
+  g("init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM base\n");
+  g("add", "Dockerfile"); g("commit", "-q", "-m", "base");
+  const owner = "codex:live-owner";
+  const status = { branch: "main", checkout: `${repo.replace(/\\/g, "/")}@${os.hostname()}`, repo_id: "repo-id" };
+  const live = [{ resource: `agents/${owner}`, session_id: owner, repo_id: "repo-id", status, reason: JSON.stringify(status) }];
+  serve((route) => route === "/coordination/active" ? { claims: live } : { granted: true });
+  const input = { ...bash("git add Dockerfile"), cwd: repo };
+  const denied = await handle(input, cfg);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /worktree belongs to live agent codex:live-owner \(main\)/);
+  assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim(), "", "denied write did not stage files");
+  fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM updated\n");
+  process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE = "1";
+  try {
+    serve((route) => route === "/coordination/active" ? { claims: live } : { granted: true });
+    assert.equal(await handle(input, cfg), null);
+    execFileSync("git", ["add", "Dockerfile"], { cwd: repo, stdio: "ignore" });
+    assert.notEqual(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim(), "", "approved retry staged the file");
+  } finally { delete process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE; }
+});
+
 test("refusals and waits are reported to Memro, so every machine's conflicts show in the apps", async () => {
   serve((route) => (route === "/coordination/claim" ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : {}));
   await handle(edit("/x/a.js"), cfg);
@@ -181,23 +208,18 @@ test("refusals and waits are reported to Memro, so every machine's conflicts sho
   assert.deepEqual(sent, [{ session: "claude-code:abcdef12", tool: "claude-code", outcome: "deny", resource: A, holder: "codex:1", detail: "" }]);
 });
 
-test("a holder in another worktree only warns about a merge conflict", async () => {
+test("a clean cross-worktree claim is silent and leaves prediction to merge-tree", async () => {
   serve(() => ({ granted: false, holder_session: "codex", intent: "Codex editing a.js [/other/worktree@laptop]" }));
   const out = await handle(edit("/x/a.js"), cfg);
-  assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
-  assert.ok(out.hookSpecificOutput.additionalContext.includes(`also changing ${A} (Codex editing a.js) in another checkout (/other/worktree@laptop)`));
-  // It leaves an intent, so the holder hears about it too.
-  const intent = calls.find((c) => c.route === "/coordination/intent");
-  assert.equal(intent.body.resource, A);
-  assert.equal(intent.body.session_id, "claude-code:abcdef12");
-  assert.equal(whereOf(intent.body.intent), ROOT_CHECKOUT);
+  assert.equal(out, null);
+  assert.equal(calls.some((c) => c.route === "/coordination/intent" || c.route === "/coordination/conflict-notice"), false);
 });
 
-test("the holder is told when an agent in another checkout edits its file anyway", async () => {
+test("the legacy elsewhere field does not emit a file-level cross-worktree warning", async () => {
   serve(() => ({ granted: true, elsewhere: [{ session: "codex:win", resource: A, intent: "Codex editing a.js [/win/memro@pc]" }] }));
   const out = await handle(edit("/x/a.js"), cfg);
-  assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
-  assert.ok(out.hookSpecificOutput.additionalContext.includes(`codex:win is also changing ${A} (Codex editing a.js) in another checkout (/win/memro@pc)`));
+  assert.equal(out, null);
+  assert.equal(calls.some((c) => c.route === "/coordination/conflict-notice"), false);
 });
 
 test("a claim from the shared Claude Code MCP session doesn't block", async () => {
@@ -221,11 +243,10 @@ test("prompt, notification and stop set this window's status", async () => {
   for (const [event, state] of [["UserPromptSubmit", "working"], ["Notification", "waiting for you"], ["Stop", "idle"]]) {
     serve(inbox([]));
     await handle(ev(event), cfg);
-    const claim = calls.find((c) => c.route === "/coordination/claim").body;
+    const claim = calls.find((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").body;
     assert.equal(claim.resource, "agents/claude-code:feedbeef");
-    // Outside git the repo is the folder itself.
-    assert.ok(claim.intent.startsWith(`${state} · ${P("/w/memro", "/w/memro")}`), claim.intent);
-    assert.equal(whereOf(claim.intent), rootOf("/w/memro"), "the status says which checkout it works in");
+    assert.equal(claim.status.state, state === "waiting for you" ? "waiting_for_you" : state);
+    assert.equal(claim.status.checkout, rootOf("/w/memro"), "structured status includes the checkout");
     if (event === "Stop") assert.ok(calls.some((c) => c.route === "/coordination/active"), "stop also frees files");
   }
 });
@@ -266,19 +287,43 @@ test("PostToolUse refreshes now to the concrete command without replacing the or
   assert.ok(status.now_at);
 });
 
-test("a tool call after a stop sets the status back to working, once (Codex goals continue without a prompt)", async () => {
-  const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.intent.split(" · ")[0]);
+test("the first task prompt asks for a plan and reports declared paths overlapping plans and live edits", async () => {
+  const repo = path.join(TEST_DIR, "plan-prompt-repo");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd: repo });
+  const live = [
+    { resource: "agents/codex:editing", session_id: "codex:editing", reason: "working", repo_id: "repo-id" },
+    { resource: "shop/cli/src/hook.js", session_id: "codex:editing", reason: "Codex editing hook.js", repo_id: "repo-id" },
+    { resource: `plans/${planRepoKey("", repo)}/other`, session_id: "plan:other",
+      reason: encodePlan({ paths: ["cli/src"], branch: "feat/other", checkout: "/other@host" }) },
+  ];
+  serve((route) => route.startsWith("/coordination/active") ? { claims: live, intents: [] } : { granted: true });
+  const prompt = { hook_event_name: "UserPromptSubmit", session_id: "claude-plan-123456", cwd: repo,
+    prompt: "Refactor cli/src/hook.js to handle new status updates" };
+  const out = await handle(prompt, cfg);
+  assert.match(out.hookSpecificOutput.additionalContext, /memro plan <paths/);
+  assert.match(out.hookSpecificOutput.additionalContext, /Your task mentions shop\/cli\/src\/hook\.js/);
+  assert.match(out.hookSpecificOutput.additionalContext, /plan:other on feat\/other/);
+  assert.match(out.hookSpecificOutput.additionalContext, /codex:editing/);
+  const again = await handle(prompt, cfg);
+  assert.doesNotMatch(again?.hookSpecificOutput?.additionalContext || "", /memro plan <paths/);
+});
+
+test("tool calls after a stop keep status working and refresh the current activity", async () => {
+  const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.status.state);
+
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "ship it" }), cfg);
   await handle(ev("Stop"), cfg);
   const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
   await handle(tool, cfg);
   await handle(tool, cfg);
-  assert.deepEqual(statuses(), ["working", "idle", "working"], "the second tool call doesn't report again");
-  assert.ok(calls.findLast((c) => c.body?.resource === "agents/claude-code:feedbeef").body.intent.includes("— ship it"), "the task is kept");
+  assert.deepEqual(statuses(), ["working", "idle", "working", "working"]);
+  assert.equal(calls.findLast((c) => c.body?.resource === "agents/claude-code:feedbeef").body.status.task, "ship it", "the task is kept");
 });
 
-test("a tool call in a session with no status yet doesn't report one", async () => {
+test("a tool call in a session with no status yet publishes working status", async () => {
   serve(() => ({ granted: true }));
   await handle(ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "ls" } }), cfg);
   assert.equal(calls.find((c) => c.body?.resource?.startsWith("agents/"))?.body.status.state, "working",
@@ -513,8 +558,8 @@ test("Antigravity publishes working then idle without ending while background wo
   await run({ ...base, hookEventName: "Stop", fullyIdle: false }, cfg, "antigravity");
   assert.deepEqual(await run({ ...base, hookEventName: "Stop", fullyIdle: true }, cfg, "antigravity"), { decision: "allow" });
   assert.deepEqual(calls.map(({ route }) => route), Array(3).fill("/coordination/claim"));
-  assert.deepEqual(calls.map(({ body }) => body.intent.split(" · ")[0]), ["idle", "working", "idle"]);
-  assert.ok(calls.every(({ body }) => body.resource === "agents/antigravity:2454a9b8"));
+  const statuses = calls.filter(({ body }) => body?.resource === "agents/antigravity:2454a9b8");
+  assert.deepEqual(statuses.map(({ body }) => body.status.state), ["idle", "working", "idle"]);
 });
 
 test("simultaneous Codex and OpenCode sessions have different agent IDs", () => {
@@ -682,7 +727,7 @@ test("a commit or add that would take another live session's uncommitted edits i
   assert.equal(await handle(me("git add a.js"), cfg), null);
 });
 
-test("a cross-worktree edit tells the holder once and names its branch and PR", async () => {
+test("the legacy file claim does not warn when branch conflict prediction has no evidence", async () => {
   const repo = path.join(TEST_DIR, "cross-worktree-edit");
   fs.mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: repo });
@@ -696,12 +741,9 @@ test("a cross-worktree edit tells the holder once and names its branch and PR", 
     return {};
   });
   const out = await handle({ ...edit(path.join(repo, "sandbox", "docker.go")), cwd: repo }, cfg);
-  assert.match(out.hookSpecificOutput.additionalContext, /codex:other123 on feat\/pr-74-sandbox \(#74\)/);
+  assert.equal(out, null);
   const notices = calls.filter((c) => c.route === "/coordination/conflict-notice");
-  assert.equal(notices.length, 1);
-  assert.equal(notices[0].body.other_session, other);
-  assert.match(notices[0].body.message, /claude-code:abcdef12 on .*branch .* is also changing shop\/sandbox\/docker\.go/);
-  assert.match(notices[0].body.message, /Coordinate: one of you should rebase on the other, or split the work/);
+  assert.equal(notices.length, 0);
 });
 
 test("push overlap warnings identify the other branch and changed paths", async () => {
@@ -770,7 +812,7 @@ test("waits, refusals and warnings are logged for the benchmark", async () => {
   serve(() => ({ granted: false, holder_session: "codex", intent: "x [/other@laptop]" }));
   await handle(edit("/x/a.js"), cfg);
   const last = JSON.parse(fs.readFileSync(logFile, "utf8").trim().split("\n").pop());
-  assert.deepEqual([last.outcome, last.holder, last.resource], ["warn", "codex", A]);
+  assert.deepEqual([last.outcome, last.holder, last.resource], ["cross-checkout-open", "codex", A]);
 });
 
 test("Memro's MCP coordination calls get this window as their holder; other MCP calls are left alone", async () => {
@@ -787,15 +829,18 @@ test("Memro's MCP coordination calls get this window as their holder; other MCP 
 test("the status names the task from the prompt, and keeps it after the turn", async () => {
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "\n  Add   discount support to total()\nmore detail" }), cfg);
-  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, / — Add discount support to total\(\) \[/);
+  assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
   serve(inbox([]));
   await handle(ev("Stop"), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^idle · .* — Add discount support/);
   assert.equal(taskOf("x".repeat(300)).length, 200);
+  assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
+  assert.equal(taskOf("x".repeat(300)).length, 200);
+
   // A prompt that is only a background-task notice keeps the task.
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
-  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^working · .* — Add discount support/);
+  assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
 });
 
 test("a later user prompt replaces the status task and redacts credentials", async () => {
@@ -1098,7 +1143,7 @@ test("the first edit of a file shows what Memro holds about it, once", async () 
   assert.ok(!calls.some((c) => c.route.startsWith("/search") && c.route.includes("x%2Fa.js")));
 });
 
-test("with `memro local on`, claims go to the local coordinator; other machines' work only warns", async () => {
+test("with `memro local on`, claims go to the local coordinator; legacy remote file notices are silent", async () => {
   fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
   fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: true, port: 47999, token: "tok" }));
   forgetLocalCoordinator();
@@ -1117,9 +1162,7 @@ test("with `memro local on`, claims go to the local coordinator; other machines'
     assert.equal(claim.url, "http://127.0.0.1:47999/coordination/claim");
     assert.equal(claim.auth, "Bearer tok");
     assert.ok(seen.some((c) => c.url.startsWith(cfg.api)), "rules and memory still come from the cloud");
-    const note = out.hookSpecificOutput.additionalContext;
-    assert.match(note, /codex:9 is also changing .* on another machine \(\/other@laptop\)\. Your edit goes ahead/);
-    assert.equal(out.hookSpecificOutput.permissionDecision, undefined, "another machine never blocks");
+    assert.equal(out, null, "cross-worktree messages come only from actual range conflicts");
   } finally {
     fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
     forgetLocalCoordinator();
