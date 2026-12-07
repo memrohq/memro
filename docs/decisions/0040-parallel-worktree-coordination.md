@@ -26,13 +26,16 @@ remain stale while an agent changed direction.
   before pushing. It never blocks cross-worktree work.
 - Put a capped branch and changed-path summary in the existing agent status
   intent so hooks can compare branches without sending file contents. Refresh
-  it at prompts and before commit or push. The task remains the latest user
-  prompt's shortened, redacted first line; tool-provided plan/step fields fill
-  an empty task when available.
+  it at prompts and before commit or push. The `memrod` runtime includes the
+  same tags on its status renewals for agents it launches. The task remains the
+  latest user prompt's shortened, redacted first line; tool-provided plan/step
+  fields fill an empty task when available.
 - Reuse coordination event storage and the weekly digest's event pipeline.
   Emit `conflict-pair-notified`, `push-overlap-warned`, and
-  `wip-commit-refused`. A later clean resolution is not emitted unless a client
-  can observe a successful merge or rebase after a recorded overlap.
+  `wip-commit-refused`. After a recorded overlap, a CLI post-tool hook emits
+  `overlap-resolved` when a merge or rebase changes HEAD and leaves no conflict
+  or in-progress operation markers. It records only paths and session IDs, not
+  command output or file contents.
 
 ## Consequences
 

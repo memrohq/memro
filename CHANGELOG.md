@@ -9,7 +9,7 @@ and every release and package raises only the last number of its version (see RE
 
 ### Added
 
-- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. Agent status includes a capped branch-change path list, and task labels redact common credentials.
+- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `memrod`, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. CLI hooks and the `memrod` runtime report capped branch/path status. A clean merge or rebase after a recorded overlap emits `overlap-resolved`; task labels redact common credentials.
 
 ### Fixed
 

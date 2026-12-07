@@ -432,8 +432,9 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   const file = installHooks({ tool: "codex" });
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
+  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
   assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Bash$|^mcp__memro__");
+  assert.equal(hooks.PostToolUse[0].matcher, "^Bash$");
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);

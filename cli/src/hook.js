@@ -305,6 +305,27 @@ const readSeen = (session) => { try { return JSON.parse(fs.readFileSync(seenFile
 // statuses still say what the agent was doing.
 const taskFile = (session) => path.join(os.homedir(), ".memro", "hooks", `task-${session.replace(/[^\w-]/g, "_")}.txt`);
 const readTask = (session) => { try { return fs.readFileSync(taskFile(session), "utf8"); } catch { return ""; } };
+const overlapsFile = (session) => path.join(os.homedir(), ".memro", "hooks", `overlaps-${session.replace(/[^\w-]/g, "_")}.json`);
+const resolutionFile = (session) => path.join(os.homedir(), ".memro", "hooks", `resolution-${session.replace(/[^\w-]/g, "_")}.json`);
+const readOverlaps = (session) => { try { return JSON.parse(fs.readFileSync(overlapsFile(session), "utf8")); } catch { return []; } };
+function writeOverlaps(session, entries) {
+  try { fs.mkdirSync(path.dirname(overlapsFile(session)), { recursive: true }); fs.writeFileSync(overlapsFile(session), JSON.stringify(entries.slice(-100)), { mode: 0o600 }); } catch { /* best effort */ }
+}
+function trackOverlap(session, cwd, other, otherBranch, resource) {
+  const branch = branchAt(cwd);
+  const checkout = checkoutOf(cwd);
+  if (!branch || !other || !resource) return;
+  const overlaps = readOverlaps(session);
+  if (overlaps.some((x) => x.checkout === checkout && x.branch === branch && x.other === other && x.resource === resource)) return;
+  writeOverlaps(session, [...overlaps, { checkout, branch, other, otherBranch, resource, at: Date.now() }]);
+}
+const readResolution = (session) => { try { return JSON.parse(fs.readFileSync(resolutionFile(session), "utf8")); } catch { return null; } };
+function writeResolution(session, state) {
+  try {
+    if (!state) fs.rmSync(resolutionFile(session), { force: true });
+    else { fs.mkdirSync(path.dirname(resolutionFile(session)), { recursive: true }); fs.writeFileSync(resolutionFile(session), JSON.stringify(state), { mode: 0o600 }); }
+  } catch { /* best effort */ }
+}
 function writeTask(session, task) {
   try {
     fs.mkdirSync(path.dirname(taskFile(session)), { recursive: true });
@@ -729,6 +750,8 @@ export async function handle(input, cfg, tool = "claude-code") {
     fs.rmSync(notesFile(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
+    fs.rmSync(overlapsFile(session), { force: true });
+    fs.rmSync(resolutionFile(session), { force: true });
     return null;
   }
 
@@ -774,6 +797,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     return notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
   }
 
+  if (event === "PostToolUse") return postToolResult(input, cfg, session, tool);
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
   // their own after a Stop, so their last status says idle while they run tools.
@@ -794,6 +818,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, holder_session: session } } };
   }
   const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
+  writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
   const gitCommitOrPush = command && /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push)\b/.test(command);
   if (gitCommitOrPush) {
     const task = readTask(session) || taskOf(input.plan || input.last_step || "");
@@ -975,6 +1000,7 @@ async function commitCheck(cfg, command, cwd, session) {
     if (changed.length) (overlaps.get(c.session_id) || overlaps.set(c.session_id, { files: new Set(), reason: c.reason }).get(c.session_id)).files = new Set([...(overlaps.get(c.session_id)?.files || []), ...changed]);
   }
   if (!overlaps.size) return null;
+  for (const [other, info] of overlaps) for (const resource of info.files) trackOverlap(session, staged.cwd, other, branchOf(info.reason), resource);
   const notes = [...overlaps].map(([other, info]) => {
     const branch = branchOf(info.reason);
     const pr = branch.match(/(?:^|[-_/])(?:pr-?|#)(\d+)(?:$|[-_/])/i)?.[1]
@@ -1000,6 +1026,56 @@ function filesPushed(command, cwd) {
   const committed = git(cwd, "diff", "--name-only", `${base}...HEAD`).split("\n").filter(Boolean);
   const dirty = git(cwd, "status", "--porcelain").split("\n").filter(Boolean).map((x) => x.slice(3).replace(/^.* -> /, ""));
   return { cwd, files: [...new Set([...committed, ...dirty])].map((f) => path.join(top, f)) };
+}
+
+function resolutionCommand(command) {
+  for (const part of command.split(/&&|\|\||[;\n]/)) {
+    const m = part.match(/\bgit\s+(?:(?:-C\s+(?:"[^"]+"|'[^']+'|\S+))\s+)?(merge|rebase|pull)\b([^;&|]*)/);
+    if (!m) continue;
+    const args = m[2] || "";
+    if ((m[1] === "merge" || m[1] === "rebase") && /\s--(?:abort|skip)\b/.test(args)) return null;
+    if (m[1] === "pull" && !/\s--rebase(?:\s|$)/.test(args)) continue;
+    return m[1] === "pull" ? "rebase" : m[1];
+  }
+  return "";
+}
+
+function resolutionBefore(command, cwd, toolUseID, session) {
+  const operation = resolutionCommand(command);
+  if (!operation) return null;
+  const changeDir = command.match(/\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  if (changeDir) cwd = path.resolve(cwd, changeDir[1] || changeDir[2] || changeDir[3]);
+  const top = git(cwd, "rev-parse", "--show-toplevel");
+  const branch = branchAt(cwd);
+  const head = git(cwd, "rev-parse", "HEAD");
+  if (!top || !branch || !head || !readOverlaps(session).some((x) => x.checkout === checkoutOf(top) && x.branch === branch)) return null;
+  return { operation, top, branch, head, tool_use_id: toolUseID || "" };
+}
+
+function hasGitOperationMarker(top, marker) {
+  const p = git(top, "rev-parse", "--git-path", marker);
+  return Boolean(p && fs.existsSync(path.resolve(top, p)));
+}
+
+async function postToolResult(input, cfg, session) {
+  if (input.tool_name !== "Bash") return null;
+  const attempt = readResolution(session);
+  writeResolution(session, null);
+  if (!attempt || resolutionCommand(String(input.tool_input?.command || "")) !== attempt.operation
+      || (attempt.tool_use_id && input.tool_use_id && attempt.tool_use_id !== input.tool_use_id)) return null;
+  const top = git(input.cwd, "rev-parse", "--show-toplevel");
+  const branch = branchAt(input.cwd);
+  const head = git(input.cwd, "rev-parse", "HEAD");
+  if (top !== attempt.top || branch !== attempt.branch || !head || head === attempt.head) return null;
+  if (git(top, "diff", "--name-only", "--diff-filter=U") || hasGitOperationMarker(top, "MERGE_HEAD")
+      || hasGitOperationMarker(top, "rebase-merge") || hasGitOperationMarker(top, "rebase-apply")) return null;
+  const checkout = checkoutOf(top);
+  const overlaps = readOverlaps(session);
+  const resolved = overlaps.filter((x) => x.checkout === checkout && x.branch === branch);
+  if (!resolved.length) return null;
+  for (const x of resolved) log({ tool: "git", session, outcome: "overlap-resolved", resource: x.resource, holder: x.other, term: `${branch} ${attempt.operation} completed cleanly with ${x.otherBranch || x.other}` });
+  writeOverlaps(session, overlaps.filter((x) => !resolved.includes(x)));
+  return null;
 }
 
 /** Other agents with work in the checkout at `cwd`: who holds files there, or
@@ -1121,6 +1197,7 @@ async function notifyConflictPair(cfg, session, other, resource, cwd, tool) {
   const active = await call(cfg, "/coordination/active", undefined, session).catch(() => ({ claims: [] }));
   const status = (active.claims || []).find((c) => c.session_id === other && c.resource === `agents/${other}`);
   const branch = branchOf(status?.reason || "");
+  trackOverlap(session, cwd, other, branch, resource);
     const pr = branch.match(/(?:^|[-_/])(?:pr-?|#)(\d+)(?:$|[-_/])/i)?.[1]
     || (branch ? (() => { try { return execFileSync("gh", ["pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", ".[0].number"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 900 }).trim(); } catch { return ""; } })() : "");
   const message = `${session} on ${os.hostname()}, branch ${branch || "unknown"}, is also changing ${resource}. Coordinate: one of you should rebase on the other, or split the work.`;
