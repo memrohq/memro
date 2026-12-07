@@ -591,7 +591,7 @@ const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_cont
 const PASTED_LENGTH = 1200;
 const PASTED_LINES = 15;
 
-const RELAYED_PROMPT = /^(?:\s*(?:FROM-[A-Z0-9_-]+|TO-COORD:|LEAD\b)|[\s\S]{0,120}\b(?:memro send|herdr agent prompt|wake text|new message is available)\b)/i;
+const RELAYED_PROMPT = /^(?:\s*(?:FROM-[A-Z0-9_-]*|TO-[A-Z0-9_-]*|LEAD\b)|[\s\S]{0,160}\b(?:memro send|memro message|herdr agent prompt|wake text|new message is available|messages? from (?:other )?agents via memro)\b)/i;
 
 export function statedRules(prompt = "") {
   const raw = String(prompt);
@@ -606,7 +606,7 @@ export function statedRules(prompt = "") {
 
 function humanPrompt(input) {
   const source = [input?.source, input?.origin, input?.transport, input?.prompt_source].filter(Boolean).join(" ");
-  return !/memro|herdr|wake|agent.?prompt/i.test(source) && !input?.is_agent_prompt && !input?.is_wake;
+  return !/memro|herdr|wake|agent.?prompt|relay|forward/i.test(source) && !input?.is_agent_prompt && !input?.is_wake;
 }
 
 export const rulePrefix = (repo) => `Rule for ${repo}: `;

@@ -977,7 +977,7 @@ test("statedRules captures only one short standalone rule sentence", () => {
   assert.deepEqual(statedRules("Never deploy on Fridays. Ops is offline."), []);
   const relayed = "FROM-COORD: Always use the merge-base, not the tip. Add a test with a stacked branch whose parent has edits that must not appear. Reply TO-COORD: with the commit when done.";
   assert.deepEqual(statedRules(relayed), [], "the exact coordination relay is not a human-authored repo rule");
-  for (const marker of ["FROM-COORD: Always use tabs.", "LEAD: Always use tabs.", "TO-COORD: Always use tabs.", "Run `memro send`, then always use tabs.", "Herdr agent prompt: Always use tabs.", "Wake text: Always use tabs."]) {
+  for (const marker of ["FROM-COORD: Always use tabs.", "FROM-agent: Always use tabs.", "LEAD: Always use tabs.", "TO-COORD: Always use tabs.", "TO-BOARD: Always use tabs.", "Run `memro send`, then always use tabs.", "Messages from other agents via Memro: Always use tabs.", "You have a new Memro message available: Always use tabs.", "Herdr agent prompt: Always use tabs.", "Wake text: Always use tabs."]) {
     assert.deepEqual(statedRules(marker), [], marker);
   }
   assert.deepEqual(statedRules(`Always use tabs. ${"x".repeat(300)}`), []);
@@ -1017,6 +1017,8 @@ test("rule capture skips prompts identified as agent and wake relays", async () 
     serve(inbox([]));
     await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", source: "herdr agent prompt" }), cwd: dir }, cfg);
     await handle({ ...ev("UserPromptSubmit", { prompt: "Always use semicolons.", is_wake: true }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", source: "memro send" }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", transport: "agent relay" }), cwd: dir }, cfg);
     assert.equal(fs.existsSync(path.join(dir, ".memro", "rules.md")), false);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
