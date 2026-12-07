@@ -15,6 +15,27 @@ fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabl
 const { handle } = await import("../src/hook.js");
 const { createCoordinator } = await import("../src/local.js");
 const { readState, writeState } = await import("../src/status.js");
+const { observeHerdrState, tallyAccuracy } = await import("../test-support/board-accuracy-live.mjs");
+
+test("live accuracy sampler maps Herdr truth and reports per-state correctness", () => {
+  const run = (_bin, args) => {
+    const expected = args[args.indexOf("--until") + 1];
+    if (expected === "blocked") return "blocked";
+    const error = new Error("state did not match"); error.status = 1; throw error;
+  };
+  assert.equal(observeHerdrState("pane-1", run), "waiting_for_you");
+  assert.deepEqual(tallyAccuracy([
+    { board: "working", actual: "working" },
+    { board: "idle", actual: "working" },
+    { board: "idle", actual: "idle" },
+    { board: "crashed", actual: "offline" },
+    { board: "unknown", actual: "unknown" },
+  ]), {
+    working: { samples: 2, correct: 1, percent_correct: 50 },
+    idle: { samples: 1, correct: 1, percent_correct: 100 },
+    offline: { samples: 1, correct: 0, percent_correct: 0 },
+  });
+});
 
 test("scripted Claude and Codex sessions match board reality within 30 seconds", async () => {
   const originalHostname = os.hostname;
