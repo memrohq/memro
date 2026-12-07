@@ -7,6 +7,8 @@ import path from "node:path";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-resolution-test-"));
 const home = path.join(root, "home");
+fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
+fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 const { flushReports, handle } = await import("../src/hook.js");
