@@ -263,6 +263,7 @@ test("PostToolUse refreshes now to the concrete command without replacing the or
   const status = statuses.at(-1).body.status;
   assert.equal(status.task, "Ship the mobile board");
   assert.match(status.now, /flutter test/);
+  assert.ok(Date.parse(status.now_at) > 0, "the concrete step carries its refresh timestamp");
   assert.ok(status.now_at);
 });
 
