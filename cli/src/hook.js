@@ -961,7 +961,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, claims: active.claims || [], publishStatus: () => postStatus(cfg, session, "working", repo, task, input.cwd, tool) });
+    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, tool, claims: active.claims || [] });
   }
 
   if (event === "PostToolUse") {
@@ -974,9 +974,7 @@ export async function handle(input, cfg, tool = "claude-code") {
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
-    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), {
-      cfg, session, publishStatus: () => postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool),
-    });
+    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), { cfg, session, tool });
   }
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
@@ -1370,8 +1368,21 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
   let text = "";
   for await (const chunk of stdin) text += chunk;
   try {
-    const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
-    if (out) stdout.write(JSON.stringify(out) + "\n");
+    if (process.argv[2] === "--memro-conflict-worker") {
+      const [, , , cwd, session, tool = "claude-code", lockFile = ""] = process.argv;
+      try {
+        const cfg = loadConfig();
+        if (cfg) {
+          await coordination.runCloudConflictWorker({ cwd, session, cfg });
+          await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+        }
+      } finally {
+        if (lockFile) fs.rmSync(lockFile, { force: true });
+      }
+    } else {
+      const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
+      if (out) stdout.write(JSON.stringify(out) + "\n");
+    }
   } catch {
     // fail open: see the top of this file
   }

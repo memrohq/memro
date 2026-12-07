@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, statusAgent } from "../src/conflicts.js";
+import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
-import { readState } from "../src/status.js";
+import { readState, setConflicts, writeState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd, encoding: "utf8" }).trim();
@@ -165,7 +166,7 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
   assert.equal(git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "main", "prediction leaves the target checkout untouched");
 });
 
-test("cloud-only mode predicts conflicts at the next prompt, updates both inboxes and status", async () => {
+test("cloud-only prompt returns cached conflicts and schedules detection without waiting", async () => {
   const { worktrees } = setup("cloud-prompt-conflict", { uncommittedSession: "agent-b" });
   const oldHome = process.env.MEMRO_HOME;
   const home = path.join(TEMP, "cloud-prompt-state");
@@ -174,17 +175,10 @@ test("cloud-only mode predicts conflicts at the next prompt, updates both inboxe
   fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
   const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
   claims[0].status = { ...JSON.parse(claims[0].reason), checkout: "/remote/repo@remote-host" };
-  const calls = [];
-  const oldFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    const route = new URL(url).pathname;
-    calls.push({ route, body: init.body ? JSON.parse(init.body) : null });
-    return {
-      ok: true,
-      json: async () => route === "/coordination/active" ? { claims } : { notified: true },
-    };
-  };
-  let statusUpdates = 0;
+  const conflict = { with: "agent-a", with_branch: "work/a", with_checkout: claims[0].status?.checkout || "",
+    files: [{ path: "repo/Dockerfile", lines: "1-1" }], since: new Date().toISOString() };
+  setConflicts("agent-b", [conflict]);
+  let scheduled = 0;
   try {
     const out = await onPrompt({
       hook_event_name: "UserPromptSubmit",
@@ -193,74 +187,124 @@ test("cloud-only mode predicts conflicts at the next prompt, updates both inboxe
     }, null, {
       cfg: { api: "https://api.test", apiKey: "test-key" },
       session: "agent-b",
-      publishStatus: async () => { statusUpdates += 1; },
+      claims,
+      scheduleScan({ input, session }) { scheduled++; assert.equal(input.cwd, worktrees["agent-b"].dir); assert.equal(session, "agent-b"); },
     });
-    assert.match(out.hookSpecificOutput.additionalContext, /real merge conflict with agent-a/);
-    assert.equal(calls.filter((call) => call.route === "/coordination/conflict-notice").length, 1);
-    assert.equal(calls.filter((call) => call.route === "/coordination/intent").length, 1);
-    const peerNotice = calls.find((call) => call.route === "/coordination/conflict-notice");
-    assert.equal(peerNotice.body.other_session, "agent-a", "the cloud delivers the pair to the remote agent's inbox");
-    assert.match(peerNotice.body.message, /Dockerfile/);
-    assert.equal(statusUpdates, 1);
+    assert.match(out.hookSpecificOutput.additionalContext, /Memro predicts a conflict with agent-a/);
+    assert.equal(scheduled, 1, "prompt-time detection starts in the background");
     assert.equal(readState("agent-b").conflicts[0].with, "agent-a");
   } finally {
-    globalThis.fetch = oldFetch;
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
   }
 });
 
-test("cloud-only long turns detect after an edit and deliver the peer inbox on its next tool call", async () => {
-  const { worktrees } = setup("cloud-long-turn", { uncommittedSession: "agent-b", multiFile: false });
+test("cloud scan uses a detached worker and one lock per session", () => {
   const oldHome = process.env.MEMRO_HOME;
-  const home = path.join(TEMP, "cloud-long-turn-state");
+  const home = path.join(TEMP, "cloud-lock-state");
+  process.env.MEMRO_HOME = home;
+  fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
+  const spawnCalls = [];
+  const spawnImpl = (command, args, options) => {
+    spawnCalls.push({ command, args, options });
+    return { once() {}, unref() { this.unreferenced = true; } };
+  };
+  const input = { cwd: TEMP, hook_event_name: "UserPromptSubmit" };
+  const cfg = { api: "http://127.0.0.1", apiKey: "test-key" };
+  try {
+    assert.equal(startCloudConflictScan({ input, cfg, session: "cloud-lock", spawnImpl }), true);
+    writeState("cloud-lock", { ...readState("cloud-lock"), conflict_tool_scan_at: 0 });
+    assert.equal(startCloudConflictScan({ input, cfg, session: "cloud-lock", spawnImpl }), false,
+      "a second worker cannot start while the session lock exists");
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].options.detached, true);
+    assert.deepEqual(spawnCalls[0].options.stdio, "ignore");
+    assert.equal(spawnCalls[0].options.windowsHide, true);
+    assert.equal(spawnCalls[0].args[1], "--memro-conflict-worker");
+  } finally {
+    const lock = path.join(home, ".memro", "hooks", "conflict-scan-cloud-lock.lock");
+    fs.rmSync(lock, { force: true });
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
+test("detached cloud scan delivers a real conflict to the peer inbox before the other branch commits", async () => {
+  const { repo, worktrees } = setup("cloud-background-worker", { uncommittedSession: "agent-b", multiFile: false });
+  const oldHome = process.env.MEMRO_HOME;
+  const oldApi = process.env.MEMRO_API_URL;
+  const oldKey = process.env.MEMRO_API_KEY;
+  const home = path.join(TEMP, "cloud-background-state");
   process.env.MEMRO_HOME = home;
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
   fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
   const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
-  claims[0].status = { ...JSON.parse(claims[0].reason), checkout: "/remote/repo@remote-host" };
-  const calls = [];
-  const intents = [];
-  const oldFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => {
-    const route = new URL(url).pathname;
-    const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body });
-    if (route === "/coordination/conflict-notice") {
+  let intents = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    if (request.url === "/coordination/active") {
+      response.end(JSON.stringify({ claims, intents }));
+      return;
+    }
+    if (request.url === "/coordination/conflict-notice") {
       for (const recipient of [body.session_id, body.other_session]) {
         const sender = recipient === body.session_id ? body.other_session : body.session_id;
-        intents.push({ id: `notice-${recipient}`, resource: `inbox/${recipient}`, session_id: sender,
-          intent: body.message });
+        intents.push({ id: `notice-${recipient}`, resource: `inbox/${recipient}`, session_id: sender, intent: body.message });
       }
+    } else if (request.url === "/coordination/intent" && String(body.resource || "").startsWith("inbox/")) {
+      intents.push({ id: `intent-${intents.length}`, resource: body.resource, session_id: body.session_id, intent: body.intent });
     }
-    return { ok: true, json: async () => route === "/coordination/active" ? { claims, intents } : { notified: true } };
-  };
-  let statusUpdates = 0;
+    response.end(JSON.stringify({ notified: true, id: `message-${intents.length}` }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const api = `http://127.0.0.1:${server.address().port}`;
+  process.env.MEMRO_API_URL = api;
+  process.env.MEMRO_API_KEY = "test-key";
+  fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_url: api, api_key: "test-key" }));
+  const base = git(repo, "rev-parse", "main");
   try {
+    const startedAt = Date.now();
     const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
-      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-b", publishStatus: async () => { statusUpdates++; },
+      cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
     });
-    assert.match(post.hookSpecificOutput.additionalContext, /real merge conflict with agent-a/);
-    assert.ok(statusUpdates > 0, "the detecting agent refreshes its board status");
+    assert.ok(Date.now() - startedAt < 500, "PostToolUse returns promptly while the detector runs detached");
+    assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
-    const beforeThrottledCall = calls.length;
+    assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");
+    const beforeThrottle = intents.length;
     await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Bash", cwd: worktrees["agent-b"].dir }, null, {
-      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-b",
+      cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
     });
-    assert.equal(calls.length, beforeThrottledCall, "a second tool event is suppressed for 60 seconds");
+    assert.equal(intents.length, beforeThrottle, "a second tool event does not launch another scan");
     assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
 
+    const timeout = Date.now() + 15_000;
+    while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent)),
+      "the detached merge-tree worker posts the precise peer inbox notice");
+    assert.equal(git(worktrees["agent-b"].dir, "rev-parse", "HEAD"), base, "the notice arrives before agent B commits");
+
     const peer = await onToolStart({ hook_event_name: "PreToolUse", tool_name: "Edit", cwd: worktrees["agent-a"].dir }, {
-      cfg: { api: "https://api.test", apiKey: "test-key" }, session: "agent-a", tool: "codex",
+      cfg: { api, apiKey: "test-key" }, session: "agent-a", tool: "codex",
     });
     assert.match(peer.context, /inbox\/agent-a/);
     assert.match(peer.context, /from agent-b: Memro predicts a real merge conflict/);
-    assert.equal(calls.filter((call) => call.route === "/coordination/active").length, 2,
-      "no new prompt was needed; the next tool hook reads the inbox");
+    const lockFile = path.join(home, ".memro", "hooks", "conflict-scan-agent-b.lock");
+    const workerDoneBy = Date.now() + 5_000;
+    while (fs.existsSync(lockFile) && Date.now() < workerDoneBy) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(fs.existsSync(lockFile), false, "the worker releases its session lock when it finishes");
+    git(worktrees["agent-b"].dir, "add", "Dockerfile");
+    git(worktrees["agent-b"].dir, "commit", "-m", "agent B commits after inbox notice");
   } finally {
-    globalThis.fetch = oldFetch;
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
+    if (oldApi === undefined) delete process.env.MEMRO_API_URL; else process.env.MEMRO_API_URL = oldApi;
+    if (oldKey === undefined) delete process.env.MEMRO_API_KEY; else process.env.MEMRO_API_KEY = oldKey;
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

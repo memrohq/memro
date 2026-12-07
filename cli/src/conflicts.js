@@ -1,8 +1,9 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
 import { memroHome } from "./home.js";
@@ -13,6 +14,7 @@ const PAIR_RESOURCE = "coordination/conflict-pair";
 const NOTIFY_EVERY_MS = 60 * 60 * 1000;
 const DETECT_BUDGET_MS = 1500;
 const CLOUD_TOOL_SCAN_DEBOUNCE_MS = 60_000;
+const CLOUD_SCAN_LOCK_STALE_MS = 30_000;
 const EDIT_TOOL_NAMES = new Set(["edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "replace", "patch", "strreplace"]);
 
 function run(cwd, args, options = {}) {
@@ -816,19 +818,78 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
   return result.message || "";
 }
 
+const sessionKey = (session) => String(session || "unknown").replace(/[^\w-]/g, "_");
+const cloudScanLock = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-scan-${sessionKey(session)}.lock`);
+
+function readCachedConflictAdvice(session, state = readState(session)) {
+  return (state.conflicts || []).map((item) =>
+    `Memro predicts a conflict with ${item.with} (${item.with_branch}) in ${(item.files || []).map((file) => `${file.path}:${file.lines}`).join(", ")}. Work elsewhere or coordinate via memro send; rebase onto their branch after it lands and rerun tests.`).join("\n");
+}
+
+/** Start a detached cloud detector and return without waiting for Git or network I/O. */
+export function startCloudConflictScan({ input, cfg, session, tool = "claude-code", state: cachedState, spawnImpl = spawn } = {}) {
+  if (!cfg?.api || !session || !input?.cwd || localSettings().enabled || process.env.MEMRO_DISABLE_CONFLICT_SCAN === "1") return false;
+  const state = cachedState || readState(session);
+  const now = Date.now();
+  if (now - Number(state.conflict_tool_scan_at || 0) < CLOUD_TOOL_SCAN_DEBOUNCE_MS) return false;
+  const lockFile = cloudScanLock(session);
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  let fd;
+  try { fd = fs.openSync(lockFile, "wx", 0o600); }
+  catch (error) {
+    if (error.code !== "EEXIST") return false;
+    try {
+      if (now - fs.statSync(lockFile).mtimeMs <= CLOUD_SCAN_LOCK_STALE_MS) return false;
+      fs.rmSync(lockFile, { force: true });
+      fd = fs.openSync(lockFile, "wx", 0o600);
+    } catch { return false; }
+  }
+  fs.writeFileSync(fd, JSON.stringify({ session, started_at: now, pid: process.pid }));
+  fs.closeSync(fd);
+  writeState(session, { ...state, conflict_tool_scan_at: now });
+
+  const directory = path.dirname(fileURLToPath(import.meta.url));
+  const sourceHook = path.join(directory, "hook.js");
+  const hookScript = fs.existsSync(sourceHook) ? sourceHook : path.join(directory, "memro-hook.mjs");
+  try {
+    const child = spawnImpl(process.execPath, [hookScript, "--memro-conflict-worker", path.resolve(input.cwd), session, tool, lockFile], {
+      cwd: input.cwd, detached: true, stdio: "ignore", windowsHide: true,
+    });
+    child.once("error", () => {
+      fs.rmSync(lockFile, { force: true });
+      const current = readState(session);
+      if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });
+    });
+    child.unref();
+    return true;
+  } catch {
+    fs.rmSync(lockFile, { force: true });
+    const current = readState(session);
+    if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });
+    return false;
+  }
+}
+
+/** Detached worker entry point. It owns detection, cloud notices and status refresh. */
+export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
+  if (!cfg?.api || !cwd || !session || localSettings().enabled) return { conflicts: [], message: "" };
+  const claims = await activeClaims(cfg, session);
+  return detectCloudConflicts({ input: { cwd }, cfg, session, claims });
+}
+
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, publishStatus } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
-  const activeConflicts = readState(session).conflicts || [];
-  const advice = activeConflicts.map((item) => `Memro predicts a conflict with ${item.with} (${item.with_branch}) in ${(item.files || []).map((file) => `${file.path}:${file.lines}`).join(", ")}. Work elsewhere or coordinate via memro send; rebase onto their branch after it lands and rerun tests.`);
   const showPlan = Boolean(task && firstPlanPrompt(session, task));
-  const claims = suppliedClaims || await activeClaims(cfg, session);
-  const detected = await detectCloudConflicts({ input, cfg, session, claims, publishStatus });
-  if (!showPlan) return appendPromptContext(ctx, detected || advice.join("\n"));
+  const state = readState(session);
+  try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
+  const advice = readCachedConflictAdvice(session, state);
+  const claims = suppliedClaims || [];
+  if (!showPlan) return appendPromptContext(ctx, advice);
   const guidance = planPrompt({ claims, session, repo: repoName(input.cwd || process.cwd()), repoID: planRepoKey("", input.cwd || process.cwd()), paths: pathsMentionedInPrompt(task, input.cwd) });
-  return appendPromptContext(ctx, [guidance, detected || advice.join("\n")].filter(Boolean).join("\n\n"));
+  return appendPromptContext(ctx, [guidance, advice].filter(Boolean).join("\n\n"));
 }
 
 function isEditOrShellTool(name = "") {
@@ -837,7 +898,7 @@ function isEditOrShellTool(name = "") {
 }
 
 /** PostToolUse signals local detection, or runs a throttled cloud-only scan. */
-export async function onToolDone(input, ctx, { cfg, session, publishStatus } = {}) {
+export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
   if (input.hook_event_name !== "PostToolUse") return ctx;
   const local = localSettings();
   if (local.enabled && local.port && local.token) {
@@ -849,13 +910,9 @@ export async function onToolDone(input, ctx, { cfg, session, publishStatus } = {
   }
   if (!cfg?.api || !session || !input.cwd || !isEditOrShellTool(input.tool_name)) return ctx;
   const state = readState(session);
-  const now = Date.now();
-  if (now - Number(state.conflict_tool_scan_at || 0) < CLOUD_TOOL_SCAN_DEBOUNCE_MS) return ctx;
-  writeState(session, { ...state, conflict_tool_scan_at: now });
-  const claims = await activeClaims(cfg, session);
-  const message = await detectCloudConflicts({ input, cfg, session, claims, publishStatus });
-  if (message) return appendToolContext(ctx, message);
-  return ctx;
+  try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay an edit */ }
+  const advice = readCachedConflictAdvice(session, state);
+  return advice ? appendToolContext(ctx, advice) : ctx;
 }
 
 function appendToolContext(ctx, text) {
