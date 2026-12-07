@@ -11,6 +11,7 @@ import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
+import { sshCommand } from "./ssh.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -19,6 +20,7 @@ const ENVIRONMENTS = {
 };
 
 const CREDENTIALS = () => path.join(os.homedir(), ".memro", "credentials.json");
+const SSH_SESSION = () => path.join(os.homedir(), ".memro", "ssh-session.json");
 
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
@@ -59,6 +61,9 @@ Usage
                              (--here: in this checkout; --listen: when done, stay
                              idle and take the next memro send as a new turn;
                              -- <flags>: the agent's own)
+  npx memro-cli ssh <workspace>
+                             Open a certificate-authenticated shell through the
+                             existing host tunnel; --config adds OpenSSH hosts
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you
@@ -126,11 +131,15 @@ export function parseArgs(argv) {
     } else if (a === "--api") {
       opts.api = argv[++i];
       if (!opts.api || opts.api.startsWith("-")) throw new Error("--api needs a URL, e.g. --api https://memro.example.com");
+    } else if (a === "--config" && opts.command === "ssh") {
+      opts.sshConfig = true;
+    } else if (a === "--proxy" && opts.command === "ssh") {
+      opts.sshProxy = true;
     } else if (a === "--help" || a === "-h") {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (["send", "rules", "local", "run", "release"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "ssh"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -235,6 +244,37 @@ function saveCredentials(creds) {
 
 function loadCredentials() {
   try { return JSON.parse(fs.readFileSync(CREDENTIALS(), "utf8")); } catch { return null; }
+}
+
+export async function workspaceSSHSession(opts, { file = SSH_SESSION(), requestFn = request, prompt = promptText, environment = process.env } = {}) {
+  let saved = null;
+  try { saved = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* sign in below */ }
+  let token = environment.MEMRO_SESSION_TOKEN || (saved?.api_url === opts.api ? saved.token : null);
+  if (token) {
+    const who = await requestFn(opts.api, "/auth/whoami", { key: token });
+    if (who.ok && who.data?.auth === "session") return token;
+    if (environment.MEMRO_SESSION_TOKEN) throw new Error("MEMRO_SESSION_TOKEN is not a valid Memro session");
+    token = null;
+  }
+
+  ui.info("Sign in to Memro for workspace SSH");
+  ui.line(ui.c.dim("This uses your normal Memro account session; an API key cannot open an SSH tunnel."));
+  const email = (await prompt(`${ui.bar()}  Memro email: `)).trim();
+  if (!email) throw new Error("Email is required to sign in for workspace SSH");
+  const started = await requestFn(opts.api, "/auth/login", { method: "POST", json: { email } });
+  if (!started.ok) throw new Error(`Couldn't send a sign-in code: ${started.data?.message || started.status}`);
+  const code = (await prompt(`${ui.bar()}  Email code: `)).trim();
+  if (!code) throw new Error("A sign-in code is required");
+  const verified = await requestFn(opts.api, "/auth/verify", { method: "POST", json: { email, code } });
+  if (!verified.ok || typeof verified.data?.token !== "string") {
+    throw new Error(`Memro sign-in failed: ${verified.data?.message || verified.status}`);
+  }
+  const who = await requestFn(opts.api, "/auth/whoami", { key: verified.data.token });
+  if (!who.ok || who.data?.auth !== "session") throw new Error("Memro did not return a valid dashboard session");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify({ api_url: opts.api, token: verified.data.token }, null, 2) + "\n", { mode: 0o600 });
+  if (process.platform !== "win32") fs.chmodSync(file, 0o600);
+  return verified.data.token;
 }
 
 export function isGitTracked(dir = process.cwd()) {
@@ -1016,6 +1056,7 @@ export async function main(argv) {
     case "rules": return rules(opts);
     case "land": return land(opts);
     case "local": return local(opts);
+    case "ssh": return sshCommand(opts, { api: opts.api, token: await workspaceSSHSession(opts) });
     case "run": return run(opts, { dim: ui.c.dim });
     case null:
     case "help": console.log(HELP); return;
