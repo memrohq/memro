@@ -82,8 +82,11 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 				httpError(w, http.StatusInternalServerError, "Failed to update agent status")
 				return
 			}
+			s.pushIfStatus(scopeKey, req.Resource, req.Status)
 		}
-		s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
+		if len(req.Status) == 0 {
+			s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
+		}
 		s.changed(scopeKey)
 		// Machines with a local coordinator hold files the cloud only sees as
 		// presence, and an agent editing it anyway in another checkout leaves an

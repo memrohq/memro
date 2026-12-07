@@ -67,6 +67,9 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusInternalServerError, "Failed to record finished agent cards")
 			return
 		}
+		for _, item := range req.History {
+			s.pushIfStatus(scopeKey, item.Resource, item.Status)
+		}
 	}
 	// Reconcile claims that overlapped while either machine was offline. These
 	// are advisory across checkouts, and NotifyConflictPair deduplicates races.
@@ -95,7 +98,11 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, l := range req.Leases {
 		if strings.HasPrefix(l.Resource, "agents/") {
-			s.pushIfWaiting(scopeKey, l.Resource, l.Intent) // deduped in push_waits
+			if len(l.Status) == 0 {
+				s.pushIfWaiting(scopeKey, l.Resource, l.Intent)
+			} else {
+				s.pushIfStatus(scopeKey, l.Resource, l.Status)
+			}
 		}
 	}
 	if req.Changed || len(req.Events) > 0 {
