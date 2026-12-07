@@ -285,6 +285,7 @@ export const HOOK_FILE = () => path.join(home(), ".memro", "hooks", "memro-hook.
 const codexHome = () => process.env.CODEX_HOME || path.join(home(), ".codex");
 const xdgConfig = () => process.env.XDG_CONFIG_HOME || path.join(home(), ".config");
 const opencodeConfig = () => process.env.OPENCODE_CONFIG_DIR || path.join(xdgConfig(), "opencode");
+const opencodeV2 = (v1) => path.join(path.dirname(v1), "memro-coordination", "index.js");
 const copilotHome = () => process.env.COPILOT_HOME || path.join(home(), ".copilot");
 // Our entries are the ones running a script from ~/.memro/hooks/ (memro-cli
 // 0.1.8 called it claude-code.mjs). Cursor's entries are flat, the others nest.
@@ -376,19 +377,19 @@ export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
 export const HOOK_TARGETS = {
   "claude-code": {
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".claude", "settings.local.json") : path.join(home(), ".claude", "settings.json")),
-    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__memro__.*", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: null, UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   codex: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "hooks.json"),
     // Codex has no Notification event, and gives SessionEnd at most 3 seconds.
-    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Bash$|^mcp__memro__", UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: null, UserPromptSubmit: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
     timeouts: { SessionEnd: 3 },
   },
   "gemini-cli": {
     file: (scope, cwd) => path.join(scope === "project" ? cwd : home(), ".gemini", "settings.json"),
-    events: { SessionStart: null, BeforeTool: "write_file|replace|run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
+    events: { SessionStart: null, BeforeTool: null, BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
     reporting: ["BeforeAgent", "AfterAgent", "SessionEnd"],
     msTimeouts: true,
   },
@@ -402,7 +403,7 @@ export const HOOK_TARGETS = {
   antigravity: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".agents") : path.join(home(), ".gemini", "config"), "hooks.json"),
     named: "memro-coordination",
-    events: { SessionStart: null, PreInvocation: null, Stop: null },
+    events: { SessionStart: null, PreInvocation: null, PreToolUse: null, Stop: null },
     reporting: ["PreInvocation", "Stop"],
   },
   opencode: {
@@ -438,6 +439,7 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
     const plugin = fs.readFileSync(new URL("./opencode-plugin.js", import.meta.url), "utf8");
     const exe = path.join(nodeDir(), process.platform === "win32" ? "node.exe" : "node");
     writeFileSafely(target, plugin.replace('const NODE = "node";', () => `const NODE = ${JSON.stringify(exe)};`));
+    writeFileSafely(opencodeV2(target), fs.readFileSync(new URL("./opencode-v2-plugin.js", import.meta.url), "utf8"));
     return target;
   }
   const cfg = readJSON(target);
@@ -479,6 +481,7 @@ export function removeHooks({ scope = "user", cwd = process.cwd(), tool = "claud
   if (!fs.existsSync(target)) return false;
   if (HOOK_TARGETS[tool].plugin) {
     fs.rmSync(target);
+    fs.rmSync(opencodeV2(target), { force: true });
     return true;
   }
   const cfg = readJSON(target);

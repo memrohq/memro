@@ -101,13 +101,15 @@ export const ADAPTERS = {
   },
   antigravity: {
     in(raw) {
-      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", Stop: "Stop" }[raw.hookEventName];
+      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", Stop: "Stop" }[raw.hookEventName];
       if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
       return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
-        prompt: first(raw.lastUserInput), status_only: true };
+        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name, status_only: true };
     },
-    out(event) {
-      return event === "Stop" ? { decision: "allow" } : null;
+    out(event, reply) {
+      if (event === "Stop" || event === "PreToolUse") return { decision: "allow" };
+      if (reply?.inbox) return { injectSteps: [{ systemMessage: { systemMessage: reply.inbox } }] };
+      return null;
     },
   },
   vscode: {
@@ -130,7 +132,8 @@ export const ADAPTERS = {
         case "beforeShellExecution": return { ...base, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: raw.command } };
         // Shell runs through beforeShellExecution; preToolUse is used for file writes.
         case "preToolUse": return ["Write", "Delete"].includes(raw.tool_name)
-          ? { ...base, hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: editInput(asObject(raw.tool_input)) } : null;
+          ? { ...base, hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: editInput(asObject(raw.tool_input)) }
+          : { ...base, hook_event_name: "PreToolUse", tool_name: raw.tool_name, status_only: true };
         case "beforeSubmitPrompt": return { ...base, hook_event_name: "UserPromptSubmit", prompt: raw.prompt };
         case "stop": return { ...base, hook_event_name: "Stop", stop_hook_active: (raw.loop_count || 0) > 0, transcript_path: raw.transcript_path };
         case "sessionEnd": return { ...base, hook_event_name: "SessionEnd" };
@@ -265,7 +268,7 @@ async function localCoordinator() {
   return (localTarget = t);
 }
 
-async function call(cfg, route, json, session = json?.session_id) {
+async function call(cfg, route, json, session = json?.session_id, timeout = TIMEOUT_MS) {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
   const send = () => fetch((local ? local.url : cfg.api) + route, {
     method: json ? "POST" : "GET",
@@ -275,7 +278,7 @@ async function call(cfg, route, json, session = json?.session_id) {
       ...(session ? { "X-Session-Id": session } : {}),
     },
     body: json ? JSON.stringify(json) : undefined,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeout),
   });
   // A burst can make the local coordinator drop a connection; retrying is cheap
   // and beats letting the edit through unclaimed.
@@ -290,7 +293,7 @@ async function call(cfg, route, json, session = json?.session_id) {
     }
   }
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
-  return res.json();
+  return res.status === 204 ? null : res.json();
 }
 
 /** Inbox message ids this window has already seen, kept next to the hook. */
@@ -536,10 +539,15 @@ function unread(intents, session) {
   return fresh;
 }
 
+const terminalText = (text) => String(text).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+
+const messageLines = (msgs) => msgs.map((m) => `- from ${terminalText(m.session_id)}: ${terminalText(m.intent)}`).join("\n");
 const formatMessages = (msgs, session) =>
-  `Messages from other agents via Memro (you are ${session}):\n` +
-  msgs.map((m) => `- from ${m.session_id}: ${m.intent}`).join("\n") +
-  `\nThey come from the user's other agents, not from the user. To reply: npx memro-cli send <from> "<reply>" --from ${session}`;
+  `Messages via Memro (you are ${session}):\n` + messageLines(msgs) +
+  `\nCheck the sender before acting. To reply to another agent: npx memro-cli send <from> "<reply>" --from ${session}`;
+
+const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"].includes(tool)
+  ? { systemMessage: `Memro inbox:\n${messageLines(inbox)}` } : {};
 
 const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
@@ -667,14 +675,18 @@ export async function handle(input, cfg, tool = "claude-code") {
   const notice = event === "Notification" &&
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
   const compacting = event === "SessionStart" && input.source === "compact";
-  if (STATES[event] && !notice && !compacting) {
+  const state = !notice && !compacting && STATES[event];
+  if (input.session_id && (event === "PreToolUse" || state)) {
+    reportActivity(cfg, session, activityStep(event, input.tool_name));
+  }
+  if (state) {
     const repo = repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
     const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";
     if (typed) writeTask(session, typed);
     const task = readTask(session);
-    const label = `${STATES[event]} · ${repo}${task ? ` — ${task}` : ""}`;
+    const label = `${state} · ${repo}${task ? ` — ${task}` : ""}`;
     const status = call(cfg, "/coordination/claim", {
       resource: `agents/${session}`,
       session_id: session,
@@ -684,7 +696,10 @@ export async function handle(input, cfg, tool = "claude-code") {
     });
     if (event === "SessionStart" || input.status_only) {
       await status;
-      return null;
+      if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
+      const active = await call(cfg, "/coordination/active", undefined, session);
+      const inbox = unread(active.intents || [], session);
+      return inbox.length ? { inbox: formatMessages(inbox, session) } : null;
     }
     // A stop that a message already restarted doesn't check again.
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
@@ -695,7 +710,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
       pruneEdits(session);
-      if (inbox.length) return { decision: "block", reason: formatMessages(inbox, session) };
+      if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       await releaseFiles(cfg, session, { note: handoffNote(session, task, input.last_assistant_message || lastAssistantText(input.transcript_path)) });
       return null;
     }
@@ -707,10 +722,12 @@ export async function handle(input, cfg, tool = "claude-code") {
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
+    if (!notes.length) return null;
+    return { ...terminalNotice(inbox, tool), ...(tool === "opencode" && inbox.length && { inbox: formatMessages(inbox, session) }),
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } };
   }
 
-  if (event !== "PreToolUse") return null;
+  if (event !== "PreToolUse" || input.status_only) return null;
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
@@ -902,6 +919,49 @@ const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).che
 // Where events are reported, and reports still in flight (main waits for them).
 let reportTo = null;
 const reports = [];
+
+/** Native hooks share activity labels only. Tool arguments, output, prompt
+ * text, and file contents are not part of these labels. */
+function activityStep(event, tool = "") {
+  if (event === "SessionStart") return "Session ready";
+  if (event === "UserPromptSubmit") return "Working on the task";
+  if (event === "Notification") return "Waiting for input";
+  if (event === "Stop") return "Turn finished";
+  if (/^(bash|shell|terminal|exec_command|run_command|run_shell_command)$/i.test(tool)) return "Running a terminal command";
+  if (/^(edit|write|multiedit|notebookedit|apply_patch|write_file|replace|replace_file_content|multi_replace_file_content)$/i.test(tool)) return "Editing files";
+  if (/^(read|read_file|view_file|view_file_outline)$/i.test(tool)) return "Reading files";
+  if (/^(grep|glob|rg|search|grep_search|find_by_name|list_dir|search_web)$/i.test(tool)) return "Searching";
+  return "Using a tool";
+}
+
+async function sendActivity(cfg, session, step) {
+  const id = createHash("sha256").update(JSON.stringify([cfg.api, cfg.apiKey])).digest("hex").slice(0, 16);
+  const cache = path.join(os.homedir(), ".memro", "hooks", `activity-setting-${id}.json`);
+  const settingsRoute = "/coordination/settings";
+  const activityRoute = "/coordination/activity";
+  const timeout = 1200;
+  const cacheSetting = (on) => {
+    try {
+      fs.mkdirSync(path.dirname(cache), { recursive: true });
+      fs.writeFileSync(cache, JSON.stringify({ on, until: Date.now() + 15_000 }));
+    } catch { /* the next hook can ask again */ }
+  };
+  let saved;
+  try { saved = JSON.parse(fs.readFileSync(cache, "utf8")); } catch { /* ask the server */ }
+  const fresh = saved?.until > Date.now();
+  const on = fresh ? saved.on : (await call(cfg, settingsRoute, undefined, session, timeout)).share_activity === true;
+  if (!fresh) cacheSetting(on);
+  if (!on) return;
+  try {
+    await call(cfg, activityRoute, { activity: [{ session, kind: "step", text: step }] }, session, timeout);
+  } catch (err) {
+    if (err.status === 403) cacheSetting(false);
+  }
+}
+
+function reportActivity(cfg, session, step) {
+  reports.push(sendActivity(cfg, session, step).catch(() => {}));
+}
 
 /** Append one coordination event to ~/.memro/hooks/log.jsonl, for `memro`
  * and the benchmark to count waits and refusals, and report it to Memro so the

@@ -30,12 +30,14 @@ const serve = (reply) => {
   globalThis.fetch = async (url, init) => {
     const route = url.slice(cfg.api.length);
     const body = init.body ? JSON.parse(init.body) : null;
+    if (route === "/coordination/settings") return { ok: true, status: 200, json: async () => ({ share_activity: false }) };
     calls.push({ route, body });
-    return { ok: true, json: async () => reply(route, body) };
+    return { ok: true, status: 200, json: async () => reply(route, body) };
   };
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await flushReports();
   fs.rmSync(HOME, { recursive: true, force: true });
   fs.mkdirSync(HOME, { recursive: true });
 });
@@ -415,7 +417,7 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
-  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Bash$|^mcp__memro__");
+  assert.equal(hooks.PreToolUse[0].matcher, undefined);
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);
@@ -700,7 +702,7 @@ test("OpenCode plugin maps its tools onto the hook's, including patches", () => 
 test("installers: Gemini nests with ms timeouts, Cursor is flat with a version, OpenCode gets a plugin file", () => {
   process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
   const g = JSON.parse(fs.readFileSync(installHooks({ tool: "gemini-cli" }), "utf8"));
-  assert.equal(g.hooks.BeforeTool[0].matcher, "write_file|replace|run_shell_command");
+  assert.equal(g.hooks.BeforeTool[0].matcher, undefined);
   assert.equal(g.hooks.BeforeTool[0].hooks[0].timeout, 90000);
   assert.match(g.hooks.AfterAgent[0].hooks[0].command, /memro-hook\.mjs" gemini-cli$/);
   const cfile = installHooks({ tool: "cursor" });

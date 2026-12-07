@@ -96,6 +96,14 @@ npx memro-cli connect --project
    itself provides memory. Live agent status requires lifecycle events from the
    coding tool. Clients without a Memro reporting adapter remain available for
    memory.
+
+   The desktop app's **Share agent activity** switch is off by default. When it
+   is on, supported hooks share short progress labels, such as reading files or
+   running a command, so the Agents tab can show the latest step and a timeline.
+   These labels do not include prompts, tool arguments, command output or file
+   contents. Messages sent in the app are queued; supported hooks show them in
+   the agent's next prompt or when its current turn ends. An idle agent may need
+   a new prompt before its terminal can receive a queued message.
    ```bash
    npx memro-cli agents                      # who is doing what, and the files each holds
    npx memro-cli send claude-code:1a2b3c4d "please release memro/cli"
