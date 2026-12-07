@@ -38,6 +38,41 @@ test("one holder per file and per folder tree; your own claims extend", () => {
   assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s2" })[1].granted, true, "expired leases free the file");
 });
 
+test("the local active list returns the same structured status object as the cloud", () => {
+  const c = createCoordinator();
+  const status = { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", changed_files: [{ path: "repo/a.js", lines: ["1-2"] }], conflicts: [] };
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s1", session_id: "codex:s1", intent: "working · repo — task", status });
+  const [, active] = call(c, "GET /coordination/active");
+  const claim = active.claims.find((item) => item.resource === "agents/codex:s1");
+  assert.deepEqual(claim.status, status);
+});
+
+test("finished agent cards survive local release, sync to cloud history, and expire after seven days", () => {
+  let now = Date.parse("2026-12-07T10:00:00Z");
+  const c = createCoordinator({ now: () => now });
+  const status = { v: 1, state: "finished", state_since: new Date(now).toISOString(), summary: "Done", conflicts: [], changed_files: [] };
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s1", session_id: "codex:s1", intent: "finished · repo — task", status });
+  call(c, "POST /coordination/release", { resource: "agents/codex:s1", session_id: "codex:s1" });
+  assert.equal(c.syncPayload("m1").payload.history[0].status.summary, "Done");
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].status.state, "finished");
+  const saved = c.snapshot();
+  now += 8 * 24 * 60 * 60 * 1000;
+  assert.equal(createCoordinator({ now: () => now, initial: saved }).snapshot().history.length, 0);
+});
+
+test("the local coordinator marks a dead working agent crashed and retains its card", () => {
+  let alive = true;
+  let now = Date.parse("2026-12-07T10:00:00Z");
+  const c = createCoordinator({ now: () => now, isProcessAlive: () => alive });
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s2", session_id: "codex:s2", process_pid: 321,
+    intent: "working · repo — task", status: { v: 1, state: "working", state_since: new Date(now).toISOString(), summary: "" } });
+  alive = false; now += 1000;
+  const agent = call(c, "GET /coordination/active")[1].claims.find((item) => item.resource === "agents/codex:s2");
+  assert.equal(agent.status.state, "crashed");
+  assert.match(agent.status.summary, /exited unexpectedly/);
+  assert.equal(c.syncPayload("m1").payload.history[0].status.state, "crashed");
+});
+
 test("release and handoff free the file, and the next claimer gets the note", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
@@ -76,6 +111,15 @@ test("with share_intents off, only the checkout tag leaves the machine", () => {
   const c = createCoordinator({ shareIntents: false });
   call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "fixing the secret launch bug [/w@mac]" });
   assert.equal(c.syncPayload("m").payload.leases[0].intent, "[/w@mac]");
+});
+
+test("with share_intents off, synced agent status contains only lifecycle fields", () => {
+  const c = createCoordinator({ shareIntents: false });
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
+    status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
+  const status = c.syncPayload("m").payload.leases[0].status;
+  assert.deepEqual(Object.keys(status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.equal(JSON.stringify(status).includes("private"), false);
 });
 
 test("adaptive sync follows same-repo peers, tolerates flaps, then returns to batch after five quiet minutes", () => {
@@ -123,6 +167,7 @@ test("the server needs the local token, and syncs to the cloud", async () => {
       headers: { Authorization: `Bearer ${s.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ resource: "r/a.js", session_id: "s1" }),
     });
+    assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
     assert.equal((await res.json()).granted, true);
     await s.tick(true);
     for (let i = 0; i < 20 && !sent.some((entry) => entry.body.leases.some((lease) => lease.resource === "r/a.js")); i++) {

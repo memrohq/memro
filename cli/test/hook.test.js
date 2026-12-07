@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Isolate HOME so tests never touch real configs.
 const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
@@ -14,7 +15,7 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -32,7 +33,7 @@ const serve = (reply) => {
   globalThis.fetch = async (url, init) => {
     const route = url.slice(cfg.api.length);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body });
+    calls.push({ route, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };
@@ -196,6 +197,42 @@ test("prompt, notification and stop set this window's status", async () => {
   }
 });
 
+test("agent lease carries structured v1 JSON and a UTF-8 legacy label", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Fix the board" }), cfg);
+  const claim = calls.find((c) => c.route === "/coordination/claim");
+  assert.equal(claim.body.status.v, 1);
+  assert.equal(claim.body.status.state, "working");
+  assert.equal(claim.body.status.task, "Fix the board");
+  for (const key of ["state_since", "waiting_reason", "tool", "machine", "platform", "repo", "branch", "checkout", "workspace", "now", "now_at", "results", "summary", "conflicts"]) {
+    assert.ok(Object.hasOwn(claim.body.status, key), `status.${key}`);
+  }
+  assert.match(claim.body.intent, /working · .* — Fix the board/);
+  assert.equal(claim.headers["Content-Type"], "application/json; charset=utf-8");
+});
+
+test("share_intents off publishes only lifecycle fields and a state-only legacy label", async () => {
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: false }));
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
+  const claim = calls.find((c) => c.route === "/coordination/claim").body;
+  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.equal(claim.intent, "working");
+  assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
+});
+
+test("PostToolUse refreshes now to the concrete command without replacing the original task", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Ship the mobile board" }), cfg);
+  await handle(ev("PostToolUse", { tool_name: "Bash", tool_input: { command: "flutter test" }, tool_response: "All tests passed" }), cfg);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const statuses = calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef");
+  const status = statuses.at(-1).body.status;
+  assert.equal(status.task, "Ship the mobile board");
+  assert.match(status.now, /flutter test/);
+  assert.ok(status.now_at);
+});
+
 test("a tool call after a stop sets the status back to working, once (Codex goals continue without a prompt)", async () => {
   const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.intent.split(" · ")[0]);
   serve(inbox([]));
@@ -263,17 +300,31 @@ test("inside Orca the status records the terminal handle", async () => {
   }
 });
 
-test("inside herdr the status records the pane", async () => {
+test("herdr status never trusts an inherited pane id without a matching agent session", async () => {
   Object.assign(process.env, { HERDR_ENV: "1", HERDR_SESSION: "s1", HERDR_PANE_ID: "w1:p2" });
   try {
     serve(inbox([]));
     await handle(ev("UserPromptSubmit"), cfg);
     const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
-    assert.equal(herdrOf(intent), `herdr s1 w1:p2@${os.hostname()}`);
+    assert.equal(herdrOf(intent), "");
     assert.equal(whereOf(intent), rootOf("/w/memro"));
   } finally {
     for (const k of ["HERDR_ENV", "HERDR_SESSION", "HERDR_PANE_ID"]) delete process.env[k];
   }
+});
+
+test("herdr status uses the pane matching this agent_session id", () => {
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "s1", HERDR_PANE_ID: "w1:p1" };
+  const run = () => JSON.stringify({ result: { agents: [
+    { pane_id: "w1:p1", agent_session: { value: "11111111-2222" } },
+    { pane_id: "w1:p3", agent_session: { value: "abcdef99-9999" } },
+  ] } });
+  assert.equal(herdrPaneForSession("claude-code:abcdef99", env, run), `herdr s1 w1:p3@${os.hostname()}`);
+  const ambiguous = () => JSON.stringify({ result: { agents: [
+    { pane_id: "w1:p3", agent_session: { value: "ambiguid-1" } },
+    { pane_id: "w1:p4", agent_session: { value: "ambiguid-2" } },
+  ] } });
+  assert.equal(herdrPaneForSession("codex:ambiguid", env, ambiguous), "");
 });
 
 test("a message is added to the next prompt once, and wakes a stopping agent", async () => {
@@ -310,6 +361,7 @@ test("installHooks is idempotent, keeps the user's own hooks, and removeHooks un
   assert.deepEqual(cfgAfter.hooks.PreToolUse[0], mine);
   for (const event of ["UserPromptSubmit", "Notification", "Stop", "SessionEnd"]) assert.equal(cfgAfter.hooks[event].length, 1);
   assert.ok(fs.existsSync(HOOK_FILE()));
+  assert.ok(fs.existsSync(path.join(path.dirname(HOOK_FILE()), "status.js")), "the installed hook's status module is installed beside it");
 
   assert.equal(removeHooks(), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { model: "opus", hooks: { PreToolUse: [mine] } });
@@ -334,6 +386,28 @@ test("the installed hook runs in every shell a tool may use, with no Node on the
     assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
     // The same shell can't run a bare `node`, or this would prove nothing.
     assert.notEqual(spawnSync(sh, args.map((a) => a.replace(nodeCommand(), "node")), { input: "{}", env, ...opts }).status, 0, sh);
+  }
+  removeHooks();
+});
+
+test("the installed hook imports status from its installed hooks folder", async () => {
+  installHooks();
+  const hook = HOOK_FILE();
+  const folder = path.dirname(hook);
+  const installedStatus = path.join(folder, "status.js");
+  const installedWorkspace = path.join(folder, "workspace.js");
+  assert.ok(fs.existsSync(installedStatus));
+  assert.ok(fs.existsSync(installedWorkspace));
+  const loaded = await import(`${pathToFileURL(hook).href}?installed=${Date.now()}`);
+  assert.equal(typeof loaded.handle, "function");
+  const status = await import(pathToFileURL(installedStatus).href + `?installed=${Date.now()}`);
+  assert.equal(typeof status.setConflicts, "function");
+  assert.equal(typeof status.changedRanges, "function");
+  const workspace = await import(pathToFileURL(installedWorkspace).href + `?installed=${Date.now()}`);
+  assert.equal(typeof workspace.detectWorkspace, "function");
+  for (const module of ["conflicts.js", "plan.js"]) {
+    const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src", module);
+    if (fs.existsSync(source)) assert.ok(fs.existsSync(path.join(folder, module)), `${module} copied beside installed hook`);
   }
   removeHooks();
 });
@@ -645,7 +719,7 @@ test("a long, pasted prompt saves no rules", () => {
   const report = Array.from({ length: 20 }, (_, i) => `Line ${i}: sessions never edit the shared file at all, and we always verify HEAD.`).join("\n");
   assert.deepEqual(statedRules(report), []);
   assert.deepEqual(statedRules(`${"Context. ".repeat(160)}Never use Intl in cart code.`), []);
-  assert.deepEqual(statedRules("Fix the cart. Never use Intl in cart code."), ["Never use Intl in cart code."]);
+  assert.deepEqual(statedRules("Fix the cart. Never use Intl in cart code."), []);
 });
 
 test("destructive git is allowed when nobody else works in this checkout", async () => {
@@ -679,7 +753,7 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   serve(inbox([]));
   await handle(ev("Stop"), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^idle · .* — Add discount support/);
-  assert.equal(taskOf("x".repeat(100)).length, 80);
+  assert.equal(taskOf("x".repeat(300)).length, 200);
   // A prompt that is only a background-task notice keeps the task.
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
@@ -843,14 +917,14 @@ test("each edit holds its file briefly, and the turn's handoff covers files whos
   assert.equal(calls.filter((c) => c.route === "/coordination/handoff").length, 0, "the list is cleared each turn");
 });
 
-test("statedRules picks rule sentences with the reason after them, and nothing from ordinary tasks", () => {
-  assert.deepEqual(statedRules("Add itemCount. By the way, never use Intl anywhere. POS devices have no ICU. Do not commit."),
-    ["By the way, never use Intl anywhere. POS devices have no ICU."]);
+test("statedRules captures only one short standalone rule sentence", () => {
+  assert.deepEqual(statedRules("Always use the merge-base, not the tip."), ["Always use the merge-base, not the tip."]);
+  assert.deepEqual(statedRules("Add itemCount. By the way, never use Intl anywhere. POS devices have no ICU. Do not commit."), []);
   assert.deepEqual(statedRules("Add hasItem(cart, id). Do not edit test files. Do not commit."), []);
-  assert.deepEqual(statedRules("Add a date picker. Don't use moment, use date-fns."), ["Don't use moment, use date-fns."]);
+  assert.deepEqual(statedRules("Add a date picker. Don't use moment, use date-fns."), []);
   // Only what the user typed: injected reports and pasted text aren't the user's rules.
   const report = "<system-reminder>\n<agent-message from=\"a1\">\n  The env vars are always present.\n</agent-message>\n</system-reminder>";
-  assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), ["Never push to main directly."]);
+  assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), []);
   assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
   assert.deepEqual(statedRules('<system-reminder id="a1">Snapshots never add commits.</system-reminder id="a1">\nShip it.'), []);
   assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
@@ -861,8 +935,14 @@ test("statedRules picks rule sentences with the reason after them, and nothing f
   // Rule words in quotes are being discussed, and a question isn't a decision.
   assert.deepEqual(statedRules('Bug found: my test prompt, "Do not use any tools", was saved as a rule. It treats "don\'t use X" as a rule.'), []);
   assert.deepEqual(statedRules('Capture only standing wording ("never", "always", "from now on")? Should we never deploy on Fridays?'), []);
-  assert.deepEqual(statedRules('Never use “moment” here. It is too big.'), ['Never use “moment” here. It is too big.']); // "never" itself is unquoted
-  assert.deepEqual(statedRules("Never deploy on Fridays. Ops is offline."), ["Never deploy on Fridays. Ops is offline."]);
+  assert.deepEqual(statedRules('Never use “moment” here. It is too big.'), []);
+  assert.deepEqual(statedRules("Never deploy on Fridays. Ops is offline."), []);
+  const relayed = "FROM-COORD: Always use the merge-base, not the tip. Add a test with a stacked branch whose parent has edits that must not appear. Reply TO-COORD: with the commit when done.";
+  assert.deepEqual(statedRules(relayed), [], "the exact coordination relay is not a human-authored repo rule");
+  for (const marker of ["FROM-COORD: Always use tabs.", "LEAD: Always use tabs.", "TO-COORD: Always use tabs.", "Run `memro send`, then always use tabs.", "Herdr agent prompt: Always use tabs.", "Wake text: Always use tabs."]) {
+    assert.deepEqual(statedRules(marker), [], marker);
+  }
+  assert.deepEqual(statedRules(`Always use tabs. ${"x".repeat(300)}`), []);
 });
 
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {
@@ -870,13 +950,13 @@ test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are
   const repo = P(dir, dir);
   const prompt = (p) => ({ ...ev("UserPromptSubmit", { prompt: p }), cwd: dir });
   serve(inbox([]));
-  await handle(prompt("Add itemCount. Discounts must always round down. Finance had to refund."), cfg);
-  assert.match(fs.readFileSync(path.join(dir, ".memro", "rules.md"), "utf8"), /\n- Discounts must always round down\. Finance had to refund\.\n$/);
+  await handle(prompt("Discounts must always round down."), cfg);
+  assert.match(fs.readFileSync(path.join(dir, ".memro", "rules.md"), "utf8"), /\n- Discounts must always round down\.\n$/);
   assert.ok(!calls.some((c) => c.route === "/memory"), "nothing saved to the account");
 
   // Rules saved in the account before the file existed are still shown, once.
   serve((route) => (route.startsWith("/rules")
-    ? [{ content: `Rule for ${repo}: never deploy on Fridays.` }, { content: `Rule for ${repo}: Discounts must always round down. Finance had to refund.` }, { content: "Rule for other-repo: never use tabs." }]
+    ? [{ content: `Rule for ${repo}: never deploy on Fridays.` }, { content: `Rule for ${repo}: Discounts must always round down.` }, { content: "Rule for other-repo: never use tabs." }]
     : inbox([])(route)));
   const out = await handle(prompt("Add couponTotal(cart, percent)."), cfg);
   const context = out.hookSpecificOutput.additionalContext;
@@ -891,6 +971,16 @@ test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are
   globalThis.fetch = async (url, init) => (url.includes("/rules?") || url.includes("/search?") ? { ok: false, status: 404 } : fake(url, init));
   const old = await handle(prompt("Add couponTotal(cart, percent)."), cfg);
   assert.match(old.hookSpecificOutput.additionalContext, /- Discounts must always round down/);
+});
+
+test("rule capture skips prompts identified as agent and wake relays", async () => {
+  const dir = fs.mkdtempSync(path.join(TEST_DIR, "relay-rules-"));
+  try {
+    serve(inbox([]));
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", source: "herdr agent prompt" }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use semicolons.", is_wake: true }), cwd: dir }, cfg);
+    assert.equal(fs.existsSync(path.join(dir, ".memro", "rules.md")), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("brokenRules flags a never-rule's backticked term, as a whole term, and ignores other rules", () => {

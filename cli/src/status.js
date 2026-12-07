@@ -56,12 +56,18 @@ export function changedRanges(cwd) {
   };
   const top = git("rev-parse", "--show-toplevel").trim();
   if (!top) return [];
-  let base = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").trim();
-  if (!base) base = ["origin/main", "main", "origin/master", "master"].find((ref) => git("rev-parse", "--verify", ref).trim()) || "";
+  const branch = git("branch", "--show-current").trim();
+  let base = branch ? git("config", `branch.${branch}.memro.base`).trim() : "";
+  if (base && !git("rev-parse", "--verify", `${base}^{commit}`).trim()) base = "";
+  if (!base) base = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").trim();
+  if (!base) base = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").trim();
+  if (!base) base = git("rev-parse", "--verify", "origin/main").trim() ? "origin/main" : "";
   if (!base) return [];
+  const mergeBase = git("merge-base", base, "HEAD").trim();
+  if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
-  const diff = git("diff", "--no-ext-diff", "--unified=0", "--find-renames", base, "--");
+  const diff = git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--");
   const out = [];
   let current = null;
   for (const line of diff.split("\n")) {

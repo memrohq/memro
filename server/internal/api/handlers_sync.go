@@ -25,6 +25,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		Changed     bool                      `json:"changed"`
 		Reconnected bool                      `json:"reconnected"`
 		Leases      []store.Presence          `json:"leases"`
+		History     []store.Presence          `json:"history"`
 		Events      []store.CoordinationEvent `json:"events"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
@@ -35,8 +36,8 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "machine_id is required (at most 100 characters)")
 		return
 	}
-	if len(req.Leases) > maxSyncLeases || len(req.Events) > maxSyncEvents {
-		httpError(w, http.StatusBadRequest, "at most 5000 leases and 200 events per sync")
+	if len(req.Leases) > maxSyncLeases || len(req.History) > 500 || len(req.Events) > maxSyncEvents {
+		httpError(w, http.StatusBadRequest, "at most 5000 leases, 500 history cards, and 200 events per sync")
 		return
 	}
 	agent := agentFrom(r)
@@ -59,6 +60,13 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
+	}
+	if len(req.History) > 0 {
+		if err := s.store.RecordAgentHistory(ctx, scopeKey, agent.ID, req.History); err != nil {
+			slog.Error("sync agent history", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to record finished agent cards")
+			return
+		}
 	}
 	// Reconcile claims that overlapped while either machine was offline. These
 	// are advisory across checkouts, and NotifyConflictPair deduplicates races.
@@ -107,7 +115,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, l := range leases {
-		presence = append(presence, store.Presence{Machine: "cloud", Session: l.HolderSession, Resource: l.Resource, Intent: l.Intent, Since: l.CreatedAt, UpdatedAt: l.HeartbeatAt})
+		presence = append(presence, store.Presence{Machine: "cloud", Session: l.HolderSession, Resource: l.Resource, Intent: l.Intent, Since: l.CreatedAt, UpdatedAt: l.HeartbeatAt, Status: l.Status})
 	}
 	inbox := []map[string]any{}
 	for _, it := range intents {

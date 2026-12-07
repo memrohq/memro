@@ -36,9 +36,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRanges, readState, setConflicts, stateFile, writeState } from "./status.js";
+import { detectWorkspace, workspaceTag } from "./workspace.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-const TIMEOUT_MS = 1500;
+const TIMEOUT_MS = 800;
 const STATUS_TTL = 7200; // the server's maximum; SessionEnd clears it sooner
 // A held file is usually freed within a minute (files are held for one turn),
 // so wait for it before refusing: an agent running on its own would otherwise
@@ -221,6 +222,11 @@ export const untagged = (intent = "") => intent.replace(/( \[[^\]]+\])+$/, "");
 export const herdrPane = (env = process.env) =>
   (env.HERDR_ENV === "1" && env.HERDR_PANE_ID ? `herdr ${env.HERDR_SESSION || "default"} ${env.HERDR_PANE_ID}@${os.hostname()}` : "");
 
+export const herdrPaneForSession = (session, env = process.env, run = execFileSync) => {
+  const workspace = detectWorkspace(session, env, run);
+  return workspace.kind === "herdr" && workspace.verified ? `herdr ${env.HERDR_SESSION || "default"} ${workspace.id}@${os.hostname()}` : "";
+};
+
 /** This T3 Code thread, as "t3 <thread>@<host>", or "". T3 sets the id in its agents' environment. */
 export const t3Thread = (env = process.env) => (env.T3CODE_THREAD_ID ? `t3 ${env.T3CODE_THREAD_ID}@${os.hostname()}` : "");
 
@@ -262,7 +268,7 @@ async function localCoordinator() {
   const reach = async () => {
     const { port, token } = settings();
     if (!port || !token) return null;
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(150) }).catch(() => null);
     return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
   };
   let t = await reach();
@@ -270,9 +276,9 @@ async function localCoordinator() {
     try {
       spawn(process.execPath, [fileURLToPath(LOCAL_SCRIPT)], { detached: true, stdio: "ignore" }).unref();
     } catch { /* fall back to the cloud */ }
-    // shortcut: if it doesn't come up in ~1.5 s this call goes to the cloud, so
+    // shortcut: if it doesn't come up quickly this call goes to the cloud, so
     // claims made meanwhile live in two places until both expire.
-    for (let i = 0; i < 4 && !t; i++) {
+    for (let i = 0; i < 2 && !t; i++) {
       await new Promise((done) => setTimeout(done, 100));
       t = await reach();
     }
@@ -300,7 +306,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
       res = await send();
       break;
     } catch (err) {
-      if (!local || attempt >= 4) throw err;
+      if (!local || attempt >= 1) throw err;
       await new Promise((done) => setTimeout(done, 25 * 2 ** attempt));
     }
   }
@@ -364,9 +370,14 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
   if (now - changedAt >= 2000) { changed = changedRanges(cwd); changedAt = now; }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = herdrPane() || t3Thread() || orcaTerminal() || null;
+  const workspace = detectWorkspace(session);
   let shareIntents = true;
-  try { shareIntents = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8")).share_intents !== false; } catch { /* defaults on */ }
+  let localEnabled = true;
+  try {
+    const prefs = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8"));
+    shareIntents = prefs.share_intents !== false;
+    localEnabled = prefs.enabled !== false;
+  } catch { /* defaults on */ }
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
@@ -377,8 +388,8 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
     now_at: details.now ? new Date(now).toISOString() : (previous.now_at || ""),
     results: { commits, files_changed: changed.length, prs, tests },
     conflicts: previous.conflicts || [],
+    summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed } : {}),
-    ...(state === "finished" && (details.summary || previous.summary) ? { summary: String(details.summary || previous.summary).slice(0, 400) } : {}),
   };
   const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool, machine: os.hostname() };
   const files = [];
@@ -389,15 +400,15 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
   }
   const legacyState = state === "waiting_for_you" ? "waiting for you" : state;
   const legacyTask = String(task || "").slice(0, 200);
-  const label = tagged(legacyState + (shareIntents ? " ? " + repo + (legacyTask ? " ? " + legacyTask : "") : ""),
+  const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repo + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
     shareIntents && checkoutOf(cwd), shareIntents && "memro-branch:" + encodeURIComponent(branch),
-    shareIntents && "memro-files:" + files.join(","), herdrPane(), t3Thread(), orcaTerminal());
+    shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
     start_commit: startCommit, base_commit: baseCommit, changed_files: changed, changed_files_at: changedAt,
     prs, test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   return call(cfg, "/coordination/claim", {
-    resource: "agents/" + session, session_id: session, repo_id: repoIdentity(cwd),
-    intent: label, status: safeStatus, ttl_seconds: STATUS_TTL,
+    resource: "agents/" + session, session_id: session, repo_id: shareIntents ? repoIdentity(cwd) : "",
+    intent: label, status: safeStatus, ...(localEnabled ? { process_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
   });
 }
 
@@ -550,11 +561,22 @@ const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_cont
 const PASTED_LENGTH = 1200;
 const PASTED_LINES = 15;
 
+const RELAYED_PROMPT = /^(?:\s*(?:FROM-[A-Z0-9_-]+|TO-COORD:|LEAD\b)|[\s\S]{0,120}\b(?:memro send|herdr agent prompt|wake text|new message is available)\b)/i;
+
 export function statedRules(prompt = "") {
-  const typed = String(prompt).replace(NOT_TYPED, "\n");
-  if (typed.length > PASTED_LENGTH || typed.split("\n").length > PASTED_LINES) return [];
+  const raw = String(prompt);
+  if (raw.length > 300 || RELAYED_PROMPT.test(raw)) return [];
+  const typed = raw.replace(NOT_TYPED, "\n");
+  if (typed.length > 300 || typed.split("\n").length > PASTED_LINES) return [];
   const sentences = typed.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
-  return sentences.flatMap((x, i) => (isRule(x) && x.length >= 12 ? [`${x}${sentences[i + 1] ? ` ${sentences[i + 1]}` : ""}`.slice(0, 400)] : []));
+  if (sentences.length !== 1) return [];
+  const sentence = sentences[0];
+  return isRule(sentence) && sentence.length >= 12 ? [sentence.slice(0, 300)] : [];
+}
+
+function humanPrompt(input) {
+  const source = [input?.source, input?.origin, input?.transport, input?.prompt_source].filter(Boolean).join(" ");
+  return !/memro|herdr|wake|agent.?prompt/i.test(source) && !input?.is_agent_prompt && !input?.is_wake;
 }
 
 export const rulePrefix = (repo) => `Rule for ${repo}: `;
@@ -884,7 +906,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     }
     // A stop that a message already restarted doesn't check again.
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
-    const stated = event === "UserPromptSubmit" ? statedRules(input.prompt) : [];
+    const stated = event === "UserPromptSubmit" && humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
     const rules = event === "UserPromptSubmit" ? rulesFor(cfg, repo).catch(() => []) : [];
     const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules]);

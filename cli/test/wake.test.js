@@ -10,7 +10,9 @@ const { wakeInHerdr, wakeInApp } = await import("../src/cli.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
 const board = (to, reason) => {
-  globalThis.fetch = async () => new Response(JSON.stringify({ claims: reason ? [{ resource: `agents/${to}`, reason }] : [] }), { status: 200 });
+  const match = String(reason || "").match(/\[(herdr|t3|orca) (?:\S+ )?([^\]@]+)@([^\]]+)\]/);
+  const status = match ? { machine: match[3], workspace: { kind: match[1], id: match[2], verified: true } } : undefined;
+  globalThis.fetch = async () => new Response(JSON.stringify({ claims: reason ? [{ resource: `agents/${to}`, reason, status }] : [] }), { status: 200 });
 };
 
 /** A fake herdr: answers machine list and agent list, records prompts. */
@@ -19,9 +21,10 @@ const herdr = ({ machines = [], agents = {} } = {}) => {
   const run = (bin, args) => {
     calls.push(args);
     if (args[0] === "machine") return JSON.stringify(machines);
-    if (args[2] === "agent" && args[3] === "list") {
-      if (!agents[args[1]]) throw new Error("offline");
-      return JSON.stringify({ id: "x", result: { type: "agent_list", agents: agents[args[1]] } });
+    if (args.at(-2) === "agent" && args.at(-1) === "list") {
+      const key = args[0] === "--machine" || args[0] === "--session" ? args[1] : "local";
+      if (!agents[key]) throw new Error("offline");
+      return JSON.stringify({ id: "x", result: { type: "agent_list", agents: agents[key] } });
     }
     return "";
   };
@@ -30,13 +33,15 @@ const herdr = ({ machines = [], agents = {} } = {}) => {
 
 test("an idle agent in a herdr pane on this machine is prompted in its session", async () => {
   board("claude-code:aaa5f032", `idle · memro — x [/w@${os.hostname()}] [herdr main w1:p2@${os.hostname()}]`);
-  const h = herdr();
+  const h = herdr({ agents: { main: [{ pane_id: "w1:p2", agent_session: { value: "aaa5f032-9c1e-4b7a" } }] } });
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), true);
   assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--session", "main", "agent", "prompt", "w1:p2"]]);
+  assert.match(h.prompts()[0].at(-1), /Keep working on your current task/);
+  assert.doesNotMatch(h.prompts()[0].at(-1), /then stop|abandon/i);
 });
 
 test("on another machine it is found by its session id among herdr's saved machines", async () => {
-  board("claude-code:aaa5f032", "idle · memro — x [C:/w@winpc] [herdr main w1:p1@winpc]");
+  board("claude-code:aaa5f032", "idle · memro — x [C:/w@winpc] [herdr main w2:p3@winpc]");
   const h = herdr({
     machines: [{ id: "m-off", label: "old" }, { id: "m-mac", label: "mac" }, { id: "m-win", label: "win" }, { id: "m-dis", enabled: false }],
     agents: {
@@ -49,8 +54,8 @@ test("on another machine it is found by its session id among herdr's saved machi
   assert.ok(!h.calls.some((a) => a.includes("m-dis")), "disabled machines are skipped");
 });
 
-test("without herdr's integration (no session id), the pane and its folder pick the agent", async () => {
-  board("claude-code:aaa5f032", "idle · memro — x [C:/Users/subal/memro@winpc] [herdr main w1:p1@winpc]");
+test("without herdr's integration (no session id), the pane is not trusted", async () => {
+  board("claude-code:aaa5f032", "idle · memro — x [C:/Users/subal/memro@winpc] [herdr main w2:p3@winpc]");
   const h = herdr({
     machines: [{ id: "m-mac" }, { id: "m-win" }],
     agents: {
@@ -58,14 +63,14 @@ test("without herdr's integration (no session id), the pane and its folder pick 
       "m-win": [{ pane_id: "w1:p1", cwd: "C:\\Users\\subal\\memro\\" }],
     },
   });
-  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), true);
-  assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--machine", "m-win", "agent", "prompt", "w1:p1"]]);
+  assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), false);
+  assert.equal(h.prompts().length, 0);
 });
 
 test("nothing is prompted when the agent is busy, unknown, or herdr is missing", async () => {
-  board("claude-code:aaa5f032", "working · memro — x [herdr main w1:p1@winpc]");
+  board("claude-code:aaa5f032", "working · memro — x [herdr main w2:p3@winpc]");
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);
-  board("claude-code:aaa5f032", "idle · memro — x [herdr main w1:p1@winpc]");
+  board("claude-code:aaa5f032", "idle · memro — x [herdr main w2:p3@winpc]");
   const h = herdr({ machines: [{ id: "m-win" }], agents: { "m-win": [{ pane_id: "w1:p1", agent_session: { value: "bbbbbbbb" } }] } });
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", h.run, () => true), false);
   assert.equal(h.prompts().length, 0);
@@ -102,7 +107,14 @@ test("an idle agent in an Orca terminal on this machine is prompted through Orca
   const run = (bin, args) => { calls.push([bin, ...args]); return ""; };
   const cli = process.platform === "linux" ? "orca-ide" : "orca";
   board("claude-code:ccc5f032", `idle · shop — x [/w@${os.hostname()}] [orca term_7@${os.hostname()}]`);
-  if (process.platform === "win32") return assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, () => true), "");
+  if (process.platform === "win32") {
+    assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, (b) => b === "orca.cmd"), "Orca terminal");
+    assert.equal(path.basename(calls[0][0]).toLowerCase(), "cmd.exe");
+    assert.match(calls[0][4], /orca\.cmd/);
+    board("claude-code:ccc5f032", `idle · shop — x [/w@${os.hostname()}] [orca term_7&bad@${os.hostname()}]`);
+    assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, () => true), "");
+    return;
+  }
   assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, (b) => b === cli), "Orca terminal");
   assert.deepEqual(calls[0].slice(0, 4), [cli, "terminal", "send", "--terminal"]);
   assert.equal(calls[0][4], "term_7");

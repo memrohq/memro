@@ -287,6 +287,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/handoff", s.coordinationHandoff)
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
+	protected("GET /coordination/board", s.coordinationBoard)
 	protected("POST /coordination/intent", s.coordinationIntent)
 	protected("POST /coordination/conflict-notice", s.coordinationConflictNotice)
 	protected("POST /coordination/events", s.coordinationEventsPost)
@@ -854,7 +855,7 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

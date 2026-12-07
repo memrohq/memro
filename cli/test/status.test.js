@@ -35,11 +35,28 @@ test("changedRanges reports changed paths and line spans without diff contents",
     fs.writeFileSync(path.join(dir, "file.txt"), "one\ntwo\nthree\n");
     git("add", "file.txt"); git("commit", "-m", "base");
     git("branch", "feature"); git("checkout", "feature");
+    git("config", "branch.feature.memro.base", "main");
     fs.writeFileSync(path.join(dir, "file.txt"), "one\nchanged secretless\nthree\nfour\n");
     const ranges = changedRanges(dir);
     assert.equal(ranges.length, 1);
     assert.equal(ranges[0].path.endsWith("/file.txt"), true);
     assert.ok(ranges[0].lines.length > 0);
     assert.equal(JSON.stringify(ranges).includes("changed secretless"), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("changedRanges excludes edits inherited from a stacked parent branch", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stacked-ranges-"));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  try {
+    git("init", "-b", "main"); git("config", "user.email", "test@example.com"); git("config", "user.name", "Test");
+    fs.writeFileSync(path.join(dir, "shared.txt"), "main\n"); fs.writeFileSync(path.join(dir, "child.txt"), "base\n");
+    git("add", "."); git("commit", "-m", "main");
+    git("checkout", "-b", "parent"); fs.writeFileSync(path.join(dir, "shared.txt"), "parent edit\n"); git("commit", "-am", "parent edit");
+    git("checkout", "-b", "child"); git("config", "branch.child.memro.base", "parent");
+    fs.writeFileSync(path.join(dir, "child.txt"), "child edit\n"); git("commit", "-am", "child edit");
+    const ranges = changedRanges(dir);
+    assert.equal(ranges.length, 1);
+    assert.match(ranges[0].path, /child\.txt$/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

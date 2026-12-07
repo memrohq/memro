@@ -430,7 +430,7 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
-  for (const module of ["status.js", "conflicts.js", "plan.js"]) {
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js"]) {
     const source = new URL(`./${module}`, import.meta.url);
     if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
   }
