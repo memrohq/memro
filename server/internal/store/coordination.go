@@ -705,7 +705,11 @@ func (s *Store) PurgeCoordination(ctx context.Context, olderThan time.Duration) 
 	if err != nil {
 		return 0, err
 	}
-	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected(), nil
+	g, err := s.Pool.Exec(ctx, `DELETE FROM coordination_conflict_notices WHERE notified_at < NOW() - $1::interval`, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected() + g.RowsAffected(), nil
 }
 
 // RunCoordinationPurge purges old coordination rows every hour until ctx ends.

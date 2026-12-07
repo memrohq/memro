@@ -7,6 +7,18 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Changed
+
+- Local-first coordination is enabled by `memro connect` by default, with a
+  one-time migration for existing installs and `memro local off` as an opt-out.
+- Same-repository peers trigger fast sync and stream updates; sync mode appears
+  on the CLI status/agent board, and overlapping offline claims notify both
+  sessions.
+
+### Added
+
+- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `memrod`, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. CLI hooks and the `memrod` runtime report capped branch/path status. A clean merge or rebase after a recorded overlap emits `overlap-resolved`; task labels redact common credentials.
+
 ### Fixed
 
 - An agent that keeps working without a new prompt (a Codex goal, a `/loop`) now shows as working on the board instead of idle, and its status no longer expires during runs longer than two hours.

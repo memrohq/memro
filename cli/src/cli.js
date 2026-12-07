@@ -413,6 +413,12 @@ async function init(opts) {
   );
 }
 
+function enableLocalCoordination() {
+  const settings = readLocal();
+  fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
+}
+
 async function connect(opts) {
   ui.intro("Memro connect", host(opts.api));
   ui.gap();
@@ -513,7 +519,9 @@ async function connect(opts) {
       saveCredentials(creds);
     }
   }
+  enableLocalCoordination();
   ui.gap();
+  ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
   if (targets.length === 0) {
     ui.warn("No supported tools found for this setup.");
@@ -646,6 +654,7 @@ async function agents(opts) {
   if (!bySession.size) return console.log("No agents are active right now.");
   const width = Math.max(...[...bySession.keys()].map((s) => s.length)) + 2;
   for (const [session, { status: st, files }] of bySession) {
+    if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
     console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
   }
@@ -993,12 +1002,21 @@ async function local(opts) {
   }
   if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
   let running = false;
+  let syncMode = "batch";
   if (settings.port) {
     const res = await fetch(`http://127.0.0.1:${settings.port}/health`, { signal: AbortSignal.timeout(500) }).catch(() => null);
     running = !!res?.ok;
+    if (running && settings.token) {
+      const status = await fetch("http://127.0.0.1:" + settings.port + "/coordination/status", {
+        headers: { Authorization: "Bearer " + settings.token },
+        signal: AbortSignal.timeout(500),
+      }).catch(() => null);
+      if (status?.ok) syncMode = (await status.json()).mode || "batch";
+    }
   }
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
+  if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
