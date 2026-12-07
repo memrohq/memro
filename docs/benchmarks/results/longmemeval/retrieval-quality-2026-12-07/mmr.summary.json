@@ -1,0 +1,74 @@
+{
+  "questions": 100,
+  "categories": {
+    "knowledge-update": {
+      "n": 16,
+      "scored": 16,
+      "session_any_at_10": 16,
+      "session_all_at_10": 15,
+      "answer_exchange_all_at_10": 9,
+      "distinct_sessions_mean_at_10": 7.56,
+      "search_latency_ms_p50": 355.5,
+      "search_latency_ms_p95": 463.5
+    },
+    "multi-session": {
+      "n": 27,
+      "scored": 25,
+      "session_any_at_10": 25,
+      "session_all_at_10": 17,
+      "answer_exchange_all_at_10": 4,
+      "distinct_sessions_mean_at_10": 7.89,
+      "search_latency_ms_p50": 349.1,
+      "search_latency_ms_p95": 420.8
+    },
+    "single-session-assistant": {
+      "n": 11,
+      "scored": 11,
+      "session_any_at_10": 11,
+      "session_all_at_10": 11,
+      "answer_exchange_all_at_10": 9,
+      "distinct_sessions_mean_at_10": 8.27,
+      "search_latency_ms_p50": 381.3,
+      "search_latency_ms_p95": 400.8
+    },
+    "single-session-preference": {
+      "n": 6,
+      "scored": 6,
+      "session_any_at_10": 6,
+      "session_all_at_10": 6,
+      "answer_exchange_all_at_10": 2,
+      "distinct_sessions_mean_at_10": 6.33,
+      "search_latency_ms_p50": 398.6,
+      "search_latency_ms_p95": 404.4
+    },
+    "single-session-user": {
+      "n": 14,
+      "scored": 10,
+      "session_any_at_10": 10,
+      "session_all_at_10": 10,
+      "answer_exchange_all_at_10": 9,
+      "distinct_sessions_mean_at_10": 7.29,
+      "search_latency_ms_p50": 357.1,
+      "search_latency_ms_p95": 395.7
+    },
+    "temporal-reasoning": {
+      "n": 26,
+      "scored": 26,
+      "session_any_at_10": 26,
+      "session_all_at_10": 24,
+      "answer_exchange_all_at_10": 9,
+      "distinct_sessions_mean_at_10": 7.19,
+      "search_latency_ms_p50": 355.9,
+      "search_latency_ms_p95": 388.7
+    }
+  },
+  "overall": {
+    "scored": 94,
+    "session_any_at_10": 94,
+    "session_all_at_10": 83,
+    "answer_exchange_all_at_10": 42,
+    "distinct_sessions_mean_at_10": 7.52,
+    "search_latency_ms_p50": 358.0,
+    "search_latency_ms_p95": 445.8
+  }
+}

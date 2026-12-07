@@ -365,8 +365,12 @@ def retrieve(q, client, agent):
             session_memories[sid].append(m["id"])
     ingest_s = time.time() - t0
     deadline = time.time() + 1800
+    # Local CPU embedding models can finish much faster than the historical
+    # two-second poll interval. Avoid adding seconds of idle time to every
+    # question in retrieval-only benchmark runs.
+    poll_interval = max(0.05, float(os.environ.get("EMBEDDING_POLL_INTERVAL", "0.25")))
     while (left := pending_embeddings(agent.agent_id)) and time.time() < deadline:
-        time.sleep(2)
+        time.sleep(poll_interval)
     if left:
         raise RuntimeError(f"{left} memories still not embedded")
     embed_s = time.time() - t0 - ingest_s
@@ -376,7 +380,8 @@ def retrieve(q, client, agent):
     per_session = None
     if PER_SESSION and (PER_SESSION_SCOPE == "all" or AGGREGATE.search(q["question"])):
         per_session = PER_SESSION
-    hits = client.search(
+    context_mode = os.environ.get("CONTEXT_MODE") or None
+    hits_response = client.search(
         agent.agent_id,
         q["question"][:500],
         limit=TOP_K,
@@ -385,12 +390,16 @@ def retrieve(q, client, agent):
         order=search_order,
         resolve_conflicts=resolve_conflicts,
         max_per_session=per_session,
+        context_mode=context_mode,
+        return_response=bool(context_mode),
     )
     search_ms = (time.time() - t1) * 1000
+    contexts = hits_response.get("contexts", []) if isinstance(hits_response, dict) else []
+    hits = hits_response.get("results", []) if isinstance(hits_response, dict) else hits_response
     if HIDE_SUPERSEDED:
         hits = [h for h in hits if not h.get("is_superseded")]
     return hits, meta, session_memories, {"ingest_s": round(ingest_s, 1), "embed_wait_s": round(embed_s, 1),
-                                          "search_ms": round(search_ms, 1)}
+                                          "search_ms": round(search_ms, 1), "contexts": contexts}
 
 
 def run_one(q):

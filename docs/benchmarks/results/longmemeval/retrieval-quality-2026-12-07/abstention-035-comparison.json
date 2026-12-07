@@ -1,0 +1,189 @@
+{
+  "base": "docs/benchmarks/results/longmemeval/retrieval-quality-2026-12-07/mmr-tuned.jsonl",
+  "arms": {
+    "abstention-035": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 73,
+        "n": 94,
+        "rate": 0.7766
+      },
+      "session_all_at_10": {
+        "hits": 46,
+        "n": 94,
+        "rate": 0.4894
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 28,
+        "n": 94,
+        "rate": 0.2979
+      },
+      "distinct_sessions_mean_at_10": 1.44,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 21,
+          "arm_only": 0,
+          "two_sided_exact_p": 1e-06
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 40,
+          "arm_only": 0,
+          "two_sided_exact_p": 0.0
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 17,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.5e-05
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 14,
+            "n": 16,
+            "rate": 0.875
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 16,
+            "rate": 0.625
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 6,
+            "n": 16,
+            "rate": 0.375
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 16,
+            "rate": 0.0
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 18,
+            "n": 25,
+            "rate": 0.72
+          },
+          "session_all_at_10": {
+            "hits": 8,
+            "n": 25,
+            "rate": 0.32
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 3,
+            "n": 25,
+            "rate": 0.12
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 25,
+            "rate": 0.0
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 11,
+            "rate": 0.8182
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 11,
+            "rate": 0.0
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 5,
+            "n": 6,
+            "rate": 0.8333
+          },
+          "session_all_at_10": {
+            "hits": 5,
+            "n": 6,
+            "rate": 0.8333
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 2,
+            "n": 6,
+            "rate": 0.3333
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 6,
+            "rate": 0.0
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 10,
+            "rate": 0.6
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 10,
+            "rate": 0.6
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 5,
+            "n": 10,
+            "rate": 0.5
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 10,
+            "rate": 0.0
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 19,
+            "n": 26,
+            "rate": 0.7308
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 26,
+            "rate": 0.2308
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 3,
+            "n": 26,
+            "rate": 0.1154
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 26,
+            "rate": 0.0
+          }
+        }
+      },
+      "answer_exchange_all_in_context": {
+        "hits": 0,
+        "n": 94,
+        "rate": 0.0
+      },
+      "paired_direct_vs_context": {
+        "n": 94,
+        "left_only": 28,
+        "right_only": 0,
+        "two_sided_exact_p": 0.0
+      }
+    }
+  }
+}

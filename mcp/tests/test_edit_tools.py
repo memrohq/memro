@@ -1,4 +1,5 @@
 """update_memory and delete_memory send the right requests (ADR 0032)."""
+import json
 import os
 from types import SimpleNamespace
 
@@ -64,3 +65,18 @@ def test_recall_ranks_and_marks_superseded():
     out = text(srv._run_tool(agent(c), "s", "recall", {"query": "where does Ana live"}))
     assert c.kw["resolve_conflicts"] is True
     assert '"superseded_by": "new"' in out and out.count("superseded_by") == 1
+
+
+def test_recall_can_request_grouped_session_context():
+    class SearchClient:
+        def search(self, **kw):
+            self.kw = kw
+            return {"results": [], "contexts": [{"session_id": "s1", "items": [{"content": "Earlier turn"}]}]}
+
+    c = SearchClient()
+    out = json.loads(text(srv._run_tool(agent(c), "s", "recall", {
+        "query": "where does Ana live", "context_mode": "session", "min_similarity": 0.2,
+    })))
+    assert c.kw["context_mode"] == "session" and c.kw["return_response"] is True
+    assert c.kw["min_similarity"] == 0.2
+    assert out["contexts"][0]["items"][0]["content"] == "Earlier turn"
