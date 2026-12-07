@@ -8,6 +8,8 @@ import path from "node:path";
 // Isolate HOME so tests never touch real configs.
 const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
 const HOME = path.join(TEST_DIR, "home");
+fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 
