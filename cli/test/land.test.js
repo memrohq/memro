@@ -4,8 +4,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isolateGit } from "../test-support/git-env.js";
 
 const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-land-test-")));
+isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
 const { main } = await import("../src/cli.js");

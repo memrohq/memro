@@ -50,8 +50,11 @@ export function setConflicts(sessionId, conflicts = []) {
 
 /** Return only repo-relative paths and changed line ranges, never diff content. */
 export function changedRanges(cwd) {
+  let dir = path.resolve(cwd || process.cwd());
+  while (path.dirname(dir) !== dir && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
+  if (!fs.existsSync(path.join(dir, ".git"))) return [];
   const git = (...args) => {
-    try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500, maxBuffer: 2 * 1024 * 1024 }); }
+    try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000, maxBuffer: 2 * 1024 * 1024 }); }
     catch { return ""; }
   };
   const top = git("rev-parse", "--show-toplevel").trim();

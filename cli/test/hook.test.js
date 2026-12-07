@@ -5,9 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isolateGit } from "../test-support/git-env.js";
 
 // Isolate HOME so tests never touch real configs.
 const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
+isolateGit(TEST_DIR);
 const HOME = path.join(TEST_DIR, "home");
 fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));

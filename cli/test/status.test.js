@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { changedRanges, readState, setConflicts, stateFile } from "../src/status.js";
+import { isolateGit } from "../test-support/git-env.js";
+
+const GIT_TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-git-"));
+isolateGit(GIT_TEST_HOME);
 
 test("setConflicts merges capped, content-free conflict details into local status", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-"));

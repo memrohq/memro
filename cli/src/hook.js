@@ -177,6 +177,26 @@ const git = (cwd, ...args) => {
   }
 };
 
+// Repository identity is stable while hook events stream through one process.
+// Keep locate() from repeating Git probes for the same checkout on each event.
+const repoLocationCache = new Map();
+function repoLocation(dir) {
+  const key = path.resolve(dir);
+  const cached = repoLocationCache.get(key);
+  if (cached && Date.now() - cached.at < 30_000) return cached;
+  let existing = key;
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  let probe = existing;
+  while (path.dirname(probe) !== probe && !fs.existsSync(path.join(probe, ".git"))) probe = path.dirname(probe);
+  const top = fs.existsSync(path.join(probe, ".git")) ? git(probe, "rev-parse", "--show-toplevel") : "";
+  const remote = top ? git(top, "remote", "get-url", "origin") : "";
+  const common = top ? git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") : "";
+  const info = { at: Date.now(), top, remote, repo: (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top),
+    checkout: `${posix(top || existing)}@${os.hostname()}` };
+  repoLocationCache.set(key, info);
+  return info;
+}
+
 /** The lease name for a file: <repo>/<path in repo>, where <repo> is the name
  * of the origin remote, so every clone and worktree of a repo names a file the
  * same way. Outside git, the absolute path. */
@@ -187,16 +207,13 @@ export function locate(file, cwd = process.cwd()) {
   const abs = path.resolve(cwd, file);
   let dir = path.dirname(abs);
   while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir); // Write may create folders
-  const top = git(dir, "rev-parse", "--show-toplevel");
-  const checkout = `${posix(top || dir)}@${os.hostname()}`;
+  const info = repoLocation(dir);
+  const { top, repo, checkout } = info;
   if (!top) return { resource: posix(abs), checkout };
-  const remote = git(top, "remote", "get-url", "origin");
   // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
-  const common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir");
-  const repo = (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top);
   // Git gives the folder's place in the repo itself: comparing paths breaks on
   // /private/var vs /var (macOS) and short vs long names (Windows).
-  const prefix = git(dir, "rev-parse", "--show-prefix");
+  const prefix = posix(path.relative(top, dir) + (path.relative(top, dir) ? path.sep : ""));
   return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout };
 }
 
@@ -368,7 +385,9 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
     localEnabled = prefs.enabled !== false;
   } catch { /* defaults on */ }
   const statusCwd = path.resolve(cwd || process.cwd());
-  const gitFresh = previous.git_status_cwd === statusCwd && now - Number(previous.git_status_at || 0) < 10_000;
+  // Branch and commit counts can lag by up to 30s (the board accuracy limit).
+  // The changed file ranges below still refresh independently within 10s.
+  const gitFresh = previous.git_status_cwd === statusCwd && now - Number(previous.git_status_at || 0) < 30_000;
   const branch = String(gitFresh ? previous.branch || "" : branchAt(cwd)).slice(0, 120);
   const head = gitFresh ? previous.head_commit || "" : git(cwd, "rev-parse", "HEAD");
   const startCommit = previous.start_commit || head;
