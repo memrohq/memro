@@ -52,6 +52,13 @@ function machine(name, port) {
   fs.mkdirSync(hooks, { recursive: true });
   fs.copyFileSync(new URL("hook.js", SRC), path.join(hooks, "memro-hook.mjs"));
   fs.copyFileSync(new URL("local.js", SRC), path.join(hooks, "memro-local.mjs"));
+  // The installed hook imports these beside itself. Copy the same adapters as
+  // clients.installHooks so the e2e exercises the installed layout, not a
+  // broken single-file approximation that exits before the coordinator runs.
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js"]) {
+    const source = new URL(module, SRC);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(hooks, module));
+  }
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_key: apiKey, api_url: API }));
   fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true, port }));
   const repo = path.join(home, "repo");
@@ -65,6 +72,7 @@ function machine(name, port) {
       const input = { hook_event_name: "PreToolUse", session_id: session, cwd: repo, tool_name: "Edit", tool_input: { file_path: path.join(repo, file) } };
       const t = Date.now();
       const out = spawnSync(process.execPath, [path.join(hooks, "memro-hook.mjs"), "claude-code"], { input: JSON.stringify(input), env, encoding: "utf8" });
+      if (out.error || out.status !== 0) return { ms: Date.now() - t, decision: "hook-error", note: "", reason: out.error?.message || out.stderr || `hook exited ${out.status}` };
       const parsed = out.stdout.trim() ? JSON.parse(out.stdout) : {};
       return { ms: Date.now() - t, decision: parsed.hookSpecificOutput?.permissionDecision, note: parsed.hookSpecificOutput?.additionalContext || "", reason: parsed.hookSpecificOutput?.permissionDecisionReason || "" };
     },
