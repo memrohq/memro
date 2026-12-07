@@ -11,6 +11,10 @@ fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
+process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
+// Keep this git integration suite hermetic when invoked from a herdr agent.
+// The explicit adapter tests cover herdr pane lookup; these tests cover git.
+delete process.env.HERDR_ENV;
 const { flushReports, handle } = await import("../src/hook.js");
 const cfg = { api: "https://api.test", apiKey: "test-key" };
 

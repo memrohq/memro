@@ -178,7 +178,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - run: npm test
+      - run: node --test --test-timeout=30000
         working-directory: cli
       - run: node bin/memro.js --help
         working-directory: cli

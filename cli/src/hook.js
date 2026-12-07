@@ -360,17 +360,6 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
   const now = Date.now();
   const previous = readState(session);
   const stateSince = previous.state === state && previous.state_since ? previous.state_since : new Date(now).toISOString();
-  const branch = branchAt(cwd).slice(0, 120);
-  const head = git(cwd, "rev-parse", "HEAD");
-  const startCommit = previous.start_commit || head;
-  const baseCommit = previous.base_commit || head;
-  const commits = startCommit && head ? Number(git(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
-  let changed = previous.changed_files || [];
-  let changedAt = Number(previous.changed_files_at || 0);
-  if (now - changedAt >= 2000) { changed = changedRanges(cwd); changedAt = now; }
-  const tests = details.test || previous.test || { command: "", ok: null, at: "" };
-  const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = detectWorkspace(session);
   let shareIntents = true;
   let localEnabled = true;
   try {
@@ -378,12 +367,35 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
     shareIntents = prefs.share_intents !== false;
     localEnabled = prefs.enabled !== false;
   } catch { /* defaults on */ }
+  const statusCwd = path.resolve(cwd || process.cwd());
+  const gitFresh = previous.git_status_cwd === statusCwd && now - Number(previous.git_status_at || 0) < 10_000;
+  const branch = String(gitFresh ? previous.branch || "" : branchAt(cwd)).slice(0, 120);
+  const head = gitFresh ? previous.head_commit || "" : git(cwd, "rev-parse", "HEAD");
+  const startCommit = previous.start_commit || head;
+  const baseCommit = previous.base_commit || head;
+  const commits = gitFresh ? Number(previous.commit_count || 0)
+    : startCommit && head ? Number(git(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
+  const repoName = gitFresh ? previous.repo || "" : (repo || repoOf(cwd));
+  const checkout = gitFresh ? previous.checkout || "" : checkoutOf(cwd);
+  const repoId = shareIntents ? (gitFresh ? previous.repo_id || "" : repoIdentity(cwd)) : "";
+  let changed = previous.changed_files || [];
+  let changedAt = Number(previous.changed_files_at || 0);
+  // A hook process starts for every event. Persist the last content-free diff
+  // snapshot per session and debounce it to the promised ten-second window;
+  // status events around Pre/PostToolUse otherwise launch a dozen git child
+  // processes apiece on Windows.
+  if (previous.changed_files_cwd !== statusCwd || now - changedAt >= 10_000) {
+    changed = changedRanges(cwd); changedAt = now;
+  }
+  const tests = details.test || previous.test || { command: "", ok: null, at: "" };
+  const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
+  const workspace = detectWorkspace(session);
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
     tool, machine: os.hostname(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
-    repo, branch, checkout: checkoutOf(cwd), workspace, task: String(task || "").slice(0, 200),
+    repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || previous.now || "").slice(0, 140),
     now_at: details.now ? new Date(now).toISOString() : (previous.now_at || ""),
     results: { commits, files_changed: changed.length, prs, tests },
@@ -393,21 +405,27 @@ function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", 
   };
   const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool, machine: os.hostname() };
   const files = [];
-  for (const file of (shareIntents ? branchFiles(cwd) : []).slice(0, 60)) {
+  // changedRanges already covers uncommitted and unpushed paths relative to
+  // the selected merge-base, so reuse it for the legacy tag instead of doing
+  // another branch/diff/status walk on every hook event.
+  const legacyFiles = shareIntents ? changed.map((file) => file.path) : [];
+  for (const file of legacyFiles.slice(0, 60)) {
     const encoded = encodeURIComponent(file);
     if (files.length >= 40 || files.join(",").length + encoded.length > 1400) break;
     files.push(encoded);
   }
   const legacyState = state === "waiting_for_you" ? "waiting for you" : state;
   const legacyTask = String(task || "").slice(0, 200);
-  const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repo + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
-    shareIntents && checkoutOf(cwd), shareIntents && "memro-branch:" + encodeURIComponent(branch),
+  const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repoName + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
+    shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
-    start_commit: startCommit, base_commit: baseCommit, changed_files: changed, changed_files_at: changedAt,
+    start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
+    git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
+    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,
     prs, test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   return call(cfg, "/coordination/claim", {
-    resource: "agents/" + session, session_id: session, repo_id: shareIntents ? repoIdentity(cwd) : "",
+    resource: "agents/" + session, session_id: session, repo_id: repoId,
     intent: label, status: safeStatus, ...(localEnabled ? { process_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
   });
 }
@@ -484,17 +502,6 @@ const lastMessageOf = (input, tool) => redactTask(input.last_assistant_message
 const branchAt = (cwd) => git(cwd, "rev-parse", "--abbrev-ref", "HEAD");
 const defaultBranchRef = (cwd) => git(cwd, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
   || ["origin/main", "main", "origin/master", "master"].find((b) => git(cwd, "rev-parse", "--verify", b)) || "origin/main";
-const branchFiles = (cwd) => {
-  const head = branchAt(cwd);
-  if (!head || head === "HEAD") return [];
-  let base = git(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}");
-  if (!base) base = defaultBranchRef(cwd);
-  const names = git(cwd, "diff", "--name-only", `${base}...HEAD`).split("\n").filter(Boolean);
-  const dirty = git(cwd, "status", "--porcelain").split("\n").filter(Boolean).map((x) => x.slice(3).replace(/^.* -> /, ""));
-  const top = git(cwd, "rev-parse", "--show-toplevel");
-  return [...new Set([...names, ...dirty])].slice(0, 60).map((f) => locate(path.join(top, f), cwd).resource);
-};
-
 /** The repo a folder belongs to, as lease names start with it ("memro"), or
  * the folder itself outside git. */
 export const repoOf = (cwd = process.cwd()) => {
@@ -933,8 +940,9 @@ export async function handle(input, cfg, tool = "claude-code") {
     const now = activityStep(input, tool);
     const prs = urlsFrom(input.tool_response);
     const test = testStatus(input, last);
-    if (now || prs.length || test !== last.test || last.state !== "working") {
-      const status = postStatus(cfg, session, "working", repoOf(input.cwd), readTask(session), input.cwd, tool, { now, prs, test });
+    if ((now && now !== last.now) || prs.length || test !== last.test || last.state !== "working"
+        || Date.now() - Number(last.at || 0) >= 10_000) {
+      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
     return postToolResult(input, cfg, session, tool);
@@ -951,8 +959,8 @@ export async function handle(input, cfg, tool = "claude-code") {
   if (taskChanged) writeTask(session, exposedTask);
   const now = activityStep(input, tool);
   const test = testStatus(input, last);
-  if (now || taskChanged || last.state !== "working" || Date.now() - last.at > STATUS_REFRESH_MS) {
-    await postStatus(cfg, session, "working", repoOf(input.cwd), readTask(session), input.cwd, tool, { now, test }).catch(() => {});
+  if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
+    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
   }
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through

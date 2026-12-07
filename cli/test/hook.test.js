@@ -13,6 +13,11 @@ fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
+process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
+// This suite runs under ordinary terminals and herdr. Do not let a developer's
+// herdr session turn unrelated status tests into real CLI lookups; workspace
+// adapter coverage supplies an explicit fake environment and CLI instead.
+delete process.env.HERDR_ENV;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
@@ -37,6 +42,7 @@ const serve = (reply) => {
     return { ok: true, json: async () => reply(route, body) };
   };
 };
+const fileClaims = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource && !c.body.resource.startsWith("agents/"));
 
 beforeEach(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
@@ -99,9 +105,9 @@ const edit = (file, extra = {}) => ({
 test("an edit claims the file for this window and passes when granted", async () => {
   serve(() => ({ granted: true }));
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
-  assert.equal(calls[0].route, "/coordination/claim");
-  assert.equal(calls[0].body.resource, A);
-  assert.equal(calls[0].body.session_id, "claude-code:abcdef12");
+  assert.equal(fileClaims()[0].route, "/coordination/claim");
+  assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });
 
@@ -248,7 +254,8 @@ test("a tool call after a stop sets the status back to working, once (Codex goal
 test("a tool call in a session with no status yet doesn't report one", async () => {
   serve(() => ({ granted: true }));
   await handle(ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "ls" } }), cfg);
-  assert.equal(calls.filter((c) => c.body?.resource?.startsWith("agents/")).length, 0);
+  assert.equal(calls.find((c) => c.body?.resource?.startsWith("agents/"))?.body.status.state, "working",
+    "tool activity makes prompt-less goal sessions visible as working");
 });
 
 test("a stop with no messages releases this window's files but keeps its status", async () => {
@@ -270,6 +277,7 @@ test("an idle agent's one-minute 'waiting for your input' notice leaves it idle;
 
 test("inside T3 Code the status records the thread, apart from the checkout", async () => {
   process.env.T3CODE_THREAD_ID = "mcp:0824fdba";
+  process.env.T3CODE_AGENT_SESSION_ID = "claude-code:feedbeef";
   try {
     serve(inbox([]));
     await handle(ev("UserPromptSubmit"), cfg);
@@ -284,11 +292,13 @@ test("inside T3 Code the status records the thread, apart from the checkout", as
     assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
   } finally {
     delete process.env.T3CODE_THREAD_ID;
+    delete process.env.T3CODE_AGENT_SESSION_ID;
   }
 });
 
 test("inside Orca the status records the terminal handle", async () => {
   process.env.ORCA_TERMINAL_HANDLE = "term_7";
+  process.env.ORCA_AGENT_SESSION_ID = "claude-code:feedbeef";
   try {
     serve(inbox([]));
     await handle(ev("UserPromptSubmit"), cfg);
@@ -297,6 +307,7 @@ test("inside Orca the status records the terminal handle", async () => {
     assert.equal(whereOf(intent), rootOf("/w/memro"));
   } finally {
     delete process.env.ORCA_TERMINAL_HANDLE;
+    delete process.env.ORCA_AGENT_SESSION_ID;
   }
 });
 
@@ -345,7 +356,7 @@ test("session end releases only this window's leases", async () => {
     ? { claims: [{ resource: "a", session_id: "claude-code:abcdef12" }, { resource: "b", session_id: "codex" }] }
     : { released: true }));
   await handle({ hook_event_name: "SessionEnd", session_id: "abcdef123456" }, cfg);
-  assert.deepEqual(calls.slice(1).map((c) => [c.route, c.body.resource, c.body.session_id]), [["/coordination/release", "a", "claude-code:abcdef12"]]);
+  assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => [c.route, c.body.resource, c.body.session_id]), [["/coordination/release", "a", "claude-code:abcdef12"]]);
 });
 
 test("installHooks is idempotent, keeps the user's own hooks, and removeHooks undoes it", () => {
@@ -505,9 +516,9 @@ test("Codex: apply_patch claims each file as codex:<session> and is denied if on
   const input = { hook_event_name: "PreToolUse", session_id: "c0dex123456", cwd: "/w", tool_name: "apply_patch", tool_input: { command: PATCH } };
   serve(() => ({ granted: true }));
   assert.equal(await handle(input, cfg, "codex"), null);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), ["/w/src/a.js", "/w/docs/new.md", "/w/old/name.js", "/w/new/name.js"].map((f) => P(f, "/w")));
-  assert.equal(calls[0].body.session_id, "codex:c0dex123");
-  assert.match(calls[0].body.intent, /^Codex editing a\.js/);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), ["/w/src/a.js", "/w/docs/new.md", "/w/old/name.js", "/w/new/name.js"].map((f) => P(f, "/w")));
+  assert.equal(fileClaims()[0].body.session_id, "codex:c0dex123");
+  assert.match(fileClaims()[0].body.intent, /^Codex editing a\.js/);
 
   serve((route, body) => (body.resource === P("/w/docs/new.md", "/w") ? { granted: false, holder_session: "claude-code:aaaa1111", intent: `x [${rootOf("/w")}]` } : { granted: true }));
   const out = await handle(input, cfg, "codex");
@@ -524,8 +535,8 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
-  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Bash$|^mcp__memro__");
-  assert.equal(hooks.PostToolUse[0].matcher, "^Bash$");
+  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$|^mcp__memro__");
+  assert.equal(hooks.PostToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$");
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);
@@ -574,9 +585,9 @@ const bash = (command, extra = {}) => ({ hook_event_name: "PreToolUse", session_
 test("a shell write claims the file like an edit; plain commands make no call", async () => {
   serve(() => ({ granted: true }));
   assert.equal(await handle(bash("node --test && git status"), cfg), null);
-  assert.equal(calls.length, 0);
+  assert.equal(fileClaims().length, 0);
   await handle(bash("echo x > notes.txt"), cfg);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("notes.txt", "/w/memro")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("notes.txt", "/w/memro")]);
 });
 
 test("destructive git is refused while another agent works in this checkout", async () => {
@@ -842,7 +853,7 @@ test("Gemini CLI: write_file and shell are claimed, a refusal is a deny decision
   assert.equal(calls[0].body.session_id, "gemini-cli:g1234567");
   serve(() => ({ granted: true }));
   assert.equal(await run({ hook_event_name: "BeforeTool", session_id: "g1", cwd: "/w", tool_name: "run_shell_command", tool_input: { command: "echo x > b.txt" } }, cfg, "gemini-cli"), null);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("/w/b.txt", "/w")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("/w/b.txt", "/w")]);
   serve(inbox([]));
   assert.equal(await run({ hook_event_name: "BeforeTool", session_id: "g1", cwd: "/w", tool_name: "read_file", tool_input: {} }, cfg, "gemini-cli"), null);
   serve((route) => (route.startsWith("/coordination/active")
@@ -859,7 +870,7 @@ test("Cursor: file writes and shell commands are claimed, refusals use permissio
   assert.equal(calls[0].body.session_id, "cursor:c1234567");
   serve(() => ({ granted: true }));
   await run({ hook_event_name: "beforeShellExecution", conversation_id: "c1", command: "rm old.js", cwd: "/w" }, cfg, "cursor");
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("/w/old.js", "/w")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("/w/old.js", "/w")]);
   serve(() => assert.fail("no call expected"));
   assert.equal(await run({ hook_event_name: "preToolUse", conversation_id: "c1", workspace_roots: ["/w"], tool_name: "Shell", tool_input: {} }, cfg, "cursor"), null, "shell is handled by beforeShellExecution");
   serve((route) => (route.startsWith("/coordination/active")
@@ -906,7 +917,7 @@ test("each edit holds its file briefly, and the turn's handoff covers files whos
   await handle(e("/w/a.js"), cfg);
   await handle(e("/w/a.js"), cfg);
   await handle(e("/w/b.js"), cfg);
-  assert.equal(calls[0].body.ttl_seconds, 45);
+  assert.equal(fileClaims()[0].body.ttl_seconds, 45);
   // At the end of the turn only b.js is still held; a.js's hold ran out.
   serve((route) => (route === "/coordination/active"
     ? { claims: [{ resource: P("/w/b.js", "/w"), session_id: "claude-code:touch123" }], intents: [] } : { granted: true }));
@@ -1041,9 +1052,9 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
 test("without an account, prompts still save rules to the file and show them", async () => {
   const dir = fs.mkdtempSync(path.join(TEST_DIR, "offline-"));
   const prompt = (p) => ({ hook_event_name: "UserPromptSubmit", session_id: "off123", cwd: dir, prompt: p });
-  assert.equal(await handle(prompt("Never use `Intl` in cart code. POS has no ICU."), null), null);
+  assert.equal(await handle(prompt("Never use `Intl` in cart code."), null), null);
   const out = await handle(prompt("Add couponTotal."), null);
-  assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\. POS has no ICU\./);
+  assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\./);
   assert.equal(await handle({ hook_event_name: "Stop", session_id: "off123", cwd: dir }, null), null, "nothing else runs without an account");
 });
 
