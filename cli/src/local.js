@@ -116,9 +116,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const asClaim = (l) => ({
     lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
+    ...(l.status ? { status: l.status } : {}),
   });
 
-  function claim({ resource, repo_id: repoID = "", intent = "", session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, repo_id: repoID = "", intent = "", status = null, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
@@ -132,8 +133,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const expires = t + Math.max(1, Math.min(Number(ttl) || 900, 7200)) * 1000;
     let l = alive(leases.get(resource));
     const fresh = !l;
-    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, repo_id: repoID || l.repo_id || "" });
-    else add((l = { id: crypto.randomUUID(), resource, session, intent, repo_id: repoID, created: t, heartbeat: t, expires }));
+    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, repo_id: repoID || l.repo_id || "" });
+    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, repo_id: repoID, created: t, heartbeat: t, expires }));
     if (fresh || intent) changed();
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
@@ -169,6 +170,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
       created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
+      ...(p.status ? { status: p.status } : {}),
     }));
     return [200, { claims: [...local, ...others], intents: remote.intents }];
   }
@@ -191,7 +193,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       leases: live().map((l) => ({
         resource: l.resource, session: l.session, since: iso(l.created),
         repo_id: l.repo_id || "", sync_mode: syncMode,
-        intent: shareIntents ? l.intent : (l.intent.match(TAGS)?.[0] || "").trim(),
+        intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
+        ...(l.status ? { status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine } } : {}),
       })),
       events: sent.slice(0, 200),
     };

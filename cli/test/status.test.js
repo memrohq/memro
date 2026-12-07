@@ -1,0 +1,45 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { changedRanges, readState, setConflicts, stateFile } from "../src/status.js";
+
+test("setConflicts merges capped, content-free conflict details into local status", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-"));
+  const previous = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = dir;
+  try {
+    fs.writeFileSync(stateFile("codex:one"), JSON.stringify({ state: "working", task: "goal", now: "editing" }));
+    setConflicts("codex:one", [{ with: "claude:two", with_branch: "feature/x", with_checkout: "C:/work@pc", files: [{ path: "repo/src/a.go", lines: "5-9" }] }]);
+    const state = readState("codex:one");
+    assert.equal(state.state, "working");
+    assert.equal(state.task, "goal");
+    assert.equal(state.waiting_reason, "conflict");
+    assert.deepEqual(state.conflicts[0].files, [{ path: "repo/src/a.go", lines: "5-9" }]);
+    assert.ok(!JSON.stringify(state).includes("file contents"));
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR; else process.env.MEMRO_HOOKS_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("changedRanges reports changed paths and line spans without diff contents", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-ranges-"));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  try {
+    git("init", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    fs.writeFileSync(path.join(dir, "file.txt"), "one\ntwo\nthree\n");
+    git("add", "file.txt"); git("commit", "-m", "base");
+    git("branch", "feature"); git("checkout", "feature");
+    fs.writeFileSync(path.join(dir, "file.txt"), "one\nchanged secretless\nthree\nfour\n");
+    const ranges = changedRanges(dir);
+    assert.equal(ranges.length, 1);
+    assert.equal(ranges[0].path.endsWith("/file.txt"), true);
+    assert.ok(ranges[0].lines.length > 0);
+    assert.equal(JSON.stringify(ranges).includes("changed secretless"), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
