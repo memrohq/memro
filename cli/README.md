@@ -126,7 +126,7 @@ npx memro-cli connect --project
    line ranges only, never file contents. `memro land` queues one branch at a
    time, respects a stacked PR's base, and tells affected live agents to rebase
    and rerun tests. Git writes in another live agent's worktree are denied;
-   after user approval, retry with `MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1`.
+   after human approval where the tool supports a native permission prompt. On tools without hook-driven approval, Codex included, the write stays denied until the human launches an approved retry with `MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1`; this override is never shown to the agent.
    A same-folder WIP refusal can still be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
    Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
    registrations.

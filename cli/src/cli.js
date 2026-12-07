@@ -2,6 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
@@ -20,7 +21,7 @@ const ENVIRONMENTS = {
   local: "http://localhost:8081",
 };
 
-const CREDENTIALS = () => path.join(os.homedir(), ".memro", "credentials.json");
+const CREDENTIALS = () => path.join(memroHome(), ".memro", "credentials.json");
 
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
@@ -265,7 +266,7 @@ export function isHomeOrRoot(dir) {
     return process.platform === "win32" ? r.toLowerCase() : r;
   };
   const d = real(dir);
-  return d === real(os.homedir()) || d === real(path.parse(d).root);
+  return d === real(memroHome()) || d === real(path.parse(d).root);
 }
 
 export function resolveProjectRoot(startDir = process.cwd()) {
@@ -284,7 +285,7 @@ export function resolveProjectRoot(startDir = process.cwd()) {
 
   // Walk up checking for project boundary markers
   let curr = path.resolve(startDir);
-  const homeDir = path.resolve(os.homedir());
+  const homeDir = path.resolve(memroHome());
   while (true) {
     // Stop if we reach user's home directory: home folder is never a project root
     if (curr === homeDir) break;
@@ -971,7 +972,7 @@ export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) 
   }
 }
 const t3Installed = () => {
-  const dir = path.join(os.homedir(), ".t3", "runtime", "versions");
+  const dir = path.join(memroHome(), ".t3", "runtime", "versions");
   let versions = [];
   try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
   const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
@@ -1066,7 +1067,7 @@ async function disconnect(opts) {
   }
 }
 
-const tilde = (p) => (p.startsWith(os.homedir()) ? "~" + p.slice(os.homedir().length) : p);
+const tilde = (p) => (p.startsWith(memroHome()) ? "~" + p.slice(memroHome().length) : p);
 
 function formatPath(filePath, scope, cwd) {
   if (scope === "project") {

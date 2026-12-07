@@ -253,7 +253,10 @@ test("memory tools and edit hooks share the file without undoing each other", ()
   allowMemoryTools();
   const both = readSettings();
   assert.ok(both.hooks.PreToolUse.length && both.permissions.allow.length);
-  assert.ok(both.hooks.PostToolUse.some((group) => group.matcher === "Edit|Write|MultiEdit|NotebookEdit|Bash"), "Claude Code observes edit and command results");
+  const postMatchers = both.hooks.PostToolUse.map((group) => group.matcher || "").join("|");
+  assert.match(postMatchers, /Edit\|Write\|MultiEdit\|NotebookEdit/);
+  assert.match(postMatchers, /Bash\|PowerShell\|pwsh\|shell\|exec_command/,
+    "Claude Code observes edit results from each shell-like tool");
   assert.equal(removeHooks(), true);
   assert.deepEqual(readSettings().permissions.allow, MEMORY_TOOLS, "removing hooks kept the permissions");
   assert.equal(readSettings().hooks?.PostToolUse, undefined, "removing hooks removed the post-tool registration");
@@ -266,7 +269,9 @@ test("memory tools and edit hooks share the file without undoing each other", ()
 test("Codex registers and removes edit and Bash post-tool hooks", () => {
   const file = installHooks({ tool: "codex" });
   const settings = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.ok(settings.hooks.PostToolUse.some((group) => group.matcher === "^apply_patch$|^Edit$|^Write$|^Bash$"));
+  const postMatchers = settings.hooks.PostToolUse.map((group) => group.matcher || "").join("|");
+  assert.match(postMatchers, /\^apply_patch\$\|\^Edit\$\|\^Write\$/);
+  assert.match(postMatchers, /\^\(\?:Bash\|PowerShell\|pwsh\|shell\|exec_command\|/);
   assert.equal(removeHooks({ tool: "codex" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PostToolUse, undefined);
 });

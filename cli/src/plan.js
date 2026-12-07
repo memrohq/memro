@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { memroHome } from "./home.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -98,10 +99,10 @@ export function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
   return normalizePlanPaths(candidates, cwd);
 }
 
-const promptFile = (session, home = os.homedir()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);
+const promptFile = (session, home = memroHome()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);
 
 /** Return true once per task, so later turns do not repeat the declaration request. */
-export function firstPlanPrompt(session, task, { home = os.homedir(), write = true } = {}) {
+export function firstPlanPrompt(session, task, { home = memroHome(), write = true } = {}) {
   if (!session || !task) return false;
   const file = promptFile(session, home);
   const key = crypto.createHash("sha256").update(String(task).trim()).digest("hex").slice(0, 20);

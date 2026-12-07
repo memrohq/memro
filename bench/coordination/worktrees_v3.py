@@ -9,6 +9,7 @@ coordination under an explicit agent-response rule; it is not model evidence.
 
 import argparse
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -40,8 +41,8 @@ def source(shared="base", values=None):
     ])
 
 
-def run_arm(level, arm, run_number):
-    root = Path(tempfile.mkdtemp(prefix=f"memro-wt-v3-{level}-{arm}-"))
+def run_arm(level, arm, run_number, seed):
+    root = Path(tempfile.mkdtemp(prefix=f"memro-wt-v3-{level}-{arm}-{seed}-"))
     repo = root / "repo"
     repo.mkdir()
     started = time.perf_counter()
@@ -97,6 +98,7 @@ def run_arm(level, arm, run_number):
     tasks_landed = sum(f'"agent-{i}"' in final for i in range(AGENTS))
     result = {
         "run": run_number,
+        "seed": seed,
         "agents": AGENTS,
         "level": level,
         "arm": arm,
@@ -115,14 +117,23 @@ def run_arm(level, arm, run_number):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303, 404, 505])
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--state-dir", type=Path, help="set MEMRO_HOME for isolated local Memro state")
     args = parser.parse_args()
+    if args.state_dir:
+        state_dir = args.state_dir.resolve()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["MEMRO_HOME"] = str(state_dir)
+    seeds = args.seeds[:args.runs]
+    if len(seeds) < args.runs:
+        parser.error("provide at least --runs seed values with --seeds")
     rows = []
-    for run_number in range(1, args.runs + 1):
+    for run_number, seed in enumerate(seeds, start=1):
         for level in LEVELS:
             for arm in ("control", "memro"):
-                row = run_arm(level, arm, run_number)
+                row = run_arm(level, arm, run_number, seed)
                 rows.append(row)
                 print(json.dumps(row), flush=True)
     if args.out:
@@ -133,10 +144,12 @@ def main():
         for level in LEVELS:
             group = [row for row in rows if row["arm"] == arm and row["level"] == level]
             times = sorted(row["all_merged_seconds"] for row in group)
-            median = times[len(times) // 2]
+            import statistics
+            median = statistics.median(times)
+            spread = f"{min(times):.3f}-{max(times):.3f}"
             print(f"{arm} {level} {len(group)} {sum(r['merge_conflicts'] for r in group)} "
                   f"{sum(r['wasted_edits'] for r in group)} "
-                  f"{sum(r['tasks_landed'] for r in group)}/{AGENTS * len(group)} {median}")
+                  f"{sum(r['tasks_landed'] for r in group)}/{AGENTS * len(group)} {median:.3f} [{spread}]")
 
 
 if __name__ == "__main__":

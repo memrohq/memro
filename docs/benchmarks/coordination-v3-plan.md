@@ -54,7 +54,8 @@ assignments after seeing a run's conflicts.
   the same task. Count changed lines and report the human-reviewed task list.
 - **Time to all merged:** wall time from the first agent start to the last
   branch fast-forwarded to the target. Include rebase resolution and test
-  reruns; exclude setup and model startup. Report median and each run.
+  reruns; exclude setup and model startup. Report median, min-to-max spread,
+  and each run for conflicts, wasted edits, and elapsed time.
 - Also report tasks landed, tests passed, number of rebases, agent minutes spent
   resolving conflicts, and infrastructure/model failures.
 - A **tie** means both arms land all assigned work with the same conflict and
@@ -130,3 +131,22 @@ they use, not by name alone.
 4. Relay stage 2: bar 3 (automatic capture first if agents don't call `remember`).
 5. v3 task set, mixed tools, herdr arm: bar 4.
 6. Publish: journal post, ADR and runbook, numbers and rerun command on memro.co, then a Show HN post led by the data, including where Memro is slower.
+
+## Reproducible runs and isolated state
+
+MEMRO_HOME redirects Memro credentials, local coordinator state, hook state,
+status, plans, and logs. Both benchmark runners accept --state-dir and pass
+that path as MEMRO_HOME to installed and launched hooks. Set MEMRO_API_KEY in
+the environment when the isolated directory has no credentials file.
+
+The registered five-replicate fake run uses fixed scripted seed IDs:
+
+    python bench/coordination/worktrees_v3.py --runs 5 --seeds 101 202 303 404 505 --out bench/runs/coordination/worktrees-v3-five/results.jsonl
+
+The paired local Claude Code and Codex run uses the model harness:
+
+    python bench/coordination/run.py --agents pilot --arms worktrees-land,memro-worktrees-land --runs 1 --state-dir bench/runs/coordination/local-pair-state --out bench/runs/coordination/local-pair
+
+This command requires both CLIs and their sign-ins. The fake agents do not
+sample model output, so their seed IDs identify scripted replicates without
+changing task content or branch order.

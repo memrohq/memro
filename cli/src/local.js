@@ -16,6 +16,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 import { pathToFileURL } from "node:url";
 import { startConflictMonitor } from "./conflicts.js";
 import { readState, setConflicts as persistConflicts } from "./status.js";
@@ -27,9 +28,9 @@ const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for
 const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
 
-export const localFile = () => path.join(os.homedir(), ".memro", "local.json");
+export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Claims survive a restart: saved shortly after each change and on shutdown.
-const stateFile = () => path.join(os.homedir(), ".memro", "local-state.json");
+const stateFile = () => path.join(memroHome(), ".memro", "local-state.json");
 export function readLocal() {
   try { return JSON.parse(fs.readFileSync(localFile(), "utf8")); } catch { return {}; }
 }
@@ -493,7 +494,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
 /** The cloud key memro connect saved, like the hook's loadConfig. */
 export function cloudConfig(env = process.env) {
   let creds = {};
-  try { creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
   const apiKey = env.MEMRO_API_KEY || creds.api_key;
   const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
   return apiKey ? { api, apiKey } : null;

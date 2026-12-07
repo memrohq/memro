@@ -5,7 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, ownedWorktreeWrite, parseDiffRanges, rangeOverlaps, rangesOverlap } from "../src/conflicts.js";
+import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, ownedWorktreeWrite, parseDiffRanges, rangeOverlaps, rangesOverlap, shellCommand } from "../src/conflicts.js";
+import { localFile } from "../src/local.js";
+import { readState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd, encoding: "utf8" }).trim();
@@ -156,6 +158,48 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
     assert.equal(git(worktrees["agent-b"].dir, "rev-parse", "HEAD"), base, `${kind}: detection precedes agent B's commit`);
   }
   assert.equal(git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "main", "prediction leaves the target checkout untouched");
+});
+
+test("cloud-only mode predicts conflicts at the next prompt, updates both inboxes and status", async () => {
+  const { worktrees } = setup("cloud-prompt-conflict", { uncommittedSession: "agent-b" });
+  const oldHome = process.env.MEMRO_HOME;
+  const home = path.join(TEMP, "cloud-prompt-state");
+  process.env.MEMRO_HOME = home;
+  fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  const calls = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const route = new URL(url).pathname;
+    calls.push({ route, body: init.body ? JSON.parse(init.body) : null });
+    return {
+      ok: true,
+      json: async () => route === "/coordination/active" ? { claims } : { notified: true },
+    };
+  };
+  let statusUpdates = 0;
+  try {
+    const out = await onPrompt({
+      hook_event_name: "UserPromptSubmit",
+      prompt: "Edit Dockerfile",
+      cwd: worktrees["agent-b"].dir,
+    }, null, {
+      cfg: { api: "https://api.test", apiKey: "test-key" },
+      session: "agent-b",
+      publishStatus: async () => { statusUpdates += 1; },
+    });
+    assert.match(out.hookSpecificOutput.additionalContext, /real merge conflict with agent-a/);
+    assert.equal(calls.filter((call) => call.route === "/coordination/conflict-notice").length, 1);
+    assert.equal(calls.filter((call) => call.route === "/coordination/intent").length, 1);
+    assert.equal(statusUpdates, 1);
+    assert.equal(readState("agent-b").conflicts[0].with, "agent-a");
+    assert.equal(readState("agent-a").conflicts[0].with, "agent-b");
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
 });
 
 test("same-file edits with clean merge-tree results are silent", async () => {

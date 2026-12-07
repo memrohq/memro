@@ -191,7 +191,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python bench/coordination/worktrees_v3.py --runs 20 --out bench/runs/coordination/ci-worktrees-v3/results.jsonl
+      - run: python bench/coordination/worktrees_v3.py --runs 20 --seeds 101 202 303 404 505 606 707 808 909 1001 1102 1203 1304 1405 1506 1607 1708 1809 1910 2011 --out bench/runs/coordination/ci-worktrees-v3/results.jsonl
       - uses: actions/upload-artifact@v4
         with:
           name: coordination-v3-fake-worktrees

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { changedRanges, readState, setConflicts as persistConflicts } from "./status.js";
 import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
+import { memroHome } from "./home.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -17,7 +18,7 @@ const run = (cwd, args, options = {}) => execFileSync("git", args, {
 
 function debugFailure(operation, detail = "") {
   try {
-    const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(os.homedir(), ".memro", "hooks"), "log.jsonl");
+    const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "log.jsonl");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n", { mode: 0o600 });
   } catch { /* diagnostics must never block an edit */ }
@@ -63,7 +64,17 @@ export function statusAgent(claim) {
 }
 
 const GIT_WRITE_SUBCOMMANDS = new Set(["add", "commit", "reset", "stash", "checkout", "restore", "rebase", "merge", "push"]);
+const SHELL_TOOL_NAMES = new Set(["bash", "shell", "exec_command", "local_shell", "powershell", "pwsh", "terminal", "shell_command", "run_in_terminal", "run_shell_command"]);
 const unquote = (word) => word.replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/, (_m, double, single) => double ?? single);
+
+export function shellCommand(input = {}) {
+  if (!SHELL_TOOL_NAMES.has(String(input.tool_name || "").toLowerCase())) return "";
+  const toolInput = input.tool_input || {};
+  const value = toolInput.command ?? toolInput.command_line ?? toolInput.commandLine ?? toolInput.script ?? toolInput.code;
+  if (Array.isArray(value)) return value.map((part) => String(part)).join(" ");
+  if (value && typeof value === "object") return String(value.command || value.script || "");
+  return String(value || "");
+}
 
 /** Locate the worktrees targeted by git write commands in a shell command. */
 export function gitWriteTargets(command = "", cwd = process.cwd()) {
@@ -560,7 +571,7 @@ export const conflictNoticeResource = PAIR_RESOURCE;
 const LOCAL_CHANGED = "/coordination/conflicts/changed";
 
 function localSettings() {
-  try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8")); }
+  try { return JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")); }
   catch { return {}; }
 }
 
@@ -591,16 +602,56 @@ function appendPromptContext(ctx, text) {
   return result;
 }
 
+async function detectCloudConflictsAtPrompt({ input, cfg, session, claims, publishStatus }) {
+  if (localSettings().enabled || !cfg?.api || !input.cwd) return "";
+  const hadConflicts = (readState(session).conflicts || []).length > 0;
+  const post = async (route, body) => {
+    try {
+      return await fetch(cfg.api + route, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + cfg.apiKey, "Content-Type": "application/json", "X-Session-Id": session },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(1000),
+      });
+    } catch { return null; }
+  };
+  const result = await detectConflicts({
+    cwd: input.cwd,
+    sessionId: session,
+    claims,
+    setConflicts: persistConflicts,
+    async notify({ other, resource = PAIR_RESOURCE, message }) {
+      const response = await post("/coordination/conflict-notice", {
+        resource, other_session: other, message: message.slice(0, 500), tool: "cloud-prompt-conflicts", session_id: session,
+      });
+      if (!response?.ok) return false;
+      try { return (await response.json()).notified === true; } catch { return false; }
+    },
+    async notifySelf({ message }) {
+      const response = await post("/coordination/intent", {
+        resource: "inbox/" + session, intent: message.slice(0, 500), tool: "cloud-prompt-conflicts",
+        session_id: "memro-conflicts", ttl_seconds: 7200,
+      });
+      return Boolean(response?.ok);
+    },
+  });
+  if ((result.conflicts.length || hadConflicts) && publishStatus) await publishStatus().catch(() => {});
+  return result.message || "";
+}
+
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, publishStatus } = {}) {
+  if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
   const activeConflicts = readState(session).conflicts || [];
   const advice = activeConflicts.map((item) => `Memro predicts a conflict with ${item.with} (${item.with_branch}) in ${(item.files || []).map((file) => `${file.path}:${file.lines}`).join(", ")}. Work elsewhere or coordinate via memro send; rebase onto their branch after it lands and rerun tests.`);
-  if (!task || !firstPlanPrompt(session, task)) return appendPromptContext(ctx, advice.join("\n"));
+  const showPlan = Boolean(task && firstPlanPrompt(session, task));
   const claims = await activeClaims(cfg, session);
+  const detected = await detectCloudConflictsAtPrompt({ input, cfg, session, claims, publishStatus });
+  if (!showPlan) return appendPromptContext(ctx, detected || advice.join("\n"));
   const guidance = planPrompt({ claims, session, repo: repoName(input.cwd || process.cwd()), repoID: planRepoKey("", input.cwd || process.cwd()), paths: pathsMentionedInPrompt(task, input.cwd) });
-  return appendPromptContext(ctx, [guidance, ...advice].join("\n\n"));
+  return appendPromptContext(ctx, [guidance, detected || advice.join("\n")].filter(Boolean).join("\n\n"));
 }
 
 /** PostToolUse signals the local daemon; merge-tree work is debounced there. */
@@ -616,13 +667,16 @@ export async function onToolDone(input, ctx) {
 }
 
 /** PreToolUse denies git writes into another live agent's active worktree. */
-export async function onToolStart(input, { cfg, session } = {}) {
-  const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
+export async function onToolStart(input, { cfg, session, tool = "claude-code" } = {}) {
+  const command = shellCommand(input);
   if (!command || !cfg || process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE === "1") return null;
   if (!gitWriteTargets(command, input.cwd).length) return null;
   const claims = await activeClaims(cfg, session || "");
   const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session || "", claims });
   if (!owner) return null;
-  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
-    permissionDecisionReason: `Memro: this worktree belongs to live agent ${owner.owner}${owner.branch ? ` (${owner.branch})` : ""}. Git ${owner.operation} is denied here. Ask the user before taking over; after approval, retry with MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1.` } };
+  const permissionDecision = tool === "claude-code" ? "ask" : "deny";
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision,
+    permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
+      + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
+      + " needs the user's approval before another session can change this worktree." } };
 }

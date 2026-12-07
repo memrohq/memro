@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { memroHome } from "./home.js";
 
-export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(os.homedir(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
+export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
 export function readState(session) {
   try { return JSON.parse(fs.readFileSync(stateFile(session), "utf8")); }

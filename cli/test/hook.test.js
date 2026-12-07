@@ -27,6 +27,7 @@ const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, node
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 const { encodePlan, planRepoKey } = await import("../src/plan.js");
+const { onToolDone } = await import("../src/conflicts.js");
 // How the hook names a file outside git: resolved against the agent's folder
 // (on Windows that can be another drive than this process's), forward slashes.
 // The checkout of /x/a.js is the root: /x doesn't exist, so the nearest folder.
@@ -187,9 +188,23 @@ test("live worktree ownership denies git writes and a user-approved retry procee
   serve((route) => route === "/coordination/active" ? { claims: live } : { granted: true });
   const input = { ...bash("git add Dockerfile"), cwd: repo };
   const denied = await handle(input, cfg);
-  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "ask", "Claude Code asks the human in its permission prompt");
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /worktree belongs to live agent codex:live-owner \(main\)/);
+  assert.doesNotMatch(denied.hookSpecificOutput.permissionDecisionReason, /MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE/);
   assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim(), "", "denied write did not stage files");
+  for (const toolName of ["Bash", "shell", "exec_command", "local_shell", "PowerShell", "pwsh", "terminal", "shell_command", "run_in_terminal", "run_shell_command"]) {
+    for (const agent of ["claude-code", "codex"]) {
+      const toolInput = toolName === "PowerShell" ? { script: "git commit -m test" }
+        : toolName === "exec_command" ? { command: ["git", "commit", "-m", "test"] }
+          : toolName === "local_shell" ? { command_line: "git commit -m test" }
+            : { command: "git commit -m test" };
+      const shellInput = { ...input, tool_name: toolName, tool_input: toolInput };
+      serve((route) => route === "/coordination/active" ? { claims: live } : { granted: true });
+      const response = await handle(shellInput, cfg, agent);
+      assert.equal(response?.hookSpecificOutput?.permissionDecision, agent === "claude-code" ? "ask" : "deny", agent + " " + toolName);
+      assert.doesNotMatch(response?.hookSpecificOutput?.permissionDecisionReason || "", /MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE/, agent + " " + toolName + " hides the human-only override");
+    }
+  }
   fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM updated\n");
   process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE = "1";
   try {
@@ -232,6 +247,13 @@ test("other tools, missing keys and other events do nothing", async () => {
   assert.equal(await handle(edit("/x/a.js", { tool_name: "Read" }), cfg), null);
   assert.equal(await handle(edit("/x/a.js"), null), null);
   assert.equal(await handle(edit("/x/a.js", { hook_event_name: "PostToolUse" }), cfg), null);
+});
+
+test("without an account, coordination context is attached only to user prompts", async () => {
+  const pre = await handle({ ...ev("PreToolUse"), prompt: "Add new billing support", tool_name: "Read" }, null);
+  const post = await handle({ ...ev("PostToolUse"), prompt: "Add new billing support", tool_name: "Read" }, null);
+  assert.notEqual(pre?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+  assert.notEqual(post?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
 });
 
 const inbox = (msgs) => (route) => (route.startsWith("/coordination/active")
@@ -310,7 +332,7 @@ test("the first task prompt asks for a plan and reports declared paths overlappi
   assert.doesNotMatch(again?.hookSpecificOutput?.additionalContext || "", /memro plan <paths/);
 });
 
-test("tool calls after a stop keep status working and refresh the current activity", async () => {
+test("tool calls after a stop keep status working and deduplicate identical activity refreshes", async () => {
   const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.status.state);
 
   serve(inbox([]));
@@ -319,7 +341,8 @@ test("tool calls after a stop keep status working and refresh the current activi
   const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
   await handle(tool, cfg);
   await handle(tool, cfg);
-  assert.deepEqual(statuses(), ["working", "idle", "working", "working"]);
+  assert.deepEqual(statuses(), ["working", "idle", "working"]);
+  assert.equal(statuses().at(-1), "working");
   assert.equal(calls.findLast((c) => c.body?.resource === "agents/claude-code:feedbeef").body.status.task, "ship it", "the task is kept");
 });
 
@@ -607,8 +630,8 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
-  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$|^mcp__memro__");
-  assert.equal(hooks.PostToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$");
+  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__");
+  assert.equal(hooks.PostToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$");
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);
@@ -1124,7 +1147,8 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
 test("without an account, prompts still save rules to the file and show them", async () => {
   const dir = fs.mkdtempSync(path.join(TEST_DIR, "offline-"));
   const prompt = (p) => ({ hook_event_name: "UserPromptSubmit", session_id: "off123", cwd: dir, prompt: p });
-  assert.equal(await handle(prompt("Never use `Intl` in cart code."), null), null);
+  const plan = await handle(prompt("Never use `Intl` in cart code."), null);
+  assert.match(plan.hookSpecificOutput.additionalContext, /memro plan <paths/);
   const out = await handle(prompt("Add couponTotal."), null);
   assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\./);
   assert.equal(await handle({ hook_event_name: "Stop", session_id: "off123", cwd: dir }, null), null, "nothing else runs without an account");
@@ -1166,6 +1190,28 @@ test("with `memro local on`, claims go to the local coordinator; legacy remote f
   } finally {
     fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
     forgetLocalCoordinator();
+  }
+});
+
+test("local mode signals the debounced worktree detector after shell work", async () => {
+  const settingsFile = path.join(HOME, ".memro", "local.json");
+  const previousSettings = fs.readFileSync(settingsFile, "utf8");
+  const previousFetch = globalThis.fetch;
+  const requests = [];
+  fs.writeFileSync(settingsFile, JSON.stringify({ enabled: true, port: 43127, token: "local-token" }));
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, init });
+    return { ok: true };
+  };
+  try {
+    const ctx = { marker: true };
+    assert.equal(await onToolDone({ hook_event_name: "PostToolUse", cwd: "/repo", tool_name: "Bash" }, ctx), ctx);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, "http://127.0.0.1:43127/coordination/conflicts/changed");
+    assert.match(requests[0].init.headers.Authorization, /local-token/);
+  } finally {
+    globalThis.fetch = previousFetch;
+    fs.writeFileSync(settingsFile, previousSettings);
   }
 });
 
