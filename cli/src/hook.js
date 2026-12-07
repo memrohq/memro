@@ -412,7 +412,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = detectWorkspace(session);
+  const workspace = details.workspace || detectWorkspace(session);
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
@@ -885,7 +885,7 @@ function firstSighting(session, key) {
 }
 
 /** What to print for one hook event: a hook response, or null to stay silent. */
-export async function handle(input, cfg, tool = "claude-code") {
+export async function handle(input, cfg, tool = "claude-code", workspaceFor = detectWorkspace) {
   if (!TOOLS[tool]) return null;
   if (!cfg) return rulesOnly(input, tool);
   reportTo = cfg;
@@ -933,6 +933,7 @@ export async function handle(input, cfg, tool = "claude-code") {
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
       waiting_reason: event === "Notification" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
+      workspace: workspaceFor(session),
     });
     if (event === "SessionStart" || input.status_only) {
       await status;
