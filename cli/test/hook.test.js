@@ -40,6 +40,9 @@ const serve = (reply) => {
 beforeEach(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
   fs.mkdirSync(HOME, { recursive: true });
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
+  forgetLocalCoordinator();
 });
 
 test("resourceFor names a file by its repo's origin, so worktrees and clones agree", () => {
