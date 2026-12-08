@@ -283,7 +283,7 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     assert.equal(intents.length, beforeThrottle, "a second tool event does not launch another scan");
     assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
 
-    const timeout = Date.now() + 15_000;
+    const timeout = Date.now() + (process.platform === "win32" ? 30_000 : 15_000); // Git and Node start slowly on loaded Windows runners
     while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
       await new Promise((resolve) => setTimeout(resolve, 50));
     assert.ok(intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent)),
