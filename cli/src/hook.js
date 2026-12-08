@@ -154,11 +154,31 @@ export const ADAPTERS = {
   },
 };
 
+// A prompt hook that runs past the tool's limit (Claude Code: 10 s) is killed and
+// all its output dropped, rules included. On a busy machine or a slow network,
+// answer within this budget with what needs no network: the repo's rules file.
+const PROMPT_BUDGET_MS = Number(process.env.MEMRO_HOOK_PROMPT_BUDGET_MS) || 6000;
+
+/** handle(), but a prompt that isn't answered within the budget falls back to
+ * the local rules (the reply a session without an account gets). */
+async function handleInBudget(input, cfg, tool, budgetMs = PROMPT_BUDGET_MS) {
+  const full = handle(input, cfg, tool);
+  if (input.hook_event_name !== "UserPromptSubmit" || !cfg) return full;
+  let timer;
+  const late = new Promise((done) => { timer = setTimeout(() => done(LATE), budgetMs); });
+  const out = await Promise.race([full, late]);
+  clearTimeout(timer);
+  if (out !== LATE) return out;
+  log({ tool, session: sessionOf(input, tool), outcome: "prompt-over-budget" });
+  return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
+}
+const LATE = Symbol("late");
+
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
-export async function run(raw, cfg, tool) {
+export async function run(raw, cfg, tool, budgetMs) {
   const adapter = ADAPTERS[tool];
   const input = adapter ? adapter.in(raw) : raw;
-  const out = input ? await handle(input, cfg, tool) : null;
+  const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   return adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
 }
 
