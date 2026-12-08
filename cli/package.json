@@ -10,6 +10,6 @@
   "bin": { "memro-cli": "bin/memro.js", "memro": "bin/memro.js" },
   "files": ["bin", "src", "LICENSE", "README.md"],
   "engines": { "node": ">=18" },
-  "scripts": { "test": "node --test" },
+  "scripts": { "test": "node --test --test-timeout=90000 --test-concurrency=8" },
   "keywords": ["ai-agents", "agent-memory", "mcp", "llm"]
 }

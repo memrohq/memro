@@ -244,6 +244,25 @@ func TestClaimPushWaitOncePerWindow(t *testing.T) {
 	}
 }
 
+func TestClaimPushNoticeDeduplicatesLifecycleTransitions(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	scope := "agent:push-notice-" + uuid.NewString()
+	for _, tc := range []struct {
+		state, key string
+		want       bool
+	}{
+		{"waiting_for_you", "2026-12-07T10:00:00Z", true},
+		{"waiting_for_you", "2026-12-07T10:00:00Z", false},
+		{"finished", "2026-12-07T11:00:00Z", true},
+	} {
+		ok, err := e.st.ClaimPushNotice(ctx, scope, "codex:s", tc.state, tc.key)
+		if err != nil || ok != tc.want {
+			t.Fatalf("ClaimPushNotice(%s,%s)=%v, %v; want %v", tc.state, tc.key, ok, err, tc.want)
+		}
+	}
+}
+
 // A burst of valid requests from one address, far over its limit, all pass:
 // only failed credentials count against an address. Seen on staging, where
 // 1,000 agents on one machine got 429s before any request was checked.

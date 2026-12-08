@@ -127,3 +127,10 @@ func (s *Store) ClaimPushWait(ctx context.Context, scopeKey, session string, eve
 		WHERE push_waits.pushed_at < NOW() - $3::interval`, scopeKey, session, every)
 	return tag.RowsAffected() == 1, err
 }
+
+// ClaimPushNotice deduplicates one lifecycle transition across server instances.
+func (s *Store) ClaimPushNotice(ctx context.Context, scopeKey, session, state, transitionKey string) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO push_agent_notices (scope_key, session, state, transition_key)
+		VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, scopeKey, session, state, transitionKey)
+	return tag.RowsAffected() == 1, err
+}

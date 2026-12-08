@@ -691,9 +691,11 @@ async function send(opts) {
     json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-  if (await wakeInHerdr(api, key, to)) return console.log(`Sent to ${to}, and woke it in its herdr pane.`);
+  const herdr = await wakeInHerdrResult(api, key, to);
+  if (herdr.woke) return console.log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
   const app = await wakeInApp(api, key, to);
   if (app) return console.log(`Sent to ${to}, and woke it in its ${app}.`);
+  if (herdr.reason) return console.log(`Sent to ${to}. Inbox only: ${herdr.reason}. It reads the message at its next prompt or when it stops (within 2 hours).`);
   console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
 }
 
@@ -808,38 +810,48 @@ async function land(opts) {
  * saved SSH machines (`herdr machine add`), found by the agent's own session
  * id, since pane ids repeat from machine to machine. */
 export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath) {
+  return (await wakeInHerdrResult(api, key, to, run, has)).woke;
+}
+
+export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
   const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m || !status.reason.startsWith("idle") || !has("herdr")) return false;
-  const prompt = (where, pane) => run("herdr", [...where, "agent", "prompt", pane, WAKE], { stdio: "ignore", timeout: 15_000 });
+  if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
+  if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
+  const workspace = status.status?.workspace;
+  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== m[2]) {
+    return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
+  }
+  if (!has("herdr")) return { woke: false, reason: "the Herdr CLI is not installed here" };
+  const sessionPrefix = (to.split(":")[1] || "").toLowerCase();
+  if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
+  const promptVerified = (where) => {
+    const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
+    const matches = (result?.agents || []).filter((a) => {
+      const id = String(a.agent_session?.value || "").toLowerCase();
+      return id === sessionPrefix || id.startsWith(`${sessionPrefix}-`);
+    });
+    if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
+    run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
+    return true;
+  };
   try {
     if (m[3] === os.hostname()) {
-      prompt(["--session", m[1]], m[2]);
-      return true;
+      return promptVerified(["--session", m[1]])
+        ? { woke: true, reason: "" }
+        : { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
     }
-    const id = to.split(":")[1] || "";
-    if (id.length < 8) return false;
-    const checkout = whereOf(status.reason);
-    const dir = checkout.slice(0, checkout.lastIndexOf("@")); // "<folder>@<host>" → folder
     const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
     for (const machine of machines.filter((x) => x.enabled !== false)) {
       const where = ["--machine", machine.id || machine.label];
       try {
-        const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }));
-        // By session id when herdr's integration for the tool reports it; otherwise by the
-        // pane Memro recorded together with the folder the agent works in, since a pane id
-        // alone repeats from machine to machine.
-        const agent = result?.agents?.find((a) => String(a.agent_session?.value || "").includes(id)) ||
-          result?.agents?.find((a) => a.pane_id === m[2] && dir && sameDir(a.cwd, dir));
-        if (!agent) continue;
-        prompt(where, agent.pane_id);
-        return true;
+        if (promptVerified(where)) return { woke: true, reason: "" };
       } catch { /* that machine is offline or has an older herdr: try the next */ }
     }
-    return false;
+    return { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
   } catch {
-    return false; // the pane closed or the agent is blocked: the message still waits in its inbox
+    return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
   }
 }
 
@@ -852,13 +864,20 @@ const APPS = {
 export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
-  const m = appOf(status?.reason).match(/^(t3|orca) (\S+)@(.+)$/);
-  if (!m || m[3] !== os.hostname() || !status.reason.startsWith("idle")) return "";
-  const app = APPS[m[1]];
+  const workspace = status?.status?.workspace;
+  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason.startsWith("idle")) return "";
+  const app = APPS[workspace.kind];
   const bin = app.bin(has);
   if (!bin) return "";
   try {
-    run(bin, app.args(m[2]), { stdio: "ignore", timeout: 30_000 });
+    const args = app.args(workspace.id);
+    if (process.platform === "win32" && app === APPS.orca && /\.cmd$/i.test(bin)) {
+      if (!/^[\w.:-]+$/.test(workspace.id)) return "";
+      const command = `"${bin}" ${args.map(cmdQuote).join(" ")}`;
+      run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+    } else {
+      run(bin, args, { stdio: "ignore", timeout: 30_000 });
+    }
     return app.where;
   } catch {
     return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
@@ -875,17 +894,18 @@ const t3Installed = () => {
 // macOS app carries it inside the bundle when it isn't linked onto PATH.
 // shortcut: Windows' orca.cmd needs a shell to run, so Orca agents there aren't woken yet.
 const orcaCli = (has) => {
-  if (process.platform === "win32") return "";
+  if (process.platform === "win32") return has("orca.cmd") ? "orca.cmd" : has("orca.exe") ? "orca.exe" : "";
   const name = process.platform === "linux" ? "orca-ide" : "orca";
   if (has(name)) return name;
   const bundled = "/Applications/Orca.app/Contents/Resources/bin/orca";
   return process.platform === "darwin" && fs.existsSync(bundled) ? bundled : "";
 };
+const cmdQuote = (arg) => `"${String(arg).replaceAll('"', '""')}"`;
 const sameDir = (a = "", b = "") => {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return norm(a) === norm(b);
 };
-const WAKE = "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop.";
+const WAKE = "You have a new Memro message available in your inbox. Keep working on your current task; only change direction if the user explicitly asks you to.";
 
 async function doctor(opts) {
   const root = resolveProjectRoot(process.cwd());

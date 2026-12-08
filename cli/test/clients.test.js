@@ -253,7 +253,7 @@ test("memory tools and edit hooks share the file without undoing each other", ()
   allowMemoryTools();
   const both = readSettings();
   assert.ok(both.hooks.PreToolUse.length && both.permissions.allow.length);
-  assert.ok(both.hooks.PostToolUse.some((group) => group.matcher === "Bash"), "Claude Code observes Bash results");
+  assert.ok(both.hooks.PostToolUse.some((group) => group.matcher === "Edit|Write|MultiEdit|NotebookEdit|Bash"), "Claude Code observes edit and command results");
   assert.equal(removeHooks(), true);
   assert.deepEqual(readSettings().permissions.allow, MEMORY_TOOLS, "removing hooks kept the permissions");
   assert.equal(readSettings().hooks?.PostToolUse, undefined, "removing hooks removed the post-tool registration");
@@ -263,10 +263,10 @@ test("memory tools and edit hooks share the file without undoing each other", ()
   assert.equal(readSettings().permissions, undefined);
 });
 
-test("Codex registers and removes Bash post-tool hooks", () => {
+test("Codex registers and removes edit and Bash post-tool hooks", () => {
   const file = installHooks({ tool: "codex" });
   const settings = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.ok(settings.hooks.PostToolUse.some((group) => group.matcher === "^Bash$"));
+  assert.ok(settings.hooks.PostToolUse.some((group) => group.matcher === "^apply_patch$|^Edit$|^Write$|^Bash$"));
   assert.equal(removeHooks({ tool: "codex" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PostToolUse, undefined);
 });
