@@ -1,14 +1,16 @@
 {
   "name": "memro-cli",
-  "version": "0.1.9",
+  "version": "0.1.13",
   "description": "Memro — verified memory infrastructure for AI agents",
   "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
   "homepage": "https://memro.co",
+  "funding": "https://buymeacoffee.com/memro.co",
   "repository": { "type": "git", "url": "https://github.com/memrohq/memro", "directory": "cli" },
   "type": "module",
   "bin": { "memro-cli": "bin/memro.js", "memro": "bin/memro.js" },
   "files": ["bin", "src", "LICENSE", "README.md"],
   "engines": { "node": ">=18" },
-  "scripts": { "test": "node --test" },
+  "scripts": { "test": "node --test --test-timeout=90000 --test-concurrency=8" },
+  "dependencies": { "ws": "^8.18.3" },
   "keywords": ["ai-agents", "agent-memory", "mcp", "llm"]
 }

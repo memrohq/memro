@@ -2,15 +2,19 @@ import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 
-import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
+import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
 import { run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
+import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
+import { rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
+import { sshCommand } from "./ssh.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -18,7 +22,8 @@ const ENVIRONMENTS = {
   local: "http://localhost:8081",
 };
 
-const CREDENTIALS = () => path.join(os.homedir(), ".memro", "credentials.json");
+const CREDENTIALS = () => path.join(memroHome(), ".memro", "credentials.json");
+const SSH_SESSION = () => path.join(memroHome(), ".memro", "ssh-session.json");
 
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
@@ -34,6 +39,11 @@ Usage
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli agents       Show your agents: what each is doing and the files it holds
+  npx memro-cli plan <paths...>
+                             Declare the directories or modules this worktree expects to change
+  npx memro-cli release <file>
+                             Free a file an agent left held (a closed or crashed
+                             window), by its name in \`agents\`, e.g. memro/README.md
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
                              reads it at its next prompt or when it stops
@@ -53,10 +63,16 @@ Usage
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
                              you answer with yes, no or an instruction
-                             (--here: in this checkout; -- <flags>: the agent's own)
+                             (--here: in this checkout; --listen: when done, stay
+                             idle and take the next memro send as a new turn;
+                             -- <flags>: the agent's own)
+  npx memro-cli ssh <workspace>
+                             Open a certificate-authenticated shell through the
+                             existing host tunnel; --config adds OpenSSH hosts
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
-                             a time, showing what landed before you
+                             a time, showing what landed before you; use --base
+                             <branch> for a stacked PR base
 
 Options
   --project                  Configure the current project instead of global tools
@@ -68,16 +84,14 @@ Options
   --yes, -y                  Don't ask: use every detected tool
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
-  --no-hooks                 Don't add the hooks that claim each file before it is
-                             edited, so two agents never edit one file (Claude Code,
-                             Codex, Cursor, Gemini CLI, OpenCode)
+  --no-hooks                 Skip agent reporting and file coordination hooks
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, passthrough: [] };
+  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
@@ -88,6 +102,8 @@ export function parseArgs(argv) {
       break;
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
+    } else if (a === "--listen" && opts.command === "run") {
+      opts.listen = true;
     } else if (a === "--client" || a === "--clients") {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {
@@ -114,6 +130,9 @@ export function parseArgs(argv) {
     } else if (a === "--key") {
       opts.key = argv[++i];
       if (!opts.key || opts.key.startsWith("-")) throw new Error("--key requires an API key (memro_sk_...)");
+    } else if (a === "--base") {
+      opts.base = argv[++i];
+      if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
     } else if (a === "--staging") {
       opts.api = ENVIRONMENTS.staging;
     } else if (a === "--local") {
@@ -121,11 +140,15 @@ export function parseArgs(argv) {
     } else if (a === "--api") {
       opts.api = argv[++i];
       if (!opts.api || opts.api.startsWith("-")) throw new Error("--api needs a URL, e.g. --api https://memro.example.com");
+    } else if (a === "--config" && opts.command === "ssh") {
+      opts.sshConfig = true;
+    } else if (a === "--proxy" && opts.command === "ssh") {
+      opts.sshProxy = true;
     } else if (a === "--help" || a === "-h") {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (["send", "rules", "local", "run"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -232,6 +255,37 @@ function loadCredentials() {
   try { return JSON.parse(fs.readFileSync(CREDENTIALS(), "utf8")); } catch { return null; }
 }
 
+export async function workspaceSSHSession(opts, { file = SSH_SESSION(), requestFn = request, prompt = promptText, environment = process.env } = {}) {
+  let saved = null;
+  try { saved = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* sign in below */ }
+  let token = environment.MEMRO_SESSION_TOKEN || (saved?.api_url === opts.api ? saved.token : null);
+  if (token) {
+    const who = await requestFn(opts.api, "/auth/whoami", { key: token });
+    if (who.ok && who.data?.auth === "session") return token;
+    if (environment.MEMRO_SESSION_TOKEN) throw new Error("MEMRO_SESSION_TOKEN is not a valid Memro session");
+    token = null;
+  }
+
+  ui.info("Sign in to Memro for workspace SSH");
+  ui.line(ui.c.dim("This uses your normal Memro account session; an API key cannot open an SSH tunnel."));
+  const email = (await prompt(`${ui.bar()}  Memro email: `)).trim();
+  if (!email) throw new Error("Email is required to sign in for workspace SSH");
+  const started = await requestFn(opts.api, "/auth/login", { method: "POST", json: { email } });
+  if (!started.ok) throw new Error(`Couldn't send a sign-in code: ${started.data?.message || started.status}`);
+  const code = (await prompt(`${ui.bar()}  Email code: `)).trim();
+  if (!code) throw new Error("A sign-in code is required");
+  const verified = await requestFn(opts.api, "/auth/verify", { method: "POST", json: { email, code } });
+  if (!verified.ok || typeof verified.data?.token !== "string") {
+    throw new Error(`Memro sign-in failed: ${verified.data?.message || verified.status}`);
+  }
+  const who = await requestFn(opts.api, "/auth/whoami", { key: verified.data.token });
+  if (!who.ok || who.data?.auth !== "session") throw new Error("Memro did not return a valid dashboard session");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify({ api_url: opts.api, token: verified.data.token }, null, 2) + "\n", { mode: 0o600 });
+  if (process.platform !== "win32") fs.chmodSync(file, 0o600);
+  return verified.data.token;
+}
+
 export function isGitTracked(dir = process.cwd()) {
   try {
     return fs.existsSync(path.join(dir, ".git")) ||
@@ -252,7 +306,7 @@ export function isHomeOrRoot(dir) {
     return process.platform === "win32" ? r.toLowerCase() : r;
   };
   const d = real(dir);
-  return d === real(os.homedir()) || d === real(path.parse(d).root);
+  return d === real(memroHome()) || d === real(path.parse(d).root);
 }
 
 export function resolveProjectRoot(startDir = process.cwd()) {
@@ -271,7 +325,7 @@ export function resolveProjectRoot(startDir = process.cwd()) {
 
   // Walk up checking for project boundary markers
   let curr = path.resolve(startDir);
-  const homeDir = path.resolve(os.homedir());
+  const homeDir = path.resolve(memroHome());
   while (true) {
     // Stop if we reach user's home directory: home folder is never a project root
     if (curr === homeDir) break;
@@ -408,6 +462,12 @@ async function init(opts) {
   );
 }
 
+function enableLocalCoordination() {
+  const settings = readLocal();
+  fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
+}
+
 async function connect(opts) {
   ui.intro("Memro connect", host(opts.api));
   ui.gap();
@@ -508,7 +568,9 @@ async function connect(opts) {
       saveCredentials(creds);
     }
   }
+  enableLocalCoordination();
   ui.gap();
+  ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
   if (targets.length === 0) {
     ui.warn("No supported tools found for this setup.");
@@ -532,16 +594,24 @@ async function connect(opts) {
       let note = envKey ? `reads $${KEY_ENV}` : "";
       if (!envKey && gitTracked && ensureGitIgnored(configFile, cwd).added) note = "added to .gitignore (holds your key)";
       ui.ok(c.name.padEnd(width), `${formatPath(configFile, scope, cwd)}${note ? "  " + note : ""}`);
+      if (c.id === "claude-code") {
+        try {
+          if (allowMemoryTools({ scope, cwd }).length) ui.line(ui.c.dim(`${"".padEnd(width + 3)}remember and recall run without a permission prompt (permissions.allow)`));
+        } catch (err) {
+          ui.line(ui.c.dim(`${"".padEnd(width + 3)}couldn't pre-approve remember and recall: ${err.message}`));
+        }
+      }
       if (c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
-        if (opts.key && !envKey) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no edit hooks: they can't read a --key; add --env-key`));
-        else {
+        if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
+          ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
+        } else {
           const file = installHooks({ scope, cwd, tool: c.id });
-          // Codex skips a new hook until the user trusts it.
-          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  claims each file before editing${c.id === "codex" ? " · trust it once in Codex: /hooks" : ""}`);
+          const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
+          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  agent reporting${trust}`);
         }
       }
       if (opts.instructions && c.rules) {
@@ -633,8 +703,29 @@ async function agents(opts) {
   if (!bySession.size) return console.log("No agents are active right now.");
   const width = Math.max(...[...bySession.keys()].map((s) => s.length)) + 2;
   for (const [session, { status: st, files }] of bySession) {
+    if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
     console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
+  }
+  if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
+    console.log(ui.c.dim("\nA file held by a window that's gone stays held until its claim expires; free it with `npx memro-cli release <file>`."));
+  }
+}
+
+/** Free a file whatever session holds it. For the person: an agent told a file
+ * is taken is told to ask, never to run this. */
+async function release(opts) {
+  const [file] = opts.args;
+  if (!file || file.startsWith("agents/")) throw new Error("Usage: npx memro-cli release <file>  (a file name from `npx memro-cli agents`, e.g. memro/README.md)");
+  const { api, key } = account(opts);
+  const res = await request(api, "/coordination/active", { key });
+  if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
+  const held = (res.data?.claims || []).filter((c) => c.resource === file);
+  if (!held.length) return console.log(`Nobody holds ${file}.`);
+  for (const c of held) {
+    const r = await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: c.lease_id, status: "abandoned" } });
+    if (!r.ok) throw new Error(`Couldn't release ${file} from ${c.session_id}: ${r.data?.message || r.status}`);
+    console.log(`Released ${file} (held by ${c.session_id}).`);
   }
 }
 
@@ -649,8 +740,61 @@ async function send(opts) {
     json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-  if (await wakeInHerdr(api, key, to)) return console.log(`Sent to ${to}, and woke it in its herdr pane.`);
+  const herdr = await wakeInHerdrResult(api, key, to);
+  if (herdr.woke) return console.log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
+  const app = await wakeInApp(api, key, to);
+  if (app) return console.log(`Sent to ${to}, and woke it in its ${app}.`);
+  if (herdr.reason) return console.log(`Sent to ${to}. Inbox only: ${herdr.reason}. It reads the message at its next prompt or when it stops (within 2 hours).`);
   console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
+}
+
+async function plan(opts) {
+  const cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+  const paths = normalizePlanPaths(opts.args, cwd);
+  if (!paths.length) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
+  const branch = execFileSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, encoding: "utf8" }).trim();
+  if (!branch) throw new Error("`memro plan` needs a named branch; create or switch to a branch, then retry.");
+  const checkout = `${cwd.replace(/\\/g, "/")}@${os.hostname()}`;
+  const repoID = repoIdentity(cwd);
+  const planRepo = planRepoKey(repoID, cwd);
+  const identity = planLeaseIdentity(planRepo, branch, checkout);
+  const { api, key } = account(opts);
+  const payload = { resource: identity.resource, repo_id: repoID, session_id: identity.session,
+    intent: encodePlan({ paths, branch, checkout }), ttl_seconds: 7200 };
+  const local = readLocal();
+  let res;
+  if (local.enabled && local.port && local.token) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${local.port}/coordination/claim`, {
+        method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(1000),
+      });
+      if (response.ok) res = { ok: true, data: await response.json() };
+    } catch { /* fall back to cloud */ }
+  }
+  if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload });
+  if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);
+  console.log(`Plan shared for ${branch}: ${paths.join(", ")}`);
+  let active = null;
+  const coordinator = readLocal();
+  if (coordinator.enabled && coordinator.port && coordinator.token) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
+        headers: { Authorization: `Bearer ${coordinator.token}`, "X-Session-Id": identity.session },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (response.ok) active = await response.json();
+    } catch { /* fall back to the cloud's last synchronized view */ }
+  }
+  if (!active) {
+    const response = await request(api, "/coordination/active", { key });
+    if (response.ok) active = response.data;
+  }
+  const overlaps = planOverlaps({ paths, claims: active?.claims || [], session: identity.session, repo: repoOf(cwd), repoID: planRepo });
+  for (const row of overlaps) {
+    const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
+    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate via memro send.`);
+  }
 }
 
 /** List, edit or delete the repo's rules in .memro/rules.md, the ones every
@@ -718,6 +862,18 @@ async function land(opts) {
   if (git("status", "--porcelain")) throw new Error("Commit your changes first (git add <files> && git commit -m \"...\"), then run `land` again.");
   const branch = git("rev-parse", "--abbrev-ref", "HEAD");
   const target = git("-C", mainDir, "rev-parse", "--abbrev-ref", "HEAD");
+  let configuredBase = "";
+  try { configuredBase = git("config", "--get", `branch.${branch}.memro.base`); } catch { /* ordinary unstacked branch */ }
+  const stackedBase = configuredBase || opts.base;
+  if (!configuredBase && opts.base) git("config", `branch.${branch}.memro.base`, opts.base);
+  if (stackedBase && stackedBase !== target) {
+    let isLanded = false;
+    try { git("merge-base", "--is-ancestor", stackedBase, target); isLanded = true; } catch { /* stacked parent is not on the landing target yet */ }
+    if (!isLanded) {
+      process.exitCode = 2;
+      return console.log(`This branch is stacked on ${stackedBase}, which has not landed on ${target} yet. Land ${stackedBase} first, then rerun memro land.`);
+    }
+  }
   const resource = `land/${repoOf(mainDir)}`; // every worktree names it alike, origin or not
   const session = opts.from || `land:${branch}`;
 
@@ -752,29 +908,144 @@ async function land(opts) {
     return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
       "run the tests, then run `land` again.");
   }
+  const changedFiles = rangesBetween(mainDir, target, branch);
   git("-C", mainDir, "merge", "--ff-only", branch);
+  if (changedFiles.length) {
+    try {
+      let active = null;
+      const coordinator = readLocal();
+      if (coordinator.enabled && coordinator.port && coordinator.token) {
+        try {
+          const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
+            headers: { Authorization: `Bearer ${coordinator.token}` }, signal: AbortSignal.timeout(1000),
+          });
+          if (response.ok) active = { data: await response.json() };
+        } catch { /* use the last server sync */ }
+      }
+      if (!active) active = await request(api, "/coordination/active", { key });
+      const ownRepo = repoIdentity(mainDir);
+      for (const peer of active.data?.claims || []) {
+        if (!String(peer.resource || "").startsWith("agents/") || peer.session_id === session
+            || (peer.repo_id && ownRepo && peer.repo_id !== ownRepo)) continue;
+        const peerStatus = peer.status && typeof peer.status === "object" ? peer.status : {};
+        const overlap = rangeOverlaps(changedFiles, peerStatus.changed_files || []);
+        if (!overlap.length) continue;
+        const files = overlap.map((file) => `${file.path}:${file.lines.join(",")}`).join(", ");
+        await request(api, "/coordination/intent", { method: "POST", key, json: {
+          resource: `inbox/${peer.session_id}`,
+          intent: `Memro: ${branch} landed on ${target} with changes in ${files}. Rebase your branch onto ${target} and rerun your tests before continuing.`,
+          session_id: session, ttl_seconds: 7200,
+        } });
+      }
+    } catch { /* landing completed; peer notices can retry on their next conflict scan */ }
+  }
   const summary = `${session} landed ${branch}: ${git("log", "-1", "--format=%s")}`;
   await request(api, "/coordination/handoff", { method: "POST", key, json: { resource, session_id: session, summary } });
   console.log(`Landed ${branch} on ${target}.`);
 }
 
 /** An idle agent runs no hooks, so it would only see the message at its next
- * prompt. If it sits in a herdr pane on this machine, prompt it there; its
- * prompt hook then shows it the message. */
-export async function wakeInHerdr(api, key, to, run = execFileSync) {
+ * prompt. If it sits in a herdr pane, prompt it there; its prompt hook then
+ * shows it the message. A pane on another machine is reached through herdr's
+ * saved SSH machines (`herdr machine add`), found by the agent's own session
+ * id, since pane ids repeat from machine to machine. */
+export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath) {
+  return (await wakeInHerdrResult(api, key, to, run, has)).woke;
+}
+
+export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
   const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m || m[3] !== os.hostname() || !status.reason.startsWith("idle") || !onPath("herdr")) return false;
-  try {
-    run("herdr", ["--session", m[1], "agent", "prompt", m[2],
-      "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop."],
-      { stdio: "ignore", timeout: 15_000 });
+  if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
+  if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
+  const workspace = status.status?.workspace;
+  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== m[2]) {
+    return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
+  }
+  if (!has("herdr")) return { woke: false, reason: "the Herdr CLI is not installed here" };
+  const sessionPrefix = (to.split(":")[1] || "").toLowerCase();
+  if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
+  const promptVerified = (where) => {
+    const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
+    const matches = (result?.agents || []).filter((a) => {
+      const id = String(a.agent_session?.value || "").toLowerCase();
+      return id === sessionPrefix || id.startsWith(`${sessionPrefix}-`);
+    });
+    if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
+    run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
     return true;
+  };
+  try {
+    if (m[3] === os.hostname()) {
+      return promptVerified(["--session", m[1]])
+        ? { woke: true, reason: "" }
+        : { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    }
+    const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
+    for (const machine of machines.filter((x) => x.enabled !== false)) {
+      const where = ["--machine", machine.id || machine.label];
+      try {
+        if (promptVerified(where)) return { woke: true, reason: "" };
+      } catch { /* that machine is offline or has an older herdr: try the next */ }
+    }
+    return { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
   } catch {
-    return false; // the pane closed or the agent is blocked: the message still waits in its inbox
+    return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
   }
 }
+
+/** The same for an idle agent in a T3 Code thread or an Orca terminal on this machine:
+ * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
+const APPS = {
+  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
+  orca: { where: "Orca terminal", bin: (has) => orcaCli(has), args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
+};
+export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
+  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
+  const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+  const workspace = status?.status?.workspace;
+  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason.startsWith("idle")) return "";
+  const app = APPS[workspace.kind];
+  const bin = app.bin(has);
+  if (!bin) return "";
+  try {
+    const args = app.args(workspace.id);
+    if (process.platform === "win32" && app === APPS.orca && /\.cmd$/i.test(bin)) {
+      if (!/^[\w.:-]+$/.test(workspace.id)) return "";
+      const command = `"${bin}" ${args.map(cmdQuote).join(" ")}`;
+      run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+    } else {
+      run(bin, args, { stdio: "ignore", timeout: 30_000 });
+    }
+    return app.where;
+  } catch {
+    return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
+  }
+}
+const t3Installed = () => {
+  const dir = path.join(memroHome(), ".t3", "runtime", "versions");
+  let versions = [];
+  try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
+  const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
+  return exe || "";
+};
+// Orca's CLI is `orca-ide` on Linux (plain `orca` there is the GNOME screen reader); the
+// macOS app carries it inside the bundle when it isn't linked onto PATH.
+// shortcut: Windows' orca.cmd needs a shell to run, so Orca agents there aren't woken yet.
+const orcaCli = (has) => {
+  if (process.platform === "win32") return has("orca.cmd") ? "orca.cmd" : has("orca.exe") ? "orca.exe" : "";
+  const name = process.platform === "linux" ? "orca-ide" : "orca";
+  if (has(name)) return name;
+  const bundled = "/Applications/Orca.app/Contents/Resources/bin/orca";
+  return process.platform === "darwin" && fs.existsSync(bundled) ? bundled : "";
+};
+const cmdQuote = (arg) => `"${String(arg).replaceAll('"', '""')}"`;
+const sameDir = (a = "", b = "") => {
+  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+};
+const WAKE = "You have a new Memro message available in your inbox. Keep working on your current task; only change direction if the user explicitly asks you to.";
 
 async function doctor(opts) {
   const root = resolveProjectRoot(process.cwd());
@@ -803,21 +1074,23 @@ async function doctor(opts) {
   for (const r of rows) {
     const name = r.client.name.padEnd(width);
     if (r.problem === "not connected") {
-      ui.fail(name, `installed, Memro not added · npx memro-cli connect --client ${r.client.id}`);
-      continue;
+      ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
+    } else {
+      const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
+      const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
+      (r.problem ? ui.fail : ui.ok)(name, detail);
+      for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
     }
-    const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
-    const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
-    (r.problem ? ui.fail : ui.ok)(name, detail);
-    for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
+    if (r.hookProblem) ui.fail("".padEnd(width), r.hookProblem);
+    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote}`));
     if (r.instructions === false) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no Memro note in its instructions: it uses Memro only when asked`));
   }
   ui.gap();
-  const broken = rows.filter((r) => r.problem && r.problem !== "not connected").length;
+  const broken = rows.filter((r) => r.hookProblem || (r.problem && r.problem !== "not connected")).length;
   process.exitCode = broken ? 1 : 0;
   ui.outro(
-    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "Everything checks out.",
-    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config.",
+    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "No errors found in configured integrations.",
+    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }
 
@@ -829,6 +1102,7 @@ async function disconnect(opts) {
     try {
       if (c.remove({ scope, cwd })) console.log(`  ✔ Removed from ${c.name} (${scope})`);
       if (HOOK_TARGETS[c.id] && removeHooks({ scope, cwd, tool: c.id })) console.log(`  ✔ Removed the ${c.name} edit hooks (${scope})`);
+      if (c.id === "claude-code" && removeMemoryTools({ scope, cwd })) console.log(`  ✔ Removed Memro's pre-approved tools from ${c.name} (${scope})`);
       if (c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile && uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter })) {
@@ -845,7 +1119,7 @@ async function disconnect(opts) {
   }
 }
 
-const tilde = (p) => (p.startsWith(os.homedir()) ? "~" + p.slice(os.homedir().length) : p);
+const tilde = (p) => (p.startsWith(memroHome()) ? "~" + p.slice(memroHome().length) : p);
 
 function formatPath(filePath, scope, cwd) {
   if (scope === "project") {
@@ -888,12 +1162,21 @@ async function local(opts) {
   }
   if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
   let running = false;
+  let syncMode = "batch";
   if (settings.port) {
     const res = await fetch(`http://127.0.0.1:${settings.port}/health`, { signal: AbortSignal.timeout(500) }).catch(() => null);
     running = !!res?.ok;
+    if (running && settings.token) {
+      const status = await fetch("http://127.0.0.1:" + settings.port + "/coordination/status", {
+        headers: { Authorization: "Bearer " + settings.token },
+        signal: AbortSignal.timeout(500),
+      }).catch(() => null);
+      if (status?.ok) syncMode = (await status.json()).mode || "batch";
+    }
   }
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
+  if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
@@ -907,9 +1190,12 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "agents": return agents(opts);
     case "send": return send(opts);
+    case "plan": return plan(opts);
+    case "release": return release(opts);
     case "rules": return rules(opts);
     case "land": return land(opts);
     case "local": return local(opts);
+    case "ssh": return sshCommand(opts, { api: opts.api, token: await workspaceSSHSession(opts) });
     case "run": return run(opts, { dim: ui.c.dim });
     case null:
     case "help": console.log(HELP); return;

@@ -7,20 +7,26 @@
 // shown here; claims, refusals, the git guard, status and handoffs work.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const HOOK = path.join(os.homedir(), ".memro", "hooks", "memro-hook.mjs");
+const HOOK = path.join(process.env.MEMRO_HOME || os.homedir(), ".memro", "hooks", "memro-hook.mjs");
+const NODE = "node"; // `memro connect` puts this machine's Node here
 
 /** Run the hook with a Claude Code-shaped event; its reply, or null on any failure. */
 function hook(event) {
   return new Promise((done) => {
     try {
-      const child = spawn("node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
       let out = "";
       const timer = setTimeout(() => child.kill(), 90_000);
       child.stdout.on("data", (d) => { out += d; });
-      child.on("error", () => done(null));
+      child.on("error", () => {
+        clearTimeout(timer);
+        done(null);
+      });
+      child.stdin.on("error", () => done(null));
       child.on("close", () => {
         clearTimeout(timer);
         try { done(JSON.parse(out || "null")); } catch { done(null); }
@@ -56,7 +62,10 @@ export const MemroPlugin = async ({ directory }) => ({
   event: async ({ event }) => {
     const sid = event.properties?.sessionID || event.properties?.info?.id;
     if (!sid) return;
-    // stop_hook_active: OpenCode can't be woken by a message, so don't read the inbox.
+    if (event.type === "session.created" && !event.properties?.info?.parentID) {
+      await hook({ hook_event_name: "SessionStart", session_id: sid, cwd: directory });
+    }
+    // OpenCode can't be woken by a message, so don't read the inbox.
     if (event.type === "session.idle") await hook({ hook_event_name: "Stop", session_id: sid, cwd: directory, stop_hook_active: true });
     if (event.type === "session.deleted") await hook({ hook_event_name: "SessionEnd", session_id: sid, cwd: directory });
   },

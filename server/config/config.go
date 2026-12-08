@@ -2,6 +2,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"os"
 	"strconv"
@@ -76,10 +78,23 @@ type Config struct {
 	// Graph flags (ADR 0023, off by default).
 	GraphWriteEdges bool
 	GraphRetrieval  bool
+	// MemoryUpdateDetection persists newer-to-older contradiction edges at write time.
+	MemoryUpdateDetection bool
 
 	// SearchAggregatePerSession (ADR 0022). When > 0, automatically caps search
 	// results per conversation for aggregate queries ("how many", "total"...) to this value.
 	SearchAggregatePerSession int
+	// SearchMaxPerSession is the default cap for results from one source session.
+	// Search requests may override it with max_per_session.
+	SearchMaxPerSession int
+	// SearchMMREnabled selects hybrid candidates for relevance and lexical novelty.
+	SearchMMREnabled bool
+	// SearchMinSimilarity is the calibrated abstention floor; 0 disables it.
+	SearchMinSimilarity float32
+	// Local ranking/decomposition experiments are opt-in and never call a hosted model.
+	SearchRerankEnabled bool
+	SearchRerankURL     string
+	SearchDecompose     bool
 
 	// DevLogOTP writes dashboard sign-in codes to the server log (and still
 	// emails them when SMTP is configured), so local development and staging
@@ -90,6 +105,10 @@ type Config struct {
 	// Set, phones signed in to the mobile app get a push when an agent waits
 	// for the user.
 	FCMServiceAccountJSON string
+
+	// WorkspaceRunPublicKey verifies short-lived, repo/task-scoped tokens signed
+	// by the Memro Cloud host control plane. Empty disables hosted run auth.
+	WorkspaceRunPublicKey string
 }
 
 func Load() Config {
@@ -101,7 +120,14 @@ func Load() Config {
 		MigrateOnStartup:          envBool("MIGRATE_ON_STARTUP", true),
 		GraphWriteEdges:           envBool("GRAPH_WRITE_EDGES", false),
 		GraphRetrieval:            envBool("GRAPH_RETRIEVAL", false),
+		MemoryUpdateDetection:     envBool("MEMORY_UPDATE_DETECTION", true),
 		SearchAggregatePerSession: envInt("SEARCH_AGGREGATE_PER_SESSION", 0),
+		SearchMaxPerSession:       envInt("SEARCH_MAX_PER_SESSION", 2),
+		SearchMMREnabled:          envBool("SEARCH_MMR_ENABLED", true),
+		SearchMinSimilarity:       envFloat32("SEARCH_MIN_SIMILARITY", 0),
+		SearchRerankEnabled:       envBool("SEARCH_RERANK_ENABLED", false),
+		SearchRerankURL:           strings.TrimSpace(os.Getenv("SEARCH_RERANK_URL")),
+		SearchDecompose:           envBool("SEARCH_QUERY_DECOMPOSITION", false),
 		RateLimitMax:              envInt("RATE_LIMIT_MAX", 200),
 		RateLimitWindow:           time.Duration(envInt("RATE_LIMIT_WINDOW_SECONDS", 60)) * time.Second,
 		TrustProxyHeaders:         envBool("TRUST_PROXY_HEADERS", false),
@@ -127,6 +153,7 @@ func Load() Config {
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
 		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
+		WorkspaceRunPublicKey:     strings.TrimSpace(os.Getenv("MEMRO_WORKSPACE_RUN_PUBLIC_KEY")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),
 		Connectors: ConnectorsConfig{
@@ -190,6 +217,12 @@ func Load() Config {
 func (c Config) Validate() error {
 	if c.MetricsToken != "" && len(c.MetricsToken) < 32 {
 		return errors.New("METRICS_TOKEN must be at least 32 characters")
+	}
+	if c.WorkspaceRunPublicKey != "" {
+		key, err := base64.RawURLEncoding.DecodeString(c.WorkspaceRunPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return errors.New("MEMRO_WORKSPACE_RUN_PUBLIC_KEY must be a base64url Ed25519 public key")
+		}
 	}
 	return nil
 }
@@ -332,6 +365,13 @@ func envInt(key string, def int) int {
 func envBool(key string, def bool) bool {
 	if v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(key))); err == nil {
 		return v
+	}
+	return def
+}
+
+func envFloat32(key string, def float32) float32 {
+	if value, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(key)), 32); err == nil && value >= 0 && value <= 1 {
+		return float32(value)
 	}
 	return def
 }

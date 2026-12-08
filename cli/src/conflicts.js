@@ -1,0 +1,957 @@
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
+import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
+import { memroHome } from "./home.js";
+
+const MAX_FILES = 100;
+const MAX_RANGES = 20;
+const PAIR_RESOURCE = "coordination/conflict-pair";
+const NOTIFY_EVERY_MS = 60 * 60 * 1000;
+const DETECT_BUDGET_MS = 1500;
+const CLOUD_TOOL_SCAN_DEBOUNCE_MS = 60_000;
+const CLOUD_SCAN_LOCK_STALE_MS = 30_000;
+const EDIT_TOOL_NAMES = new Set(["edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "replace", "patch", "strreplace"]);
+
+function run(cwd, args, options = {}) {
+  const { deadline, timeout = 10_000, ...execOptions } = options;
+  const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
+  if (remaining <= 0) throw Object.assign(new Error("conflict scan budget exhausted"), { code: "MEMRO_SCAN_BUDGET" });
+  try {
+    return execFileSync("git", args, {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      timeout: Math.max(1, remaining), ...execOptions,
+    }).trim();
+  } catch (error) {
+    error.gitOperation = args.slice(0, 3).join(" ");
+    throw error;
+  }
+}
+
+function debugFailure(operation, detail = "") {
+  try {
+    const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "log.jsonl");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n", { mode: 0o600 });
+  } catch { /* diagnostics must never block an edit */ }
+}
+
+function runAsync(cwd, args, { deadline, timeout = 10_000, ...options } = {}) {
+  const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
+  if (remaining <= 0) return Promise.reject(Object.assign(new Error("conflict scan budget exhausted"), { code: "MEMRO_SCAN_BUDGET" }));
+  return new Promise((resolve, reject) => {
+    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
+      if (error) {
+        error.gitOperation = args.slice(0, 3).join(" ");
+        reject(error);
+      } else resolve(String(stdout || "").trim());
+    });
+  });
+}
+
+export function gitTop(cwd, deadline) {
+  try { return run(cwd, ["rev-parse", "--show-toplevel"], { deadline }); } catch (error) { debugFailure("git-top", error.code || error.message); return ""; }
+}
+
+function gitCommon(cwd, deadline) {
+  try { return path.resolve(run(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { deadline })); } catch { return ""; }
+}
+
+export function branchAt(cwd, deadline) {
+  try { return run(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { deadline }); } catch { return ""; }
+}
+
+export function checkoutTag(cwd, host = os.hostname(), deadline) {
+  const top = gitTop(cwd, deadline);
+  return top ? `${top.replace(/\\/g, "/")}@${host}` : "";
+}
+
+const statusOf = (claim) => {
+  if (claim?.status && typeof claim.status === "object") return claim.status;
+  const text = claim?.reason || claim?.intent || "";
+  if (typeof text === "object") return text;
+  try { return JSON.parse(text); } catch { return {}; }
+};
+
+export function statusAgent(claim) {
+  const status = statusOf(claim);
+  const session = claim?.session_id || status.session_id || "";
+  const checkout = status.checkout || status.checkout_tag || status.worktree_tag || status.worktree || "";
+  const branch = status.branch || status.branch_name || "";
+  const repoID = status.repo_id || claim?.repo_id || "";
+  return {
+    session,
+    checkout: String(checkout),
+    branch: String(branch),
+    repo_id: String(repoID),
+    changed_files: sanitizeChangedFiles(status.changed_files),
+  };
+}
+
+const GIT_WRITE_SUBCOMMANDS = new Set(["add", "commit", "reset", "stash", "checkout", "restore", "rebase", "merge", "push"]);
+const SHELL_TOOL_NAMES = new Set(["bash", "shell", "exec_command", "local_shell", "powershell", "pwsh", "terminal", "shell_command", "run_in_terminal", "run_shell_command"]);
+const unquote = (word) => word.replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/, (_m, double, single) => double ?? single);
+
+export function shellCommand(input = {}) {
+  if (!SHELL_TOOL_NAMES.has(String(input.tool_name || "").toLowerCase())) return "";
+  const toolInput = input.tool_input || {};
+  const value = toolInput.command ?? toolInput.command_line ?? toolInput.commandLine ?? toolInput.script ?? toolInput.code;
+  if (Array.isArray(value)) return value.map((part) => String(part)).join(" ");
+  if (value && typeof value === "object") return String(value.command || value.script || "");
+  return String(value || "");
+}
+
+/** Locate the worktrees targeted by git write commands in a shell command. */
+export function gitWriteTargets(command = "", cwd = process.cwd()) {
+  const out = [];
+  let dir = cwd;
+  for (const segment of String(command).split(/&&|\|\||[;|\n]/)) {
+    const words = (segment.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || []).map(unquote);
+    if (!words.length) continue;
+    const first = path.basename(words[0]).replace(/\.exe$/i, "").toLowerCase();
+    if (first === "cd") {
+      const target = words[1] || "";
+      if (target && target !== "-" && !/[$`~*?]/.test(target)) dir = path.resolve(dir, target);
+      continue;
+    }
+    if (first !== "git") continue;
+    let targetDir = dir;
+    let index = 1;
+    while (index < words.length && words[index].startsWith("-")) {
+      const flag = words[index++];
+      if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(flag)) {
+        const value = words[index++];
+        if (flag === "-C" && value) targetDir = path.resolve(dir, value);
+      }
+    }
+    const operation = (words[index] || "").toLowerCase();
+    if (!GIT_WRITE_SUBCOMMANDS.has(operation)) continue;
+    const args = words.slice(index + 1);
+    if ((operation === "stash" && ["list", "show"].includes(args[0]))
+        || (operation === "push" && args.includes("--dry-run"))
+        || (operation === "add" && args.includes("--dry-run"))) continue;
+    out.push({ operation, cwd: targetDir, command: segment.trim() });
+  }
+  return out;
+}
+
+// Git reports real paths (macOS /var is /private/var), so resolve symlinks before comparing.
+const realDir = (dir) => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
+const canonicalCheckout = (value = "") => {
+  const text = String(value);
+  const at = text.lastIndexOf("@");
+  const dir = at > 0 ? text.slice(0, at) : text;
+  return (realDir(dir) + (at > 0 ? text.slice(at) : "")).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "").toLowerCase();
+};
+
+/** Return the live owner of any worktree a git write would mutate. */
+export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
+  if (approved) return null;
+  for (const target of gitWriteTargets(command, cwd)) {
+    const root = gitTop(target.cwd);
+    if (!root) continue;
+    const here = canonicalCheckout(checkoutTag(root));
+    for (const claim of claims) {
+      if (!String(claim.resource || "").startsWith("agents/")) continue;
+      const agent = statusAgent(claim);
+      if (!agent.session || agent.session === sessionId || !agent.checkout) continue;
+      if (canonicalCheckout(agent.checkout) === here) {
+        return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
+      }
+    }
+  }
+  return null;
+}
+
+export function sanitizeChangedFiles(files) {
+  if (!Array.isArray(files)) return [];
+  return files.slice(0, MAX_FILES).flatMap((file) => {
+    if (!file || typeof file.path !== "string" || !Array.isArray(file.lines)) return [];
+    const lines = file.lines.slice(0, MAX_RANGES).filter((line) => typeof line === "string" && /^\d+-\d+$/.test(line));
+    return lines.length ? [{ path: file.path.replace(/\\/g, "/"), lines }] : [];
+  });
+}
+
+function parseRange(start, count) {
+  const first = Number(start);
+  const size = Number(count);
+  return { start: first, end: size ? first + size - 1 : first };
+}
+
+/** Parse only file paths, changed line ranges and diff function headers. */
+export function parseDiffRanges(diff) {
+  const files = new Map();
+  let current = "";
+  for (const line of String(diff).split(/\r?\n/)) {
+    const file = line.match(/^diff --git a\/(.+) b\/(.+)$/);
+    if (file) {
+      current = file[2].replace(/\\/g, "/");
+      if (!files.has(current)) files.set(current, []);
+      continue;
+    }
+    if (!current) continue;
+    const hunk = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s+(.*))?$/);
+    if (!hunk) continue;
+    const { start, end } = parseRange(hunk[2], hunk[3] ?? 1);
+    const range = `${start}-${end}`;
+    const fn = functionFromContext(hunk[4] || "");
+    files.get(current).push({ lines: range, ...(fn && { function: fn }) });
+  }
+  return [...files].filter(([, ranges]) => ranges.length).map(([path, ranges]) => ({
+    path,
+    lines: [...new Set(ranges.map((r) => r.lines))].slice(0, MAX_RANGES),
+    functions: [...new Set(ranges.map((r) => r.function).filter(Boolean))].slice(0, MAX_RANGES),
+  })).slice(0, MAX_FILES);
+}
+
+function functionFromContext(context) {
+  const text = String(context).trim();
+  const patterns = [
+    /\bfunction\s+([\w$]+)/,
+    /\b(?:const|let|var)\s+([\w$]+)\s*=/,
+    /\bfunc\s+(?:\([^)]*\)\s*)?([\w$]+)/,
+    /\bdef\s+([\w$]+)/,
+    /\b([\w$]+)\s*\([^)]*\)\s*(?:\{|=>)/,
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match) return match[1];
+  }
+  return "";
+}
+
+const decodeRange = (line) => {
+  const match = String(line).match(/^(\d+)-(\d+)$/);
+  return match ? { start: Number(match[1]), end: Number(match[2]) } : null;
+};
+
+export function rangesOverlap(a, b) {
+  const left = decodeRange(a);
+  const right = decodeRange(b);
+  return Boolean(left && right && left.start <= right.end && right.start <= left.end);
+}
+
+/** Cross-machine prediction. Inputs contain paths and line numbers, never source. */
+export function rangeOverlaps(first = [], second = []) {
+  const right = new Map(second.map((entry) => [entry.path.replace(/\\/g, "/"), entry.lines || []]));
+  const files = [];
+  for (const left of first) {
+    const path = left.path.replace(/\\/g, "/");
+    const other = right.get(path) || [];
+    const lines = [...new Set((left.lines || []).flatMap((a) => other.filter((b) => rangesOverlap(a, b))))];
+    if (lines.length) files.push({ path, lines: lines.slice(0, MAX_RANGES) });
+  }
+  return files.slice(0, MAX_FILES);
+}
+
+function snapshotFromIndex(cwd, deadline) {
+  const head = run(cwd, ["rev-parse", "HEAD"], { deadline });
+  const index = path.join(os.tmpdir(), `memro-conflict-index-${process.pid}-${crypto.randomUUID()}`);
+  const env = { ...process.env, GIT_INDEX_FILE: index };
+  try {
+    run(cwd, ["read-tree", head], { env, deadline });
+    run(cwd, ["add", "-A", "--", "."], { env, deadline });
+    const tree = run(cwd, ["write-tree"], { env, deadline });
+    const ref = run(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
+    return { ref, owned: true };
+  } finally {
+    fs.rmSync(index, { force: true });
+    fs.rmSync(`${index}.lock`, { force: true });
+  }
+}
+
+async function snapshotWorktree(cwd, deadline) {
+  const untracked = await runAsync(cwd, ["ls-files", "--others", "--exclude-standard"], { deadline });
+  if (!untracked) {
+    try {
+      const ref = await runAsync(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "stash", "create", "Memro conflict snapshot"],
+        { deadline });
+      if (ref) return { ref, owned: true };
+      return { ref: await runAsync(cwd, ["rev-parse", "HEAD"], { deadline }), owned: false };
+    } catch (error) {
+      if (error.code === "MEMRO_SCAN_BUDGET" || Date.now() >= deadline) throw error;
+      // A slow stash snapshot can fall back to the explicit temporary-index path.
+    }
+  }
+  return snapshotFromIndex(cwd, deadline);
+}
+
+function conflictFiles(cwd, left, right, deadline) {
+  const remaining = deadline === undefined ? 20_000 : deadline - Date.now();
+  if (remaining <= 0) return { ok: false, files: [], timedOut: true };
+  const result = spawnSync("git", ["merge-tree", "--write-tree", "--messages", left, right], {
+    cwd, encoding: "utf8", timeout: Math.min(20_000, remaining), windowsHide: true,
+  });
+  if (result.error || result.status === null) {
+    const timedOut = result.error?.code === "ETIMEDOUT" || deadline !== undefined && Date.now() >= deadline;
+    if (!timedOut) debugFailure("merge-tree", result.error?.code || result.error?.message || "timeout");
+    return { ok: false, files: [], timedOut };
+  }
+  const output = `${result.stdout || ""}\n${result.stderr || ""}`;
+  const files = [...output.matchAll(/^CONFLICT \([^)]*\): Merge conflict in (.+)$/gm)].map((m) => m[1].replace(/\\/g, "/"));
+  if (result.status !== 0 && result.status !== 1 && !files.length) debugFailure("merge-tree", `exit ${result.status}`);
+  return { ok: result.status === 0, files: [...new Set(files)] };
+}
+
+function isAncestor(cwd, ancestor, descendant, deadline) {
+  const remaining = deadline === undefined ? 10_000 : deadline - Date.now();
+  if (remaining <= 0) return false;
+  const result = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+    cwd, encoding: "utf8", timeout: Math.min(10_000, remaining), windowsHide: true,
+  });
+  if (result.error || result.status === null) return false;
+  return result.status === 0;
+}
+
+function diffRanges(cwd, base, head, deadline) {
+  try {
+    return parseDiffRanges(run(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, head, "--"], { deadline }));
+  } catch { return []; }
+}
+
+/** Changed paths for a committed branch, in the same content-free range shape as status v1. */
+export function rangesBetween(cwd, base, head) {
+  const common = mergeBase(cwd, base, head) || base;
+  return diffRanges(cwd, common, head).map(({ path, lines }) => ({ path: `${repoName(cwd)}/${path}`, lines }));
+}
+
+function diffFunctions(cwd, base, head, deadline) {
+  try {
+    return parseDiffRanges(run(cwd, ["diff", "--no-ext-diff", "--no-color", "--function-context", "--unified=0", base, head, "--"], { deadline }))
+      .map(({ path, functions }) => ({ path, functions }));
+  } catch { return []; }
+}
+
+function functionsAtRanges(cwd, refs, files, deadline) {
+  const names = new Map();
+  for (const file of files) {
+    const found = [];
+    for (const ref of refs) {
+      let source = "";
+      try { source = run(cwd, ["show", `${ref}:${file.path}`], { deadline }); } catch { continue; }
+      const lines = source.split(/\r?\n/);
+      for (const range of file.lines || []) {
+        const start = Number(String(range).split("-")[0]) || 1;
+        for (let index = Math.min(start - 1, lines.length - 1); index >= Math.max(0, start - 30); index--) {
+          const context = lines[index].trim();
+          const match = context.match(/\bfunc\s+(?:\([^)]*\)\s*)?([\w$]+)/)
+            || context.match(/\b(?:function|def)\s+([\w$]+)/)
+            || context.match(/\b(?:const|let|var)\s+([\w$]+)\s*=/);
+          if (match) { found.push(match[1]); break; }
+        }
+      }
+    }
+    names.set(file.path, [...new Set(found)].slice(0, MAX_RANGES));
+  }
+  return names;
+}
+
+function mergeBase(cwd, left, right, deadline) {
+  try { return run(cwd, ["merge-base", left, right], { deadline }); } catch { return ""; }
+}
+
+function formatPaths(files, repo = "") {
+  return files.map((file) => ({
+    ...file,
+    path: repo ? `${repo}/${file.path}`.replace(/\\/g, "/") : file.path,
+  }));
+}
+
+function overlapRangesFromDiffs(cwd, left, right, conflicts, deadline) {
+  const base = mergeBase(cwd, left, right, deadline);
+  if (!base) return [];
+  const a = diffRanges(cwd, base, left, deadline);
+  const b = diffRanges(cwd, base, right, deadline);
+  const wanted = new Set(conflicts);
+  const rangeFiles = rangeOverlaps(a.filter((x) => wanted.has(x.path)), b.filter((x) => wanted.has(x.path)));
+  const overlaps = rangeFiles.map((file) => ({
+    ...file,
+    functions: [...new Set([...a, ...b].filter((item) => item.path === file.path).flatMap((item) => item.functions || []))],
+  }));
+  return overlaps.length ? overlaps : conflicts.map((path) => {
+    const both = [...a, ...b].filter((x) => x.path === path).flatMap((x) => x.lines);
+    return { path, lines: both.slice(0, MAX_RANGES) };
+  });
+}
+
+async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
+  let base = "";
+  try { base = await runAsync(cwd, ["merge-base", left, right], { deadline }); } catch { return []; }
+  if (!base) return [];
+  const [leftDiff, rightDiff] = await Promise.all([
+    runAsync(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, left, "--"], { deadline }),
+    runAsync(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, right, "--"], { deadline }),
+  ]);
+  const a = parseDiffRanges(leftDiff);
+  const b = parseDiffRanges(rightDiff);
+  const wanted = new Set(conflicts);
+  const rangeFiles = rangeOverlaps(a.filter((x) => wanted.has(x.path)), b.filter((x) => wanted.has(x.path)));
+  const overlaps = rangeFiles.map((file) => ({
+    ...file,
+    functions: [...new Set([...a, ...b].filter((item) => item.path === file.path).flatMap((item) => item.functions || []))],
+  }));
+  return overlaps.length ? overlaps : conflicts.map((file) => ({
+    path: file,
+    lines: [...a, ...b].filter((item) => item.path === file).flatMap((item) => item.lines).slice(0, MAX_RANGES),
+  }));
+}
+
+function localCheckout(agent, cwd, deadline) {
+  if (!agent.checkout) return "";
+  const value = agent.checkout.replace(/\\/g, "/");
+  const at = value.lastIndexOf("@");
+  if (at < 0 || value.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) return "";
+  const dir = value.slice(0, at);
+  if (canonicalCheckout(dir) === canonicalCheckout(cwd)) return cwd;
+  // The server repo id is already compared against the caller's claim. Trust
+  // the same-machine checkout path and avoid two extra Git startups per pair.
+  if (agent.repo_id && fs.existsSync(dir)) return dir;
+  const root = gitTop(dir, deadline);
+  if (!root) return "";
+  if (agent.repo_id) return root; // repo identity was compared before pair prediction.
+  const common = gitCommon(dir, deadline);
+  return common && common === gitCommon(cwd, deadline) ? root : "";
+}
+
+function branchFor(agent, cwd, deadline) {
+  return agent.branch || (localCheckout(agent, cwd, deadline) ? branchAt(localCheckout(agent, cwd, deadline), deadline) : "");
+}
+
+function targetWorktree(cwd, deadline) {
+  try {
+    const rows = run(cwd, ["worktree", "list", "--porcelain"], { deadline }).split(/\r?\n\r?\n/);
+    for (const row of rows) {
+      const dir = row.match(/^worktree (.+)$/m)?.[1];
+      const branch = row.match(/^branch refs\/heads\/(.+)$/m)?.[1];
+      if (dir && branch && gitCommon(dir, deadline) === gitCommon(cwd, deadline)) return { checkout: checkoutTag(dir, os.hostname(), deadline), branch, dir };
+    }
+  } catch { /* no usable main worktree */ }
+  return { checkout: "", branch: "", dir: "" };
+}
+
+function pairFileStatus(repo, files) {
+  return formatPaths(files, repo);
+}
+
+function makeConflict({ withSession, branch, checkout, files, now, session = "" }) {
+  const normalizedFiles = files.flatMap((file) => file.lines.map((lines) => ({ path: file.path, lines })));
+  const previous = session ? readState(session).conflicts?.find((item) => item.with === withSession
+    && JSON.stringify(item.files || []) === JSON.stringify(normalizedFiles)) : null;
+  return {
+    with: withSession,
+    with_branch: branch || "unknown",
+    with_checkout: checkout || "",
+    files: normalizedFiles,
+    since: previous?.since || new Date(now).toISOString(),
+  };
+}
+
+function conflictMessage({ other, branch, files, target = "" }) {
+  const details = files.map((file) => `${file.path}:${file.lines.join(",")}${file.functions?.length ? ` (${file.functions.join(", ")})` : ""}`).join(", ");
+  if (target) return `Memro predicts a real merge conflict with ${target} in ${details}. Work on another task or coordinate with the other agent; after that branch lands, rebase onto it and rerun your tests.`;
+  return `Memro predicts a real merge conflict with ${other}${branch ? ` (${branch})` : ""} in ${details}. Work on another task first or coordinate with memro send ${other}; after their branch lands, rebase onto it and rerun your tests.`;
+}
+
+/** Compare two worktrees with merge-tree, then describe only conflict ranges. */
+export async function predictLocalPair({ cwd, first, second, repo = "", deadline, root: knownRoot, firstRoot: knownFirst, secondRoot: knownSecond }) {
+  const root = knownRoot || gitTop(cwd, deadline);
+  const firstRoot = knownFirst || localCheckout(first, cwd, deadline);
+  const secondRoot = knownSecond || localCheckout(second, cwd, deadline);
+  if (!root || !firstRoot || !secondRoot) return null;
+  const [a, b] = await Promise.all([snapshotWorktree(firstRoot, deadline), snapshotWorktree(secondRoot, deadline)]);
+  try {
+    const merge = conflictFiles(root, a.ref, b.ref, deadline);
+    if (!merge.ok && !merge.files.length) return null;
+    if (!merge.files.length) return [];
+    const files = pairFileStatus(repo, await overlapRangesFromDiffsAsync(root, a.ref, b.ref, merge.files, deadline));
+    return files;
+  } finally {
+    if (a.owned) try { run(root, ["update-ref", "-d", `refs/memro/conflicts/${a.ref}`]); } catch { /* snapshots are unreachable objects and will be pruned */ }
+    if (b.owned) try { run(root, ["update-ref", "-d", `refs/memro/conflicts/${b.ref}`]); } catch { /* snapshots are unreachable objects and will be pruned */ }
+  }
+}
+
+function repoName(cwd, deadline) {
+  try {
+    let gitDir = path.join(cwd, ".git");
+    if (fs.statSync(gitDir).isFile()) {
+      const pointer = fs.readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1];
+      if (pointer) {
+        gitDir = path.resolve(cwd, pointer);
+        const common = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+        if (common) gitDir = path.resolve(gitDir, common);
+      }
+    }
+    const config = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+    const origin = config.match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim();
+    if (origin) return origin.replace(/\.git$/, "").split(/[/:]/).filter(Boolean).at(-1) || path.basename(cwd);
+  } catch { /* use Git's config reader for uncommon layouts */ }
+  try {
+    const remote = run(cwd, ["remote", "get-url", "origin"], { deadline });
+    return remote.replace(/\.git$/, "").split(/[/:]/).filter(Boolean).at(-1) || path.basename(gitTop(cwd, deadline));
+  } catch { return path.basename(gitTop(cwd, deadline)); }
+}
+
+function findStatusClaim(claims, session) {
+  return claims.find((c) => c.session_id === session && String(c.resource || "").startsWith("agents/"));
+}
+
+function fileRangesForAgent(agent) {
+  // Cross-machine ranges are published in status v1. Re-running the status
+  // helper here can spawn many Git processes outside the scan's time budget.
+  return agent.changed_files || [];
+}
+
+/**
+ * Run a conflict scan for one session. Same-machine branches use git merge-tree;
+ * remote agents use only their content-free changed_files ranges.
+ */
+export async function detectConflicts({
+  cwd,
+  sessionId,
+  claims = [],
+  setConflicts,
+  notify = async () => false,
+  notifySelf = async () => false,
+  now = Date.now(),
+  repo = "",
+  budgetMs = DETECT_BUDGET_MS,
+  clock = Date.now,
+  predictPair = predictLocalPair,
+}) {
+  const startedAt = clock();
+  const actualDeadline = Date.now() + Math.max(0, budgetMs);
+  const scanDeadline = Date.now() + Math.max(0, budgetMs - 150);
+  const overBudget = () => clock() - startedAt >= budgetMs - 150 || Date.now() >= scanDeadline;
+  const deadline = scanDeadline;
+  if (budgetMs <= 0) {
+    debugFailure("scan-budget", "skipped conflict scan because its time budget was exhausted");
+    return { conflicts: [], message: "" };
+  }
+  const ownClaim = findStatusClaim(claims, sessionId);
+  const own = { ...statusAgent(ownClaim), session: sessionId };
+  const root = localCheckout(own, cwd, deadline) || gitTop(cwd, deadline);
+  if (!root || !sessionId) return { conflicts: [], message: "" };
+  repo ||= repoName(cwd, deadline);
+  own.checkout ||= checkoutTag(root, os.hostname(), deadline);
+  own.branch ||= branchAt(root, deadline);
+  own.repo_id ||= ownClaim?.repo_id || "";
+  own.changed_files = own.changed_files.length ? own.changed_files : fileRangesForAgent(own);
+
+  const targetConflict = [];
+  const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId);
+  const conflicts = [];
+  let firstMessage = "";
+  const notifications = [];
+  let checkedAgents = 0;
+  for (const claim of agentClaims) {
+    if (overBudget()) {
+      debugFailure("scan-budget", `skipped ${agentClaims.length - checkedAgents} remaining live agents`);
+      break;
+    }
+    checkedAgents++;
+    const other = statusAgent(claim);
+    other.session = claim.session_id;
+    if (!other.session || (own.repo_id && other.repo_id && own.repo_id !== other.repo_id)) continue;
+    let files;
+    try {
+      const otherRoot = localCheckout(other, root, deadline);
+      if (otherRoot) {
+        const ownRoot = localCheckout(own, root, deadline);
+        files = await predictPair({ cwd: root, first: own, second: other, repo, deadline, root, firstRoot: ownRoot, secondRoot: otherRoot }) || [];
+      } else files = rangeOverlaps(own.changed_files, other.changed_files);
+    } catch (error) {
+      if (error.code === "MEMRO_SCAN_BUDGET" || overBudget()) {
+        debugFailure("scan-budget", `skipped ${agentClaims.length - checkedAgents} remaining live agents (${error.code || error.message}; ${error.gitOperation || "merge-tree"})`);
+        break;
+      }
+      debugFailure("agent-merge", error.code || error.message);
+      continue;
+    }
+    if (files.length) {
+      const conflict = makeConflict({ withSession: other.session, branch: other.branch || branchFor(other, root, deadline), checkout: other.checkout, files, now, session: sessionId });
+      conflicts.push(conflict);
+      const detail = conflictMessage({ other: other.session, branch: conflict.with_branch, files });
+      if (!firstMessage) firstMessage = detail;
+      const hadPair = (readState(sessionId).conflicts || []).some((item) => item.with === other.session);
+      if (!hadPair) notifications.push(() => notifySelf({ message: detail, other: other.session, files }));
+      const sharedDetail = conflictMessage({ other: other.session, branch: conflict.with_branch,
+        files: files.map(({ path, lines }) => ({ path, lines })) });
+      notifications.push(() => notify({ other: other.session, resource: PAIR_RESOURCE, message: sharedDetail, files, branch: conflict.with_branch }));
+    }
+    if (overBudget()) {
+      debugFailure("scan-budget", `skipped ${agentClaims.length - checkedAgents} remaining live agents`);
+      break;
+    }
+  }
+  if (!overBudget()) {
+    const target = targetWorktree(root, deadline);
+    if (target.branch && target.dir && target.dir !== root) {
+      let snapshot;
+      try {
+        const head = run(root, ["rev-parse", "HEAD"], { deadline });
+        if (!isAncestor(root, target.branch, head, deadline)) {
+          snapshot = await snapshotWorktree(root, deadline);
+          const merge = conflictFiles(root, target.branch, snapshot.ref, deadline);
+          if (merge.files.length) {
+            const files = overlapRangesFromDiffs(root, target.branch, snapshot.ref, merge.files, deadline);
+            targetConflict.push(makeConflict({ withSession: `target:${target.branch}`, branch: target.branch, checkout: target.checkout,
+              files: pairFileStatus(repo, files), now, session: sessionId }));
+          }
+          if (merge?.timedOut || Date.now() >= deadline) debugFailure("scan-budget", "target comparison exhausted budget");
+        }
+      } catch (error) {
+        if (error.code === "MEMRO_SCAN_BUDGET" || overBudget()) debugFailure("scan-budget", "target comparison exhausted budget");
+        else debugFailure("target-merge", error.code || error.message);
+      } finally {
+        if (snapshot?.owned) { /* snapshot commit remains unreachable and is reclaimed by git gc */ }
+      }
+      if (targetConflict.length) {
+        conflicts.push(...targetConflict);
+        const detail = conflictMessage({ other: sessionId,
+          files: targetConflict[0].files.map((file) => ({ path: file.path, lines: [file.lines], functions: [] })), target: target.branch });
+        if (!firstMessage) firstMessage = detail;
+        if (!(readState(sessionId).conflicts || []).some((item) => item.with === targetConflict[0].with))
+          notifications.push(() => notifySelf({ message: detail, other: targetConflict[0].with, files: targetConflict[0].files }));
+      }
+    }
+  } else {
+    debugFailure("scan-budget", "skipped target branch comparison after live-agent checks");
+  }
+  for (const send of notifications) {
+    const remaining = Math.min(actualDeadline - Date.now(), budgetMs - (clock() - startedAt));
+    const delivery = Promise.resolve().then(send).catch(() => false);
+    if (remaining <= 0) {
+      // Do not lose a found conflict just because scanning exhausted the wait
+      // budget. Start delivery and return without holding the hook on it.
+      debugFailure("scan-budget", "started conflict inbox delivery without waiting after detection budget");
+      continue;
+    }
+    let timer;
+    await Promise.race([delivery, new Promise((resolve) => { timer = setTimeout(() => resolve(false), remaining); })]);
+    clearTimeout(timer);
+  }
+  await (typeof setConflicts === "function" ? setConflicts : persistConflicts)(sessionId, conflicts);
+  for (const claim of agentClaims) {
+    const other = statusAgent(claim);
+    const checkoutIsLocal = other.checkout.toLowerCase().endsWith(`@${os.hostname().toLowerCase()}`);
+    const localStatusFastPath = Boolean(checkoutIsLocal && other.repo_id && (!own.repo_id || other.repo_id === own.repo_id)
+      && fs.existsSync(other.checkout.slice(0, other.checkout.lastIndexOf("@"))));
+    if (overBudget() && !localStatusFastPath) {
+      debugFailure("scan-budget", "skipped reciprocal status updates after conflict scan budget");
+      break;
+    }
+    const local = localCheckout(other, root, deadline);
+    if (!local) continue;
+    const reciprocal = conflicts.filter((conflict) => conflict.with === other.session).map((conflict) => ({
+      ...conflict,
+      with: sessionId,
+      with_branch: own.branch,
+      with_checkout: own.checkout,
+      since: readState(other.session).conflicts?.find((item) => item.with === sessionId
+        && JSON.stringify(item.files || []) === JSON.stringify(conflict.files))?.since || conflict.since,
+    }));
+    (typeof setConflicts === "function" ? setConflicts : persistConflicts)(other.session, reciprocal);
+  }
+  return { conflicts, message: firstMessage };
+}
+
+/** Coalesce edit bursts and provide a low-rate periodic safety scan. */
+export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000, timers = globalThis } = {}) {
+  let pending = null;
+  let latest = null;
+  let lastInput = null;
+  let running = false;
+  let stopped = false;
+  const run = async () => {
+    if (running || stopped || !latest) return;
+    running = true;
+    const input = latest;
+    latest = null;
+    try { await scan(input); } finally { running = false; }
+  };
+  const changed = (input) => {
+    lastInput = input;
+    latest = input;
+    if (pending) timers.clearTimeout(pending);
+    pending = timers.setTimeout(() => { pending = null; void run(); }, debounceMs);
+    pending.unref?.();
+  };
+  const interval = timers.setInterval(() => {
+    if (!latest && lastInput) latest = lastInput;
+    void run();
+  }, everyMs);
+  interval.unref?.();
+  return {
+    changed,
+    scanNow: run,
+    stop() { stopped = true; if (pending) timers.clearTimeout(pending); timers.clearInterval(interval); },
+  };
+}
+
+/** Keep conflict prediction live while Memro's per-machine coordinator runs. */
+export function startConflictMonitor({
+  getClaims,
+  cloud = null,
+  fetchImpl = fetch,
+  everyMs = 5000,
+  debounceMs = 250,
+  setConflicts,
+  timers = globalThis,
+}) {
+  const notify = async ({ other, resource = PAIR_RESOURCE, message, branch = "" }) => {
+    if (!cloud?.api || !cloud?.apiKey) return false;
+    const response = await fetchImpl(`${cloud.api}/coordination/conflict-notice`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ resource, other_session: other, message: message.slice(0, 500), tool: "local-conflicts", session_id: currentSession }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return false;
+    return (await response.json()).notified === true;
+  };
+  const notifySelf = async ({ message }) => {
+    if (!cloud?.api || !cloud?.apiKey || !currentSession) return false;
+    const response = await fetchImpl(`${cloud.api}/coordination/intent`, {
+      method: "POST", headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ resource: `inbox/${currentSession}`, intent: message.slice(0, 500), tool: "local-conflicts", session_id: "memro-conflicts", ttl_seconds: 7200 }),
+      signal: AbortSignal.timeout(3000),
+    });
+    return response.ok;
+  };
+  let currentSession = "";
+  const scan = async () => {
+    let claims = [];
+    try { claims = await getClaims() || []; } catch { return; }
+    for (const claim of claims.filter((item) => String(item.resource || "").startsWith("agents/"))) {
+      const agent = statusAgent(claim);
+      if (!agent.session || !agent.checkout) continue;
+      const at = agent.checkout.lastIndexOf("@");
+      if (at < 0 || agent.checkout.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) continue;
+      const cwd = gitTop(agent.checkout.slice(0, at));
+      if (!cwd) continue;
+      currentSession = agent.session;
+      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify, notifySelf });
+    }
+  };
+  const scheduler = createConflictScheduler(scan, { debounceMs, everyMs, timers });
+  scheduler.changed({});
+  return scheduler;
+}
+
+export const conflictNoticeResource = PAIR_RESOURCE;
+
+const LOCAL_CHANGED = "/coordination/conflicts/changed";
+
+function localSettings() {
+  try { return JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")); }
+  catch { return {}; }
+}
+
+async function activeCoordination(cfg, session) {
+  const local = localSettings();
+  const localUrl = local.enabled && local.port && local.token ? `http://127.0.0.1:${local.port}` : "";
+  const deadline = Date.now() + 300;
+  for (const base of [localUrl, cfg?.api].filter(Boolean)) {
+    const token = base === localUrl ? local.token : cfg?.apiKey;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      const response = await fetch(`${base}/coordination/active`, {
+        headers: { Authorization: `Bearer ${token}`, "X-Session-Id": session },
+        signal: AbortSignal.timeout(remaining),
+      });
+      if (response.ok) return await response.json();
+    } catch { /* coordination is advisory when offline */ }
+  }
+  return { claims: [], intents: [] };
+}
+
+const activeClaims = async (cfg, session) => (await activeCoordination(cfg, session)).claims || [];
+
+function appendPromptContext(ctx, text) {
+  if (!text) return ctx;
+  const result = ctx || { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "" } };
+  const output = result.hookSpecificOutput || (result.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: "" });
+  output.additionalContext = [output.additionalContext, text].filter(Boolean).join("\n\n");
+  return result;
+}
+
+async function detectCloudConflicts({ input, cfg, session, claims, publishStatus }) {
+  if (localSettings().enabled || !cfg?.api || !input.cwd) return "";
+  const state = readState(session);
+  const hadConflicts = (state.conflicts || []).length > 0;
+  const prefs = localSettings();
+  if (prefs.share_intents !== false && state.changed_files_cwd === path.resolve(input.cwd)) {
+    claims = claims.map((claim) => claim.session_id === session
+      ? { ...claim, status: { ...statusAgent(claim), changed_files: state.changed_files || [] } }
+      : claim);
+  }
+  const post = async (route, body) => {
+    try {
+      return await fetch(cfg.api + route, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + cfg.apiKey, "Content-Type": "application/json", "X-Session-Id": session },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(1000),
+      });
+    } catch { return null; }
+  };
+  const result = await detectConflicts({
+    cwd: input.cwd,
+    sessionId: session,
+    claims,
+    setConflicts: persistConflicts,
+    async notify({ other, resource = PAIR_RESOURCE, message }) {
+      const response = await post("/coordination/conflict-notice", {
+        resource, other_session: other, message: message.slice(0, 500), tool: "cloud-prompt-conflicts", session_id: session,
+      });
+      if (!response?.ok) return false;
+      try { return (await response.json()).notified === true; } catch { return false; }
+    },
+    async notifySelf({ message }) {
+      const response = await post("/coordination/intent", {
+        resource: "inbox/" + session, intent: message.slice(0, 500), tool: "cloud-prompt-conflicts",
+        session_id: "memro-conflicts", ttl_seconds: 7200,
+      });
+      return Boolean(response?.ok);
+    },
+  });
+  if ((result.conflicts.length || hadConflicts) && publishStatus) await publishStatus().catch(() => {});
+  return result.message || "";
+}
+
+const sessionKey = (session) => String(session || "unknown").replace(/[^\w-]/g, "_");
+const cloudScanLock = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-scan-${sessionKey(session)}.lock`);
+
+function readCachedConflictAdvice(session, state = readState(session)) {
+  return (state.conflicts || []).map((item) =>
+    `Memro predicts a conflict with ${item.with} (${item.with_branch}) in ${(item.files || []).map((file) => `${file.path}:${file.lines}`).join(", ")}. Work elsewhere or coordinate via memro send; rebase onto their branch after it lands and rerun tests.`).join("\n");
+}
+
+/** Start a detached cloud detector and return without waiting for Git or network I/O. */
+export function startCloudConflictScan({ input, cfg, session, tool = "claude-code", state: cachedState, spawnImpl = spawn } = {}) {
+  if (!cfg?.api || !session || !input?.cwd || localSettings().enabled || process.env.MEMRO_DISABLE_CONFLICT_SCAN === "1") return false;
+  const state = cachedState || readState(session);
+  const now = Date.now();
+  if (now - Number(state.conflict_tool_scan_at || 0) < CLOUD_TOOL_SCAN_DEBOUNCE_MS) return false;
+  const lockFile = cloudScanLock(session);
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  let fd;
+  try { fd = fs.openSync(lockFile, "wx", 0o600); }
+  catch (error) {
+    if (error.code !== "EEXIST") return false;
+    try {
+      if (now - fs.statSync(lockFile).mtimeMs <= CLOUD_SCAN_LOCK_STALE_MS) return false;
+      fs.rmSync(lockFile, { force: true });
+      fd = fs.openSync(lockFile, "wx", 0o600);
+    } catch { return false; }
+  }
+  fs.writeFileSync(fd, JSON.stringify({ session, started_at: now, pid: process.pid }));
+  fs.closeSync(fd);
+  writeState(session, { ...state, conflict_tool_scan_at: now });
+
+  const directory = path.dirname(fileURLToPath(import.meta.url));
+  const sourceHook = path.join(directory, "hook.js");
+  const hookScript = fs.existsSync(sourceHook) ? sourceHook : path.join(directory, "memro-hook.mjs");
+  try {
+    const child = spawnImpl(process.execPath, [hookScript, "--memro-conflict-worker", path.resolve(input.cwd), session, tool, lockFile], {
+      cwd: input.cwd, detached: true, stdio: "ignore", windowsHide: true,
+    });
+    child.once("error", () => {
+      fs.rmSync(lockFile, { force: true });
+      const current = readState(session);
+      if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });
+    });
+    child.unref();
+    return true;
+  } catch {
+    fs.rmSync(lockFile, { force: true });
+    const current = readState(session);
+    if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });
+    return false;
+  }
+}
+
+/** Detached worker entry point. It owns detection, cloud notices and status refresh. */
+export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
+  if (!cfg?.api || !cwd || !session || localSettings().enabled) return { conflicts: [], message: "" };
+  const claims = await activeClaims(cfg, session);
+  return detectCloudConflicts({ input: { cwd }, cfg, session, claims });
+}
+
+/** Hook facade: request a task plan once and report prompt-visible overlaps. */
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
+  if (input.hook_event_name !== "UserPromptSubmit") return ctx;
+  const task = String(input.prompt || "").trim();
+  if (!session) return ctx;
+  const showPlan = Boolean(task && firstPlanPrompt(session, task));
+  const state = readState(session);
+  try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
+  const advice = readCachedConflictAdvice(session, state);
+  const claims = suppliedClaims || [];
+  if (!showPlan) return appendPromptContext(ctx, advice);
+  const guidance = planPrompt({ claims, session, repo: repoName(input.cwd || process.cwd()), repoID: planRepoKey("", input.cwd || process.cwd()), paths: pathsMentionedInPrompt(task, input.cwd) });
+  return appendPromptContext(ctx, [guidance, advice].filter(Boolean).join("\n\n"));
+}
+
+function isEditOrShellTool(name = "") {
+  const value = String(name).toLowerCase();
+  return EDIT_TOOL_NAMES.has(value) || SHELL_TOOL_NAMES.has(value);
+}
+
+/** PostToolUse signals local detection, or runs a throttled cloud-only scan. */
+export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
+  if (input.hook_event_name !== "PostToolUse") return ctx;
+  const local = localSettings();
+  if (local.enabled && local.port && local.token) {
+    fetch(`http://127.0.0.1:${local.port}${LOCAL_CHANGED}`, {
+      method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: input.cwd }), signal: AbortSignal.timeout(300),
+    }).catch(() => {});
+    return ctx;
+  }
+  if (!cfg?.api || !session || !input.cwd || !isEditOrShellTool(input.tool_name)) return ctx;
+  const state = readState(session);
+  try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay an edit */ }
+  const advice = readCachedConflictAdvice(session, state);
+  return advice ? appendToolContext(ctx, advice) : ctx;
+}
+
+function appendToolContext(ctx, text) {
+  const result = ctx || { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "" } };
+  const output = result.hookSpecificOutput || (result.hookSpecificOutput = { hookEventName: "PostToolUse", additionalContext: "" });
+  output.additionalContext = [output.additionalContext, text].filter(Boolean).join("\n\n");
+  return result;
+}
+
+/** PreToolUse denies git writes into another live agent's active worktree. */
+export async function onToolStart(input, { cfg, session, tool = "claude-code" } = {}) {
+  const command = shellCommand(input);
+  if (!cfg || !session) return null;
+  const cloudOnly = !localSettings().enabled;
+  const active = cloudOnly ? await activeCoordination(cfg, session) : null;
+  const claims = active?.claims || (command && gitWriteTargets(command, input.cwd).length ? await activeClaims(cfg, session) : []);
+  if (command && gitWriteTargets(command, input.cwd).length && process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE !== "1") {
+    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims });
+    if (owner) {
+      const permissionDecision = tool === "claude-code" ? "ask" : "deny";
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision,
+        permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
+          + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
+          + " needs the user's approval before another session can change this worktree." } };
+    }
+  }
+  if (!active || !Array.isArray(active.intents)) return null;
+  const state = readState(session);
+  const seen = new Set(state.conflict_inbox_seen || []);
+  const messages = active.intents.filter((item) => item.resource === `inbox/${session}`
+    && !seen.has(item.id) && /Memro predicts a real merge conflict/i.test(item.intent || ""));
+  if (!messages.length) return null;
+  writeState(session, { ...state, conflict_inbox_seen: [...seen, ...messages.map((item) => item.id)].slice(-200) });
+  return { context: `Memro conflict notice from another agent (via inbox/${session}):\n${messages.map((item) => `- from ${item.session_id}: ${item.intent}`).join("\n")}` };
+}

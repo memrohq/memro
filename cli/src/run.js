@@ -7,22 +7,26 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 import { onPath } from "./clients.js";
 
 const REPO = "memrohq/memro";
-const binDir = () => path.join(os.homedir(), ".memro", "bin");
+const binDir = () => path.join(memroHome(), ".memro", "bin");
 const INSTALL = "Install it with `go install github.com/memrohq/memro/memrod@latest`, or set MEMROD_BIN.";
 
 /** The release asset for this machine, e.g. memrod-darwin-arm64, or null where there is none. */
 export function assetName(platform = process.platform, arch = process.arch) {
   const goArch = { arm64: "arm64", x64: "amd64" }[arch];
+  if (platform === "win32" && goArch) return `memrod-windows-${goArch}.exe`;
   return ["darwin", "linux"].includes(platform) && goArch ? `memrod-${platform}-${goArch}` : null;
 }
+
+const EXE = process.platform === "win32" ? ".exe" : "";
 
 /** The newest memrod this machine already downloaded, if any. */
 function cached() {
   try {
-    return fs.readdirSync(binDir()).filter((f) => /^memrod-v[\d.]+$/.test(f)).sort().map((f) => path.join(binDir(), f)).pop() || null;
+    return fs.readdirSync(binDir()).filter((f) => /^memrod-v[\d.]+(\.exe)?$/.test(f)).sort().map((f) => path.join(binDir(), f)).pop() || null;
   } catch {
     return null;
   }
@@ -45,10 +49,10 @@ export async function findMemrod({ env = process.env, fetchImpl = fetch, log = (
     if (have) return have;
     throw new Error(`Couldn't reach GitHub to download memrod. ${INSTALL}`);
   }
-  const file = path.join(binDir(), `memrod-${tag}`);
+  const file = path.join(binDir(), `memrod-${tag}${EXE}`);
   if (fs.existsSync(file)) return file;
 
-  log(`Downloading memrod ${tag} for ${asset.slice("memrod-".length)}…`);
+  log(`Downloading memrod ${tag} for ${asset.slice("memrod-".length).replace(/\.exe$/, "")}…`);
   const url = `https://github.com/${REPO}/releases/download/${tag}/${asset}`;
   const [bin, sum] = await Promise.all([fetchImpl(url), fetchImpl(`${url}.sha256`)]);
   if (!bin.ok || !sum.ok) throw new Error(`The ${tag} release has no ${asset}. ${INSTALL}`);
@@ -63,7 +67,7 @@ export async function findMemrod({ env = process.env, fetchImpl = fetch, log = (
 
 export async function run(opts, { dim = (s) => s } = {}) {
   const bin = await findMemrod({ log: (m) => console.log(dim(m)) });
-  const args = ["run", ...opts.args, ...(opts.here ? ["--here"] : []), ...(opts.passthrough.length ? ["--", ...opts.passthrough] : [])];
+  const args = ["run", ...opts.args, ...(opts.here ? ["--here"] : []), ...(opts.listen ? ["--listen"] : []), ...(opts.passthrough.length ? ["--", ...opts.passthrough] : [])];
   // Ctrl-C reaches memrod too (same terminal): it stops the agent, then exits.
   const ignore = () => {};
   process.on("SIGINT", ignore);

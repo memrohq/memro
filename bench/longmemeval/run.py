@@ -356,20 +356,39 @@ def retrieve(q, client, agent):
     t0 = time.time()
     meta = {}
     session_memories = {}
+    pending_writes = []
     for sid, date, session in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]):
         when = parse_date(date)
         session_memories[sid] = []
         sess_uuid = str(uuid.uuid5(NS_SESSION, f"{q['question_id']}:{sid}"))
         for text in writes(q, sid, date, session):
-            m = client.create_memory(agent.agent_id, agent._private_key, text, "episodic",
-                                     event_date=when.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                     session_id=sess_uuid)
-            meta[m["id"]] = {"session": sid, "date": date, "content": text}
-            session_memories[sid].append(m["id"])
+            pending_writes.append((sid, date, text, sess_uuid, when.strftime("%Y-%m-%dT%H:%M:%SZ")))
+
+    # Batch API writes preserve each row's date/session metadata and avoid one
+    # network round trip per exchange. The indexer still embeds every memory,
+    # and the benchmark waits for all of them before measuring search.
+    for start in range(0, len(pending_writes), 500):
+        batch = pending_writes[start:start + 500]
+        response = client.create_memories_batch(agent.agent_id, agent._private_key, [
+            {"content": text, "memory_type": "episodic", "event_date": event_date,
+             "session_id": sess_uuid}
+            for _, _, text, sess_uuid, event_date in batch
+        ])
+        memories = response.get("memories", [])
+        if len(memories) != len(batch):
+            raise RuntimeError(f"batch write returned {len(memories)} memories for {len(batch)} inputs")
+        for (sid, date, text, _, _), memory in zip(batch, memories):
+            mid = str(memory["id"])
+            meta[mid] = {"session": sid, "date": date, "content": text}
+            session_memories[sid].append(mid)
     ingest_s = time.time() - t0
     deadline = time.time() + 1800
+    # Local CPU embedding models can finish much faster than the historical
+    # two-second poll interval. Avoid adding seconds of idle time to every
+    # question in retrieval-only benchmark runs.
+    poll_interval = max(0.05, float(os.environ.get("EMBEDDING_POLL_INTERVAL", "0.25")))
     while (left := pending_embeddings(agent.agent_id)) and time.time() < deadline:
-        time.sleep(2)
+        time.sleep(poll_interval)
     if left:
         raise RuntimeError(f"{left} memories still not embedded")
     embed_s = time.time() - t0 - ingest_s
@@ -379,7 +398,8 @@ def retrieve(q, client, agent):
     per_session = None
     if PER_SESSION and (PER_SESSION_SCOPE == "all" or AGGREGATE.search(q["question"])):
         per_session = PER_SESSION
-    hits = client.search(
+    context_mode = os.environ.get("CONTEXT_MODE") or None
+    hits_response = client.search(
         agent.agent_id,
         q["question"][:500],
         limit=TOP_K,
@@ -388,12 +408,16 @@ def retrieve(q, client, agent):
         order=search_order,
         resolve_conflicts=resolve_conflicts,
         max_per_session=per_session,
+        context_mode=context_mode,
+        return_response=bool(context_mode),
     )
     search_ms = (time.time() - t1) * 1000
+    contexts = hits_response.get("contexts", []) if isinstance(hits_response, dict) else []
+    hits = hits_response.get("results", []) if isinstance(hits_response, dict) else hits_response
     if HIDE_SUPERSEDED:
         hits = [h for h in hits if not h.get("is_superseded")]
     return hits, meta, session_memories, {"ingest_s": round(ingest_s, 1), "embed_wait_s": round(embed_s, 1),
-                                          "search_ms": round(search_ms, 1)}
+                                          "search_ms": round(search_ms, 1), "contexts": contexts}
 
 
 def run_one(q):

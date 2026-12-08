@@ -155,13 +155,17 @@ func (m *memro) call(ctx context.Context, route string, body any, session string
 	return json.NewDecoder(res.Body).Decode(out)
 }
 
-// setStatus claims agents/<session> with "<state> · <repo> — <text> [<checkout>]",
-// as the hooks label a window; "waiting for you" also pushes to the phone.
+// setStatus claims agents/<session> with the same checkout, branch and changed
+// path tags as the CLI hooks; "waiting for you" also pushes to the phone.
 func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string) error {
+	intent := fmt.Sprintf("%s · %s — %s", state, repoOf(cwd), text)
+	for _, tag := range statusTags(cwd) {
+		intent += " [" + tag + "]"
+	}
 	return m.call(ctx, "/coordination/claim", map[string]any{
 		"resource":    "agents/" + session,
 		"session_id":  session,
-		"intent":      fmt.Sprintf("%s · %s — %s [%s]", state, repoOf(cwd), text, checkoutOf(cwd)),
+		"intent":      intent,
 		"ttl_seconds": 7200,
 	}, session, nil)
 }
@@ -182,9 +186,11 @@ type message struct {
 
 // answers returns messages a person sent the session that it hasn't seen, and
 // marks them seen in the same file the hook uses, so the hook doesn't deliver
-// them again. Messages from agents' keys are left for the hook: an agent,
-// perhaps a prompt-injected one, must not approve another agent's prompt.
-func (m *memro) answers(ctx context.Context, session string) ([]message, error) {
+// them again. Messages from agents' keys are left for the hook (anyone false):
+// an agent, perhaps a prompt-injected one, must not approve another agent's
+// prompt. An idle --listen run takes them too (anyone true): they start a turn,
+// whose permission prompts still go to the person.
+func (m *memro) answers(ctx context.Context, session string, anyone bool) ([]message, error) {
 	var active struct {
 		Intents []message `json:"intents"`
 	}
@@ -198,7 +204,7 @@ func (m *memro) answers(ctx context.Context, session string) ([]message, error) 
 	}
 	var fresh []message
 	for _, msg := range active.Intents {
-		if msg.Address == "inbox/"+session && msg.FromPerson && !slices.Contains(seen, msg.ID) {
+		if msg.Address == "inbox/"+session && (msg.FromPerson || anyone) && !slices.Contains(seen, msg.ID) {
 			fresh = append(fresh, msg)
 			seen = append(seen, msg.ID)
 		}

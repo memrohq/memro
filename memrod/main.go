@@ -16,11 +16,13 @@ import (
 const usage = `memrod — Memro's agent runtime
 
 Usage
-  memrod run <claude|codex> "<task>" [--here] [-- <agent flags>]
+  memrod run <claude|codex> "<task>" [--here] [--listen] [-- <agent flags>]
       Start the agent on the task in a new git worktree. Its permission prompts
       go to your phone and desktop; answer yes, no, or with an instruction,
       from the Memro apps, with npx memro-cli send, or here.
       --here   run in this checkout instead of a new worktree
+      --listen when the task is done, stay idle: the next message sent to this
+               session (npx memro-cli send, from any machine) starts a new turn
       --       pass the rest to the agent (e.g. -- --model haiku)
 `
 
@@ -54,6 +56,8 @@ func parseArgs(args []string) (runOptions, error) {
 			i = len(args)
 		case a == "--here":
 			o.here = true
+		case a == "--listen":
+			o.listen = true
 		case o.agent == "":
 			o.agent = a
 		default:

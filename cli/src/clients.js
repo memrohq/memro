@@ -2,15 +2,16 @@
 // the client keeps its MCP config, how to tell it is installed, and how to add
 // or remove the Memro server in that file's format.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 
 export const SERVER_NAME = "memro";
 export const MCP_REMOTE_VERSION = "0.15.1";
 
-const home = () => os.homedir();
+const home = () => memroHome();
 const appData = () => process.env.APPDATA || path.join(home(), "AppData", "Roaming");
 
 /** Per-OS application-support directory (VS Code, Claude Desktop). */
@@ -41,7 +42,7 @@ export function withSession(mcpUrl, sessionId) {
 /** Read a JSON config. Missing → {}. Unparseable (e.g. JSONC) → throws. */
 export function readJSON(file) {
   if (!fs.existsSync(file)) return {};
-  const text = fs.readFileSync(file, "utf8");
+  const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   if (!text.trim()) return {};
   try {
     return JSON.parse(text);
@@ -284,10 +285,90 @@ const claudeCode = {
 export const HOOK_FILE = () => path.join(home(), ".memro", "hooks", "memro-hook.mjs");
 const codexHome = () => process.env.CODEX_HOME || path.join(home(), ".codex");
 const xdgConfig = () => process.env.XDG_CONFIG_HOME || path.join(home(), ".config");
+const opencodeConfig = () => process.env.OPENCODE_CONFIG_DIR || path.join(xdgConfig(), "opencode");
+const copilotHome = () => process.env.COPILOT_HOME || path.join(home(), ".copilot");
 // Our entries are the ones running a script from ~/.memro/hooks/ (memro-cli
 // 0.1.8 called it claude-code.mjs). Cursor's entries are flat, the others nest.
-const ours = (h) => h?.command?.includes(".memro/hooks/");
-const isOurs = (group) => ours(group) || group?.hooks?.some(ours);
+const hookCommand = (hook) => hook?.command ?? hook?.powershell ?? hook?.bash;
+const isMemroHook = (hook) => hookCommand(hook)?.includes(".memro/hooks/");
+const isOurs = (group) => isMemroHook(group) || group?.hooks?.some(isMemroHook);
+
+function withoutMemro(groups) {
+  return groups.flatMap((group) => {
+    if (isMemroHook(group)) return [];
+    if (!isOurs(group)) return [group];
+    const hooks = group.hooks.filter((hook) => !isMemroHook(hook));
+    return hooks.length ? [{ ...group, hooks }] : [];
+  });
+}
+
+/** The folder of this Node that will still hold it after an upgrade: the one on
+ * PATH (Homebrew's is a link to the versioned folder), except a folder that is
+ * only there for this run. */
+export function nodeDir({ env = process.env, execPath = process.execPath } = {}) {
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
+  const self = real(execPath) || execPath;
+  const exe = process.platform === "win32" ? "node.exe" : "node";
+  const dirs = (env.PATH || env.Path || "").split(path.delimiter)
+    .filter((d) => path.isAbsolute(d) && !/[\\/](node_modules|fnm_multishells)[\\/]/.test(d + path.sep));
+  return dirs.find((d) => real(path.join(d, exe)) === self) || path.dirname(self);
+}
+
+const PLAIN = /^[^\s"'`$%&|<>^()!;,]+$/; // needs no quotes in any Windows shell
+
+/** A Windows path as one unquoted word, or null: PowerShell takes a quoted
+ * command for text and `cmd /c` mangles it, so spaces go by the 8.3 name. */
+function plainWindowsPath(file) {
+  let p = file;
+  if (!PLAIN.test(p)) {
+    if (/["%]/.test(p)) return null;
+    const r = spawnSync(process.env.ComSpec || "cmd.exe", [`/d /s /c "for %I in ("${p}") do @echo %~sI"`], { encoding: "utf8", windowsVerbatimArguments: true, timeout: 5000 });
+    p = (r.stdout || "").trim();
+  }
+  return PLAIN.test(p) && fs.existsSync(p) ? p.replaceAll("\\", "/") : null;
+}
+
+/** How a hook starts Node. A tool can run without Node on its PATH (opened
+ * before Node was installed, or from the Dock with nvm), and then a bare
+ * `node` silently claims nothing. Windows gets the full path, since its hooks
+ * may run in bash, PowerShell or cmd; elsewhere PATH's own node still wins and
+ * this Node's folder is the fallback. */
+export function nodeCommand(dir = nodeDir()) {
+  if (process.platform === "win32") return plainWindowsPath(path.join(dir, "node.exe")) || "node";
+  return `PATH="$PATH":'${dir.replaceAll("'", "'\\''")}' node`;
+}
+
+/** Inspect hook registration without running code from a tool's settings. */
+export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
+  const t = HOOK_TARGETS[tool];
+  const target = t && hookSettingsFile(scope, cwd, tool);
+  if (!target || !fs.existsSync(target)) return {};
+  let note;
+  if (!t.plugin) {
+    let cfg;
+    try { cfg = readJSON(target); } catch { return { problem: "its hook settings aren't valid JSON" }; }
+    const events = t.named ? cfg[t.named] : cfg.hooks;
+    if (events?.enabled === false || cfg.disableAllHooks === true) return { problem: "its agent reporting hooks are disabled" };
+    const registrations = Object.fromEntries(Object.entries(t.events).map(([event]) => {
+      const groups = events?.[event];
+      const handlers = Array.isArray(groups) ? groups.flatMap((g) => g?.hooks ?? [g]) : [];
+      return [event, handlers.filter(isMemroHook)];
+    }));
+    const commands = Object.values(registrations).flat().map(hookCommand);
+    if (!commands.length) return {};
+    const missing = t.reporting.filter((event) => !registrations[event].length);
+    if (missing.length) return { problem: `its agent reporting hooks are incomplete (missing ${missing.join(", ")})` };
+    for (const command of new Set(commands)) {
+      const exe = command.match(/^(\S+[\\/]node(?:\.exe)?) /)?.[1];
+      const dir = command.match(/^PATH="\$PATH":'(.*)' node /)?.[1].replaceAll("'\\''", "'");
+      if (exe && !fs.existsSync(exe)) return { problem: `its hooks can't run: no Node at ${exe}` };
+      if (!exe && !onPath("node") && !(dir && fs.existsSync(path.join(dir, "node")))) return { problem: "its hooks can't run: Node isn't found" };
+      if (!exe && !dir) note = "its hooks need Node on the PATH it was opened with";
+    }
+  } else if (!fs.readFileSync(target, "utf8").includes("export const MemroPlugin")) return {};
+  if (!fs.existsSync(HOOK_FILE())) return { problem: "its hooks can't run: the hook script is gone" };
+  return { configured: true, ...(note && { note }) };
+}
 
 /** Where each tool keeps its hooks and which events Memro hooks into (event →
  * matcher). The project Claude Code file is the local, uncommitted one because
@@ -296,27 +377,49 @@ const isOurs = (group) => ours(group) || group?.hooks?.some(ours);
 export const HOOK_TARGETS = {
   "claude-code": {
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".claude", "settings.local.json") : path.join(home(), ".claude", "settings.json")),
-    events: { PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__memro__.*", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command|mcp__memro__.*", PostToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   codex: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "hooks.json"),
     // Codex has no Notification event, and gives SessionEnd at most 3 seconds.
-    events: { PreToolUse: "^apply_patch$|^Bash$|^mcp__memro__", UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__", PostToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$", UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
     timeouts: { SessionEnd: 3 },
   },
   "gemini-cli": {
     file: (scope, cwd) => path.join(scope === "project" ? cwd : home(), ".gemini", "settings.json"),
-    events: { BeforeTool: "write_file|replace|run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
+    events: { SessionStart: null, BeforeTool: "write_file|replace|run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
+    reporting: ["BeforeAgent", "AfterAgent", "SessionEnd"],
     msTimeouts: true,
   },
   cursor: {
     file: (scope, cwd) => path.join(scope === "project" ? cwd : home(), ".cursor", "hooks.json"),
     // Cursor runs every hook for every tool; the adapter picks what it needs.
     events: { preToolUse: null, beforeShellExecution: null, beforeSubmitPrompt: null, stop: null, sessionEnd: null },
+    reporting: ["beforeSubmitPrompt", "stop", "sessionEnd"],
     flat: true,
   },
+  antigravity: {
+    file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".agents") : path.join(home(), ".gemini", "config"), "hooks.json"),
+    named: "memro-coordination",
+    events: { SessionStart: null, PreInvocation: null, Stop: null },
+    reporting: ["PreInvocation", "Stop"],
+  },
   opencode: {
-    plugin: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".opencode") : path.join(xdgConfig(), "opencode"), "plugins", "memro.js"),
+    plugin: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".opencode") : opencodeConfig(), "plugins", "memro.js"),
+  },
+  vscode: {
+    file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".github") : copilotHome(), "hooks", "memro.json"),
+    versioned: true,
+    events: { SessionStart: null, UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
+  },
+  windsurf: {
+    file: () => path.join(home(), ".codeium", "windsurf", "hooks.json"),
+    events: { pre_user_prompt: null, post_cascade_response: null },
+    reporting: ["pre_user_prompt", "post_cascade_response"],
+    shellField: process.platform === "win32" ? "powershell" : "bash",
   },
 };
 
@@ -328,26 +431,49 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
+    const source = new URL(`./${module}`, import.meta.url);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
+  }
+  fs.copyFileSync(new URL("./status.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "status.js"));
   // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
   fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
   const target = hookSettingsFile(scope, cwd, tool);
   if (t.plugin) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(new URL("./opencode-plugin.js", import.meta.url), target);
+    const plugin = fs.readFileSync(new URL("./opencode-plugin.js", import.meta.url), "utf8");
+    const exe = path.join(nodeDir(), process.platform === "win32" ? "node.exe" : "node");
+    writeFileSafely(target, plugin.replace('const NODE = "node";', () => `const NODE = ${JSON.stringify(exe)};`));
     return target;
   }
   const cfg = readJSON(target);
-  if (t.flat) cfg.version ??= 1;
-  cfg.hooks ||= {};
-  const command = `node ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}`;
+  if (t.flat || t.versioned) cfg.version ??= 1;
+  const events = cfg[t.named ?? "hooks"] ??= {};
+  const command = `${nodeCommand()} ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}`;
   for (const [event, matcher] of Object.entries(t.events)) {
     // A tool-call hook may wait up to 60 s for a held file (hook.js waitMs).
     const seconds = t.timeouts?.[event] || (/tool|shell/i.test(event) ? 90 : 10);
     const timeout = t.msTimeouts ? seconds * 1000 : seconds;
-    const entry = t.flat
-      ? { command, timeout }
-      : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command, timeout }] };
-    cfg.hooks[event] = [...(cfg.hooks[event] || []).filter((g) => !isOurs(g)), entry];
+    const entry = t.shellField
+      ? { [t.shellField]: command }
+      : t.flat
+        ? { command, timeout }
+        : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command, timeout }] };
+    const groups = events[event] ??= [];
+    const index = groups.findIndex(isOurs);
+    if (index === -1) groups.push(entry);
+    else {
+      // Codex ties trust to the group's position. Keep it on reconnect.
+      const existing = groups[index];
+      if (existing.hooks?.some((hook) => !isMemroHook(hook))) {
+        const handler = existing.hooks.findIndex(isMemroHook);
+        existing.hooks[handler] = entry.hooks[0];
+        existing.hooks = existing.hooks.filter((hook, i) => i === handler || !isMemroHook(hook));
+      } else {
+        groups[index] = entry;
+      }
+      groups.splice(index + 1, groups.length, ...withoutMemro(groups.slice(index + 1)));
+    }
   }
   writeJSON(target, cfg);
   return target;
@@ -362,17 +488,63 @@ export function removeHooks({ scope = "user", cwd = process.cwd(), tool = "claud
     return true;
   }
   const cfg = readJSON(target);
+  const key = HOOK_TARGETS[tool].named ?? "hooks";
+  const events = cfg[key];
   let removed = false;
-  for (const event of Object.keys(cfg.hooks || {})) {
-    const groups = cfg.hooks[event];
+  for (const [event, groups] of Object.entries(events ?? {})) {
     if (!Array.isArray(groups) || !groups.some(isOurs)) continue;
     removed = true;
-    cfg.hooks[event] = groups.filter((g) => !isOurs(g));
-    if (!cfg.hooks[event].length) delete cfg.hooks[event];
+    events[event] = withoutMemro(groups);
+    if (!events[event].length) delete events[event];
   }
-  if (cfg.hooks && !Object.keys(cfg.hooks).length) delete cfg.hooks;
+  if (events && !Object.keys(events).length) delete cfg[key];
   if (removed) writeJSON(target, cfg);
   return removed;
+}
+
+// Memro's memory tools, pre-approved in Claude Code. Claude Code asks before an
+// agent first uses any MCP tool, so a new user's first save stopped on a prompt:
+// answered "no", or never answered in a headless run, it was silently lost. Only
+// these two, which read and write the user's own memory; the coordination tools
+// are approved by the hook (hook.js MEMRO_COORDINATION).
+export const MEMORY_TOOLS = [`mcp__${SERVER_NAME}__remember`, `mcp__${SERVER_NAME}__recall`];
+
+/** A permission rule that already covers `tool`: the tool itself, or the whole server. */
+const coversTool = (rule, tool) => rule === tool || rule === `mcp__${SERVER_NAME}` || rule === `mcp__${SERVER_NAME}__*`;
+
+/** Add MEMORY_TOOLS to Claude Code's permissions.allow, next to its hooks
+ * (user or project-local settings). A tool the user already allows, asks for
+ * or denies is left as the user set it, and a permissions block that isn't the
+ * shape Claude Code documents is not touched. Returns the tools added. */
+export function allowMemoryTools({ scope = "user", cwd = process.cwd() } = {}) {
+  const target = hookSettingsFile(scope, cwd, "claude-code");
+  const cfg = readJSON(target);
+  const perms = cfg.permissions ?? {};
+  if (typeof perms !== "object" || Array.isArray(perms)) return [];
+  const lists = ["allow", "ask", "deny"].map((k) => perms[k] ?? []);
+  if (!lists.every(Array.isArray)) return [];
+  const added = MEMORY_TOOLS.filter((tool) => !lists.some((list) => list.some((rule) => coversTool(rule, tool))));
+  if (!added.length) return [];
+  cfg.permissions = { ...perms, allow: [...lists[0], ...added] };
+  writeJSON(target, cfg);
+  return added;
+}
+
+/** Take MEMORY_TOOLS out of Claude Code's permissions.allow; true if any were
+ * there. Other rules, and an emptied permissions block's other keys, stay. */
+export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) {
+  const target = hookSettingsFile(scope, cwd, "claude-code");
+  if (!fs.existsSync(target)) return false;
+  const cfg = readJSON(target);
+  const allow = cfg.permissions?.allow;
+  if (!Array.isArray(allow)) return false;
+  const keep = allow.filter((rule) => !MEMORY_TOOLS.includes(rule));
+  if (keep.length === allow.length) return false;
+  if (keep.length) cfg.permissions.allow = keep;
+  else delete cfg.permissions.allow;
+  if (!Object.keys(cfg.permissions).length) delete cfg.permissions;
+  writeJSON(target, cfg);
+  return true;
 }
 
 export const CLIENTS = [
@@ -399,8 +571,8 @@ export const CLIENTS = [
     // memro-cli ≤ 0.1.5 wrote the project config here, where Antigravity never looks.
     legacyFiles: (scope, cwd) => (scope === "project" ? [path.join(cwd, ".gemini", "config", "mcp_config.json")] : []),
     detect: (scope, cwd) => (scope === "project"
-      ? exists(cwd, ".gemini") || exists(cwd, ".agents") || exists(home(), ".gemini", "config") || exists(home(), ".gemini", "antigravity-ide") || exists(home(), ".gemini", "antigravity")
-      : exists(home(), ".gemini", "config") || exists(home(), ".gemini", "antigravity-ide") || exists(home(), ".gemini", "antigravity")),
+      ? exists(cwd, ".gemini") || exists(cwd, ".agents") || exists(home(), ".gemini", "config") || exists(home(), ".gemini", "antigravity-ide") || exists(home(), ".gemini", "antigravity") || exists(home(), ".gemini", "antigravity-cli")
+      : exists(home(), ".gemini", "config") || exists(home(), ".gemini", "antigravity-ide") || exists(home(), ".gemini", "antigravity") || exists(home(), ".gemini", "antigravity-cli")),
     entry: ({ mcpUrl, apiKey }) => ({ serverUrl: mcpUrl, headers: bearer(apiKey) }),
     rules: (scope, cwd) => (scope === "project" ? path.join(cwd, ".agents", "rules", "memro.md") : path.join(home(), ".gemini", "config", "rules", "memro.md")),
     // A rules/*.md file without a valid `trigger` is silently discarded.
@@ -410,11 +582,11 @@ export const CLIENTS = [
     id: "opencode",
     name: "OpenCode",
     aliases: [],
-    file: (scope, cwd) => (scope === "project" ? path.join(cwd, "opencode.json") : path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "opencode", "opencode.json")),
-    detect: (scope, cwd) => (scope === "project" ? exists(cwd, "opencode.json") || exists(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "opencode") : exists(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "opencode")),
+    file: (scope, cwd) => (scope === "project" ? path.join(cwd, "opencode.json") : path.join(opencodeConfig(), "opencode.json")),
+    detect: (scope, cwd) => (scope === "project" ? exists(cwd, "opencode.json") || fs.existsSync(opencodeConfig()) || onPath("opencode") : fs.existsSync(opencodeConfig()) || onPath("opencode")),
     key: "mcp",
     entry: ({ mcpUrl, apiKey }) => ({ type: "remote", url: mcpUrl, enabled: true, headers: bearer(apiKey) }),
-    rules: (scope, cwd) => (scope === "project" ? path.join(cwd, "AGENTS.md") : path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "opencode", "AGENTS.md")),
+    rules: (scope, cwd) => (scope === "project" ? path.join(cwd, "AGENTS.md") : path.join(opencodeConfig(), "AGENTS.md")),
   }),
   jsonClient({
     id: "gemini-cli",

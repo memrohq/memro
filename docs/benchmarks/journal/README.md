@@ -6,9 +6,15 @@ Internal engineering journal tracking Memro's memory retrieval quality, benchmar
 
 ## Entries (Newest First)
 
+- **[2026-12-08: LongMemEval Retrieval Quality](2026-12-08-longmemeval-retrieval-quality.md)**: same-day 100-question comparison. MMR raises all-session retrieval 74/94 → 86/94 and distinct-session mean 4.44 → 7.56, but direct answer-exchange coverage drops; grouped context raises it to 65/94. Corrected top-10 Mem0 raw ties Memro on all-session coverage; MemPalace is +3 with no significant paired difference. No answer model/judge or Mem0 extraction run.
+
+- **[2026-12-07: Memory Systems Pilot — Memro, Mem0, MemPalace and Supermemory](2026-12-07-memory-systems.md)**: original pilot now includes a correction note: its Mem0 adapter counted more than 10 results for some questions; use the Dec 8 normalized top-10 rerun instead.
+
 - **[2026-11-22: GitHub History — Does the Connector Save an Agent Tokens?](2026-11-22-github-history.md)**: 30 questions about memrohq/memro's PRs and issues, answered by Claude Haiku with `gh` only, Memro recall over the GitHub connector's memories, recall over extracted facts, or nothing. Pre-registered bar not met: Memro reads about the same tokens as gh (median 16.2k vs 16.6k, fewer on 15/30) at 26/30 vs 29/30 correct (p = 0.25), but answers 2.5× faster. About 5.2k tokens per model call are the Memro MCP tool list. Facts lose detail (23/30, p = 0.03 vs gh). Follow-up with the MCP server listing only 3 tools (`MEMRO_MCP_TOOLS`): fewer tokens than gh on 26/30 (p = 0.00006), median 10.3k vs 15.2k, same accuracy (28/30 each), same dollar cost.
 
 - **[2026-11-22: LongMemEval-100, Memories Written by a Model](2026-11-22-longmemeval-model-writes.md)**: Claude Haiku extracts one fact per memory from each session, against storing exchanges word for word. A tie: facts 80/100 and raw 84/100 (gpt-4o-mini, McNemar p = 0.50; claude-sonnet judge 79 vs 83), with 3.1k vs 10.8k prompt tokens per answer. Facts lose on single-session-assistant questions (6/11 vs 11/11) and gain on temporal ones (23/26 vs 20/26).
+
+- **[2026-11-18: Landing Worktrees One at a Time, and Shorter Holds](2026-11-18-coordination-land-and-holds.md)**: agents landing their own branches fix worktrees (20/100 → 100/100) with or without Memro; `memro land` is 38% cheaper and 21% faster than plain git, not more successful. In one folder Memro lands 100/100 with no give-ups but at 2.0× the time.
 
 - **[2026-11-17: Relay Benchmark — Does Memory Stop a Fresh Agent Repeating Mistakes?](2026-11-17-relay-benchmark.md)**: agent A learns a fact, a fresh agent B must respect it; arms none / notes file / Memro. Pilot v1 traps were too easy (every arm 6/6: A wrote the fact into code comments); v2 tells A the fact during unrelated work: none 5/15, notes 15/15, Memro 15/15 on R1–R3. Memory is the whole difference; in one checkout a notes file ties Memro. Stage 2: a teammate's clone ties (10/10 each); with 300 earlier facts a notes file wins 10/10 to Memro's 6/10 (A didn't save, or B's search missed). With hooks that save the user's stated rules and show them every prompt: Memro 10/10, notes 9/10, Memro tools alone 8/10.
 

@@ -4,8 +4,9 @@
 // itself; it can't see what a running tool actually loaded.
 
 import fs from "node:fs";
+import path from "node:path";
 
-import { SERVER_NAME } from "./clients.js";
+import { SERVER_NAME, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
 const SERVER_KEYS = ["mcpServers", "servers", "mcp"];
@@ -61,6 +62,32 @@ export function codexTrusts(globalConfig, dir) {
   });
 }
 
+/** Find Memro's per-user reviews. Codex itself still checks whether each hash
+ * matches the current definition before running a hook. */
+function codexHooksNeedReview(configFile, scope, cwd) {
+  const file = hookSettingsFile(scope, cwd, "codex");
+  const config = fs.existsSync(configFile) ? fs.readFileSync(configFile, "utf8") : "";
+  const normalize = (p) => process.platform === "win32" ? path.normalize(p).toLowerCase() : path.normalize(p);
+  const sources = new Set([normalize(path.resolve(file))]);
+  try { sources.add(normalize(fs.realpathSync(file))); } catch { /* keep the configured path */ }
+  const saved = new Set();
+  for (const m of config.matchAll(/^\s*\[hooks\.state\.(.+)\][ \t]*\r?\n([^\[]*)/gm)) {
+    if (!/^\s*trusted_hash\s*=\s*["']sha256:[a-f\d]{64}["']/im.test(m[2])) continue;
+    const key = m[1];
+    let id;
+    try { id = key.startsWith("'") ? key.slice(1, -1) : JSON.parse(key); } catch { continue; }
+    const parts = /^(.*):([a-z_]+:\d+:\d+)$/.exec(id);
+    if (parts && sources.has(normalize(parts[1]))) saved.add(parts[2]);
+  }
+
+  const hooks = readJSON(file).hooks ?? {};
+  return HOOK_TARGETS.codex.reporting.some((event) => {
+    const label = event.replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
+    return hooks[event]?.some((group, i) => group.hooks?.some((hook, j) =>
+      hook.command?.includes(".memro/hooks/") && !saved.has(`${label}:${i}:${j}`)));
+  });
+}
+
 const keySource = (auth) => (auth.env ? `$${auth.env}` : auth.key ? "in the file" : "none");
 
 function readJSONQuiet(file) {
@@ -100,6 +127,30 @@ export async function checkServer(url, key) {
   }
 }
 
+function reportingHealth(client, scopes, cwd, mcpScope) {
+  const { id } = client;
+  if (!HOOK_TARGETS[id]) {
+    return mcpScope ? { hookNote: "memory is configured; this client has no Memro agent reporting adapter" } : {};
+  }
+  const config = id === "codex" ? client.file("user", cwd) : null;
+  const hookScopes = scopes.filter((scope) => scope !== "project" || !config || codexTrusts(config, cwd));
+  const hooks = hookScopes.map((scope) => ({ ...checkHooks({ scope, cwd, tool: id }), scope }));
+  const good = hooks.find((h) => h.configured);
+  const broken = hooks.find((h) => h.problem);
+  if (!good) {
+    const scopeFlag = mcpScope === "project" ? " --project" : "";
+    return { hookProblem: `${broken?.problem ?? "missing agent reporting hooks"} · npx memro-cli connect${scopeFlag} --client ${id}` };
+  }
+  if (config && codexHooksNeedReview(config, good.scope, cwd)) {
+    return { hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
+  }
+  return { hookNote: [
+    "agent reporting hooks are registered",
+    good.note,
+    config && "review new or changed Memro hooks in Codex with /hooks",
+  ].filter(Boolean).join(" · ") };
+}
+
 /**
  * One row per tool: the config it uses (project overrides global), where the
  * key comes from, and the server's answer. Tools with no Memro config are
@@ -136,7 +187,9 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       found.unshift({ scope: "local", file: `${c.file("user", cwd)} (this project)`, server: { url: local.url, auth: parseAuth(local.headers?.Authorization) } });
     }
     if (!found.length) {
-      if (c.detect({ scope: inProject ? "project" : "user", cwd })) rows.push({ client: c, problem: "not connected" });
+      if (c.detect({ scope: inProject ? "project" : "user", cwd })) {
+        rows.push({ client: c, problem: "not connected", ...reportingHealth(c, scopes, cwd) });
+      }
       continue;
     }
     const [active, ...overridden] = found;
@@ -154,6 +207,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       if (res.ok) row.tools = res.tools;
       else row.problem = res.error;
     }
+    Object.assign(row, reportingHealth(c, scopes, cwd, active.scope));
     if (ignoredProject && !row.problem) row.problem = `uses the global config: ${CODEX_UNTRUSTED}`;
     // Tools read their global instructions and the project's together.
     const ruleFiles = [...new Set((inProject ? ["project", "user"] : ["user"]).map((s) => c.rules(s, cwd)).filter(Boolean))];

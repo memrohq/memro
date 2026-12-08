@@ -360,6 +360,12 @@ func (s *Server) RunHourlyJobs(ctx context.Context) {
 		case <-t.C:
 		}
 		s.recheckDomains(ctx)
+		if err := s.store.PruneRequestLog(ctx, time.Now().AddDate(0, 0, -requestLogDays)); err != nil && ctx.Err() == nil {
+			slog.Warn("request log prune", "err", err)
+		}
+		if err := s.store.PruneMemoryRecallCounts(ctx, time.Now().AddDate(0, 0, -requestLogDays)); err != nil && ctx.Err() == nil {
+			slog.Warn("memory recall count prune", "err", err)
+		}
 		if err := s.store.SnapshotStoredTokens(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("stored tokens snapshot", "err", err)
 		}

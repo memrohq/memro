@@ -1,0 +1,15 @@
+{
+  "questions": 6,
+  "categories": 6,
+  "judge": "Codex gpt-6-luna high, blinded arm labels",
+  "correct": {"Memro": 1, "Mem0": 1, "MemPalace": 3},
+  "per_category_correct": {
+    "knowledge-update": {"MemPalace": true, "Memro": false, "Mem0": false},
+    "multi-session": {"MemPalace": false, "Memro": false, "Mem0": false},
+    "single-session-assistant": {"MemPalace": true, "Memro": true, "Mem0": false},
+    "single-session-preference": {"MemPalace": false, "Memro": false, "Mem0": false},
+    "single-session-user": {"MemPalace": true, "Memro": false, "Mem0": true},
+    "temporal-reasoning": {"MemPalace": false, "Memro": false, "Mem0": false}
+  },
+  "interpretation": "Smoke test only; n=6 is too small for meaningful comparative claims."
+}
