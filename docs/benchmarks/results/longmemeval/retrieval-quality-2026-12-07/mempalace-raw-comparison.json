@@ -1,0 +1,227 @@
+{
+  "memro": {
+    "questions": 100,
+    "answerable": 94,
+    "any_session_at_10": 94,
+    "all_sessions_at_10": 86,
+    "distinct_sessions_mean_at_10": 7.56,
+    "latency_ms_p50": 405.6
+  },
+  "MemPalace-raw": {
+    "questions": 100,
+    "answerable": 94,
+    "any_session_at_10": 93,
+    "all_sessions_at_10": 89,
+    "distinct_sessions_mean_at_10": 10.0,
+    "latency_ms_p50": null
+  },
+  "matched_questions": 100,
+  "paired_mcnemar": {
+    "any": {
+      "n": 94,
+      "base_only": 1,
+      "arm_only": 0,
+      "two_sided_exact_p": 1.0
+    },
+    "all": {
+      "n": 94,
+      "base_only": 1,
+      "arm_only": 4,
+      "two_sided_exact_p": 0.375
+    }
+  },
+  "categories": {
+    "knowledge-update": {
+      "memro": {
+        "questions": 16,
+        "answerable": 16,
+        "any_session_at_10": 16,
+        "all_sessions_at_10": 15,
+        "distinct_sessions_mean_at_10": 7.56,
+        "latency_ms_p50": 377.9
+      },
+      "MemPalace-raw": {
+        "questions": 16,
+        "answerable": 16,
+        "any_session_at_10": 16,
+        "all_sessions_at_10": 16,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 1,
+          "two_sided_exact_p": 1.0
+        }
+      }
+    },
+    "multi-session": {
+      "memro": {
+        "questions": 27,
+        "answerable": 25,
+        "any_session_at_10": 25,
+        "all_sessions_at_10": 20,
+        "distinct_sessions_mean_at_10": 8.0,
+        "latency_ms_p50": 400.3
+      },
+      "MemPalace-raw": {
+        "questions": 27,
+        "answerable": 25,
+        "any_session_at_10": 25,
+        "all_sessions_at_10": 22,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 25,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 25,
+          "base_only": 0,
+          "arm_only": 2,
+          "two_sided_exact_p": 0.5
+        }
+      }
+    },
+    "single-session-assistant": {
+      "memro": {
+        "questions": 11,
+        "answerable": 11,
+        "any_session_at_10": 11,
+        "all_sessions_at_10": 11,
+        "distinct_sessions_mean_at_10": 8.27,
+        "latency_ms_p50": 437.3
+      },
+      "MemPalace-raw": {
+        "questions": 11,
+        "answerable": 11,
+        "any_session_at_10": 11,
+        "all_sessions_at_10": 11,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        }
+      }
+    },
+    "single-session-preference": {
+      "memro": {
+        "questions": 6,
+        "answerable": 6,
+        "any_session_at_10": 6,
+        "all_sessions_at_10": 6,
+        "distinct_sessions_mean_at_10": 6.33,
+        "latency_ms_p50": 529.1
+      },
+      "MemPalace-raw": {
+        "questions": 6,
+        "answerable": 6,
+        "any_session_at_10": 6,
+        "all_sessions_at_10": 6,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        }
+      }
+    },
+    "single-session-user": {
+      "memro": {
+        "questions": 14,
+        "answerable": 10,
+        "any_session_at_10": 10,
+        "all_sessions_at_10": 10,
+        "distinct_sessions_mean_at_10": 7.36,
+        "latency_ms_p50": 414.6
+      },
+      "MemPalace-raw": {
+        "questions": 14,
+        "answerable": 10,
+        "any_session_at_10": 10,
+        "all_sessions_at_10": 10,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        }
+      }
+    },
+    "temporal-reasoning": {
+      "memro": {
+        "questions": 26,
+        "answerable": 26,
+        "any_session_at_10": 26,
+        "all_sessions_at_10": 24,
+        "distinct_sessions_mean_at_10": 7.19,
+        "latency_ms_p50": 418.6
+      },
+      "MemPalace-raw": {
+        "questions": 26,
+        "answerable": 26,
+        "any_session_at_10": 25,
+        "all_sessions_at_10": 24,
+        "distinct_sessions_mean_at_10": 10.0,
+        "latency_ms_p50": null
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 26,
+          "base_only": 1,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 26,
+          "base_only": 1,
+          "arm_only": 1,
+          "two_sided_exact_p": 1.0
+        }
+      }
+    }
+  }
+}

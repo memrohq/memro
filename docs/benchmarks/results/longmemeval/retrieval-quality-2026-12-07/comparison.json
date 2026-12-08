@@ -1,0 +1,659 @@
+{
+  "base": "docs\\benchmarks\\results\\longmemeval\\retrieval-quality-2026-12-07\\baseline.jsonl",
+  "arms": {
+    "cap-only": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 93,
+        "n": 94,
+        "rate": 0.9894
+      },
+      "session_all_at_10": {
+        "hits": 86,
+        "n": 94,
+        "rate": 0.9149
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 46,
+        "n": 94,
+        "rate": 0.4894
+      },
+      "distinct_sessions_mean_at_10": 7.36,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 2,
+          "two_sided_exact_p": 0.5
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 12,
+          "two_sided_exact_p": 0.000488
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 17,
+          "arm_only": 2,
+          "two_sided_exact_p": 0.000729
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 16,
+            "n": 16,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 15,
+            "n": 16,
+            "rate": 0.9375
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 10,
+            "n": 16,
+            "rate": 0.625
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 25,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 20,
+            "n": 25,
+            "rate": 0.8
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 7,
+            "n": 25,
+            "rate": 0.28
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 8,
+            "n": 11,
+            "rate": 0.7273
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 3,
+            "n": 6,
+            "rate": 0.5
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 26,
+            "rate": 0.9615
+          },
+          "session_all_at_10": {
+            "hits": 24,
+            "n": 26,
+            "rate": 0.9231
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 8,
+            "n": 26,
+            "rate": 0.3077
+          }
+        }
+      }
+    },
+    "mmr-original": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 94,
+        "n": 94,
+        "rate": 1.0
+      },
+      "session_all_at_10": {
+        "hits": 83,
+        "n": 94,
+        "rate": 0.883
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 42,
+        "n": 94,
+        "rate": 0.4468
+      },
+      "distinct_sessions_mean_at_10": 7.52,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 9,
+          "two_sided_exact_p": 0.003906
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 21,
+          "arm_only": 2,
+          "two_sided_exact_p": 6.6e-05
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 16,
+            "n": 16,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 15,
+            "n": 16,
+            "rate": 0.9375
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 16,
+            "rate": 0.5625
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 25,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 17,
+            "n": 25,
+            "rate": 0.68
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 4,
+            "n": 25,
+            "rate": 0.16
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 11,
+            "rate": 0.8182
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 2,
+            "n": 6,
+            "rate": 0.3333
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 10,
+            "rate": 0.9
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 26,
+            "n": 26,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 24,
+            "n": 26,
+            "rate": 0.9231
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 26,
+            "rate": 0.3462
+          }
+        }
+      }
+    },
+    "mmr-tuned": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 94,
+        "n": 94,
+        "rate": 1.0
+      },
+      "session_all_at_10": {
+        "hits": 86,
+        "n": 94,
+        "rate": 0.9149
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 45,
+        "n": 94,
+        "rate": 0.4787
+      },
+      "distinct_sessions_mean_at_10": 7.56,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 12,
+          "two_sided_exact_p": 0.000488
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 19,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.000855
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 16,
+            "n": 16,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 15,
+            "n": 16,
+            "rate": 0.9375
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 16,
+            "rate": 0.5625
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 16,
+            "rate": 0.0
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 25,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 20,
+            "n": 25,
+            "rate": 0.8
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 5,
+            "n": 25,
+            "rate": 0.2
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 25,
+            "rate": 0.0
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 11,
+            "rate": 0.8182
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 11,
+            "rate": 0.0
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 2,
+            "n": 6,
+            "rate": 0.3333
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 6,
+            "rate": 0.0
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 10,
+            "rate": 0.9
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 10,
+            "rate": 0.0
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 26,
+            "n": 26,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 24,
+            "n": 26,
+            "rate": 0.9231
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 11,
+            "n": 26,
+            "rate": 0.4231
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 0,
+            "n": 26,
+            "rate": 0.0
+          }
+        }
+      },
+      "answer_exchange_all_in_context": {
+        "hits": 0,
+        "n": 94,
+        "rate": 0.0
+      },
+      "paired_direct_vs_context": {
+        "n": 94,
+        "left_only": 45,
+        "right_only": 0,
+        "two_sided_exact_p": 0.0
+      }
+    },
+    "context": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 94,
+        "n": 94,
+        "rate": 1.0
+      },
+      "session_all_at_10": {
+        "hits": 86,
+        "n": 94,
+        "rate": 0.9149
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 45,
+        "n": 94,
+        "rate": 0.4787
+      },
+      "distinct_sessions_mean_at_10": 7.56,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 12,
+          "two_sided_exact_p": 0.000488
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 19,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.000855
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 16,
+            "n": 16,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 15,
+            "n": 16,
+            "rate": 0.9375
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 16,
+            "rate": 0.5625
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 11,
+            "n": 16,
+            "rate": 0.6875
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 25,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 20,
+            "n": 25,
+            "rate": 0.8
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 5,
+            "n": 25,
+            "rate": 0.2
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 10,
+            "n": 25,
+            "rate": 0.4
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 11,
+            "rate": 0.8182
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 2,
+            "n": 6,
+            "rate": 0.3333
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 10,
+            "rate": 0.9
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 26,
+            "n": 26,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 24,
+            "n": 26,
+            "rate": 0.9231
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 11,
+            "n": 26,
+            "rate": 0.4231
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 17,
+            "n": 26,
+            "rate": 0.6538
+          }
+        }
+      },
+      "answer_exchange_all_in_context": {
+        "hits": 65,
+        "n": 94,
+        "rate": 0.6915
+      },
+      "paired_direct_vs_context": {
+        "n": 94,
+        "left_only": 0,
+        "right_only": 20,
+        "two_sided_exact_p": 2e-06
+      }
+    }
+  }
+}
