@@ -27,6 +27,7 @@ their own names (`*.bak`, `*.partial-*`) and aren't counted in any post.
 | `locomo/locomo-openai` | LoCoMo scores | none yet |
 | `longmemeval/memory-systems-2026-12-07` | Mem0 raw retrieval run, dated Memro/MemPalace retrieval reference, and 6-question Codex QA smoke test; Supermemory pilot stopped before scoring | [2026-12-07](../journal/2026-12-07-memory-systems.md) |
 | `longmemeval/retrieval-quality-2026-12-07`, `retrieval-quality-2026-12-08` | retrieval-diversity, context, temporal/update, decomposition, reranking and abstention arms; same-day Memro/Mem0/MemPalace comparison (Dec 8 Mem0 top-10 scores corrected) | [2026-12-08](../journal/2026-12-08-longmemeval-retrieval-quality.md) |
+| `longmemeval/reproduce-2026-12-08` | one-script rerun of the Memro/Mem0/MemPalace retrieval comparison on macOS | [2026-12-09](../journal/2026-12-09-reproduce-retrieval-comparison.md) |
 
 Print a coordination or relay table again with the harness's `--report`:
 

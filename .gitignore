@@ -56,6 +56,7 @@ identity.json
 bench/venv/
 bench/longmemeval/runs/ledger.json
 bench/longmemeval/runs/ci-*/
+bench/longmemeval/runs/reproduce-*/
 bench/longmemeval/runs/embed_cache.sqlite
 bench/cf/.env
 bench/cf/cache/

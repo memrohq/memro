@@ -11,7 +11,9 @@ import ctypes.wintypes
 import json
 import os
 import pathlib
+import re
 import statistics
+import subprocess
 import sys
 import time
 import types
@@ -225,6 +227,13 @@ def available_ram_gb():
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             raise OSError("GlobalMemoryStatusEx failed")
         return status.ullAvailPhys / (1024 ** 3)
+    if sys.platform == "darwin":
+        # macOS has no SC_AVPHYS_PAGES; free, inactive and speculative pages are reclaimable.
+        stats = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+        page_size = int(re.search(r"page size of (\d+) bytes", stats).group(1))
+        pages = sum(int(re.search(rf"Pages {name}:\s+(\d+)", stats).group(1))
+                    for name in ("free", "inactive", "speculative"))
+        return pages * page_size / (1024 ** 3)
     pages = os.sysconf("SC_AVPHYS_PAGES")
     page_size = os.sysconf("SC_PAGE_SIZE")
     return pages * page_size / (1024 ** 3)
