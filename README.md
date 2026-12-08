@@ -1,5 +1,7 @@
 # Memro: long-term memory and coordination for coding agents
 
+**English** | [Español](docs/i18n/README.es.md) | [简体中文](docs/i18n/README.zh-CN.md) | [Français](docs/i18n/README.fr.md) | [日本語](docs/i18n/README.ja.md) | [Deutsch](docs/i18n/README.de.md) | [Português (Brasil)](docs/i18n/README.pt-BR.md)
+
 **Your coding agents remember what earlier sessions learned, follow the rules you set in every tool, and stop overwriting each other's files.** Claude Code, Codex, Cursor, Gemini CLI and OpenCode, in a plain terminal or in herdr, T3 Code and Orca.
 
 ```bash
