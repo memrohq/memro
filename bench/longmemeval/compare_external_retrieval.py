@@ -27,15 +27,20 @@ def normalized(row, fallback_gold=None):
                   row.get("retrieval_results", {}).get("ranked_items", [])]
     top = set(ranked[:10])
     answerable = bool(gold) and not str(row.get("question_id", "")).endswith("_abs")
+    direct = row.get("answer_exchange_all_at_10")
+    context = row.get("answer_exchange_all_in_context", direct)
     return {"gold": gold, "top": top, "answerable": answerable,
             "any": bool(gold & top), "all": bool(gold) and gold <= top,
             "category": row.get("question_type", row.get("type", "unknown")),
+            "direct": direct, "context": context,
+            "has_results": bool(row.get("hit_count", row.get("retrieved_items", len(ranked)))),
             "latency_ms": row.get("latency_ms")}
 
 
 def paired(base, arm, key):
     pairs = [(base[qid][key], arm[qid][key]) for qid in base.keys() & arm.keys()
-             if base[qid]["answerable"] and arm[qid]["answerable"]]
+             if base[qid]["answerable"] and arm[qid]["answerable"]
+             and base[qid][key] is not None and arm[qid][key] is not None]
     left_only = sum(a and not b for a, b in pairs)
     right_only = sum(b and not a for a, b in pairs)
     n = left_only + right_only
@@ -51,11 +56,16 @@ def paired(base, arm, key):
 def metrics(rows):
     scored = [r for r in rows.values() if r["answerable"]]
     latencies = [r["latency_ms"] for r in rows.values() if r["latency_ms"] is not None]
-    return {"questions": len(rows), "answerable": len(scored),
+    unanswerable = [r for r in rows.values() if not r["answerable"]]
+    return {"questions": len(rows), "answerable": len(scored), "unanswerable": len(unanswerable),
+            "unanswerable_with_results": sum(r["has_results"] for r in unanswerable),
             "any_session_at_10": sum(r["any"] for r in scored),
             "all_sessions_at_10": sum(r["all"] for r in scored),
+            "exact_answer_exchanges_direct": sum(bool(r["direct"]) for r in scored if r["direct"] is not None),
+            "exact_answer_exchanges_context": sum(bool(r["context"]) for r in scored if r["context"] is not None),
             "distinct_sessions_mean_at_10": round(sum(len(r["top"]) for r in rows.values()) / max(1, len(rows)), 2),
-            "latency_ms_p50": round(statistics.median(latencies), 1) if latencies else None}
+            "latency_ms_p50": round(statistics.median(latencies), 1) if latencies else None,
+            "latency_ms_p95": round(sorted(latencies)[min(len(latencies)-1, int((len(latencies)-1)*0.95))], 1) if latencies else None}
 
 
 def main():
@@ -72,7 +82,7 @@ def main():
     matched = base.keys() & other.keys()
     report = {"memro": metrics(base), name: metrics(other),
               "matched_questions": len(matched),
-              "paired_mcnemar": {metric: paired(base, other, metric) for metric in ("any", "all")},
+              "paired_mcnemar": {metric: paired(base, other, metric) for metric in ("any", "all", "direct", "context")},
               "categories": {}}
     by_category = defaultdict(list)
     for qid in matched:
@@ -82,7 +92,7 @@ def main():
         other_cat = {qid: other[qid] for qid in qids}
         report["categories"][category] = {
             "memro": metrics(base_cat), name: metrics(other_cat),
-            "paired_mcnemar": {metric: paired(base_cat, other_cat, metric) for metric in ("any", "all")}}
+            "paired_mcnemar": {metric: paired(base_cat, other_cat, metric) for metric in ("any", "all", "direct", "context")}}
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 

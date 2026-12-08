@@ -6,6 +6,8 @@ Example (from WSL):
   python3 retrieve_only.py --subset subset_100.json --out runs/retrieval-baseline/hits.jsonl
 """
 import argparse
+import ctypes
+import ctypes.wintypes
 import json
 import os
 import pathlib
@@ -52,7 +54,11 @@ if os.name == "nt":
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--subset", default="subset_100.json")
+    parser.add_argument("--all", action="store_true", help="Run every question in the dataset, including abstention questions")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--memory-floor-gb", type=float, default=1.5,
+                        help="Stop before starting another question if system available RAM is below this value")
+    parser.add_argument("--progress-every", type=int, default=50)
     parser.add_argument("--summary-only", action="store_true",
                         help="Recompute the aggregate summary from an existing JSONL without API access")
     args = parser.parse_args()
@@ -76,14 +82,12 @@ def main():
         print(json.dumps(summary, indent=2), flush=True)
         return
 
-    subset_path = pathlib.Path(args.subset)
-    if not subset_path.exists():
-        subset_path = harness.ROOT / args.subset
-    qids = json.loads(subset_path.read_text(encoding="utf-8"))
-    questions = {q["question_id"]: q for q in harness.load_data()}
-    missing = [qid for qid in qids if qid not in questions]
-    if missing:
-        raise SystemExit(f"subset contains {len(missing)} IDs absent from the dataset")
+    qids = None
+    if not args.all:
+        subset_path = pathlib.Path(args.subset)
+        if not subset_path.exists():
+            subset_path = harness.ROOT / args.subset
+        qids = set(json.loads(subset_path.read_text(encoding="utf-8")))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     client = MemroClient(base_url=harness.API)
@@ -95,11 +99,21 @@ def main():
             except (ValueError, KeyError):
                 continue
 
+    selected_seen = set()
+    index = 0
     with out_path.open("a", encoding="utf-8") as out:
-        for index, qid in enumerate(qids, 1):
+        dataset_path = pathlib.Path(os.environ.get("LONGMEMEVAL_DATA", harness.DATA))
+        for q in iter_dataset_questions(dataset_path):
+            qid = q["question_id"]
+            if qids is not None and qid not in qids:
+                continue
+            selected_seen.add(qid)
+            index += 1
             if qid in completed:
                 continue
-            q = questions[qid]
+            available_gb = available_ram_gb()
+            if available_gb < args.memory_floor_gb:
+                raise SystemExit(f"RAM GUARD STOP before {qid}: available {available_gb:.2f} GB < {args.memory_floor_gb:.2f} GB")
             agent = harness.new_agent(client)
             started = time.time()
             try:
@@ -134,9 +148,18 @@ def main():
                 }
                 out.write(json.dumps(row) + "\n")
                 out.flush()
-                print(f"{index}/{len(qids)} {qid} {row['distinct_sessions_at_10']} distinct; {row['latency_ms']:.0f} ms", flush=True)
+                available_gb = available_ram_gb()
+                if index % args.progress_every == 0 or index == 500:
+                    print(f"{index}/500 questions complete; available RAM {available_gb:.2f} GB; latest search {row['latency_ms']:.0f} ms", flush=True)
+                if available_gb < args.memory_floor_gb:
+                    raise SystemExit(f"RAM GUARD STOP after {qid}: available {available_gb:.2f} GB < {args.memory_floor_gb:.2f} GB")
             finally:
                 harness.drop_agent(agent)
+
+    if qids is not None:
+        missing = qids - selected_seen
+        if missing:
+            raise SystemExit(f"subset contains {len(missing)} IDs absent from the dataset")
 
     scored = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     summary = summarize(scored)
@@ -150,6 +173,61 @@ def main():
     summary_path = out_path.with_suffix(".summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
+
+
+def iter_dataset_questions(path):
+    """Yield one top-level question at a time to avoid materializing 277 MB JSON."""
+    decoder = json.JSONDecoder()
+    with pathlib.Path(path).open("r", encoding="utf-8") as source:
+        buffer = ""
+        started = False
+        eof = False
+        while True:
+            if not started:
+                while "[" not in buffer:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        raise ValueError("dataset JSON has no array start")
+                    buffer += chunk
+                buffer = buffer[buffer.index("[") + 1:]
+                started = True
+            buffer = buffer.lstrip()
+            if buffer.startswith(","):
+                buffer = buffer[1:]
+                continue
+            if buffer.startswith("]"):
+                return
+            try:
+                item, end = decoder.raw_decode(buffer)
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    eof = True
+                buffer += chunk
+                continue
+            yield item
+            buffer = buffer[end:]
+
+
+def available_ram_gb():
+    """Return system-available RAM (not process RSS), for the run safety guard."""
+    if os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.wintypes.DWORD), ("dwMemoryLoad", ctypes.wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        status = MemoryStatus()
+        status.dwLength = ctypes.sizeof(status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise OSError("GlobalMemoryStatusEx failed")
+        return status.ullAvailPhys / (1024 ** 3)
+    pages = os.sysconf("SC_AVPHYS_PAGES")
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    return pages * page_size / (1024 ** 3)
 
 
 def summarize(rows):
