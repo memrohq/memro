@@ -117,11 +117,9 @@ try {
   const fastMode = await until("B fast mode", async () => (await fetch(`http://127.0.0.1:${B.port}/coordination/status`, { headers: { Authorization: `Bearer ${B.settings().token}` } }).then((r) => r.json()).catch(() => ({}))).mode === "fast");
   check(fastMode, "B switches to fast mode for a peer with the same repo identity");
   const b1 = B.edit("b1bbbbbb0001", "cart.js");
-  check(b1.decision === undefined && /on another machine/.test(b1.note), "machine B: same file allowed with a merge-conflict warning (other machine, advisory)", b1.note.slice(0, 80));
-
-  // Events from B reach the server.
-  const evented = await until("event synced", async () => ((await cloud("/coordination/events")).events || []).some((e) => e.outcome === "warn" && e.resource === "shop/cart.js"));
-  check(evented, "machine B's warning is recorded on the server");
+  // Another machine's claim is advisory: the edit goes ahead, and conflicts are
+  // left to merge-tree prediction (ADR 0040) instead of a warning per claim.
+  check(b1.decision === undefined && !/merge conflict/.test(b1.note), "machine B: same file allowed silently (other machine, advisory)", b1.note.slice(0, 80));
 
   // A third machine first uses a different repo identity, so it stays in batch
   // mode. Its claim must still reach the board within the 12 s batch bound.
