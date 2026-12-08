@@ -55,7 +55,7 @@ function machine(name, port) {
   // The installed hook imports these beside itself. Copy the same adapters as
   // clients.installHooks so the e2e exercises the installed layout, not a
   // broken single-file approximation that exits before the coordinator runs.
-  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js"]) {
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
     const source = new URL(module, SRC);
     if (fs.existsSync(source)) fs.copyFileSync(source, path.join(hooks, module));
   }
