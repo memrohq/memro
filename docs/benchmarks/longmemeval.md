@@ -117,3 +117,26 @@ BASELINE=rag python bench/longmemeval/run.py --subset --name arm-rag-100
 python bench/longmemeval/compare.py bench/longmemeval/runs/baseline-100 bench/longmemeval/runs/ci-subset --ci-gate
 ```
 
+
+## 6. Reproduce the retrieval comparison (Memro, Mem0, MemPalace)
+
+One script runs the same-day comparison from the [2026-12-08 journal](journal/2026-12-08-longmemeval-retrieval-quality.md) on macOS or Linux. It is free: local MiniLM embeddings, and no model calls for any system.
+
+```bash
+git clone https://github.com/memrohq/memro && cd memro
+bench/longmemeval/reproduce_retrieval_comparison.sh   # downloads LongMemEval-S if you don't pass a path
+```
+
+Needs Docker, Go, Python 3.10–3.12 (set `PYTHON=python3.11` if `python3.12` isn't installed) and curl. It takes about an hour and about 4 GB of RAM.
+
+What it runs, on the same 100 questions (`subset_100.json`, 94 answerable), top 10 results each:
+
+| System | Setup |
+|---|---|
+| Memro | Local server from this repo, with per-session cap 2, MMR and session context (the 2026-12-08 defaults) |
+| Mem0 OSS | Raw exchanges (`infer=False`), FastEmbed MiniLM and local Qdrant: `mem0_full_500.py` on the 100-question file |
+| MemPalace 3.12.0 | MemPalace's own `benchmarks/longmemeval_bench.py` from its v3.12.0 tag, raw mode, one document per session |
+
+It prints "any session in the top 10" and "all sessions in the top 10" for each system, plus exact McNemar p-values for Memro against each. Rows are saved to `bench/longmemeval/runs/reproduce-<date>/` with IDs only, no question or memory text.
+
+Read the result as retrieval evidence, not answer quality: no model answers the questions here. The systems also store different units (Memro and Mem0 single exchanges; MemPalace whole sessions, so its ten results are always ten different sessions).

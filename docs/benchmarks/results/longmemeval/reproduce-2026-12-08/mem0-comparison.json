@@ -1,0 +1,381 @@
+{
+  "memro": {
+    "questions": 100,
+    "answerable": 94,
+    "unanswerable": 6,
+    "unanswerable_with_results": 6,
+    "any_session_at_10": 93,
+    "all_sessions_at_10": 88,
+    "exact_answer_exchanges_direct": 58,
+    "exact_answer_exchanges_context": 0,
+    "distinct_sessions_mean_at_10": 7.5,
+    "latency_ms_p50": 2420.5,
+    "latency_ms_p95": 5899.4
+  },
+  "Mem0-raw": {
+    "questions": 100,
+    "answerable": 94,
+    "unanswerable": 6,
+    "unanswerable_with_results": 6,
+    "any_session_at_10": 91,
+    "all_sessions_at_10": 86,
+    "exact_answer_exchanges_direct": 76,
+    "exact_answer_exchanges_context": 76,
+    "distinct_sessions_mean_at_10": 4.58,
+    "latency_ms_p50": 1152.2,
+    "latency_ms_p95": 1284.9
+  },
+  "matched_questions": 100,
+  "paired_mcnemar": {
+    "any": {
+      "n": 94,
+      "base_only": 2,
+      "arm_only": 0,
+      "two_sided_exact_p": 0.5
+    },
+    "all": {
+      "n": 94,
+      "base_only": 2,
+      "arm_only": 0,
+      "two_sided_exact_p": 0.5
+    },
+    "direct": {
+      "n": 94,
+      "base_only": 2,
+      "arm_only": 20,
+      "two_sided_exact_p": 0.000121
+    },
+    "context": {
+      "n": 94,
+      "base_only": 0,
+      "arm_only": 76,
+      "two_sided_exact_p": 0.0
+    }
+  },
+  "categories": {
+    "knowledge-update": {
+      "memro": {
+        "questions": 16,
+        "answerable": 16,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 16,
+        "all_sessions_at_10": 16,
+        "exact_answer_exchanges_direct": 12,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 7.44,
+        "latency_ms_p50": 2206.1,
+        "latency_ms_p95": 3961.6
+      },
+      "Mem0-raw": {
+        "questions": 16,
+        "answerable": 16,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 16,
+        "all_sessions_at_10": 16,
+        "exact_answer_exchanges_direct": 15,
+        "exact_answer_exchanges_context": 15,
+        "distinct_sessions_mean_at_10": 4.44,
+        "latency_ms_p50": 1105.2,
+        "latency_ms_p95": 1189.1
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "direct": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "context": {
+          "n": 16,
+          "base_only": 0,
+          "arm_only": 15,
+          "two_sided_exact_p": 6.1e-05
+        }
+      }
+    },
+    "multi-session": {
+      "memro": {
+        "questions": 27,
+        "answerable": 25,
+        "unanswerable": 2,
+        "unanswerable_with_results": 2,
+        "any_session_at_10": 25,
+        "all_sessions_at_10": 20,
+        "exact_answer_exchanges_direct": 10,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 7.81,
+        "latency_ms_p50": 2489.2,
+        "latency_ms_p95": 4114.8
+      },
+      "Mem0-raw": {
+        "questions": 27,
+        "answerable": 25,
+        "unanswerable": 2,
+        "unanswerable_with_results": 2,
+        "any_session_at_10": 24,
+        "all_sessions_at_10": 20,
+        "exact_answer_exchanges_direct": 17,
+        "exact_answer_exchanges_context": 17,
+        "distinct_sessions_mean_at_10": 4.26,
+        "latency_ms_p50": 1157.5,
+        "latency_ms_p95": 1266.5
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 25,
+          "base_only": 1,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 25,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "direct": {
+          "n": 25,
+          "base_only": 0,
+          "arm_only": 7,
+          "two_sided_exact_p": 0.015625
+        },
+        "context": {
+          "n": 25,
+          "base_only": 0,
+          "arm_only": 17,
+          "two_sided_exact_p": 1.5e-05
+        }
+      }
+    },
+    "single-session-assistant": {
+      "memro": {
+        "questions": 11,
+        "answerable": 11,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 11,
+        "all_sessions_at_10": 11,
+        "exact_answer_exchanges_direct": 9,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 7.82,
+        "latency_ms_p50": 5111.7,
+        "latency_ms_p95": 7130.5
+      },
+      "Mem0-raw": {
+        "questions": 11,
+        "answerable": 11,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 11,
+        "all_sessions_at_10": 11,
+        "exact_answer_exchanges_direct": 11,
+        "exact_answer_exchanges_context": 11,
+        "distinct_sessions_mean_at_10": 4.82,
+        "latency_ms_p50": 1182.3,
+        "latency_ms_p95": 1226.7
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "direct": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 2,
+          "two_sided_exact_p": 0.5
+        },
+        "context": {
+          "n": 11,
+          "base_only": 0,
+          "arm_only": 11,
+          "two_sided_exact_p": 0.000977
+        }
+      }
+    },
+    "single-session-preference": {
+      "memro": {
+        "questions": 6,
+        "answerable": 6,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 6,
+        "all_sessions_at_10": 6,
+        "exact_answer_exchanges_direct": 3,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 6.33,
+        "latency_ms_p50": 3025.1,
+        "latency_ms_p95": 3574.6
+      },
+      "Mem0-raw": {
+        "questions": 6,
+        "answerable": 6,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 6,
+        "all_sessions_at_10": 6,
+        "exact_answer_exchanges_direct": 6,
+        "exact_answer_exchanges_context": 6,
+        "distinct_sessions_mean_at_10": 4.17,
+        "latency_ms_p50": 1180.8,
+        "latency_ms_p95": 1256.4
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "direct": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "context": {
+          "n": 6,
+          "base_only": 0,
+          "arm_only": 6,
+          "two_sided_exact_p": 0.03125
+        }
+      }
+    },
+    "single-session-user": {
+      "memro": {
+        "questions": 14,
+        "answerable": 10,
+        "unanswerable": 4,
+        "unanswerable_with_results": 4,
+        "any_session_at_10": 10,
+        "all_sessions_at_10": 10,
+        "exact_answer_exchanges_direct": 9,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 7.57,
+        "latency_ms_p50": 1363.1,
+        "latency_ms_p95": 2208.8
+      },
+      "Mem0-raw": {
+        "questions": 14,
+        "answerable": 10,
+        "unanswerable": 4,
+        "unanswerable_with_results": 4,
+        "any_session_at_10": 10,
+        "all_sessions_at_10": 10,
+        "exact_answer_exchanges_direct": 10,
+        "exact_answer_exchanges_context": 10,
+        "distinct_sessions_mean_at_10": 5.07,
+        "latency_ms_p50": 1218.7,
+        "latency_ms_p95": 1383.2
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "direct": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 1,
+          "two_sided_exact_p": 1.0
+        },
+        "context": {
+          "n": 10,
+          "base_only": 0,
+          "arm_only": 10,
+          "two_sided_exact_p": 0.001953
+        }
+      }
+    },
+    "temporal-reasoning": {
+      "memro": {
+        "questions": 26,
+        "answerable": 26,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 25,
+        "all_sessions_at_10": 25,
+        "exact_answer_exchanges_direct": 15,
+        "exact_answer_exchanges_context": 0,
+        "distinct_sessions_mean_at_10": 7.31,
+        "latency_ms_p50": 2888.8,
+        "latency_ms_p95": 4408.2
+      },
+      "Mem0-raw": {
+        "questions": 26,
+        "answerable": 26,
+        "unanswerable": 0,
+        "unanswerable_with_results": 0,
+        "any_session_at_10": 24,
+        "all_sessions_at_10": 23,
+        "exact_answer_exchanges_direct": 17,
+        "exact_answer_exchanges_context": 17,
+        "distinct_sessions_mean_at_10": 4.73,
+        "latency_ms_p50": 1134.8,
+        "latency_ms_p95": 1206.2
+      },
+      "paired_mcnemar": {
+        "any": {
+          "n": 26,
+          "base_only": 1,
+          "arm_only": 0,
+          "two_sided_exact_p": 1.0
+        },
+        "all": {
+          "n": 26,
+          "base_only": 2,
+          "arm_only": 0,
+          "two_sided_exact_p": 0.5
+        },
+        "direct": {
+          "n": 26,
+          "base_only": 2,
+          "arm_only": 4,
+          "two_sided_exact_p": 0.6875
+        },
+        "context": {
+          "n": 26,
+          "base_only": 0,
+          "arm_only": 17,
+          "two_sided_exact_p": 1.5e-05
+        }
+      }
+    }
+  }
+}
