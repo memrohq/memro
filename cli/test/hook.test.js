@@ -592,9 +592,25 @@ test("Antigravity publishes working then idle without ending while background wo
   await run({ ...base, hookEventName: "PreInvocation" }, cfg, "antigravity");
   await run({ ...base, hookEventName: "Stop", fullyIdle: false }, cfg, "antigravity");
   assert.deepEqual(await run({ ...base, hookEventName: "Stop", fullyIdle: true }, cfg, "antigravity"), { decision: "allow" });
-  assert.deepEqual(calls.map(({ route }) => route), Array(3).fill("/coordination/claim"));
+  // The prompt also reads the inbox, which Antigravity can inject as a step.
+  assert.deepEqual(calls.map(({ route }) => route), ["/coordination/claim", "/coordination/claim", "/coordination/active", "/coordination/claim"]);
   const statuses = calls.filter(({ body }) => body?.resource === "agents/antigravity:2454a9b8");
   assert.deepEqual(statuses.map(({ body }) => body.status.state), ["idle", "working", "idle"]);
+});
+
+test("Antigravity gets inbox messages as an injected step, and its tool calls only report status", async () => {
+  const base = { conversationId: "7d1c0e2a-0000-4000-8000-000000000001", cwd: TEST_DIR, lastUserInput: "Ship it" };
+  const session = "antigravity:7d1c0e2a";
+  serve((route) => route === "/coordination/active"
+    ? { claims: [], intents: [{ id: "m1", resource: `inbox/${session}`, session_id: "codex:aa\u001b[2J", intent: "rebase first\u0007" }] }
+    : { granted: true });
+  const prompt = await run({ ...base, hookEventName: "PreInvocation" }, cfg, "antigravity");
+  const injected = prompt.injectSteps[0].systemMessage.systemMessage;
+  assert.match(injected, /from codex:aa\[2J: rebase first/);
+  assert.doesNotMatch(injected, /[\u0007\u001b]/, "control characters from other agents are stripped");
+  calls.length = 0;
+  assert.deepEqual(await run({ ...base, hookEventName: "PreToolUse", toolCall: { name: "write_to_file" } }, cfg, "antigravity"), { decision: "allow" });
+  assert.ok(calls.every(({ body }) => body?.resource === `agents/${session}`), "a status-only tool call claims no files");
 });
 
 test("simultaneous Codex and OpenCode sessions have different agent IDs", () => {

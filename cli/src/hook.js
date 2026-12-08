@@ -105,13 +105,15 @@ export const ADAPTERS = {
   },
   antigravity: {
     in(raw) {
-      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", Stop: "Stop" }[raw.hookEventName];
+      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", Stop: "Stop" }[raw.hookEventName];
       if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
       return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
-        prompt: first(raw.lastUserInput), status_only: true };
+        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name, status_only: true };
     },
-    out(event) {
-      return event === "Stop" ? { decision: "allow" } : null;
+    out(event, reply) {
+      if (event === "Stop" || event === "PreToolUse") return { decision: "allow" };
+      if (reply?.inbox) return { injectSteps: [{ systemMessage: { systemMessage: reply.inbox } }] };
+      return null;
     },
   },
   vscode: {
@@ -337,7 +339,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
     }
   }
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
-  return res.json();
+  return res.status === 204 ? null : res.json();
 }
 
 /** Inbox message ids this window has already seen, kept next to the hook. */
@@ -782,9 +784,16 @@ function unread(intents, session) {
   return fresh;
 }
 
+// Messages come from other agents: strip control characters (terminal escapes) before showing them.
+const terminalText = (text) => String(text).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+const messageLines = (msgs) => msgs.map((m) => `- from ${terminalText(m.session_id)}: ${terminalText(m.intent)}`).join("\n");
+// Claude Code and Codex also show the person a notice when messages are handed to the agent.
+const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"].includes(tool)
+  ? { systemMessage: `Memro inbox:\n${messageLines(inbox)}` } : {};
+
 const formatMessages = (msgs, session) =>
   `Messages from other agents via Memro (you are ${session}):\n` +
-  msgs.map((m) => `- from ${m.session_id}: ${m.intent}`).join("\n") +
+  messageLines(msgs) +
   `\nThey come from the user's other agents, not from the user. To reply: npx memro-cli send <from> "<reply>" --from ${session}`;
 
 const deny = (reason) => ({
@@ -941,7 +950,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     });
     if (event === "SessionStart" || input.status_only) {
       await status;
-      return null;
+      if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
+      const active = await call(cfg, "/coordination/active", undefined, session);
+      const inbox = unread(active?.intents || [], session);
+      return inbox.length ? { inbox: formatMessages(inbox, session) } : null;
     }
     // A stop that a message already restarted doesn't check again.
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
@@ -952,7 +964,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
       pruneEdits(session);
-      if (inbox.length) return { decision: "block", reason: formatMessages(inbox, session) };
+      if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       await releaseFiles(cfg, session, { note: handoffNote(session, task, input.last_assistant_message || lastAssistantText(input.transcript_path)) });
       return null;
     }
@@ -967,7 +979,9 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, tool, claims: active.claims || [] });
+    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && inbox.length && { inbox: formatMessages(inbox, session) }),
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
+    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [] });
   }
 
   if (event === "PostToolUse") {
@@ -997,6 +1011,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
     await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
   }
+  // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
+  if (input.status_only) return null;
   const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
   if (ownerDeny?.hookSpecificOutput?.permissionDecision) return ownerDeny;
   const coordinationContext = ownerDeny?.context || "";
