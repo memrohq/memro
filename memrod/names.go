@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -74,7 +76,95 @@ func checkoutOf(cwd string) string {
 	return checkout
 }
 
+// branchMetadata mirrors the hook's compact status tags. Paths only are
+// included, capped so a busy branch cannot make the board status unbounded.
+func branchMetadata(cwd string) (string, []string) {
+	branch := git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+	if branch == "" || branch == "HEAD" {
+		return "", nil
+	}
+	top := git(cwd, "rev-parse", "--show-toplevel")
+	if top == "" {
+		return branch, nil
+	}
+	base := git(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+	if base == "" {
+		for _, candidate := range []string{"origin/main", "main", "origin/master", "master"} {
+			if git(cwd, "rev-parse", "--verify", candidate) != "" {
+				base = candidate
+				break
+			}
+		}
+	}
+	paths := map[string]bool{}
+	if base != "" {
+		for _, name := range strings.Split(git(cwd, "diff", "--name-only", "-z", base+"...HEAD"), "\x00") {
+			if name != "" {
+				paths[name] = true
+			}
+		}
+	}
+	for _, entry := range strings.Split(git(cwd, "status", "--porcelain", "-z", "--untracked-files=all"), "\x00") {
+		if len(entry) > 3 {
+			name := entry[3:]
+			if i := strings.Index(name, " -> "); i >= 0 {
+				name = name[i+4:]
+			}
+			paths[name] = true
+		}
+	}
+	files := make([]string, 0, len(paths))
+	for name := range paths {
+		resource, _ := locate(filepath.Join(top, name), cwd)
+		files = append(files, resource)
+	}
+	sort.Strings(files)
+	if len(files) > 60 {
+		files = files[:60]
+	}
+	return branch, files
+}
+
+func statusTags(cwd string) []string {
+	branch, files := branchMetadata(cwd)
+	tags := []string{checkoutOf(cwd)}
+	if branch != "" {
+		tags = append(tags, "memro-branch:"+url.PathEscape(branch))
+	}
+	if len(files) > 0 {
+		encoded := make([]string, 0, len(files))
+		size := 0
+		for _, file := range files {
+			value := url.PathEscape(file)
+			separator := 0
+			if len(encoded) > 0 {
+				separator = 1
+			}
+			if len(encoded) >= 40 || size+len(value)+separator > 1400 {
+				break
+			}
+			encoded = append(encoded, value)
+			size += len(value) + separator
+		}
+		if len(encoded) > 0 {
+			tags = append(tags, "memro-files:"+strings.Join(encoded, ","))
+		}
+	}
+	return tags
+}
+
 var spaces = regexp.MustCompile(`\s+`)
+var (
+	secretToken    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b`)
+	bearerToken    = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/-]{12,}`)
+	keyValueSecret = regexp.MustCompile(`(?i)\b(api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+`)
+)
+
+func redactTask(text string) string {
+	text = secretToken.ReplaceAllString(text, "[redacted]")
+	text = bearerToken.ReplaceAllString(text, `${1}[redacted]`)
+	return keyValueSecret.ReplaceAllString(text, `${1}=[redacted]`)
+}
 
 func clip(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
@@ -87,7 +177,7 @@ func clip(s string, n int) string {
 func taskOf(prompt string) string {
 	for _, line := range strings.Split(prompt, "\n") {
 		if t := strings.TrimSpace(spaces.ReplaceAllString(line, " ")); t != "" {
-			return clip(t, 80)
+			return clip(redactTask(t), 80)
 		}
 	}
 	return ""

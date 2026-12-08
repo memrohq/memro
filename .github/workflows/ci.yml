@@ -178,10 +178,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - run: npm test
+      - run: node --test --test-timeout=90000 --test-concurrency=8
         working-directory: cli
       - run: node bin/memro.js --help
         working-directory: cli
+
+  coordination-worktrees:
+    name: Coordination v3 (fake worktree agents)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python bench/coordination/worktrees_v3.py --runs 20 --seeds 101 202 303 404 505 606 707 808 909 1001 1102 1203 1304 1405 1506 1607 1708 1809 1910 2011 --out bench/runs/coordination/ci-worktrees-v3/results.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coordination-v3-fake-worktrees
+          path: bench/runs/coordination/ci-worktrees-v3/results.jsonl
 
   dashboard:
     name: Dashboard

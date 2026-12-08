@@ -25,6 +25,8 @@ their own names (`*.bak`, `*.partial-*`) and aren't counted in any post.
 | `longmemeval/write-raw-100`, `write-facts-haiku-100` | raw exchanges vs Haiku-extracted facts | [2026-11-22](../journal/2026-11-22-longmemeval-model-writes.md) |
 | `github-history/run-20261122`, `run-slim-20261122` | GitHub history: gh vs Memro connector recall vs facts, 30 questions × 4 arms; then gh vs Memro with all tools vs 3 tools | [2026-11-22](../journal/2026-11-22-github-history.md) |
 | `locomo/locomo-openai` | LoCoMo scores | none yet |
+| `longmemeval/memory-systems-2026-12-07` | Mem0 raw retrieval run, dated Memro/MemPalace retrieval reference, and 6-question Codex QA smoke test; Supermemory pilot stopped before scoring | [2026-12-07](../journal/2026-12-07-memory-systems.md) |
+| `longmemeval/retrieval-quality-2026-12-07`, `retrieval-quality-2026-12-08` | retrieval-diversity, context, temporal/update, decomposition, reranking and abstention arms; same-day Memro/Mem0/MemPalace comparison (Dec 8 Mem0 top-10 scores corrected) | [2026-12-08](../journal/2026-12-08-longmemeval-retrieval-quality.md) |
 
 Print a coordination or relay table again with the harness's `--report`:
 

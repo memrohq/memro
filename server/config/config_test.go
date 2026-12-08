@@ -17,3 +17,60 @@ func TestConnectorCallbackDefault(t *testing.T) {
 		t.Fatalf("callback base %q", got)
 	}
 }
+
+func TestSearchMaxPerSessionDefaultAndOverride(t *testing.T) {
+	t.Setenv("SEARCH_MAX_PER_SESSION", "")
+	cfg := Load()
+	if got := cfg.SearchMaxPerSession; got != 2 {
+		t.Fatalf("default search max per session = %d, want 2", got)
+	}
+	if !cfg.SearchMMREnabled {
+		t.Fatal("MMR diversity should be enabled by default")
+	}
+	t.Setenv("SEARCH_MAX_PER_SESSION", "4")
+	if got := Load().SearchMaxPerSession; got != 4 {
+		t.Fatalf("configured search max per session = %d, want 4", got)
+	}
+	t.Setenv("SEARCH_MMR_ENABLED", "false")
+	if got := Load().SearchMMREnabled; got {
+		t.Fatal("SEARCH_MMR_ENABLED=false should disable MMR")
+	}
+}
+
+func TestSearchMinimumSimilarityConfig(t *testing.T) {
+	t.Setenv("SEARCH_MIN_SIMILARITY", "0.37")
+	if got := Load().SearchMinSimilarity; got != 0.37 {
+		t.Fatalf("minimum similarity = %v, want 0.37", got)
+	}
+	t.Setenv("SEARCH_MIN_SIMILARITY", "1.5")
+	if got := Load().SearchMinSimilarity; got != 0 {
+		t.Fatalf("out-of-range minimum similarity = %v, want disabled", got)
+	}
+}
+
+func TestExperimentalSearchFlagsDefaultOff(t *testing.T) {
+	t.Setenv("SEARCH_RERANK_ENABLED", "")
+	t.Setenv("SEARCH_QUERY_DECOMPOSITION", "")
+	cfg := Load()
+	if cfg.SearchRerankEnabled || cfg.SearchDecompose {
+		t.Fatalf("experimental search flags should be off by default: %+v", cfg)
+	}
+	t.Setenv("SEARCH_RERANK_ENABLED", "true")
+	t.Setenv("SEARCH_RERANK_URL", "http://127.0.0.1:18092/rerank")
+	t.Setenv("SEARCH_QUERY_DECOMPOSITION", "true")
+	cfg = Load()
+	if !cfg.SearchRerankEnabled || !cfg.SearchDecompose || cfg.SearchRerankURL == "" {
+		t.Fatalf("experimental search flags not loaded: %+v", cfg)
+	}
+}
+
+func TestMemoryUpdateDetectionDefaultsOn(t *testing.T) {
+	t.Setenv("MEMORY_UPDATE_DETECTION", "")
+	if !Load().MemoryUpdateDetection {
+		t.Fatal("save-time contradiction detection should be on by default")
+	}
+	t.Setenv("MEMORY_UPDATE_DETECTION", "false")
+	if Load().MemoryUpdateDetection {
+		t.Fatal("MEMORY_UPDATE_DETECTION=false should disable save-time checks")
+	}
+}

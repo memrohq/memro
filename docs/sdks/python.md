@@ -48,6 +48,10 @@ for r in agent.recall("what language is billing in?", limit=5, mode="hybrid", mi
     print(r.similarity, r.content)               # SearchResult (score orders, similarity measures relevance)
 
 agent.recall_temporal("deploy incidents", after_date="2026-09-01T00:00:00Z", temporal_weight=0.6)
+
+# Ask for neighboring turns and suppress matches below a cosine floor
+agent.client.search(agent.agent_id, "where did we move?", agent._private_key,
+                    context_mode="session", min_similarity=0.25, return_response=True)
 ```
 
 `mode` is `hybrid` (default), `semantic` or `keyword`.

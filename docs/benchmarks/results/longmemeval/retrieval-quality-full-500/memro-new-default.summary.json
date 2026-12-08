@@ -1,0 +1,298 @@
+{
+  "questions": 500,
+  "categories": {
+    "knowledge-update": {
+      "n": 78,
+      "scored": 72,
+      "session_any_at_10": 72,
+      "session_all_at_10": 72,
+      "answer_exchange_all_at_10": 50,
+      "answer_exchange_all_in_context": 50,
+      "distinct_sessions_mean_at_10": 8.03,
+      "search_latency_ms_p50": 2607.9,
+      "search_latency_ms_p95": 4794.5
+    },
+    "multi-session": {
+      "n": 133,
+      "scored": 121,
+      "session_any_at_10": 121,
+      "session_all_at_10": 111,
+      "answer_exchange_all_at_10": 53,
+      "answer_exchange_all_in_context": 53,
+      "distinct_sessions_mean_at_10": 8.06,
+      "search_latency_ms_p50": 2939.3,
+      "search_latency_ms_p95": 4620.2
+    },
+    "single-session-assistant": {
+      "n": 56,
+      "scored": 56,
+      "session_any_at_10": 56,
+      "session_all_at_10": 56,
+      "answer_exchange_all_at_10": 49,
+      "answer_exchange_all_in_context": 49,
+      "distinct_sessions_mean_at_10": 8.09,
+      "search_latency_ms_p50": 6407.9,
+      "search_latency_ms_p95": 9597.5
+    },
+    "single-session-preference": {
+      "n": 30,
+      "scored": 30,
+      "session_any_at_10": 28,
+      "session_all_at_10": 28,
+      "answer_exchange_all_at_10": 15,
+      "answer_exchange_all_in_context": 15,
+      "distinct_sessions_mean_at_10": 8.03,
+      "search_latency_ms_p50": 3421.9,
+      "search_latency_ms_p95": 5239.0
+    },
+    "single-session-user": {
+      "n": 70,
+      "scored": 64,
+      "session_any_at_10": 63,
+      "session_all_at_10": 63,
+      "answer_exchange_all_at_10": 54,
+      "answer_exchange_all_in_context": 54,
+      "distinct_sessions_mean_at_10": 8.13,
+      "search_latency_ms_p50": 2052.5,
+      "search_latency_ms_p95": 3245.8
+    },
+    "temporal-reasoning": {
+      "n": 133,
+      "scored": 127,
+      "session_any_at_10": 123,
+      "session_all_at_10": 114,
+      "answer_exchange_all_at_10": 74,
+      "answer_exchange_all_in_context": 74,
+      "distinct_sessions_mean_at_10": 8.03,
+      "search_latency_ms_p50": 3628.9,
+      "search_latency_ms_p95": 6045.5
+    }
+  },
+  "abstention_calibration": {
+    "label": "top-10 gold-session retention and results returned for unanswerable questions",
+    "calibrated_threshold": null,
+    "note": "No independent threshold chosen: this subset is small and thresholds are not validated for the production embedding model.",
+    "curve": [
+      {
+        "threshold": 0.0,
+        "answerable": 470,
+        "gold_session_survives": 463,
+        "answerable_gold_session_recall": 0.9851,
+        "answerable_abstained": 0,
+        "answerable_only_non_gold_results": 7,
+        "unanswerable": 30,
+        "unanswerable_with_results": 30
+      },
+      {
+        "threshold": 0.05,
+        "answerable": 470,
+        "gold_session_survives": 463,
+        "answerable_gold_session_recall": 0.9851,
+        "answerable_abstained": 0,
+        "answerable_only_non_gold_results": 7,
+        "unanswerable": 30,
+        "unanswerable_with_results": 30
+      },
+      {
+        "threshold": 0.1,
+        "answerable": 470,
+        "gold_session_survives": 460,
+        "answerable_gold_session_recall": 0.9787,
+        "answerable_abstained": 0,
+        "answerable_only_non_gold_results": 10,
+        "unanswerable": 30,
+        "unanswerable_with_results": 30
+      },
+      {
+        "threshold": 0.15,
+        "answerable": 470,
+        "gold_session_survives": 457,
+        "answerable_gold_session_recall": 0.9723,
+        "answerable_abstained": 2,
+        "answerable_only_non_gold_results": 11,
+        "unanswerable": 30,
+        "unanswerable_with_results": 29
+      },
+      {
+        "threshold": 0.2,
+        "answerable": 470,
+        "gold_session_survives": 451,
+        "answerable_gold_session_recall": 0.9596,
+        "answerable_abstained": 5,
+        "answerable_only_non_gold_results": 14,
+        "unanswerable": 30,
+        "unanswerable_with_results": 26
+      },
+      {
+        "threshold": 0.25,
+        "answerable": 470,
+        "gold_session_survives": 439,
+        "answerable_gold_session_recall": 0.934,
+        "answerable_abstained": 11,
+        "answerable_only_non_gold_results": 20,
+        "unanswerable": 30,
+        "unanswerable_with_results": 25
+      },
+      {
+        "threshold": 0.3,
+        "answerable": 470,
+        "gold_session_survives": 414,
+        "answerable_gold_session_recall": 0.8809,
+        "answerable_abstained": 39,
+        "answerable_only_non_gold_results": 17,
+        "unanswerable": 30,
+        "unanswerable_with_results": 23
+      },
+      {
+        "threshold": 0.35,
+        "answerable": 470,
+        "gold_session_survives": 372,
+        "answerable_gold_session_recall": 0.7915,
+        "answerable_abstained": 79,
+        "answerable_only_non_gold_results": 19,
+        "unanswerable": 30,
+        "unanswerable_with_results": 16
+      },
+      {
+        "threshold": 0.4,
+        "answerable": 470,
+        "gold_session_survives": 327,
+        "answerable_gold_session_recall": 0.6957,
+        "answerable_abstained": 134,
+        "answerable_only_non_gold_results": 9,
+        "unanswerable": 30,
+        "unanswerable_with_results": 15
+      },
+      {
+        "threshold": 0.45,
+        "answerable": 470,
+        "gold_session_survives": 263,
+        "answerable_gold_session_recall": 0.5596,
+        "answerable_abstained": 201,
+        "answerable_only_non_gold_results": 6,
+        "unanswerable": 30,
+        "unanswerable_with_results": 10
+      },
+      {
+        "threshold": 0.5,
+        "answerable": 470,
+        "gold_session_survives": 199,
+        "answerable_gold_session_recall": 0.4234,
+        "answerable_abstained": 267,
+        "answerable_only_non_gold_results": 4,
+        "unanswerable": 30,
+        "unanswerable_with_results": 6
+      },
+      {
+        "threshold": 0.55,
+        "answerable": 470,
+        "gold_session_survives": 146,
+        "answerable_gold_session_recall": 0.3106,
+        "answerable_abstained": 318,
+        "answerable_only_non_gold_results": 6,
+        "unanswerable": 30,
+        "unanswerable_with_results": 4
+      },
+      {
+        "threshold": 0.6,
+        "answerable": 470,
+        "gold_session_survives": 95,
+        "answerable_gold_session_recall": 0.2021,
+        "answerable_abstained": 371,
+        "answerable_only_non_gold_results": 4,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.65,
+        "answerable": 470,
+        "gold_session_survives": 62,
+        "answerable_gold_session_recall": 0.1319,
+        "answerable_abstained": 407,
+        "answerable_only_non_gold_results": 1,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.7,
+        "answerable": 470,
+        "gold_session_survives": 32,
+        "answerable_gold_session_recall": 0.0681,
+        "answerable_abstained": 437,
+        "answerable_only_non_gold_results": 1,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.75,
+        "answerable": 470,
+        "gold_session_survives": 18,
+        "answerable_gold_session_recall": 0.0383,
+        "answerable_abstained": 452,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.8,
+        "answerable": 470,
+        "gold_session_survives": 9,
+        "answerable_gold_session_recall": 0.0191,
+        "answerable_abstained": 461,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.85,
+        "answerable": 470,
+        "gold_session_survives": 3,
+        "answerable_gold_session_recall": 0.0064,
+        "answerable_abstained": 467,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.9,
+        "answerable": 470,
+        "gold_session_survives": 0,
+        "answerable_gold_session_recall": 0.0,
+        "answerable_abstained": 470,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 0.95,
+        "answerable": 470,
+        "gold_session_survives": 0,
+        "answerable_gold_session_recall": 0.0,
+        "answerable_abstained": 470,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      },
+      {
+        "threshold": 1.0,
+        "answerable": 470,
+        "gold_session_survives": 0,
+        "answerable_gold_session_recall": 0.0,
+        "answerable_abstained": 470,
+        "answerable_only_non_gold_results": 0,
+        "unanswerable": 30,
+        "unanswerable_with_results": 0
+      }
+    ]
+  },
+  "overall": {
+    "scored": 470,
+    "session_any_at_10": 463,
+    "session_all_at_10": 444,
+    "answer_exchange_all_at_10": 295,
+    "answer_exchange_all_in_context": 295,
+    "distinct_sessions_mean_at_10": 8.06,
+    "search_latency_ms_p50": 2997.9,
+    "search_latency_ms_p95": 7067.6
+  }
+}

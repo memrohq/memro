@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-release-test-"));
+delete process.env.HERDR_ENV;
 const { main } = await import("../src/cli.js");
 
 /** Run `release …` against a fake Memro API holding `claims`. */

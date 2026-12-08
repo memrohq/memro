@@ -7,10 +7,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 import { onPath } from "./clients.js";
 
 const REPO = "memrohq/memro";
-const binDir = () => path.join(os.homedir(), ".memro", "bin");
+const binDir = () => path.join(memroHome(), ".memro", "bin");
 const INSTALL = "Install it with `go install github.com/memrohq/memro/memrod@latest`, or set MEMROD_BIN.";
 
 /** The release asset for this machine, e.g. memrod-darwin-arm64, or null where there is none. */

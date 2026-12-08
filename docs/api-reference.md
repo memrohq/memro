@@ -152,7 +152,10 @@ Body `{"chunk": "…"}` → `{"atomic_memories": ["…"], "chunk_preview": "…"
 | `mode` | `hybrid` | `hybrid` · `semantic` · `keyword` ([how they differ](concepts.md#search)) |
 | `limit` | 10 | Max 50 |
 | `memory_type` | | Filter |
-| `max_per_session` | off | Optional: at most this many results per conversation (`session_id`, or source file) before the rest fill in by score. Broadens results across conversations, but on LongMemEval it returned fewer of the exact exchanges holding answers, so it is off by default. |
+| `max_per_session` | 2 | At most this many results per source session; `0` disables the cap. |
+| `context_mode` | | Set to `session` to return matched turns with adjacent turns and dates, grouped by session. |
+| `min_similarity` | server setting | Optional cosine-similarity floor in the range 0..1; lower-scoring hits are omitted. |
+| `resolve_conflicts` | `true` | Mark older conflicting memories as superseded; pass `false` to opt out. |
 | `agent_id` | yours | |
 
 `keyword` mode matches memories containing any of the query's words (ranked by
@@ -168,8 +171,13 @@ how many, and how close together), so a natural-language question finds them.
 `score` orders the results: in `hybrid` mode it comes from the ranks in the
 semantic and keyword lists, so the top results score high even when nothing
 is relevant. `similarity` is the cosine similarity between the query and the
-memory (absent when either has no embedding); threshold on it to keep only
-relevant results. The SDKs' `min_score` does this ([ADR 0033](decisions/0033-similarity-thresholds-and-whole-word-rules.md)).
+memory (absent when either has no embedding). Set `min_similarity` (or the
+server's `SEARCH_MIN_SIMILARITY`) to abstain from lower-scoring hits. The
+threshold defaults to 0 until calibrated for the configured embedding model.
+
+`context_mode=session` adds a `contexts` array. Each item groups matched turns
+with their nearest neighboring turns, timestamps, and supersession markers;
+the ordinary `results` array remains unchanged.
 
 Covers all of the agent's memories, however old. Identical searches are cached for up to 5 minutes;
 the cache is cleared when the agent's memories change.
