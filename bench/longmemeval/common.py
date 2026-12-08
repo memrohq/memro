@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -25,7 +26,26 @@ PRICES = {
     "gpt-4o": (2.50, 10.00),
 }
 
+# Where chat calls go. Unset is OpenAI. A server on this machine (Ollama,
+# llama.cpp: http://127.0.0.1:11434) is free and never gets the OpenAI key.
+OPENAI_URL = "https://api.openai.com"
+CHAT_BASE_URL = (os.environ.get("CHAT_BASE_URL") or OPENAI_URL).rstrip("/").removesuffix("/v1")
+CHAT_LOCAL = urllib.parse.urlsplit(CHAT_BASE_URL).hostname in ("127.0.0.1", "localhost", "::1", "host.docker.internal")
+if CHAT_BASE_URL != OPENAI_URL and not CHAT_LOCAL:
+    # A hosted endpoint bills someone, and the ledger doesn't know its prices.
+    raise SystemExit(f"CHAT_BASE_URL must be on this machine, not {CHAT_BASE_URL}")
+# The Claude Code program; "claude.exe" from WSL uses the Windows sign-in.
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
+
 BUDGET_USD = float(os.environ.get("BENCH_BUDGET_USD", "10.00"))
+
+
+def estimate(model: str, prompt_chars: int, max_tokens: int) -> float:
+    """Generous cost guess for one call; 0 for a local server or the Claude plan."""
+    if CHAT_LOCAL or model.startswith("claude-"):
+        return 0.0
+    pin, pout = PRICES[model]
+    return prompt_chars / 3.0 * pin / 1e6 + max_tokens * pout / 1e6
 
 
 def openai_key() -> str:
@@ -125,8 +145,8 @@ def check_budget(estimate_usd: float = 0.0) -> None:
         raise BudgetExceeded(f"budget ${BUDGET_USD:.2f} reached (spent ${total:.4f})")
 
 
-def record(model: str, prompt_tokens: int, completion_tokens: int = 0) -> float:
-    pin, pout = PRICES[model]
+def record(model: str, prompt_tokens: int, completion_tokens: int = 0, free: bool = False) -> float:
+    pin, pout = (0.0, 0.0) if free else PRICES[model]
     cost = (prompt_tokens * pin + completion_tokens * pout) / 1e6
 
     def add(d):
@@ -144,16 +164,19 @@ def record(model: str, prompt_tokens: int, completion_tokens: int = 0) -> float:
     return cost
 
 
-def openai_post(path: str, body: dict, retries: int = 8) -> dict:
-    """POST to the OpenAI API with backoff on 429/5xx. Never logs the key."""
+def openai_post(path: str, body: dict, retries: int = 8, base: str = OPENAI_URL) -> dict:
+    """POST to the OpenAI API (or base) with backoff on 429/5xx. Never logs the key,
+    and sends it only to OpenAI."""
+    headers = {"Content-Type": "application/json"}
+    if base == OPENAI_URL:
+        headers["Authorization"] = f"Bearer {openai_key()}"
     req_body = json.dumps(body).encode()
     delay = 2.0
     for attempt in range(retries):
         req = urllib.request.Request(
-            "https://api.openai.com" + path, data=req_body, method="POST",
-            headers={"Authorization": f"Bearer {openai_key()}", "Content-Type": "application/json"})
+            base + path, data=req_body, method="POST", headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=120 if base == OPENAI_URL else 1800) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
@@ -163,7 +186,7 @@ def openai_post(path: str, body: dict, retries: int = 8) -> dict:
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
-            raise RuntimeError(f"OpenAI {path} HTTP {e.code}: {msg}")
+            raise RuntimeError(f"{base}{path} HTTP {e.code}: {msg}")
         except urllib.error.URLError:
             if attempt < retries - 1:
                 time.sleep(delay)
@@ -173,7 +196,7 @@ def openai_post(path: str, body: dict, retries: int = 8) -> dict:
     raise RuntimeError("unreachable")
 
 
-def claude_cli(model: str, system: str, message: str) -> str:
+def claude_cli(model: str, system: str, message: str, usage: Optional[dict] = None) -> str:
     """One answer from `claude -p --model <model>`: the Claude plan, not the OpenAI budget.
     No tools, hooks, MCP servers or saved session, run from an empty folder. `system` replaces
     Claude Code's own system prompt (under it Haiku answered NONE for every LongMemEval session),
@@ -182,7 +205,7 @@ def claude_cli(model: str, system: str, message: str) -> str:
     cwd = RUNS / "_claude_cwd"
     cwd.mkdir(exist_ok=True)
     for attempt in range(3):
-        p = subprocess.run(["claude", "-p", "--system-prompt", system, "--model", model,
+        p = subprocess.run([CLAUDE_BIN, "-p", "--system-prompt", system, "--model", model,
                             "--output-format", "json", "--tools", "",
                             "--setting-sources", "local", "--strict-mcp-config", "--no-session-persistence",
                             "--disable-slash-commands"], input=message, cwd=cwd, capture_output=True, text=True,
@@ -190,6 +213,11 @@ def claude_cli(model: str, system: str, message: str) -> str:
         try:
             out = json.loads(p.stdout)
             if not out.get("is_error"):
+                if usage is not None:
+                    u = out.get("usage", {})
+                    usage.update(prompt_tokens=sum(u.get(k) or 0 for k in (
+                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")),
+                        completion_tokens=u.get("output_tokens") or 0)
                 return out.get("result") or ""
         except json.JSONDecodeError:
             pass
@@ -198,12 +226,13 @@ def claude_cli(model: str, system: str, message: str) -> str:
 
 
 def chat(model: str, messages: list, max_tokens: int, estimate_usd: float, usage: Optional[dict] = None) -> str:
-    """usage, if given, receives the call's OpenAI token counts."""
-    check_budget(estimate_usd)
+    """usage, if given, receives the call's token counts."""
+    if not CHAT_LOCAL:
+        check_budget(estimate_usd)
     r = openai_post("/v1/chat/completions", {"model": model, "messages": messages,
-                                             "temperature": 0, "max_tokens": max_tokens})
+                                             "temperature": 0, "max_tokens": max_tokens}, base=CHAT_BASE_URL)
     u = r.get("usage", {})
     if usage is not None:
         usage.update(u)
-    record(model, u.get("prompt_tokens", 0), u.get("completion_tokens", 0))
+    record(model, u.get("prompt_tokens", 0), u.get("completion_tokens", 0), free=CHAT_LOCAL)
     return r["choices"][0]["message"]["content"]

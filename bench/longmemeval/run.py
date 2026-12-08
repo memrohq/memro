@@ -20,7 +20,8 @@ import threading
 import time
 import uuid
 
-from common import BENCH, PRICES, ROOT, RUNS, BudgetExceeded, RunTracker, chat, claude_cli, set_run_tracker
+from common import (BENCH, CHAT_BASE_URL, OPENAI_URL, ROOT, RUNS, BudgetExceeded, RunTracker, chat, claude_cli, estimate,
+                    set_run_tracker)
 
 sdk_path = os.environ.get("MEMRO_SDK")
 if not sdk_path:
@@ -201,6 +202,7 @@ def get_engine_options():
         "hide_superseded": HIDE_SUPERSEDED,
         "mode": SEARCH_MODE,
         "answer_model": ANSWER_MODEL,
+        **({"chat_base_url": CHAT_BASE_URL} if CHAT_BASE_URL != OPENAI_URL else {}),
         "session_expansion": SESSION_EXPANSION,
         "per_session": PER_SESSION, "per_session_scope": PER_SESSION_SCOPE,
         "format": os.environ.get("RECALL_FORMAT", "standard"),
@@ -311,9 +313,11 @@ def build_prompt(q, ids, meta, superseded_ids=None):
 
 
 def ask(prompt, model=ANSWER_MODEL, usage=None):
-    pin, pout = PRICES[model]
-    est = len(prompt) / 3.0 * pin / 1e6 + 400 * pout / 1e6
-    return chat(model, [{"role": "user", "content": prompt}], 400, est, usage)
+    if model.startswith("claude-"):
+        # ANSWER_MODEL=claude-haiku etc.: the Claude plan. Scores need their own raw control,
+        # and there is no 400-token or temperature cap as there is on gpt-4o-mini.
+        return claude_cli(model.removeprefix("claude-"), "Answer the user's question.", prompt, usage)
+    return chat(model, [{"role": "user", "content": prompt}], 400, estimate(model, len(prompt), 400), usage)
 
 
 def session_facts(q, sid, date, session):
@@ -326,8 +330,7 @@ def session_facts(q, sid, date, session):
     if EXTRACT_MODEL.startswith("claude-"):
         out = claude_cli(EXTRACT_MODEL.removeprefix("claude-"), EXTRACT_RULES, EXTRACT_SESSION.format(date=date, text=text))
     else:
-        pin, pout = PRICES[EXTRACT_MODEL]
-        out = chat(EXTRACT_MODEL, [{"role": "user", "content": prompt}], 2000, len(text) / 3.0 * pin / 1e6 + 2000 * pout / 1e6)
+        out = chat(EXTRACT_MODEL, [{"role": "user", "content": prompt}], 2000, estimate(EXTRACT_MODEL, len(text), 2000))
     facts = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", l).strip() for l in out.splitlines()]
     facts = [x[:MAX_MEMORY_CHARS] for x in facts if x and x.upper() != "NONE"]
     f.parent.mkdir(parents=True, exist_ok=True)
