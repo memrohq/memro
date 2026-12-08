@@ -3,7 +3,6 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import WebSocket from "ws";
 
 const markers = ["# BEGIN MEMRO HOSTED WORKSPACES", "# END MEMRO HOSTED WORKSPACES"];
 
@@ -105,6 +104,8 @@ export function proxyWorkspaceID(host) {
 
 async function runProxy(api, token, host) {
   const workspaceID = proxyWorkspaceID(host);
+  // Loaded here so the CLI's other commands keep working without dependencies installed.
+  const { default: WebSocket } = await import("ws");
   const socket = new WebSocket(proxyURL(api, workspaceID), { headers: { Authorization: `Bearer ${token}` }, maxPayload: 64 << 10 });
   let ready = false;
   let closed = false;
