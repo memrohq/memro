@@ -252,9 +252,35 @@ func TestClaudeRunAsksThroughMemro(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.statuses) != 2 || !regexp.MustCompile(`^waiting for you · shop — Approve: Bash curl x \[.+@.+\]$`).MatchString(f.statuses[0]) ||
-		!strings.HasPrefix(f.statuses[1], "working · shop — fetch the page [") || !f.released {
+	if len(f.statuses) != 2 || !strings.HasPrefix(f.statuses[0], "waiting for you · shop — Approve: Bash curl x [") ||
+		!strings.Contains(f.statuses[0], "[memro-branch:memro%2Ffetch-the-page-") ||
+		!strings.HasPrefix(f.statuses[1], "working · shop — fetch the page [") || !strings.Contains(f.statuses[1], "[memro-branch:memro%2Ffetch-the-page-") || !f.released {
 		t.Fatalf("statuses = %q, released = %v", f.statuses, f.released)
+	}
+}
+
+func TestRuntimeStatusReportsChangedPaths(t *testing.T) {
+	_, repo := setup(t, "")
+	if out, err := exec.Command("git", "checkout", "-qb", "feat/runtime-status").CombinedOutput(); err != nil {
+		t.Fatalf("branch: %s", out)
+	}
+	file := filepath.Join(repo, "src", "workspace.go")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("package workspace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branch, paths := branchMetadata(repo)
+	if branch != "feat/runtime-status" || len(paths) != 1 || paths[0] != "shop/src/workspace.go" {
+		t.Fatalf("branchMetadata = %q, %v", branch, paths)
+	}
+	tags := strings.Join(statusTags(repo), " ")
+	if !strings.Contains(tags, "memro-branch:feat%2Fruntime-status") || !strings.Contains(tags, "memro-files:shop%2Fsrc%2Fworkspace.go") {
+		t.Fatalf("status tags = %q", tags)
+	}
+	if got := taskOf("Fix this using token=abc1234567890123456789"); got != "Fix this using token=[redacted]" {
+		t.Fatalf("taskOf leaked or mangled a credential: %q", got)
 	}
 }
 

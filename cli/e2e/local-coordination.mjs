@@ -1,5 +1,5 @@
 // Live end-to-end test of local-first coordination (ADR 0038) against a real
-// Memro server: two "machines" (separate homes, coordinators and ports) run
+// Memro server: three "machines" (separate homes, coordinators and ports) run
 // the installed hook, sync to the server, and see each other.
 //
 //   MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
@@ -52,6 +52,13 @@ function machine(name, port) {
   fs.mkdirSync(hooks, { recursive: true });
   fs.copyFileSync(new URL("hook.js", SRC), path.join(hooks, "memro-hook.mjs"));
   fs.copyFileSync(new URL("local.js", SRC), path.join(hooks, "memro-local.mjs"));
+  // The installed hook imports these beside itself. Copy the same adapters as
+  // clients.installHooks so the e2e exercises the installed layout, not a
+  // broken single-file approximation that exits before the coordinator runs.
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js"]) {
+    const source = new URL(module, SRC);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(hooks, module));
+  }
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_key: apiKey, api_url: API }));
   fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true, port }));
   const repo = path.join(home, "repo");
@@ -65,6 +72,7 @@ function machine(name, port) {
       const input = { hook_event_name: "PreToolUse", session_id: session, cwd: repo, tool_name: "Edit", tool_input: { file_path: path.join(repo, file) } };
       const t = Date.now();
       const out = spawnSync(process.execPath, [path.join(hooks, "memro-hook.mjs"), "claude-code"], { input: JSON.stringify(input), env, encoding: "utf8" });
+      if (out.error || out.status !== 0) return { ms: Date.now() - t, decision: "hook-error", note: "", reason: out.error?.message || out.stderr || `hook exited ${out.status}` };
       const parsed = out.stdout.trim() ? JSON.parse(out.stdout) : {};
       return { ms: Date.now() - t, decision: parsed.hookSpecificOutput?.permissionDecision, note: parsed.hookSpecificOutput?.additionalContext || "", reason: parsed.hookSpecificOutput?.permissionDecisionReason || "" };
     },
@@ -73,6 +81,11 @@ function machine(name, port) {
       const { port: p, token } = this.settings();
       return (await fetch(`http://127.0.0.1:${p}${route}`, { headers: { Authorization: `Bearer ${token}` } })).json();
     },
+    async localPost(route, body) {
+      const { port: p, token } = this.settings();
+      const response = await fetch(`http://127.0.0.1:${p}${route}`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      return { status: response.status, json: await response.json().catch(() => ({})) };
+    },
     stop() {
       try { process.kill(this.settings().pid); } catch { /* not running */ }
     },
@@ -80,6 +93,7 @@ function machine(name, port) {
 }
 const A = machine("machine-a", 47931);
 const B = machine("machine-b", 47932);
+const C = machine("machine-c", 47933);
 const until = async (what, fn, ms = 8000) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) if (await fn()) return true;
   return false;
@@ -100,12 +114,38 @@ try {
   B.edit("b1bbbbbb0001", "other.js"); // starts B's coordinator
   const heard = await until("B heard about A", async () => ((await B.local("/coordination/active")).claims || []).some((c) => c.machine && c.resource === "shop/cart.js"));
   check(heard, "machine B's coordinator learns machine A's claim");
+  const fastMode = await until("B fast mode", async () => (await fetch(`http://127.0.0.1:${B.port}/coordination/status`, { headers: { Authorization: `Bearer ${B.settings().token}` } }).then((r) => r.json()).catch(() => ({}))).mode === "fast");
+  check(fastMode, "B switches to fast mode for a peer with the same repo identity");
   const b1 = B.edit("b1bbbbbb0001", "cart.js");
   check(b1.decision === undefined && /on another machine/.test(b1.note), "machine B: same file allowed with a merge-conflict warning (other machine, advisory)", b1.note.slice(0, 80));
 
   // Events from B reach the server.
   const evented = await until("event synced", async () => ((await cloud("/coordination/events")).events || []).some((e) => e.outcome === "warn" && e.resource === "shop/cart.js"));
   check(evented, "machine B's warning is recorded on the server");
+
+  // A third machine first uses a different repo identity, so it stays in batch
+  // mode. Its claim must still reach the board within the 12 s batch bound.
+  spawnSync("git", ["remote", "set-url", "origin", "git@github.com:e2e/other.git"], { cwd: C.repo });
+  const cStart = C.edit("c1cccccc0001", "start.js");
+  await until("C startup claim reaches B", async () => ((await B.local("/coordination/active")).claims || []).some((claim) => claim.machine === C.settings().machine_id && claim.resource === "other/start.js"), 8_000);
+  C.edit("c1cccccc0001", "batch-warmup.js");
+  const batchStarted = Date.now();
+  await C.localPost("/coordination/claim", { resource: "other/batch.js", repo_id: "batch-repo", session_id: "c1cccccc0001" });
+  const batchSynced = await until("C batch claim reaches B", async () => ((await B.local("/coordination/active")).claims || []).some((claim) => claim.machine === C.settings().machine_id && claim.resource === "other/batch.js"), 12_000);
+  const batchMs = Date.now() - batchStarted;
+  check(cStart.decision === undefined && batchSynced, "batch mode delivers a claim within 12 s", `${batchMs} ms`);
+
+  // Switch to the same canonical remote as A and B, warm the presence row, and
+  // verify the existing SSE subscription delivers a subsequent claim in fast mode.
+  spawnSync("git", ["remote", "set-url", "origin", "git@github.com:e2e/shop.git"], { cwd: C.repo });
+  C.edit("c1cccccc0001", "warmup.js");
+  const cFast = await until("C fast mode", async () => (await fetch(`http://127.0.0.1:${C.port}/coordination/status`, { headers: { Authorization: `Bearer ${C.settings().token}` } }).then((r) => r.json()).catch(() => ({}))).mode === "fast");
+  check(cFast, "machine C enters fast mode after seeing same-repo peers");
+  const cStarted = Date.now();
+  const cClaim = await C.localPost("/coordination/claim", { resource: "shop/streamed.js", repo_id: "shop-repo", session_id: "c1cccccc0001" });
+  const streamed = await until("C claim reaches B", async () => ((await B.local("/coordination/active")).claims || []).some((claim) => claim.machine === C.settings().machine_id && claim.resource === "shop/streamed.js"), 1000);
+  const streamMs = Date.now() - cStarted;
+  check(cClaim.status === 200 && cClaim.json.granted && streamed && streamMs < 1000, "fast mode delivers a third machine's claim within 1 s", `${streamMs} ms`);
 
   // Restart: A's claims survive.
   A.stop();
@@ -127,6 +167,7 @@ try {
 } finally {
   A.stop();
   B.stop();
+  C.stop();
   await signed("DELETE", `/identity/${agentId}`);
   fs.rmSync(root, { recursive: true, force: true });
 }

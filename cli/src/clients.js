@@ -376,13 +376,13 @@ export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
 export const HOOK_TARGETS = {
   "claude-code": {
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".claude", "settings.local.json") : path.join(home(), ".claude", "settings.json")),
-    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__memro__.*", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__memro__.*", PostToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   codex: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "hooks.json"),
     // Codex has no Notification event, and gives SessionEnd at most 3 seconds.
-    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Bash$|^mcp__memro__", UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Edit$|^Write$|^Bash$|^mcp__memro__", PostToolUse: "^apply_patch$|^Edit$|^Write$|^Bash$", UserPromptSubmit: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
     timeouts: { SessionEnd: 3 },
   },
@@ -430,6 +430,11 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js"]) {
+    const source = new URL(`./${module}`, import.meta.url);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
+  }
+  fs.copyFileSync(new URL("./status.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "status.js"));
   // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
   fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
   const target = hookSettingsFile(scope, cwd, tool);
