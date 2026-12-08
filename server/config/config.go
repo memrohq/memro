@@ -2,6 +2,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"os"
 	"strconv"
@@ -103,6 +105,10 @@ type Config struct {
 	// Set, phones signed in to the mobile app get a push when an agent waits
 	// for the user.
 	FCMServiceAccountJSON string
+
+	// WorkspaceRunPublicKey verifies short-lived, repo/task-scoped tokens signed
+	// by the Memro Cloud host control plane. Empty disables hosted run auth.
+	WorkspaceRunPublicKey string
 }
 
 func Load() Config {
@@ -147,6 +153,7 @@ func Load() Config {
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
 		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
+		WorkspaceRunPublicKey:     strings.TrimSpace(os.Getenv("MEMRO_WORKSPACE_RUN_PUBLIC_KEY")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),
 		Connectors: ConnectorsConfig{
@@ -210,6 +217,12 @@ func Load() Config {
 func (c Config) Validate() error {
 	if c.MetricsToken != "" && len(c.MetricsToken) < 32 {
 		return errors.New("METRICS_TOKEN must be at least 32 characters")
+	}
+	if c.WorkspaceRunPublicKey != "" {
+		key, err := base64.RawURLEncoding.DecodeString(c.WorkspaceRunPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return errors.New("MEMRO_WORKSPACE_RUN_PUBLIC_KEY must be a base64url Ed25519 public key")
+		}
 	}
 	return nil
 }

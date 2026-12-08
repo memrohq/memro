@@ -84,6 +84,11 @@ npx memro-cli connect --project
    agrees, and files are held only while the agent works: they are released when
    its turn ends. If Memro can't be reached the edit goes ahead.
    The Memro desktop Agents tab reads session status reported by the hooks.
+   Each `agents/<session>` lease now includes versioned structured status next
+   to its legacy intent label. It tracks the original task separately from the
+   latest tool step, reports results and keeps terminal cards on the board for
+   seven days. Status paths, commands and summaries are not synced when
+   `share_intents` is disabled. See [ADR 0041](../docs/decisions/0041-agent-status-protocol.md).
    On macOS, Windows and Linux, run `npx memro-cli connect` on each host
    where an agent runs, including each WSL distro or remote host. Reopen the
    coding tool after setup and use `npx memro-cli doctor` there to check for
@@ -103,19 +108,26 @@ npx memro-cli connect --project
    npx memro-cli land                        # in a worktree: land this branch on main, one agent at a time
    ```
 
-   A message is added to the agent's next prompt, or wakes it when it stops,
-   within two hours. An idle agent running in a [herdr](https://herdr.dev) pane
-   is prompted right away through herdr: on the same machine, or on another one you saved in herdr
-   (`herdr machine add <ssh-target>`), where it is found by its session. An idle agent in a
-   [T3 Code](https://github.com/pingdotgg/t3code) thread on the same machine gets the message as
-   its thread's next turn (`t3 thread send`), and one in an [Orca](https://github.com/stablyai/orca)
-   terminal is prompted through `orca terminal send`. One started
+   A message is added to the agent's next prompt, or wakes it when the session
+   is idle and its workspace adapter verifies the session. Herdr, T3 Code and
+   Orca can wake verified sessions; plain terminals and unverified workspaces
+   keep the message in the inbox for the next prompt or stop. One started
    with `memro run … --listen` takes the message as its next turn on any machine. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.
+   Declare expected modules with `npx memro-cli plan cli/src server/internal`.
+   The local coordinator periodically runs Git merge prediction between live
+   branches and after edits; clean merges are silent. A real conflict gives
+   both agents file and line guidance, sends one inbox notice per pair per hour,
+   and appears on both board cards. Cross-machine prediction shares changed
+   line ranges only, never file contents. `memro land` queues one branch at a
+   time, respects a stacked PR's base, and tells affected live agents to rebase
+   and rerun tests. Git writes in another live agent's worktree are denied;
+   after human approval where the tool supports a native permission prompt. On tools without hook-driven approval, Codex included, the write stays denied until the human launches an approved retry with `MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1`; this override is never shown to the agent.
+   A same-folder WIP refusal can still be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
    Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
    registrations.
 

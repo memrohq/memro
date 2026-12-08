@@ -2,7 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sort"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // CoordinationEvent is one moment a hook logged: an agent refused, made to
@@ -34,6 +40,54 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// NotifyConflictPair atomically rate limits a cross-worktree notice, sends both
+// editors an inbox message, and records the event. The key is per unordered
+// session pair and file, so both sides racing to notify still produce one inbox
+// message per hour across all machines.
+func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, session, otherSession, resource, tool, message string) (bool, error) {
+	resource = NormalizeResource(resource)
+	pair := []string{session, otherSession}
+	sort.Strings(pair)
+	sum := sha256.Sum256([]byte(strings.Join(append(pair, resource), "\x00")))
+	pairKey := hex.EncodeToString(sum[:])
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `INSERT INTO coordination_conflict_notices (scope_key, pair_key, notified_at)
+		VALUES ($1, $2, NOW()) ON CONFLICT (scope_key, pair_key) DO UPDATE SET notified_at = NOW()
+		WHERE coordination_conflict_notices.notified_at < NOW() - INTERVAL '1 hour'`, scopeKey, pairKey)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+		uuid.New(), scopeKey, "inbox/"+otherSession, agentID, session, message); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+		uuid.New(), scopeKey, "inbox/"+session, agentID, otherSession, message); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
+		VALUES ($1, $2, $3, $4, 'conflict-pair-notified', $5, $6, '')`,
+		scopeKey, agentID, sessionOrDefault(session), tool, resource, otherSession); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CoordinationEvents lists a scope's events since a time, newest first.
@@ -71,5 +125,12 @@ func (s *Store) ClaimPushWait(ctx context.Context, scopeKey, session string, eve
 	tag, err := s.Pool.Exec(ctx, `INSERT INTO push_waits (scope_key, session, pushed_at) VALUES ($1, $2, NOW())
 		ON CONFLICT (scope_key, session) DO UPDATE SET pushed_at = NOW()
 		WHERE push_waits.pushed_at < NOW() - $3::interval`, scopeKey, session, every)
+	return tag.RowsAffected() == 1, err
+}
+
+// ClaimPushNotice deduplicates one lifecycle transition across server instances.
+func (s *Store) ClaimPushNotice(ctx context.Context, scopeKey, session, state, transitionKey string) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO push_agent_notices (scope_key, session, state, transition_key)
+		VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, scopeKey, session, state, transitionKey)
 	return tag.RowsAffected() == 1, err
 }

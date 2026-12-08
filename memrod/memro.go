@@ -155,13 +155,17 @@ func (m *memro) call(ctx context.Context, route string, body any, session string
 	return json.NewDecoder(res.Body).Decode(out)
 }
 
-// setStatus claims agents/<session> with "<state> · <repo> — <text> [<checkout>]",
-// as the hooks label a window; "waiting for you" also pushes to the phone.
+// setStatus claims agents/<session> with the same checkout, branch and changed
+// path tags as the CLI hooks; "waiting for you" also pushes to the phone.
 func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string) error {
+	intent := fmt.Sprintf("%s · %s — %s", state, repoOf(cwd), text)
+	for _, tag := range statusTags(cwd) {
+		intent += " [" + tag + "]"
+	}
 	return m.call(ctx, "/coordination/claim", map[string]any{
 		"resource":    "agents/" + session,
 		"session_id":  session,
-		"intent":      fmt.Sprintf("%s · %s — %s [%s]", state, repoOf(cwd), text, checkoutOf(cwd)),
+		"intent":      intent,
 		"ttl_seconds": 7200,
 	}, session, nil)
 }
