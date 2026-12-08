@@ -25,6 +25,7 @@ and every release and package raises only the last number of its version (see RE
 - **Hermes Agent memory provider** (`memro` Python SDK): recall shared memories and agent messages, mirror primary-session turns and built-in memory writes, expose Memro coordination tools, and report Hermes sessions on the Agents board.
 
 ### Fixed
+- **Rules reach the agent even when Memro is slow** (`memro-cli`): on a busy machine or a slow network the prompt hook could run past Claude Code's 10-second limit, and Claude Code then dropped all of its output, the repo's rules included. The prompt hook now answers within 6 seconds (`MEMRO_HOOK_PROMPT_BUDGET_MS`); if the full answer isn't ready, it gives the rules from `.memro/rules.md`, which need no network.
 
 - An agent that keeps working without a new prompt (a Codex goal, a `/loop`) now shows as working on the board instead of idle, and its status no longer expires during runs longer than two hours.
 

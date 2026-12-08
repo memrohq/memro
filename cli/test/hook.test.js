@@ -1285,3 +1285,21 @@ test("an explicit local off remains an opt-out", async () => {
     forgetLocalCoordinator();
   }
 });
+
+test("a prompt answered past the budget still gets the repo's rules, from the file", async () => {
+  const dir = fs.mkdtempSync(path.join(TEST_DIR, "budget-"));
+  fs.mkdirSync(path.join(dir, ".memro"));
+  fs.writeFileSync(path.join(dir, ".memro", "rules.md"), "# Rules\n\n- Never deploy on Fridays.\n");
+  // A Memro server that never answers: a dead network, or a machine too busy to reply.
+  const before = globalThis.fetch;
+  globalThis.fetch = () => new Promise(() => {});
+  try {
+    const started = Date.now();
+    const out = await run({ hook_event_name: "UserPromptSubmit", session_id: "budget1", cwd: dir, prompt: "Ship the checkout." }, cfg, "claude-code", 150);
+    const took = Date.now() - started;
+    assert.ok(took < 2000, `answered in ${took} ms; the budget is 150 ms plus the local fallback`);
+    assert.match(out?.hookSpecificOutput?.additionalContext ?? "", /- Never deploy on Fridays\./);
+  } finally {
+    globalThis.fetch = before;
+  }
+});
