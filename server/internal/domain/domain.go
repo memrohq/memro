@@ -135,9 +135,15 @@ type SearchQuery struct {
 	MemoryType string
 	Mode       string // semantic | keyword | hybrid
 	// PerSession, when above 0, caps results per conversation (session or
-	// file) in the first sweep. Off by default: on LongMemEval it found more
-	// of the right conversations but fewer of the exchanges holding answers.
+	// file) while diversifying hybrid candidates. Zero disables the cap.
 	PerSession int
+	// MMRDiversity applies maximum marginal relevance over the hybrid candidate pool.
+	MMRDiversity bool
+	// MinSimilarity abstains from weak semantic matches when positive.
+	MinSimilarity      float32
+	QueryDecomposition bool
+	// ContextMode adds bounded chronological session context around matched memories.
+	ContextMode string
 	// Order controls result sequencing: "score" (default), "chronological", or "chronological_desc".
 	Order string
 	// ResolveContradictions, when true, detects contradicting facts among top hits
@@ -200,11 +206,30 @@ type GraphDiagnostics struct {
 
 type SearchResponse struct {
 	Results   []SearchResult    `json:"results"`
+	Contexts  []SearchContext   `json:"contexts,omitempty"`
 	Mode      string            `json:"mode"`
 	LatencyMS int64             `json:"latency_ms"`
 	Total     int               `json:"total"`
 	Ledger    *string           `json:"ledger,omitempty"`
 	Graph     *GraphDiagnostics `json:"graph,omitempty"`
+}
+
+type SearchContext struct {
+	SessionID string        `json:"session_id"`
+	LatestAt  string        `json:"latest_at"`
+	Items     []ContextItem `json:"items"`
+}
+
+type ContextItem struct {
+	MemoryID     string  `json:"memory_id"`
+	Content      string  `json:"content"`
+	MemoryType   string  `json:"memory_type"`
+	CreatedAt    string  `json:"created_at"`
+	EventDate    *string `json:"event_date,omitempty"`
+	DocumentDate *string `json:"document_date,omitempty"`
+	Matched      bool    `json:"matched"`
+	IsSuperseded bool    `json:"is_superseded,omitempty"`
+	SupersededBy *string `json:"superseded_by,omitempty"`
 }
 
 // --- Memory engine results ----------------------------------------------------

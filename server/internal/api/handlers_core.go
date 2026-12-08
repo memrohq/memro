@@ -632,9 +632,10 @@ func (s *Server) recordUsage(r *http.Request, a Agent, metric string, value int6
 }
 
 func (s *Server) afterMemoryCreated(r *http.Request, a Agent, m *domain.Memory, action string) {
-	if s.cfg.GraphWriteEdges {
+	if s.cfg.GraphWriteEdges || s.cfg.MemoryUpdateDetection {
 		s.engine.LinkOnSave(r.Context(), m, engine.LinkerConfig{
 			Enabled:       true,
+			UpdatesOnly:   !s.cfg.GraphWriteEdges,
 			Timeout:       200 * time.Millisecond,
 			MaxTags:       5,
 			MaxCandidates: 8,

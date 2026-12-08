@@ -6,11 +6,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 
 export const SERVER_NAME = "memro";
 export const MCP_REMOTE_VERSION = "0.15.1";
 
-const home = () => os.homedir();
+const home = () => memroHome();
 const appData = () => process.env.APPDATA || path.join(home(), "AppData", "Roaming");
 
 /** Per-OS application-support directory (VS Code, Claude Desktop). */
@@ -377,19 +378,19 @@ export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
 export const HOOK_TARGETS = {
   "claude-code": {
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".claude", "settings.local.json") : path.join(home(), ".claude", "settings.json")),
-    events: { SessionStart: null, PreToolUse: null, UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command|mcp__memro__.*", PostToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   codex: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "hooks.json"),
     // Codex has no Notification event, and gives SessionEnd at most 3 seconds.
-    events: { SessionStart: null, PreToolUse: null, UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__", PostToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$", UserPromptSubmit: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
     timeouts: { SessionEnd: 3 },
   },
   "gemini-cli": {
     file: (scope, cwd) => path.join(scope === "project" ? cwd : home(), ".gemini", "settings.json"),
-    events: { SessionStart: null, BeforeTool: null, BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
+    events: { SessionStart: null, BeforeTool: "write_file|replace|run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
     reporting: ["BeforeAgent", "AfterAgent", "SessionEnd"],
     msTimeouts: true,
   },
@@ -431,6 +432,11 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
+    const source = new URL(`./${module}`, import.meta.url);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
+  }
+  fs.copyFileSync(new URL("./status.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "status.js"));
   // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
   fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
   const target = hookSettingsFile(scope, cwd, tool);

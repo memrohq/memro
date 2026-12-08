@@ -71,6 +71,12 @@ embedding provider. Memro Cloud has one; a self-hosted server without one
 falls back to keyword search. A newly stored memory is searchable by keyword
 at once and by meaning a moment later, once its embedding is computed.
 
+Search defaults to at most two results from one source session and diversifies
+the remaining hybrid candidates for source and text variety. Set
+`max_per_session=0` to remove the per-session cap. `context_mode=session`
+returns matches with adjacent turns, grouped by session, with dates and update
+markers; the original results list is preserved.
+
 **Temporal search** (`GET /search/temporal`) adds date filters (created or
 event date, before/after), session and atomic-only filters, and a recency
 boost:
@@ -81,6 +87,10 @@ score = similarity × (1 − w) + recency × w     recency = 1 / (1 + age_in_day
 
 `w` (`temporal_weight`) is 0.3 by default. Use 0 to ignore age, 1 to rank
 purely by recency.
+
+New writes can add an update relation when they contradict an older memory.
+Recall resolves these conflicts by default and labels the older value as
+superseded. `MEMORY_UPDATE_DETECTION=false` disables save-time detection.
 
 ## The memory engine
 

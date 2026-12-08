@@ -23,6 +23,7 @@ var ubiquitousEntityTags = map[string]bool{
 // LinkerConfig configures the save-time graph edge linker.
 type LinkerConfig struct {
 	Enabled       bool
+	UpdatesOnly   bool
 	Timeout       time.Duration // default 200ms
 	MaxTags       int           // max entities inspected (default 5)
 	MaxCandidates int           // max candidate memories evaluated (default 8)
@@ -151,7 +152,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 				return err
 			}
 			metrics.GraphEdgesCreated.WithLabelValues("updates").Inc()
-		} else if len(shared) > 0 {
+		} else if len(shared) > 0 && !cfg.UpdatesOnly {
 			// Associated edge: undirected, stored canonically (smaller UUID -> larger UUID)
 			srcID, tgtID := m.ID, cand.ID
 			if srcID.String() > tgtID.String() {

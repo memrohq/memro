@@ -56,6 +56,17 @@ test("parseArgs handles user and project scopes and rejects conflicts", () => {
   assert.equal(parseArgs(["connect", "--key", "memro_sk_custom"]).key, "memro_sk_custom");
 });
 
+test("parseArgs handles hosted SSH and OpenSSH config mode", () => {
+  const shell = parseArgs(["ssh", "my-workspace"]);
+  assert.equal(shell.command, "ssh");
+  assert.deepEqual(shell.args, ["my-workspace"]);
+  const config = parseArgs(["ssh", "--config"]);
+  assert.equal(config.sshConfig, true);
+  const proxy = parseArgs(["ssh", "--proxy", "memro-4f16c7a8-b374-4e2e-bf64-1af44e510123"]);
+  assert.equal(proxy.sshProxy, true);
+  assert.equal(proxy.args[0], "memro-4f16c7a8-b374-4e2e-bf64-1af44e510123");
+});
+
 test("findClient resolves aliases such as 'claude' and 'code'", () => {
   assert.equal(findClient("claude")?.id, "claude-code");
   assert.equal(findClient("claudecode")?.id, "claude-code");

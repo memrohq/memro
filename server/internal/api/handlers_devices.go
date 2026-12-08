@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -37,6 +38,64 @@ func (s *Server) registerDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// pushIfStatus notifies registered devices once when an agent starts waiting or finishes.
+// Deleting a device from /devices opts it out; without registered tokens nothing is sent.
+func (s *Server) pushIfStatus(scopeKey, resource string, raw json.RawMessage) {
+	session, ok := strings.CutPrefix(resource, "agents/")
+	if s.push == nil || !ok || !json.Valid(raw) {
+		return
+	}
+	var status struct {
+		State      string `json:"state"`
+		StateSince string `json:"state_since"`
+		Task       string `json:"task"`
+		Summary    string `json:"summary"`
+	}
+	if json.Unmarshal(raw, &status) != nil {
+		return
+	}
+	state := status.State
+	if state != "waiting_for_you" && state != "finished" {
+		return
+	}
+	key := status.StateSince
+	if key == "" {
+		key = status.Task + "|" + status.Summary
+	}
+	if key == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if claimed, err := s.store.ClaimPushNotice(ctx, scopeKey, session, state, key); err != nil || !claimed {
+			if err != nil {
+				slog.Error("push agent transition", "err", err)
+			}
+			return
+		}
+		tokens, err := s.store.PushTokens(ctx, scopeKey)
+		if err != nil {
+			slog.Error("push tokens", "err", err)
+			return
+		}
+		title, message := session+" finished", status.Summary
+		if state == "waiting_for_you" {
+			title, message = session+" needs you", status.Task
+		}
+		if message == "" {
+			message = status.Task
+		}
+		for _, token := range tokens {
+			if err := s.push.Send(ctx, token, title, message, map[string]string{"session": session, "state": state}); errors.Is(err, push.ErrUnregistered) {
+				_ = s.store.DeletePushDevice(ctx, "", token)
+			} else if err != nil {
+				slog.Warn("push", "err", err)
+			}
+		}
+	}()
 }
 
 // DELETE /devices: the app signs out on this phone.

@@ -1,0 +1,351 @@
+{
+  "base": "docs/benchmarks/results/longmemeval/retrieval-quality-2026-12-08/baseline.jsonl",
+  "arms": {
+    "mmr-context": {
+      "rows": 100,
+      "session_any_at_10": {
+        "hits": 94,
+        "n": 94,
+        "rate": 1.0
+      },
+      "session_all_at_10": {
+        "hits": 86,
+        "n": 94,
+        "rate": 0.9149
+      },
+      "answer_exchange_all_at_10": {
+        "hits": 45,
+        "n": 94,
+        "rate": 0.4787
+      },
+      "distinct_sessions_mean_at_10": 7.56,
+      "paired_mcnemar": {
+        "session_any_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.25
+        },
+        "session_all_at_10": {
+          "n": 94,
+          "base_only": 0,
+          "arm_only": 12,
+          "two_sided_exact_p": 0.000488
+        },
+        "answer_exchange_all_at_10": {
+          "n": 94,
+          "base_only": 19,
+          "arm_only": 3,
+          "two_sided_exact_p": 0.000855
+        }
+      },
+      "categories": {
+        "knowledge-update": {
+          "session_any_at_10": {
+            "hits": 16,
+            "n": 16,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 15,
+            "n": 16,
+            "rate": 0.9375
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 16,
+            "rate": 0.5625
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 16,
+              "base_only": 0,
+              "arm_only": 1,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 16,
+              "base_only": 0,
+              "arm_only": 2,
+              "two_sided_exact_p": 0.5
+            },
+            "answer_exchange_all_at_10": {
+              "n": 16,
+              "base_only": 4,
+              "arm_only": 0,
+              "two_sided_exact_p": 0.125
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 11,
+            "n": 16,
+            "rate": 0.6875
+          },
+          "paired_context_vs_base_direct": {
+            "n": 16,
+            "base_only": 3,
+            "arm_only": 1,
+            "two_sided_exact_p": 0.625
+          }
+        },
+        "multi-session": {
+          "session_any_at_10": {
+            "hits": 25,
+            "n": 25,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 20,
+            "n": 25,
+            "rate": 0.8
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 5,
+            "n": 25,
+            "rate": 0.2
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 25,
+              "base_only": 0,
+              "arm_only": 1,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 25,
+              "base_only": 0,
+              "arm_only": 7,
+              "two_sided_exact_p": 0.015625
+            },
+            "answer_exchange_all_at_10": {
+              "n": 25,
+              "base_only": 6,
+              "arm_only": 2,
+              "two_sided_exact_p": 0.289062
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 10,
+            "n": 25,
+            "rate": 0.4
+          },
+          "paired_context_vs_base_direct": {
+            "n": 25,
+            "base_only": 4,
+            "arm_only": 5,
+            "two_sided_exact_p": 1.0
+          }
+        },
+        "single-session-assistant": {
+          "session_any_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 11,
+            "rate": 0.8182
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 11,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 11,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "answer_exchange_all_at_10": {
+              "n": 11,
+              "base_only": 2,
+              "arm_only": 0,
+              "two_sided_exact_p": 0.5
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 11,
+            "n": 11,
+            "rate": 1.0
+          },
+          "paired_context_vs_base_direct": {
+            "n": 11,
+            "base_only": 0,
+            "arm_only": 0,
+            "two_sided_exact_p": 1.0
+          }
+        },
+        "single-session-preference": {
+          "session_any_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 2,
+            "n": 6,
+            "rate": 0.3333
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 6,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 6,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "answer_exchange_all_at_10": {
+              "n": 6,
+              "base_only": 4,
+              "arm_only": 0,
+              "two_sided_exact_p": 0.125
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 6,
+            "n": 6,
+            "rate": 1.0
+          },
+          "paired_context_vs_base_direct": {
+            "n": 6,
+            "base_only": 0,
+            "arm_only": 0,
+            "two_sided_exact_p": 1.0
+          }
+        },
+        "single-session-user": {
+          "session_any_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 9,
+            "n": 10,
+            "rate": 0.9
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 10,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 10,
+              "base_only": 0,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            },
+            "answer_exchange_all_at_10": {
+              "n": 10,
+              "base_only": 1,
+              "arm_only": 0,
+              "two_sided_exact_p": 1.0
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 10,
+            "n": 10,
+            "rate": 1.0
+          },
+          "paired_context_vs_base_direct": {
+            "n": 10,
+            "base_only": 0,
+            "arm_only": 0,
+            "two_sided_exact_p": 1.0
+          }
+        },
+        "temporal-reasoning": {
+          "session_any_at_10": {
+            "hits": 26,
+            "n": 26,
+            "rate": 1.0
+          },
+          "session_all_at_10": {
+            "hits": 24,
+            "n": 26,
+            "rate": 0.9231
+          },
+          "answer_exchange_all_at_10": {
+            "hits": 11,
+            "n": 26,
+            "rate": 0.4231
+          },
+          "paired_mcnemar": {
+            "session_any_at_10": {
+              "n": 26,
+              "base_only": 0,
+              "arm_only": 1,
+              "two_sided_exact_p": 1.0
+            },
+            "session_all_at_10": {
+              "n": 26,
+              "base_only": 0,
+              "arm_only": 3,
+              "two_sided_exact_p": 0.25
+            },
+            "answer_exchange_all_at_10": {
+              "n": 26,
+              "base_only": 2,
+              "arm_only": 1,
+              "two_sided_exact_p": 1.0
+            }
+          },
+          "answer_exchange_all_in_context": {
+            "hits": 17,
+            "n": 26,
+            "rate": 0.6538
+          },
+          "paired_context_vs_base_direct": {
+            "n": 26,
+            "base_only": 2,
+            "arm_only": 7,
+            "two_sided_exact_p": 0.179688
+          }
+        }
+      },
+      "answer_exchange_all_in_context": {
+        "hits": 65,
+        "n": 94,
+        "rate": 0.6915
+      },
+      "paired_direct_vs_context": {
+        "n": 94,
+        "left_only": 0,
+        "right_only": 20,
+        "two_sided_exact_p": 2e-06
+      },
+      "paired_context_vs_base_direct": {
+        "n": 94,
+        "base_only": 9,
+        "arm_only": 13,
+        "two_sided_exact_p": 0.523467
+      }
+    }
+  }
+}
