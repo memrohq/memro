@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,11 +31,12 @@ type Indexer interface {
 }
 
 type Engine struct {
-	pool    *pgxpool.Pool
-	embed   *embed.Provider
-	indexer Indexer
-	cache   *ResultCache
-	now     func() time.Time
+	pool     *pgxpool.Pool
+	embed    *embed.Provider
+	indexer  Indexer
+	cache    *ResultCache
+	now      func() time.Time
+	reranker Reranker
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -42,6 +44,8 @@ func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine 
 }
 
 func (e *Engine) Cache() *ResultCache { return e.cache }
+
+func (e *Engine) SetReranker(r Reranker) { e.reranker = r }
 
 // queryEmbedding returns nil (not an error) when semantic search is
 // unavailable, so callers fall back to keyword search.
@@ -99,7 +103,42 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			keyword = append(keyword, h.id)
 		}
 	}
+	if q.QueryDecomposition {
+		for _, part := range decomposeQuery(q.Query) {
+			subQuery := q
+			subQuery.Query = part
+			if mode != "keyword" {
+				partVector := e.queryEmbedding(ctx, part)
+				if partVector != nil {
+					ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth)
+					if searchErr != nil {
+						return nil, searchErr
+					}
+					semantic = append(semantic, ids...)
+				}
+			}
+			if mode != "semantic" || vec == nil {
+				kw, searchErr := e.keywordHits(ctx, subQuery, tenantID, depth)
+				if searchErr != nil {
+					return nil, searchErr
+				}
+				for _, h := range kw {
+					keyword = append(keyword, h.id)
+				}
+			}
+		}
+	}
 	order, scores := fuseRRF(semantic, keyword, depth*2)
+	selectionScores := scores
+	if e.reranker != nil && len(order) > 0 {
+		reranked, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
+		if rerankErr != nil {
+			slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
+		} else {
+			order = reranked
+			selectionScores = rerankScores
+		}
+	}
 	perSession := q.PerSession
 	if perSession <= 0 && q.AdaptiveDiversity && DetectQueryIntent(q.Query) == "aggregation" {
 		if q.AggregatePerSession > 0 {
@@ -108,7 +147,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			perSession = 3
 		}
 	}
-	order, err := e.diversify(ctx, order, q.Limit, perSession)
+	order, err := e.diversify(ctx, order, selectionScores, q.Limit, perSession, q.MMRDiversity)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +155,15 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	results, err := e.loadResults(ctx, order, scores, vec)
 	if err != nil {
 		return nil, err
+	}
+	if q.MinSimilarity > 0 {
+		filtered := results[:0]
+		for _, result := range results {
+			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
+				filtered = append(filtered, result)
+			}
+		}
+		results = filtered
 	}
 
 	var graphDiag *domain.GraphDiagnostics
@@ -199,9 +247,17 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			ledger = &rendered
 		}
 	}
+	var contexts []domain.SearchContext
+	if q.ContextMode == "session" {
+		contexts, err = e.buildSessionContexts(ctx, q, tenantID, results)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	resp := &domain.SearchResponse{
 		Results:   results,
+		Contexts:  contexts,
 		Mode:      mode,
 		LatencyMS: e.now().Sub(start).Milliseconds(),
 		Total:     len(results),
@@ -212,37 +268,368 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	return resp, nil
 }
 
-// diversify, when perSession > 0, picks limit results so that one
-// conversation cannot fill them: a first sweep takes at most perSession
-// memories from each session (or source file; memories with neither stand
-// alone), then a second sweep fills any remaining places in rank order.
-// Opt-in: it trades exact answers for breadth (see SearchQuery.PerSession).
-func (e *Engine) diversify(ctx context.Context, order []uuid.UUID, limit, perSession int) ([]uuid.UUID, error) {
-	if perSession <= 0 || len(order) <= limit {
+// rerank scores the first 50 hybrid candidates and keeps the remaining pool
+// behind them. Rank-normalized cross-encoder relevance is blended with the
+// hybrid score for MMR selection; API result scores retain their original RRF
+// meaning.
+func (e *Engine) rerank(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, order []uuid.UUID, hybridScores map[uuid.UUID]float32) ([]uuid.UUID, map[uuid.UUID]float32, error) {
+	n := min(50, len(order))
+	ids := order[:n]
+	rows, err := e.pool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	docByID := make(map[uuid.UUID]string, n)
+	for rows.Next() {
+		var id uuid.UUID
+		var content string
+		if err := rows.Scan(&id, &content); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		docByID[id] = content
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	docs := make([]string, 0, n)
+	validIDs := make([]uuid.UUID, 0, n)
+	for _, id := range ids {
+		if doc, ok := docByID[id]; ok {
+			validIDs = append(validIDs, id)
+			docs = append(docs, doc)
+		}
+	}
+	if len(docs) == 0 {
+		return order, nil, errors.New("no candidate documents available for reranking")
+	}
+	scores, err := e.reranker.Score(ctx, q.Query, docs)
+	if err != nil {
+		return nil, nil, err
+	}
+	indices := make([]int, len(validIDs))
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.SliceStable(indices, func(i, j int) bool { return scores[indices[i]] > scores[indices[j]] })
+	selection := make(map[uuid.UUID]float32, len(order))
+	for id, score := range hybridScores {
+		selection[id] = .5 * score
+	}
+	out := make([]uuid.UUID, 0, len(order))
+	for rank, index := range indices {
+		id := validIDs[index]
+		crossRank := float32(1) - float32(rank)/float32(max(1, len(indices)))
+		cross := .5*crossRank + .5*float32(1/(rank+1))
+		selection[id] = .5*hybridScores[id] + .5*cross
+		out = append(out, id)
+	}
+	for _, id := range order {
+		if _, ok := docByID[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out, selection, nil
+}
+
+type contextAccumulator struct {
+	context domain.SearchContext
+	latest  time.Time
+}
+
+// buildSessionContexts returns each matched memory plus its nearest previous
+// and next memory in the same session. Items are chronological within a
+// session; sessions are newest-first so current values are seen before older
+// states. The ordinary results array remains unchanged for compatibility.
+func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, results []domain.SearchResult) ([]domain.SearchContext, error) {
+	ids := make([]uuid.UUID, 0, len(results))
+	matched := make(map[uuid.UUID]domain.SearchResult, len(results))
+	for _, result := range results {
+		id, err := uuid.Parse(result.MemoryID)
+		if err != nil {
+			continue
+		}
+		ids = append(ids, id)
+		matched[id] = result
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := e.pool.Query(ctx, `
+		WITH hits AS (
+			SELECT id, session_id, created_at FROM memories
+			WHERE id = ANY($1) AND session_id IS NOT NULL
+		), context_ids AS (
+			SELECT id FROM hits
+			UNION
+			SELECT neighbor.id FROM hits h
+			CROSS JOIN LATERAL (
+				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
+				 ORDER BY m.created_at DESC LIMIT 1)
+				UNION
+				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
+				 ORDER BY m.created_at LIMIT 1)
+			) neighbor
+		)
+		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date
+		FROM memories m JOIN context_ids c ON c.id = m.id
+		WHERE m.agent_id = $2 AND m.tenant_id = $3
+		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
+		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ids, q.AgentID, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("session context: %w", err)
+	}
+	defer rows.Close()
+	bySession := map[uuid.UUID]*contextAccumulator{}
+	for rows.Next() {
+		var id, sessionID uuid.UUID
+		var item domain.ContextItem
+		var created time.Time
+		var eventDate, documentDate *time.Time
+		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate); err != nil {
+			return nil, err
+		}
+		item.MemoryID = id.String()
+		item.CreatedAt = created.UTC().Format(time.RFC3339Nano)
+		if eventDate != nil {
+			value := eventDate.UTC().Format(time.RFC3339Nano)
+			item.EventDate = &value
+		}
+		if documentDate != nil {
+			value := documentDate.UTC().Format(time.RFC3339Nano)
+			item.DocumentDate = &value
+		}
+		if hit, ok := matched[id]; ok {
+			item.Matched = true
+			item.IsSuperseded = hit.IsSuperseded
+		}
+		acc := bySession[sessionID]
+		if acc == nil {
+			acc = &contextAccumulator{context: domain.SearchContext{SessionID: sessionID.String()}}
+			bySession[sessionID] = acc
+		}
+		acc.context.Items = append(acc.context.Items, item)
+		itemTime := resultTime(domain.SearchResult{CreatedAt: item.CreatedAt, EventDate: item.EventDate, DocumentDate: item.DocumentDate})
+		if itemTime.After(acc.latest) {
+			acc.latest = itemTime
+			acc.context.LatestAt = itemTime.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	accs := make([]*contextAccumulator, 0, len(bySession))
+	for _, acc := range bySession {
+		searchItems := make([]domain.SearchResult, len(acc.context.Items))
+		for i, item := range acc.context.Items {
+			searchItems[i] = domain.SearchResult{MemoryID: item.MemoryID, Content: item.Content,
+				CreatedAt: item.CreatedAt, EventDate: item.EventDate, DocumentDate: item.DocumentDate}
+		}
+		resolveSearchContradictions(searchItems, nil)
+		for i, item := range searchItems {
+			acc.context.Items[i].IsSuperseded = acc.context.Items[i].IsSuperseded || item.IsSuperseded
+			if item.SupersededBy != nil {
+				acc.context.Items[i].SupersededBy = item.SupersededBy
+			}
+		}
+		sort.SliceStable(acc.context.Items, func(i, j int) bool {
+			a, b := acc.context.Items[i], acc.context.Items[j]
+			// Keep the stream chronological except for an explicit update pair:
+			// put the current value immediately before the stale value it replaces.
+			if a.IsSuperseded && a.SupersededBy != nil && *a.SupersededBy == b.MemoryID {
+				return false
+			}
+			if b.IsSuperseded && b.SupersededBy != nil && *b.SupersededBy == a.MemoryID {
+				return true
+			}
+			return resultTime(domain.SearchResult{CreatedAt: a.CreatedAt, EventDate: a.EventDate, DocumentDate: a.DocumentDate}).Before(
+				resultTime(domain.SearchResult{CreatedAt: b.CreatedAt, EventDate: b.EventDate, DocumentDate: b.DocumentDate}))
+		})
+		accs = append(accs, acc)
+	}
+	sort.SliceStable(accs, func(i, j int) bool { return accs[i].latest.After(accs[j].latest) })
+	out := make([]domain.SearchContext, 0, len(accs))
+	for _, acc := range accs {
+		out = append(out, acc.context)
+	}
+	return out, nil
+}
+
+// anyTerms is a full-text query matching memories that contain any of the
+// query's words (stemmed, stop words dropped). It is used for keyword-only
+// search, where plainto_tsquery's all-words match found the answer for ~10%
+// of LongMemEval questions and this finds it for ~83%. Ranking with
+// ts_rank_cd prefers memories with more of the words, close together. Each
+// word is quoted, so punctuation in the query cannot break the syntax.
+func anyTerms(param int) string {
+	return fmt.Sprintf(`to_tsquery('english', COALESCE((SELECT string_agg(quote_literal(w), ' | ')
+		FROM unnest(tsvector_to_array(to_tsvector('english', $%d))) AS w), ''))`, param)
+}
+
+// decomposeQuery returns bounded, non-empty clauses for opt-in multi-part
+// retrieval. The original query is always searched alongside these clauses.
+func decomposeQuery(query string) []string {
+	parts := []string{query}
+	whole := strings.TrimSpace(strings.TrimRight(query, "?;"))
+	for _, sentence := range strings.FieldsFunc(query, func(r rune) bool { return r == '?' || r == ';' || r == '\n' }) {
+		sentence = strings.TrimSpace(sentence)
+		lower := strings.ToLower(sentence)
+		if i := strings.Index(lower, " and "); i > 0 {
+			left, right := strings.TrimSpace(sentence[:i]), strings.TrimSpace(sentence[i+5:])
+			if len(strings.Fields(left)) >= 3 && len(strings.Fields(right)) >= 3 {
+				parts = append(parts, left, right)
+				continue
+			}
+		}
+		if sentence != "" && sentence != whole && len(strings.Fields(sentence)) >= 3 {
+			parts = append(parts, sentence)
+		}
+	}
+	if len(parts) > 4 {
+		parts = parts[:4]
+	}
+	return parts[1:]
+}
+
+// diversify applies an MMR-style selection to the hybrid candidate pool.
+// Relevance comes from the fused rank; lexical Jaccard similarity penalizes
+// near-duplicate chunks. A positive perSession cap also prevents one source
+// conversation from taking over the result list.
+func (e *Engine) diversify(ctx context.Context, order []uuid.UUID, scores map[uuid.UUID]float32, limit, perSession int, useMMR bool) ([]uuid.UUID, error) {
+	if len(order) <= limit && perSession <= 0 && !useMMR {
+		return order, nil
+	}
+	if perSession <= 0 && !useMMR {
 		if len(order) > limit {
 			order = order[:limit]
 		}
 		return order, nil
 	}
 	group := map[uuid.UUID]string{}
-	rows, err := e.pool.Query(ctx, `SELECT id, COALESCE(session_id::text, 'f:' || file_id::text, '') FROM memories WHERE id = ANY($1)`, order)
+	content := map[uuid.UUID]string{}
+	rows, err := e.pool.Query(ctx, `SELECT id,
+		COALESCE(session_id::text, 'f:' || file_id::text, 'm:' || id::text), content
+		FROM memories WHERE id = ANY($1)`, order)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var id uuid.UUID
-		var g string
-		if err := rows.Scan(&id, &g); err != nil {
+		var g, text string
+		if err := rows.Scan(&id, &g, &text); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		group[id] = g
+		content[id] = text
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if useMMR {
+		return pickMMR(order, group, content, scores, limit, perSession), nil
+	}
 	return pickDiverse(order, group, limit, perSession), nil
+}
+
+const mmrRelevanceWeight = 0.72
+
+type mmrItem struct {
+	id    uuid.UUID
+	group string
+	score float32
+	terms map[string]struct{}
+}
+
+// pickMMR chooses high-ranked candidates while penalizing lexical overlap with
+// already selected chunks. The score is rank-based relevance plus a novelty
+// reward. Rank order breaks ties deterministically.
+func pickMMR(order []uuid.UUID, group map[uuid.UUID]string, content map[uuid.UUID]string, scores map[uuid.UUID]float32, limit, perSession int) []uuid.UUID {
+	items := make([]mmrItem, 0, len(order))
+	for _, id := range order {
+		g := group[id]
+		if g == "" {
+			g = "m:" + id.String()
+		}
+		items = append(items, mmrItem{id: id, group: g, score: scores[id], terms: retrievalTerms(content[id])})
+	}
+	selected := make([]mmrItem, 0, min(limit, len(items)))
+	used := make([]bool, len(items))
+	counts := map[string]int{}
+	groups := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		groups[item.group] = struct{}{}
+	}
+	// Reserve most of a short result list for distinct conversations when the
+	// candidate pool has enough. The remaining slots can add a second useful
+	// chunk from a conversation, up to the caller's cap.
+	minUnique := min(limit, min(8, len(groups)))
+	for len(selected) < limit && len(selected) < len(items) {
+		best, bestScore := -1, float32(-1e9)
+		requireNewSession := len(counts) < minUnique
+		for i, candidate := range items {
+			if used[i] || (perSession > 0 && counts[candidate.group] >= perSession) {
+				continue
+			}
+			if requireNewSession && counts[candidate.group] > 0 {
+				continue
+			}
+			maxOverlap := float32(0)
+			if !requireNewSession {
+				for _, chosen := range selected {
+					if overlap := jaccard(candidate.terms, chosen.terms); overlap > maxOverlap {
+						maxOverlap = overlap
+					}
+				}
+			}
+			mmr := mmrRelevanceWeight*candidate.score - (1-mmrRelevanceWeight)*maxOverlap
+			if best < 0 || mmr > bestScore {
+				best, bestScore = i, mmr
+			}
+		}
+		if best < 0 {
+			break
+		}
+		used[best] = true
+		selected = append(selected, items[best])
+		counts[items[best].group]++
+	}
+	out := make([]uuid.UUID, 0, len(selected))
+	for _, item := range selected {
+		out = append(out, item.id)
+	}
+	return out
+}
+
+func retrievalTerms(text string) map[string]struct{} {
+	terms := make(map[string]struct{})
+	for _, term := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if len([]rune(term)) > 1 {
+			terms[term] = struct{}{}
+		}
+	}
+	return terms
+}
+
+func jaccard(a, b map[string]struct{}) float32 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	intersection := 0
+	for term := range a {
+		if _, ok := b[term]; ok {
+			intersection++
+		}
+	}
+	union := len(a) + len(b) - intersection
+	if union == 0 {
+		return 0
+	}
+	return float32(intersection) / float32(union)
 }
 
 // pickDiverse is diversify's selection, separate for testing.
@@ -250,15 +637,27 @@ func pickDiverse(order []uuid.UUID, group map[uuid.UUID]string, limit, perSessio
 	out := make([]uuid.UUID, 0, limit)
 	taken := map[uuid.UUID]bool{}
 	count := map[string]int{}
+	groups := map[string]struct{}{}
 	for _, id := range order {
-		if len(out) == limit {
-			return out
-		}
 		g := group[id]
-		if g != "" && count[g] >= perSession {
+		if g == "" {
+			g = "m:" + id.String()
+		}
+		groups[g] = struct{}{}
+	}
+	minUnique := min(limit, min(8, len(groups)))
+	for _, id := range order {
+		g := group[id]
+		if g == "" {
+			g = "m:" + id.String()
+		}
+		if len(out) >= minUnique {
+			break
+		}
+		if count[g] > 0 {
 			continue
 		}
-		count[g]++
+		count[g] = 1
 		taken[id] = true
 		out = append(out, id)
 	}
@@ -267,6 +666,14 @@ func pickDiverse(order []uuid.UUID, group map[uuid.UUID]string, limit, perSessio
 			break
 		}
 		if !taken[id] {
+			g := group[id]
+			if g == "" {
+				g = "m:" + id.String()
+			}
+			if perSession > 0 && count[g] >= perSession {
+				continue
+			}
+			count[g]++
 			out = append(out, id)
 		}
 	}
@@ -907,13 +1314,18 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 			if conf <= 0.5 {
 				continue
 			}
-			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memory_relations
-				WHERE (source_memory_id = $1 AND target_memory_id = $2) OR (source_memory_id = $2 AND target_memory_id = $1))`,
-				cores[i].id, cores[j].id).Scan(&exists); err != nil {
+			var existingRelation string
+			if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT relation_type FROM memory_relations
+				WHERE (source_memory_id = $1 AND target_memory_id = $2) OR (source_memory_id = $2 AND target_memory_id = $1)
+				LIMIT 1), '')`, cores[i].id, cores[j].id).Scan(&existingRelation); err != nil {
 				return nil, err
 			}
-			if exists {
+			if existingRelation != "" {
+				// Save-time update detection may already have recorded this pair.
+				// Surface that work in the evolution report without adding a duplicate edge.
+				if existingRelation == "updates" {
+					patterns = append(patterns, fmt.Sprintf("Confirmed existing supersession between memories %s and %s", cores[i].id, cores[j].id))
+				}
 				continue
 			}
 			// An updates edge points from the newer memory to the one it
@@ -1129,10 +1541,10 @@ func cacheKey(q domain.SearchQuery, tenantID uuid.UUID) string {
 	if q.AnchorDate != nil {
 		anchor = q.AnchorDate.UTC().Format(time.RFC3339Nano)
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%d\x00%s\x00%t\x00%t\x00%s\x00%.2f\x00%s\x00%t\x00%t\x00%d",
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%d\x00%s\x00%t\x00%t\x00%s\x00%.2f\x00%s\x00%t\x00%t\x00%d\x00%t\x00%s\x00%.4f\x00%t",
 		tenantID, q.AgentID, q.Query, q.Limit, q.MemoryType, q.Mode, q.PerSession,
 		q.Order, q.ResolveContradictions, q.IncludeLedger, anchor, q.TemporalWeight,
-		q.GraphMode, q.GraphRetrievalEnabled, q.AdaptiveDiversity, q.AggregatePerSession)
+		q.GraphMode, q.GraphRetrievalEnabled, q.AdaptiveDiversity, q.AggregatePerSession, q.MMRDiversity, q.ContextMode, q.MinSimilarity, q.QueryDecomposition)
 }
 
 func (c *ResultCache) Get(q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, bool) {

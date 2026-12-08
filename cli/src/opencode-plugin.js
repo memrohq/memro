@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const HOOK = path.join(os.homedir(), ".memro", "hooks", "memro-hook.mjs");
+const HOOK = path.join(process.env.MEMRO_HOME || os.homedir(), ".memro", "hooks", "memro-hook.mjs");
 const NODE = "node"; // `memro connect` puts this machine's Node here
 
 /** Run the hook with a Claude Code-shaped event; its reply, or null on any failure. */

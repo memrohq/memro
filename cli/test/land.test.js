@@ -4,8 +4,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isolateGit } from "../test-support/git-env.js";
 
 const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-land-test-")));
+isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
 const { main } = await import("../src/cli.js");
@@ -29,11 +31,13 @@ function setup(name) {
 }
 
 /** Run `land` in a folder against a fake Memro API; returns what it printed and the API calls. */
-async function land(cwd, { granted = true } = {}) {
+async function land(cwd, { granted = true, active = [] } = {}) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     calls.push({ route: new URL(url).pathname, body: JSON.parse(init.body || "{}") });
-    const data = url.endsWith("/claim") ? { granted, holder_session: "land:other", intent: "landing other on main" } : {};
+    const route = new URL(url).pathname;
+    const data = route.endsWith("/claim") ? { granted, holder_session: "land:other", intent: "landing other on main" }
+      : route.endsWith("/active") ? { claims: active } : {};
     return new Response(JSON.stringify(data), { status: 200 });
   };
   const out = [];
@@ -79,4 +83,27 @@ test("waits its turn: another agent landing leaves the branch untouched", async 
   assert.equal(r.code, 2);
   assert.match(r.out, /land:other is still landing/);
   assert.equal(git(repo, "log", "-1", "--format=%s"), "base");
+});
+
+test("a stacked PR waits until its configured base has landed", async () => {
+  const repo = setup("stacked");
+  git(`${repo}-b`, "config", "branch.b.memro.base", "a");
+  const r = await land(`${repo}-b`);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /stacked on a, which has not landed on main yet/);
+  assert.equal(git(repo, "log", "-1", "--format=%s"), "base");
+  assert.equal(r.calls.length, 0, "a child branch never enters the queue before its parent");
+});
+
+test("landing tells live agents with overlapping changed ranges to rebase and rerun tests", async () => {
+  const repo = setup("notify-overlap");
+  const other = "codex:peer";
+  const active = [{ resource: `agents/${other}`, session_id: other, repo_id: "repo-id", status: {
+    changed_files: [{ path: "notify-overlap/f.txt", lines: ["1-1"] }],
+  } }];
+  const r = await land(`${repo}-a`, { active });
+  const message = r.calls.find((call) => call.route === "/coordination/intent");
+  assert.equal(message.body.resource, `inbox/${other}`);
+  assert.match(message.body.intent, /Rebase your branch onto main and rerun your tests/);
+  assert.match(message.body.intent, /notify-overlap\/f.txt:1-1/);
 });

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,19 +30,32 @@ const (
 )
 
 type Lease struct {
-	ID             uuid.UUID  `json:"id"`
-	ScopeKey       string     `json:"scope_key"`
-	Resource       string     `json:"resource"`
-	HolderAgentID  string     `json:"holder_agent_id"`
-	HolderSession  string     `json:"holder_session"`
-	Intent         string     `json:"intent"`
-	CreatedAt      time.Time  `json:"created_at"`
-	HeartbeatAt    time.Time  `json:"heartbeat_at"`
-	ExpiresAt      time.Time  `json:"expires_at"`
-	ReleasedAt     *time.Time `json:"released_at,omitempty"`
-	ReleaseStatus  *string    `json:"release_status,omitempty"`
-	HandoffSummary *string    `json:"handoff_summary,omitempty"`
-	HandoffTo      *string    `json:"handoff_to,omitempty"`
+	ID             uuid.UUID       `json:"id"`
+	ScopeKey       string          `json:"scope_key"`
+	Resource       string          `json:"resource"`
+	HolderAgentID  string          `json:"holder_agent_id"`
+	HolderSession  string          `json:"holder_session"`
+	Intent         string          `json:"intent"`
+	CreatedAt      time.Time       `json:"created_at"`
+	HeartbeatAt    time.Time       `json:"heartbeat_at"`
+	ExpiresAt      time.Time       `json:"expires_at"`
+	ReleasedAt     *time.Time      `json:"released_at,omitempty"`
+	ReleaseStatus  *string         `json:"release_status,omitempty"`
+	HandoffSummary *string         `json:"handoff_summary,omitempty"`
+	HandoffTo      *string         `json:"handoff_to,omitempty"`
+	Status         json.RawMessage `json:"status,omitempty"`
+}
+
+// UpdateLeaseStatus stores the v1 agent status without changing the legacy intent label.
+func (s *Store) UpdateLeaseStatus(ctx context.Context, scopeKey, agentID, sessionID, resource string, status json.RawMessage) error {
+	if len(status) == 0 || !json.Valid(status) {
+		return nil
+	}
+	sessionID = sessionOrDefault(sessionID)
+	resource = NormalizeResource(resource)
+	_, err := s.Pool.Exec(ctx, `UPDATE coordination_leases SET status=$5::jsonb, heartbeat_at=NOW()
+		WHERE scope_key=$1 AND holder_agent_id=$2 AND holder_session=$3 AND resource=$4 AND released_at IS NULL AND expires_at>NOW()`, scopeKey, agentID, sessionID, resource, string(status))
+	return err
 }
 
 type Intent struct {
@@ -582,12 +596,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	var leaseRows pgx.Rows
 	var err error
 	if resourcePrefix != "" {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -601,7 +615,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	for leaseRows.Next() {
 		var l Lease
 		if err := leaseRows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent,
-			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo); err != nil {
+			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
 			return nil, nil, err
 		}
 		leases = append(leases, l)
@@ -640,6 +654,27 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	}
 
 	return leases, intents, nil
+}
+
+// RecentAgentLeases returns live agent cards and terminal cards retained for seven days.
+func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		FROM coordination_leases
+		WHERE scope_key=$1 AND resource LIKE 'agents/%' AND (released_at IS NULL OR released_at > NOW() - INTERVAL '7 days')
+		ORDER BY COALESCE(released_at, heartbeat_at) DESC`, scopeKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Lease{}
+	for rows.Next() {
+		var l Lease
+		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }
 
 // LogIntent records a soft, non-blocking intent.
@@ -705,7 +740,11 @@ func (s *Store) PurgeCoordination(ctx context.Context, olderThan time.Duration) 
 	if err != nil {
 		return 0, err
 	}
-	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected(), nil
+	g, err := s.Pool.Exec(ctx, `DELETE FROM coordination_conflict_notices WHERE notified_at < NOW() - $1::interval`, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected() + g.RowsAffected(), nil
 }
 
 // RunCoordinationPurge purges old coordination rows every hour until ctx ends.

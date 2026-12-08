@@ -1,0 +1,86 @@
+{
+  "questions": 100,
+  "categories": {
+    "knowledge-update": {
+      "n": 16,
+      "scored": 16,
+      "session_any_at_10": 14,
+      "session_all_at_10": 10,
+      "answer_exchange_all_at_10": 6,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 1.94,
+      "search_latency_ms_p50": 286.6,
+      "search_latency_ms_p95": 335.1
+    },
+    "multi-session": {
+      "n": 27,
+      "scored": 25,
+      "session_any_at_10": 18,
+      "session_all_at_10": 8,
+      "answer_exchange_all_at_10": 3,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 1.33,
+      "search_latency_ms_p50": 295.4,
+      "search_latency_ms_p95": 392.5
+    },
+    "single-session-assistant": {
+      "n": 11,
+      "scored": 11,
+      "session_any_at_10": 11,
+      "session_all_at_10": 11,
+      "answer_exchange_all_at_10": 9,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 1.45,
+      "search_latency_ms_p50": 296.6,
+      "search_latency_ms_p95": 385.2
+    },
+    "single-session-preference": {
+      "n": 6,
+      "scored": 6,
+      "session_any_at_10": 5,
+      "session_all_at_10": 5,
+      "answer_exchange_all_at_10": 2,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 3.17,
+      "search_latency_ms_p50": 320.1,
+      "search_latency_ms_p95": 365.9
+    },
+    "single-session-user": {
+      "n": 14,
+      "scored": 10,
+      "session_any_at_10": 6,
+      "session_all_at_10": 6,
+      "answer_exchange_all_at_10": 5,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 0.57,
+      "search_latency_ms_p50": 279.9,
+      "search_latency_ms_p95": 411.2
+    },
+    "temporal-reasoning": {
+      "n": 26,
+      "scored": 26,
+      "session_any_at_10": 19,
+      "session_all_at_10": 6,
+      "answer_exchange_all_at_10": 3,
+      "answer_exchange_all_in_context": 0,
+      "distinct_sessions_mean_at_10": 1.31,
+      "search_latency_ms_p50": 290.9,
+      "search_latency_ms_p95": 360.5
+    }
+  },
+  "abstention_calibration": {
+    "calibrated_threshold": null,
+    "applied_threshold": 0.35,
+    "note": "This arm's results were already threshold-filtered. Use the unfiltered MMR arm's abstention curve for calibration."
+  },
+  "overall": {
+    "scored": 94,
+    "session_any_at_10": 73,
+    "session_all_at_10": 46,
+    "answer_exchange_all_at_10": 28,
+    "answer_exchange_all_in_context": 0,
+    "distinct_sessions_mean_at_10": 1.44,
+    "search_latency_ms_p50": 290.4,
+    "search_latency_ms_p95": 411.2
+  }
+}

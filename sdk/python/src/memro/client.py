@@ -301,6 +301,8 @@ class MemroClient:
         adaptive_diversity: Optional[bool] = None,
         max_per_session: Optional[int] = None,
         return_response: bool = False,
+        context_mode: Optional[str] = None,
+        min_similarity: Optional[float] = None,
     ) -> Union[List[dict], dict]:
         """Search memories. mode is hybrid (default), semantic or keyword."""
         params = {"agent_id": agent_id, "query": query, "limit": min(limit, 50), "mode": mode, "memory_type": memory_type}
@@ -320,6 +322,10 @@ class MemroClient:
             params["adaptive_diversity"] = str(adaptive_diversity).lower()
         if max_per_session is not None:
             params["max_per_session"] = str(max_per_session)
+        if context_mode is not None:
+            params["context_mode"] = context_mode
+        if min_similarity is not None:
+            params["min_similarity"] = str(min_similarity)
         res = self._json("GET", "/search", params=params, agent_id=agent_id, private_key=private_key)
         if return_response:
             return res

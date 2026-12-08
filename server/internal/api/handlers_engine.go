@@ -71,8 +71,15 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "order must be one of score, chronological, chronological_desc")
 		return
 	}
-	resolveConflicts, _ := strconv.ParseBool(q.Get("resolve_conflicts"))
-	if !resolveConflicts {
+	contextMode := q.Get("context_mode")
+	if contextMode != "" && contextMode != "session" {
+		httpError(w, http.StatusBadRequest, "context_mode must be session when provided")
+		return
+	}
+	resolveConflicts := true
+	if _, supplied := q["resolve_conflicts"]; supplied {
+		resolveConflicts, _ = strconv.ParseBool(q.Get("resolve_conflicts"))
+	} else if _, supplied := q["resolve_contradictions"]; supplied {
 		resolveConflicts, _ = strconv.ParseBool(q.Get("resolve_contradictions"))
 	}
 	includeLedger, _ := strconv.ParseBool(q.Get("include_ledger"))
@@ -102,9 +109,23 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	if !s.gate(w, r, a, extension.MetricQueries, 1) {
 		return
 	}
+	maxPerSession := s.cfg.SearchMaxPerSession
+	if _, supplied := q["max_per_session"]; supplied {
+		maxPerSession = perSession(q.Get("max_per_session"))
+	}
+	minSimilarity := s.cfg.SearchMinSimilarity
+	if _, supplied := q["min_similarity"]; supplied {
+		value, parseErr := strconv.ParseFloat(q.Get("min_similarity"), 32)
+		if parseErr != nil || value < 0 || value > 1 {
+			httpError(w, http.StatusBadRequest, "min_similarity must be between 0 and 1")
+			return
+		}
+		minSimilarity = float32(value)
+	}
 	resp, err := s.engine.Search(r.Context(), domain.SearchQuery{
 		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50),
-		MemoryType: q.Get("memory_type"), Mode: mode, PerSession: perSession(q.Get("max_per_session")),
+		MemoryType: q.Get("memory_type"), Mode: mode, PerSession: maxPerSession, MMRDiversity: s.cfg.SearchMMREnabled,
+		ContextMode: contextMode, MinSimilarity: minSimilarity, QueryDecomposition: s.cfg.SearchDecompose,
 		Order: order, ResolveContradictions: resolveConflicts, IncludeLedger: includeLedger,
 		AnchorDate: anchorDate, TemporalWeight: temporalWeight,
 		GraphMode: graphMode, GraphRetrievalEnabled: s.cfg.GraphRetrieval,
@@ -120,6 +141,17 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(query))
+	// Counts returned memory IDs only. Search text and prompt content are not
+	// retained, and the account coordination scope separates tenants/users.
+	recalled := make([]uuid.UUID, 0, len(resp.Results))
+	for _, result := range resp.Results {
+		if id, err := uuid.Parse(result.MemoryID); err == nil {
+			recalled = append(recalled, id)
+		}
+	}
+	if err := s.store.AddMemoryRecalls(r.Context(), coordinationScope(a), a.ID, recalled, time.Now()); err != nil {
+		slog.Warn("record memory recalls", "err", err)
+	}
 	out := *resp
 	out.LatencyMS = time.Since(start).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
@@ -170,6 +202,15 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 		slog.Error("temporal search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Temporal search failed")
 		return
+	}
+	recalled := make([]uuid.UUID, 0, len(items))
+	for _, item := range items {
+		if id, err := uuid.Parse(item.MemoryID); err == nil {
+			recalled = append(recalled, id)
+		}
+	}
+	if err := s.store.AddMemoryRecalls(r.Context(), coordinationScope(a), a.ID, recalled, time.Now()); err != nil {
+		slog.Warn("record temporal memory recalls", "err", err)
 	}
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(tq.Query))
