@@ -247,6 +247,22 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to get active coordination: "+err.Error())
 		return
 	}
+	if agent.RunClaims != nil {
+		visibleLeases := leases[:0]
+		for _, lease := range leases {
+			if workspaceRunResourceVisible(lease.Resource, lease.Intent, agent.RunClaims) {
+				visibleLeases = append(visibleLeases, lease)
+			}
+		}
+		leases = visibleLeases
+		visibleIntents := intents[:0]
+		for _, intent := range intents {
+			if workspaceRunResourceVisible(intent.Resource, intent.Intent, agent.RunClaims) {
+				visibleIntents = append(visibleIntents, intent)
+			}
+		}
+		intents = visibleIntents
+	}
 
 	// Format claims for MCP / UI compatibility
 	claims := make([]map[string]any, len(leases))
@@ -282,12 +298,16 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 	// Every machine's local coordinator, from its last sync (ADR 0038).
 	if presence, err := s.store.FreshPresence(r.Context(), scopeKey, ""); err == nil {
 		for _, p := range presence {
+			if agent.RunClaims != nil && (p.RepoID != agent.RunClaims.RepoID || !workspaceRunResourceVisible(p.Resource, p.Intent, agent.RunClaims)) {
+				continue
+			}
 			if prefix != "" && p.Resource != prefix && !strings.HasPrefix(p.Resource, prefix+"/") {
 				continue
 			}
 			claims = append(claims, map[string]any{
 				"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent,
 				"session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
+				"repo_id": p.RepoID, "sync_mode": p.SyncMode,
 			})
 		}
 	}
@@ -327,4 +347,39 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, it)
+}
+
+// POST /coordination/conflict-notice sends one cross-worktree inbox notice per
+// unordered agent pair and resource per hour and records it as a board event.
+func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Request) {
+	agent := agentFrom(r)
+	var req struct {
+		Resource     string `json:"resource"`
+		OtherSession string `json:"other_session"`
+		Message      string `json:"message"`
+		SessionID    string `json:"session_id"`
+		Tool         string `json:"tool"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+		return
+	}
+	session := coordinationSession(r, agent, req.SessionID)
+	if req.Resource == "" || req.OtherSession == "" || req.Message == "" || req.OtherSession == session || strings.ContainsAny(req.OtherSession, `/\.`) {
+		httpError(w, http.StatusBadRequest, "resource and message are required; other_session must be another session ID")
+		return
+	}
+	if len(req.Resource) > 500 || len(req.Message) > 500 || len(req.OtherSession) > 200 || len(req.Tool) > 100 {
+		httpError(w, http.StatusBadRequest, "conflict notice fields are too long")
+		return
+	}
+	notified, err := s.store.NotifyConflictPair(r.Context(), coordinationScope(agent), agent.ID, session, req.OtherSession, req.Resource, req.Tool, req.Message)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to notify conflict pair")
+		return
+	}
+	if notified {
+		s.changed(coordinationScope(agent))
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"notified": notified})
 }

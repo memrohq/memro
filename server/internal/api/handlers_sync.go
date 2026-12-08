@@ -3,7 +3,9 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/memrohq/memro/server/internal/store"
 )
@@ -19,10 +21,11 @@ const (
 // messages for its agents.
 func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MachineID string                    `json:"machine_id"`
-		Changed   bool                      `json:"changed"`
-		Leases    []store.Presence          `json:"leases"`
-		Events    []store.CoordinationEvent `json:"events"`
+		MachineID   string                    `json:"machine_id"`
+		Changed     bool                      `json:"changed"`
+		Reconnected bool                      `json:"reconnected"`
+		Leases      []store.Presence          `json:"leases"`
+		Events      []store.CoordinationEvent `json:"events"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
@@ -39,6 +42,12 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
 	scopeKey := coordinationScope(agent)
 	ctx := r.Context()
+	lastSync, hasSynced, err := s.store.LastPresenceSync(ctx, scopeKey, req.MachineID)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to read prior machine sync")
+		return
+	}
+	wasOffline := req.Reconnected || !hasSynced || time.Since(lastSync) > store.PresenceFresh
 
 	for _, e := range req.Events {
 		if !eventOutcomes[e.Outcome] {
@@ -50,6 +59,25 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
+	}
+	// Reconcile claims that overlapped while either machine was offline. These
+	// are advisory across checkouts, and NotifyConflictPair deduplicates races.
+	peers, peerErr := s.store.FreshPresence(ctx, scopeKey, req.MachineID)
+	if wasOffline && peerErr == nil {
+		for _, own := range req.Leases {
+			if own.RepoID == "" || strings.HasPrefix(own.Resource, "agents/") {
+				continue
+			}
+			for _, peer := range peers {
+				if peer.RepoID != own.RepoID || peer.Session == own.Session || !resourcesOverlap(own.Resource, peer.Resource) {
+					continue
+				}
+				message := "Offline coordination conflict: " + own.Resource + " overlaps another session's work. Review both changes."
+				if _, err := s.store.NotifyConflictPair(ctx, scopeKey, agent.ID, own.Session, peer.Session, own.Resource, "sync", message); err == nil {
+					s.changed(scopeKey)
+				}
+			}
+		}
 	}
 	if len(req.Events) > 0 {
 		if err := s.store.AddCoordinationEvents(ctx, scopeKey, agent.ID, req.Events); err != nil {
@@ -88,4 +116,15 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox})
+}
+
+func resourcesOverlap(a, b string) bool {
+	a, b = store.NormalizeResource(a), store.NormalizeResource(b)
+	if a == b {
+		return true
+	}
+	if strings.Contains(a, "://") || strings.Contains(b, "://") {
+		return false
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") || path.Clean(a) == path.Clean(b)
 }

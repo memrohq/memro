@@ -20,7 +20,9 @@ import { pathToFileURL } from "node:url";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
+const SYNC_FAST_MS = 250;
 const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for 30 s
+const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
 
 export const localFile = () => path.join(os.homedir(), ".memro", "local.json");
@@ -73,10 +75,13 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const leases = new Map(); // resource → lease
   const below = new Map(); // folder → resources held inside it, so overlap checks cost one lookup per level
   const handoffs = new Map(); // resource → { summary, from }
-  let events = [];
+  let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
   let remote = { presence: [], intents: [] };
   let dirty = true;
+  let revision = 0;
+  let syncMode = "batch";
   const changed = () => {
+    revision++;
     dirty = true;
     onChange();
   };
@@ -113,7 +118,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
   });
 
-  function claim({ resource, intent = "", session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, repo_id: repoID = "", intent = "", session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
@@ -127,14 +132,15 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const expires = t + Math.max(1, Math.min(Number(ttl) || 900, 7200)) * 1000;
     let l = alive(leases.get(resource));
     const fresh = !l;
-    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent });
-    else add((l = { id: crypto.randomUUID(), resource, session, intent, created: t, heartbeat: t, expires }));
+    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, repo_id: repoID || l.repo_id || "" });
+    else add((l = { id: crypto.randomUUID(), resource, session, intent, repo_id: repoID, created: t, heartbeat: t, expires }));
     if (fresh || intent) changed();
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
     if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
     // Other machines are advisory: their checkouts only meet at merge time.
-    const elsewhere = remote.presence.filter((p) => overlaps(p.resource, resource) && p.session !== session);
+    const elsewhere = remote.presence.filter((p) =>
+      p.session !== session && (!l.repo_id || p.repo_id === l.repo_id) && overlaps(p.resource, resource));
     if (elsewhere.length) out.elsewhere = elsewhere.map((p) => ({ holder_session: p.session, resource: p.resource, intent: p.intent, machine: p.machine }));
     return [200, out];
   }
@@ -159,10 +165,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   }
 
   function active() {
-    const local = live().map(asClaim);
+    const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
-      created_at: p.since, heartbeat_at: p.updated_at,
+      created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
     }));
     return [200, { claims: [...local, ...others], intents: remote.intents }];
   }
@@ -170,19 +176,21 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function addEvents({ events: list = [] }) {
     if (!Array.isArray(list) || !list.length) return [400, "events must hold 1 to 50 events"];
     events = [...events, ...list.slice(0, 50)].slice(-MAX_EVENTS);
-    dirty = true;
+    changed();
     return [204, null];
   }
 
   /** The batch for the cloud, and what to do with its answer. */
   function syncPayload(machine) {
     const changed = dirty;
+    const sentRevision = revision;
     const sent = events;
     const payload = {
       machine_id: machine,
       changed,
       leases: live().map((l) => ({
         resource: l.resource, session: l.session, since: iso(l.created),
+        repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : (l.intent.match(TAGS)?.[0] || "").trim(),
       })),
       events: sent.slice(0, 200),
@@ -191,7 +199,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       payload,
       done(answer) {
         events = events.slice(payload.events.length);
-        if (changed) dirty = false;
+        if (changed && sentRevision === revision) dirty = false;
         remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
       },
     };
@@ -213,8 +221,29 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return true;
   }
 
-  const snapshot = () => ({ leases: live(), handoffs: [...handoffs] });
-  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0 };
+  const snapshot = () => ({ leases: live(), handoffs: [...handoffs], events: events.slice() });
+  const setSyncMode = (mode) => {
+    if (mode !== "fast" && mode !== "batch") return;
+    if (mode === syncMode) return;
+    syncMode = mode;
+    changed();
+  };
+  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode };
+}
+
+/** Fast sync is based on repository identity, never checkout path. A peer
+ * disappearing starts a five minute grace period before returning to batch. */
+export function createSyncModeController({ now = () => Date.now() } = {}) {
+  let lastPeerAt = null;
+  function observe(presence = [], leases = [], machine = "") {
+    const repos = new Set(leases.map((lease) => lease.repo_id).filter(Boolean));
+    if (presence.some((peer) => peer.machine !== machine && peer.repo_id && repos.has(peer.repo_id))) lastPeerAt = now();
+    return mode();
+  }
+  function mode() {
+    return lastPeerAt !== null && now() - lastPeerAt < FAST_GRACE_MS ? "fast" : "batch";
+  }
+  return { observe, mode, peerSeenAt: () => lastPeerAt };
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
@@ -235,6 +264,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     initial: saved,
     onChange: () => { saveTimer ||= setTimeout(save, 200); },
   });
+  const syncMode = createSyncModeController();
 
   const server = http.createServer(async (req, res) => {
     const send = (code, body) => {
@@ -243,6 +273,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     };
     const url = new URL(req.url, "http://127.0.0.1");
     if (url.pathname === "/health") return send(200, { ok: true, machine_id: machine });
+    if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
+      return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt() });
+    }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
     const route = c.routes[`${req.method} ${url.pathname}`];
@@ -264,9 +297,29 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   writeLocal({ port: server.address().port, token, machine_id: machine, pid: process.pid });
 
   let last = 0;
-  const tick = async () => {
-    if (!cloud || (!c.isDirty() && Date.now() - last < SYNC_IDLE_MS)) return;
+  let retryAt = 0;
+  let retryDelay = SYNC_FAST_MS;
+  let offline = Array.isArray(saved.leases) && saved.leases.length > 0;
+  let inFlight = false;
+  let forcePending = false;
+  let closing = false;
+  let streamTask = null;
+  let streamController = null;
+  const tick = async (force = false) => {
+    forcePending ||= force;
+    if (inFlight || !cloud) return;
+    const now = Date.now();
+    const mode = syncMode.mode();
+    c.setSyncMode(mode);
+    if (now < retryAt) return;
+    const minimum = mode === "fast" ? SYNC_FAST_MS : SYNC_EVERY_MS;
+    if (!forcePending && !c.isDirty() && now - last < SYNC_IDLE_MS) return;
+    if (!forcePending && c.isDirty() && last && now - last < minimum) return;
+    forcePending = false;
+    inFlight = true;
     const { payload, done } = c.syncPayload(machine);
+    payload.sync_mode = mode;
+    payload.reconnected = offline;
     try {
       const res = await fetchImpl(`${cloud.api}/coordination/sync`, {
         method: "POST",
@@ -275,18 +328,81 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
         signal: AbortSignal.timeout(5000),
       });
       if (res.ok) {
-        done(await res.json());
+        const answer = await res.json();
+        done(answer);
+        offline = false;
         last = Date.now();
+        retryAt = 0;
+        retryDelay = SYNC_FAST_MS;
+        const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
+        c.setSyncMode(nextMode);
+        if (nextMode === "fast") ensureStream();
+        else streamController?.abort();
+      } else {
+        offline = true;
+        retryAt = Date.now() + retryDelay;
+        retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);
       }
-    } catch { /* offline: keep working locally, send next time */ }
+    } catch {
+      offline = true;
+      retryAt = Date.now() + retryDelay;
+      retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);
+      // Offline: keep working locally and retain the queued batch.
+    }
+    finally {
+      inFlight = false;
+      if (forcePending) tick(true);
+    }
   };
-  const timer = setInterval(tick, SYNC_EVERY_MS);
+  const wait = (ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  const streamChanges = async () => {
+    while (!closing && cloud && c.syncMode() === "fast") {
+      const controller = new AbortController();
+      streamController = controller;
+      try {
+        const response = await fetchImpl(cloud.api + "/coordination/stream", {
+          headers: { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine },
+          signal: controller.signal,
+        });
+        if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = "";
+        while (!closing && c.syncMode() === "fast") {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          pending += decoder.decode(chunk.value, { stream: true });
+          let boundary;
+          while ((boundary = pending.indexOf("\n\n")) >= 0) {
+            const block = pending.slice(0, boundary);
+            pending = pending.slice(boundary + 2);
+            if (block.split("\n").some((line) => line === "event: change")) tick(true);
+          }
+        }
+      } catch { /* reconnect while another machine is active */ }
+      finally {
+        if (streamController === controller) streamController = null;
+      }
+      if (!closing && c.syncMode() === "fast") await wait(500);
+    }
+  };
+  function ensureStream() {
+    if (streamTask || !cloud || closing) return;
+    streamTask = streamChanges().finally(() => {
+      streamTask = null;
+      if (!closing && c.syncMode() === "fast") ensureStream();
+    });
+  }
+  const timer = setInterval(() => tick(), SYNC_FAST_MS);
   timer.unref?.();
   if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
   tick();
   return {
     server, coordinator: c, port: server.address().port, token, machine, tick,
-    close: () => { clearInterval(timer); save(); server.close(); },
+    close: () => { closing = true; clearInterval(timer); streamController?.abort(); save(); server.close(); },
   };
 }
 
