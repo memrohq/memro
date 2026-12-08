@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -900,14 +901,23 @@ func TestCoordination_AgentStatusLeaseAndSevenDayHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases, _, err := e.st.ActiveCoordination(ctx, scope, "agents")
-	if err != nil || len(leases) != 1 || string(leases[0].Status) != string(status) {
+	var activeStatus, expectedStatus any
+	if len(leases) == 1 {
+		_ = json.Unmarshal(leases[0].Status, &activeStatus)
+	}
+	_ = json.Unmarshal(status, &expectedStatus)
+	if err != nil || len(leases) != 1 || !reflect.DeepEqual(activeStatus, expectedStatus) {
 		t.Fatalf("active status = %+v, err=%v", leases, err)
 	}
 	if err := e.st.ReleaseLease(ctx, scope, "agent", "codex:session", nil, "agents/codex:session", "completed"); err != nil {
 		t.Fatal(err)
 	}
 	history, err := e.st.RecentAgentLeases(ctx, scope)
-	if err != nil || len(history) != 1 || history[0].ReleasedAt == nil || string(history[0].Status) != string(status) {
+	var historyStatus any
+	if len(history) == 1 {
+		_ = json.Unmarshal(history[0].Status, &historyStatus)
+	}
+	if err != nil || len(history) != 1 || history[0].ReleasedAt == nil || !reflect.DeepEqual(historyStatus, expectedStatus) {
 		t.Fatalf("finished history = %+v, err=%v", history, err)
 	}
 	if _, err := e.st.Pool.Exec(ctx, `UPDATE coordination_leases SET released_at=NOW()-INTERVAL '8 days' WHERE scope_key=$1`, scope); err != nil {

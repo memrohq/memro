@@ -31,7 +31,7 @@ later, at merge time, as conflicts or duplicate work.
   after a change and every 10 s as a heartbeat, the coordinator sends one
   `POST /coordination/sync`: everything it holds (including agent statuses) and
   its queued events. The server replaces that machine's rows in
-  `coordination_presence` (migrations 0044, 0050, 0051), records the events, pushes
+  `coordination_presence` (migrations 0044, 0048), records the events, pushes
   phones for waiting agents (deduped as before), and answers with other
   machines' presence, cloud leases and inbox messages. A stable hash of the
   normalized origin remote identifies a repository across checkout paths. A
