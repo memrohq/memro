@@ -288,7 +288,9 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/handoff", s.coordinationHandoff)
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
+	protected("GET /coordination/board", s.coordinationBoard)
 	protected("POST /coordination/intent", s.coordinationIntent)
+	protected("POST /coordination/conflict-notice", s.coordinationConflictNotice)
 	protected("POST /coordination/events", s.coordinationEventsPost)
 	protected("GET /coordination/events", s.coordinationEventsList)
 	protected("GET /coordination/settings", s.coordinationSettingsGet)
@@ -331,6 +333,8 @@ type Agent struct {
 	// EndUser is the customer's own user ID, when a tenant-wide key acts
 	// for one of its end users (ADR 0025).
 	EndUser string
+	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
+	RunClaims *workspaceRunClaims
 }
 
 type ctxKey int
@@ -363,6 +367,10 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				return
 			}
 			httpError(w, status, msg)
+			return
+		}
+		if agent.Via == "workspace_run" && !workspaceRunRequestAllowed(r, raw, agent.RunClaims) {
+			httpError(w, http.StatusForbidden, "Hosted run token is not allowed to access this endpoint or resource")
 			return
 		}
 		// A suspended person or organisation can do nothing (ADR 0029).
@@ -423,6 +431,30 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return Agent{}, nil, http.StatusRequestEntityTooLarge, "Request body too large or unreadable"
+	}
+
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+workspaceRunTokenPrefix) {
+		if s.cfg.WorkspaceRunPublicKey == "" {
+			return Agent{}, nil, http.StatusUnauthorized, "Hosted run authentication is disabled"
+		}
+		key, err := decodeWorkspaceRunPublicKey(s.cfg.WorkspaceRunPublicKey)
+		if err != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid hosted run token"
+		}
+		claims, err := verifyWorkspaceRunToken(strings.TrimPrefix(h, "Bearer "), key, time.Now())
+		if err != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid or expired hosted run token"
+		}
+		userID, _ := uuid.Parse(claims.UserID)
+		tenantID, _ := uuid.Parse(claims.TenantID)
+		identity, err := s.store.GetIdentityByUser(ctx, userID)
+		if err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if identity == nil || identity.TenantID != tenantID {
+			return Agent{}, nil, http.StatusUnauthorized, "Hosted run identity is no longer available"
+		}
+		return Agent{ID: identity.ID, UserID: identity.UserID, TenantID: identity.TenantID, Via: "workspace_run", RunClaims: &claims}, raw, 0, ""
 	}
 
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
@@ -854,7 +886,7 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
