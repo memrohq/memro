@@ -9,6 +9,7 @@ and every release and package raises only the last number of its version (see RE
 
 ### Changed
 
+- **Releases publish to PyPI and npm without token secrets**: `release.yml` uses trusted publishing, so `memro`, `memro-mcp`, `@memro/sdk` and `memro-cli` are published by CI again (v0.1.1 and v0.1.2 had to be published by hand). npm packages now carry provenance.
 - **Hook status Git work is parallel and cached** (`memro-cli`): PreToolUse, PostToolUse and UserPromptSubmit p95 on Windows fell below 1.3 seconds in a 50-event-per-hook run; CI now applies a 30-second per-test timeout, and the full CLI suite completes in under two minutes on this machine.
 - Local-first coordination is enabled by `memro connect` by default, with a
   one-time migration for existing installs and `memro local off` as an opt-out.
