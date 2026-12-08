@@ -1,0 +1,6 @@
+{"run": 1, "agents": 4, "level": "low", "arm": "control", "merge_conflicts": 0, "wasted_edits": 0, "tasks_landed": 4, "all_merged_seconds": 6.987}
+{"run": 1, "agents": 4, "level": "low", "arm": "memro", "merge_conflicts": 0, "wasted_edits": 0, "tasks_landed": 4, "all_merged_seconds": 6.258}
+{"run": 1, "agents": 4, "level": "medium", "arm": "control", "merge_conflicts": 1, "wasted_edits": 1, "tasks_landed": 4, "all_merged_seconds": 8.339}
+{"run": 1, "agents": 4, "level": "medium", "arm": "memro", "merge_conflicts": 0, "wasted_edits": 0, "tasks_landed": 4, "all_merged_seconds": 5.842}
+{"run": 1, "agents": 4, "level": "high", "arm": "control", "merge_conflicts": 3, "wasted_edits": 3, "tasks_landed": 4, "all_merged_seconds": 9.777}
+{"run": 1, "agents": 4, "level": "high", "arm": "memro", "merge_conflicts": 0, "wasted_edits": 0, "tasks_landed": 4, "all_merged_seconds": 6.446}

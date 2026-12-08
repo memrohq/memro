@@ -1,0 +1,61 @@
+{
+  "platform": "win32",
+  "node": "v26.13.1",
+  "warmups": 3,
+  "results": [
+    {
+      "peers": 0,
+      "arm": "without-conflict-scan",
+      "samples": 30,
+      "p50_ms": 499.23,
+      "p95_ms": 1570.51,
+      "min_ms": 187.64,
+      "max_ms": 1602.5
+    },
+    {
+      "peers": 0,
+      "arm": "with-detached-conflict-scan",
+      "samples": 30,
+      "p50_ms": 233.47,
+      "p95_ms": 502.95,
+      "min_ms": 177.3,
+      "max_ms": 524.26
+    },
+    {
+      "peers": 2,
+      "arm": "without-conflict-scan",
+      "samples": 30,
+      "p50_ms": 254.77,
+      "p95_ms": 504.97,
+      "min_ms": 199.52,
+      "max_ms": 618.8
+    },
+    {
+      "peers": 2,
+      "arm": "with-detached-conflict-scan",
+      "samples": 30,
+      "p50_ms": 253.49,
+      "p95_ms": 491.37,
+      "min_ms": 176.91,
+      "max_ms": 493.04
+    },
+    {
+      "peers": 5,
+      "arm": "without-conflict-scan",
+      "samples": 30,
+      "p50_ms": 199.09,
+      "p95_ms": 403.32,
+      "min_ms": 166.5,
+      "max_ms": 429.83
+    },
+    {
+      "peers": 5,
+      "arm": "with-detached-conflict-scan",
+      "samples": 30,
+      "p50_ms": 202.47,
+      "p95_ms": 417,
+      "min_ms": 174.46,
+      "max_ms": 425.09
+    }
+  ]
+}

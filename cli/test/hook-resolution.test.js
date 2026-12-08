@@ -76,7 +76,7 @@ const gitInput = (cwd, event, command, tool_use_id = "rebase-1") => ({
   tool_input: { command }, tool_use_id,
 });
 
-test("a clean rebase after a recorded overlap emits one resolution event", async () => {
+test("a clean same-file rebase with no merge-tree conflict emits no false resolution event", async () => {
   fs.mkdirSync(home, { recursive: true });
   const cwd = fixture("clean-rebase");
   const calls = serve(cwd);
@@ -87,12 +87,9 @@ test("a clean rebase after a recorded overlap emits one resolution event", async
   await handle({ ...gitInput(cwd, "PostToolUse", command), tool_response: "not used" }, cfg);
   await flushReports();
   const events = calls.filter((x) => x.route === "/coordination/events").flatMap((x) => x.body.events);
-  const resolved = events.filter((x) => x.outcome === "overlap-resolved");
-  assert.equal(resolved.length, 1);
-  assert.equal(resolved[0].resource, "clean-rebase/a.js");
-  assert.equal(resolved[0].holder, "codex:other123");
-  assert.match(resolved[0].detail, /feature\/current rebase completed cleanly with feat\/other/);
-  assert.equal(JSON.stringify(resolved).includes("not used"), false);
+  assert.equal(events.some((x) => x.outcome === "overlap-resolved"), false,
+    "a file-level same-path claim is not evidence of a real conflict");
+  assert.equal(JSON.stringify(events).includes("not used"), false);
 });
 
 test("a failed or no-op rebase does not claim a clean resolution", async () => {

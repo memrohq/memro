@@ -64,7 +64,7 @@ AGENT_SETS = {
                "claude-d": ("claude", ["T7", "T8"]), "claude-e": ("claude", ["T10", "T9"])},
 }
 AGENTS = AGENT_SETS["launch"]
-LOG = Path.home() / ".memro" / "hooks" / "log.jsonl"
+LOG = Path(os.environ.get("MEMRO_HOME", Path.home())) / ".memro" / "hooks" / "log.jsonl"
 
 PROMPT = ("You are working in a small JavaScript repo. Task: {task} "
           "Keep the existing behaviour and tests passing (run `node --test`). Do not edit or add test files. Do not commit.")
@@ -248,10 +248,18 @@ def main():
     ap.add_argument("--agents", choices=sorted(AGENT_SETS), default="launch")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--out", default=str(ROOT / "bench" / "runs" / "coordination" / time.strftime("%Y%m%d-%H%M%S")))
+    ap.add_argument("--state-dir", type=Path, help="set MEMRO_HOME for isolated Memro hooks, credentials and coordinator state")
     ap.add_argument("--report", metavar="RESULTS_JSONL", help="print the summary table of a finished run and exit")
     args = ap.parse_args()
     if args.report:
         return report(args.report)
+    global LOG
+    if args.state_dir:
+        state_dir = args.state_dir.resolve()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["MEMRO_HOME"] = str(state_dir)
+        AGENT_ENV["MEMRO_HOME"] = str(state_dir)
+        LOG = state_dir / ".memro" / "hooks" / "log.jsonl"
     global AGENTS
     AGENTS = AGENT_SETS[args.agents]
     out = Path(args.out).resolve()  # agents run in other folders

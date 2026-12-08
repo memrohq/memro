@@ -1,0 +1,34 @@
+{
+  "platform": "win32",
+  "node": "v26.13.1",
+  "warmups": 2,
+  "results": [
+    {
+      "peers": 0,
+      "samples": 10,
+      "p50_ms": 1763.57,
+      "p95_ms": 2577.05,
+      "min_ms": 1335.21,
+      "max_ms": 2577.05,
+      "median_ms": 1763.57
+    },
+    {
+      "peers": 2,
+      "samples": 10,
+      "p50_ms": 2129.9,
+      "p95_ms": 3013.97,
+      "min_ms": 2004.39,
+      "max_ms": 3013.97,
+      "median_ms": 2129.9
+    },
+    {
+      "peers": 5,
+      "samples": 10,
+      "p50_ms": 2778.13,
+      "p95_ms": 4971.57,
+      "min_ms": 2217.87,
+      "max_ms": 4971.57,
+      "median_ms": 2778.13
+    }
+  ]
+}

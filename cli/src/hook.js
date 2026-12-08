@@ -37,6 +37,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
 import { detectWorkspace, workspaceTag } from "./workspace.js";
+import * as coordination from "./conflicts.js";
+import { memroHome } from "./home.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -260,7 +262,7 @@ export const orcaTerminal = (env = process.env) => (env.ORCA_TERMINAL_HANDLE ? `
 /** The saved key and API: $MEMRO_API_KEY / $MEMRO_API_URL, else memro connect's credentials. */
 export function loadConfig(env = process.env) {
   let creds = {};
-  try { creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
   const apiKey = env.MEMRO_API_KEY || creds.api_key;
   const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
   return apiKey ? { api, apiKey } : null;
@@ -269,7 +271,7 @@ export function loadConfig(env = process.env) {
 // The session also goes in X-Session-Id, so each window has its own rate limit.
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
-const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events"]);
+const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
@@ -277,7 +279,7 @@ export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for
 /** The local coordinator when `memro local on` enabled it, started on demand. */
 async function localCoordinator() {
   if (localTarget !== undefined) return localTarget;
-  const settingsFile = path.join(os.homedir(), ".memro", "local.json");
+  const settingsFile = path.join(memroHome(), ".memro", "local.json");
   const settings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
   let local = settings();
   // Existing connects predate local-first defaults. Migrate once on the first
@@ -339,15 +341,15 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
 }
 
 /** Inbox message ids this window has already seen, kept next to the hook. */
-const seenFile = (session) => path.join(os.homedir(), ".memro", "hooks", `seen-${session.replace(/[^\w-]/g, "_")}.json`);
+const seenFile = (session) => path.join(memroHome(), ".memro", "hooks", `seen-${session.replace(/[^\w-]/g, "_")}.json`);
 const readSeen = (session) => { try { return JSON.parse(fs.readFileSync(seenFile(session), "utf8")); } catch { return []; } };
 
 // The window's current task, kept beside the hook so Stop and Notification
 // statuses still say what the agent was doing.
-const taskFile = (session) => path.join(os.homedir(), ".memro", "hooks", `task-${session.replace(/[^\w-]/g, "_")}.txt`);
+const taskFile = (session) => path.join(memroHome(), ".memro", "hooks", `task-${session.replace(/[^\w-]/g, "_")}.txt`);
 const readTask = (session) => { try { return fs.readFileSync(taskFile(session), "utf8"); } catch { return ""; } };
-const overlapsFile = (session) => path.join(os.homedir(), ".memro", "hooks", `overlaps-${session.replace(/[^\w-]/g, "_")}.json`);
-const resolutionFile = (session) => path.join(os.homedir(), ".memro", "hooks", `resolution-${session.replace(/[^\w-]/g, "_")}.json`);
+const overlapsFile = (session) => path.join(memroHome(), ".memro", "hooks", `overlaps-${session.replace(/[^\w-]/g, "_")}.json`);
+const resolutionFile = (session) => path.join(memroHome(), ".memro", "hooks", `resolution-${session.replace(/[^\w-]/g, "_")}.json`);
 const readOverlaps = (session) => { try { return JSON.parse(fs.readFileSync(overlapsFile(session), "utf8")); } catch { return []; } };
 function writeOverlaps(session, entries) {
   try { fs.mkdirSync(path.dirname(overlapsFile(session)), { recursive: true }); fs.writeFileSync(overlapsFile(session), JSON.stringify(entries.slice(-100)), { mode: 0o600 }); } catch { /* best effort */ }
@@ -387,7 +389,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   let shareIntents = true;
   let localEnabled = true;
   try {
-    const prefs = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "local.json"), "utf8"));
+    const prefs = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8"));
     shareIntents = prefs.share_intents !== false;
     localEnabled = prefs.enabled !== false;
   } catch { /* defaults on */ }
@@ -810,7 +812,7 @@ async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
 // the touched list it outlives the turn, since an idle session's uncommitted edits
 // are still on disk; it is pruned when the session commits them and removed at
 // SessionEnd. The commit check reads other sessions' ledgers on this machine.
-const editsFile = (session) => path.join(os.homedir(), ".memro", "hooks", `edits-${session.replace(/[^\w-]/g, "_")}.json`);
+const editsFile = (session) => path.join(memroHome(), ".memro", "hooks", `edits-${session.replace(/[^\w-]/g, "_")}.json`);
 const readEdits = (session) => { try { return JSON.parse(fs.readFileSync(editsFile(session), "utf8")); } catch { return []; } };
 function writeEdits(session, list) {
   try {
@@ -819,7 +821,7 @@ function writeEdits(session, list) {
   } catch { /* the commit check then misses this edit */ }
 }
 
-const touchedFile = (session) => path.join(os.homedir(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
+const touchedFile = (session) => path.join(memroHome(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
 const readTouched = (session) => { try { return JSON.parse(fs.readFileSync(touchedFile(session), "utf8")); } catch { return []; } };
 function writeTouched(session, list) {
   try {
@@ -874,7 +876,7 @@ export function behind(cwd, session) {
 }
 
 // Handoff notes this window has already been shown, as "<resource> <note>".
-const notesFile = (session) => path.join(os.homedir(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
+const notesFile = (session) => path.join(memroHome(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
 function firstSighting(session, key) {
   let seen = [];
   try { seen = JSON.parse(fs.readFileSync(notesFile(session), "utf8")); } catch { /* none yet */ }
@@ -889,7 +891,7 @@ function firstSighting(session, key) {
 /** What to print for one hook event: a hook response, or null to stay silent. */
 export async function handle(input, cfg, tool = "claude-code", workspaceFor = detectWorkspace) {
   if (!TOOLS[tool]) return null;
-  if (!cfg) return rulesOnly(input, tool);
+  if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
 
@@ -962,7 +964,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    return notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
+    return coordination.onPrompt(input, notes.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null, { cfg, session, tool, claims: active.claims || [] });
   }
 
   if (event === "PostToolUse") {
@@ -975,7 +977,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
-    return postToolResult(input, cfg, session, tool);
+    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), { cfg, session, tool });
   }
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
@@ -992,6 +994,9 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
     await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
   }
+  const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
+  if (ownerDeny?.hookSpecificOutput?.permissionDecision) return ownerDeny;
+  const coordinationContext = ownerDeny?.context || "";
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
@@ -1005,7 +1010,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     if (task && !readTask(session)) writeTask(session, task);
     await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd).catch(() => {});
   }
-  const warnings = ruleWarnings(input, tool, session);
+  const warnings = [...ruleWarnings(input, tool, session), coordinationContext].filter(Boolean);
   if (command && GIT_WIPES.test(command)) {
     const why = await othersHere(cfg, input.cwd, session);
     if (why.length) {
@@ -1152,7 +1157,7 @@ async function commitCheck(cfg, command, cwd, session) {
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
   const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session);
   if (!isPush && process.env.MEMRO_ALLOW_WIP_COMMIT !== "1") {
-    const dir = path.join(os.homedir(), ".memro", "hooks");
+    const dir = path.join(memroHome(), ".memro", "hooks");
     const theirs = new Map();
     let names = [];
     try { names = fs.readdirSync(dir).filter((n) => n.startsWith("edits-") && n.endsWith(".json")); } catch { /* no ledgers */ }
@@ -1283,8 +1288,8 @@ const reports = [];
  * apps show conflicts from every machine. Never fails the hook. */
 function log(event) {
   try {
-    fs.mkdirSync(path.join(os.homedir(), ".memro", "hooks"), { recursive: true });
-    fs.appendFileSync(path.join(os.homedir(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
+    fs.mkdirSync(path.join(memroHome(), ".memro", "hooks"), { recursive: true });
+    fs.appendFileSync(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
   if (!reportTo) return;
   const { session, tool, outcome, resource = "", holder = "", command, term } = event;
@@ -1321,20 +1326,6 @@ async function claimFile(cfg, file, cwd, session, tool) {
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
     const edits = readEdits(session);
     if (!edits.some((e) => e.resource === resource && e.checkout === checkout)) writeEdits(session, [...edits, { resource, checkout }]);
-    // Granted here, but someone else has it too: another machine's coordinator,
-    // or an agent that edited it anyway in another checkout (advisory, since
-    // separate checkouts only meet at merge time).
-    const other = r.elsewhere?.[0];
-    if (other) {
-      const who = other.holder_session || other.session; // the local coordinator's name for it, or the server's
-      const where = whereOf(other.intent);
-      const overlap = await notifyConflictPair(cfg, session, who, resource, cwd, tool).catch(() => null);
-      log({ tool, session, resource, outcome: "warn", holder: who });
-      return {
-        warn: `Memro: ${who}${overlap?.branch ? ` on ${overlap.branch}${overlap.pr ? ` (#${overlap.pr})` : ""}` : ""} is also changing ${other.resource}${other.intent ? ` (${untagged(other.intent)})` : ""} ${other.machine ? "on another machine" : "in another checkout"}` +
-          `${where ? ` (${where})` : ""}. Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.`,
-      };
-    }
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
@@ -1347,20 +1338,8 @@ async function claimFile(cfg, file, cwd, session, tool) {
   const theirs = whereOf(r.intent);
   const doing = r.intent ? ` (${untagged(r.intent)})` : "";
   if (theirs && theirs !== checkout) {
-    log({ tool, session, resource, outcome: "warn", holder });
-    // Leave a trace for the holder: its next edit of the file is told this
-    // agent is changing it too (the server adds intents to "elsewhere").
-    await call(cfg, "/coordination/intent", {
-      resource,
-      session_id: session,
-      intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
-      ttl_seconds: holdSeconds(),
-    }).catch(() => {});
-    const overlap = await notifyConflictPair(cfg, session, holder, resource, cwd, tool).catch(() => null);
-    return {
-      warn: `Memro: ${holder}${overlap?.branch ? ` on ${overlap.branch}${overlap.pr ? ` (#${overlap.pr})` : ""}` : ""} is also changing ${what}${doing} in another checkout (${theirs}). ` +
-        "Your edit goes ahead, but expect a merge conflict; tell the user if your changes overlap.",
-    };
+    log({ tool, session, resource, outcome: "cross-checkout-open", holder });
+    return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
   }
   log({ tool, session, resource, outcome: "deny", holder });
   return {
@@ -1392,8 +1371,21 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
   let text = "";
   for await (const chunk of stdin) text += chunk;
   try {
-    const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
-    if (out) stdout.write(JSON.stringify(out) + "\n");
+    if (process.argv[2] === "--memro-conflict-worker") {
+      const [, , , cwd, session, tool = "claude-code", lockFile = ""] = process.argv;
+      try {
+        const cfg = loadConfig();
+        if (cfg) {
+          await coordination.runCloudConflictWorker({ cwd, session, cfg });
+          await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+        }
+      } finally {
+        if (lockFile) fs.rmSync(lockFile, { force: true });
+      }
+    } else {
+      const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
+      if (out) stdout.write(JSON.stringify(out) + "\n");
+    }
   } catch {
     // fail open: see the top of this file
   }

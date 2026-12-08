@@ -118,11 +118,16 @@ npx memro-cli connect --project
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.
-   Cross-worktree overlaps send one inbox notice per file pair per hour and
-   appear as a conflict pair on the board. `git commit` and `git push` compare
-   staged or outgoing paths with other live holds and reported branch changes;
-   those cross-worktree checks warn and recommend a rebase order. A same-folder
-   WIP refusal can be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
+   Declare expected modules with `npx memro-cli plan cli/src server/internal`.
+   The local coordinator periodically runs Git merge prediction between live
+   branches and after edits; clean merges are silent. A real conflict gives
+   both agents file and line guidance, sends one inbox notice per pair per hour,
+   and appears on both board cards. Cross-machine prediction shares changed
+   line ranges only, never file contents. `memro land` queues one branch at a
+   time, respects a stacked PR's base, and tells affected live agents to rebase
+   and rerun tests. Git writes in another live agent's worktree are denied;
+   after human approval where the tool supports a native permission prompt. On tools without hook-driven approval, Codex included, the write stays denied until the human launches an approved retry with `MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1`; this override is never shown to the agent.
+   A same-folder WIP refusal can still be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
    Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
    registrations.
 
