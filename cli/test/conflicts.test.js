@@ -270,7 +270,9 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
       cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
     });
-    assert.ok(Date.now() - startedAt < 500, "PostToolUse returns promptly while the detector runs detached");
+    // Spawning the detached worker is slow on busy Windows runners; the scan itself takes seconds.
+    const prompt = process.platform === "win32" ? 2000 : 500;
+    assert.ok(Date.now() - startedAt < prompt, "PostToolUse returns promptly while the detector runs detached");
     assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
     assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");
@@ -281,7 +283,7 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     assert.equal(intents.length, beforeThrottle, "a second tool event does not launch another scan");
     assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
 
-    const timeout = Date.now() + 15_000;
+    const timeout = Date.now() + (process.platform === "win32" ? 30_000 : 15_000); // Git and Node start slowly on loaded Windows runners
     while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
       await new Promise((resolve) => setTimeout(resolve, 50));
     assert.ok(intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent)),

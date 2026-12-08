@@ -171,6 +171,49 @@ global Memro setup, and `npx memro-cli doctor` says so.
 
 ---
 
+## Hosted Workspace SSH
+
+Open an interactive shell in a hosted workspace with a one-hour Memro SSH
+certificate:
+
+```bash
+npx memro-cli ssh <workspace-name-or-id>
+```
+
+On first use, the CLI requests a Memro email code and exchanges it for a normal
+account session. It keeps that session in `~/.memro/ssh-session.json` with
+owner-only permissions; it is separate from the API key used by Memro tools.
+Remove that file to sign out, or set `MEMRO_SESSION_TOKEN` for an existing
+session. API keys cannot issue workspace SSH certificates.
+
+For SSH-aware tools, write entries for workspaces you can access to
+`~/.ssh/config`:
+
+```bash
+npx memro-cli ssh --config
+ssh memro-<workspace-id>
+```
+
+The command refreshes the short-lived certificates and replaces only Memro's
+managed config block. Run it again after one hour. VS Code Remote-SSH, Cursor,
+and JetBrains Gateway can connect using the `memro-<workspace-id>` host entry.
+`scp` and `rsync` can use the same host alias, for example:
+
+```bash
+scp ./notes.txt memro-<workspace-id>:/workspace/notes.txt
+rsync -av ./src/ memro-<workspace-id>:/workspace/src/
+```
+
+SSH access follows the workspace owner/team-admin rule. The CLI creates a new
+temporary user key when it requests a certificate; `ssh <workspace>` removes
+it when the session ends. `ssh --config` stores the key and one-hour
+certificate under `~/.memro/ssh` and writes paths in OpenSSH-compatible form.
+Running `ssh --config` again replaces those files. The Memro server never
+receives the private key. Agent forwarding, X11, and remote port forwarding
+are disabled; local forwarding to a workspace's own loopback address is
+available for previews. The sandbox has no external network and the tunnel
+does not open a host SSH port.
+
 ## Commands
 
 ```bash
