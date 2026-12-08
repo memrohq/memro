@@ -47,6 +47,7 @@ each decision; don't rewrite old ones — supersede them with a new record.
 | [0039](0039-memro-run.md) | `memro run`, a supervisor for the agents people already use | 2026-11-29 | Proposed |
 | [0040](0040-parallel-worktree-coordination.md) | Coordination for parallel worktrees | 2026-12-07 | Proposed |
 | [0041](0041-agent-status-protocol.md) | Structured, local-first agent status and retained board history | 2026-12-07 | Proposed |
+| [0042](0042-chat-bot.md) | Slack and Telegram bot delivery | 2026-12-07 | Proposed |
 
 Template:
 
