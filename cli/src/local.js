@@ -1,0 +1,485 @@
+// Memro's local coordinator (memro ADR 0038): holds this machine's file claims
+// in memory on 127.0.0.1, so agents on one machine coordinate in milliseconds
+// and never touch the cloud per edit. Every few seconds it syncs one batch to
+// Memro: what this machine holds, agent statuses and conflict events; it gets
+// back what other machines hold (advisory: other checkouts only meet at merge
+// time) and messages for its agents.
+//
+// `memro connect` copies this file to ~/.memro/hooks/memro-local.mjs next to
+// the hook, which starts it on demand, so it imports nothing but Node
+// built-ins. It speaks the cloud's /coordination/* API for the calls the hook
+// makes. ~/.memro/local.json holds its port and token; `memro local on|off`
+// sets "enabled".
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const DEFAULT_PORT = 47817;
+const SYNC_EVERY_MS = 2000;
+const SYNC_FAST_MS = 250;
+const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for 30 s
+const FAST_GRACE_MS = 5 * 60 * 1000;
+const MAX_EVENTS = 1000;
+
+export const localFile = () => path.join(os.homedir(), ".memro", "local.json");
+// Claims survive a restart: saved shortly after each change and on shutdown.
+const stateFile = () => path.join(os.homedir(), ".memro", "local-state.json");
+export function readLocal() {
+  try { return JSON.parse(fs.readFileSync(localFile(), "utf8")); } catch { return {}; }
+}
+function writeLocal(patch) {
+  const next = { ...readLocal(), ...patch };
+  fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  return next;
+}
+
+/** Same rule as the server's overlapsSQL: the path itself, a folder holding
+ * it, or a path inside it; URLs only match exactly. */
+export function overlaps(a, b) {
+  if (a === b) return true;
+  if (a.includes("://") || b.includes("://")) return false;
+  return a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+/** The server's NormalizeResource: trim, and clean paths ("./a//b" → "a/b"). */
+export function normalize(r = "") {
+  r = String(r).trim();
+  if (!r || r.includes("://") || !r.includes("/")) return r;
+  const abs = r.startsWith("/");
+  const parts = [];
+  for (const p of r.split("/")) {
+    if (!p || p === ".") continue;
+    if (p === "..") parts.pop();
+    else parts.push(p);
+  }
+  return (abs ? "/" : "") + parts.join("/");
+}
+
+const TAGS = /( \[[^\]]+\])+$/;
+
+/** The folders holding r, as the server's containingFolders: "a/b/c" → ["a", "a/b"]. */
+const foldersOf = (r) => {
+  if (r.includes("://")) return [];
+  const out = [];
+  for (let i = 1; i < r.length; i++) if (r[i] === "/") out.push(r.slice(0, i));
+  return out;
+};
+
+/** The coordinator's state and API, without the network, so tests drive it directly. */
+export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+} } = {}) {
+  const leases = new Map(); // resource → lease
+  const below = new Map(); // folder → resources held inside it, so overlap checks cost one lookup per level
+  const handoffs = new Map(); // resource → { summary, from }
+  let history = Array.isArray(initial.history) ? initial.history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500) : [];
+  let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
+  let remote = { presence: [], intents: [] };
+  let dirty = true;
+  let revision = 0;
+  let syncMode = "batch";
+  const changed = () => {
+    revision++;
+    dirty = true;
+    onChange();
+  };
+
+  const iso = (t) => new Date(t).toISOString();
+  const trimHistory = () => { history = history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500); };
+  const drop = (r) => {
+    leases.delete(r);
+    for (const f of foldersOf(r)) {
+      const set = below.get(f);
+      set?.delete(r);
+      if (set?.size === 0) below.delete(f);
+    }
+  };
+  const add = (l) => {
+    leases.set(l.resource, l);
+    for (const f of foldersOf(l.resource)) (below.get(f) || below.set(f, new Set()).get(f)).add(l.resource);
+  };
+  const alive = (l) => (l && l.expires > now() ? l : (l && drop(l.resource), null));
+  for (const l of initial.leases || []) if (l.expires > now()) add({ ...l });
+  for (const [r, h] of initial.handoffs || []) handoffs.set(r, h);
+  const live = () => {
+    for (const l of [...leases.values()]) {
+      if (l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid)) {
+        const at = now();
+        const status = { ...l.status, state: "crashed", state_since: iso(at), waiting_reason: null,
+          summary: l.status.summary || "Agent process exited unexpectedly." };
+        history = [...history.filter((item) => item.resource !== l.resource), { resource: l.resource, session: l.session,
+          since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
+          intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : { v: status.v, state: status.state, state_since: status.state_since, tool: status.tool, machine: status.machine } }].slice(-500);
+        drop(l.resource);
+        changed();
+        continue;
+      }
+      alive(l);
+    }
+    return [...leases.values()];
+  };
+  /** Another session's live lease on resource, a folder holding it, or a path inside it. */
+  const blocking = (resource, session) => {
+    const other = (l) => alive(l) && l.session !== session;
+    for (const r of [resource, ...foldersOf(resource)]) if (other(leases.get(r))) return leases.get(r);
+    for (const r of below.get(resource) || []) if (other(leases.get(r))) return leases.get(r);
+    return null;
+  };
+  const asClaim = (l) => ({
+    lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
+    created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
+    ...(l.status ? { status: l.status } : {}),
+  });
+
+  function claim({ resource, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, session_id: session = "default", ttl_seconds: ttl = 900 }) {
+    resource = normalize(resource);
+    if (!resource) return [400, "resource is required"];
+    const t = now();
+    const held = blocking(resource, session);
+    if (held) {
+      return [200, {
+        granted: false, holder: "local", holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
+        ...(held.resource !== resource ? { holder_resource: held.resource } : {}),
+      }];
+    }
+    const expires = t + Math.max(1, Math.min(Number(ttl) || 900, 7200)) * 1000;
+    let l = alive(leases.get(resource));
+    const fresh = !l;
+    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "" });
+    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, created: t, heartbeat: t, expires }));
+    if (fresh || intent) changed();
+    const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
+    const h = handoffs.get(resource);
+    if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
+    // Other machines are advisory: their checkouts only meet at merge time.
+    const elsewhere = remote.presence.filter((p) =>
+      p.session !== session && (!l.repo_id || p.repo_id === l.repo_id) && overlaps(p.resource, resource));
+    if (elsewhere.length) out.elsewhere = elsewhere.map((p) => ({ holder_session: p.session, resource: p.resource, intent: p.intent, machine: p.machine }));
+    return [200, out];
+  }
+
+  function release({ resource, session_id: session = "default" }) {
+    resource = normalize(resource);
+    const l = alive(leases.get(resource));
+    if (!l || l.session !== session) return [404, "Active lease not found or not owned by caller"];
+    if (resource.startsWith("agents/") && l.status && ["finished", "stopped", "crashed"].includes(l.status.state)) {
+      history = [...history.filter((item) => item.resource !== resource), {
+        resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
+        intent: shareIntents ? l.intent : l.status.state,
+        status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine },
+      }].slice(-500);
+    }
+    drop(resource);
+    changed();
+    return [200, { released: true, resource }];
+  }
+
+  function handoff({ resource, session_id: session = "default", summary = "" }) {
+    resource = normalize(resource);
+    const l = alive(leases.get(resource));
+    if (l && l.session !== session) return [409, "Resource is held by another agent or session"];
+    drop(resource);
+    handoffs.set(resource, { summary, from: session });
+    changed();
+    return [200, { handed_off: true, resource }];
+  }
+
+  function active() {
+    trimHistory();
+    const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
+    const finished = history.map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
+      created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
+    const others = remote.presence.map((p) => ({
+      agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
+      created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
+      ...(p.status ? { status: p.status } : {}),
+    }));
+    return [200, { claims: [...local, ...finished, ...others], intents: remote.intents }];
+  }
+
+  function addEvents({ events: list = [] }) {
+    if (!Array.isArray(list) || !list.length) return [400, "events must hold 1 to 50 events"];
+    events = [...events, ...list.slice(0, 50)].slice(-MAX_EVENTS);
+    changed();
+    return [204, null];
+  }
+
+  /** The batch for the cloud, and what to do with its answer. */
+  function syncPayload(machine) {
+    trimHistory();
+    const changed = dirty;
+    const sentRevision = revision;
+    const sent = events;
+    const payload = {
+      machine_id: machine,
+      changed,
+      leases: live().map((l) => ({
+        resource: l.resource, session: l.session, since: iso(l.created),
+        repo_id: l.repo_id || "", sync_mode: syncMode,
+        intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
+        ...(l.status ? { status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine } } : {}),
+      })),
+      history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: h.intent, repo_id: h.repo_id, sync_mode: syncMode, status: h.status })),
+      events: sent.slice(0, 200),
+    };
+    return {
+      payload,
+      done(answer) {
+        events = events.slice(payload.events.length);
+        if (changed && sentRevision === revision) dirty = false;
+        remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
+      },
+    };
+  }
+
+  const routes = {
+    "POST /coordination/claim": claim,
+    "POST /coordination/release": release,
+    "POST /coordination/handoff": handoff,
+    "GET /coordination/active": active,
+    "POST /coordination/events": addEvents,
+  };
+  /** Take over a claim this machine made in the cloud while the coordinator was down. */
+  function adopt({ resource, session, intent = "", expires }) {
+    resource = normalize(resource);
+    if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
+    add({ id: crypto.randomUUID(), resource, session, intent, created: now(), heartbeat: now(), expires });
+    changed();
+    return true;
+  }
+
+  const snapshot = () => { trimHistory(); return { leases: live(), history, handoffs: [...handoffs], events: events.slice() }; };
+  const setSyncMode = (mode) => {
+    if (mode !== "fast" && mode !== "batch") return;
+    if (mode === syncMode) return;
+    syncMode = mode;
+    changed();
+  };
+  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode };
+}
+
+/** Fast sync is based on repository identity, never checkout path. A peer
+ * disappearing starts a five minute grace period before returning to batch. */
+export function createSyncModeController({ now = () => Date.now() } = {}) {
+  let lastPeerAt = null;
+  function observe(presence = [], leases = [], machine = "") {
+    const repos = new Set(leases.map((lease) => lease.repo_id).filter(Boolean));
+    if (presence.some((peer) => peer.machine !== machine && peer.repo_id && repos.has(peer.repo_id))) lastPeerAt = now();
+    return mode();
+  }
+  function mode() {
+    return lastPeerAt !== null && now() - lastPeerAt < FAST_GRACE_MS ? "fast" : "batch";
+  }
+  return { observe, mode, peerSeenAt: () => lastPeerAt };
+}
+
+/** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch } = {}) {
+  const settings = readLocal();
+  const token = settings.token || crypto.randomBytes(24).toString("hex");
+  const machine = settings.machine_id || crypto.randomUUID();
+  let saved = {};
+  try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
+  let saveTimer = null;
+  const save = () => {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try { fs.writeFileSync(stateFile(), JSON.stringify(c.snapshot()), { mode: 0o600 }); } catch { /* best effort */ }
+  };
+  const c = createCoordinator({
+    shareIntents: settings.share_intents !== false,
+    initial: saved,
+    onChange: () => { saveTimer ||= setTimeout(save, 200); },
+  });
+  const syncMode = createSyncModeController();
+
+  const server = http.createServer(async (req, res) => {
+    const send = (code, body) => {
+      res.writeHead(code, { "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8" });
+      res.end(body == null ? "" : typeof body === "string" ? body : JSON.stringify(body));
+    };
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/health") return send(200, { ok: true, machine_id: machine });
+    if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
+      return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt() });
+    }
+    // Only the hooks (which read the token from local.json) may call it, not web pages.
+    if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
+    const route = c.routes[`${req.method} ${url.pathname}`];
+    if (!route) return send(404, "Not served by the local coordinator");
+    let body = {};
+    if (req.method === "POST") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
+    }
+    const [code, out] = route(body);
+    send(code, out);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    // A large backlog: a burst of hooks connecting at once must queue, not be refused.
+    server.listen({ port, host: "127.0.0.1", backlog: 4096 }, resolve);
+  });
+  writeLocal({ port: server.address().port, token, machine_id: machine, pid: process.pid });
+
+  let last = 0;
+  let retryAt = 0;
+  let retryDelay = SYNC_FAST_MS;
+  let offline = Array.isArray(saved.leases) && saved.leases.length > 0;
+  let inFlight = false;
+  let forcePending = false;
+  let closing = false;
+  let streamTask = null;
+  let streamController = null;
+  const tick = async (force = false) => {
+    forcePending ||= force;
+    if (inFlight || !cloud) return;
+    const now = Date.now();
+    const mode = syncMode.mode();
+    c.setSyncMode(mode);
+    if (now < retryAt) return;
+    const minimum = mode === "fast" ? SYNC_FAST_MS : SYNC_EVERY_MS;
+    if (!forcePending && !c.isDirty() && now - last < SYNC_IDLE_MS) return;
+    if (!forcePending && c.isDirty() && last && now - last < minimum) return;
+    forcePending = false;
+    inFlight = true;
+    const { payload, done } = c.syncPayload(machine);
+    payload.sync_mode = mode;
+    payload.reconnected = offline;
+    try {
+      const res = await fetchImpl(`${cloud.api}/coordination/sync`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json; charset=utf-8", "X-Session-Id": `local:${machine}` },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const answer = await res.json();
+        done(answer);
+        offline = false;
+        last = Date.now();
+        retryAt = 0;
+        retryDelay = SYNC_FAST_MS;
+        const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
+        c.setSyncMode(nextMode);
+        if (nextMode === "fast") ensureStream();
+        else streamController?.abort();
+      } else {
+        offline = true;
+        retryAt = Date.now() + retryDelay;
+        retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);
+      }
+    } catch {
+      offline = true;
+      retryAt = Date.now() + retryDelay;
+      retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);
+      // Offline: keep working locally and retain the queued batch.
+    }
+    finally {
+      inFlight = false;
+      if (forcePending) tick(true);
+    }
+  };
+  const wait = (ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  const streamChanges = async () => {
+    while (!closing && cloud && c.syncMode() === "fast") {
+      const controller = new AbortController();
+      streamController = controller;
+      try {
+        const response = await fetchImpl(cloud.api + "/coordination/stream", {
+          headers: { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine },
+          signal: controller.signal,
+        });
+        if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = "";
+        while (!closing && c.syncMode() === "fast") {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          pending += decoder.decode(chunk.value, { stream: true });
+          let boundary;
+          while ((boundary = pending.indexOf("\n\n")) >= 0) {
+            const block = pending.slice(0, boundary);
+            pending = pending.slice(boundary + 2);
+            if (block.split("\n").some((line) => line === "event: change")) tick(true);
+          }
+        }
+      } catch { /* reconnect while another machine is active */ }
+      finally {
+        if (streamController === controller) streamController = null;
+      }
+      if (!closing && c.syncMode() === "fast") await wait(500);
+    }
+  };
+  function ensureStream() {
+    if (streamTask || !cloud || closing) return;
+    streamTask = streamChanges().finally(() => {
+      streamTask = null;
+      if (!closing && c.syncMode() === "fast") ensureStream();
+    });
+  }
+  const timer = setInterval(() => tick(), SYNC_FAST_MS);
+  timer.unref?.();
+  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
+  tick();
+  return {
+    server, coordinator: c, port: server.address().port, token, machine, tick,
+    close: () => { closing = true; clearInterval(timer); streamController?.abort(); save(); server.close(); },
+  };
+}
+
+/** The checkout tag ("<folder>@<host>") on a claim's intent, as the hook writes it. */
+const checkoutTag = (intent = "") =>
+  [...((intent.match(TAGS)?.[0] || "").matchAll(/\[([^\]]+)\]/g))].map((m) => m[1]).find((t) => !/^(herdr|t3|orca) /.test(t)) || "";
+
+/** While the coordinator was down, this machine's hooks claimed through the
+ * cloud. Take those claims over and release the cloud copies, so each file is
+ * held in one place. Claims are this machine's when their checkout is on this host. */
+export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.hostname()) {
+  const headers = { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json; charset=utf-8" };
+  let claims = [];
+  try {
+    const res = await fetchImpl(`${cloud.api}/coordination/active`, { headers, signal: AbortSignal.timeout(5000) });
+    if (res.ok) ({ claims = [] } = await res.json());
+  } catch { return 0; }
+  let adopted = 0;
+  for (const cl of claims) {
+    if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
+    const expires = Date.parse(cl.expires_at);
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires })) continue;
+    adopted++;
+    await fetchImpl(`${cloud.api}/coordination/release`, {
+      method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
+      body: JSON.stringify({ resource: cl.resource, session_id: cl.session_id, status: "completed" }),
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
+  }
+  return adopted;
+}
+
+/** The cloud key memro connect saved, like the hook's loadConfig. */
+export function cloudConfig(env = process.env) {
+  let creds = {};
+  try { creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  const apiKey = env.MEMRO_API_KEY || creds.api_key;
+  const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
+  return apiKey ? { api, apiKey } : null;
+}
+
+// realpath: see hook.js; without it a symlinked path exited at once and never listened.
+if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
+  // A second copy finds the port taken and exits: one coordinator per machine.
+  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT }).then((s) => {
+    for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
+  }, () => process.exit(0));
+}

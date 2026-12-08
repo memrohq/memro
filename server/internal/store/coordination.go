@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,19 +30,32 @@ const (
 )
 
 type Lease struct {
-	ID             uuid.UUID  `json:"id"`
-	ScopeKey       string     `json:"scope_key"`
-	Resource       string     `json:"resource"`
-	HolderAgentID  string     `json:"holder_agent_id"`
-	HolderSession  string     `json:"holder_session"`
-	Intent         string     `json:"intent"`
-	CreatedAt      time.Time  `json:"created_at"`
-	HeartbeatAt    time.Time  `json:"heartbeat_at"`
-	ExpiresAt      time.Time  `json:"expires_at"`
-	ReleasedAt     *time.Time `json:"released_at,omitempty"`
-	ReleaseStatus  *string    `json:"release_status,omitempty"`
-	HandoffSummary *string    `json:"handoff_summary,omitempty"`
-	HandoffTo      *string    `json:"handoff_to,omitempty"`
+	ID             uuid.UUID       `json:"id"`
+	ScopeKey       string          `json:"scope_key"`
+	Resource       string          `json:"resource"`
+	HolderAgentID  string          `json:"holder_agent_id"`
+	HolderSession  string          `json:"holder_session"`
+	Intent         string          `json:"intent"`
+	CreatedAt      time.Time       `json:"created_at"`
+	HeartbeatAt    time.Time       `json:"heartbeat_at"`
+	ExpiresAt      time.Time       `json:"expires_at"`
+	ReleasedAt     *time.Time      `json:"released_at,omitempty"`
+	ReleaseStatus  *string         `json:"release_status,omitempty"`
+	HandoffSummary *string         `json:"handoff_summary,omitempty"`
+	HandoffTo      *string         `json:"handoff_to,omitempty"`
+	Status         json.RawMessage `json:"status,omitempty"`
+}
+
+// UpdateLeaseStatus stores the v1 agent status without changing the legacy intent label.
+func (s *Store) UpdateLeaseStatus(ctx context.Context, scopeKey, agentID, sessionID, resource string, status json.RawMessage) error {
+	if len(status) == 0 || !json.Valid(status) {
+		return nil
+	}
+	sessionID = sessionOrDefault(sessionID)
+	resource = NormalizeResource(resource)
+	_, err := s.Pool.Exec(ctx, `UPDATE coordination_leases SET status=$5::jsonb, heartbeat_at=NOW()
+		WHERE scope_key=$1 AND holder_agent_id=$2 AND holder_session=$3 AND resource=$4 AND released_at IS NULL AND expires_at>NOW()`, scopeKey, agentID, sessionID, resource, string(status))
+	return err
 }
 
 type Intent struct {
@@ -53,6 +67,8 @@ type Intent struct {
 	Intent    string    `json:"intent"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// FromPerson: sent by a person signed in (a session), not with an agent's key.
+	FromPerson bool `json:"from_person"`
 }
 
 type ClaimResult struct {
@@ -67,6 +83,8 @@ type ClaimResult struct {
 	Intent         string `json:"intent,omitempty"`
 	HandoffSummary string `json:"handoff_summary,omitempty"`
 	HandoffFrom    string `json:"handoff_from,omitempty"`
+	// Elsewhere is who holds it on other machines (advisory, ADR 0038).
+	Elsewhere []Presence `json:"elsewhere,omitempty"`
 }
 
 type CheckResult struct {
@@ -98,10 +116,27 @@ func sessionOrDefault(s string) string {
 }
 
 // overlapsSQL matches leases and intents on resource $2 itself, a folder
-// containing it, or a path inside it: a claim on "bench" covers
-// "bench/run.py", and the reverse. URLs only ever match exactly.
-const overlapsSQL = `(resource = $2 OR (position('://' in resource) = 0 AND position('://' in $2) = 0 AND
-	(starts_with($2, resource || '/') OR starts_with(resource, $2 || '/'))))`
+// containing it ($5, from containingFolders), or a path inside it: a claim on
+// "bench" covers "bench/run.py", and the reverse. URLs only ever match exactly.
+// Each arm is an index lookup; paths inside $2 are the byte range
+// [$2 + "/", $2 + "0"), since '0' follows '/'.
+const overlapsSQL = `(resource = $2 OR resource = ANY($5::text[]) OR
+	(position('://' in $2) = 0 AND resource COLLATE "C" >= $2 || '/' AND resource COLLATE "C" < $2 || '0' AND position('://' in resource) = 0))`
+
+// containingFolders lists the folders overlapsSQL treats as containing r,
+// outermost first: "a/b/c.go" -> ["a", "a/b"]. URLs have none.
+func containingFolders(r string) []string {
+	if strings.Contains(r, "://") {
+		return nil
+	}
+	var folders []string
+	for i := 1; i < len(r); i++ {
+		if r[i] == '/' {
+			folders = append(folders, r[:i])
+		}
+	}
+	return folders
+}
 
 // CoordinationScopeKey derives the isolation scope:
 // 1. Tenant/Space UUID when TenantID != uuid.Nil
@@ -138,6 +173,7 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	}
 	ttl = clampTTL(ttl)
 	sessionID = sessionOrDefault(sessionID)
+	folders := containingFolders(resource)
 
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -145,25 +181,42 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	}
 	defer tx.Rollback(ctx)
 
-	// Claims in one scope go one at a time, so two overlapping claims (a
-	// folder and a file in it) can't both pass the overlap check below.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('coordination:' || $1))`, scopeKey); err != nil {
-		return nil, err
-	}
-
-	// 1. Atomically mark expired leases released (status 'expired') in this scope & resource
-	tag, err := tx.Exec(ctx, `UPDATE coordination_leases 
+	// The locks and every read a claim needs go in one round trip (pgx
+	// pipelines a batch; Postgres runs it in order). Overlapping claims (a
+	// folder and a file in it) go one at a time, so they can't both pass the
+	// overlap check; claims side by side run in parallel. A claim locks each
+	// folder above it shared and its own path exclusively, last, so a waiting
+	// claim never holds an exclusive lock.
+	b := &pgx.Batch{}
+	b.Queue(`SELECT count(pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || f, 0))) FROM unnest($2::text[]) AS f`, scopeKey, folders)
+	b.Queue(`SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource)
+	// Leases on this resource that ran out are marked released ('expired').
+	b.Queue(`UPDATE coordination_leases
 		SET released_at = NOW(), release_status = 'expired'
-		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at <= NOW()`,
-		scopeKey, resource)
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() > 0 {
-		metrics.CoordinationExpirations.Add(float64(tag.RowsAffected()))
-	}
+		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at <= NOW()`, scopeKey, resource)
+	b.Queue(`SELECT id, holder_agent_id, holder_session, intent, expires_at
+		FROM coordination_leases
+		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL
+		FOR UPDATE`, scopeKey, resource)
+	// A folder containing this resource, or a path inside it, held by someone
+	// else (the resource itself is the read above). Two plain index lookups,
+	// not overlapsSQL's three-way OR, which cost 5 ms a claim under load.
+	b.Queue(`SELECT holder_agent_id, holder_session, intent, expires_at, resource FROM (
+			(SELECT * FROM coordination_leases
+				WHERE scope_key = $1 AND released_at IS NULL AND resource = ANY($5::text[]))
+			UNION ALL
+			(SELECT * FROM coordination_leases
+				WHERE scope_key = $1 AND released_at IS NULL AND position('://' in $2) = 0
+					AND resource COLLATE "C" >= $2 || '/' AND resource COLLATE "C" < $2 || '0'
+					AND position('://' in resource) = 0)
+		) o
+		WHERE expires_at > NOW() AND NOT (holder_agent_id = $3 AND holder_session = $4)
+		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID, folders)
+	b.Queue(`SELECT handoff_summary, holder_agent_id, handoff_to
+		FROM coordination_leases
+		WHERE scope_key = $1 AND resource = $2 AND release_status = 'handoff'
+		ORDER BY released_at DESC LIMIT 1`, scopeKey, resource)
 
-	// 2. Check for active lease
 	var existing struct {
 		id            uuid.UUID
 		holderAgentID string
@@ -171,36 +224,64 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		intent        string
 		expiresAt     time.Time
 	}
-	err = tx.QueryRow(ctx, `SELECT id, holder_agent_id, holder_session, intent, expires_at 
-		FROM coordination_leases 
-		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL 
-		FOR UPDATE`, scopeKey, resource).Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt)
+	var ov struct {
+		holder, session, intent, resource string
+		expiresAt                         time.Time
+	}
+	var prevHandoffSummary, prevHolder, prevHandoffTo *string
+	br := tx.SendBatch(ctx, b)
+	var errExisting, errOverlap, errHandoff error
+	for step, run := range []func() error{
+		func() error { _, err := br.Exec(); return err },
+		func() error { _, err := br.Exec(); return err },
+		func() error {
+			tag, err := br.Exec()
+			if err == nil && tag.RowsAffected() > 0 {
+				metrics.CoordinationExpirations.Add(float64(tag.RowsAffected()))
+			}
+			return err
+		},
+		func() error {
+			errExisting = br.QueryRow().Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt)
+			return nil
+		},
+		func() error {
+			errOverlap = br.QueryRow().Scan(&ov.holder, &ov.session, &ov.intent, &ov.expiresAt, &ov.resource)
+			return nil
+		},
+		func() error {
+			errHandoff = br.QueryRow().Scan(&prevHandoffSummary, &prevHolder, &prevHandoffTo)
+			return nil
+		},
+	} {
+		if err := run(); err != nil {
+			br.Close()
+			return nil, fmt.Errorf("claim step %d: %w", step, err)
+		}
+	}
+	if err := br.Close(); err != nil {
+		return nil, err
+	}
 
-	if err == nil {
+	if errExisting == nil {
 		// Active lease exists
 		if existing.holderAgentID == agentID && existing.holderSession == sessionID {
 			// Re-claiming your own active lease extends it (idempotent). Another
 			// session of the same agent (say Cursor and Claude Code on one
 			// account) is a different holder and is denied below.
 			var newExpires time.Time
-			updateSQL := `UPDATE coordination_leases 
+			if err := tx.QueryRow(ctx, `UPDATE coordination_leases
 				SET expires_at = NOW() + $2, heartbeat_at = NOW(),
 					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END
-				WHERE id = $1 RETURNING expires_at`
-			if err := tx.QueryRow(ctx, updateSQL, existing.id, ttl, intent).Scan(&newExpires); err != nil {
+				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent).Scan(&newExpires); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
 			metrics.CoordinationClaims.WithLabelValues("granted").Inc()
-			return &ClaimResult{
-				Granted:   true,
-				LeaseID:   &existing.id,
-				ExpiresAt: &newExpires,
-			}, nil
+			return &ClaimResult{Granted: true, LeaseID: &existing.id, ExpiresAt: &newExpires}, nil
 		}
-
 		// Held by another agent
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
@@ -213,23 +294,11 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			Intent:        existing.intent,
 			ExpiresAt:     &existing.expiresAt,
 		}, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errExisting, pgx.ErrNoRows) {
+		return nil, errExisting
 	}
 
-	// 2b. A folder containing this resource, or a path inside it, held by
-	// someone else blocks the claim too.
-	var ov struct {
-		holder, session, intent, resource string
-		expiresAt                         time.Time
-	}
-	err = tx.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent, expires_at, resource
-		FROM coordination_leases
-		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
-			AND NOT (holder_agent_id = $3 AND holder_session = $4)
-		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID).
-		Scan(&ov.holder, &ov.session, &ov.intent, &ov.expiresAt, &ov.resource)
-	if err == nil {
+	if errOverlap == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
 		}
@@ -242,26 +311,21 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			Intent:         ov.intent,
 			ExpiresAt:      &ov.expiresAt,
 		}, nil
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errOverlap, pgx.ErrNoRows) {
+		return nil, errOverlap
 	}
 
-	// 3. No active lease: check if there was a previous handoff for this resource
+	// No active lease: pass on the last handoff note for this resource.
 	var handoffSummary, handoffFrom string
-	var prevHandoffSummary, prevHolder, prevHandoffTo *string
-	err = tx.QueryRow(ctx, `SELECT handoff_summary, holder_agent_id, handoff_to 
-		FROM coordination_leases 
-		WHERE scope_key = $1 AND resource = $2 AND release_status = 'handoff' 
-		ORDER BY released_at DESC LIMIT 1`, scopeKey, resource).Scan(&prevHandoffSummary, &prevHolder, &prevHandoffTo)
-	if err == nil {
+	if errHandoff == nil {
 		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID) {
 			handoffSummary = *prevHandoffSummary
 			if prevHolder != nil {
 				handoffFrom = *prevHolder
 			}
 		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, err
+	} else if !errors.Is(errHandoff, pgx.ErrNoRows) {
+		return nil, errHandoff
 	}
 
 	// 4. Insert new lease
@@ -461,7 +525,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
 			AND NOT (holder_agent_id = $3 AND holder_session = $4)
 		ORDER BY (resource = $2) DESC, created_at LIMIT 1`,
-		scopeKey, resource, agentID, sessionID).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource)
+		scopeKey, resource, agentID, sessionID, containingFolders(resource)).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource)
 
 	if err == nil {
 		reason := fmt.Sprintf("Resource '%s' is currently claimed by session '%s'.", resource, holderSession)
@@ -487,7 +551,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 	rows, err := s.Pool.Query(ctx, `SELECT agent_id, intent, expires_at 
 		FROM coordination_intents 
 		WHERE scope_key = $1 AND `+overlapsSQL+` AND NOT (agent_id = $3 AND session = $4) AND expires_at > NOW()`,
-		scopeKey, resource, agentID, sessionID)
+		scopeKey, resource, agentID, sessionID, containingFolders(resource))
 	if err != nil {
 		return nil, err
 	}
@@ -532,12 +596,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	var leaseRows pgx.Rows
 	var err error
 	if resourcePrefix != "" {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -551,7 +615,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	for leaseRows.Next() {
 		var l Lease
 		if err := leaseRows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent,
-			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo); err != nil {
+			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
 			return nil, nil, err
 		}
 		leases = append(leases, l)
@@ -562,12 +626,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 	var intentRows pgx.Rows
 	if resourcePrefix != "" {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -580,7 +644,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	intents := []Intent{}
 	for intentRows.Next() {
 		var it Intent
-		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt); err != nil {
+		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson); err != nil {
 			return nil, nil, err
 		}
 		intents = append(intents, it)
@@ -592,8 +656,29 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	return leases, intents, nil
 }
 
+// RecentAgentLeases returns live agent cards and terminal cards retained for seven days.
+func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		FROM coordination_leases
+		WHERE scope_key=$1 AND resource LIKE 'agents/%' AND (released_at IS NULL OR released_at > NOW() - INTERVAL '7 days')
+		ORDER BY COALESCE(released_at, heartbeat_at) DESC`, scopeKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Lease{}
+	for rows.Next() {
+		var l Lease
+		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // LogIntent records a soft, non-blocking intent.
-func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration) (*Intent, error) {
+func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool) (*Intent, error) {
 	sessionID = sessionOrDefault(sessionID)
 	resource = NormalizeResource(resource)
 	if resource == "" {
@@ -603,22 +688,23 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6)
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8)
 		RETURNING created_at, expires_at`,
-		id, scopeKey, resource, agentID, intent, ttl, sessionID).Scan(&createdAt, &expiresAt)
+		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson).Scan(&createdAt, &expiresAt)
 	if err != nil {
 		return nil, err
 	}
 	return &Intent{
-		ID:        id,
-		ScopeKey:  scopeKey,
-		Resource:  resource,
-		AgentID:   agentID,
-		Session:   sessionID,
-		Intent:    intent,
-		CreatedAt: createdAt,
-		ExpiresAt: expiresAt,
+		ID:         id,
+		ScopeKey:   scopeKey,
+		Resource:   resource,
+		AgentID:    agentID,
+		Session:    sessionID,
+		Intent:     intent,
+		CreatedAt:  createdAt,
+		ExpiresAt:  expiresAt,
+		FromPerson: fromPerson,
 	}, nil
 }
 
@@ -637,7 +723,28 @@ func (s *Store) PurgeCoordination(ctx context.Context, olderThan time.Duration) 
 	if err != nil {
 		return 0, err
 	}
-	return a.RowsAffected() + b.RowsAffected(), nil
+	c, err := s.Pool.Exec(ctx, `DELETE FROM coordination_events WHERE created_at < NOW() - $1::interval`, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	d, err := s.Pool.Exec(ctx, `DELETE FROM push_waits WHERE pushed_at < NOW() - $1::interval`, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	// A machine's presence is stale after 30 s; a day is plenty to keep it.
+	e, err := s.Pool.Exec(ctx, `DELETE FROM coordination_presence WHERE updated_at < NOW() - INTERVAL '1 day'`)
+	if err != nil {
+		return 0, err
+	}
+	f, err := s.Pool.Exec(ctx, `DELETE FROM coordination_activity WHERE created_at < NOW() - $1::interval`, activityRetention)
+	if err != nil {
+		return 0, err
+	}
+	g, err := s.Pool.Exec(ctx, `DELETE FROM coordination_conflict_notices WHERE notified_at < NOW() - $1::interval`, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	return a.RowsAffected() + b.RowsAffected() + c.RowsAffected() + d.RowsAffected() + e.RowsAffected() + f.RowsAffected() + g.RowsAffected(), nil
 }
 
 // RunCoordinationPurge purges old coordination rows every hour until ctx ends.

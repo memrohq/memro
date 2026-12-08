@@ -171,7 +171,7 @@ is relevant. `similarity` is the cosine similarity between the query and the
 memory (absent when either has no embedding); threshold on it to keep only
 relevant results. The SDKs' `min_score` does this ([ADR 0033](decisions/0033-similarity-thresholds-and-whole-word-rules.md)).
 
-Covers the last 90 days. Identical searches are cached for up to 5 minutes;
+Covers all of the agent's memories, however old. Identical searches are cached for up to 5 minutes;
 the cache is cleared when the agent's memories change.
 
 ### 🔒 `GET /search/temporal`

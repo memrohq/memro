@@ -1,0 +1,82 @@
+package api
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/memrohq/memro/server/internal/store"
+)
+
+// eventOutcomes are the moments the hooks report (see cli/src/hook.js log()).
+var eventOutcomes = map[string]bool{
+	"deny": true, "waited": true, "warn": true, "shared-edit": true, "git-deny": true, "busy": true, "rule-warn": true, "rule-shown": true,
+	"conflict-pair-notified": true, "push-overlap-warned": true, "wip-commit-refused": true, "overlap-resolved": true,
+}
+
+const maxEventsPerPost = 50
+
+// POST /coordination/events: hooks report refusals, waits and warnings, so
+// every machine's conflicts show in the apps, not only the one they happened on.
+func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Events []store.CoordinationEvent `json:"events"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+		return
+	}
+	if len(req.Events) == 0 || len(req.Events) > maxEventsPerPost {
+		httpError(w, http.StatusBadRequest, "events must hold 1 to 50 events")
+		return
+	}
+	agent := agentFrom(r)
+	for i := range req.Events {
+		e := &req.Events[i]
+		if !eventOutcomes[e.Outcome] {
+			httpError(w, http.StatusBadRequest, "unknown outcome "+strconv.Quote(e.Outcome))
+			return
+		}
+		e.Session = coordinationSession(r, agent, e.Session)
+		for _, f := range []*string{&e.Session, &e.Tool, &e.Resource, &e.Holder, &e.Detail} {
+			if len(*f) > 500 {
+				*f = (*f)[:500]
+			}
+		}
+	}
+	scopeKey := coordinationScope(agent)
+	if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, req.Events); err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to record events")
+		return
+	}
+	s.changed(scopeKey)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
+func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) {
+	since := time.Now().Add(-24 * time.Hour)
+	if v := r.URL.Query().Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, "since must be an RFC 3339 time")
+			return
+		}
+		since = t
+	}
+	limit := 500
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			httpError(w, http.StatusBadRequest, "limit must be a positive number")
+			return
+		}
+		limit = min(n, 2000)
+	}
+	events, err := s.store.CoordinationEvents(r.Context(), coordinationScope(agentFrom(r)), since, limit)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to list events")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}

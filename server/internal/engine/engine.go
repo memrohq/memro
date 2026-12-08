@@ -59,8 +59,8 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 
 // --- Search -----------------------------------------------------------------
 
-// Search runs hybrid semantic + keyword search over an agent's memories from
-// the last 90 days. Semantic and keyword candidates are combined with
+// Search runs hybrid semantic + keyword search over all of an agent's
+// memories, however old. Semantic and keyword candidates are combined with
 // Reciprocal Rank Fusion (fuseRRF).
 func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, error) {
 	start := e.now()
@@ -91,10 +91,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		semantic = ids
 	}
 	if mode != "semantic" || vec == nil {
-		// Keyword-only search matches any of the question's words; inside
-		// hybrid, today's all-words match stays (LongMemEval: any-word
-		// matching mixed into hybrid found fewer exact answers).
-		kw, err := e.keywordHits(ctx, q, tenantID, depth, mode == "keyword")
+		kw, err := e.keywordHits(ctx, q, tenantID, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -215,17 +212,6 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	return resp, nil
 }
 
-// anyTerms is a full-text query matching memories that contain any of the
-// query's words (stemmed, stop words dropped). It is used for keyword-only
-// search, where plainto_tsquery's all-words match found the answer for ~10%
-// of LongMemEval questions and this finds it for ~83%. Ranking with
-// ts_rank_cd prefers memories with more of the words, close together. Each
-// word is quoted, so punctuation in the query cannot break the syntax.
-func anyTerms(param int) string {
-	return fmt.Sprintf(`to_tsquery('english', COALESCE((SELECT string_agg(quote_literal(w), ' | ')
-		FROM unnest(tsvector_to_array(to_tsvector('english', $%d))) AS w), ''))`, param)
-}
-
 // diversify, when perSession > 0, picks limit results so that one
 // conversation cannot fill them: a first sweep takes at most perSession
 // memories from each session (or source file; memories with neither stand
@@ -318,10 +304,11 @@ func fuseRRF(semantic, keyword []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UU
 	return order, scores
 }
 
-// searchableFilter limits search to the last 90 days and leaves out task
-// coordination entries. Every search path, graph expansion included, uses it.
+// searchableFilter leaves out task coordination entries. Every search path,
+// graph expansion included, uses it. Memories of any age are searched: a
+// 90-day cutoff carried over from the Rust backend hid every older rule and
+// decision from recall (ADR 0036, P0).
 const searchableFilter = `
-		  AND m.created_at > NOW() - INTERVAL '90 days'
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))`
 
 // searchableIDs returns the ids that the search filters (agent, tenant,
@@ -379,17 +366,39 @@ type keywordHit struct {
 	rank float32
 }
 
-func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int, anyWord bool) ([]keywordHit, error) {
+// BM25 constants: how fast repeats of a word stop adding (k1), and how much a
+// long memory is discounted (b).
+const bm25K1, bm25B = 1.2, 0.75
+
+// keywordHits ranks the memories that contain any of the query's words (stemmed,
+// stop words dropped) with BM25: a word counts more the fewer of the agent's
+// memories contain it, repeats count less, and long memories are discounted.
+// Postgres's ts_rank_cd weighs every word alike, so mixed into hybrid search an
+// any-word match ranked memories sharing common words first (LongMemEval);
+// all-words matching avoided that but found little. Document frequencies come
+// from the full-text index, one count per query word.
+// shortcut: scores at most 5,000 matching memories, taken in no particular
+// order; past that a very common word can crowd out the best match. Drop
+// common words from the match first if agents grow that large.
+func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	args := []any{q.AgentID, tenantID, q.Query, limit}
-	tsq := "plainto_tsquery('english', $3)"
-	if anyWord {
-		tsq = anyTerms(3)
-	}
-	sql := `SELECT m.id, ts_rank_cd(memro_tsv(m.content), ` + tsq + `) AS rank
-		FROM memories m
-		WHERE m.agent_id = $1 AND m.tenant_id = $2` + searchableFilter + `
-		  AND memro_tsv(m.content) @@ ` + tsq + typeFilter(q, &args) + `
-		ORDER BY rank DESC LIMIT $4`
+	scope := `m.agent_id = $1 AND m.tenant_id = $2` + searchableFilter + typeFilter(q, &args)
+	sql := fmt.Sprintf(`WITH corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
+	weights AS (
+		SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
+		FROM (SELECT w, (SELECT count(*) FROM memories m WHERE %[1]s
+			AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
+			FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w) t, corpus c
+		WHERE t.df > 0),
+	cand AS (
+		SELECT m.id, memro_tsv(m.content) AS tsv FROM memories m WHERE %[1]s
+		  AND memro_tsv(m.content) @@ (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)
+		LIMIT 5000),
+	dl AS (SELECT GREATEST(avg(length(tsv)), 1) AS avg FROM cand)
+	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
+		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank
+	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
+	GROUP BY c.id ORDER BY rank DESC LIMIT $4`, scope, bm25K1, bm25B)
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)

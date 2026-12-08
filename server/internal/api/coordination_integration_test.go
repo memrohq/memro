@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/api"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/store"
 )
@@ -883,5 +886,128 @@ func TestCoordination_PurgeKeepsActiveLeases(t *testing.T) {
 	var n int
 	if err := e.st.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM coordination_leases WHERE scope_key = $1`, scope).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("after purge %d rows (err %v), want only the active lease", n, err)
+	}
+}
+
+func TestCoordination_AgentStatusLeaseAndSevenDayHistory(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	scope := "agent:status-" + uuid.NewString()
+	status := json.RawMessage(`{"v":1,"state":"finished","state_since":"2026-01-01T00:00:00Z","summary":"done","results":{"files_changed":2}}`)
+	if _, err := e.st.ClaimLease(ctx, scope, "agents/codex:session", "agent", "codex:session", "finished · repo — task", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpdateLeaseStatus(ctx, scope, "agent", "codex:session", "agents/codex:session", status); err != nil {
+		t.Fatal(err)
+	}
+	leases, _, err := e.st.ActiveCoordination(ctx, scope, "agents")
+	var activeStatus, expectedStatus any
+	if len(leases) == 1 {
+		_ = json.Unmarshal(leases[0].Status, &activeStatus)
+	}
+	_ = json.Unmarshal(status, &expectedStatus)
+	if err != nil || len(leases) != 1 || !reflect.DeepEqual(activeStatus, expectedStatus) {
+		t.Fatalf("active status = %+v, err=%v", leases, err)
+	}
+	if err := e.st.ReleaseLease(ctx, scope, "agent", "codex:session", nil, "agents/codex:session", "completed"); err != nil {
+		t.Fatal(err)
+	}
+	history, err := e.st.RecentAgentLeases(ctx, scope)
+	var historyStatus any
+	if len(history) == 1 {
+		_ = json.Unmarshal(history[0].Status, &historyStatus)
+	}
+	if err != nil || len(history) != 1 || history[0].ReleasedAt == nil || !reflect.DeepEqual(historyStatus, expectedStatus) {
+		t.Fatalf("finished history = %+v, err=%v", history, err)
+	}
+	if _, err := e.st.Pool.Exec(ctx, `UPDATE coordination_leases SET released_at=NOW()-INTERVAL '8 days' WHERE scope_key=$1`, scope); err != nil {
+		t.Fatal(err)
+	}
+	history, err = e.st.RecentAgentLeases(ctx, scope)
+	if err != nil || len(history) != 0 {
+		t.Fatalf("expired history = %+v, err=%v", history, err)
+	}
+}
+
+func TestCoordination_ActiveClaimReturnsStructuredStatus(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	mail := fmt.Sprintf("status-board-%d@example.com", time.Now().UnixNano())
+	if err := e.st.EnsureUser(ctx, mail, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	u, err := e.st.GetUserByEmail(ctx, mail, uuid.Nil)
+	if err != nil || u == nil {
+		t.Fatalf("user: %v", err)
+	}
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(ctx, a.id, &u.ID, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"v": float64(1), "state": "working", "state_since": "2026-12-07T10:00:00Z", "changed_files": []any{map[string]any{"path": "repo/a.js", "lines": []any{"1-2"}}}, "conflicts": []any{}}
+	body := j(map[string]any{"resource": "agents/codex:s1", "session_id": "codex:s1", "intent": "working · repo — task", "status": want})
+	code, response := e.do(&a, "v2", "POST", "/coordination/claim", body, nil)
+	e.must(200, code, response, "structured agent status claim")
+	code, response = e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, response, "active board")
+	if got := string(response); !strings.Contains(got, `"status":{"v":1,"state":"working"`) || !strings.Contains(got, `"changed_files":[{"path":"repo/a.js","lines":["1-2"]}]`) {
+		t.Fatalf("active reply omitted structured status: %s", response)
+	}
+}
+
+// With per-path locks, a folder and a file inside it claimed at the same
+// moment by two sessions must still never both be granted.
+func TestCoordination_ConcurrentFolderAndFileClaims(t *testing.T) {
+	e := setup(t)
+	agent := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), agent.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		folder := fmt.Sprintf("race/%d", i)
+		var wg sync.WaitGroup
+		granted := make([]bool, 2)
+		for k, res := range []string{folder, folder + "/deep/file.go"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				code, b := e.do(&agent, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": res, "intent": "race", "session_id": fmt.Sprintf("s%d", k)}), nil)
+				if code != 200 {
+					t.Errorf("claim %s = %d: %s", res, code, b)
+				}
+				var r claimResponse
+				_ = json.Unmarshal(b, &r)
+				granted[k] = r.Granted
+			}()
+		}
+		wg.Wait()
+		if granted[0] == granted[1] {
+			t.Fatalf("race %d: folder granted=%v, file inside granted=%v; want exactly one", i, granted[0], granted[1])
+		}
+	}
+}
+
+// Each session of a key has its own coordination allowance, so many agents on
+// one key don't run each other out.
+func TestCoordination_RateLimitPerSession(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.RateLimitMax = 3 })
+	agent := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), agent.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(session string, i int) int {
+		code, _ := e.do(&agent, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": fmt.Sprintf("%s/%d", session, i), "intent": "edit", "session_id": session}), nil)
+		return code
+	}
+	for i := range 3 {
+		if code := claim("a", i); code != 200 {
+			t.Fatalf("claim %d as a = %d, want 200", i, code)
+		}
+	}
+	if code := claim("a", 3); code != 429 {
+		t.Fatalf("4th claim as a = %d, want 429", code)
+	}
+	if code := claim("b", 0); code != 200 {
+		t.Fatalf("first claim as b = %d, want 200: sessions must not share a limit", code)
 	}
 }

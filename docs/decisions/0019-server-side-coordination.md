@@ -87,7 +87,7 @@ The hooks also give agents status and messages, without new tables:
 Refinements from a live test with three Claude Code agents in [herdr](https://herdr.dev) panes:
 - **Files are held for one turn.** A `Stop` with no new messages releases the window's file leases (the status lease stays). The agent never knew it held them, so it couldn't honour "please release"; now an idle agent blocks nobody, and a refused agent is told the file frees up when the holder's turn ends.
 - **Wait in line.** A file held in the same checkout is re-claimed every 3 s for up to 60 s (`MEMRO_HOOK_WAIT_SECONDS`) before the edit is refused, so an agent running on its own finishes its task instead of giving up. The PreToolUse hook timeout is 90 s.
-- **Worktrees warn instead of deny.** The lease intent ends with `[<checkout folder>@<host>]`. When the holder is in a different checkout, the edit goes ahead with `additionalContext` warning of a merge conflict; separate branches only meet at merge time, and worktrees are how herdr and our own rules keep agents apart.
+- **Worktrees warn instead of deny.** The lease intent ends with `[<checkout folder>@<host>]`. When the holder is in a different checkout, the edit goes ahead with `additionalContext` warning of a merge conflict; separate branches only meet at merge time. The warned agent logs an intent on the file and sends the other session an inbox notice, deduplicated per unordered session pair and file for one hour. The server records `conflict-pair-notified`, so the board shows both agents on the event while a lease still has one holder (2026-12-07; ADR 0040).
 - **herdr wake.** Inside herdr (`HERDR_ENV=1`) the status intent ends with `[herdr <session> <pane>@<host>]`. `memro send` to an idle agent on the same machine runs `herdr agent prompt <pane>` with a short nudge, which fires the agent's `UserPromptSubmit` hook and shows it the message. Across machines it waits for the next prompt.
 - The location tags live in free-text intents until leases get a metadata field.
 
@@ -133,6 +133,36 @@ No server change: it is an ordinary lease. Still planned: claiming the files a p
 It reads only what coordination already stores, so it needs no server change, and it shows no transcripts: Memro keeps facts, not raw sessions, and live session streaming would change that promise. Watching an agent's steps live is left out until users ask for it once the board ships. We ask in the GitHub discussion first whether people would use the board.
 
 Measured by two new arms in `bench/coordination/run.py`: `worktrees-land` (agents rebase and fast-forward with plain git, the fair baseline) and `memro-worktrees-land` (the same steps through `memro land`); the instructions ask for the same steps in both. Plan and pass bars: `docs/benchmarks/coordination-v3-plan.md`.
+
+### 9. Amendment (2026-11-29): many agents on one account
+Goal: an account running 1000 agents at once stays coordinated. Three things stopped that:
+- **Rate limits were per key.** Every agent on a key shared 200 calls a minute per endpoint, and agents on one machine shared one address's 200. Now `/coordination/*` is limited per session (body `session_id`, else `X-Session-Id`, else the credential), and the key as a whole is capped at 100 sessions' worth. A valid key gives back its address hit for every request, not only tenant end users.
+- **The hook let edits through on a 429.** It failed open on every error, so a throttled agent edited without a lease. A 429 now refuses the edit and tells the agent to retry; every other failure still lets it through. The hook sends `X-Session-Id` on every call.
+- **Every claim in an account waited for one lock.** Claims now lock each containing folder shared and their own path exclusive (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock` on `hashtextextended`), so only overlapping claims wait. A claim takes its exclusive lock last, so it never waits while holding one. The overlap check is now index lookups (exact path, containing folders, and a byte-ordered range for paths inside), using migration 0040, instead of reading every active lease.
+
+Measured locally (one laptop, one Postgres): 1000 sessions on one key, 5 claims each, at once: 5000/5000 granted, no 429s; 71s with the account lock, 36s with path locks, 26s with the indexes, against 14.5s for 5000 plain authenticated requests. `TestCoordination_ConcurrentFolderAndFileClaims` fails without the locks.
+### 10. Amendment (2026-11-29): desktop and phone apps
+People running many agents need to see them without a terminal, and to hear when one needs them.
+- The apps live in the private repo `memrohq/memro-app`.
+- **Desktop** (Go + Wails v3 like Sayki): a menu-bar board that polls `/coordination/active` with the key `memro-cli connect` saved, shows each session's status and held files, notifies when an agent newly waits, and sends messages as `inbox/<session>` intents (what `memro send` does).
+- **iOS** (Flutter): the same board after email-code sign-in (a session token in the Keychain). Android comes later.
+- **Push**: phones register their FCM token with `POST /devices` (`DELETE /devices` on sign-out), stored per coordination scope in `push_devices` (migration 0041). When a claim on `agents/<session>` is granted with a status starting "waiting for you", the server sends an FCM push to the scope's phones, at most once per 10 minutes per session per server process, and forgets tokens FCM reports as unregistered. Off unless `FCM_SERVICE_ACCOUNT_JSON` is set.
+- No new coordination data: the apps read what the hooks already write.
+
+### 11. Amendment (2026-11-29): live, across machines
+The apps polled every 5 seconds and read conflicts from one Mac's hook log. Now:
+- **Events**: the hooks also send each refusal, wait, worktree warning, blocked git wipe and rule warning to `POST /coordination/events` (stored in `coordination_events`, migration 0042, purged with the other coordination rows). `GET /coordination/events` lists them, so conflicts from every machine show in the apps. A hook waits for its reports before exiting; a failed report is dropped, never fatal. ADR 0040 adds `push-overlap-warned` and `wip-commit-refused` to this same event stream.
+- **Stream**: `GET /coordination/stream` is Server-Sent Events. It sends `change` whenever a scope's board or events change (claims granted, releases, handoffs, intents, events); clients then refetch. Changes travel through Postgres `NOTIFY` on `memro_coordination`, so a change made through any server instance reaches streams on every instance. Each instance holds one dedicated `LISTEN` connection outside the pool (a pooled one held forever blocks closing the pool). The stream lifts the server's write timeout for itself and sends a comment every 25 s so proxies keep it open.
+- **Push dedupe** moved to the database (`push_waits`), so a phone buzzes once per wait however many instances run.
+- **Address limit for bursts**: §9's "a valid key gives back its address hit" still counted each request on arrival, so 1,000 agents on one machine got 3,604 429s on staging before any request was checked. A request carrying credentials is now counted against its address only if its credentials fail (protected routes) or on routes that don't authenticate it (public and extension routes), so a credential header never skips the limit.
+
+### 12. Amendment (2026-11-29): claim throughput
+Profiling a local load test (1,000 sessions, 6,000 claims; `PPROF_ADDR` and `pg_stat_statements`) showed the Go server used about a third of a core; claims waited on Postgres. Changes:
+- A claim sends its folder locks and all four reads as one pipelined batch (pgx `SendBatch`): 4 round trips instead of about 10. The overlap read is two index lookups (folders above, paths below); the resource itself is the existing-lease read.
+- The last handoff note for a file was found by scanning every lease the account ever held (14 ms at 26k rows); migration 0043 indexes handoffs by file.
+- Who a credential belongs to (API key, session, signing key) is cached for 30 s, saving 2–3 queries per request. A write to `/identity`, `/api-keys`, `/tenant/`, `/admin/` or `/auth/logout` clears the cache on that instance; other instances may accept a revoked credential for up to 30 s.
+
+Same machine, before and after: 490 → 620–720 claims/s, p99 3.9 s → 2.2–2.4 s, every claim answered. The remaining time is Postgres CPU inside Docker on a Mac, so the next measurement needs a Linux host.
 
 ## Consequences
 - Multi-agent teams sharing a tenant space or user account work safely without collision or race conditions.

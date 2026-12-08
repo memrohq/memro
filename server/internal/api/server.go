@@ -27,36 +27,46 @@ import (
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/auth"
 	"github.com/memrohq/memro/server/internal/connectors"
+	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/email"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/engine"
 	"github.com/memrohq/memro/server/internal/filestore"
 	"github.com/memrohq/memro/server/internal/metrics"
+	"github.com/memrohq/memro/server/internal/push"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
 type Server struct {
-	cfg     config.Config
-	store   *store.Store
-	engine  *engine.Engine
-	embed   *embed.Provider
-	indexer engine.Indexer
-	files   *filestore.Local
-	email   *email.Sender
-	replay  *auth.ReplayCache
-	meter   extension.UsageMeter
-	quota   extension.QuotaPolicy
-	extra   map[string]http.Handler
+	requests requestLog // authenticated requests not yet written to request_log
+	cfg      config.Config
+	store    *store.Store
+	engine   *engine.Engine
+	embed    *embed.Provider
+	indexer  engine.Indexer
+	files    *filestore.Local
+	email    *email.Sender
+	replay   *auth.ReplayCache
+	meter    extension.UsageMeter
+	quota    extension.QuotaPolicy
+	extra    map[string]http.Handler
 
-	connectors      *connectors.Manager
-	ipLimiter       *RateLimiter
-	agentLimiter    *RateLimiter
-	otpLimiter      *RateLimiter // sign-in codes requested per email
-	identityLimiter *RateLimiter // agents registered per client address
-	meeLimiters     map[string]*RateLimiter
-	promHandler     http.Handler
+	connectors   *connectors.Manager
+	ipLimiter    *RateLimiter
+	agentLimiter *RateLimiter
+	// coordinationLimiter caps one key's coordination calls across all its sessions.
+	coordinationLimiter *RateLimiter
+	otpLimiter          *RateLimiter // sign-in codes requested per email
+	identityLimiter     *RateLimiter // agents registered per client address
+	meeLimiters         map[string]*RateLimiter
+	promHandler         http.Handler
 
-	lookupTXT func(ctx context.Context, name string) ([]string, error)
+	push   *push.FCM // nil when no Firebase account is configured
+	auth   authCache
+	stream *broker
+
+	lookupTXT   func(ctx context.Context, name string) ([]string, error)
+	signInCodes extension.SignInCodes
 
 	suspMu sync.Mutex
 	susp   map[string]suspension // suspended accounts, see suspended()
@@ -78,6 +88,8 @@ type Deps struct {
 	Usage  extension.UsageMeter
 	Quota  extension.QuotaPolicy
 	Routes map[string]http.Handler // extra unauthenticated routes, e.g. billing webhooks
+	// SignInCodes gives chosen accounts a fixed sign-in code instead of an emailed one.
+	SignInCodes extension.SignInCodes
 
 	// Connectors syncs Slack and GitHub into memory. When nil, NewServer
 	// builds one from Config whose background jobs are not started.
@@ -123,11 +135,12 @@ func NewServer(d Deps) *Server {
 		connectors: conns,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
-		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT,
-		ipLimiter:       NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
-		agentLimiter:    NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
-		otpLimiter:      NewRateLimiter(otpCodesPerHour, time.Hour),
-		identityLimiter: NewRateLimiter(identitiesPerHour, time.Hour),
+		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes,
+		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
+		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
+		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
 			"/mee/reason":  NewRateLimiter(20, time.Minute),
@@ -142,13 +155,21 @@ func NewServer(d Deps) *Server {
 	if d.Config.MetricsToken == "" {
 		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
 	}
+	s.stream = &broker{pool: d.Store.Pool}
+	if d.Config.FCMServiceAccountJSON != "" {
+		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
+			slog.Error("push notifications off", "err", err)
+		} else {
+			s.push = f
+		}
+	}
 	return s
 }
 
 // Handler returns the full HTTP handler with middleware applied.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	public := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, h) }
+	public := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.chargeIP(h)) }
 	protected := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.requireAgent(h)) }
 
 	public("GET /health", s.health)
@@ -266,13 +287,26 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/handoff", s.coordinationHandoff)
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
+	protected("GET /coordination/board", s.coordinationBoard)
 	protected("POST /coordination/intent", s.coordinationIntent)
+	protected("POST /coordination/conflict-notice", s.coordinationConflictNotice)
+	protected("POST /coordination/events", s.coordinationEventsPost)
+	protected("GET /coordination/events", s.coordinationEventsList)
+	protected("GET /coordination/settings", s.coordinationSettingsGet)
+	protected("PUT /coordination/settings", s.coordinationSettingsPut)
+	protected("POST /coordination/activity", s.coordinationActivityPost)
+	protected("GET /coordination/activity", s.coordinationActivityList)
+	protected("GET /coordination/stream", s.coordinationStream)
+	protected("POST /coordination/sync", s.coordinationSync)
+	protected("POST /devices", s.registerDevice)
+	protected("DELETE /devices", s.unregisterDevice)
 
 	for pattern, h := range s.extra {
-		mux.Handle(pattern, h)
+		mux.Handle(pattern, s.chargeIP(h))
 	}
 
 	var h http.Handler = mux
+	h = s.forgetCredentials(h)
 	h = s.limitBody(h)
 	h = s.rateLimitIP(h)
 	h = s.cors(h)
@@ -298,6 +332,8 @@ type Agent struct {
 	// EndUser is the customer's own user ID, when a tenant-wide key acts
 	// for one of its end users (ADR 0025).
 	EndUser string
+	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
+	RunClaims *workspaceRunClaims
 }
 
 type ctxKey int
@@ -323,14 +359,18 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		agent, raw, status, msg := s.authenticate(r)
 		if status != 0 {
+			// Only failed credentials use up the address's limit (see rateLimitIP).
+			if ipDeferred(r) && !s.ipLimiter.Allow(s.clientIP(r)) {
+				metrics.RateLimitHits.Inc()
+				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
+				return
+			}
 			httpError(w, status, msg)
 			return
 		}
-		// A customer's backend sends all its end users' requests from a few
-		// addresses (ADR 0025), so a valid tenant key gives back its address hit;
-		// each end user is limited below instead.
-		if agent.EndUser != "" && s.ipLimiter != nil {
-			s.ipLimiter.Refund(s.clientIP(r))
+		if agent.Via == "workspace_run" && !workspaceRunRequestAllowed(r, raw, agent.RunClaims) {
+			httpError(w, http.StatusForbidden, "Hosted run token is not allowed to access this endpoint or resource")
+			return
 		}
 		// A suspended person or organisation can do nothing (ADR 0029).
 		if is, reason := s.suspended(r.Context(), agent); is {
@@ -348,7 +388,19 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			return
 		}
 		key := agent.ID + ":" + r.URL.Path
-		if !s.agentLimiter.Allow(key) {
+		allowed := false
+		if strings.HasPrefix(r.URL.Path, "/coordination/") {
+			// Every agent on a key claims on every edit, so each session gets its
+			// own allowance; the key as a whole is capped at coordinationSessionsPerKey times that.
+			var req struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			allowed = s.agentLimiter.Allow(key+":"+coordinationSession(r, agent, req.SessionID)) && s.coordinationLimiter.Allow(key)
+		} else {
+			allowed = s.agentLimiter.Allow(key)
+		}
+		if !allowed {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
 			return
@@ -362,7 +414,12 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 		ctx = context.WithValue(ctx, bodyKey, raw)
 		r = r.WithContext(ctx)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
-		next(w, r)
+		sw := &statusWriter{ResponseWriter: w}
+		next(sw, r)
+		if sw.status == 0 {
+			sw.status = http.StatusOK
+		}
+		s.requests.record(agent, r, sw.status, time.Now())
 	})
 }
 
@@ -375,10 +432,48 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		return Agent{}, nil, http.StatusRequestEntityTooLarge, "Request body too large or unreadable"
 	}
 
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
-		id, keyID, tenantID, err := s.store.AgentForAPIKey(ctx, auth.HashToken(strings.TrimPrefix(h, "Bearer ")))
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+workspaceRunTokenPrefix) {
+		if s.cfg.WorkspaceRunPublicKey == "" {
+			return Agent{}, nil, http.StatusUnauthorized, "Hosted run authentication is disabled"
+		}
+		key, err := decodeWorkspaceRunPublicKey(s.cfg.WorkspaceRunPublicKey)
+		if err != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid hosted run token"
+		}
+		claims, err := verifyWorkspaceRunToken(strings.TrimPrefix(h, "Bearer "), key, time.Now())
+		if err != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid or expired hosted run token"
+		}
+		userID, _ := uuid.Parse(claims.UserID)
+		tenantID, _ := uuid.Parse(claims.TenantID)
+		identity, err := s.store.GetIdentityByUser(ctx, userID)
 		if err != nil {
 			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if identity == nil || identity.TenantID != tenantID {
+			return Agent{}, nil, http.StatusUnauthorized, "Hosted run identity is no longer available"
+		}
+		return Agent{ID: identity.ID, UserID: identity.UserID, TenantID: identity.TenantID, Via: "workspace_run", RunClaims: &claims}, raw, 0, ""
+	}
+
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
+		type apiKeyOwner struct {
+			id              *domain.AgentIdentity
+			keyID, tenantID uuid.UUID
+		}
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		var id *domain.AgentIdentity
+		var keyID, tenantID uuid.UUID
+		if v, ok := s.auth.get("k:" + hash); ok {
+			o := v.(apiKeyOwner)
+			id, keyID, tenantID = o.id, o.keyID, o.tenantID
+		} else {
+			if id, keyID, tenantID, err = s.store.AgentForAPIKey(ctx, hash); err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if keyID != uuid.Nil {
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID})
+			}
 		}
 		if keyID == uuid.Nil {
 			return Agent{}, nil, http.StatusUnauthorized, "Invalid or revoked API key"
@@ -404,24 +499,35 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	}
 
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		ses, err := s.store.GetSessionByTokenHash(ctx, auth.HashToken(strings.TrimPrefix(h, "Bearer ")))
-		if err != nil {
-			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		type sessionOwner struct {
+			expires time.Time
+			id      *domain.AgentIdentity
 		}
-		if ses == nil {
-			return Agent{}, nil, http.StatusUnauthorized, "Invalid session token"
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		v, ok := s.auth.get("s:" + hash)
+		if !ok {
+			ses, err := s.store.GetSessionByTokenHash(ctx, hash)
+			if err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if ses == nil {
+				return Agent{}, nil, http.StatusUnauthorized, "Invalid session token"
+			}
+			id, err := s.store.GetIdentityByUser(ctx, ses.UserID)
+			if err != nil {
+				return Agent{}, nil, http.StatusInternalServerError, "Database error"
+			}
+			if id == nil {
+				return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
+			}
+			v = sessionOwner{ses.ExpiresAt, id}
+			s.auth.put("s:"+hash, v)
 		}
-		if time.Now().After(ses.ExpiresAt) {
+		o := v.(sessionOwner)
+		if time.Now().After(o.expires) {
 			return Agent{}, nil, http.StatusUnauthorized, "Session expired"
 		}
-		id, err := s.store.GetIdentityByUser(ctx, ses.UserID)
-		if err != nil {
-			return Agent{}, nil, http.StatusInternalServerError, "Database error"
-		}
-		if id == nil {
-			return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
-		}
-		return Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "session"}, raw, 0, ""
+		return Agent{ID: o.id.ID, UserID: o.id.UserID, TenantID: o.id.TenantID, Via: "session"}, raw, 0, ""
 	}
 
 	agentID, sig, ts := r.Header.Get("X-Agent-Id"), r.Header.Get("X-Signature"), r.Header.Get("X-Timestamp")
@@ -461,19 +567,29 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	if err != nil {
 		return Agent{}, nil, http.StatusUnauthorized, "Invalid X-Key-Id"
 	}
-	identity, err := s.store.GetIdentity(ctx, agentID)
-	if err != nil {
-		return Agent{}, nil, http.StatusInternalServerError, "Database error"
+	type signerOwner struct {
+		identity *domain.AgentIdentity
+		role     string
 	}
-	if identity == nil {
-		return Agent{}, nil, http.StatusUnauthorized, "Agent identity not registered"
-	}
-	role, err := s.store.ActiveKeyRole(ctx, agentID, keyHex)
-	if err != nil {
-		return Agent{}, nil, http.StatusInternalServerError, "Database error"
-	}
-	if role == "" {
-		return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
+	var identity *domain.AgentIdentity
+	var role string
+	if v, ok := s.auth.get("g:" + agentID + "/" + keyHex); ok {
+		o := v.(signerOwner)
+		identity, role = o.identity, o.role
+	} else {
+		if identity, err = s.store.GetIdentity(ctx, agentID); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if identity == nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Agent identity not registered"
+		}
+		if role, err = s.store.ActiveKeyRole(ctx, agentID, keyHex); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		}
+		if role == "" {
+			return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
+		}
+		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role})
 	}
 
 	switch r.Header.Get("X-Signature-Version") {
@@ -537,10 +653,40 @@ var signedWebhooks = map[string]bool{
 	"/connectors/gitlab/webhook": true,
 }
 
+type ipDeferredKeyType struct{}
+
+var ipDeferredKey ipDeferredKeyType
+
+func ipDeferred(r *http.Request) bool { return r.Context().Value(ipDeferredKey) != nil }
+
+// rateLimitIP limits requests per client address. A request carrying
+// credentials is counted later instead: on a protected route only if its
+// credentials fail (requireAgent), so a customer's backend or a machine running
+// hundreds of agents isn't held to one address's limit, and a burst of valid
+// requests can't trip it before any are checked; on any other route always
+// (chargeIP), so adding a credential header never skips the limit.
 func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.ipLimiter != nil && (r.Header.Get("Authorization") != "" || r.Header.Get("X-Agent-Id") != "") {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ipDeferredKey, true)))
+			return
+		}
 		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
 		if r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && s.ipLimiter != nil && !s.ipLimiter.Allow(s.clientIP(r)) {
+			metrics.RateLimitHits.Inc()
+			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// chargeIP counts a deferred request (see rateLimitIP) against its address on
+// routes that don't authenticate through requireAgent.
+func (s *Server) chargeIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		if ipDeferred(r) && r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
 			return
@@ -587,6 +733,9 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap lets http.ResponseController reach the real writer (flushing a stream).
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
@@ -675,15 +824,6 @@ func NewRateLimiter(max int, w time.Duration) *RateLimiter {
 	return &RateLimiter{max: max, window: w, hits: map[string]*window{}}
 }
 
-// Refund takes back one hit counted by Allow.
-func (l *RateLimiter) Refund(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if w, ok := l.hits[key]; ok && w.count > 0 {
-		w.count--
-	}
-}
-
 func (l *RateLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -745,7 +885,7 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

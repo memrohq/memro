@@ -6,6 +6,8 @@ import path from "node:path";
 
 const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-rules-test-")));
 process.env.HOME = path.join(TEST_DIR, "home");
+process.env.USERPROFILE = path.join(TEST_DIR, "home");
+delete process.env.HERDR_ENV;
 const { main } = await import("../src/cli.js");
 const { addRules, readRules, repoOf, rulePrefix } = await import("../src/hook.js");
 

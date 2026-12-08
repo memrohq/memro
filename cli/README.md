@@ -9,10 +9,11 @@ npx memro-cli rules        # list them; rules edit <n> <text>, rules delete <n>
 ```
 
 `init` adds hooks to Claude Code, Codex, Cursor, Gemini CLI and OpenCode. They
-save the rules you state in a prompt ("never…", "always…", "from now on…") to
+save the rules you state in a prompt ("never…", "always…", "from now on…",
+"don't use…") to
 `.memro/rules.md`, show them to the agent at every prompt, and warn when an
-edit or command uses something a "never…" rule names in backticks (Claude Code
-and Codex). Commit the file to share the rules.
+edit or command uses something a "never…" rule names, in backticks or as one
+word after "never use" (Claude Code and Codex). Commit the file to share the rules.
 
 For memory and coordination across machines and teammates, connect an account:
 
@@ -63,6 +64,13 @@ npx memro-cli connect --project
 
    Untick "Teach these tools…" in the list, or pass `--no-instructions`, to
    skip it. `disconnect` removes the note and leaves the rest of the file.
+
+   In Claude Code, `connect` also pre-approves Memro's `remember` and `recall`
+   tools (`permissions.allow` in `~/.claude/settings.json`, or the project's
+   `.claude/settings.local.json`), so the first save doesn't stop on a
+   permission prompt: unanswered, as in a headless run, it was lost. A tool you
+   already allow, deny or set to ask is left as you set it, and `disconnect`
+   removes only these two entries.
 4. **Claim each file before it is edited** (Claude Code, Codex, Cursor, Gemini
    CLI, OpenCode). A hook in `~/.claude/settings.json` (or
    `./.claude/settings.local.json` for a project), `~/.codex/hooks.json`,
@@ -75,23 +83,48 @@ npx memro-cli connect --project
    is its own holder, a file is named `<repo>/<path>` so every worktree of a repo
    agrees, and files are held only while the agent works: they are released when
    its turn ends. If Memro can't be reached the edit goes ahead.
-   The same hooks report each window's status (working, waiting for you,
-   idle) and deliver messages, so agents can see and talk to each other:
+   The Memro desktop Agents tab reads session status reported by the hooks.
+   Each `agents/<session>` lease now includes versioned structured status next
+   to its legacy intent label. It tracks the original task separately from the
+   latest tool step, reports results and keeps terminal cards on the board for
+   seven days. Status paths, commands and summaries are not synced when
+   `share_intents` is disabled. See [ADR 0041](../docs/decisions/0041-agent-status-protocol.md).
+   On macOS, Windows and Linux, run `npx memro-cli connect` on each host
+   where an agent runs, including each WSL distro or remote host. Reopen the
+   coding tool after setup and use `npx memro-cli doctor` there to check for
+   missing or disabled reporting hooks. Codex requires trust for new or changed
+   hooks in `/hooks`.
 
+   Claude Code, Codex, Cursor, Gemini CLI and OpenCode report activity and
+   coordinate file edits. Antigravity (App, IDE and CLI), VS Code with the
+   Copilot harness, and Windsurf Cascade report activity. An MCP connection by
+   itself provides memory. Live agent status requires lifecycle events from the
+   coding tool. Clients without a Memro reporting adapter remain available for
+   memory.
    ```bash
    npx memro-cli agents                      # who is doing what, and the files each holds
    npx memro-cli send claude-code:1a2b3c4d "please release memro/cli"
+   npx memro-cli run claude "fix the login bug"   # a new worktree; its permission prompts go to your phone
    npx memro-cli land                        # in a worktree: land this branch on main, one agent at a time
    ```
 
-   A message is added to the agent's next prompt, or wakes it when it stops,
-   within two hours. An idle agent running in a [herdr](https://herdr.dev) pane
-   on the same machine is prompted right away through herdr. An agent told a file is taken gets the command to ask the
+   A message is added to the agent's next prompt, or wakes it when the session
+   is idle and its workspace adapter verifies the session. Herdr, T3 Code and
+   Orca can wake verified sessions; plain terminals and unverified workspaces
+   keep the message in the inbox for the next prompt or stop. One started
+   with `memro run … --listen` takes the message as its next turn on any machine. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
-   in the folder. Codex runs a new hook only after you trust it once: open Codex and
-   run `/hooks`. Pass `--no-hooks` to skip all of this; `disconnect` removes it.
+   in the folder. `git add` and `git commit` are refused when they'd take files
+   another live agent changed and hasn't committed; commit your own by path.
+   Cross-worktree overlaps send one inbox notice per file pair per hour and
+   appear as a conflict pair on the board. `git commit` and `git push` compare
+   staged or outgoing paths with other live holds and reported branch changes;
+   those cross-worktree checks warn and recommend a rebase order. A same-folder
+   WIP refusal can be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
+   Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
+   registrations.
 
 Existing settings and other servers are kept; the original file is saved
 once as `<file>.memro-backup`. Restart the tool afterwards.

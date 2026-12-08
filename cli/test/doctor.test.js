@@ -15,7 +15,7 @@ process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
 process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
-const { findClient } = await import("../src/clients.js");
+const { findClient, hookSettingsFile, installHooks } = await import("../src/clients.js");
 const { readServer, diagnose } = await import("../src/doctor.js");
 const { installInstructions } = await import("../src/instructions.js");
 
@@ -140,4 +140,36 @@ test("Codex: a project config in an untrusted folder is reported as ignored", as
   [row] = await diagnose([codex], { cwd: PROJECT, inProject: true, check });
   assert.equal(row.scope, "project");
   assert.equal(row.problem, undefined);
+});
+
+
+test("doctor reports MCP connected when agent reporting is missing or only Herdr registered", async () => {
+  codex.add({ mcpUrl: URL_, apiKey: GOOD });
+  const hookFile = hookSettingsFile("user", PROJECT, "codex");
+  fs.writeFileSync(hookFile, JSON.stringify({
+    hooks: { SessionStart: [{ hooks: [{ command: "herdr integration callback" }] }] },
+  }));
+  const options = { cwd: PROJECT, inProject: true, check };
+  const [broken] = await diagnose([codex], options);
+  assert.equal(broken.tools, 25);
+  assert.match(broken.hookProblem, /missing agent reporting hooks.*connect --client codex/);
+
+  installHooks({ tool: "codex" });
+  const [registered] = await diagnose([codex], options);
+  assert.match(registered.hookProblem, /no saved approval.*\/hooks/);
+  for (const event of ["user_prompt_submit", "stop", "session_end"]) {
+    const review = `[hooks.state.${JSON.stringify(`${hookFile}:${event}:0:0`)}]\ntrusted_hash = "sha256:${"0".repeat(64)}"\n`;
+    fs.appendFileSync(codex.file("user"), "\n" + review);
+  }
+  const [fixed] = await diagnose([codex], options);
+  assert.equal(fixed.hookProblem, undefined);
+  assert.match(fixed.hookNote, /\/hooks/);
+});
+
+
+test("doctor checks registered hook trust even when the client has no Memro MCP server", async () => {
+  installHooks({ tool: "codex" });
+  const [row] = await diagnose([codex], { cwd: PROJECT, inProject: true, check });
+  assert.equal(row.problem, "not connected");
+  assert.match(row.hookProblem, /no saved approval.*\/hooks/);
 });

@@ -133,6 +133,8 @@ jobs:
       - name: Go SDK
         working-directory: sdk/go
         run: go test -race ./...
+      - name: Local-first coordination (two machines, the installed hook)
+        run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: API log on failure
         if: failure()
         run: cat /tmp/api.log
@@ -151,6 +153,20 @@ jobs:
       - name: Build Docker image
         run: docker build -f mcp/Dockerfile -t memro-mcp:ci .
 
+  memrod:
+    name: memrod (agent runtime)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: memrod/go.mod
+      - run: go vet ./... && go test -race ./...
+        working-directory: memrod
+
   cli:
     name: CLI (npx memro-cli)
     runs-on: ${{ matrix.os }}
@@ -162,7 +178,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - run: npm test
+      - run: node --test --test-timeout=90000 --test-concurrency=8
         working-directory: cli
       - run: node bin/memro.js --help
         working-directory: cli

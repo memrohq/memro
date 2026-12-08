@@ -144,6 +144,31 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --title "Memro $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
           fi
 
+  # memrod binaries on the release; `memro-cli run` downloads the one for its
+  # machine and checks it against the .sha256 next to it.
+  memrod-binaries:
+    name: memrod binaries
+    needs: github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: memrod/go.mod
+      - name: Build and attach
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: memrod
+        run: |
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
+            name="memrod-${target%/*}-${target#*/}"
+            [ "${target%/*}" = windows ] && name="$name.exe"
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -ldflags "-s -w" -o "dist/$name" .
+            (cd dist && sha256sum "$name" | cut -d' ' -f1 > "$name.sha256")
+          done
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # Go modules in subdirectories need their own prefixed tags.
   go-module-tags:
     name: Tag Go modules
@@ -153,9 +178,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Push server/ and sdk/go/ tags
+      - name: Push server/, sdk/go/ and memrod/ tags
         run: |
-          for prefix in server sdk/go; do
+          for prefix in server sdk/go memrod; do
             tag="$prefix/$GITHUB_REF_NAME"
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "$tag already exists"

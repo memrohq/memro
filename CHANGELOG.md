@@ -8,7 +8,82 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Changed
+
 - **Releases publish to PyPI and npm without token secrets**: `release.yml` uses trusted publishing, so `memro`, `memro-mcp`, `@memro/sdk` and `memro-cli` are published by CI again (v0.1.1 and v0.1.2 had to be published by hand). npm packages now carry provenance.
+- **Hook status Git work is parallel and cached** (`memro-cli`): PreToolUse, PostToolUse and UserPromptSubmit p95 on Windows fell below 1.3 seconds in a 50-event-per-hook run; CI now applies a 30-second per-test timeout, and the full CLI suite completes in under two minutes on this machine.
+- Local-first coordination is enabled by `memro connect` by default, with a
+  one-time migration for existing installs and `memro local off` as an opt-out.
+- Same-repository peers trigger fast sync and stream updates; sync mode appears
+  on the CLI status/agent board, and overlapping offline claims notify both
+  sessions.
+
+### Added
+
+- **Structured agent status and seven-day board history** (`memro-cli`, server, desktop and mobile; ADR 0041): status leases expose lifecycle, verified workspace, goal/current step, results, conflicts and content-free changed line ranges while retaining the old intent label. The board keeps finished cards for seven days and sends deduplicated waiting/finished device notices. Workspace wake requires a verified session match.
+- **Rule capture ignores relayed agent prompts** (`memro-cli`): only a short standalone rule sentence from a human prompt is saved to `.memro/rules.md`; relay markers, wake messages and multi-sentence tasks are skipped.
+- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `memrod`, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. CLI hooks and the `memrod` runtime report capped branch/path status. A clean merge or rebase after a recorded overlap emits `overlap-resolved`; task labels redact common credentials.
+- **Hermes Agent memory provider** (`memro` Python SDK): recall shared memories and agent messages, mirror primary-session turns and built-in memory writes, expose Memro coordination tools, and report Hermes sessions on the Agents board.
+
+### Fixed
+
+- An agent that keeps working without a new prompt (a Codex goal, a `/loop`) now shows as working on the board instead of idle, and its status no longer expires during runs longer than two hours.
+
+## [v0.1.6] - 2026-12-05
+
+### Fixed
+- **Coding agents show up as separate sessions** (`memro-cli`): Codex and OpenCode sessions opened close together keep distinct IDs. `memro doctor` reports missing or disabled reporting hooks and missing Codex approvals. Reconnecting keeps existing hook positions so an unchanged Codex hook keeps its approval.
+- **A rule's recommended replacement no longer triggers its warning** (`memro-cli`): in "Never use `next/router`: use `next/navigation`", both backticked names counted as banned, so the correct import was warned about too. Names after ": use", ", prefer", "instead" or "rather than" are now the replacement, and only the names before them are checked.
+- **Search finds memories of any age** (`server`): search, keyword and hybrid alike, and graph expansion only looked at memories saved in the last 90 days, so every older rule and decision was stored but could never be recalled. The cutoff came over from the old Rust backend with no recorded reason (ADR 0036, P0 "Historical recall"). Nothing was ever deleted. A recency weight chosen by benchmark is still to come.
+
+### Changed
+- **Emails match memro.co** (`server`): the sign-in, invitation and organisation notice emails share one layout in the site's style (Geist with an Instrument Serif italic in the title, a mono label, the brand gradient, the site's dark theme in dark mode). Invitations and notices were plain HTML before. The footer says what Memro is now: long-term memory and coordination for coding agents.
+- **Keyword search ranks with BM25, and hybrid search uses it** (`server`): a memory with the question's rare words now outranks memories that only share its common words, and a memory with just some of the words is found. Before, keyword-only search ranked every word alike, and hybrid search only matched memories containing all of the words, so its keyword half rarely added anything (LongMemEval: hybrid returned the same sessions as vector-only search on 100 of 100 questions).
+
+### Added
+- **Agent activity for more tools** (`memro-cli`): Antigravity, VS Code with GitHub Copilot, and Windsurf Cascade can report activity to the Memro Agents tab. Claude Code, Codex, Gemini CLI, and OpenCode also report when a session starts. Run `npx memro-cli connect` on each machine to update existing setups. Reopen the tool and review new entries in Codex with `/hooks`.
+- **A request log that survives deploys** (`server`): per agent and day, how often each route answered with each status, and from which client (`request_log`, migration 0047). It answers "what did this account do?" after container logs are gone. Counts only, no request content, queries or IP addresses; kept 90 days. Counts are gathered in memory and written every 5 seconds.
+
+## [v0.1.5] - 2026-12-04
+
+### Fixed
+- **Agents can save to Memro in Claude Code without a permission prompt** (`memro-cli`): `connect` pre-approves Memro's `remember` and `recall` tools in Claude Code's `permissions.allow`. Before, the first save asked the user, and in a headless run, or when the user said no, the memory was silently never saved. Tools the user already allows, denies or sets to ask are left as they are; `disconnect` removes only these two entries.
+
+## [v0.1.4] - 2026-12-03
+
+### Added
+- **`memro send` wakes idle agents in Orca** (`memro-cli`): an agent in an Orca terminal records its terminal handle (`ORCA_TERMINAL_HANDLE`), and `memro send` prompts it when idle with `orca terminal send --enter` (`orca-ide` on Linux; the copy inside `Orca.app` on macOS when `orca` isn't on PATH). Not on Windows yet.
+- **`memro send` wakes idle agents in T3 Code** (`memro-cli`): an agent in a T3 Code thread records the thread (T3 sets `T3CODE_THREAD_ID`), and `memro send` gives an idle thread the message as its next turn through `t3 thread send`, using `t3` from PATH or the copy T3's launcher installed under `~/.t3`. Since T3 ends Claude Code after every turn and resumes the same session on the next, the end of a turn there frees the agent's files but keeps it on the board as idle. Memory, rules and file claims already worked inside T3 without this, as in any tool that runs Claude Code or Codex.
+
+### Fixed
+- **Idle agents stay idle on the board** (`memro-cli` hooks): Claude Code notifies a minute after an agent goes idle ("waiting for your input"), and the hook read that as "waiting for you", so `memro send` stopped waking it in herdr, T3 Code or Orca. Only permission prompts and questions now set "waiting for you".
+
+## [v0.1.3] - 2026-12-03
+
+### Added
+- **A commit or `git add` can't take another session's uncommitted edits** (`memro-cli` hooks): in a shared checkout, `git commit` commits the whole index and `git add -A` stages everything, so one agent could commit another agent's unfinished work under its own name. Now, if another live session edited a file and hasn't committed it, adding or committing that file is refused with who it belongs to and how to commit only your own files (`git commit -- <your files>`, `git reset -q -- <file>` to unstage theirs). Folders and patterns (`git add src/`, `git add *.js`) are resolved by git, and `git -C <dir>` is followed. Each session keeps a small list of its uncommitted edits in `~/.memro/hooks`; at the end of each turn it keeps only files still changed on disk (so a failed commit stays protected and a rejected edit drops out), and it's removed when the session ends. A window that's gone doesn't block anyone.
+- **Both editors of a file hear about each other** (`memro-cli` hooks, `server`): when an agent in another clone or worktree edits a file someone holds, it gets a merge-conflict warning as before, and the holder's next edit of that file now gets one too, naming who and where. Before, only the second editor knew. A granted claim lists other sessions' live intents on the file in `elsewhere`, next to other machines' presence.
+- **`memro send` wakes idle agents on your other machines through herdr** (`memro-cli`): an idle agent in a herdr pane on another computer is prompted through herdr's saved SSH machines (`herdr machine add`), found by its own session id. Memro opens no SSH connection itself; machines that are offline or not saved are skipped, and the message still waits in the agent's inbox.
+- **`memro release <file>`** (`memro-cli`): frees a file a closed or crashed window left held, instead of waiting for its claim to expire. `memro agents` points to it when a window without a status still holds files. It's for people; agents told a file is taken are still told to ask.
+- **A note when the checkout is behind** (`memro-cli` hooks): at the first prompt of a session, a checkout 10 or more commits behind its upstream (as of the last fetch) tells the agent to tell you before building on it, and not to pull without asking.
+- **`memro run --listen`: an idle agent acts on messages from any machine** (`memrod`, `memro-cli`): when its task is done the agent stays idle, and the next message sent to its session (`memro send` from another machine, another agent or the apps) starts its next turn. Messages from other agents are marked as not from you, and their permission prompts still come to you. Before, an idle window only read its inbox when someone typed a prompt in it, or through herdr on the same machine.
+- **`memro run` on Windows** (`memrod`, `memro-cli`): each release now carries `memrod-windows-amd64.exe` and `memrod-windows-arm64.exe`.
+- **`extension.SignInCodes`** (`server`): a distribution can give chosen accounts a fixed sign-in code instead of an emailed one (`app.WithSignInCodes`), e.g. a demo account for app store reviewers. Expiry, the attempt limit and single use still apply.
+
+### Fixed
+- **Pasted text no longer becomes rules** (`memro-cli` hooks): a long prompt (over 1,200 characters or 15 lines) is treated as pasted material, and no rules are saved from it. Pasting a GitHub thread once saved 17 of its sentences to `.memro/rules.md`. Add rules from long prompts with `memro rules` or by editing the file.
+- **A one-off "do not use any tools" is no longer saved as a repo rule** (`memro-cli` hooks): "don't use / import / install X" becomes a rule only when it names something specific (`moment`, lodash, `Intl`); "any tools", "anything", "the internet" and the like are instructions for that task. Words inside quotation marks and sentences that end in a question mark don't count either (quoting a bug report about rule capture once saved three of its sentences as rules), and "as a rule" counts only as "As a rule, …".
+- **Shell commands no longer claim pieces of code as files** (`memro-cli` hooks): a `>` inside quotes (`python -c 'a > b'`, `awk '$1 > 3'`, `--jq '{…}'`) isn't a write, `< file` and `2> file` don't make their words into files for `tee` and `rm`, and after `cd` relative paths land in that folder (or are skipped when the folder is a variable). Before, an agent could hold names like `memro/{` or `memro/2>`, and every such name fetched unrelated memories.
+- **No memories for files outside a repo** (`memro-cli` hooks): editing a scratch file no longer searches Memro for its temp path.
+- **Briefings flag only real file names** (`memro-cli` hooks): a held file counts as mentioned only when the prompt names it as a whole word and it looks like a file (`a.js`), so "f" or "=" in a prompt no longer warns about a clash. The note also says that a held file waits only in the same checkout; in another clone or worktree the edit goes ahead with a warning.
+- **Hooks run even when the tool can't see Node** (`memro-cli`): they called a bare `node`, so in a tool opened before Node was installed, or from the Dock with nvm, every hook failed and no file was claimed. `memro connect` now records where Node is, and `memro doctor` reports hooks that can't run and notes ones that still depend on the tool's PATH. Run `npx memro-cli connect` again to update existing hooks.
+- **An agent's task no longer shows as `<task-notification>`** (`memro-cli`): a prompt that is only a notice from the tool (a background task finishing) keeps the task the user typed.
+- **`memro connect` no longer dead-ends on a separate project memory** (`memro-cli`): choosing "Separate for this project" without a key in hand cancelled the whole setup. It now says where to create a key (app.memro.co → API keys), and pressing Enter uses shared memory instead.
+
+### Added
+- **Agents' questions reach you, and their activity if you choose** (`memrod`, `server`, ADR 0039): a `memro run` agent that ends its turn on a question waits for your reply from the app, `memro send` or the terminal. With "Share agent activity" turned on (off by default), the apps show its steps and messages; command output and file contents are never sent, activity is deleted after a day, and turning sharing off deletes it at once.
+- **`memro run claude|codex "<task>"`** (`memro-cli`, `memrod`, ADR 0039): starts your agent on a task in a new git worktree, and sends its permission prompts to your phone and desktop. Reply "yes", "no", or an instruction from the app, with `memro send`, or in the terminal. The runtime is `memrod`, a Go binary attached to each release; `memro-cli run` downloads the one for your machine and checks its checksum.
+- **Rules without backticks, and "don't use…" rules** (`memro-cli`): "Never use Intl in cart code" now warns on an edit that uses `Intl`, as the backticked form did; the term is the one word after "never use", "don't use", "avoid" or "stop using", and a phrase ("never use inline styles") still names nothing. "Don't use / import / install X" is saved as a rule; "do not commit" and other task instructions still aren't.
+- **`MEMRO_MCP_TOOLS` lists only the tools you name** (`memro-mcp`): every listed tool's definition is read again on each model call, about 5,200 tokens for all 26. With `MEMRO_MCP_TOOLS=recall,remember,update_memory` it is about 1,700, and in the GitHub history benchmark Memro then answered with 0.64× the tokens of `gh` at the same accuracy (28/30). Unset, every tool is listed as before.
 
 ## [v0.1.2] - 2026-11-21
 

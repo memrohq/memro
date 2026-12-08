@@ -1,0 +1,279 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Isolate HOME so tests never touch the real ~/.memro.
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
+process.env.HOME = HOME;
+process.env.USERPROFILE = HOME;
+const { adoptCloudClaims, createCoordinator, createSyncModeController, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+
+const call = (c, route, body = {}) => c.routes[route](body);
+
+test("overlaps and normalize match the server's rules", () => {
+  assert.ok(overlaps("repo/a", "repo/a/b.js"));
+  assert.ok(overlaps("repo/a/b.js", "repo/a"));
+  assert.ok(!overlaps("repo/a", "repo/ab"));
+  assert.ok(!overlaps("https://x.com/a", "https://x.com/a/b"));
+  assert.equal(normalize(" ./repo//a/./b.js "), "repo/a/b.js");
+  assert.equal(normalize("https://x.com//a"), "https://x.com//a");
+});
+
+test("one holder per file and per folder tree; your own claims extend", () => {
+  let t = 0;
+  const c = createCoordinator({ now: () => t });
+  assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s1" })[1].granted, true);
+  const [, denied] = call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s2", intent: "x" });
+  assert.equal(denied.granted, false);
+  assert.equal(denied.holder_session, "s1");
+  const [, folder] = call(c, "POST /coordination/claim", { resource: "repo", session_id: "s2" });
+  assert.equal(folder.granted, false);
+  assert.equal(folder.holder_resource, "repo/a.js");
+  assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s1" })[1].granted, true, "re-claim extends");
+  assert.equal(call(c, "POST /coordination/claim", { resource: "repo/b.js", session_id: "s2" })[1].granted, true, "a sibling is free");
+  t += 901_000; // past the default 15 minute hold
+  assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s2" })[1].granted, true, "expired leases free the file");
+});
+
+test("the local active list returns the same structured status object as the cloud", () => {
+  const c = createCoordinator();
+  const status = { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", changed_files: [{ path: "repo/a.js", lines: ["1-2"] }], conflicts: [] };
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s1", session_id: "codex:s1", intent: "working · repo — task", status });
+  const [, active] = call(c, "GET /coordination/active");
+  const claim = active.claims.find((item) => item.resource === "agents/codex:s1");
+  assert.deepEqual(claim.status, status);
+});
+
+test("finished agent cards survive local release, sync to cloud history, and expire after seven days", () => {
+  let now = Date.parse("2026-12-07T10:00:00Z");
+  const c = createCoordinator({ now: () => now });
+  const status = { v: 1, state: "finished", state_since: new Date(now).toISOString(), summary: "Done", conflicts: [], changed_files: [] };
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s1", session_id: "codex:s1", intent: "finished · repo — task", status });
+  call(c, "POST /coordination/release", { resource: "agents/codex:s1", session_id: "codex:s1" });
+  assert.equal(c.syncPayload("m1").payload.history[0].status.summary, "Done");
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].status.state, "finished");
+  const saved = c.snapshot();
+  now += 8 * 24 * 60 * 60 * 1000;
+  assert.equal(createCoordinator({ now: () => now, initial: saved }).snapshot().history.length, 0);
+});
+
+test("the local coordinator marks a dead working agent crashed and retains its card", () => {
+  let alive = true;
+  let now = Date.parse("2026-12-07T10:00:00Z");
+  const c = createCoordinator({ now: () => now, isProcessAlive: () => alive });
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s2", session_id: "codex:s2", process_pid: 321,
+    intent: "working · repo — task", status: { v: 1, state: "working", state_since: new Date(now).toISOString(), summary: "" } });
+  alive = false; now += 1000;
+  const agent = call(c, "GET /coordination/active")[1].claims.find((item) => item.resource === "agents/codex:s2");
+  assert.equal(agent.status.state, "crashed");
+  assert.match(agent.status.summary, /exited unexpectedly/);
+  assert.equal(c.syncPayload("m1").payload.history[0].status.state, "crashed");
+});
+
+test("release and handoff free the file, and the next claimer gets the note", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
+  assert.equal(call(c, "POST /coordination/release", { resource: "r/x.js", session_id: "s2" })[0], 404, "only the holder releases");
+  assert.equal(call(c, "POST /coordination/handoff", { resource: "r/x.js", session_id: "s1", summary: "s1 renamed total()" })[0], 200);
+  const [, next] = call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s2" });
+  assert.equal(next.granted, true);
+  assert.equal(next.handoff_summary, "s1 renamed total()");
+  assert.equal(next.handoff_from, "s1");
+});
+
+test("sync sends what this machine holds and takes back other machines' work", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "editing a.js [/w@mac]" });
+  call(c, "POST /coordination/events", { events: [{ session: "s2", outcome: "deny", resource: "r/a.js", holder: "s1" }] });
+  const { payload, done } = c.syncPayload("m1");
+  assert.equal(payload.machine_id, "m1");
+  assert.equal(payload.changed, true);
+  assert.deepEqual(payload.leases.map((l) => [l.resource, l.session, l.intent]), [["r/a.js", "s1", "editing a.js [/w@mac]"]]);
+  assert.equal(payload.events.length, 1);
+  done({
+    presence: [{ machine: "m2", resource: "r/b.js", session: "codex:9", intent: "refactor [/other@laptop]", since: "t", updated_at: "t" }],
+    intents: [{ resource: "inbox/s1", intent: "hi", session_id: "user" }],
+  });
+  assert.equal(c.isDirty(), false, "nothing new to send");
+  const [, active] = call(c, "GET /coordination/active");
+  assert.deepEqual(active.claims.map((x) => x.resource), ["r/a.js", "r/b.js"]);
+  assert.equal(active.intents[0].intent, "hi");
+  // Another machine's file is advisory: granted here, with who else has it.
+  const [, b] = call(c, "POST /coordination/claim", { resource: "r/b.js", session_id: "s1" });
+  assert.equal(b.granted, true);
+  assert.deepEqual(b.elsewhere, [{ holder_session: "codex:9", resource: "r/b.js", intent: "refactor [/other@laptop]", machine: "m2" }]);
+});
+
+test("with share_intents off, only the checkout tag leaves the machine", () => {
+  const c = createCoordinator({ shareIntents: false });
+  call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "fixing the secret launch bug [/w@mac]" });
+  assert.equal(c.syncPayload("m").payload.leases[0].intent, "[/w@mac]");
+});
+
+test("with share_intents off, synced agent status contains only lifecycle fields", () => {
+  const c = createCoordinator({ shareIntents: false });
+  call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
+    status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
+  const status = c.syncPayload("m").payload.leases[0].status;
+  assert.deepEqual(Object.keys(status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.equal(JSON.stringify(status).includes("private"), false);
+});
+
+test("adaptive sync follows same-repo peers, tolerates flaps, then returns to batch after five quiet minutes", () => {
+  let now = 10_000;
+  const mode = createSyncModeController({ now: () => now });
+  const own = [{ repo_id: "repo-A" }];
+  assert.equal(mode.mode(), "batch");
+  assert.equal(mode.observe([{ machine: "m2", repo_id: "repo-B" }], own, "m1"), "batch", "different repo does not accelerate");
+  assert.equal(mode.observe([{ machine: "m2", repo_id: "repo-A" }], own, "m1"), "fast");
+  now += 4 * 60_000;
+  assert.equal(mode.observe([], own, "m1"), "fast", "a peer flap does not drop fast mode early");
+  now += 61_000;
+  assert.equal(mode.mode(), "batch", "five minutes without a peer returns to batch");
+  assert.equal(mode.observe([{ machine: "m1", repo_id: "repo-A" }], own, "m1"), "batch", "self is ignored");
+});
+
+test("offline events remain queued and dirty until a successful sync acknowledges them", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/events", { events: [{ session: "s1", outcome: "warn", resource: "repo/a" }] });
+  const pending = c.syncPayload("m1");
+  assert.equal(pending.payload.events.length, 1);
+  assert.equal(c.isDirty(), true);
+  // No done() while offline means the durable queue still includes the event.
+  assert.equal(c.snapshot().events.length, 1);
+  pending.done({ presence: [], intents: [] });
+  assert.equal(c.snapshot().events.length, 0);
+});
+
+test("the server needs the local token, and syncs to the cloud", async () => {
+  const sent = [];
+  const fakeCloud = async (url, init) => {
+    sent.push({ url, body: JSON.parse(init.body), auth: init.headers.Authorization });
+    return { ok: true, json: async () => ({ presence: [], intents: [] }) };
+  };
+  const s = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: fakeCloud });
+  try {
+    assert.equal(readLocal().port, s.port);
+    assert.equal(readLocal().token, s.token);
+    const base = `http://127.0.0.1:${s.port}`;
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    const noToken = await fetch(`${base}/coordination/active`);
+    assert.equal(noToken.status, 401);
+    const res = await fetch(`${base}/coordination/claim`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ resource: "r/a.js", session_id: "s1" }),
+    });
+    assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
+    assert.equal((await res.json()).granted, true);
+    await s.tick(true);
+    for (let i = 0; i < 20 && !sent.some((entry) => entry.body.leases.some((lease) => lease.resource === "r/a.js")); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const last = sent.at(-1);
+    assert.equal(last.url, "https://api.test/coordination/sync");
+    assert.equal(last.auth, "Bearer memro_sk_test");
+    assert.deepEqual(last.body.leases.map((l) => l.resource), ["r/a.js"]);
+  } finally {
+    s.close();
+  }
+});
+
+test("offline sync backs off without dropping the queued local claims", async () => {
+  const attempts = [];
+  let online = false;
+  const s = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    attempts.push(payload);
+    return online ? { ok: true, json: async () => ({ presence: [], intents: [] }) } : { ok: false, status: 503 };
+  } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30)); // initial sync attempt
+    call(s.coordinator, "POST /coordination/claim", { resource: "repo/offline.js", repo_id: "repo-id", session_id: "s1" });
+    await s.tick(true);
+    const failureCount = attempts.length;
+    assert.ok(failureCount >= 1);
+    online = true;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await s.tick(true);
+    for (let i = 0; i < 20 && !attempts.some((payload) => payload.leases.some((lease) => lease.resource === "repo/offline.js")); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const reconnected = attempts.find((payload) => payload.leases.some((lease) => lease.resource === "repo/offline.js"));
+    assert.ok(reconnected, "the queued claim is sent after reconnect");
+    assert.equal(reconnected.reconnected, true, "the API can distinguish reconnect reconciliation from live overlap");
+  } finally {
+    s.close();
+  }
+});
+
+test("claims survive a restart of the coordinator", async () => {
+  const claim = (s, session) => fetch(`http://127.0.0.1:${s.port}/coordination/claim`, {
+    method: "POST", headers: { Authorization: `Bearer ${s.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ resource: "r/keep.js", session_id: session }),
+  }).then((r) => r.json());
+  const first = await serve({ port: 0, cloud: null });
+  assert.equal((await claim(first, "s1")).granted, true);
+  first.close(); // saves on close, as on SIGTERM
+  const synced = [];
+  const second = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
+    synced.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({ presence: [], intents: [] }) };
+  } });
+  try {
+    const r = await claim(second, "s2");
+    assert.equal(r.granted, false, "s1 still holds the file after the restart");
+    assert.equal(r.holder_session, "s1");
+    for (let i = 0; i < 20 && !synced.length; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(synced[0]?.reconnected, true, "a restart with restored claims is reported as a reconnect");
+  } finally {
+    second.close();
+    fs.rmSync(path.join(HOME, ".memro", "local-state.json"), { force: true });
+  }
+});
+
+test("on start, this machine's claims made through the cloud are taken over and released there", async () => {
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const released = [];
+  const cloud = async (url, init = {}) => {
+    if (url.endsWith("/coordination/active")) {
+      return { ok: true, json: async () => ({ claims: [
+        { resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
+        { resource: "r/theirs.js", session_id: "codex:bb", reason: "editing [/w@other-host]", expires_at: later },
+        { resource: "r/synced.js", session_id: "x", reason: "editing [/w@this-host]", expires_at: later, machine: "m9" },
+      ] }) };
+    }
+    released.push(JSON.parse(init.body).resource);
+    return { ok: true, json: async () => ({}) };
+  };
+  const c = createCoordinator();
+  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 1);
+  assert.deepEqual(released, ["r/mine.js"]);
+  const [, other] = c.routes["POST /coordination/claim"]({ resource: "r/mine.js", session_id: "codex:zz" });
+  assert.equal(other.granted, false, "the adopted claim now blocks locally");
+  // A claim already held locally isn't overwritten by a cloud copy.
+  assert.equal(c.adopt({ resource: "r/mine.js", session: "claude-code:other", expires: Date.now() + 60_000 }), false);
+});
+
+// Windows needs admin rights for symlinks, and its paths don't go through /tmp-style links.
+test("the coordinator starts when run through a symlinked path", { skip: process.platform === "win32" }, async () => {
+  const link = path.join(HOME, "linked-local.mjs");
+  fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
+  const port = 47000 + Math.floor(Math.random() * 900);
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
+  try {
+    let ok = false;
+    for (let i = 0; i < 40 && !ok; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      ok = (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok === true;
+    }
+    assert.ok(ok, "listening, not exited at once");
+  } finally {
+    child.kill();
+    fs.rmSync(link, { force: true });
+  }
+});

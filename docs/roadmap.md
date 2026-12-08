@@ -151,7 +151,7 @@ days (`searchableFilter`, `engine.go`; carried over in the Go rewrite
 `87817ca` with no recorded reason), and ordinary search has no recency
 weight (`TemporalWeight` 0; only `/search/temporal` defaults to 0.3). Ship
 together:
-- drop the hard 90-day exclusion;
+- drop the hard 90-day exclusion (done: search covers memories of any age);
 - a configurable default recency weight, chosen by benchmarking several
   values, with relevance still the main signal;
 - eligibility and recency use `document_date`, falling back to `created_at`,

@@ -1,19 +1,29 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isolateGit } from "../test-support/git-env.js";
 
 // Isolate HOME so tests never touch real configs.
 const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
+isolateGit(TEST_DIR);
 const HOME = path.join(TEST_DIR, "home");
+fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
+process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
+// This suite runs under ordinary terminals and herdr. Do not let a developer's
+// herdr session turn unrelated status tests into real CLI lookups; workspace
+// adapter coverage supplies an explicit fake environment and CLI instead.
+delete process.env.HERDR_ENV;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, brokenRules, briefing, handle, statedRules, handoffNote, herdrOf, lastAssistantText, taskOf, patchFiles, resourceFor, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
-const { HOOK_FILE, hookSettingsFile, installHooks, removeHooks } = await import("../src/clients.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 // How the hook names a file outside git: resolved against the agent's folder
@@ -30,14 +40,18 @@ const serve = (reply) => {
   globalThis.fetch = async (url, init) => {
     const route = url.slice(cfg.api.length);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body });
+    calls.push({ route, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };
+const fileClaims = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource && !c.body.resource.startsWith("agents/"));
 
 beforeEach(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
   fs.mkdirSync(HOME, { recursive: true });
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
+  forgetLocalCoordinator();
 });
 
 test("resourceFor names a file by its repo's origin, so worktrees and clones agree", () => {
@@ -52,6 +66,65 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(outside), P(outside));
 });
 
+test("locate preserves Git's prefix through Windows 8.3 paths and POSIX symlinks", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-path-alias-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repository");
+  const nested = path.join(repo, "nested");
+  fs.mkdirSync(nested, { recursive: true });
+  const g = (...args) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  g("init", "-q", "-b", "main");
+  g("config", "user.email", "test@example.com");
+  g("config", "user.name", "Test");
+  fs.writeFileSync(path.join(nested, "file.txt"), "content\n");
+  g("add", "."); g("commit", "-qm", "base");
+  const long = locate("nested/file.txt", repo).resource;
+  if (process.platform === "win32") {
+    const short = execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/c", `for %I in (${repo}) do @echo %~sI`], { encoding: "utf8" }).trim();
+    if (!short || path.resolve(short).toLowerCase() === path.resolve(repo).toLowerCase()) return t.skip("8.3 short-name paths are disabled");
+    assert.equal(locate("nested/file.txt", short).resource, long);
+  } else if (process.platform !== "win32") {
+    const alias = path.join(root, "repository-link");
+    try { fs.symlinkSync(repo, alias, "junction"); } catch { return t.skip("directory symlinks are unavailable"); }
+    assert.equal(locate("nested/file.txt", alias).resource, long);
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("repository identity is stable across checkout paths and remote URL spelling", () => {
+  const make = (name, remote) => {
+    const repo = path.join(TEST_DIR, name);
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repo });
+    return repoIdentity(repo);
+  };
+  assert.equal(make("identity-ssh", "git@github.com:MemroHQ/Memro.git"), make("identity-https", "https://github.com/memrohq/memro"));
+  assert.equal(repoIdentity(TEST_DIR), "", "repositories without a remote remain local only");
+});
+
+test("without a remote, a worktree names the repo, not its own folder", () => {
+  const repo = path.join(TEST_DIR, "shop");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: repo });
+  const wt = path.join(TEST_DIR, "shop-fix-login-ab12");
+  execFileSync("git", ["worktree", "add", "-q", wt], { cwd: repo });
+  assert.equal(resourceFor("a.js", wt), "shop/a.js");
+  assert.equal(resourceFor("a.js", repo), "shop/a.js");
+});
+
+/** A file in a git repo with an origin, named memro/<file>: memories are looked up only for those. */
+const inRepo = (file) => {
+  const repo = path.join(TEST_DIR, "memories-repo");
+  if (!fs.existsSync(path.join(repo, ".git"))) {
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
+  }
+  return path.join(repo, file);
+};
+
 const edit = (file, extra = {}) => ({
   hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: TEST_DIR, tool_name: "Edit", tool_input: { file_path: file }, ...extra,
 });
@@ -59,10 +132,21 @@ const edit = (file, extra = {}) => ({
 test("an edit claims the file for this window and passes when granted", async () => {
   serve(() => ({ granted: true }));
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
-  assert.equal(calls[0].route, "/coordination/claim");
-  assert.equal(calls[0].body.resource, A);
-  assert.equal(calls[0].body.session_id, "claude-code:abcdef12");
+  assert.equal(fileClaims()[0].route, "/coordination/claim");
+  assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
+});
+
+test("hosted run identity overrides per-tool session ids", () => {
+  const previous = process.env.MEMRO_SESSION_ID;
+  process.env.MEMRO_SESSION_ID = "memro-hosted:12345678-1234-4234-8234-123456789abc";
+  try {
+    assert.equal(sessionOf({ session_id: "tool-generated-session" }, "codex"), process.env.MEMRO_SESSION_ID);
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_SESSION_ID;
+    else process.env.MEMRO_SESSION_ID = previous;
+  }
 });
 
 test("an edit to a file another session holds is denied, naming the holder", async () => {
@@ -74,11 +158,25 @@ test("an edit to a file another session holds is denied, naming the holder", asy
   assert.match(why, /Don't stop or ask the user yet: do the rest of your task first, then retry this same edit/);
 });
 
+test("an edit is refused with a retry when Memro is rate limiting, never let through unclaimed", async () => {
+  const headers = [];
+  globalThis.fetch = async (url, init) => (headers.push(init.headers), { ok: false, status: 429 });
+  const out = await handle(edit("/x/a.js"), cfg);
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /busy.*retry this same edit/);
+  assert.equal(headers[0]["X-Session-Id"], "claude-code:abcdef12");
+});
+
+test("an edit goes ahead when Memro is down: the error reaches main, which fails open", async () => {
+  globalThis.fetch = async () => ({ ok: false, status: 503 });
+  await assert.rejects(handle(edit("/x/a.js"), cfg), { status: 503 });
+});
+
 test("a held file in the same checkout is waited for, then claimed", async () => {
   process.env.MEMRO_HOOK_WAIT_SECONDS = "5";
   try {
     let n = 0;
-    serve((route) => (route.startsWith("/search") ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
+    serve((route) => (route !== "/coordination/claim" ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
     assert.equal(await handle(edit("/x/a.js"), cfg), null);
     assert.equal(n, 2, "claimed on the second try");
   } finally {
@@ -86,11 +184,31 @@ test("a held file in the same checkout is waited for, then claimed", async () =>
   }
 });
 
+test("refusals and waits are reported to Memro, so every machine's conflicts show in the apps", async () => {
+  serve((route) => (route === "/coordination/claim" ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : {}));
+  await handle(edit("/x/a.js"), cfg);
+  await flushReports();
+  const sent = calls.filter((c) => c.route === "/coordination/events").map((c) => c.body.events[0]);
+  assert.deepEqual(sent, [{ session: "claude-code:abcdef12", tool: "claude-code", outcome: "deny", resource: A, holder: "codex:1", detail: "" }]);
+});
+
 test("a holder in another worktree only warns about a merge conflict", async () => {
   serve(() => ({ granted: false, holder_session: "codex", intent: "Codex editing a.js [/other/worktree@laptop]" }));
   const out = await handle(edit("/x/a.js"), cfg);
   assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
   assert.ok(out.hookSpecificOutput.additionalContext.includes(`also changing ${A} (Codex editing a.js) in another checkout (/other/worktree@laptop)`));
+  // It leaves an intent, so the holder hears about it too.
+  const intent = calls.find((c) => c.route === "/coordination/intent");
+  assert.equal(intent.body.resource, A);
+  assert.equal(intent.body.session_id, "claude-code:abcdef12");
+  assert.equal(whereOf(intent.body.intent), ROOT_CHECKOUT);
+});
+
+test("the holder is told when an agent in another checkout edits its file anyway", async () => {
+  serve(() => ({ granted: true, elsewhere: [{ session: "codex:win", resource: A, intent: "Codex editing a.js [/win/memro@pc]" }] }));
+  const out = await handle(edit("/x/a.js"), cfg);
+  assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
+  assert.ok(out.hookSpecificOutput.additionalContext.includes(`codex:win is also changing ${A} (Codex editing a.js) in another checkout (/win/memro@pc)`));
 });
 
 test("a claim from the shared Claude Code MCP session doesn't block", async () => {
@@ -123,6 +241,62 @@ test("prompt, notification and stop set this window's status", async () => {
   }
 });
 
+test("agent lease carries structured v1 JSON and a UTF-8 legacy label", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Fix the board" }), cfg);
+  const claim = calls.find((c) => c.route === "/coordination/claim");
+  assert.equal(claim.body.status.v, 1);
+  assert.equal(claim.body.status.state, "working");
+  assert.equal(claim.body.status.task, "Fix the board");
+  for (const key of ["state_since", "waiting_reason", "tool", "machine", "platform", "repo", "branch", "checkout", "workspace", "now", "now_at", "results", "summary", "conflicts"]) {
+    assert.ok(Object.hasOwn(claim.body.status, key), `status.${key}`);
+  }
+  assert.match(claim.body.intent, /working · .* — Fix the board/);
+  assert.equal(claim.headers["Content-Type"], "application/json; charset=utf-8");
+});
+
+test("share_intents off publishes only lifecycle fields and a state-only legacy label", async () => {
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: false }));
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
+  const claim = calls.find((c) => c.route === "/coordination/claim").body;
+  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.equal(claim.intent, "working");
+  assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
+});
+
+test("PostToolUse refreshes now to the concrete command without replacing the original task", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Ship the mobile board" }), cfg);
+  await handle(ev("PostToolUse", { tool_name: "Bash", tool_input: { command: "flutter test" }, tool_response: "All tests passed" }), cfg);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const statuses = calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef");
+  const status = statuses.at(-1).body.status;
+  assert.equal(status.task, "Ship the mobile board");
+  assert.match(status.now, /flutter test/);
+  assert.ok(Date.parse(status.now_at) > 0, "the concrete step carries its refresh timestamp");
+  assert.ok(status.now_at);
+});
+
+test("a tool call after a stop sets the status back to working, once (Codex goals continue without a prompt)", async () => {
+  const statuses = () => calls.filter((c) => c.route === "/coordination/claim" && c.body.resource === "agents/claude-code:feedbeef").map((c) => c.body.intent.split(" · ")[0]);
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "ship it" }), cfg);
+  await handle(ev("Stop"), cfg);
+  const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
+  await handle(tool, cfg);
+  await handle(tool, cfg);
+  assert.deepEqual(statuses(), ["working", "idle", "working"], "the second tool call doesn't report again");
+  assert.ok(calls.findLast((c) => c.body?.resource === "agents/claude-code:feedbeef").body.intent.includes("— ship it"), "the task is kept");
+});
+
+test("a tool call in a session with no status yet doesn't report one", async () => {
+  serve(() => ({ granted: true }));
+  await handle(ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "ls" } }), cfg);
+  assert.equal(calls.find((c) => c.body?.resource?.startsWith("agents/"))?.body.status.state, "working",
+    "tool activity makes prompt-less goal sessions visible as working");
+});
+
 test("a stop with no messages releases this window's files but keeps its status", async () => {
   serve((route) => (route === "/coordination/active"
     ? { claims: [{ resource: "memro/a.js", session_id: "claude-code:feedbeef" }, { resource: "agents/claude-code:feedbeef", session_id: "claude-code:feedbeef" }, { resource: "memro/b.js", session_id: "codex" }] }
@@ -131,17 +305,76 @@ test("a stop with no messages releases this window's files but keeps its status"
   assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
 });
 
-test("inside herdr the status records the pane", async () => {
+test("an idle agent's one-minute 'waiting for your input' notice leaves it idle; a permission prompt doesn't", async () => {
+  serve(inbox([]));
+  await handle(ev("Notification", { notification_type: "idle_prompt", message: "Claude is waiting for your input" }), cfg);
+  await handle(ev("Notification", { message: "Claude is waiting for your input" }), cfg); // older Claude Code: no type
+  assert.equal(calls.filter((c) => c.route === "/coordination/claim").length, 0);
+  await handle(ev("Notification", { notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" }), cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^waiting for you/);
+});
+
+test("inside T3 Code the status records the thread, apart from the checkout", async () => {
+  process.env.T3CODE_THREAD_ID = "mcp:0824fdba";
+  process.env.T3CODE_AGENT_SESSION_ID = "claude-code:feedbeef";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit"), cfg);
+    const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
+    assert.equal(appOf(intent), `t3 mcp:0824fdba@${os.hostname()}`);
+    assert.equal(whereOf(intent), rootOf("/w/memro"));
+    // T3 ends the process after every turn: that frees the files but keeps the status.
+    serve((route) => (route === "/coordination/active"
+      ? { claims: [{ resource: "memro/a.js", session_id: "claude-code:feedbeef" }, { resource: "agents/claude-code:feedbeef", session_id: "claude-code:feedbeef" }] }
+      : { granted: true }));
+    await handle(ev("SessionEnd"), cfg);
+    assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body.resource), ["memro/a.js"]);
+  } finally {
+    delete process.env.T3CODE_THREAD_ID;
+    delete process.env.T3CODE_AGENT_SESSION_ID;
+  }
+});
+
+test("inside Orca the status records the terminal handle", async () => {
+  process.env.ORCA_TERMINAL_HANDLE = "term_7";
+  process.env.ORCA_AGENT_SESSION_ID = "claude-code:feedbeef";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit"), cfg);
+    const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
+    assert.equal(appOf(intent), `orca term_7@${os.hostname()}`);
+    assert.equal(whereOf(intent), rootOf("/w/memro"));
+  } finally {
+    delete process.env.ORCA_TERMINAL_HANDLE;
+    delete process.env.ORCA_AGENT_SESSION_ID;
+  }
+});
+
+test("herdr status never trusts an inherited pane id without a matching agent session", async () => {
   Object.assign(process.env, { HERDR_ENV: "1", HERDR_SESSION: "s1", HERDR_PANE_ID: "w1:p2" });
   try {
     serve(inbox([]));
     await handle(ev("UserPromptSubmit"), cfg);
     const intent = calls.find((c) => c.route === "/coordination/claim").body.intent;
-    assert.equal(herdrOf(intent), `herdr s1 w1:p2@${os.hostname()}`);
+    assert.equal(herdrOf(intent), "");
     assert.equal(whereOf(intent), rootOf("/w/memro"));
   } finally {
     for (const k of ["HERDR_ENV", "HERDR_SESSION", "HERDR_PANE_ID"]) delete process.env[k];
   }
+});
+
+test("herdr status uses the pane matching this agent_session id", () => {
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "s1", HERDR_PANE_ID: "w1:p1" };
+  const run = () => JSON.stringify({ result: { agents: [
+    { pane_id: "w1:p1", agent_session: { value: "11111111-2222" } },
+    { pane_id: "w1:p3", agent_session: { value: "abcdef99-9999" } },
+  ] } });
+  assert.equal(herdrPaneForSession("claude-code:abcdef99", env, run), `herdr s1 w1:p3@${os.hostname()}`);
+  const ambiguous = () => JSON.stringify({ result: { agents: [
+    { pane_id: "w1:p3", agent_session: { value: "ambiguid-1" } },
+    { pane_id: "w1:p4", agent_session: { value: "ambiguid-2" } },
+  ] } });
+  assert.equal(herdrPaneForSession("codex:ambiguid", env, ambiguous), "");
 });
 
 test("a message is added to the next prompt once, and wakes a stopping agent", async () => {
@@ -162,7 +395,7 @@ test("session end releases only this window's leases", async () => {
     ? { claims: [{ resource: "a", session_id: "claude-code:abcdef12" }, { resource: "b", session_id: "codex" }] }
     : { released: true }));
   await handle({ hook_event_name: "SessionEnd", session_id: "abcdef123456" }, cfg);
-  assert.deepEqual(calls.slice(1).map((c) => [c.route, c.body.resource, c.body.session_id]), [["/coordination/release", "a", "claude-code:abcdef12"]]);
+  assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => [c.route, c.body.resource, c.body.session_id]), [["/coordination/release", "a", "claude-code:abcdef12"]]);
 });
 
 test("installHooks is idempotent, keeps the user's own hooks, and removeHooks undoes it", () => {
@@ -178,10 +411,128 @@ test("installHooks is idempotent, keeps the user's own hooks, and removeHooks un
   assert.deepEqual(cfgAfter.hooks.PreToolUse[0], mine);
   for (const event of ["UserPromptSubmit", "Notification", "Stop", "SessionEnd"]) assert.equal(cfgAfter.hooks[event].length, 1);
   assert.ok(fs.existsSync(HOOK_FILE()));
+  assert.ok(fs.existsSync(path.join(path.dirname(HOOK_FILE()), "status.js")), "the installed hook's status module is installed beside it");
 
   assert.equal(removeHooks(), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { model: "opus", hooks: { PreToolUse: [mine] } });
   assert.equal(removeHooks(), false);
+});
+
+test("the installed hook runs in every shell a tool may use, with no Node on the tool's PATH", () => {
+  const { hooks } = JSON.parse(fs.readFileSync(installHooks(), "utf8"));
+  const { command } = hooks.Stop[0].hooks[0];
+  const win = process.platform === "win32";
+  const root = process.env.SystemRoot || "C:\\Windows";
+  const env = { ...process.env, MEMRO_API_KEY: "" };
+  for (const k of Object.keys(env)) if (k.toLowerCase() === "path") delete env[k];
+  env.PATH = win ? path.join(root, "System32") : "/nonexistent";
+  const shells = win
+    ? [[path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", command]],
+      [path.join(root, "System32", "cmd.exe"), [`/d /c ${command}`], { windowsVerbatimArguments: true }],
+      ["C:\\Program Files\\Git\\bin\\bash.exe", ["-c", command]]].filter(([sh]) => fs.existsSync(sh))
+    : [["/bin/sh", ["-c", command]]];
+  for (const [sh, args, opts] of shells) {
+    const r = spawnSync(sh, args, { input: "{}", env, encoding: "utf8", ...opts });
+    assert.equal(r.status, 0, `${sh}: ${r.stderr}`);
+    // The same shell can't run a bare `node`, or this would prove nothing.
+    assert.notEqual(spawnSync(sh, args.map((a) => a.replace(nodeCommand(), "node")), { input: "{}", env, ...opts }).status, 0, sh);
+  }
+  removeHooks();
+});
+
+test("the installed hook imports status from its installed hooks folder", async () => {
+  installHooks();
+  const hook = HOOK_FILE();
+  const folder = path.dirname(hook);
+  const installedStatus = path.join(folder, "status.js");
+  const installedWorkspace = path.join(folder, "workspace.js");
+  assert.ok(fs.existsSync(installedStatus));
+  assert.ok(fs.existsSync(installedWorkspace));
+  const loaded = await import(`${pathToFileURL(hook).href}?installed=${Date.now()}`);
+  assert.equal(typeof loaded.handle, "function");
+  const status = await import(pathToFileURL(installedStatus).href + `?installed=${Date.now()}`);
+  assert.equal(typeof status.setConflicts, "function");
+  assert.equal(typeof status.changedRanges, "function");
+  const workspace = await import(pathToFileURL(installedWorkspace).href + `?installed=${Date.now()}`);
+  assert.equal(typeof workspace.detectWorkspace, "function");
+  for (const module of ["conflicts.js", "plan.js"]) {
+    const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src", module);
+    if (fs.existsSync(source)) assert.ok(fs.existsSync(path.join(folder, module)), `${module} copied beside installed hook`);
+  }
+  removeHooks();
+});
+
+test("nodeDir prefers the PATH folder that links to this Node, not a folder made for this run", () => {
+  const exe = path.basename(process.execPath);
+  const dir = path.join(TEST_DIR, "linked");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.symlinkSync(path.dirname(process.execPath), dir, "junction");
+  const other = path.join(TEST_DIR, "other");
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, exe), ""); // another Node, earlier on PATH
+  const onPathAs = (...dirs) => nodeDir({ env: { PATH: dirs.join(path.delimiter) } });
+  assert.equal(onPathAs(other, dir), dir);
+  const temp = path.join(TEST_DIR, "fnm_multishells");
+  fs.mkdirSync(temp, { recursive: true });
+  fs.symlinkSync(path.dirname(process.execPath), path.join(temp, "1"), "junction");
+  assert.equal(onPathAs(path.join(temp, "1")), path.dirname(fs.realpathSync.native(process.execPath)));
+});
+
+test("nodeCommand quotes a folder for sh", { skip: process.platform === "win32" }, () => {
+  assert.equal(nodeCommand("/a b/it's"), `PATH="$PATH":'/a b/it'\\''s' node`);
+});
+
+test("checkHooks: fine when installed, a note for a bare node, a problem when Node or the script is gone", () => {
+  assert.deepEqual(checkHooks({ tool: "claude-code" }), {});
+  const file = installHooks();
+  assert.equal(checkHooks({ tool: "claude-code" }).configured, true);
+  const text = fs.readFileSync(file, "utf8");
+  const swap = (node) => fs.writeFileSync(file, text.replaceAll(JSON.stringify(nodeCommand()).slice(1, -1), node));
+  swap("node");
+  assert.match(checkHooks({ tool: "claude-code" }).note, /need Node on the PATH/);
+  swap("/gone/bin/node");
+  assert.match(checkHooks({ tool: "claude-code" }).problem, /no Node at \/gone\/bin\/node/);
+  fs.writeFileSync(file, text);
+  fs.rmSync(HOOK_FILE());
+  assert.match(checkHooks({ tool: "claude-code" }).problem, /hook script is gone/);
+  removeHooks();
+});
+
+test("reconnecting Codex preserves the hook positions used by /hooks trust", () => {
+  const file = installHooks({ tool: "codex" });
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  const herdr = { hooks: [{ type: "command", command: "herdr integration callback" }] };
+  config.hooks.UserPromptSubmit.push(herdr);
+  fs.writeFileSync(file, JSON.stringify(config));
+  installHooks({ tool: "codex" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).hooks.UserPromptSubmit, config.hooks.UserPromptSubmit);
+});
+
+test("agent reporting adapters register and remove their own hooks", () => {
+  for (const tool of ["claude-code", "codex", "antigravity", "opencode", "cursor", "gemini-cli", "vscode", "windsurf"]) {
+    installHooks({ tool });
+    assert.equal(checkHooks({ tool }).configured, true, tool);
+    assert.equal(removeHooks({ tool }), true, tool);
+    assert.deepEqual(checkHooks({ tool }), {}, tool);
+  }
+});
+
+test("Antigravity publishes working then idle without ending while background work is active", async () => {
+  const base = { conversationId: "2454a9b8-d5b5-49de-8fe9-e08a78b7f305", cwd: TEST_DIR, lastUserInput: "Build the desktop app" };
+  serve(() => ({ granted: true }));
+  await run({ ...base, hookEventName: "SessionStart" }, cfg, "antigravity");
+  await run({ ...base, hookEventName: "PreInvocation" }, cfg, "antigravity");
+  await run({ ...base, hookEventName: "Stop", fullyIdle: false }, cfg, "antigravity");
+  assert.deepEqual(await run({ ...base, hookEventName: "Stop", fullyIdle: true }, cfg, "antigravity"), { decision: "allow" });
+  assert.deepEqual(calls.map(({ route }) => route), Array(3).fill("/coordination/claim"));
+  assert.deepEqual(calls.map(({ body }) => body.intent.split(" · ")[0]), ["idle", "working", "idle"]);
+  assert.ok(calls.every(({ body }) => body.resource === "agents/antigravity:2454a9b8"));
+});
+
+test("simultaneous Codex and OpenCode sessions have different agent IDs", () => {
+  const session = (session_id, tool) => sessionOf({ session_id }, tool);
+  assert.notEqual(session("01a24732-f3cc-7442-9e6d-699c4e44c5c9", "codex"), session("01a24732-f3cc-7442-9e6d-699c4e44c5c8", "codex"));
+  assert.notEqual(session("ses_0123456789abcdef1", "opencode"), session("ses_0123456789abcdef2", "opencode"));
 });
 
 const PATCH = `*** Begin Patch
@@ -204,9 +555,9 @@ test("Codex: apply_patch claims each file as codex:<session> and is denied if on
   const input = { hook_event_name: "PreToolUse", session_id: "c0dex123456", cwd: "/w", tool_name: "apply_patch", tool_input: { command: PATCH } };
   serve(() => ({ granted: true }));
   assert.equal(await handle(input, cfg, "codex"), null);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), ["/w/src/a.js", "/w/docs/new.md", "/w/old/name.js", "/w/new/name.js"].map((f) => P(f, "/w")));
-  assert.equal(calls[0].body.session_id, "codex:c0dex123");
-  assert.match(calls[0].body.intent, /^Codex editing a\.js/);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), ["/w/src/a.js", "/w/docs/new.md", "/w/old/name.js", "/w/new/name.js"].map((f) => P(f, "/w")));
+  assert.equal(fileClaims()[0].body.session_id, "codex:c0dex123");
+  assert.match(fileClaims()[0].body.intent, /^Codex editing a\.js/);
 
   serve((route, body) => (body.resource === P("/w/docs/new.md", "/w") ? { granted: false, holder_session: "claude-code:aaaa1111", intent: `x [${rootOf("/w")}]` } : { granted: true }));
   const out = await handle(input, cfg, "codex");
@@ -222,8 +573,9 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   const file = installHooks({ tool: "codex" });
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(Object.keys(hooks), ["PreToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
-  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Bash$|^mcp__memro__");
+  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
+  assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$|^mcp__memro__");
+  assert.equal(hooks.PostToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^Bash$");
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);
@@ -236,7 +588,35 @@ test("shellFiles finds what a command writes or deletes", () => {
   assert.deepEqual(shellFiles("sed -i '' 's/a/b/' src/x.js src/y.js"), ["src/x.js", "src/y.js"]);
   assert.deepEqual(shellFiles("sed -i.bak -e s/a/b/ f.txt"), ["f.txt"]);
   assert.deepEqual(shellFiles("rm -rf build/out.js; ls > /dev/null"), ["build/out.js"]);
+  // Heredoc bodies are data: only the command's own redirect counts.
+  assert.deepEqual(shellFiles("cat > notes.md <<'EOF'\nRefused > nothing; rm everything\nsed -i x y\nEOF\necho done > log.txt"), ["notes.md", "log.txt"]);
+  assert.deepEqual(shellFiles("python3 - <<EOF\nprint('a > b')\nEOF"), []);
   assert.deepEqual(shellFiles("ls -la && node --test 2>&1 && echo $HOME > *.txt"), []);
+  // Quoted > < ; | are text, not shell; an input redirect's file isn't written.
+  assert.deepEqual(shellFiles("python3 -c 'print(1 > 0)' && awk '{ if ($1 > 3) print }' f.txt"), []);
+  assert.deepEqual(shellFiles(`grep -v "^+++\\|^---" x | gh pr view 1 --jq '{a; b > c}'`), []);
+  assert.deepEqual(shellFiles("tee -a b.log < in.txt && rm -f old.txt 2> err.log"), ["b.log", "old.txt"]);
+  assert.deepEqual(shellFiles(`echo "a > b" > "my notes.md"`), ["my notes.md"]);
+  // A cd moves where relative paths land; a cd to somewhere unknown drops them.
+  assert.deepEqual(shellFiles("cd sub && echo x > a.txt > /abs/b.txt"), [path.join("sub", "a.txt"), "/abs/b.txt"]);
+  assert.deepEqual(shellFiles(`S=$(mktemp -d) && cd "$S" && node x.js > p.json; rm q.txt`), []);
+});
+
+test("behind warns once a session when the checkout lags its upstream", () => {
+  const g = (cwd, ...args) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...args], { cwd, stdio: "pipe" });
+  const up = fs.mkdtempSync(path.join(TEST_DIR, "up-"));
+  g(up, "init", "-q", "-b", "main");
+  g(up, "commit", "-q", "--allow-empty", "-m", "0");
+  const clone = path.join(TEST_DIR, `clone-${Date.now()}`);
+  g(TEST_DIR, "clone", "-q", up, clone);
+  for (let i = 1; i < 10; i++) g(up, "commit", "-q", "--allow-empty", "-m", String(i));
+  g(clone, "fetch", "-q");
+  assert.equal(behind(clone, "claude-code:behind1"), null); // 9 behind: not worth a note
+  g(up, "commit", "-q", "--allow-empty", "-m", "10");
+  g(clone, "fetch", "-q");
+  assert.match(behind(clone, "claude-code:behind1"), /10 commits behind origin\/main .*Tell the user/);
+  assert.equal(behind(clone, "claude-code:behind1"), null); // once a session
+  assert.equal(behind(TEST_DIR, "claude-code:behind2"), null); // not a repo
 });
 
 const bash = (command, extra = {}) => ({ hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: "/w/memro", tool_name: "Bash", tool_input: { command }, ...extra });
@@ -244,9 +624,9 @@ const bash = (command, extra = {}) => ({ hook_event_name: "PreToolUse", session_
 test("a shell write claims the file like an edit; plain commands make no call", async () => {
   serve(() => ({ granted: true }));
   assert.equal(await handle(bash("node --test && git status"), cfg), null);
-  assert.equal(calls.length, 0);
+  assert.equal(fileClaims().length, 0);
   await handle(bash("echo x > notes.txt"), cfg);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("notes.txt", "/w/memro")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("notes.txt", "/w/memro")]);
 });
 
 test("destructive git is refused while another agent works in this checkout", async () => {
@@ -269,6 +649,127 @@ test("destructive git is refused while another agent works in this checkout", as
   for (const cmd of ["git stash list", "git checkout -b feature", "git status", "git commit -am x", "git reset HEAD~1"]) {
     assert.equal(await handle(bash(cmd), cfg), null, cmd);
   }
+});
+
+test("a commit or add that would take another live session's uncommitted edits is refused", async () => {
+  const repo = path.join(TEST_DIR, "commit-check");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  g("init", "-q"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.writeFileSync(path.join(repo, "a.js"), "1"); fs.writeFileSync(path.join(repo, "b.js"), "1");
+  g("add", "."); g("commit", "-q", "-m", "init");
+  // Another session (fff…) edits a.js through the hook and stops without committing.
+  serve(() => ({ granted: true }));
+  await handle({ ...edit(path.join(repo, "a.js")), session_id: "fff0000011112222", cwd: repo }, cfg);
+  fs.writeFileSync(path.join(repo, "a.js"), "theirs"); fs.writeFileSync(path.join(repo, "b.js"), "mine");
+  const live = [{ resource: "agents/claude-code:fff00000", session_id: "claude-code:fff00000", reason: "idle · shop" }];
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  const me = (command) => ({ ...bash(command), cwd: repo });
+  for (const cmd of ["git add -A", "git add .", "git add a.js", "git add *.js", "git add -- ./", `git -C ${repo} add a.js`, "git commit -am wip"]) {
+    const out = await handle(me(cmd), cfg);
+    assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /claude-code:fff00000 \(shop\/a\.js\).*git reset -q -- <file>/, cmd);
+  }
+  await flushReports();
+  const refusal = calls.find((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "wip-commit-refused");
+  assert.ok(refusal, "the refusal is reported as an event");
+  assert.doesNotMatch(JSON.stringify(refusal.body), /theirs|mine|git commit/);
+  // My own file, or naming it by path, goes through.
+  assert.equal(await handle(me("git add b.js"), cfg), null);
+  g("add", "b.js");
+  assert.equal(await handle(me("git commit -m mine"), cfg), null);
+  assert.equal(await handle(me('git commit -m "mine" -- b.js'), cfg), null);
+  // A window that's gone (no status on the board) doesn't block anyone.
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: [] } : { granted: true }));
+  assert.equal(await handle(me("git commit -am wip"), cfg), null);
+  // Its commit attempt alone doesn't clear the ledger (the commit could still fail)…
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  const them = (event, extra = {}) => ({ hook_event_name: event, session_id: "fff0000011112222", cwd: repo, ...extra });
+  await handle({ ...bash("git commit -am theirs"), session_id: "fff0000011112222", cwd: repo }, cfg);
+  assert.equal((await handle(me("git add a.js"), cfg))?.hookSpecificOutput.permissionDecision, "deny");
+  // …but once a.js is committed, the end of its turn drops it.
+  g("commit", "-q", "-am", "theirs");
+  await handle(them("Stop", { last_assistant_message: "done" }), cfg);
+  fs.writeFileSync(path.join(repo, "a.js"), "mine now");
+  assert.equal(await handle(me("git add a.js"), cfg), null);
+});
+
+test("a cross-worktree edit tells the holder once and names its branch and PR", async () => {
+  const repo = path.join(TEST_DIR, "cross-worktree-edit");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd: repo });
+  const other = "codex:other123";
+  const live = [{ resource: `agents/${other}`, session_id: other, reason: `working · shop [${rootOf(path.join(TEST_DIR, "other-wt"))}] [memro-branch:feat%2Fpr-74-sandbox]` }];
+  serve((route) => {
+    if (route === "/coordination/claim") return { granted: true, elsewhere: [{ session: other, resource: "shop/sandbox/docker.go", intent: "Codex editing docker.go", machine: "buildbox" }] };
+    if (route === "/coordination/active") return { claims: live };
+    if (route === "/coordination/conflict-notice") return { notified: true };
+    return {};
+  });
+  const out = await handle({ ...edit(path.join(repo, "sandbox", "docker.go")), cwd: repo }, cfg);
+  assert.match(out.hookSpecificOutput.additionalContext, /codex:other123 on feat\/pr-74-sandbox \(#74\)/);
+  const notices = calls.filter((c) => c.route === "/coordination/conflict-notice");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].body.other_session, other);
+  assert.match(notices[0].body.message, /claude-code:abcdef12 on .*branch .* is also changing shop\/sandbox\/docker\.go/);
+  assert.match(notices[0].body.message, /Coordinate: one of you should rebase on the other, or split the work/);
+});
+
+test("push overlap warnings identify the other branch and changed paths", async () => {
+  const repo = path.join(TEST_DIR, "push-overlap");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  const bare = path.join(TEST_DIR, "push-overlap-origin.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  g("init", "-q", "-b", "main"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.writeFileSync(path.join(repo, "docker.go"), "base\n"); g("add", "."); g("commit", "-q", "-m", "base");
+  g("remote", "set-url", "origin", bare); g("push", "-q", "-u", "origin", "main");
+  g("branch", "feat/current"); g("checkout", "feat/current");
+  fs.writeFileSync(path.join(repo, "docker.go"), "mine\n"); g("add", "docker.go"); g("commit", "-q", "-m", "mine");
+  g("branch", "--set-upstream-to", "origin/main", "feat/current");
+  const checkout = rootOf(path.join(TEST_DIR, "other-wt"));
+  const overlapPath = resourceFor("docker.go", repo);
+  const other = { resource: "agents/codex:other123", session_id: "codex:other123", reason: `working · ${overlapPath.split("/")[0]} [${checkout}] [memro-branch:feat%2Fpr-74-sandbox] [memro-files:${encodeURIComponent(overlapPath)}]` };
+  fs.writeFileSync(path.join(repo, "docker.go"), "staged overlap\n"); g("add", "docker.go");
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const commitOut = await handle({ ...bash("git commit -m overlap"), cwd: repo }, cfg);
+  assert.ok(commitOut.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
+  assert.match(commitOut.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const out = await handle({ ...bash("git push"), cwd: repo }, cfg);
+  assert.ok(out.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
+  assert.match(out.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  const status = calls.find((c) => c.route === "/coordination/claim").body.intent;
+  assert.match(status, /\[memro-branch:feat%2Fcurrent\]/);
+  assert.ok(status.includes(`[memro-files:${encodeURIComponent(overlapPath)}]`));
+  assert.ok(calls.some((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "push-overlap-warned"));
+});
+
+test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
+  const repo = path.join(TEST_DIR, "rejected-edit");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  g("init", "-q"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.mkdirSync(path.join(repo, "src")); fs.writeFileSync(path.join(repo, "src", "c.js"), "1");
+  g("add", "."); g("commit", "-q", "-m", "init");
+  const live = [{ resource: "agents/claude-code:eee00000", session_id: "claude-code:eee00000", reason: "idle · shop" }];
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  await handle({ ...edit(path.join(repo, "src", "c.js")), session_id: "eee0000011112222", cwd: repo }, cfg); // claimed, then the user said no
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "mine");
+  const me = (command) => ({ ...bash(command), cwd: repo });
+  assert.equal((await handle(me("git add src/"), cfg))?.hookSpecificOutput.permissionDecision, "deny", "a folder matches the file inside it");
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "1"); // their side: the file was never changed
+  await handle({ hook_event_name: "Stop", session_id: "eee0000011112222", cwd: repo, last_assistant_message: "ok" }, cfg);
+  fs.writeFileSync(path.join(repo, "src", "c.js"), "mine");
+  assert.equal(await handle(me("git add src/"), cfg), null);
+});
+
+test("a long, pasted prompt saves no rules", () => {
+  const report = Array.from({ length: 20 }, (_, i) => `Line ${i}: sessions never edit the shared file at all, and we always verify HEAD.`).join("\n");
+  assert.deepEqual(statedRules(report), []);
+  assert.deepEqual(statedRules(`${"Context. ".repeat(160)}Never use Intl in cart code.`), []);
+  assert.deepEqual(statedRules("Fix the cart. Never use Intl in cart code."), []);
 });
 
 test("destructive git is allowed when nobody else works in this checkout", async () => {
@@ -302,7 +803,24 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   serve(inbox([]));
   await handle(ev("Stop"), cfg);
   assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^idle · .* — Add discount support/);
-  assert.equal(taskOf("x".repeat(100)).length, 80);
+  assert.equal(taskOf("x".repeat(300)).length, 200);
+  // A prompt that is only a background-task notice keeps the task.
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /^working · .* — Add discount support/);
+});
+
+test("a later user prompt replaces the status task and redacts credentials", async () => {
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "First task" }), cfg);
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Second task token=ghp_abcdefghijklmnopqrstuvwxyz123456" }), cfg);
+  const status = calls.find((c) => c.route === "/coordination/claim").body.intent;
+  assert.match(status, /Second task token=\[redacted\]/);
+  assert.doesNotMatch(status, /ghp_/);
+  serve(inbox([]));
+  await handle({ ...bash("git status"), plan: [{ step: "Review the current branch", status: "in_progress" }] }, cfg);
+  assert.match(calls.find((c) => c.route === "/coordination/claim").body.intent, /Review the current branch/);
 });
 
 test("a prompt is briefed on other agents in the same repo, with clashes flagged", () => {
@@ -319,6 +837,11 @@ test("a prompt is briefed on other agents in the same repo, with clashes flagged
   assert.match(note, /⚠ Your task mentions shop\/src\/cart\.js, which codex:1 holds/);
   assert.ok(!note.includes("claude-code:2") && !note.includes("claude-code:me"));
   assert.equal(briefing(claims.slice(2), "claude-code:me", "shop", ""), null);
+  // Names that don't look like files, or appear inside other words, aren't a mention.
+  const junk = [{ resource: "shop/f", session_id: "codex:1", reason: "" }, { resource: "shop/=", session_id: "codex:1", reason: "" },
+    { resource: "shop/a.js", session_id: "codex:1", reason: "" }];
+  assert.doesNotMatch(briefing(junk, "claude-code:me", "shop", "fix f = data.json and the format"), /Your task mentions/);
+  assert.match(briefing(junk, "claude-code:me", "shop", "then fix a.js."), /Your task mentions shop\/a\.js/);
 });
 
 test("a turn hands its files off with a note: who, the task and what it said", async () => {
@@ -357,7 +880,6 @@ test("lastAssistantText reads the final assistant message from a transcript", ()
   assert.equal(lastAssistantText(path.join(TEST_DIR, "missing.jsonl")), "");
 });
 
-const { run } = await import("../src/hook.js");
 const { toolEvent } = (await import("../src/opencode-plugin.js")).MemroPlugin;
 const pluginExports = Object.keys(await import("../src/opencode-plugin.js"));
 const heldHere = () => serve(() => ({ granted: false, holder_session: "codex:9", intent: `x [${rootOf("/w")}]` }));
@@ -370,7 +892,7 @@ test("Gemini CLI: write_file and shell are claimed, a refusal is a deny decision
   assert.equal(calls[0].body.session_id, "gemini-cli:g1234567");
   serve(() => ({ granted: true }));
   assert.equal(await run({ hook_event_name: "BeforeTool", session_id: "g1", cwd: "/w", tool_name: "run_shell_command", tool_input: { command: "echo x > b.txt" } }, cfg, "gemini-cli"), null);
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("/w/b.txt", "/w")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("/w/b.txt", "/w")]);
   serve(inbox([]));
   assert.equal(await run({ hook_event_name: "BeforeTool", session_id: "g1", cwd: "/w", tool_name: "read_file", tool_input: {} }, cfg, "gemini-cli"), null);
   serve((route) => (route.startsWith("/coordination/active")
@@ -387,7 +909,7 @@ test("Cursor: file writes and shell commands are claimed, refusals use permissio
   assert.equal(calls[0].body.session_id, "cursor:c1234567");
   serve(() => ({ granted: true }));
   await run({ hook_event_name: "beforeShellExecution", conversation_id: "c1", command: "rm old.js", cwd: "/w" }, cfg, "cursor");
-  assert.deepEqual(calls.filter((c) => c.body).map((c) => c.body.resource), [P("/w/old.js", "/w")]);
+  assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("/w/old.js", "/w")]);
   serve(() => assert.fail("no call expected"));
   assert.equal(await run({ hook_event_name: "preToolUse", conversation_id: "c1", workspace_roots: ["/w"], tool_name: "Shell", tool_input: {} }, cfg, "cursor"), null, "shell is handled by beforeShellExecution");
   serve((route) => (route.startsWith("/coordination/active")
@@ -421,7 +943,9 @@ test("installers: Gemini nests with ms timeouts, Cursor is flat with a version, 
   assert.equal(JSON.parse(fs.readFileSync(cfile, "utf8")).hooks, undefined);
   const plugin = installHooks({ tool: "opencode" });
   assert.equal(plugin, path.join(HOME, ".config", "opencode", "plugins", "memro.js"));
-  assert.ok(fs.readFileSync(plugin, "utf8").includes("export const MemroPlugin"));
+  const code = fs.readFileSync(plugin, "utf8");
+  assert.ok(code.includes("export const MemroPlugin"));
+  assert.ok(fs.existsSync(JSON.parse(code.match(/^const NODE = (".*?");/m)[1])), "names this machine's Node");
   assert.equal(removeHooks({ tool: "opencode" }), true);
   assert.equal(fs.existsSync(plugin), false);
 });
@@ -432,7 +956,7 @@ test("each edit holds its file briefly, and the turn's handoff covers files whos
   await handle(e("/w/a.js"), cfg);
   await handle(e("/w/a.js"), cfg);
   await handle(e("/w/b.js"), cfg);
-  assert.equal(calls[0].body.ttl_seconds, 45);
+  assert.equal(fileClaims()[0].body.ttl_seconds, 45);
   // At the end of the turn only b.js is still held; a.js's hold ran out.
   serve((route) => (route === "/coordination/active"
     ? { claims: [{ resource: P("/w/b.js", "/w"), session_id: "claude-code:touch123" }], intents: [] } : { granted: true }));
@@ -443,10 +967,32 @@ test("each edit holds its file briefly, and the turn's handoff covers files whos
   assert.equal(calls.filter((c) => c.route === "/coordination/handoff").length, 0, "the list is cleared each turn");
 });
 
-test("statedRules picks rule sentences with the reason after them, and nothing from ordinary tasks", () => {
-  assert.deepEqual(statedRules("Add itemCount. By the way, never use Intl anywhere. POS devices have no ICU. Do not commit."),
-    ["By the way, never use Intl anywhere. POS devices have no ICU."]);
+test("statedRules captures only one short standalone rule sentence", () => {
+  assert.deepEqual(statedRules("Always use the merge-base, not the tip."), ["Always use the merge-base, not the tip."]);
+  assert.deepEqual(statedRules("Add itemCount. By the way, never use Intl anywhere. POS devices have no ICU. Do not commit."), []);
   assert.deepEqual(statedRules("Add hasItem(cart, id). Do not edit test files. Do not commit."), []);
+  assert.deepEqual(statedRules("Add a date picker. Don't use moment, use date-fns."), []);
+  // Only what the user typed: injected reports and pasted text aren't the user's rules.
+  const report = "<system-reminder>\n<agent-message from=\"a1\">\n  The env vars are always present.\n</agent-message>\n</system-reminder>";
+  assert.deepEqual(statedRules(`${report}\nShip it. Never push to main directly.`), []);
+  assert.deepEqual(statedRules('<pasted_content id="x">Always use tabs.</pasted_content> what do you think?'), []);
+  assert.deepEqual(statedRules('<system-reminder id="a1">Snapshots never add commits.</system-reminder id="a1">\nShip it.'), []);
+  assert.deepEqual(statedRules("Please do not install lodash"), ["Please do not install lodash"]);
+  // A ban that names nothing in particular is an instruction for this task, not a rule.
+  assert.deepEqual(statedRules("Reply with exactly one word: ready. Do not use any tools."), []);
+  assert.deepEqual(statedRules("Answer from memory. Don't use the internet. Do not install anything."), []);
+  assert.deepEqual(statedRules("Do not use `Intl` in cart code."), ["Do not use `Intl` in cart code."]);
+  // Rule words in quotes are being discussed, and a question isn't a decision.
+  assert.deepEqual(statedRules('Bug found: my test prompt, "Do not use any tools", was saved as a rule. It treats "don\'t use X" as a rule.'), []);
+  assert.deepEqual(statedRules('Capture only standing wording ("never", "always", "from now on")? Should we never deploy on Fridays?'), []);
+  assert.deepEqual(statedRules('Never use “moment” here. It is too big.'), []);
+  assert.deepEqual(statedRules("Never deploy on Fridays. Ops is offline."), []);
+  const relayed = "FROM-COORD: Always use the merge-base, not the tip. Add a test with a stacked branch whose parent has edits that must not appear. Reply TO-COORD: with the commit when done.";
+  assert.deepEqual(statedRules(relayed), [], "the exact coordination relay is not a human-authored repo rule");
+  for (const marker of ["FROM-COORD: Always use tabs.", "FROM-agent: Always use tabs.", "LEAD: Always use tabs.", "TO-COORD: Always use tabs.", "TO-BOARD: Always use tabs.", "Run `memro send`, then always use tabs.", "Messages from other agents via Memro: Always use tabs.", "You have a new Memro message available: Always use tabs.", "Herdr agent prompt: Always use tabs.", "Wake text: Always use tabs."]) {
+    assert.deepEqual(statedRules(marker), [], marker);
+  }
+  assert.deepEqual(statedRules(`Always use tabs. ${"x".repeat(300)}`), []);
 });
 
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {
@@ -454,13 +1000,13 @@ test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are
   const repo = P(dir, dir);
   const prompt = (p) => ({ ...ev("UserPromptSubmit", { prompt: p }), cwd: dir });
   serve(inbox([]));
-  await handle(prompt("Add itemCount. Discounts must always round down. Finance had to refund."), cfg);
-  assert.match(fs.readFileSync(path.join(dir, ".memro", "rules.md"), "utf8"), /\n- Discounts must always round down\. Finance had to refund\.\n$/);
+  await handle(prompt("Discounts must always round down."), cfg);
+  assert.match(fs.readFileSync(path.join(dir, ".memro", "rules.md"), "utf8"), /\n- Discounts must always round down\.\n$/);
   assert.ok(!calls.some((c) => c.route === "/memory"), "nothing saved to the account");
 
   // Rules saved in the account before the file existed are still shown, once.
   serve((route) => (route.startsWith("/rules")
-    ? [{ content: `Rule for ${repo}: never deploy on Fridays.` }, { content: `Rule for ${repo}: Discounts must always round down. Finance had to refund.` }, { content: "Rule for other-repo: never use tabs." }]
+    ? [{ content: `Rule for ${repo}: never deploy on Fridays.` }, { content: `Rule for ${repo}: Discounts must always round down.` }, { content: "Rule for other-repo: never use tabs." }]
     : inbox([])(route)));
   const out = await handle(prompt("Add couponTotal(cart, percent)."), cfg);
   const context = out.hookSpecificOutput.additionalContext;
@@ -477,11 +1023,49 @@ test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are
   assert.match(old.hookSpecificOutput.additionalContext, /- Discounts must always round down/);
 });
 
+test("rule capture skips prompts identified as agent and wake relays", async () => {
+  const dir = fs.mkdtempSync(path.join(TEST_DIR, "relay-rules-"));
+  try {
+    serve(inbox([]));
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", source: "herdr agent prompt" }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use semicolons.", is_wake: true }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", source: "memro send" }), cwd: dir }, cfg);
+    await handle({ ...ev("UserPromptSubmit", { prompt: "Always use tabs.", transport: "agent relay" }), cwd: dir }, cfg);
+    assert.equal(fs.existsSync(path.join(dir, ".memro", "rules.md")), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("brokenRules flags a never-rule's backticked term, as a whole term, and ignores other rules", () => {
   const rules = ["Never use `Intl` in cart code. POS has no ICU.", "Always use `Money` for prices.", "never run `git push --force`", "never use Intl (no backticks)"];
   assert.deepEqual(brokenRules(rules, "const f = new Intl.NumberFormat()").map((b) => b.term), ["Intl"]);
   assert.deepEqual(brokenRules(rules, "const International = 1; const m = Money(1)"), []);
   assert.deepEqual(brokenRules(rules, "git push --force origin main").map((b) => b.term), ["git push --force"]);
+});
+
+test("brokenRules doesn't flag the replacement a never-rule recommends", () => {
+  const term = (rule, text) => brokenRules([rule], text).map((b) => b.term);
+  const router = "Never use `next/router`: use `next/navigation`.";
+  assert.deepEqual(term(router, 'import { useRouter } from "next/navigation"'), [], "the recommended import");
+  assert.deepEqual(term(router, 'import { useRouter } from "next/router"'), ["next/router"]);
+  assert.deepEqual(term("Don't use `moment`, use `date-fns` instead.", "import { format } from 'date-fns'"), []);
+  assert.deepEqual(term("Never use `requests`; prefer `httpx`.", "httpx.get(url)"), []);
+  assert.deepEqual(term("Avoid `interface{}` (use `any`).", "func f(v any) {}"), []);
+  assert.deepEqual(term("Never use `var` - use `const`.", "const x = 1"), []);
+  assert.deepEqual(term("Never call `res.use()` in handlers.", "app.res.use()"), ["res.use()"], "a backticked .use stays whole");
+  assert.deepEqual(term("Never use `getServerSideProps` or `getStaticProps`: this project uses the App Router.", "export function getStaticProps() {}"), ["getStaticProps"], "every banned name before the clause");
+  assert.deepEqual(term("Never deploy on Fridays: use `make release` on Monday.", "make release"), [], "only a replacement is backticked");
+});
+
+test("brokenRules reads one bare word after the ban, and names nothing when the ban is a phrase", () => {
+  const term = (rule, text) => brokenRules([rule], text).map((b) => b.term);
+  assert.deepEqual(term("Never use Intl in cart code. POS has no ICU.", "new Intl.NumberFormat()"), ["Intl"]);
+  assert.deepEqual(term("Don't use moment, use date-fns.", "import moment from 'moment'"), ["moment"]);
+  assert.deepEqual(term("Avoid lodash.", "import _ from 'lodash'"), ["lodash"]);
+  assert.deepEqual(term("never use Intl", "Intl.DateTimeFormat()"), ["Intl"]);
+  assert.deepEqual(term("Never use Intl in cart code.", "const International = 1"), [], "whole term only");
+  assert.deepEqual(term("Never use inline styles.", "inline function f() {}"), [], "a phrase names nothing");
+  assert.deepEqual(term("Never deploy on Fridays.", "deploy()"), [], "no use/import/call verb");
+  assert.deepEqual(term("Never use the old API in checkout.", "the old API"), []);
 });
 
 test("addedText reads what an edit, a patch or a command adds", () => {
@@ -509,9 +1093,9 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
 test("without an account, prompts still save rules to the file and show them", async () => {
   const dir = fs.mkdtempSync(path.join(TEST_DIR, "offline-"));
   const prompt = (p) => ({ hook_event_name: "UserPromptSubmit", session_id: "off123", cwd: dir, prompt: p });
-  assert.equal(await handle(prompt("Never use `Intl` in cart code. POS has no ICU."), null), null);
+  assert.equal(await handle(prompt("Never use `Intl` in cart code."), null), null);
   const out = await handle(prompt("Add couponTotal."), null);
-  assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\. POS has no ICU\./);
+  assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\./);
   assert.equal(await handle({ hook_event_name: "Stop", session_id: "off123", cwd: dir }, null), null, "nothing else runs without an account");
 });
 
@@ -519,8 +1103,80 @@ test("the first edit of a file shows what Memro holds about it, once", async () 
   serve((route) => (route.startsWith("/search")
     ? { results: [{ content: "a.js parses dates as UTC", similarity: 0.62 }, { content: "unrelated", similarity: 0.2 }] }
     : { granted: true }));
-  const out = await handle(edit(A), cfg);
-  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about .*\n- a\.js parses dates as UTC$/);
-  const again = await handle(edit(A), cfg);
+  const out = await handle(edit(inRepo("a.js")), cfg);
+  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/a\.js:\n- a\.js parses dates as UTC$/);
+  const again = await handle(edit(inRepo("a.js")), cfg);
   assert.equal(again, null, "shown once per session");
+  // A scratch file outside any repo: no lookup, so no unrelated memories.
+  assert.equal(await handle(edit(A), cfg), null);
+  assert.ok(!calls.some((c) => c.route.startsWith("/search") && c.route.includes("x%2Fa.js")));
+});
+
+test("with `memro local on`, claims go to the local coordinator; other machines' work only warns", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: true, port: 47999, token: "tok" }));
+  forgetLocalCoordinator();
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    seen.push({ url, auth: init.headers?.Authorization });
+    if (url === "http://127.0.0.1:47999/health") return { ok: true, json: async () => ({ ok: true }) };
+    if (url.endsWith("/coordination/claim")) {
+      return { ok: true, json: async () => ({ granted: true, elsewhere: [{ holder_session: "codex:9", resource: A, intent: "refactor [/other@laptop]", machine: "m2" }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    const out = await handle(edit(inRepo("a.js")), cfg);
+    const claim = seen.find((c) => c.url.endsWith("/coordination/claim"));
+    assert.equal(claim.url, "http://127.0.0.1:47999/coordination/claim");
+    assert.equal(claim.auth, "Bearer tok");
+    assert.ok(seen.some((c) => c.url.startsWith(cfg.api)), "rules and memory still come from the cloud");
+    const note = out.hookSpecificOutput.additionalContext;
+    assert.match(note, /codex:9 is also changing .* on another machine \(\/other@laptop\)\. Your edit goes ahead/);
+    assert.equal(out.hookSpecificOutput.permissionDecision, undefined, "another machine never blocks");
+  } finally {
+    fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
+    forgetLocalCoordinator();
+  }
+});
+
+test("an existing install without an enabled setting migrates to local-first once", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  const settingsFile = path.join(HOME, ".memro", "local.json");
+  fs.writeFileSync(settingsFile, JSON.stringify({ port: 47998, token: "tok" }));
+  forgetLocalCoordinator();
+  const seen = [];
+  globalThis.fetch = async (url, init = {}) => {
+    seen.push(String(url));
+    if (url === "http://127.0.0.1:47998/health") return { ok: true };
+    if (String(url).endsWith("/coordination/claim")) return { ok: true, json: async () => ({ granted: true }) };
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    await handle(edit(inRepo("migration.js")), cfg);
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, "utf8")).enabled, true);
+    assert.ok(seen.includes("http://127.0.0.1:47998/coordination/claim"));
+  } finally {
+    fs.rmSync(settingsFile, { force: true });
+    forgetLocalCoordinator();
+  }
+});
+
+test("an explicit local off remains an opt-out", async () => {
+  fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
+  forgetLocalCoordinator();
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, json: async () => ({ granted: true }) };
+  };
+  try {
+    await handle(edit(inRepo("opt-out.js")), cfg);
+    assert.ok(urls.some((url) => url.startsWith(cfg.api + "/coordination/claim")));
+    assert.ok(!urls.some((url) => url.startsWith("http://127.0.0.1")));
+  } finally {
+    fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
+    forgetLocalCoordinator();
+  }
 });

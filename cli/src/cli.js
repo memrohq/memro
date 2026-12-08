@@ -3,8 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { CLIENTS, HOOK_TARGETS, KEY_ENV, findClient, installHooks, onPath, removeHooks, withSession } from "./clients.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
+import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { localFile, readLocal } from "./local.js";
+import { run } from "./run.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, readRules, repoOf, rulesFile, rulesFor, untagged } from "./hook.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
@@ -32,9 +34,17 @@ Usage
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli agents       Show your agents: what each is doing and the files it holds
+  npx memro-cli release <file>
+                             Free a file an agent left held (a closed or crashed
+                             window), by its name in \`agents\`, e.g. memro/README.md
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
                              reads it at its next prompt or when it stops
+  npx memro-cli local on|off|status
+                             Coordinate this machine's agents locally: claims take
+                             milliseconds and only a summary syncs to Memro
+  npx memro-cli local share on|off
+                             Whether what each agent is doing syncs (file names always do)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -42,6 +52,13 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli run <claude|codex> "<task>"
+                             Start an agent on a task in a new git worktree; its
+                             permission prompts go to your phone and desktop, and
+                             you answer with yes, no or an instruction
+                             (--here: in this checkout; --listen: when done, stay
+                             idle and take the next memro send as a new turn;
+                             -- <flags>: the agent's own)
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you
@@ -56,22 +73,27 @@ Options
   --yes, -y                  Don't ask: use every detected tool
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
-  --no-hooks                 Don't add the hooks that claim each file before it is
-                             edited, so two agents never edit one file (Claude Code,
-                             Codex, Cursor, Gemini CLI, OpenCode)
+  --no-hooks                 Skip agent reporting and file coordination hooks
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null };
+  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--client" || a === "--clients") {
+    if (a === "--" && opts.command === "run") {
+      opts.passthrough = argv.slice(i + 1); // the agent's own flags
+      break;
+    } else if (a === "--here" && opts.command === "run") {
+      opts.here = true;
+    } else if (a === "--listen" && opts.command === "run") {
+      opts.listen = true;
+    } else if (a === "--client" || a === "--clients") {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {
       opts.yes = true;
@@ -108,7 +130,7 @@ export function parseArgs(argv) {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (opts.command === "send" || opts.command === "rules") {
+    } else if (["send", "rules", "local", "run", "release"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -391,6 +413,12 @@ async function init(opts) {
   );
 }
 
+function enableLocalCoordination() {
+  const settings = readLocal();
+  fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+  fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
+}
+
 async function connect(opts) {
   ui.intro("Memro connect", host(opts.api));
   ui.gap();
@@ -446,9 +474,12 @@ async function connect(opts) {
       );
       if (!memoryChoice) return ui.cancelled();
       if (memoryChoice.value === "isolated") {
+        // Without a key in hand this used to cancel the whole setup, so say where
+        // to get one and let Enter fall back to shared memory instead.
+        ui.line(ui.c.dim("Create a key at app.memro.co → API keys, or press Enter to use shared memory."));
         const enteredKey = await promptText(`${ui.bar()}  Project API key (memro_sk_…): `);
-        if (!enteredKey) return ui.cancelled("No key entered. Nothing changed.");
-        opts.key = enteredKey;
+        if (enteredKey) opts.key = enteredKey;
+        else ui.answered("Memory", "Shared with your account");
         ui.gap();
       }
     }
@@ -488,7 +519,9 @@ async function connect(opts) {
       saveCredentials(creds);
     }
   }
+  enableLocalCoordination();
   ui.gap();
+  ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
   if (targets.length === 0) {
     ui.warn("No supported tools found for this setup.");
@@ -512,16 +545,24 @@ async function connect(opts) {
       let note = envKey ? `reads $${KEY_ENV}` : "";
       if (!envKey && gitTracked && ensureGitIgnored(configFile, cwd).added) note = "added to .gitignore (holds your key)";
       ui.ok(c.name.padEnd(width), `${formatPath(configFile, scope, cwd)}${note ? "  " + note : ""}`);
+      if (c.id === "claude-code") {
+        try {
+          if (allowMemoryTools({ scope, cwd }).length) ui.line(ui.c.dim(`${"".padEnd(width + 3)}remember and recall run without a permission prompt (permissions.allow)`));
+        } catch (err) {
+          ui.line(ui.c.dim(`${"".padEnd(width + 3)}couldn't pre-approve remember and recall: ${err.message}`));
+        }
+      }
       if (c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
-        if (opts.key && !envKey) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no edit hooks: they can't read a --key; add --env-key`));
-        else {
+        if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
+          ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
+        } else {
           const file = installHooks({ scope, cwd, tool: c.id });
-          // Codex skips a new hook until the user trusts it.
-          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  claims each file before editing${c.id === "codex" ? " · trust it once in Codex: /hooks" : ""}`);
+          const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
+          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  agent reporting${trust}`);
         }
       }
       if (opts.instructions && c.rules) {
@@ -613,8 +654,29 @@ async function agents(opts) {
   if (!bySession.size) return console.log("No agents are active right now.");
   const width = Math.max(...[...bySession.keys()].map((s) => s.length)) + 2;
   for (const [session, { status: st, files }] of bySession) {
+    if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
     console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
+  }
+  if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
+    console.log(ui.c.dim("\nA file held by a window that's gone stays held until its claim expires; free it with `npx memro-cli release <file>`."));
+  }
+}
+
+/** Free a file whatever session holds it. For the person: an agent told a file
+ * is taken is told to ask, never to run this. */
+async function release(opts) {
+  const [file] = opts.args;
+  if (!file || file.startsWith("agents/")) throw new Error("Usage: npx memro-cli release <file>  (a file name from `npx memro-cli agents`, e.g. memro/README.md)");
+  const { api, key } = account(opts);
+  const res = await request(api, "/coordination/active", { key });
+  if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
+  const held = (res.data?.claims || []).filter((c) => c.resource === file);
+  if (!held.length) return console.log(`Nobody holds ${file}.`);
+  for (const c of held) {
+    const r = await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: c.lease_id, status: "abandoned" } });
+    if (!r.ok) throw new Error(`Couldn't release ${file} from ${c.session_id}: ${r.data?.message || r.status}`);
+    console.log(`Released ${file} (held by ${c.session_id}).`);
   }
 }
 
@@ -629,7 +691,11 @@ async function send(opts) {
     json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-  if (await wakeInHerdr(api, key, to)) return console.log(`Sent to ${to}, and woke it in its herdr pane.`);
+  const herdr = await wakeInHerdrResult(api, key, to);
+  if (herdr.woke) return console.log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
+  const app = await wakeInApp(api, key, to);
+  if (app) return console.log(`Sent to ${to}, and woke it in its ${app}.`);
+  if (herdr.reason) return console.log(`Sent to ${to}. Inbox only: ${herdr.reason}. It reads the message at its next prompt or when it stops (within 2 hours).`);
   console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
 }
 
@@ -739,22 +805,107 @@ async function land(opts) {
 }
 
 /** An idle agent runs no hooks, so it would only see the message at its next
- * prompt. If it sits in a herdr pane on this machine, prompt it there; its
- * prompt hook then shows it the message. */
-export async function wakeInHerdr(api, key, to, run = execFileSync) {
+ * prompt. If it sits in a herdr pane, prompt it there; its prompt hook then
+ * shows it the message. A pane on another machine is reached through herdr's
+ * saved SSH machines (`herdr machine add`), found by the agent's own session
+ * id, since pane ids repeat from machine to machine. */
+export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath) {
+  return (await wakeInHerdrResult(api, key, to, run, has)).woke;
+}
+
+export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = onPath) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
   const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
   const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m || m[3] !== os.hostname() || !status.reason.startsWith("idle") || !onPath("herdr")) return false;
-  try {
-    run("herdr", ["--session", m[1], "agent", "prompt", m[2],
-      "You have a new message from another agent in Memro; it is shown to you as context. Handle it if it fits the work you were given, then stop."],
-      { stdio: "ignore", timeout: 15_000 });
+  if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
+  if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
+  const workspace = status.status?.workspace;
+  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== m[2]) {
+    return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
+  }
+  if (!has("herdr")) return { woke: false, reason: "the Herdr CLI is not installed here" };
+  const sessionPrefix = (to.split(":")[1] || "").toLowerCase();
+  if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
+  const promptVerified = (where) => {
+    const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
+    const matches = (result?.agents || []).filter((a) => {
+      const id = String(a.agent_session?.value || "").toLowerCase();
+      return id === sessionPrefix || id.startsWith(`${sessionPrefix}-`);
+    });
+    if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
+    run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
     return true;
+  };
+  try {
+    if (m[3] === os.hostname()) {
+      return promptVerified(["--session", m[1]])
+        ? { woke: true, reason: "" }
+        : { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    }
+    const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
+    for (const machine of machines.filter((x) => x.enabled !== false)) {
+      const where = ["--machine", machine.id || machine.label];
+      try {
+        if (promptVerified(where)) return { woke: true, reason: "" };
+      } catch { /* that machine is offline or has an older herdr: try the next */ }
+    }
+    return { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
   } catch {
-    return false; // the pane closed or the agent is blocked: the message still waits in its inbox
+    return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
   }
 }
+
+/** The same for an idle agent in a T3 Code thread or an Orca terminal on this machine:
+ * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
+const APPS = {
+  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
+  orca: { where: "Orca terminal", bin: (has) => orcaCli(has), args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
+};
+export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
+  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
+  const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+  const workspace = status?.status?.workspace;
+  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason.startsWith("idle")) return "";
+  const app = APPS[workspace.kind];
+  const bin = app.bin(has);
+  if (!bin) return "";
+  try {
+    const args = app.args(workspace.id);
+    if (process.platform === "win32" && app === APPS.orca && /\.cmd$/i.test(bin)) {
+      if (!/^[\w.:-]+$/.test(workspace.id)) return "";
+      const command = `"${bin}" ${args.map(cmdQuote).join(" ")}`;
+      run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
+    } else {
+      run(bin, args, { stdio: "ignore", timeout: 30_000 });
+    }
+    return app.where;
+  } catch {
+    return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
+  }
+}
+const t3Installed = () => {
+  const dir = path.join(os.homedir(), ".t3", "runtime", "versions");
+  let versions = [];
+  try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
+  const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
+  return exe || "";
+};
+// Orca's CLI is `orca-ide` on Linux (plain `orca` there is the GNOME screen reader); the
+// macOS app carries it inside the bundle when it isn't linked onto PATH.
+// shortcut: Windows' orca.cmd needs a shell to run, so Orca agents there aren't woken yet.
+const orcaCli = (has) => {
+  if (process.platform === "win32") return has("orca.cmd") ? "orca.cmd" : has("orca.exe") ? "orca.exe" : "";
+  const name = process.platform === "linux" ? "orca-ide" : "orca";
+  if (has(name)) return name;
+  const bundled = "/Applications/Orca.app/Contents/Resources/bin/orca";
+  return process.platform === "darwin" && fs.existsSync(bundled) ? bundled : "";
+};
+const cmdQuote = (arg) => `"${String(arg).replaceAll('"', '""')}"`;
+const sameDir = (a = "", b = "") => {
+  const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+};
+const WAKE = "You have a new Memro message available in your inbox. Keep working on your current task; only change direction if the user explicitly asks you to.";
 
 async function doctor(opts) {
   const root = resolveProjectRoot(process.cwd());
@@ -783,21 +934,23 @@ async function doctor(opts) {
   for (const r of rows) {
     const name = r.client.name.padEnd(width);
     if (r.problem === "not connected") {
-      ui.fail(name, `installed, Memro not added · npx memro-cli connect --client ${r.client.id}`);
-      continue;
+      ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
+    } else {
+      const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
+      const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
+      (r.problem ? ui.fail : ui.ok)(name, detail);
+      for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
     }
-    const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
-    const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
-    (r.problem ? ui.fail : ui.ok)(name, detail);
-    for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
+    if (r.hookProblem) ui.fail("".padEnd(width), r.hookProblem);
+    if (r.hookNote) ui.line(ui.c.dim(`${"".padEnd(width + 3)}${r.hookNote}`));
     if (r.instructions === false) ui.line(ui.c.dim(`${"".padEnd(width + 3)}no Memro note in its instructions: it uses Memro only when asked`));
   }
   ui.gap();
-  const broken = rows.filter((r) => r.problem && r.problem !== "not connected").length;
+  const broken = rows.filter((r) => r.hookProblem || (r.problem && r.problem !== "not connected")).length;
   process.exitCode = broken ? 1 : 0;
   ui.outro(
-    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "Everything checks out.",
-    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config.",
+    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "No errors found in configured integrations.",
+    "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }
 
@@ -809,6 +962,7 @@ async function disconnect(opts) {
     try {
       if (c.remove({ scope, cwd })) console.log(`  ✔ Removed from ${c.name} (${scope})`);
       if (HOOK_TARGETS[c.id] && removeHooks({ scope, cwd, tool: c.id })) console.log(`  ✔ Removed the ${c.name} edit hooks (${scope})`);
+      if (c.id === "claude-code" && removeMemoryTools({ scope, cwd })) console.log(`  ✔ Removed Memro's pre-approved tools from ${c.name} (${scope})`);
       if (c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile && uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter })) {
@@ -835,6 +989,57 @@ function formatPath(filePath, scope, cwd) {
   return tilde(filePath);
 }
 
+/** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
+async function local(opts) {
+  const [action = "status"] = opts.args;
+  const settings = readLocal();
+  if (action === "on" || action === "off") {
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: action === "on" }, null, 2) + "\n", { mode: 0o600 });
+    if (action === "on") {
+      // Tools connected before this version have the hook but not the coordinator.
+      fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
+      fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
+      ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
+      ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
+    } else {
+      if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+      ui.line("Local coordination is off. Hooks claim files through Memro directly again.");
+    }
+    return;
+  }
+  if (action === "share") {
+    const share = opts.args[1];
+    if (share !== "on" && share !== "off") throw new Error("Usage: npx memro-cli local share on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, share_intents: share === "on" }, null, 2) + "\n", { mode: 0o600 });
+    // The coordinator reads this when it starts; the next edit starts it again.
+    if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+    ui.line(share === "on"
+      ? "Your agents' tasks sync to Memro with their files, so teammates see what each is doing."
+      : "Only file names and folders leave this machine now; what each agent is doing stays here.");
+    return;
+  }
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
+  let running = false;
+  let syncMode = "batch";
+  if (settings.port) {
+    const res = await fetch(`http://127.0.0.1:${settings.port}/health`, { signal: AbortSignal.timeout(500) }).catch(() => null);
+    running = !!res?.ok;
+    if (running && settings.token) {
+      const status = await fetch("http://127.0.0.1:" + settings.port + "/coordination/status", {
+        headers: { Authorization: "Bearer " + settings.token },
+        signal: AbortSignal.timeout(500),
+      }).catch(() => null);
+      if (status?.ok) syncMode = (await status.json()).mode || "batch";
+    }
+  }
+  ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
+  if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
+  if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
+  if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
+}
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   switch (opts.command) {
@@ -845,8 +1050,11 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "agents": return agents(opts);
     case "send": return send(opts);
+    case "release": return release(opts);
     case "rules": return rules(opts);
     case "land": return land(opts);
+    case "local": return local(opts);
+    case "run": return run(opts, { dim: ui.c.dim });
     case null:
     case "help": console.log(HELP); return;
     default: throw new Error(`Unknown command "${opts.command}". Try \`npx memro-cli --help\`.`);
