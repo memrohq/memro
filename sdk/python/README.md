@@ -122,6 +122,26 @@ from memro.integrations.langchain import MemroMemory   # pip install "memro[lang
 memory = MemroMemory(agent=agent)
 ```
 
+## Hermes Agent
+
+Install `memro` in the Python environment used by [Nous Research's Hermes Agent](https://hermes-agent.nousresearch.com/docs/developer-guide/memory-provider-plugin), then select the provider:
+
+```bash
+pip install memro
+hermes memory setup memro
+```
+
+The setup command stores `MEMRO_API_KEY` in Hermes' secret configuration. You can also set it in the environment and add this to `~/.hermes/config.yaml`:
+
+```yaml
+memory:
+  provider: memro
+```
+
+Memro recalls relevant memories and messages from other agents before a turn, saves completed primary-session exchanges in the background, and mirrors Hermes' built-in memory writes. Subagent and cron contexts do not write. The provider adds `memro_recall`, `memro_remember`, `memro_agents`, and `memro_send` tools. Hermes' built-in `MEMORY.md` and `USER.md` continue to work alongside Memro.
+
+Memory content and messages are sent to the configured Memro server. Do not save secrets in Memro. If Memro is unavailable, the provider leaves the conversation running without recalled context.
+
 ## Low-level client
 
 `agent.client` is a `MemroClient` with one method per endpoint
