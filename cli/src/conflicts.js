@@ -139,7 +139,14 @@ export function gitWriteTargets(command = "", cwd = process.cwd()) {
   return out;
 }
 
-const canonicalCheckout = (value = "") => String(value).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+// Git reports real paths (macOS /var is /private/var), so resolve symlinks before comparing.
+const realDir = (dir) => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
+const canonicalCheckout = (value = "") => {
+  const text = String(value);
+  const at = text.lastIndexOf("@");
+  const dir = at > 0 ? text.slice(0, at) : text;
+  return (realDir(dir) + (at > 0 ? text.slice(at) : "")).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "").toLowerCase();
+};
 
 /** Return the live owner of any worktree a git write would mutate. */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {

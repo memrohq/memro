@@ -38,7 +38,7 @@ test("herdr pane ids inherited by children are not considered verified", () => {
   assert.deepEqual(detectWorkspace("codex:deadbeef", env, run), { kind: "herdr", id: "w1:p1", verified: false });
 });
 
-test("adapter matrix keeps status, inbox and conflict handling consistent across Herdr, Orca, T3 and terminals", async () => {
+test("adapter matrix keeps status, inbox and claims consistent across Herdr, Orca, T3 and terminals", async () => {
   const cases = [
     ["plain terminal", "plain123", { TERM_PROGRAM: "WindowsTerminal", WT_SESSION: "terminal-1" }, { kind: "terminal", id: "terminal-1", verified: false }],
     ["VS Code terminal", "vscode12", { TERM_PROGRAM: "vscode", VSCODE_TERM_ID: "term-2" }, { kind: "vscode", id: "term-2", verified: false }],
@@ -78,9 +78,9 @@ test("adapter matrix keeps status, inbox and conflict handling consistent across
     assert.match(prompt.hookSpecificOutput.additionalContext, /please check this/, `${name}: inbox appears at the next prompt`);
     const warned = await handle({ hook_event_name: "PreToolUse", session_id: shortId, cwd, tool_name: "Edit", tool_input: { file_path: path.join(cwd, "a.js") } },
       { api: "https://matrix.test", apiKey: "test" }, "claude-code", workspaceFor);
-    assert.ok(warned, `${name}: expected a conflict warning, calls=${routes.join(", ")}`);
-    assert.match(warned.hookSpecificOutput.additionalContext, /expect a merge conflict/, `${name}: conflict warning is adapter independent`);
-    assert.ok(routes.includes("/coordination/conflict-notice"), `${name}: conflict notice was posted (${routes.join(", ")}); result=${JSON.stringify(warned)}`);
+    // A claim held in another checkout is left to merge-tree prediction (conflicts.test.js covers each adapter there).
+    assert.doesNotMatch(warned?.hookSpecificOutput?.additionalContext || "", /merge conflict/, `${name}: a claim elsewhere stays silent, calls=${routes.join(", ")}`);
+    assert.ok(routes.includes("/coordination/claim"), `${name}: the edit was claimed (${routes.join(", ")})`);
     all.push(statusClaim.status.workspace.kind);
   }
   assert.deepEqual(all, ["terminal", "vscode", "orca", "t3", "herdr"]);
