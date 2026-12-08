@@ -1,4 +1,4 @@
-# ADR 0047: Slack and Telegram bot delivery
+# ADR 0042: Slack and Telegram bot delivery
 
 Status: Proposed (2026-12-07)
 
