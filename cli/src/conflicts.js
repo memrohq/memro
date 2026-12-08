@@ -13,6 +13,8 @@ const MAX_RANGES = 20;
 const PAIR_RESOURCE = "coordination/conflict-pair";
 const NOTIFY_EVERY_MS = 60 * 60 * 1000;
 const DETECT_BUDGET_MS = 1500;
+// The detached worker holds no hook, so a slow disk (Windows CI) shouldn't cut its scan short.
+const WORKER_BUDGET_MS = 15_000;
 const CLOUD_TOOL_SCAN_DEBOUNCE_MS = 60_000;
 const CLOUD_SCAN_LOCK_STALE_MS = 30_000;
 const EDIT_TOOL_NAMES = new Set(["edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "replace", "patch", "strreplace"]);
@@ -781,7 +783,7 @@ function appendPromptContext(ctx, text) {
   return result;
 }
 
-async function detectCloudConflicts({ input, cfg, session, claims, publishStatus }) {
+async function detectCloudConflicts({ input, cfg, session, claims, publishStatus, budgetMs }) {
   if (localSettings().enabled || !cfg?.api || !input.cwd) return "";
   const state = readState(session);
   const hadConflicts = (state.conflicts || []).length > 0;
@@ -805,6 +807,7 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
     cwd: input.cwd,
     sessionId: session,
     claims,
+    budgetMs,
     setConflicts: persistConflicts,
     async notify({ other, resource = PAIR_RESOURCE, message }) {
       const response = await post("/coordination/conflict-notice", {
@@ -881,7 +884,7 @@ export function startCloudConflictScan({ input, cfg, session, tool = "claude-cod
 export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
   if (!cfg?.api || !cwd || !session || localSettings().enabled) return { conflicts: [], message: "" };
   const claims = await activeClaims(cfg, session);
-  return detectCloudConflicts({ input: { cwd }, cfg, session, claims });
+  return detectCloudConflicts({ input: { cwd }, cfg, session, claims, budgetMs: WORKER_BUDGET_MS });
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
