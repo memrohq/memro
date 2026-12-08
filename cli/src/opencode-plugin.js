@@ -2,11 +2,11 @@
 // (~/.memro/hooks/memro-hook.mjs, from memro-cli's src/hook.js) on OpenCode's
 // plugin events. `memro connect` copies it to OpenCode's plugins folder.
 //
-// OpenCode can block a tool (throw in tool.execute.before) but has no way to
-// add a note for the model, so briefings, handoff notes and messages are not
-// shown here; claims, refusals, the git guard, status and handoffs work.
+// OpenCode can refuse a tool by throwing from tool.execute.before. Memro inbox
+// messages appear as synthetic text on the next submitted prompt.
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -46,30 +46,41 @@ function toolEvent(tool, args = {}) {
   return null;
 }
 
-// OpenCode loads every export of this file as a plugin, so export only this.
+async function beforeTool(directory, sessionID, tool, args) {
+  if (!sessionID) return;
+  const call = toolEvent(tool, args) ?? { tool_name: tool, status_only: true };
+  const r = await hook({ hook_event_name: "PreToolUse", session_id: sessionID, cwd: directory, ...call });
+  if (r?.hookSpecificOutput?.permissionDecision === "deny") throw new Error(r.hookSpecificOutput.permissionDecisionReason);
+}
+
+async function submit(directory, sessionID, prompt) {
+  if (!sessionID) return "";
+  const result = await hook({ hook_event_name: "UserPromptSubmit", session_id: sessionID, cwd: directory, prompt });
+  return result?.inbox ?? "";
+}
+
+const lifecycle = { "session.created": "SessionStart", "session.idle": "Stop", "session.deleted": "SessionEnd" };
+
+async function lifecycleEvent(directory, event, info) {
+  const name = lifecycle[event];
+  const sessionID = info?.sessionID ?? info?.id;
+  if (!name || !sessionID || (name === "SessionStart" && info.parentID)) return;
+  // OpenCode reads the inbox on prompts. A stop must leave messages queued.
+  await hook({ hook_event_name: name, session_id: sessionID, cwd: info.directory || directory, stop_hook_active: true });
+}
+
+// OpenCode V1 loads the exported function as a plugin.
 export const MemroPlugin = async ({ directory }) => ({
-  "tool.execute.before": async (input, output) => {
-    const call = toolEvent(input.tool, output.args);
-    if (!call) return;
-    const r = await hook({ hook_event_name: "PreToolUse", session_id: input.sessionID, cwd: directory, ...call });
-    // A thrown error refuses the tool call and is shown to the model.
-    if (r?.hookSpecificOutput?.permissionDecision === "deny") throw new Error(r.hookSpecificOutput.permissionDecisionReason);
-  },
+  "tool.execute.before": (input, output) => beforeTool(directory, input.sessionID, input.tool, output.args),
   "chat.message": async (input, output) => {
-    const prompt = (output.parts || []).filter((p) => p.type === "text").map((p) => p.text).join("\n");
-    await hook({ hook_event_name: "UserPromptSubmit", session_id: input.sessionID, cwd: directory, prompt });
+    const prompt = (output.parts || []).filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text).join("\n");
+    const text = await submit(directory, input.sessionID, prompt);
+    if (!text || !output.message?.id || !Array.isArray(output.parts)) return;
+    const id = "prt_" + Date.now().toString(16).padStart(12, "0") + randomBytes(8).toString("hex");
+    output.parts.push({ id, sessionID: input.sessionID, messageID: output.message.id, type: "text", text, synthetic: true });
   },
-  event: async ({ event }) => {
-    const sid = event.properties?.sessionID || event.properties?.info?.id;
-    if (!sid) return;
-    if (event.type === "session.created" && !event.properties?.info?.parentID) {
-      await hook({ hook_event_name: "SessionStart", session_id: sid, cwd: directory });
-    }
-    // OpenCode can't be woken by a message, so don't read the inbox.
-    if (event.type === "session.idle") await hook({ hook_event_name: "Stop", session_id: sid, cwd: directory, stop_hook_active: true });
-    if (event.type === "session.deleted") await hook({ hook_event_name: "SessionEnd", session_id: sid, cwd: directory });
-  },
+  event: ({ event }) => lifecycleEvent(directory, event.type, event.properties?.info ?? event.properties),
 });
 
-// For the tests (a property, not an export).
-MemroPlugin.toolEvent = toolEvent;
+// The V2 entrypoint reuses the same transport and event handlers.
+Object.assign(MemroPlugin, { toolEvent, beforeTool, submit, lifecycleEvent });

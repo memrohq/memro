@@ -286,8 +286,12 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     const timeout = Date.now() + (process.platform === "win32" ? 30_000 : 15_000); // Git and Node start slowly on loaded Windows runners
     while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
       await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.ok(intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent)),
-      "the detached merge-tree worker posts the precise peer inbox notice");
+    const delivered = intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent));
+    const hookLog = path.join(home, ".memro", "hooks", "log.jsonl");
+    assert.ok(delivered, "the detached merge-tree worker posts the precise peer inbox notice; " + JSON.stringify({
+      intents, state: readState("agent-b"), log: fs.existsSync(hookLog) ? fs.readFileSync(hookLog, "utf8").slice(-1500) : null,
+      locks: fs.existsSync(path.join(home, ".memro", "hooks")) ? fs.readdirSync(path.join(home, ".memro", "hooks")) : [],
+    }));
     assert.equal(git(worktrees["agent-b"].dir, "rev-parse", "HEAD"), base, "the notice arrives before agent B commits");
 
     const peer = await onToolStart({ hook_event_name: "PreToolUse", tool_name: "Edit", cwd: worktrees["agent-a"].dir }, {
