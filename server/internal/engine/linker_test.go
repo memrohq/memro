@@ -116,6 +116,18 @@ func TestSaveTimeLinker(t *testing.T) {
 	if src.String() > tgt.String() {
 		t.Errorf("expected canonical ordering source < target, got src=%s tgt=%s", src, tgt)
 	}
+	// The default memory-update path must not create broad association edges.
+	if _, err := pool.Exec(ctx, `DELETE FROM memory_relations WHERE (source_memory_id = $1 AND target_memory_id = $2) OR (source_memory_id = $2 AND target_memory_id = $1)`, mem1.ID, mem2.ID); err != nil {
+		t.Fatal(err)
+	}
+	updatesOnly := cfg
+	updatesOnly.UpdatesOnly = true
+	eng.LinkOnSave(ctx, mem2, updatesOnly)
+	var associatedCount int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM memory_relations WHERE (source_memory_id = $1 AND target_memory_id = $2) OR (source_memory_id = $2 AND target_memory_id = $1)`, mem1.ID, mem2.ID).Scan(&associatedCount)
+	if associatedCount != 0 {
+		t.Errorf("updates-only linking created %d non-update edges", associatedCount)
+	}
 
 	// 2. Test contradiction produces 'updates' edge directed newer -> older
 	t3 := time.Date(2023, 5, 1, 10, 0, 0, 0, time.UTC)

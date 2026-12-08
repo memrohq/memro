@@ -9,6 +9,7 @@ and every release and package raises only the last number of its version (see RE
 
 ### Changed
 
+- **Releases publish to PyPI and npm without token secrets**: `release.yml` uses trusted publishing, so `memro`, `memro-mcp`, `@memro/sdk` and `memro-cli` are published by CI again (v0.1.1 and v0.1.2 had to be published by hand). npm packages now carry provenance.
 - **Hook status Git work is parallel and cached** (`memro-cli`): PreToolUse, PostToolUse and UserPromptSubmit p95 on Windows fell below 1.3 seconds in a 50-event-per-hook run; CI now applies a 30-second per-test timeout, and the full CLI suite completes in under two minutes on this machine.
 - Local-first coordination is enabled by `memro connect` by default, with a
   one-time migration for existing installs and `memro local off` as an opt-out.
@@ -20,7 +21,7 @@ and every release and package raises only the last number of its version (see RE
 
 - **Structured agent status and seven-day board history** (`memro-cli`, server, desktop and mobile; ADR 0041): status leases expose lifecycle, verified workspace, goal/current step, results, conflicts and content-free changed line ranges while retaining the old intent label. The board keeps finished cards for seven days and sends deduplicated waiting/finished device notices. Workspace wake requires a verified session match.
 - **Rule capture ignores relayed agent prompts** (`memro-cli`): only a short standalone rule sentence from a human prompt is saved to `.memro/rules.md`; relay markers, wake messages and multi-sentence tasks are skipped.
-- **Parallel worktrees coordinate before merge** (`memro-cli` hooks, `memrod`, `server`, ADR 0040): when two sessions edit the same file in different checkouts, the editor gets an immediate warning, the other session gets one inbox message per pair and file per hour, and the board records the conflict pair. `git add`/`git commit` refuse to take another live session's uncommitted files in the same checkout (with an explicit user-approved override); cross-worktree commit and push overlap only warns, naming branches and paths and recommending a rebase order. CLI hooks and the `memrod` runtime report capped branch/path status. A clean merge or rebase after a recorded overlap emits `overlap-resolved`; task labels redact common credentials.
+- **Parallel worktrees coordinate before merge** (memro-cli hooks, server, ADR 0040): live agents plan paths before editing; local conflict prediction is silent for clean merges and gives actionable file and line guidance for real conflicts, while cloud-only sessions scan at the next prompt. Worktree git writes are owned by their live agent, with native human approval where supported. The memro land queue respects stacked bases and tells overlapping agents to rebase and rerun tests. Benchmark hooks and state can run through MEMRO_HOME in an isolated folder.
 - **Hermes Agent memory provider** (`memro` Python SDK): recall shared memories and agent messages, mirror primary-session turns and built-in memory writes, expose Memro coordination tools, and report Hermes sessions on the Agents board.
 
 ### Fixed

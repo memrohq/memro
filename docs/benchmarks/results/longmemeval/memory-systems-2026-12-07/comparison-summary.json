@@ -1,0 +1,56 @@
+{
+  "dataset": "LongMemEval-100 shared subset",
+  "scored_questions": 94,
+  "abstentions_excluded": 6,
+  "retrieval_metric": "At least one gold answer session appears in the top 10",
+  "systems": {
+    "Mem0 OSS raw exchange retrieval": {
+      "run_date": "2026-12-07",
+      "recall_any_at_10": {"hits": 93, "total": 94, "percent": 98.94},
+      "recall_all_at_10": {"hits": 90, "total": 94, "percent": 95.74},
+      "mean_query_latency_ms": 1426.7,
+      "p50_query_latency_ms": 1436.6,
+      "p95_query_latency_ms": 1575.7,
+      "ingest_elapsed_seconds": 1040.2,
+      "configuration": "Mem0 OSS 2.2.1, infer=False, raw exchanges, Qdrant local, FastEmbed all-MiniLM-L6-v2 (384 dimensions), top 10; no external model/API calls"
+    },
+    "MemPalace union retrieval": {
+      "run_date": "2026-12-01",
+      "recall_any_at_10": {"hits": 92, "total": 94, "percent": 97.87},
+      "recall_all_at_10": {"hits": 82, "total": 94, "percent": 87.23},
+      "configuration": "Previously completed local run on the same 100-question subset; use as a dated reference, not a same-day rerun"
+    },
+    "MemPalace vector retrieval": {
+      "run_date": "2026-12-01",
+      "recall_any_at_10": {"hits": 91, "total": 94, "percent": 96.81},
+      "recall_all_at_10": {"hits": 79, "total": 94, "percent": 84.04}
+    },
+    "Memro hybrid exchange retrieval": {
+      "run_date": "2026-12-01",
+      "recall_any_at_10": {"hits": 91, "total": 94, "percent": 96.81},
+      "recall_all_at_10": {"hits": 74, "total": 94, "percent": 78.72}
+    },
+    "Memro hybrid drawer retrieval": {
+      "run_date": "2026-12-01",
+      "recall_any_at_10": {"hits": 90, "total": 94, "percent": 95.74},
+      "recall_all_at_10": {"hits": 74, "total": 94, "percent": 78.72}
+    }
+  },
+  "answer_quality_pilot": {
+    "run_date": "2026-12-07",
+    "questions": 6,
+    "reader_and_blinded_judge": "Codex gpt-6-luna, high reasoning",
+    "correct": {"Memro": "1/6", "Mem0": "1/6", "MemPalace": "3/6"},
+    "note": "Small smoke test only; not statistically meaningful and not a substitute for a full, blinded answer-quality run. Each arm received retrieved evidence under a fixed evidence budget."
+  },
+  "supermemory": {
+    "status": "stopped_without_scores",
+    "note": "The local self-hosted server queued a 12-question pilot but did not finish indexing within the timebox and reached approximately 1.9 GB RSS. No score is reported."
+  },
+  "limitations": [
+    "Mem0 is a raw-turn retrieval configuration with infer=False, not its model-extracted memory workflow.",
+    "Memro and MemPalace retrieval figures are from December 1; Mem0 was run December 7. Hardware load and query timing conditions were not controlled across dates, so latency is not directly comparable.",
+    "Systems differ in storage representation, extraction, chunking, and retrieval configuration; these results are a pilot, not a controlled product-level ranking.",
+    "Supermemory produced no completed result."
+  ]
+}

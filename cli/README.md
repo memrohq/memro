@@ -118,11 +118,16 @@ npx memro-cli connect --project
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.
-   Cross-worktree overlaps send one inbox notice per file pair per hour and
-   appear as a conflict pair on the board. `git commit` and `git push` compare
-   staged or outgoing paths with other live holds and reported branch changes;
-   those cross-worktree checks warn and recommend a rebase order. A same-folder
-   WIP refusal can be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
+   Declare expected modules with `npx memro-cli plan cli/src server/internal`.
+   The local coordinator periodically runs Git merge prediction between live
+   branches and after edits; clean merges are silent. A real conflict gives
+   both agents file and line guidance, sends one inbox notice per pair per hour,
+   and appears on both board cards. Cross-machine prediction shares changed
+   line ranges only, never file contents. `memro land` queues one branch at a
+   time, respects a stacked PR's base, and tells affected live agents to rebase
+   and rerun tests. Git writes in another live agent's worktree are denied;
+   after human approval where the tool supports a native permission prompt. On tools without hook-driven approval, Codex included, the write stays denied until the human launches an approved retry with `MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE=1`; this override is never shown to the agent.
+   A same-folder WIP refusal can still be approved with `MEMRO_ALLOW_WIP_COMMIT=1`.
    Pass `--no-hooks` to skip lifecycle hooks. `disconnect` removes Memro's
    registrations.
 
@@ -165,6 +170,49 @@ open Codex in the project once and choose to trust it. Until then it uses your
 global Memro setup, and `npx memro-cli doctor` says so.
 
 ---
+
+## Hosted Workspace SSH
+
+Open an interactive shell in a hosted workspace with a one-hour Memro SSH
+certificate:
+
+```bash
+npx memro-cli ssh <workspace-name-or-id>
+```
+
+On first use, the CLI requests a Memro email code and exchanges it for a normal
+account session. It keeps that session in `~/.memro/ssh-session.json` with
+owner-only permissions; it is separate from the API key used by Memro tools.
+Remove that file to sign out, or set `MEMRO_SESSION_TOKEN` for an existing
+session. API keys cannot issue workspace SSH certificates.
+
+For SSH-aware tools, write entries for workspaces you can access to
+`~/.ssh/config`:
+
+```bash
+npx memro-cli ssh --config
+ssh memro-<workspace-id>
+```
+
+The command refreshes the short-lived certificates and replaces only Memro's
+managed config block. Run it again after one hour. VS Code Remote-SSH, Cursor,
+and JetBrains Gateway can connect using the `memro-<workspace-id>` host entry.
+`scp` and `rsync` can use the same host alias, for example:
+
+```bash
+scp ./notes.txt memro-<workspace-id>:/workspace/notes.txt
+rsync -av ./src/ memro-<workspace-id>:/workspace/src/
+```
+
+SSH access follows the workspace owner/team-admin rule. The CLI creates a new
+temporary user key when it requests a certificate; `ssh <workspace>` removes
+it when the session ends. `ssh --config` stores the key and one-hour
+certificate under `~/.memro/ssh` and writes paths in OpenSSH-compatible form.
+Running `ssh --config` again replaces those files. The Memro server never
+receives the private key. Agent forwarding, X11, and remote port forwarding
+are disabled; local forwarding to a workspace's own loopback address is
+available for previews. The sandbox has no external network and the tunnel
+does not open a host SSH port.
 
 ## Commands
 

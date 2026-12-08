@@ -16,7 +16,10 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { memroHome } from "./home.js";
 import { pathToFileURL } from "node:url";
+import { startConflictMonitor } from "./conflicts.js";
+import { readState, setConflicts as persistConflicts } from "./status.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -25,9 +28,9 @@ const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for
 const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
 
-export const localFile = () => path.join(os.homedir(), ".memro", "local.json");
+export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Claims survive a restart: saved shortly after each change and on shutdown.
-const stateFile = () => path.join(os.homedir(), ".memro", "local-state.json");
+const stateFile = () => path.join(memroHome(), ".memro", "local-state.json");
 export function readLocal() {
   try { return JSON.parse(fs.readFileSync(localFile(), "utf8")); } catch { return {}; }
 }
@@ -286,6 +289,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
   let saveTimer = null;
+  let conflictMonitor = null;
   const save = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -294,7 +298,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
-    onChange: () => { saveTimer ||= setTimeout(save, 200); },
+    onChange: () => { saveTimer ||= setTimeout(save, 200); conflictMonitor?.changed({}); },
   });
   const syncMode = createSyncModeController();
 
@@ -310,6 +314,10 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
+    if (req.method === "POST" && url.pathname === "/coordination/conflicts/changed") {
+      conflictMonitor?.changed({});
+      return send(200, { accepted: true });
+    }
     const route = c.routes[`${req.method} ${url.pathname}`];
     if (!route) return send(404, "Not served by the local coordinator");
     let body = {};
@@ -327,6 +335,22 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     server.listen({ port, host: "127.0.0.1", backlog: 4096 }, resolve);
   });
   writeLocal({ port: server.address().port, token, machine_id: machine, pid: process.pid });
+  conflictMonitor = startConflictMonitor({
+    getClaims: () => c.routes["GET /coordination/active"]({})[1].claims,
+    cloud,
+    fetchImpl,
+    setConflicts(session, conflicts) {
+      persistConflicts(session, conflicts);
+      const claims = c.routes["GET /coordination/active"]({})[1].claims;
+      const current = claims.find((item) => item.session_id === session && item.resource === `agents/${session}`);
+      if (!current) return;
+      const savedStatus = readState(session);
+      const status = { ...(current.status || {}), conflicts: savedStatus.conflicts || [], waiting_reason: savedStatus.waiting_reason || null };
+      if (JSON.stringify(status) === JSON.stringify(current.status || {})) return;
+      c.routes["POST /coordination/claim"]({ resource: current.resource, session_id: session, repo_id: current.repo_id,
+        intent: current.reason, status, ttl_seconds: 7200 });
+    },
+  });
 
   let last = 0;
   let retryAt = 0;
@@ -434,7 +458,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   tick();
   return {
     server, coordinator: c, port: server.address().port, token, machine, tick,
-    close: () => { closing = true; clearInterval(timer); streamController?.abort(); save(); server.close(); },
+    close: () => { closing = true; clearInterval(timer); streamController?.abort(); conflictMonitor.stop(); save(); server.close(); },
   };
 }
 
@@ -470,7 +494,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
 /** The cloud key memro connect saved, like the hook's loadConfig. */
 export function cloudConfig(env = process.env) {
   let creds = {};
-  try { creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
   const apiKey = env.MEMRO_API_KEY || creds.api_key;
   const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
   return apiKey ? { api, apiKey } : null;

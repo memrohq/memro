@@ -56,3 +56,13 @@ def test_explicit_limit_wins_and_bad_budget_is_ignored():
     assert kw["limit"] == 10
     _, kw = recall([], token_budget="lots")
     assert kw["limit"] == 5
+
+
+def test_context_budget_keeps_grouping_and_newest_sessions_first():
+    contexts = [
+        {"session_id": "new", "items": [{"content": "Current plan is Orion."}]},
+        {"session_id": "old", "items": [{"content": "Old plan was Cedar."}]},
+    ]
+    fitted = srv._fit_context_budget(contexts, 100)
+    assert [c["session_id"] for c in fitted] == ["new", "old"]
+    assert sum(srv._tokens(item) for c in fitted for item in c["items"]) <= 100

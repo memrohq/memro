@@ -1,0 +1,181 @@
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { memroHome } from "./home.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const MAX_PATHS = 100;
+const TAG = "memro-plan:";
+
+function cleanPath(value) {
+  return String(value || "").trim().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^(\.\/)+/, "").replace(/\/$/, "");
+}
+
+/** Resolve plan paths to repo-relative paths, rejecting paths outside the repo. */
+export function normalizePlanPaths(paths, cwd = process.cwd()) {
+  const root = path.resolve(cwd);
+  return [...new Set((Array.isArray(paths) ? paths : [paths])
+    .flatMap((value) => String(value || "").split(","))
+    .map((value) => {
+      let file = value.trim();
+      if (!file) return "";
+      if (path.isAbsolute(file)) {
+        const relative = path.relative(root, path.resolve(file));
+        if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return "";
+        file = relative;
+      }
+      file = cleanPath(file);
+      if (!file || file === ".." || file.startsWith("../") || file.includes("/../")) return "";
+      return file;
+    })
+    .filter(Boolean))].slice(0, MAX_PATHS);
+}
+
+export function pathsOverlap(a, b) {
+  const left = cleanPath(a);
+  const right = cleanPath(b);
+  return Boolean(left && right && (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
+}
+
+export function encodePlan({ paths, branch, checkout }) {
+  return TAG + JSON.stringify({ paths: normalizePlanPaths(paths), branch: branch || "", checkout: checkout || "" });
+}
+
+export function decodePlan(intent = "") {
+  const text = typeof intent === "string" ? intent : "";
+  const index = text.indexOf(TAG);
+  if (index < 0) return null;
+  try {
+    const data = JSON.parse(text.slice(index + TAG.length));
+    return { ...data, paths: normalizePlanPaths(data.paths || []) };
+  } catch { return null; }
+}
+
+const sessionOf = (claim) => claim?.session_id || claim?.session || "";
+const resourceOf = (claim) => claim?.resource || "";
+const reasonOf = (claim) => claim?.reason || claim?.intent || "";
+
+/** Compare a task plan with live plans and current file claims in the same repo. */
+export function planOverlaps({ paths, claims = [], session = "", repo = "", repoID = "" }) {
+  const mine = normalizePlanPaths(paths);
+  const found = new Map();
+  for (const claim of claims) {
+    const other = sessionOf(claim);
+    if (!other || other === session) continue;
+    const resource = resourceOf(claim).replace(/\\/g, "/");
+    const plan = decodePlan(reasonOf(claim));
+    if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
+    if (!plan && repoID && claim.repo_id && claim.repo_id !== repoID) continue;
+    const candidates = plan
+      ? plan.paths
+      : (repo && resource.startsWith(`${repo}/`) ? [resource.slice(repo.length + 1)] : []);
+    const overlaps = mine.filter((a) => candidates.some((b) => pathsOverlap(a, b))).map((a) => {
+      const b = candidates.find((x) => pathsOverlap(a, x));
+      return { planned: a, with_path: b };
+    });
+    if (overlaps.length) {
+      const row = found.get(other) || { session: other, branch: plan?.branch || "", plan: Boolean(plan), overlaps: [] };
+      row.overlaps.push(...overlaps);
+      found.set(other, row);
+    }
+  }
+  return [...found.values()].map((row) => ({ ...row, overlaps: [...new Map(row.overlaps.map((x) => [`${x.planned}\0${x.with_path}`, x])).values()] }));
+}
+
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "" }) {
+  const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
+  const notes = ["Before editing, declare the directories or modules you expect to change with `memro plan <paths...>`. Plans are advisory; files are still free to edit."];
+  for (const row of overlaps) {
+    const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
+    notes.push(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
+  }
+  return notes.join("\n");
+}
+
+/** Pull explicit repo paths from a task prompt for an immediate first-pass check. */
+export function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
+  const candidates = String(prompt || "").match(/(?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+(?:\.[\w.-]+)?|\b[\w.-]+\.(?:js|jsx|ts|tsx|go|py|rs|md|yml|yaml|json|toml|sql|css|html)\b/g) || [];
+  return normalizePlanPaths(candidates, cwd);
+}
+
+const promptFile = (session, home = memroHome()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);
+
+/** Return true once per task, so later turns do not repeat the declaration request. */
+export function firstPlanPrompt(session, task, { home = memroHome(), write = true } = {}) {
+  if (!session || !task) return false;
+  const file = promptFile(session, home);
+  const key = crypto.createHash("sha256").update(String(task).trim()).digest("hex").slice(0, 20);
+  let previous = "";
+  try { previous = JSON.parse(fs.readFileSync(file, "utf8")).task; } catch { /* first prompt */ }
+  if (previous === key) return false;
+  if (write) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ task: key, at: new Date().toISOString() }), { mode: 0o600 });
+    } catch { /* a read-only checkout still gets the guidance once per invocation */ }
+  }
+  return true;
+}
+
+/** Stable per-worktree lease identity for `memro plan`; it contains no plan text. */
+export function planLeaseIdentity(repoID, branch, checkout) {
+  const key = crypto.createHash("sha256").update(`${repoID}\0${branch}\0${checkout}`).digest("hex").slice(0, 24);
+  return { resource: `plans/${repoID}/${key}`, session: `plan:${key}` };
+}
+
+/** Stable remote identity, or a local git-common-dir identity for private repos. */
+export function planRepoKey(repoID, cwd = process.cwd()) {
+  if (repoID) return repoID;
+  let common = "";
+  try {
+    let gitDir = path.join(cwd, ".git");
+    if (fs.statSync(gitDir).isFile()) {
+      const pointer = fs.readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1];
+      if (pointer) {
+        gitDir = path.resolve(cwd, pointer);
+        const commonDir = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+        if (commonDir) gitDir = path.resolve(gitDir, commonDir);
+      }
+    }
+    common = gitDir;
+    const config = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+    const section = config.match(/^\s*\[remote "origin"\]([^[]*)/m)?.[1] || "";
+    const remote = section.match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim() || "";
+    if (remote) {
+      let host = "", repoPath = "";
+      if (/^[^/]+@[^:]+:.+/.test(remote)) {
+        const match = remote.match(/^[^@]+@([^:]+):(.+)$/);
+        host = match?.[1] || "";
+        repoPath = match?.[2] || "";
+      } else {
+        const parsed = new URL(remote);
+        host = parsed.hostname;
+        repoPath = parsed.pathname;
+      }
+      repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+      if (host && repoPath && repoPath.split("/").length >= 2)
+        return crypto.createHash("sha256").update(`${host.toLowerCase()}/${repoPath}`).digest("hex");
+    }
+  } catch { /* fall back for unusual Git config layouts */ }
+  if (common) return `local-${crypto.createHash("sha256").update(common.toLowerCase()).digest("hex").slice(0, 20)}`;
+  try {
+    const remote = execFileSync("git", ["remote", "get-url", "origin"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500 }).trim();
+    let host = "", repoPath = "";
+    if (/^[^/]+@[^:]+:.+/.test(remote)) {
+      const match = remote.match(/^[^@]+@([^:]+):(.+)$/);
+      host = match?.[1] || "";
+      repoPath = match?.[2] || "";
+    } else {
+      const parsed = new URL(remote);
+      host = parsed.hostname;
+      repoPath = parsed.pathname;
+    }
+    repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+    if (host && repoPath && repoPath.split("/").length >= 2) return crypto.createHash("sha256").update(`${host.toLowerCase()}/${repoPath}`).digest("hex");
+  } catch { /* local-only repository */ }
+  try {
+    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500 }).trim();
+    return common ? `local-${crypto.createHash("sha256").update(common.toLowerCase()).digest("hex").slice(0, 20)}` : "local";
+  } catch { return "local"; }
+}

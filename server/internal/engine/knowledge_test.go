@@ -223,11 +223,11 @@ func TestPickDiverseSpreadsAcrossConversations(t *testing.T) {
 		t.Fatalf("one per conversation first, ungrouped memories stand alone: %v", got)
 	}
 	got = pickDiverse(order, group, 7, 1)
-	if !slices.Equal(got[5:], []uuid.UUID{a2, a3}) {
-		t.Fatalf("remaining places are filled in rank order: %v", got)
+	if !slices.Equal(got, []uuid.UUID{a1, b1, solo1, solo2, c1}) {
+		t.Fatalf("hard cap keeps at most one result from each session: %v", got)
 	}
-	if got := pickDiverse(order, group, 4, 2); !slices.Equal(got, []uuid.UUID{a1, a2, b1, solo1}) {
-		t.Fatalf("cap of two: %v", got)
+	if got := pickDiverse(order, group, 4, 2); !slices.Equal(got, []uuid.UUID{a1, b1, solo1, solo2}) {
+		t.Fatalf("unique sessions fill the first pass before using the cap of two: %v", got)
 	}
 }
 
