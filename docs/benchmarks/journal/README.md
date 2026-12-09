@@ -6,6 +6,8 @@ Internal engineering journal tracking Memro's memory retrieval quality, benchmar
 
 ## Entries (Newest First)
 
+- **[2026-12-10: What Agents Save, and Should the Prompt Hook Recall?](2026-12-10-memory-save-audit-and-prompt-recall.md)**: audit of 99 agent-saved memories in one account: ~60 useful, ~14 without a project name, ~7 duplicates, ~7 stale status. Save guidance updated. A 20-prompt pilot of searching by the user's prompt showed ~50% off-topic results (another project's memories ranked first for a deploy prompt), so prompt-time recall waits for project-scoped memories.
+
 - **[2026-12-09: One Script to Reproduce the Memro, Mem0 and MemPalace Comparison](2026-12-09-reproduce-retrieval-comparison.md)**: `reproduce_retrieval_comparison.sh` reruns the Dec 8 comparison from a clean checkout on macOS. Mem0 raw (91/86) and MemPalace raw (93/89) reproduce exactly; Memro on main gets 93/94 any and 88/94 all (Dec 8: 94/86). No difference is significant (p = 0.5 and 1.0).
 
 - **[2026-12-08: LongMemEval Retrieval Quality](2026-12-08-longmemeval-retrieval-quality.md)**: same-day 100-question comparison. MMR raises all-session retrieval 74/94 → 86/94 and distinct-session mean 4.44 → 7.56, but direct answer-exchange coverage drops; grouped context raises it to 65/94. Corrected top-10 Mem0 raw ties Memro on all-session coverage; MemPalace is +3 with no significant paired difference. No answer model/judge or Mem0 extraction run.
