@@ -1,5 +1,7 @@
 # Quickstart
 
+> Also on memro.co: [memro.co/docs/quickstart.html](https://memro.co/docs/quickstart.html)
+
 ## Give your coding tools a memory (1 minute)
 
 ```bash

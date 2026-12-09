@@ -1,5 +1,7 @@
 # Contributing a Connector to Memro
 
+> Also on memro.co: [memro.co/docs/add-a-connector.html](https://memro.co/docs/add-a-connector.html)
+
 Memro connects to external developer tools, productivity platforms, and knowledge bases to give AI agents persistent memory. 
 
 You can add support for any REST API service in **under 15 minutes** using Memro's **Declarative Connector Engine (DCE)** without writing Go code!

@@ -1,5 +1,7 @@
 # Concepts
 
+> Also on memro.co: [memro.co/docs/concepts.html](https://memro.co/docs/concepts.html)
+
 ## Agents
 
 An **agent** owns memories. Every request acts as exactly one agent, and an

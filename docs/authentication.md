@@ -1,5 +1,7 @@
 # Authentication
 
+> Also on memro.co: [memro.co/docs/authentication.html](https://memro.co/docs/authentication.html)
+
 Every request acts as one agent. There are three credentials; send one.
 
 | Credential | Header | Used by |

@@ -1,5 +1,7 @@
 # Limits and errors
 
+> Also on memro.co: [memro.co/docs/limits-and-errors.html](https://memro.co/docs/limits-and-errors.html)
+
 ## Errors
 
 Failed requests return a 4xx/5xx status with a short plain-text message:

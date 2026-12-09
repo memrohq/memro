@@ -1,5 +1,7 @@
 # Connectors
 
+> Also on memro.co: [memro.co/docs/connectors.html](https://memro.co/docs/connectors.html)
+
 Connectors sync content from the tools your team uses into an agent's
 memory, and keep it current. Each connection belongs to the dashboard user
 who made it; their memories are private to their agent, like any other.

@@ -1,5 +1,7 @@
 # JavaScript / TypeScript SDK
 
+> Also on memro.co: [memro.co/docs/sdk-javascript.html](https://memro.co/docs/sdk-javascript.html)
+
 ```bash
 npm install @memro/sdk     # Node.js 18+, Deno, Bun, browsers; ESM and CommonJS
 ```
