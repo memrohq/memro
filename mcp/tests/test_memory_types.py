@@ -50,5 +50,5 @@ def test_explicit_types_are_kept():
 def test_instructions_explain_the_types_and_what_to_skip():
     text = srv.INSTRUCTIONS
     for word in ('"semantic"', '"profile"', '"procedural"', '"episodic"', "leave the type out",
-                 "routine events", "summaries"):
+                 "routine events", "summaries", "goes stale", "update_memory", "Before acting on"):
         assert word in text, word

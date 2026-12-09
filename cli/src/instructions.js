@@ -17,11 +17,13 @@ export const BLOCK = `${START}
 Memro is my long-term memory across tools and sessions (MCP server \`memro\`). Use it without being asked:
 - At the start of a task, call \`recall\` with a short query about it and use what comes back.
 - Before answering about earlier work, decisions, rules or preferences ("what did we decide about X?", "what's our rule for Y?"), call \`recall\` first, before searching files: Memro holds what was decided, and files can be incomplete.
-- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from me, or an important project constraint.
+- Before acting on or advising about something with a history (a deploy, a release, a post, an account), \`recall\` it first.
+- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from me, or an important project constraint. Name the project, and date decisions and events.
+- If a memory already says it, or is now wrong, call \`update_memory\` with its id instead of saving another.
 
 Types: \`semantic\` for facts ("Memro uses PostgreSQL"), \`profile\` for my preferences and working style ("User prefers reviewing migrations before deploys"), \`procedural\` for how-tos ("To run integration tests, start PostgreSQL first"), \`episodic\` for significant events ("The billing isolation tests passed"). If unsure, leave the type out and Memro chooses.
 
-Don't save routine events (connecting a tool, starting a session), passing status, facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything I ask you not to keep. Don't announce routine saves.
+Don't save routine events (connecting a tool, starting a session), status that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything I ask you not to keep. Don't announce routine saves.
 ${END}`;
 
 // Same guidance as BLOCK, for a project's own instructions file. It names the
@@ -33,11 +35,13 @@ export const PROJECT_BLOCK = `${START}
 Memro is the long-term memory for this project (MCP server \`memro\`). Use it without being asked:
 - At the start of a task, call \`recall\` with a short query about it and use what comes back.
 - Before answering about earlier work, decisions, rules or preferences ("what did we decide about X?", "what's our rule for Y?"), call \`recall\` first, before searching files: Memro holds what was decided, and files can be incomplete.
-- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from the user, or an important constraint of this project. Name the project in the sentence.
+- Before acting on or advising about something with a history (a deploy, a release, a post, an account), \`recall\` it first.
+- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from the user, or an important constraint of this project. Name the project, and date decisions and events.
+- If a memory already says it, or is now wrong, call \`update_memory\` with its id instead of saving another.
 
 Types: \`semantic\` for facts ("Memro uses PostgreSQL"), \`profile\` for the user's preferences and working style ("User prefers reviewing migrations before deploys"), \`procedural\` for how-tos ("To run integration tests, start PostgreSQL first"), \`episodic\` for significant events ("The billing isolation tests passed"). If unsure, leave the type out and Memro chooses.
 
-Don't save routine events (connecting a tool, starting a session), passing status, facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything this project's rules keep private. Don't announce routine saves.
+Don't save routine events (connecting a tool, starting a session), status that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything this project's rules keep private. Don't announce routine saves.
 ${END}`;
 
 const globalBlockPattern = new RegExp(`\\n*${START}[\\s\\S]*?${END}\\n*`, "g");

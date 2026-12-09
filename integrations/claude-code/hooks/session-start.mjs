@@ -14,8 +14,10 @@ const LIMIT = 8;
 // Keep in step with cli/src/instructions.js (PROJECT_BLOCK) and the MCP server's INSTRUCTIONS.
 const NOTE = `Memro is the long-term memory for this project (MCP server \`memro\`). Use it without being asked:
 - Before answering about earlier work, decisions, rules or preferences, call \`recall\` first, before searching files: Memro holds what was decided, and files can be incomplete.
-- Call \`remember\` with one short, self-contained sentence that names the project when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from the user, or an important constraint.
-Never store secrets (keys, passwords, tokens). Don't announce routine saves.`;
+- Before acting on or advising about something with a history (a deploy, a release, a post, an account), \`recall\` it first.
+- Call \`remember\` with one short, self-contained sentence that names the project when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from the user, or an important constraint. Date decisions and events.
+- If a memory already says it, or is now wrong, call \`update_memory\` with its id instead of saving another.
+Don't save status that goes stale ("PR open", "next: …"); save the outcome instead. Never store secrets (keys, passwords, tokens). Don't announce routine saves.`;
 
 function apiKey() {
   if (process.env.CLAUDE_PLUGIN_OPTION_API_KEY) return process.env.CLAUDE_PLUGIN_OPTION_API_KEY;
