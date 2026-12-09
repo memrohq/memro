@@ -4,7 +4,7 @@
   "description": "Memro — verified memory infrastructure for AI agents",
   "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
   "homepage": "https://memro.co",
-  "funding": "https://buymeacoffee.com/memro.co",
+  "funding": ["https://github.com/sponsors/memrohq", "https://buymeacoffee.com/memro.co"],
   "repository": { "type": "git", "url": "https://github.com/memrohq/memro", "directory": "cli" },
   "type": "module",
   "bin": { "memro-cli": "bin/memro.js", "memro": "bin/memro.js" },
