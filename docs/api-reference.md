@@ -1,5 +1,7 @@
 # API reference
 
+> Also on memro.co: [memro.co/docs/api-reference.html](https://memro.co/docs/api-reference.html)
+
 Base URL: `https://api.memro.co` (self-hosted: `http://localhost:8081`).
 Requests and responses are JSON unless noted. Send a credential as described
 in [Authentication](authentication.md); 🔒 marks endpoints that need one.

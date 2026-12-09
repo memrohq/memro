@@ -1,5 +1,7 @@
 # MCP server
 
+> Also on memro.co: [memro.co/docs/mcp.html](https://memro.co/docs/mcp.html)
+
 Memro's MCP server lets any [Model Context Protocol](https://modelcontextprotocol.io)
 client store and recall memories: Claude Code, Codex, Cursor, VS Code,
 Windsurf, Gemini CLI, OpenCode, Antigravity, Claude Desktop and others.

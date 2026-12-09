@@ -1,5 +1,7 @@
 # Python SDK
 
+> Also on memro.co: [memro.co/docs/sdk-python.html](https://memro.co/docs/sdk-python.html)
+
 ```bash
 pip install memro    # Python 3.8+
 ```

@@ -1,5 +1,7 @@
 # Self-hosting
 
+> Also on memro.co: [memro.co/docs/self-hosting.html](https://memro.co/docs/self-hosting.html)
+
 Memro is one Go service plus PostgreSQL with pgvector. The dashboard and the
 MCP server are optional. Self-hosting is free for non-commercial use under the
 [PolyForm Noncommercial License](../LICENSE); commercial products use Memro

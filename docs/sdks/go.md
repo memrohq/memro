@@ -1,5 +1,7 @@
 # Go SDK
 
+> Also on memro.co: [memro.co/docs/sdk-go.html](https://memro.co/docs/sdk-go.html)
+
 ```bash
 go get github.com/memrohq/memro/sdk/go
 ```
