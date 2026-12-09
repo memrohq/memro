@@ -54,11 +54,15 @@ the task (project, topic, people involved) and use what comes back.
 - Before answering about earlier work, decisions, rules or preferences ("what did \
 we decide about X?", "what's our rule for Y?"), call `recall` first, before \
 searching files: Memro holds what was decided, and files can be incomplete.
+- Before acting on or advising about something with a history (a deploy, a \
+release, a post, an account), `recall` it first.
 - Call `remember` with one short, self-contained sentence when something will \
 matter in a later session: a decision and why, a fix or workflow worth reusing, \
-a preference or correction from the user, or an important project constraint.
-- When a recalled memory is wrong or out of date, call `update_memory` with its \
-id, the corrected sentence and why, instead of saving a second, contradicting one.
+a preference or correction from the user, or an important project constraint. \
+Name the project, and date decisions and events.
+- When a recalled memory is wrong or out of date, or already says what you'd \
+save, call `update_memory` with its id, the corrected sentence and why, instead \
+of saving a second one.
 
 Types: "semantic" for facts ("Memro uses PostgreSQL"), "profile" for the user's \
 preferences and working style ("User prefers reviewing migrations before \
@@ -66,8 +70,8 @@ deploys"), "procedural" for how-tos ("To run integration tests, start PostgreSQL
 first"), "episodic" for significant events ("The billing isolation tests \
 passed"). If unsure, leave the type out and Memro chooses.
 
-Don't save routine events (connecting a tool, starting a session), passing \
-status, facts Memro already has (recall first), or summaries of a whole \
+Don't save routine events (connecting a tool, starting a session), status \
+that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole \
 conversation. Never store secrets (API keys, passwords, tokens, private keys) or \
 anything the user asks you not to keep. Don't announce routine saves; mention a \
 memory only when it changes your answer."""

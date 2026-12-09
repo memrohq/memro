@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BLOCK, START, upsertBlock, removeBlock, installInstructions, uninstallInstructions } from "../src/instructions.js";
+import { BLOCK, PROJECT_BLOCK, START, upsertBlock, removeBlock, installInstructions, uninstallInstructions } from "../src/instructions.js";
 
 const mine = "# My rules\n\nAlways use tabs.\n";
 
@@ -20,8 +20,12 @@ test("the block is added once, refreshed in place and removed cleanly", () => {
   assert.equal(removeBlock(upsertBlock("")), "");
 });
 
+test("the block asks to update instead of duplicating, and to skip stale status", () => {
+  for (const must of ["update_memory", "goes stale", "Before acting on"]) assert.ok(BLOCK.includes(must) && PROJECT_BLOCK.includes(must), must);
+});
+
 test("the block stays well under Windsurf's 6,000-character limit", () => {
-  assert.ok(BLOCK.length < 1500, `block is ${BLOCK.length} chars`);
+  assert.ok(BLOCK.length < 2000, `block is ${BLOCK.length} chars`);
 });
 
 test("install keeps the user's file and permissions; uninstall restores it", () => {
