@@ -1036,7 +1036,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
     if (now && now !== last.now) shareActivity(cfg, session, [{ kind: "step", text: now }]); // never throws or blocks
-    return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), { cfg, session, tool });
+    const ctx = await postToolResult(input, cfg, session, tool);
+    return coordination.onToolDone(input, (await shellWritesAfter(input, cfg, session, tool)) || ctx, { cfg, session, tool });
   }
   if (event !== "PreToolUse") return null;
   // An agent can work with no prompt typed: Codex goals and `/loop` continue on
@@ -1090,6 +1091,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     }
     if (verdict?.warn) warnings.push(verdict.warn);
   }
+  if (command) shellSnapshot(input, session);
   for (const file of command ? shellFiles(command) : TOOLS[tool].files(input)) {
     const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
       if (err.status !== 429) throw err;
@@ -1116,9 +1118,11 @@ export const MEMRO_COORDINATION = /^mcp__memro__(claim_task|heartbeat_task|relea
 // shared checkout is every agent's work, not only the caller's.
 const GIT_WIPES = /\bgit\s+(?:-C\s+\S+\s+)?(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:\s|$)|\.(?=\s|$|[;&|])|[^-\s;&|]\S*(?=\s*(?:$|[;&|]))))/;
 
-/** Files a shell command writes or deletes: redirects, tee, sed -i and rm.
- * shortcut: a heuristic, not a shell parser; paths with globs or variables and
- * writes by other programs (cp, mv, scripts) go unclaimed. */
+/** Files a shell command writes or deletes: redirects, tee, sed -i, rm, touch,
+ * and what cp, mv and ln write to.
+ * shortcut: a heuristic, not a shell parser; paths with globs or variables go
+ * unclaimed here, and scripts' writes are caught after the command instead
+ * (shellWritesAfter). */
 export function shellFiles(command = "") {
   const files = [];
   // A heredoc's body is input to a command, not shell: its "> x" and words aren't writes.
@@ -1127,7 +1131,7 @@ export function shellFiles(command = "") {
   // grep "a\|b"): hide them until the file names are picked out.
   command = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => q.replace(/[<>;|&\n]/g, (c) => QUOTED[c]));
   let dir = ""; // where a cd moved the command: "" not moved, null somewhere we can't know
-  const at = (f) => (path.isAbsolute(f) || /^[A-Za-z]:[\\/]/.test(f) ? f : dir === null ? "" : dir ? path.join(dir, f) : f);
+  const at = (f) => (f = tilde(f), path.isAbsolute(f) || /^[A-Za-z]:[\\/]/.test(f) ? f : dir === null ? "" : dir ? path.join(dir, f) : f);
   for (const seg of command.split(/&&|\|\||[;|\n]/)) {
     const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
     for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(at(m[1]));
@@ -1136,11 +1140,12 @@ export function shellFiles(command = "") {
       if (/^\d*(?:<|>>?)&?$/.test(words[i])) i++; // "< in", "2> err": the next word belongs to the redirect
       else if (!words[i].startsWith("-") && !/[<>]/.test(words[i])) args.push(words[i]);
     }
-    if (words[0] === "tee" || words[0] === "rm") files.push(...args.map(at));
+    if (["tee", "rm", "touch", "mv"].includes(words[0])) files.push(...args.map(at));
+    if ((words[0] === "cp" || words[0] === "ln") && args.length > 1) files.push(at(args.at(-1)));
     // sed -i [''] 'script' file…: the files are what follows the script.
     if (words[0] === "sed" && words.some((w) => /^-[a-zA-Z]*i/.test(w))) files.push(...args.filter((w) => w !== "").slice(1).map(at));
     if (words[0] === "cd") {
-      const to = args[0] || "";
+      const to = tilde(args[0] || "");
       dir = !to || to === "-" || /[$`~*?]/.test(to) || dir === null ? null : path.isAbsolute(to) ? to : path.join(dir || ".", to);
     }
   }
@@ -1148,6 +1153,7 @@ export function shellFiles(command = "") {
     .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
     .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
 }
+const tilde = (p) => p.replace(/^~(?=[\\/]|$)/, os.homedir());
 const QUOTED = { "<": "\uE000", ">": "\uE001", ";": "\uE002", "|": "\uE003", "&": "\uE004", "\n": "\uE005" };
 const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k]));
 
@@ -1324,6 +1330,74 @@ async function postToolResult(input, cfg, session) {
   return null;
 }
 
+// Commands whose writes shellFiles can't see: scripts and archive or sync tools.
+// shortcut: only these get the before/after look, to keep a git status off every ls.
+const OPAQUE_WRITERS = /(?:^|[\s;&|(])(?:python3?|node|perl|ruby|deno|bun|php|rsync|patch|unzip|tar|awk|gawk)(?=\s|$)/;
+
+const shellSnapFile = (session) => path.join(memroHome(), ".memro", "hooks", `shell-${session.replace(/[^\w-]/g, "_")}.json`);
+
+/** Each changed file in the repo at `top`, as path -> "status mtime". */
+function dirtyFiles(top) {
+  let out = ""; // not git(): its trim would eat the leading space of " M file"
+  try { out = execFileSync("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: top, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }); } catch { /* not a repo */ }
+  const files = {};
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (entry.length < 4) continue;
+    if (/^[RC]/.test(entry)) i++; // a rename's old path follows it
+    const file = path.join(top, entry.slice(3));
+    let mtime = -1;
+    try { mtime = fs.statSync(file).mtimeMs; } catch { /* deleted */ }
+    files[file] = `${entry.slice(0, 2)} ${mtime}`;
+  }
+  return files;
+}
+
+// git names files by real path (macOS /var is /private/var); compare like with like.
+const realDir = (d) => { try { return fs.realpathSync(d); } catch { return d; } };
+
+/** The repos a command works in: the cwd's and those it cds into. */
+function commandRepos(command, cwd) {
+  const dirs = [cwd, ...[...command.matchAll(/(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)].map((m) => path.resolve(cwd, tilde(m[1].replace(/^(["'])(.*)\1$/, "$2"))))];
+  return [...new Set(dirs.map((d) => git(d, "rev-parse", "--show-toplevel")).filter(Boolean))];
+}
+
+/** Before a script runs: note what is already changed, to tell its writes apart afterwards. */
+export function shellSnapshot(input, session) {
+  const command = String(input.tool_input?.command || "");
+  if (!OPAQUE_WRITERS.test(command)) return;
+  const repos = Object.fromEntries(commandRepos(command, input.cwd).map((top) => [top, dirtyFiles(top)]));
+  try {
+    fs.mkdirSync(path.dirname(shellSnapFile(session)), { recursive: true });
+    fs.writeFileSync(shellSnapFile(session), JSON.stringify({ id: input.tool_use_id || "", repos }));
+  } catch { /* no after-check this time */ }
+}
+
+/** After a script ran: claim the files it changed. They are written already, so
+ * one held by another agent can't be refused, only reported, for the agent to check. */
+export async function shellWritesAfter(input, cfg, session, tool) {
+  if (input.tool_name !== "Bash") return null;
+  let snap;
+  try { snap = JSON.parse(fs.readFileSync(shellSnapFile(session), "utf8")); fs.rmSync(shellSnapFile(session)); } catch { return null; }
+  if (snap.id && input.tool_use_id && snap.id !== input.tool_use_id) return null;
+  const command = String(input.tool_input?.command || "");
+  const notes = [];
+  for (const [top, before] of Object.entries(snap.repos || {})) {
+    for (const [file, now] of Object.entries(dirtyFiles(top))) {
+      // Another agent in this checkout may have saved files meanwhile: only the ones the command names are its own.
+      if (before[file] === now || !command.includes(path.basename(file))) continue;
+      const verdict = await claimFile(cfg, file, top, session, tool, { wait: false }).catch(() => null);
+      if (!verdict?.deny) continue;
+      log({ tool, session, resource: verdict.resource, outcome: "unclaimed-write", holder: verdict.holder });
+      notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.holder} is editing, without a claim. ` +
+        `Check \`git diff -- ${path.relative(realDir(input.cwd || top), file)}\`: if it overwrote their work, put theirs back. ` +
+        "Edit files another agent may hold with your edit tool, so Memro can claim them first.");
+    }
+  }
+  return notes.length ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notes.join("\n") } } : null;
+}
+
 /** Other agents with work in the checkout at `cwd`: who holds files there, or
  * has its status there (an idle agent's uncommitted edits are still on disk). */
 async function othersHere(cfg, cwd, session) {
@@ -1361,7 +1435,7 @@ function log(event) {
 export const flushReports = () => Promise.allSettled(reports.splice(0));
 
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
-async function claimFile(cfg, file, cwd, session, tool) {
+async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout } = locate(file, cwd);
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
@@ -1376,7 +1450,7 @@ async function claimFile(cfg, file, cwd, session, tool) {
   const ours = (r) => r.granted || r.holder_session === tool;
   let r = await claim();
   // Same checkout: wait in line for the holder's turn to end.
-  const waited = !ours(r) && whereOf(r.intent) === checkout ? waitMs() : 0;
+  const waited = wait && !ours(r) && whereOf(r.intent) === checkout ? waitMs() : 0;
   for (const until = Date.now() + waited; !ours(r) && Date.now() < until;) {
     await new Promise((done) => setTimeout(done, POLL_MS));
     r = await claim();
@@ -1402,8 +1476,9 @@ async function claimFile(cfg, file, cwd, session, tool) {
     log({ tool, session, resource, outcome: "cross-checkout-open", holder });
     return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
   }
-  log({ tool, session, resource, outcome: "deny", holder });
+  if (wait) log({ tool, session, resource, outcome: "deny", holder });
   return {
+    resource, what, holder,
     // Benchmark agents told "ask the user" stopped and lost the task; the file
     // is usually free again within a minute or two.
     deny: `Memro: ${what} is being changed by ${holder}${doing}${waited ? `, and was still held after waiting ${Math.round(waited / 1000)}s` : ""}. ` +
