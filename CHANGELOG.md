@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.7] - 2026-12-10
+
+Packages: `memro` 0.2.2 and `memro-mcp` 0.2.3 on PyPI (first release published by CI with trusted publishing). `@memro/sdk` 0.2.1 and `memro-cli` 0.1.13 are unchanged.
+
 ### Changed
 
 - **Releases publish to PyPI and npm without token secrets**: `release.yml` uses trusted publishing, so `memro`, `memro-mcp`, `@memro/sdk` and `memro-cli` are published by CI again (v0.1.1 and v0.1.2 had to be published by hand). npm packages now carry provenance.
