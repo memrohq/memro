@@ -122,7 +122,10 @@ npx memro-cli connect --project
    keep the message in the inbox for the next prompt or stop. One started
    with `memro run … --listen` takes the message as its next turn on any machine. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
-   `tee`, `sed -i`, `rm`) claims it, and `git stash`, `reset --hard`,
+   `tee`, `sed -i`, `rm`, `touch`, `cp`, `mv`, `ln`) claims it first; files a
+   script changes (`python`, `node`, `perl` and similar) are claimed after it
+   runs, and a script that writes is refused first when it names a file
+   another agent in the folder is editing; and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.

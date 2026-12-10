@@ -687,6 +687,13 @@ test("shellFiles finds what a command writes or deletes", () => {
   // A cd moves where relative paths land; a cd to somewhere unknown drops them.
   assert.deepEqual(shellFiles("cd sub && echo x > a.txt > /abs/b.txt"), [path.join("sub", "a.txt"), "/abs/b.txt"]);
   assert.deepEqual(shellFiles(`S=$(mktemp -d) && cd "$S" && node x.js > p.json; rm q.txt`), []);
+  // cp, mv and ln write their destination (mv also removes its source); touch writes each file.
+  assert.deepEqual(shellFiles("cp -r a.txt out/b.txt && mv old.js new.js && touch x.md && ln -s t link"), ["out/b.txt", "old.js", "new.js", "x.md", "link"]);
+  // Option values aren't files; -t names the destination folder.
+  assert.deepEqual(shellFiles(`touch -d "2 days ago" stamp.txt && cp -t out a.js b/c.js && mv -t dist x.js`),
+    ["stamp.txt", path.join("out", "a.js"), path.join("out", "c.js"), "x.js", path.join("dist", "x.js")]);
+  // A cd into ~ is a known place, not an unknown one.
+  assert.deepEqual(shellFiles("cd ~/w/site && sed -i '' s/a/b/ index.html && echo > ~/n.txt"), [path.join(os.homedir(), "w/site/index.html"), path.join(os.homedir(), "n.txt")]);
 });
 
 test("behind warns once a session when the checkout lags its upstream", () => {
@@ -1305,4 +1312,46 @@ test("a prompt answered past the budget still gets the repo's rules, from the fi
   } finally {
     globalThis.fetch = before;
   }
+});
+
+test("a script's writes are claimed after it runs, and one into a held file is reported", async () => {
+  const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-"));
+  // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "busy.txt"), "theirs\n");
+  fs.writeFileSync(path.join(repo, "other.txt"), "x\n");
+  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "add", "."], { cwd: repo });
+  execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "0"], { cwd: repo });
+  const { resource, checkout } = locate("busy.txt", repo);
+  serve((route, body) => (route === "/coordination/claim" && body.resource === resource
+    ? { granted: false, holder_session: "codex:1", intent: `Codex editing busy.txt [${checkout}]` } : route === "/coordination/claim" ? { granted: true } : {}));
+  const command = "python3 - <<EOF\nopen('busy.txt','w').write('mine')\nopen('new.txt','w').write('n')\nEOF";
+  const base = { session_id: "abcdef123456", cwd: repo, tool_name: "Bash", tool_input: { command }, tool_use_id: "t1" };
+  await handle({ ...base, hook_event_name: "PreToolUse" }, cfg);
+  fs.writeFileSync(path.join(repo, "busy.txt"), "mine");
+  fs.writeFileSync(path.join(repo, "new.txt"), "n");
+  fs.writeFileSync(path.join(repo, "other.txt"), "changed by someone else"); // not named by the command
+  calls.length = 0;
+  const out = await handle({ ...base, hook_event_name: "PostToolUse", tool_response: "" }, cfg);
+  const claimed = fileClaims().map((c) => c.body.resource.split("/").pop()).sort();
+  assert.deepEqual(claimed, ["busy.txt", "new.txt"]);
+  assert.match(out.hookSpecificOutput.additionalContext, /changed .*busy\.txt, which codex:1 is editing, without a claim/);
+  assert.match(out.hookSpecificOutput.additionalContext, /git -C ".+" diff -- busy\.txt/);
+});
+
+test("a script that writes a file another agent here is editing is refused before it runs", async () => {
+  const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-pre-"));
+  // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "busy.txt"), "theirs\n");
+  const { resource, checkout } = locate("busy.txt", repo);
+  serve((route) => (route === "/coordination/active"
+    ? { claims: [{ resource, session_id: "codex:1", reason: `Codex editing busy.txt [${checkout}]` }] } : route === "/coordination/claim" ? { granted: true } : {}));
+  const run = (command) => handle({ session_id: "abcdef123456", cwd: repo, tool_name: "Bash", tool_input: { command }, tool_use_id: "t2", hook_event_name: "PreToolUse" }, cfg);
+  const out = await run("python3 - <<EOF\np='busy.txt'\nopen(p,'w').write('mine')\nEOF");
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /busy\.txt, which codex:1 is editing/);
+  // Reading it is fine.
+  const read = await run("python3 -c \"print(open('busy.txt').read())\"");
+  assert.notEqual(read?.hookSpecificOutput?.permissionDecision, "deny");
 });

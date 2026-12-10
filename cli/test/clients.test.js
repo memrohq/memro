@@ -83,7 +83,11 @@ test("JSONC configs are refused rather than overwritten", () => {
   assert.match(fs.readFileSync(c.file(), "utf8"), /comment/);
 });
 
-test("detection only reports installed tools", () => {
+test("detection only reports installed tools", (t) => {
+  // Tools found on PATH count as installed: this machine's own must not leak in.
+  const PATH = process.env.PATH;
+  process.env.PATH = "";
+  t.after(() => { process.env.PATH = PATH; });
   assert.deepEqual(CLIENTS.filter((c) => c.detect()).map((c) => c.id), []);
   fs.mkdirSync(path.join(HOME, ".cursor"));
   fs.mkdirSync(path.join(HOME, ".gemini", "config"), { recursive: true });

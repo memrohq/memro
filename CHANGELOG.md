@@ -7,6 +7,9 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Fixed
+- **Edits made from the terminal are claimed too** (`memro-cli` hooks): `cp`, `mv`, `ln` and `touch` claim what they write before they run, and paths after `cd ~/…` are no longer dropped. Files a script changes (`python3 - <<EOF`, `node -e`, `perl`, `rsync`, `patch` and similar), which can't be read off the command, are handled in two steps: a script whose code writes files (`open(p,'w')`, `writeFileSync`, `perl -i`, …) is refused before it runs when it names a file another agent in the same checkout is editing, and whatever it did change is claimed right after it runs, with a warning to check `git diff` if one of those files turns out to be held. Option values such as `touch -d "2 days ago"` are no longer taken for files, and `cp`/`mv`/`ln -t DIR` claim the files in that folder. Before, these writes went through with no claim at all.
+
 ## [v0.1.8] - 2026-12-10
 
 Packages: `memro-cli` 0.1.14 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.
