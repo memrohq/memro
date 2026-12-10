@@ -8,7 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 ### Fixed
-- **Edits made from the terminal are claimed too** (`memro-cli` hooks): `cp`, `mv`, `ln` and `touch` claim what they write before they run, and paths after `cd ~/…` are no longer dropped. Files a script changes (`python3 - <<EOF`, `node -e`, `perl`, `awk` and similar), which can't be read off the command, are claimed right after it runs; when one was held by another agent the agent is told to check `git diff` and restore their work. Before, these writes went through with no claim at all.
+- **Edits made from the terminal are claimed too** (`memro-cli` hooks): `cp`, `mv`, `ln` and `touch` claim what they write before they run, and paths after `cd ~/…` are no longer dropped. Files a script changes (`python3 - <<EOF`, `node -e`, `perl`, `rsync`, `patch` and similar), which can't be read off the command, are claimed right after it runs; when one was held by another agent the agent is told to check `git diff` and restore their work. Before, these writes went through with no claim at all.
 
 ## [v0.1.8] - 2026-12-10
 

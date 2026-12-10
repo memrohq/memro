@@ -1145,15 +1145,15 @@ export function shellFiles(command = "") {
     // sed -i [''] 'script' file…: the files are what follows the script.
     if (words[0] === "sed" && words.some((w) => /^-[a-zA-Z]*i/.test(w))) files.push(...args.filter((w) => w !== "").slice(1).map(at));
     if (words[0] === "cd") {
-      const to = tilde(args[0] || "");
-      dir = !to || to === "-" || /[$`~*?]/.test(to) || dir === null ? null : path.isAbsolute(to) ? to : path.join(dir || ".", to);
+      const raw = args[0] || "", to = tilde(raw); // test raw: a Windows 8.3 home (RUNNER~1) has a ~ of its own
+      dir = !raw || raw === "-" || /[$`*?]|^~[^\\/]/.test(raw) || dir === null ? null : path.isAbsolute(to) ? to : path.join(dir || ".", to);
     }
   }
   return files
     .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
     .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
 }
-const tilde = (p) => p.replace(/^~(?=[\\/]|$)/, os.homedir());
+const tilde = (p) => (p === "~" || /^~[\\/]/.test(p) ? path.join(os.homedir(), p.slice(1)) : p);
 const QUOTED = { "<": "\uE000", ">": "\uE001", ";": "\uE002", "|": "\uE003", "&": "\uE004", "\n": "\uE005" };
 const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k]));
 
@@ -1330,9 +1330,9 @@ async function postToolResult(input, cfg, session) {
   return null;
 }
 
-// Commands whose writes shellFiles can't see: scripts and archive or sync tools.
+// Commands whose writes shellFiles can't see: scripts, rsync and patch.
 // shortcut: only these get the before/after look, to keep a git status off every ls.
-const OPAQUE_WRITERS = /(?:^|[\s;&|(])(?:python3?|node|perl|ruby|deno|bun|php|rsync|patch|unzip|tar|awk|gawk)(?=\s|$)/;
+const OPAQUE_WRITERS = /(?:^|[\s;&|(])(?:python3?|node|perl|ruby|deno|bun|php|rsync|patch)(?=\s|$)/;
 
 const shellSnapFile = (session) => path.join(memroHome(), ".memro", "hooks", `shell-${session.replace(/[^\w-]/g, "_")}.json`);
 
@@ -1354,9 +1354,6 @@ function dirtyFiles(top) {
   return files;
 }
 
-// git names files by real path (macOS /var is /private/var); compare like with like.
-const realDir = (d) => { try { return fs.realpathSync(d); } catch { return d; } };
-
 /** The repos a command works in: the cwd's and those it cds into. */
 function commandRepos(command, cwd) {
   const dirs = [cwd, ...[...command.matchAll(/(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)].map((m) => path.resolve(cwd, tilde(m[1].replace(/^(["'])(.*)\1$/, "$2"))))];
@@ -1366,7 +1363,8 @@ function commandRepos(command, cwd) {
 /** Before a script runs: note what is already changed, to tell its writes apart afterwards. */
 export function shellSnapshot(input, session) {
   const command = String(input.tool_input?.command || "");
-  if (!OPAQUE_WRITERS.test(command)) return;
+  // A snapshot left by a command that was refused must not be read after this one.
+  if (!OPAQUE_WRITERS.test(command)) return fs.rmSync(shellSnapFile(session), { force: true });
   const repos = Object.fromEntries(commandRepos(command, input.cwd).map((top) => [top, dirtyFiles(top)]));
   try {
     fs.mkdirSync(path.dirname(shellSnapFile(session)), { recursive: true });
@@ -1391,7 +1389,7 @@ export async function shellWritesAfter(input, cfg, session, tool) {
       if (!verdict?.deny) continue;
       log({ tool, session, resource: verdict.resource, outcome: "unclaimed-write", holder: verdict.holder });
       notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.holder} is editing, without a claim. ` +
-        `Check \`git diff -- ${path.relative(realDir(input.cwd || top), file)}\`: if it overwrote their work, put theirs back. ` +
+        `Check \`git -C "${top}" diff -- ${posix(path.relative(top, file))}\`: if it overwrote their work, put theirs back. ` +
         "Edit files another agent may hold with your edit tool, so Memro can claim them first.");
     }
   }

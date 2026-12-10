@@ -1333,5 +1333,5 @@ test("a script's writes are claimed after it runs, and one into a held file is r
   const claimed = fileClaims().map((c) => c.body.resource.split("/").pop()).sort();
   assert.deepEqual(claimed, ["busy.txt", "new.txt"]);
   assert.match(out.hookSpecificOutput.additionalContext, /changed .*busy\.txt, which codex:1 is editing, without a claim/);
-  assert.match(out.hookSpecificOutput.additionalContext, /git diff -- busy\.txt/);
+  assert.match(out.hookSpecificOutput.additionalContext, /git -C ".+" diff -- busy\.txt/);
 });
