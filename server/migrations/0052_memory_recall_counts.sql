@@ -1,3 +1,5 @@
+-- Numbered 0052, not 0049: databases that ran the old 0049-0051 coordination
+-- migrations (folded into 0048) already have version 49 recorded and would skip it.
 -- Daily counts of memories returned by successful searches. Intentionally
 -- excludes query text, prompts, and file contents.
 CREATE TABLE IF NOT EXISTS memory_recall_counts (
