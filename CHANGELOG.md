@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Fixed
+
+- **Recall counts table on upgraded databases**: v0.1.7 numbered the recall-counts migration 0049, a number that databases upgraded from early-December builds had already used for a coordination migration (now part of 0048), so they skipped it. It is now 0052, and a test stops released migration numbers from being reused.
+
 ## [v0.1.7] - 2026-12-10
 
 Packages: `memro` 0.2.2 and `memro-mcp` 0.2.3 on PyPI (first release published by CI with trusted publishing). `@memro/sdk` 0.2.1 and `memro-cli` 0.1.13 are unchanged.
