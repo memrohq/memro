@@ -124,7 +124,8 @@ npx memro-cli connect --project
    holder. Shell commands are covered too: a command that writes a file (`>`,
    `tee`, `sed -i`, `rm`, `touch`, `cp`, `mv`, `ln`) claims it first; files a
    script changes (`python`, `node`, `perl` and similar) are claimed after it
-   runs, with a warning if another agent was editing one; and `git stash`, `reset --hard`,
+   runs, and a script that writes is refused first when it names a file
+   another agent in the folder is editing; and `git stash`, `reset --hard`,
    `checkout` and similar are refused while another agent has uncommitted work
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.

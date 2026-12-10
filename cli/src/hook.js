@@ -1091,7 +1091,16 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     }
     if (verdict?.warn) warnings.push(verdict.warn);
   }
-  if (command) shellSnapshot(input, session);
+  if (command) {
+    const held = await scriptWritesHeld(cfg, input, session).catch(() => null);
+    if (held) {
+      log({ tool, session, resource: held.resource, outcome: "deny", holder: held.holder });
+      return deny(`Memro: this command writes files, and it names ${held.resource}, which ${held.holder} is editing (${held.doing}). ` +
+        "Don't run it yet: do the rest of your task first, then retry. If the script doesn't write that file, edit what it does write " +
+        `with your edit tool instead, so Memro can claim it. ${NAMES}`);
+    }
+    shellSnapshot(input, session);
+  }
   for (const file of command ? shellFiles(command) : TOOLS[tool].files(input)) {
     const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
       if (err.status !== 429) throw err;
@@ -1136,12 +1145,19 @@ export function shellFiles(command = "") {
     const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
     for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(at(m[1]));
     const args = [];
+    let into = ""; // cp/mv/ln -t DIR: the destination folder
     for (let i = 1; i < words.length; i++) {
       if (/^\d*(?:<|>>?)&?$/.test(words[i])) i++; // "< in", "2> err": the next word belongs to the redirect
+      else if (words[i].startsWith("--target-directory=")) into = words[i].slice(19);
+      else if (VALUE_OPTS[words[0]]?.includes(words[i])) { if (words[i] === "-t") into = words[i + 1] || ""; i++; } // touch -d "2 days ago": the value isn't a file
       else if (!words[i].startsWith("-") && !/[<>]/.test(words[i])) args.push(words[i]);
     }
-    if (["tee", "rm", "touch", "mv"].includes(words[0])) files.push(...args.map(at));
-    if ((words[0] === "cp" || words[0] === "ln") && args.length > 1) files.push(at(args.at(-1)));
+    if (["tee", "rm", "touch"].includes(words[0])) files.push(...args.map(at));
+    if (["cp", "mv", "ln"].includes(words[0])) {
+      const dests = into ? args.map((a) => path.join(into, path.basename(a))) : args.length > 1 ? [args.at(-1)] : [];
+      if (words[0] === "mv") files.push(...(into ? args : args.slice(0, -1)).map(at)); // mv also removes its sources
+      files.push(...dests.map(at));
+    }
     // sed -i [''] 'script' file…: the files are what follows the script.
     if (words[0] === "sed" && words.some((w) => /^-[a-zA-Z]*i/.test(w))) files.push(...args.filter((w) => w !== "").slice(1).map(at));
     if (words[0] === "cd") {
@@ -1153,6 +1169,8 @@ export function shellFiles(command = "") {
     .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
     .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
 }
+// Options whose value is the next word, not a file.
+const VALUE_OPTS = { touch: ["-d", "-t", "-r"], cp: ["-t", "-S"], mv: ["-t", "-S"], ln: ["-t", "-S"] };
 const tilde = (p) => (p === "~" || /^~[\\/]/.test(p) ? path.join(os.homedir(), p.slice(1)) : p);
 const QUOTED = { "<": "\uE000", ">": "\uE001", ";": "\uE002", "|": "\uE003", "&": "\uE004", "\n": "\uE005" };
 const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k]));
@@ -1370,6 +1388,34 @@ export function shellSnapshot(input, session) {
     fs.mkdirSync(path.dirname(shellSnapFile(session)), { recursive: true });
     fs.writeFileSync(shellSnapFile(session), JSON.stringify({ id: input.tool_use_id || "", repos }));
   } catch { /* no after-check this time */ }
+}
+
+// Code that writes files, in the scripts OPAQUE_WRITERS covers.
+const SCRIPT_WRITES = /\bopen\([^)]*,\s*f?["'][^"']*[wax+]|write_(?:text|bytes)\(|shutil\.(?:copy|move)|os\.(?:replace|rename|remove|unlink)\(|(?:write|append)File(?:Sync)?\(|createWriteStream|\b(?:rm|unlink|rename|copyFile)(?:Sync)?\(|File\.write|\bperl\s+-\w*i|\brsync\b|\bpatch\b/;
+
+/** Before a script that writes runs: the file it names that another agent in
+ * this checkout is editing, as a refusal. Nothing is claimed here, since the
+ * script may only read some of the files it names; shellWritesAfter claims
+ * what it did change. */
+export async function scriptWritesHeld(cfg, input, session) {
+  const command = String(input.tool_input?.command || "");
+  if (!OPAQUE_WRITERS.test(command) || !SCRIPT_WRITES.test(command)) return null;
+  const dirs = [input.cwd, ...[...command.matchAll(/(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)].map((m) => path.resolve(input.cwd, tilde(m[1].replace(/^(["'])(.*)\1$/, "$2"))))];
+  const named = new Set();
+  for (const name of new Set(command.match(/[\w~./-]*\w\.\w+/g) || [])) {
+    for (const dir of dirs) {
+      const file = path.resolve(dir, tilde(name));
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) named.add(file);
+    }
+  }
+  if (!named.size) return null;
+  const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
+  for (const file of named) {
+    const { resource, checkout } = locate(file, input.cwd);
+    const held = claims.find((c) => c.resource === resource && c.session_id !== session && whereOf(c.reason) === checkout);
+    if (held) return { resource, holder: held.session_id, doing: untagged(held.reason) };
+  }
+  return null;
 }
 
 /** After a script ran: claim the files it changed. They are written already, so
