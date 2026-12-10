@@ -593,7 +593,10 @@ test("Antigravity publishes working then idle without ending while background wo
   await run({ ...base, hookEventName: "Stop", fullyIdle: false }, cfg, "antigravity");
   assert.deepEqual(await run({ ...base, hookEventName: "Stop", fullyIdle: true }, cfg, "antigravity"), { decision: "allow" });
   // The prompt also reads the inbox, which Antigravity can inject as a step.
-  assert.deepEqual(calls.map(({ route }) => route), ["/coordination/claim", "/coordination/claim", "/coordination/active", "/coordination/claim"]);
+  assert.deepEqual(calls.map(({ route }) => route).filter((r) => r !== "/coordination/activity"), ["/coordination/claim", "/coordination/claim", "/coordination/active", "/coordination/claim"]);
+  // The typed prompt goes to activity too (ADR 0043); the server refuses it unless sharing is on.
+  const shared = calls.filter(({ route }) => route === "/coordination/activity").flatMap(({ body }) => body.activity);
+  assert.deepEqual(shared.map(({ kind, text }) => [kind, text]), [["prompt", "Build the desktop app"]]);
   const statuses = calls.filter(({ body }) => body?.resource === "agents/antigravity:2454a9b8");
   assert.deepEqual(statuses.map(({ body }) => body.status.state), ["idle", "working", "idle"]);
 });

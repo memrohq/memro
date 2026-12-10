@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+
+- **Activity from every agent** (`memro-cli`, server; ADR 0043): with "Share agent activity" on, any hooked agent (Claude Code, Codex, Gemini CLI and others, in any terminal or in Orca, T3 Code or Herdr) shares what you asked, each step and its reply with the Memro apps, not only `memro run` agents. Redacted, no command output or file contents, kept a day.
+
 ### Fixed
 
 - **Recall counts table on upgraded databases**: v0.1.7 numbered the recall-counts migration 0049, a number that databases upgraded from early-December builds had already used for a coordination migration (now part of 0048), so they skipped it. It is now 0052, and a test stops released migration numbers from being reused.
