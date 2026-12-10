@@ -1314,9 +1314,9 @@ test("a prompt answered past the budget still gets the repo's rules, from the fi
   }
 });
 
-test("a script's writes are claimed after it runs, and one into a held file is reported", async (t) => {
+test("a script's writes are claimed after it runs, and one into a held file is reported", async () => {
   const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-"));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
   execFileSync("git", ["init", "-q"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "busy.txt"), "theirs\n");
   fs.writeFileSync(path.join(repo, "other.txt"), "x\n");
@@ -1339,9 +1339,9 @@ test("a script's writes are claimed after it runs, and one into a held file is r
   assert.match(out.hookSpecificOutput.additionalContext, /git -C ".+" diff -- busy\.txt/);
 });
 
-test("a script that writes a file another agent here is editing is refused before it runs", async (t) => {
+test("a script that writes a file another agent here is editing is refused before it runs", async () => {
   const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-pre-"));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
   execFileSync("git", ["init", "-q"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "busy.txt"), "theirs\n");
   const { resource, checkout } = locate("busy.txt", repo);
