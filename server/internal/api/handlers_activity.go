@@ -43,8 +43,8 @@ func (s *Server) coordinationSettingsPut(w http.ResponseWriter, r *http.Request)
 }
 
 // POST /coordination/activity {"activity": [{"session", "kind", "text"}]}:
-// what a `memro run` agent does and says. Refused (403) unless the account
-// shares activity.
+// what an agent is asked ("prompt"), does ("step") and says ("message"), from
+// `memro run` or any hooked agent. Refused (403) unless the account shares activity.
 func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Activity []store.Activity `json:"activity"`
@@ -60,7 +60,7 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 	agent := agentFrom(r)
 	for i := range req.Activity {
 		a := &req.Activity[i]
-		if a.Kind != "step" && a.Kind != "message" {
+		if a.Kind != "prompt" && a.Kind != "step" && a.Kind != "message" {
 			httpError(w, http.StatusBadRequest, "unknown kind "+strconv.Quote(a.Kind))
 			return
 		}

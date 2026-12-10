@@ -15,7 +15,7 @@ const activityRetention = 24 * time.Hour
 type Activity struct {
 	ID      int64     `json:"id"`
 	Session string    `json:"session"`
-	Kind    string    `json:"kind"` // "step" or "message"
+	Kind    string    `json:"kind"` // "prompt", "step" or "message"
 	Text    string    `json:"text"`
 	At      time.Time `json:"t"`
 }

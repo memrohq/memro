@@ -489,6 +489,23 @@ export const taskOf = (prompt = "") => {
   return t.length > 200 ? `${t.slice(0, 199)}…` : t;
 };
 
+// Agent activity for the apps (ADR 0043): any hooked agent, in any terminal or
+// orchestrator, shares what the user asked, each step and its reply when the
+// account turns sharing on. The server refuses (403) otherwise; that pauses
+// sending for 10 minutes, account-wide, so hooks don't call on every event.
+const activityOffFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "activity-off");
+export async function shareActivity(cfg, session, lines, post = call) {
+  lines = lines.filter((l) => l.text).map((l) => ({ session, kind: l.kind, text: redactTask(String(l.text)).slice(0, 2000) }));
+  if (!lines.length) return;
+  try { if (Date.now() - fs.statSync(activityOffFile()).mtimeMs < 600_000) return; } catch { /* no pause */ }
+  try {
+    await post(cfg, "/coordination/activity", { activity: lines }, session);
+  } catch (err) {
+    if (err.status !== 403) return; // offline or slow: the board still shows the step
+    try { fs.mkdirSync(path.dirname(activityOffFile()), { recursive: true }); fs.writeFileSync(activityOffFile(), ""); } catch { /* retry next event */ }
+  }
+}
+
 function activityStep(input, tool) {
   const files = TOOLS[tool]?.files?.(input) || [];
   const direct = input.tool_input?.file_path || input.tool_input?.notebook_path || input.tool_input?.path || input.tool_input?.target_file;
@@ -963,13 +980,17 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";
     if (typed) writeTask(session, typed);
     const task = readTask(session);
+    const said = event === "UserPromptSubmit" && humanPrompt(input) ? [{ kind: "prompt", text: String(input.prompt || "").replace(NOT_TYPED, "\n").trim() }]
+      : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: input.last_assistant_message || lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool) }]
+      : [];
+    const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
       waiting_reason: event === "Notification" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       workspace: workspaceFor(session),
     });
     if (event === "SessionStart" || input.status_only) {
-      await status;
+      await Promise.all([status, shared]);
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
       const inbox = unread(active?.intents || [], session);
@@ -980,7 +1001,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const stated = event === "UserPromptSubmit" && humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
     const rules = event === "UserPromptSubmit" ? rulesFor(cfg, repo).catch(() => []) : [];
-    const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules]);
+    const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules, shared]);
     const inbox = unread(active.intents || [], session);
     if (event === "Stop") {
       pruneEdits(session);
@@ -1014,6 +1035,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
+    if (now && now !== last.now) shareActivity(cfg, session, [{ kind: "step", text: now }]); // never throws or blocks
     return coordination.onToolDone(input, await postToolResult(input, cfg, session, tool), { cfg, session, tool });
   }
   if (event !== "PreToolUse") return null;

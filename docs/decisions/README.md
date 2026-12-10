@@ -48,6 +48,7 @@ each decision; don't rewrite old ones — supersede them with a new record.
 | [0040](0040-parallel-worktree-coordination.md) | Coordination for parallel worktrees | 2026-12-07 | Proposed |
 | [0041](0041-agent-status-protocol.md) | Structured, local-first agent status and retained board history | 2026-12-07 | Proposed |
 | [0042](0042-chat-bot.md) | Slack and Telegram bot delivery | 2026-12-07 | Proposed |
+| [0043](0043-activity-from-every-agent.md) | Agent activity from every hooked agent | 2026-12-10 | Accepted |
 
 Template:
 

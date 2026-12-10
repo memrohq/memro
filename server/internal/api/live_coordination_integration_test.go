@@ -374,6 +374,7 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 		}
 	}
 	line := j(map[string]any{"activity": []map[string]any{
+		{"session": "claude-code:aa", "kind": "prompt", "text": "fix the flaky test"},
 		{"session": "claude-code:aa", "kind": "step", "text": "Bash npm test"},
 		{"session": "claude-code:aa", "kind": "message", "text": "Tests pass. Should I open a PR?" + strings.Repeat("é", 1500)},
 	}})
@@ -400,7 +401,7 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 		return res.Activity
 	}
 	got := list(&a)
-	if len(got) != 2 || got[0].Text != "Bash npm test" || got[1].Kind != "message" || len(got[1].Text) > maxActivityTextForTest || !utf8.ValidString(got[1].Text) {
+	if len(got) != 3 || got[0].Kind != "prompt" || got[1].Text != "Bash npm test" || got[2].Kind != "message" || len(got[2].Text) > maxActivityTextForTest || !utf8.ValidString(got[2].Text) {
 		t.Fatalf("activity = %+v", got)
 	}
 	if len(list(&other)) != 0 {
