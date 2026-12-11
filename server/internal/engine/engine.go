@@ -376,7 +376,8 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		FROM memories m JOIN context_ids c ON c.id = m.id
 		WHERE m.agent_id = $2 AND m.tenant_id = $3
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
-		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ids, q.AgentID, tenantID)
+		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ids, q.AgentID, tenantID, q.ProjectID)
 	if err != nil {
 		return nil, fmt.Errorf("session context: %w", err)
 	}
@@ -719,11 +720,11 @@ const searchableFilter = `
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))`
 
 // searchableIDs returns the ids that the search filters (agent, tenant,
-// searchableFilter, memory type) allow.
+// searchableFilter, memory type, project) allow.
 func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	args := []any{q.AgentID, tenantID, ids}
 	rows, err := e.pool.Query(ctx, `SELECT m.id FROM memories m
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND m.id = ANY($3)`+searchableFilter+typeFilter(q, &args), args...)
+		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -739,18 +740,25 @@ func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenant
 	return ok, rows.Err()
 }
 
-func typeFilter(q domain.SearchQuery, args *[]any) string {
-	if q.MemoryType == "" {
-		return ""
+// queryFilter narrows a search to the query's memory type and project: a
+// project sees its own and global memories, never another project's (ADR 0044).
+func queryFilter(q domain.SearchQuery, args *[]any) string {
+	sql := ""
+	if q.MemoryType != "" {
+		*args = append(*args, q.MemoryType)
+		sql += fmt.Sprintf(" AND m.memory_type = $%d", len(*args))
 	}
-	*args = append(*args, q.MemoryType)
-	return fmt.Sprintf(" AND m.memory_type = $%d", len(*args))
+	if q.ProjectID != "" {
+		*args = append(*args, q.ProjectID)
+		sql += fmt.Sprintf(" AND (m.project_id IS NULL OR m.project_id = $%d)", len(*args))
+	}
+	return sql
 }
 
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int) ([]uuid.UUID, error) {
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit}
 	sql := `SELECT m.id FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND e.dims = $4` + searchableFilter + typeFilter(q, &args) + `
+		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND e.dims = $4` + searchableFilter + queryFilter(q, &args) + `
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -789,7 +797,7 @@ const bm25K1, bm25B = 1.2, 0.75
 // common words from the match first if agents grow that large.
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	args := []any{q.AgentID, tenantID, q.Query, limit}
-	scope := `m.agent_id = $1 AND m.tenant_id = $2` + searchableFilter + typeFilter(q, &args)
+	scope := `m.agent_id = $1 AND m.tenant_id = $2` + searchableFilter + queryFilter(q, &args)
 	sql := fmt.Sprintf(`WITH corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
 	weights AS (
 		SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
@@ -979,6 +987,7 @@ type TemporalQuery struct {
 	BeforeEventDate *time.Time
 	SessionID       *uuid.UUID
 	AtomicOnly      *bool
+	ProjectID       string // as in domain.SearchQuery: this project's and global memories
 	TemporalWeight  float32
 	Limit           int
 }
@@ -1019,6 +1028,9 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 	}
 	if q.AtomicOnly != nil {
 		add("COALESCE(m.is_atomic, false) = $%d", *q.AtomicOnly)
+	}
+	if q.ProjectID != "" {
+		add("(m.project_id IS NULL OR m.project_id = $%d)", q.ProjectID)
 	}
 
 	var simExpr, join, order string
@@ -1088,10 +1100,11 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 
 // Reason answers from memory. Simple questions return the best match; "why /
 // how / because" questions expand the knowledge graph around the top hits.
-func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID, query string) (*domain.ReasoningResult, error) {
+// project, when set, limits it to that project's and global memories.
+func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID, query, project string) (*domain.ReasoningResult, error) {
 	lower := strings.ToLower(query)
 	complex := strings.Contains(lower, "why") || strings.Contains(lower, "how") || strings.Contains(lower, "because")
-	sq := domain.SearchQuery{AgentID: agentID, Query: query, Limit: 3, Mode: "semantic"}
+	sq := domain.SearchQuery{AgentID: agentID, Query: query, Limit: 3, Mode: "semantic", ProjectID: project}
 	if complex {
 		sq.Limit, sq.Mode = 10, "hybrid"
 	}
@@ -1214,8 +1227,9 @@ const (
 	maxEvolveFacts    = 300 // facts compared pairwise for contradictions (~45k pairs)
 )
 
-// Evolve consolidates recent episodic memories into one semantic memory and
-// links contradicting profile/semantic memories with "updates" relations.
+// Evolve consolidates recent episodic memories into one semantic memory per
+// project and links contradicting profile/semantic memories with "updates"
+// relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
 	var patterns []string
 	evolved := 0
@@ -1230,8 +1244,8 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	// Only episodes no earlier run has consolidated (they'd have a "derives"
 	// edge), so re-running Evolve never re-summarises the same memories; the
 	// newest maxEvolveEpisodes of them, oldest first.
-	rows, err := tx.Query(ctx, `SELECT id, content FROM (
-			SELECT id, content, created_at FROM memories m
+	rows, err := tx.Query(ctx, `SELECT id, content, COALESCE(project_id, '') FROM (
+			SELECT id, content, created_at, project_id FROM memories m
 			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
 			  AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
 			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
@@ -1241,29 +1255,48 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	if err != nil {
 		return nil, err
 	}
-	var episodeIDs []uuid.UUID
-	var episodes []string
+	// Episodes by project ("" is global), in first-seen order.
+	type episodeGroup struct {
+		project  string
+		ids      []uuid.UUID
+		contents []string
+	}
+	var groups []*episodeGroup
+	byProject := map[string]*episodeGroup{}
 	for rows.Next() {
 		var id uuid.UUID
-		var c string
-		if err := rows.Scan(&id, &c); err != nil {
+		var c, project string
+		if err := rows.Scan(&id, &c, &project); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		episodeIDs = append(episodeIDs, id)
-		episodes = append(episodes, c)
+		g := byProject[project]
+		if g == nil {
+			g = &episodeGroup{project: project}
+			byProject[project] = g
+			groups = append(groups, g)
+		}
+		g.ids = append(g.ids, id)
+		g.contents = append(g.contents, c)
 	}
 	rows.Close()
 
-	var newMemory *uuid.UUID
-	var consolidated string
-	if len(episodes) >= 3 {
+	type consolidation struct {
+		id      uuid.UUID
+		content string
+	}
+	var created []consolidation
+	for _, g := range groups {
+		if len(g.contents) < 3 {
+			continue
+		}
+		episodeIDs := g.ids
 		id := uuid.New()
-		consolidated = "Consolidated Summary: " + strings.Join(episodes, "; ")
+		consolidated := "Consolidated Summary: " + strings.Join(g.contents, "; ")
 		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types)
-			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}')`,
-			id, agentID, tenantID, consolidated); err != nil {
+				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types, project_id)
+			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}', NULLIF($5, ''))`,
+			id, agentID, tenantID, consolidated, g.project); err != nil {
 			return nil, err
 		}
 		for _, src := range episodeIDs {
@@ -1276,7 +1309,7 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 		if _, err := tx.Exec(ctx, `UPDATE memories SET confidence = COALESCE(confidence, 1.0) * 0.5 WHERE id = ANY($1)`, episodeIDs); err != nil {
 			return nil, err
 		}
-		newMemory = &id
+		created = append(created, consolidation{id, consolidated})
 		evolved += len(episodeIDs)
 		involved = append(involved, episodeIDs...)
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
@@ -1285,7 +1318,7 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	// Every pair is compared, so cap the facts: the newest maxEvolveFacts.
 	// shortcut: older facts aren't compared with each other; replace with
 	// write-time neighbour checks (evolution roadmap, phase 1).
-	rows, err = tx.Query(ctx, `SELECT id, content, COALESCE(event_date, document_date, created_at) AS at FROM memories
+	rows, err = tx.Query(ctx, `SELECT id, content, COALESCE(event_date, document_date, created_at) AS at, COALESCE(project_id, '') FROM memories
 		WHERE agent_id = $1 AND tenant_id = $2 AND memory_type IN ('profile', 'semantic')
 		  AND COALESCE(confidence, 1.0) > 0.3
 		ORDER BY at DESC LIMIT $3`, agentID, tenantID, maxEvolveFacts)
@@ -1296,11 +1329,12 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 		id      uuid.UUID
 		content string
 		at      time.Time
+		project string // "" is global
 	}
 	var cores []core
 	for rows.Next() {
 		var c core
-		if err := rows.Scan(&c.id, &c.content, &c.at); err != nil {
+		if err := rows.Scan(&c.id, &c.content, &c.at, &c.project); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1310,6 +1344,9 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 
 	for i := range cores {
 		for j := i + 1; j < len(cores); j++ {
+			if p, q := cores[i].project, cores[j].project; p != "" && q != "" && p != q {
+				continue // two projects' facts never update each other
+			}
 			conf := DetectContradiction(cores[i].content, cores[j].content)
 			if conf <= 0.5 {
 				continue
@@ -1347,8 +1384,10 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 		return nil, err
 	}
 	e.cache.InvalidateAgent(agentID)
-	if newMemory != nil && e.indexer != nil {
-		e.indexer.Enqueue(*newMemory, agentID, tenantID, consolidated)
+	if e.indexer != nil {
+		for _, c := range created {
+			e.indexer.Enqueue(c.id, agentID, tenantID, c.content)
+		}
 	}
 	if len(patterns) == 0 {
 		patterns = []string{"No evolution targets identified"}
@@ -1541,10 +1580,10 @@ func cacheKey(q domain.SearchQuery, tenantID uuid.UUID) string {
 	if q.AnchorDate != nil {
 		anchor = q.AnchorDate.UTC().Format(time.RFC3339Nano)
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%d\x00%s\x00%t\x00%t\x00%s\x00%.2f\x00%s\x00%t\x00%t\x00%d\x00%t\x00%s\x00%.4f\x00%t",
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%d\x00%s\x00%t\x00%t\x00%s\x00%.2f\x00%s\x00%t\x00%t\x00%d\x00%t\x00%s\x00%.4f\x00%t\x00%s",
 		tenantID, q.AgentID, q.Query, q.Limit, q.MemoryType, q.Mode, q.PerSession,
 		q.Order, q.ResolveContradictions, q.IncludeLedger, anchor, q.TemporalWeight,
-		q.GraphMode, q.GraphRetrievalEnabled, q.AdaptiveDiversity, q.AggregatePerSession, q.MMRDiversity, q.ContextMode, q.MinSimilarity, q.QueryDecomposition)
+		q.GraphMode, q.GraphRetrievalEnabled, q.AdaptiveDiversity, q.AggregatePerSession, q.MMRDiversity, q.ContextMode, q.MinSimilarity, q.QueryDecomposition, q.ProjectID)
 }
 
 func (c *ResultCache) Get(q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, bool) {

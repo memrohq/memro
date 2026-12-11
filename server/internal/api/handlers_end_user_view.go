@@ -35,7 +35,7 @@ func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 	what := r.PathValue("what")
 	switch what {
 	case "memories":
-		res, err = s.store.ListMemories(ctx, agentID, tid, "", "", min(max(limit, 1), 100))
+		res, err = s.store.ListMemories(ctx, agentID, tid, "", "", "", min(max(limit, 1), 100))
 	case "graph":
 		res, err = s.engine.MemoryGraph(ctx, agentID, tid, limit)
 	default:

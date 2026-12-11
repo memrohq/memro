@@ -212,8 +212,12 @@ class MemroClient:
         session_id: Optional[str] = None,
         is_atomic: bool = False,
         metadata: Optional[dict] = None,
+        project_id: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> dict:
-        """Store a memory. memory_type None (or "auto") lets the server classify it."""
+        """Store a memory. memory_type None (or "auto") lets the server classify it.
+        project_id files it under a project (profile memories stay global);
+        scope "global" saves it for every project instead."""
         body: Dict[str, Any] = {"agent_id": agent_id, "content": content, "visibility": visibility, "is_atomic": is_atomic}
         if memory_type:
             body["memory_type"] = memory_type
@@ -223,6 +227,10 @@ class MemroClient:
             body["session_id"] = session_id
         if metadata:
             body["metadata"] = metadata
+        if project_id:
+            body["project_id"] = project_id
+        if scope:
+            body["scope"] = scope
         return self._json("POST", "/memory", json_body=body, agent_id=agent_id, private_key=private_key)
 
     def create_memories_batch(
@@ -249,10 +257,13 @@ class MemroClient:
         visibility: Optional[str] = None,
         limit: Optional[int] = None,
         as_of: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> List[dict]:
         """The agent's most recent memories, newest first (at most 100).
-        as_of (RFC 3339) lists what the agent knew at that time instead."""
-        params = {"memory_type": memory_type, "visibility": visibility, "limit": limit, "as_of": as_of}
+        as_of (RFC 3339) lists what the agent knew at that time instead.
+        project_id lists that project's and global memories."""
+        params = {"memory_type": memory_type, "visibility": visibility, "limit": limit, "as_of": as_of,
+                  "project_id": project_id}
         return self._json("GET", f"/memory/agent/{agent_id}", params=params, agent_id=agent_id, private_key=private_key)
 
     def delete_memory(self, agent_id: str, private_key: Optional[str], memory_id: str) -> bool:
@@ -303,9 +314,12 @@ class MemroClient:
         return_response: bool = False,
         context_mode: Optional[str] = None,
         min_similarity: Optional[float] = None,
+        project_id: Optional[str] = None,
     ) -> Union[List[dict], dict]:
-        """Search memories. mode is hybrid (default), semantic or keyword."""
-        params = {"agent_id": agent_id, "query": query, "limit": min(limit, 50), "mode": mode, "memory_type": memory_type}
+        """Search memories. mode is hybrid (default), semantic or keyword.
+        project_id searches that project's and global memories, not other projects'."""
+        params = {"agent_id": agent_id, "query": query, "limit": min(limit, 50), "mode": mode, "memory_type": memory_type,
+                  "project_id": project_id}
         if order:
             params["order"] = order
         if resolve_conflicts is not None:
@@ -344,9 +358,11 @@ class MemroClient:
         session_id: Optional[str] = None,
         atomic_only: Optional[bool] = None,
         temporal_weight: float = 0.3,
+        project_id: Optional[str] = None,
     ) -> dict:
         """Search with date filters (RFC 3339) and a recency boost (0..1)."""
         params = {
+            "project_id": project_id,
             "agent_id": agent_id, "query": query, "limit": min(limit, 50),
             "after_date": after_date, "before_date": before_date,
             "after_event_date": after_event, "before_event_date": before_event,
@@ -356,9 +372,10 @@ class MemroClient:
 
     # ── Memory engine ───────────────────────────────────────────────────────
 
-    def reason(self, agent_id: str, private_key: Optional[str], query: str) -> dict:
+    def reason(self, agent_id: str, private_key: Optional[str], query: str, project_id: Optional[str] = None) -> dict:
         """Answer from memory, following the knowledge graph for why/how questions."""
-        return self._json("POST", "/mee/reason", json_body={"query": query}, agent_id=agent_id, private_key=private_key)
+        body = {"query": query, **({"project_id": project_id} if project_id else {})}
+        return self._json("POST", "/mee/reason", json_body=body, agent_id=agent_id, private_key=private_key)
 
     def resolve_conflict(self, agent_id: str, private_key: Optional[str], memory_a_id: str, memory_b_id: str) -> dict:
         """Pick the more trustworthy of two memories."""

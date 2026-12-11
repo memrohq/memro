@@ -45,7 +45,7 @@ class FakeScopedAgent:
         self.memories.insert(0, m)
         return m
 
-    def get_recent(self, limit=10, type=None):
+    def get_recent(self, limit=10, type=None, project_id=None):
         self.calls.append(limit)
         return [m for m in self.memories if type is None or m.memory_type == type][:limit]
 

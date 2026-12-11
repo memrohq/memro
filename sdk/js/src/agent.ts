@@ -79,33 +79,25 @@ export class Agent {
 
   /** Store a memory (max 10,000 characters). */
   remember(content: string, options: RememberOptions = {}): Promise<Memory> {
+    return this.client.createMemory(this.memoryBody(content, options), this.signer);
+  }
+
+  private memoryBody(content: string, options: RememberOptions): Record<string, unknown> {
     const body: Record<string, unknown> = { agent_id: this.agentId, content, visibility: options.visibility ?? 'private' };
     if (options.type) body.memory_type = options.type;
     if (options.eventDate) body.event_date = options.eventDate;
     if (options.sessionId) body.session_id = options.sessionId;
     if (options.isAtomic !== undefined) body.is_atomic = options.isAtomic;
     if (options.metadata) body.metadata = options.metadata;
-    return this.client.createMemory(body, this.signer);
+    if (options.projectId) body.project_id = options.projectId;
+    if (options.scope) body.scope = options.scope;
+    return body;
   }
 
   /** Store up to 500 memories in a single transaction. Returns the IDs in input order. */
   async rememberBatch(items: (string | BatchMemoryItem)[]): Promise<string[]> {
-    const formatted = items.map((item) => {
-      if (typeof item === 'string') {
-        return { agent_id: this.agentId, content: item, visibility: 'private' };
-      }
-      const body: Record<string, unknown> = {
-        agent_id: this.agentId,
-        content: item.content,
-        visibility: item.visibility ?? 'private',
-      };
-      if (item.type) body.memory_type = item.type;
-      if (item.eventDate) body.event_date = item.eventDate;
-      if (item.sessionId) body.session_id = item.sessionId;
-      if (item.isAtomic !== undefined) body.is_atomic = item.isAtomic;
-      if (item.metadata) body.metadata = item.metadata;
-      return body;
-    });
+    const formatted = items.map((item) => (typeof item === 'string'
+      ? this.memoryBody(item, {}) : this.memoryBody(item.content, item)));
     const res = await this.client.createMemoriesBatch(formatted, this.signer);
     return res.ids;
   }
@@ -118,6 +110,7 @@ export class Agent {
       memory_type: options.type, mode: options.mode ?? 'hybrid',
       graph: options.graph, adaptive_diversity: options.adaptiveDiversity,
       max_per_session: options.maxPerSession, resolve_conflicts: options.resolveConflicts,
+      project_id: options.projectId,
     }, this.signer);
     // score is rank-based; similarity measures relevance (score only when there's no embedding).
     return options.minScore === undefined ? res.results : res.results.filter((r) => (r.similarity ?? r.score) >= options.minScore!);
@@ -130,6 +123,7 @@ export class Agent {
       after_date: options.afterDate, before_date: options.beforeDate,
       after_event_date: options.afterEventDate, before_event_date: options.beforeEventDate,
       session_id: options.sessionId, atomic_only: options.atomicOnly, temporal_weight: options.temporalWeight,
+      project_id: options.projectId,
     }, this.signer);
     return res.results;
   }
@@ -138,6 +132,7 @@ export class Agent {
   getRecent(options: GetRecentOptions = {}): Promise<Memory[]> {
     return this.client.listMemories(this.agentId, {
       limit: options.limit ?? 10, memory_type: options.type, visibility: options.visibility, as_of: options.asOf,
+      project_id: options.projectId,
     }, this.signer);
   }
 

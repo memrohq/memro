@@ -49,6 +49,7 @@ type Memory struct {
 	FileID       *string         `json:"file_id,omitempty"`
 	AssetURL     *string         `json:"asset_url,omitempty"`
 	Metadata     json.RawMessage `json:"metadata,omitempty"`
+	ProjectID    *string         `json:"project_id,omitempty"` // nil is global
 }
 
 // ResultGraphInfo contains provenance when a search result was discovered through graph expansion.
@@ -218,6 +219,8 @@ type RememberOptions struct {
 	SessionID  string     // UUID grouping one conversation
 	IsAtomic   bool
 	Metadata   map[string]any
+	ProjectID  string // the project it belongs to (ADR 0044); profile memories stay global
+	Scope      string // "global" saves it for every project instead
 }
 
 // RecallOptions are optional parameters for Agent.Recall.
@@ -225,10 +228,11 @@ type RecallOptions struct {
 	Limit             int // default 10, max 50
 	Type              MemoryType
 	Mode              SearchMode // default hybrid
-	MinScore          float64 // drop results whose Similarity (Score without an embedding) is below this
-	Graph             string // "legacy", "bounded", "rerank", "selective"
-	AdaptiveDiversity *bool  // cap results per session for count/total/list queries; nil uses the server default
-	MaxPerSession     int    // explicit cap on candidates per conversation session
+	MinScore          float64    // drop results whose Similarity (Score without an embedding) is below this
+	Graph             string     // "legacy", "bounded", "rerank", "selective"
+	AdaptiveDiversity *bool      // cap results per session for count/total/list queries; nil uses the server default
+	MaxPerSession     int        // explicit cap on candidates per conversation session
+	ProjectID         string     // search this project's and global memories, not other projects' (ADR 0044)
 }
 
 // TemporalOptions are optional parameters for Agent.RecallTemporal.
@@ -241,6 +245,7 @@ type TemporalOptions struct {
 	SessionID       string
 	AtomicOnly      *bool
 	TemporalWeight  *float64 // 0..1, default 0.3
+	ProjectID       string   // as in RecallOptions
 }
 
 // GetRecentOptions are optional parameters for Agent.GetRecent.
@@ -248,4 +253,5 @@ type GetRecentOptions struct {
 	Limit      int
 	Type       MemoryType
 	Visibility Visibility
+	ProjectID  string // as in RecallOptions
 }

@@ -94,19 +94,23 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 
 	// The most recent memories of this agent that share a specific entity tag
 	// or content words (so "deploys moved to tuesdays" finds "deploys happen on
-	// fridays", which has no entity tags).
+	// fridays", which has no entity tags). Only memories this one can be
+	// compared with: the same project's and global ones, never another
+	// project's (ADR 0044), so one project's decision can't supersede another's.
 	rows, err := e.pool.Query(ctx, `
 		SELECT id, content, created_at, document_date, event_date, entity_tags FROM (
 			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
 			 WHERE agent_id = $1 AND tenant_id = $2 AND id != $3 AND cardinality($4::text[]) > 0 AND entity_tags && $4
+			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			 ORDER BY created_at DESC LIMIT $5)
 			UNION
 			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
 			 WHERE agent_id = $1 AND tenant_id = $2 AND id != $3 AND $6 != ''
+			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			   AND to_tsvector('english', content) @@ to_tsquery('english', $6)
 			 ORDER BY created_at DESC LIMIT $5)) c
 		ORDER BY created_at DESC
-		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words)
+		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID)
 	if err != nil {
 		return err
 	}
