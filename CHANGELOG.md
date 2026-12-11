@@ -13,6 +13,7 @@ Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memr
 
 ### Fixed
 - **No `memro plan` request without an account** (`memro-cli` hooks): after `memro init` alone, the first prompt of every task asked the agent to run `memro plan`, which isn't on PATH for `npx` users and fails with "Not connected" anyway. The request now shows only in connected sessions, and names `npx memro-cli plan`.
+- **A finished agent no longer locks its worktree** (`memro-cli` hooks): an ended session's status lease stays up to 2 hours (and a synced copy could still say idle), and the git guard counted it as a live owner, so the next agent in that folder had `git add`/`commit` refused or sent for approval. Sessions with a finished, stopped or crashed status now own nothing.
 
 ## [v0.1.9] - 2026-12-11
 

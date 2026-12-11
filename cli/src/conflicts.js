@@ -153,6 +153,9 @@ const canonicalCheckout = (value = "") => {
 /** Return the live owner of any worktree a git write would mutate. */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
   if (approved) return null;
+  // An ended session's status lease outlives it (up to the 2 h TTL), and a stale
+  // synced copy may still say idle, so any ended entry means the session owns nothing.
+  const ended = new Set(claims.filter((c) => ["finished", "stopped", "crashed"].includes(statusOf(c).state)).map((c) => statusAgent(c).session));
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
@@ -160,7 +163,7 @@ export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
-      if (!agent.session || agent.session === sessionId || !agent.checkout) continue;
+      if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session)) continue;
       if (canonicalCheckout(agent.checkout) === here) {
         return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
       }

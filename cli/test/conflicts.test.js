@@ -113,6 +113,14 @@ test("worktree ownership denies git writes by a different session and permits ex
   }
   assert.equal(ownedWorktreeWrite({ command: "git reset --hard", cwd: ownerDir, sessionId: "codex:owner", claims }), null);
   assert.equal(ownedWorktreeWrite({ command: "git restore Dockerfile", cwd: ownerDir, sessionId: "claude:other", claims, approved: true }), null);
+  // A session that ended keeps its finished status lease for a while; it owns nothing.
+  for (const state of ["finished", "stopped", "crashed"]) {
+    const ended = [{ ...claims[0], status: { ...JSON.parse(claims[0].reason), state } }];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: ended }), null, state);
+    // ...even next to a stale synced copy of the same session that still says idle.
+    const stale = [{ ...claims[0], status: { ...JSON.parse(claims[0].reason), state: "idle" } }, ...ended];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: stale }), null, `${state} + idle copy`);
+  }
 });
 
 test("two worktrees with a real merge-tree conflict are detected and both sessions are told", async () => {
