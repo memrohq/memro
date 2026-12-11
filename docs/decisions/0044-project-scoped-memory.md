@@ -1,5 +1,5 @@
 # 0044. Project-scoped memory with a global layer
-Date: 2026-12-12 · Status: Proposed
+Date: 2026-12-12 · Status: Accepted
 
 ## Context
 
@@ -31,26 +31,32 @@ memories plus global ones, and never another project's.
 1. **Schema.** `memories.project_id TEXT NULL`, indexed with `agent_id`. NULL
    means global. No new table: a project is its stable id, not a registered
    object, until something needs more.
-2. **Project identity.** The CLI's `repoIdentity` (from the git remote, the
-   same in every clone and worktree). A repo without a remote gets a random id
-   stored in `.memro/project` on first use, committed with the repo's rules
-   (ADR 0037) so every clone shares it. The working directory alone is never
-   the identity.
+2. **Project identity.** The CLI's `repoIdentity`: the SHA-256 of the git
+   remote's host and path, the same in every clone and worktree and the same
+   `repo_id` coordination already sends, so the repo's path never leaves the
+   machine as a project id. A repo without a remote gets a random id stored in
+   `.memro/project` on first use, committed with the repo's rules (ADR 0037)
+   so every clone shares it. Outside a repo there is no project: memory stays
+   global. The working directory alone is never the identity.
 3. **Passing the project.** The hooks already see every `mcp__memro__*` call
    and rewrite the coordination ones to add the session (`hook.js`, PreToolUse,
    `updatedInput`); they add `project_id` to the memory calls the same way.
    The MCP server forwards it to the API; the SDKs take an optional
    `project_id`. No new detection system.
-4. **Reads.** `/search`, temporal search, graph expansion, session contexts,
-   `get_recent_memories` and export filter to
-   `project_id = $1 OR project_id IS NULL` when a project is given, and to all
-   memories when none is (today's behavior).
+4. **Reads.** `/search`, temporal search, graph expansion, session contexts
+   and the memory list (`get_recent_memories`) filter to
+   `project_id IS NULL OR project_id = $1` when a project is given, and to all
+   memories when none is (today's behavior). The search cache keys on the
+   project, so one project's cached results are never served to another.
+   Export stays the whole account: it is the user's copy of their data.
 5. **Writes.** A memory saved with a project gets that project, except
    `profile` memories (the user's preferences), which stay global. An agent
    can save to global explicitly (`scope: "global"`).
-6. **Comparisons.** Superseding and contradiction checks, `update_memory`,
-   deduplication and graph relations only compare memories in the same
-   project, or a project memory with a global one; never two projects.
+6. **Comparisons.** Save-time linking (the `updates` edges that mark a memory
+   superseded) and `Evolve` (episode consolidation and its contradiction pass)
+   only compare memories in the same project, or a project memory with a
+   global one; never two projects. `Evolve` writes one consolidated memory per
+   project. `update_memory` replaces one memory in place and keeps its project.
 7. **Backfill.** A one-off job assigns a project only when the source says so
    (a GitHub connector memory names its repo) or exactly one known project is
    named in the text. Everything else stays global, and the dashboard lists
@@ -73,9 +79,11 @@ graph expansion that fail on main, then the changes that pass them.
 
 ## Consequences
 
-- Tools with hooks (Claude Code, Codex, Gemini CLI, Cursor, OpenCode) get
-  project memory. Tools without them (Claude Desktop, Windsurf) send no
-  project and keep seeing everything, as today.
+- Tools whose hooks can rewrite an MCP call's input get project memory: Claude
+  Code, and Codex where its hooks honour `updatedInput` (as for the
+  coordination calls). Tools without hooks (Claude Desktop, Windsurf), and
+  hooked tools whose MCP tool names or hook output differ (Gemini CLI, Cursor,
+  OpenCode), send no project and keep seeing everything, as today.
 - Requests without a project behave exactly as before, so old CLIs, SDK users
   and self-hosters are unaffected until they opt in.
 - Until the backfill runs, existing memories are global and still leak; the
@@ -87,11 +95,16 @@ graph expansion that fail on main, then the changes that pass them.
 
 ## Build order
 
-1. Isolation tests that fail on main (search, superseding, graph).
-2. Nullable `project_id` column and index; migration.
+Steps 1–7 shipped together (migration 0053); step 8 is a follow-up.
+
+1. Isolation tests that fail on main: search, temporal search, the memory
+   list, session contexts, save-time linking and `Evolve`.
+2. Nullable `project_id` column and index (migration 0053).
 3. Project identity in the CLI, including `.memro/project`.
-4. Hooks add `project_id` to `mcp__memro__*` calls; MCP and SDKs forward it.
-5. Filter every read path.
-6. Project on writes; `profile` stays global.
-7. Scope superseding, contradiction checks, dedup and graph relations.
-8. Backfill job and the dashboard's list of unassigned project-named memories.
+4. Hooks add `project_id` to `mcp__memro__*` memory calls and to the
+   first-edit file lookup; MCP and the Python, JS and Go SDKs forward it.
+5. Filter every read path, and key the search cache on the project.
+6. Project on writes; `profile` stays global; `scope: "global"`.
+7. Scope save-time linking and `Evolve`.
+8. Backfill job (with a dry run to review first) and the dashboard's list of
+   unassigned project-named memories.

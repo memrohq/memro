@@ -19,6 +19,8 @@ export interface Memory {
   file_id?: string | null;
   asset_url?: string | null;
   metadata?: Record<string, unknown> | null;
+  /** The project it belongs to (ADR 0044); null or absent is global. */
+  project_id?: string | null;
 }
 
 export interface ResultGraphInfo {
@@ -175,6 +177,10 @@ export interface RememberOptions {
   sessionId?: string;
   isAtomic?: boolean;
   metadata?: Record<string, unknown>;
+  /** The project it belongs to (ADR 0044); profile memories stay global. */
+  projectId?: string;
+  /** 'global' saves it for every project instead. */
+  scope?: 'project' | 'global';
 }
 
 export interface BatchMemoryItem extends RememberOptions {
@@ -198,6 +204,8 @@ export interface RecallOptions {
   maxPerSession?: number;
   /** Rank a memory below a newer one that contradicts it. */
   resolveConflicts?: boolean;
+  /** Only this project's and global memories, not other projects' (ADR 0044). */
+  projectId?: string;
 }
 
 export interface TemporalOptions {
@@ -210,6 +218,8 @@ export interface TemporalOptions {
   atomicOnly?: boolean;
   /** How much recency counts, 0..1 (default 0.3). */
   temporalWeight?: number;
+  /** Only this project's and global memories, not other projects' (ADR 0044). */
+  projectId?: string;
 }
 
 export interface GetRecentOptions {
@@ -218,6 +228,8 @@ export interface GetRecentOptions {
   visibility?: Visibility;
   /** RFC 3339 time: list what the agent knew then, including memories deleted since. */
   asOf?: string;
+  /** Only this project's and global memories, not other projects' (ADR 0044). */
+  projectId?: string;
 }
 
 export interface AgentIdentity {

@@ -91,6 +91,14 @@ current_session_id: ContextVar[str] = ContextVar("session_id", default="default"
 # so the Memro hooks fill in the window's own holder, the one they claim files
 # with (memro-cli src/hook.js); the model leaves it out.
 HOLDER_SESSION_PROP = {"type": "string", "description": "Filled in by the Memro hooks; leave it out."}
+# Project-scoped memory (ADR 0044): the hooks add the current repo's project to
+# these tools' calls, so recall finds that project's and global memories only.
+PROJECT_PROP = {"type": "string", "description": "Filled in by the Memro hooks; leave it out."}
+PROJECT_TOOLS = {"remember", "remember_with_context", "recall", "recall_multi_session",
+                 "search_temporal", "get_recent_memories", "mee_reason"}
+SCOPE_PROP = {"type": "string", "enum": ["project", "global"],
+              "description": "global saves it for every project, e.g. a rule for all your repos. "
+                             "Default: the current project; preferences (type profile) are always global."}
 COORDINATION_TOOLS = {"claim_task", "heartbeat_task", "release_task", "log_intent", "handoff_task", "pre_action_check"}
 current_auth_info: ContextVar[dict] = ContextVar("auth_info", default={})
 # The agent an SSE connection authenticated as; tool calls on that connection
@@ -243,7 +251,7 @@ def _memory_type(args: dict):
 
 def _all_tools() -> list[Tool]:
     logger.info("Listing tools for client")
-    return [
+    tools = [
         Tool(
             name="remember",
             description=(
@@ -458,6 +466,12 @@ def _all_tools() -> list[Tool]:
         ),
         *get_supermemory_tools()
     ]
+    for tool in tools:
+        if tool.name in PROJECT_TOOLS:
+            tool.inputSchema["properties"]["project_id"] = PROJECT_PROP
+        if tool.name in ("remember", "remember_with_context"):
+            tool.inputSchema["properties"]["scope"] = SCOPE_PROP
+    return tools
 
 def _text(value) -> CallToolResult:
     if not isinstance(value, str):
@@ -527,14 +541,16 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
                                 visibility=args.get("visibility", "private"),
                                 event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                is_atomic=bool(args.get("is_atomic", False)))
+                                is_atomic=bool(args.get("is_atomic", False)),
+                                project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered: {memory.content[:100]} (ID: {memory.id})")
 
     if name == "remember_with_context":
         metadata = args.get("context_metadata")
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
                                 event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                metadata=metadata if isinstance(metadata, dict) else None)
+                                metadata=metadata if isinstance(metadata, dict) else None,
+                                project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered with context: {memory.content[:100]} (ID: {memory.id})")
 
     if name in ("recall", "recall_multi_session"):
@@ -551,6 +567,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        memory_type=args.get("type"), resolve_conflicts=True,
                                        context_mode=context_mode,
                                        min_similarity=args.get("min_similarity"),
+                                       project_id=args.get("project_id"),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
         contexts = response.get("contexts", []) if isinstance(response, dict) else []
@@ -577,7 +594,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         return _text(items)
 
     if name == "get_recent_memories":
-        memories = agent.get_recent(limit=_limit(args, 10), type=args.get("type"))
+        memories = agent.get_recent(limit=_limit(args, 10), type=args.get("type"), project_id=args.get("project_id"))
         return _text([{"id": m.id, "content": m.content, "type": m.memory_type,
                        "created_at": m.created_at.isoformat(), "metadata": m.metadata or {}} for m in memories])
 
@@ -614,6 +631,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             after_event=args.get("after_event_date"), before_event=args.get("before_event_date"),
             session_id=args.get("session_id"), atomic_only=args.get("atomic_only"),
             temporal_weight=args.get("temporal_weight", 0.3),
+            project_id=args.get("project_id"),
         )
         if not results:
             return _text("No matching memories.")
@@ -632,7 +650,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         return _text(agent.client.generate_atoms(agent.agent_id, agent._private_key, args.get("text", "")))
 
     if name == "mee_reason":
-        r = agent.reason(args.get("query"))
+        r = agent.reason(args.get("query"), project_id=args.get("project_id"))
         return _text({"answer": r.answer, "confidence": r.confidence, "why": r.why,
                       "based_on": r.based_on, "paths": r.paths})
 

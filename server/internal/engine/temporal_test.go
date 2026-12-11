@@ -237,11 +237,14 @@ func TestCacheKeyCoversResponseFields(t *testing.T) {
 	tenant := uuid.New()
 	a1, a2 := time.Date(2023, 5, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	base := domain.SearchQuery{AgentID: "agent", Query: "x", Limit: 5, IncludeLedger: true}
-	variants := []domain.SearchQuery{base, base, base, base, base}
+	variants := []domain.SearchQuery{base, base, base, base, base, base, base}
 	variants[1].AnchorDate = &a1
 	variants[2].AnchorDate = &a2
 	variants[3].AdaptiveDiversity = true
 	variants[4].AdaptiveDiversity, variants[4].AggregatePerSession = true, 2
+	// One project's cached results must never be served to another (ADR 0044).
+	variants[5].ProjectID = "github.com/fitra/bainup"
+	variants[6].ProjectID = "github.com/fitra/runtheory"
 	seen := map[string]int{}
 	for i, q := range variants {
 		k := cacheKey(q, tenant)

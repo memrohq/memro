@@ -22,6 +22,7 @@ class Memory(BaseModel):
     entity_tags: List[str] = []
     confidence: float = 1.0
     access_count: int = 0
+    project_id: Optional[str] = None  # None is global (ADR 0044)
 
     @property
     def type(self) -> str:

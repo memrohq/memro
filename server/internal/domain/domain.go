@@ -74,6 +74,9 @@ type Memory struct {
 	// "system"); empty for memories stored before ADR 0032.
 	Source     string `json:"source,omitempty"`
 	AuthorType string `json:"author_type,omitempty"`
+	// The project the memory belongs to (ADR 0044); nil is global, found in
+	// every project.
+	ProjectID *string `json:"project_id,omitempty"`
 }
 
 type AgentIdentity struct {
@@ -133,7 +136,10 @@ type SearchQuery struct {
 	Query      string
 	Limit      int
 	MemoryType string
-	Mode       string // semantic | keyword | hybrid
+	// ProjectID, when set, limits results to that project's and global
+	// memories (ADR 0044); empty searches every memory.
+	ProjectID string
+	Mode      string // semantic | keyword | hybrid
 	// PerSession, when above 0, caps results per conversation (session or
 	// file) while diversifying hybrid candidates. Zero disables the cap.
 	PerSession int

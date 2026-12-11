@@ -228,3 +228,43 @@ func TestCreateMemoriesBatch(t *testing.T) {
 		t.Fatalf("unexpected payload sent: %v", received)
 	}
 }
+
+func TestProjectIsSentOnEveryMemoryCall(t *testing.T) {
+	got := map[string]string{}
+	a := signedAgent(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(body, &m)
+		key := r.Method + " " + strings.SplitN(r.URL.Path, "/", 3)[1]
+		if p, ok := m["project_id"].(string); ok {
+			got[key] = p + "|" + fmt.Sprint(m["scope"])
+		} else {
+			got[key] = r.URL.Query().Get("project_id")
+		}
+		switch {
+		case r.Method == http.MethodPost:
+			io.WriteString(w, `{"id":"m1","content":"x"}`)
+		case strings.HasPrefix(r.URL.Path, "/memory/agent/"):
+			io.WriteString(w, `[]`)
+		default:
+			io.WriteString(w, `{"results":[],"total":0}`)
+		}
+	})
+	ctx, p := context.Background(), "github.com/memrohq/memro"
+	if _, err := a.Remember(ctx, "x", &RememberOptions{ProjectID: p, Scope: "global"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Recall(ctx, "x", &RecallOptions{ProjectID: p}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RecallTemporal(ctx, "x", &TemporalOptions{ProjectID: p}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.GetRecent(ctx, &GetRecentOptions{ProjectID: p}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"POST memory": p + "|global", "GET search": p, "GET memory": p}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("project sent = %v, want %v", got, want)
+	}
+}

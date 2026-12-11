@@ -122,8 +122,14 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		}
 		minSimilarity = float32(value)
 	}
+	projectRaw := q.Get("project_id")
+	project, err := projectParam(&projectRaw)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	resp, err := s.engine.Search(r.Context(), domain.SearchQuery{
-		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50),
+		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50), ProjectID: project,
 		MemoryType: q.Get("memory_type"), Mode: mode, PerSession: maxPerSession, MMRDiversity: s.cfg.SearchMMREnabled,
 		ContextMode: contextMode, MinSimilarity: minSimilarity, QueryDecomposition: s.cfg.SearchDecompose,
 		Order: order, ResolveContradictions: resolveConflicts, IncludeLedger: includeLedger,
@@ -179,8 +185,14 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "query cannot be empty")
 		return
 	}
+	projectRaw := q.Get("project_id")
+	project, err := projectParam(&projectRaw)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	tq := engine.TemporalQuery{
-		AgentID: agentID, Query: q.Get("query"),
+		AgentID: agentID, Query: q.Get("query"), ProjectID: project,
 		AfterDate: parseTime(q.Get("after_date")), BeforeDate: parseTime(q.Get("before_date")),
 		AfterEventDate: parseTime(q.Get("after_event_date")), BeforeEventDate: parseTime(q.Get("before_event_date")),
 		TemporalWeight: 0.3, Limit: intParam(r, "limit", 10, 50),
@@ -304,17 +316,23 @@ func (s *Server) generateAtoms(w http.ResponseWriter, r *http.Request) {
 func (s *Server) reason(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	var req struct {
-		Query string `json:"query"`
+		Query     string  `json:"query"`
+		ProjectID *string `json:"project_id"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil || req.Query == "" {
 		httpError(w, http.StatusBadRequest, "query is required")
+		return
+	}
+	project, err := projectParam(req.ProjectID)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !s.gate(w, r, a, extension.MetricQueries, 1) {
 		return
 	}
 	s.audit(r, a, "mee.reason", nil)
-	res, err := s.engine.Reason(r.Context(), a.ID, a.TenantID, req.Query)
+	res, err := s.engine.Reason(r.Context(), a.ID, a.TenantID, req.Query, project)
 	if err != nil {
 		slog.Error("reason", "err", err)
 		httpError(w, http.StatusInternalServerError, err.Error())

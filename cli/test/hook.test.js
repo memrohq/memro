@@ -1425,10 +1425,10 @@ test("memory: a file's first edit shows up to 3 dated memories that name the fil
     { content: "memro b.js no similarity reported", score: 0.99 },
     { content: "memro b.js just under", similarity: 0.299 },
   ] } : { granted: true });
-  const file = inRepo(path.join("src", "b.js"));
-  const out = await handle(edit(file, { cwd: path.dirname(file) }), cfg);
+  const repo = path.dirname(inRepo("b.js"));
+  const out = await handle(edit(path.join(repo, "src", "b.js"), { cwd: repo }), cfg);
   assert.deepEqual(searches().map((s) => [s.query, s.limit]), [["memro/src/b.js", "10"]]);
-  assert.ok(!("repo_id" in searches()[0]), "memories carry no repo, so the server can't scope by one");
+  assert.equal(searches()[0].project_id, repoIdentity(repo), "only this project's and global memories (ADR 0044)");
   assert.equal(out.hookSpecificOutput.additionalContext,
     "Memro remembers this about memro/src/b.js:\n- 2026-11-02: memro's b.js retries twice\n- 2026-12-04: src/b.js must stay ES5");
 });
@@ -1483,4 +1483,40 @@ test("memory: the briefing names agents at work, not ones that finished", () => 
   // ...but a session resumed after it finished is at work again.
   const working = { ...idle, reason: "working · shop — resumed [/a@h]" };
   assert.match(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(working, "2026-12-12T08:09:00Z")], "claude-code:me", "shop", ""), /claude-code:2: working · shop — resumed/);
+});
+
+// Project-scoped memory (ADR 0044): the MCP server can't see the folder, so
+// the hook adds the repo's project to every Memro memory call.
+test("project: memory calls get the repo's project; coordination calls keep their holder", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  serve(() => ({ granted: true }));
+  const withRemote = memoryRepo("shop");
+  const mcp = (tool_name, cwd, tool_input = { query: "billing" }) =>
+    handle({ hook_event_name: "PreToolUse", session_id: "proj123456", cwd, tool_name, tool_input }, cfg);
+  for (const tool of ["recall", "recall_multi_session", "remember", "remember_with_context", "search_temporal", "get_recent_memories", "mee_reason"]) {
+    const out = await mcp(`mcp__memro__${tool}`, withRemote);
+    assert.equal(out.hookSpecificOutput.updatedInput.project_id, repoIdentity(withRemote), tool);
+    assert.equal(out.hookSpecificOutput.updatedInput.query, "billing", `${tool} keeps its other arguments`);
+  }
+  assert.ok(!("project_id" in (await mcp("mcp__memro__claim_task", withRemote, { resource: "x" })).hookSpecificOutput.updatedInput));
+  // Clones of one remote share a project.
+  const clone = memoryRepo("shop");
+  assert.equal(projectOf(clone), projectOf(withRemote));
+  assert.notEqual(projectOf(memoryRepo("other")), projectOf(withRemote));
+});
+
+test("project: a repo without a remote keeps its project in .memro/project; outside a repo memory stays global", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  const local = fs.mkdtempSync(path.join(TEST_DIR, "no-remote-"));
+  execFileSync("git", ["init", "-q"], { cwd: local });
+  const first = projectOf(local);
+  assert.match(first, /^[0-9a-f-]{36}$/);
+  assert.equal(fs.readFileSync(path.join(local, ".memro", "project"), "utf8").trim(), first);
+  fs.mkdirSync(path.join(local, "sub"));
+  assert.equal(projectOf(path.join(local, "sub")), first, "the same project from any folder in the repo");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "memro-no-repo-"));
+  assert.equal(projectOf(outside), "");
+  serve(() => ({ granted: true }));
+  assert.equal(await handle({ hook_event_name: "PreToolUse", session_id: "proj123456", cwd: outside,
+    tool_name: "mcp__memro__recall", tool_input: { query: "q" } }, cfg), null, "no project: the call goes through unchanged");
 });

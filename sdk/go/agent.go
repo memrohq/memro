@@ -119,6 +119,11 @@ func (a *Agent) Signer() *Signer { return a.signer }
 
 // Remember stores a memory (max 10,000 characters). opts may be nil.
 func (a *Agent) Remember(ctx context.Context, content string, opts *RememberOptions) (*Memory, error) {
+	return a.Client.CreateMemory(ctx, a.memoryBody(content, opts), a.signer)
+}
+
+// memoryBody is the request body for one memory. opts may be nil.
+func (a *Agent) memoryBody(content string, opts *RememberOptions) map[string]any {
 	if opts == nil {
 		opts = &RememberOptions{}
 	}
@@ -129,16 +134,16 @@ func (a *Agent) Remember(ctx context.Context, content string, opts *RememberOpti
 	if opts.Visibility != "" {
 		body["visibility"] = opts.Visibility
 	}
-	if opts.EventDate != "" {
-		body["event_date"] = opts.EventDate
-	}
-	if opts.SessionID != "" {
-		body["session_id"] = opts.SessionID
+	for k, v := range map[string]string{"event_date": opts.EventDate, "session_id": opts.SessionID,
+		"project_id": opts.ProjectID, "scope": opts.Scope} {
+		if v != "" {
+			body[k] = v
+		}
 	}
 	if opts.Metadata != nil {
 		body["metadata"] = opts.Metadata
 	}
-	return a.Client.CreateMemory(ctx, body, a.signer)
+	return body
 }
 
 // BatchMemoryItem represents a single memory in a batch operation.
@@ -151,27 +156,7 @@ type BatchMemoryItem struct {
 func (a *Agent) RememberBatch(ctx context.Context, items []BatchMemoryItem) ([]string, error) {
 	formatted := make([]map[string]any, len(items))
 	for i, item := range items {
-		opts := item.Opts
-		if opts == nil {
-			opts = &RememberOptions{}
-		}
-		body := map[string]any{"agent_id": a.AgentID, "content": item.Content, "visibility": VisibilityPrivate, "is_atomic": opts.IsAtomic}
-		if opts.Type != "" {
-			body["memory_type"] = opts.Type
-		}
-		if opts.Visibility != "" {
-			body["visibility"] = opts.Visibility
-		}
-		if opts.EventDate != "" {
-			body["event_date"] = opts.EventDate
-		}
-		if opts.SessionID != "" {
-			body["session_id"] = opts.SessionID
-		}
-		if opts.Metadata != nil {
-			body["metadata"] = opts.Metadata
-		}
-		formatted[i] = body
+		formatted[i] = a.memoryBody(item.Content, item.Opts)
 	}
 	res, err := a.Client.CreateMemoriesBatch(ctx, formatted, a.signer)
 	if err != nil {
@@ -201,6 +186,9 @@ func (a *Agent) Recall(ctx context.Context, query string, opts *RecallOptions) (
 	if opts.MaxPerSession > 0 {
 		q.Set("max_per_session", strconv.Itoa(opts.MaxPerSession))
 	}
+	if opts.ProjectID != "" {
+		q.Set("project_id", opts.ProjectID)
+	}
 	res, err := a.Client.Search(ctx, q, a.signer)
 	if err != nil || opts.MinScore <= 0 {
 		return res, err
@@ -226,7 +214,8 @@ func (a *Agent) RecallTemporal(ctx context.Context, query string, opts *Temporal
 	}
 	q := url.Values{"agent_id": {a.AgentID}, "query": {query}, "limit": {strconv.Itoa(clamp(opts.Limit, 10, 50))}}
 	for k, v := range map[string]string{"after_date": opts.AfterDate, "before_date": opts.BeforeDate,
-		"after_event_date": opts.AfterEventDate, "before_event_date": opts.BeforeEventDate, "session_id": opts.SessionID} {
+		"after_event_date": opts.AfterEventDate, "before_event_date": opts.BeforeEventDate, "session_id": opts.SessionID,
+		"project_id": opts.ProjectID} {
 		if v != "" {
 			q.Set(k, v)
 		}
@@ -251,6 +240,9 @@ func (a *Agent) GetRecent(ctx context.Context, opts *GetRecentOptions) ([]Memory
 	}
 	if opts.Visibility != "" {
 		q.Set("visibility", string(opts.Visibility))
+	}
+	if opts.ProjectID != "" {
+		q.Set("project_id", opts.ProjectID)
 	}
 	return a.Client.ListMemories(ctx, a.AgentID, q, a.signer)
 }
