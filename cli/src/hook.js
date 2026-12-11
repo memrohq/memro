@@ -779,13 +779,18 @@ async function memoriesAbout(cfg, resource, repoID = "") {
 
 /** Who else works in this repo right now, for the agent to plan around before
  * it starts; null when nobody does. */
+const ENDED = new Set(["finished", "stopped", "crashed"]);
 const WAITS = "an edit to a held file waits for it in the same checkout, and goes ahead with a merge-conflict warning in another clone or worktree.";
 
 export function briefing(claims, session, repo, prompt = "") {
   const who = new Map();
   const entry = (s) => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
+  // An ended session's status lease outlives it (up to the 2 h TTL), sometimes
+  // beside a stale copy that still says idle: it isn't working here.
+  const ended = new Set(claims.filter((c) => c.resource.startsWith("agents/")
+    && ENDED.has(c.status?.state || untagged(c.reason).split(" · ")[0])).map((c) => c.session_id));
   for (const c of claims) {
-    if (c.session_id === session) continue;
+    if (c.session_id === session || ended.has(c.session_id)) continue;
     if (c.resource.startsWith("agents/")) {
       if (untagged(c.reason).split(" · ")[1]?.split(" — ")[0] === repo) entry(c.session_id).status = untagged(c.reason);
     } else if (c.resource.startsWith(`${repo}/`)) {

@@ -548,7 +548,9 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        context_mode=context_mode, min_similarity=args.get("min_similarity"),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
+        # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
+                  **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {})}
                  for r in results]

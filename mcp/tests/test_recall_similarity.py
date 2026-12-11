@@ -1,0 +1,42 @@
+"""recall shows each memory's cosine similarity, so an agent can tell a weak match from a real one."""
+import json
+import os
+from types import SimpleNamespace
+
+os.environ["MCP_TRANSPORT"] = "sse"
+
+import memro_mcp.server as srv
+
+
+class StubClient:
+    def __init__(self, results):
+        self.results = results
+
+    def search(self, **kw):
+        return self.results
+
+
+def recall(results, **args):
+    agent = SimpleNamespace(client=StubClient(results), agent_id="a1", _private_key=None)
+    out = srv._run_tool(agent, "s", "recall", {"query": "sourdough hydration", **args})
+    return json.loads(out.content[0].text)
+
+
+def hit(i, score, similarity=None):
+    return {"memory_id": f"m{i}", "content": f"memory {i}", "memory_type": "semantic", "score": score,
+            "created_at": "2026-12-12T00:00:00Z", **({"similarity": similarity} if similarity is not None else {})}
+
+
+def test_recall_shows_similarity_beside_the_rank_score():
+    # The hybrid score is rank-based (0.95 for the top hit of an unrelated query); similarity is the relevance.
+    items = recall([hit(1, 0.95, 0.18), hit(2, 0.93, 0.62)])
+    assert [(i["score"], i["similarity"]) for i in items] == [(0.95, 0.18), (0.93, 0.62)]
+
+
+def test_recall_without_similarity_omits_the_field():
+    assert "similarity" not in recall([hit(1, 0.9)])[0]
+
+
+def test_token_budget_output_keeps_similarity():
+    items = recall([hit(1, 0.9, 0.7)], token_budget=200)
+    assert items[0]["similarity"] == 0.7

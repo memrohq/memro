@@ -1354,3 +1354,124 @@ test("a script that writes a file another agent here is editing is refused befor
   const read = await run("python3 -c \"print(open('busy.txt').read())\"");
   assert.notEqual(read?.hookSpecificOutput?.permissionDecision, "deny");
 });
+
+// Which memories reach the agent, and when. The hook never runs a semantic
+// search on a prompt: a prompt gets the repo's rules (file + account), a file's
+// first edit gets what Memro holds about that file, and everything else is the
+// agent's own `recall` through MCP.
+const memoryRepo = (name) => {
+  const repo = fs.mkdtempSync(path.join(TEST_DIR, `${name}-`));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["remote", "add", "origin", `git@github.com:memrohq/${name}.git`], { cwd: repo });
+  return repo;
+};
+const promptIn = (cwd, prompt, session = "mem123456") => ({ hook_event_name: "UserPromptSubmit", session_id: session, cwd, prompt });
+const searches = () => calls.filter((c) => c.route.startsWith("/search")).map((c) => Object.fromEntries(new URL(c.route, cfg.api).searchParams));
+
+test("memory: a prompt gets the repo's rules from the file and the account, each once, and no other memories", async () => {
+  const repo = memoryRepo("shop");
+  fs.mkdirSync(path.join(repo, ".memro"));
+  fs.writeFileSync(path.join(repo, ".memro", "rules.md"), "# Rules\n\n- Never use `Intl`.\n");
+  serve((route) => route.startsWith("/rules") ? [
+    { id: "r1", content: "Rule for shop: Always round totals down." },
+    { id: "r2", content: "Rule for shop: Never use `Intl`." },
+    { id: "r3", content: "Rule for shopfront: Use tabs." },
+    { id: "r4", content: "The shop's CI runs on Fridays." },
+  ] : route.startsWith("/coordination/active") ? { claims: [], intents: [] } : { granted: true });
+  const text = (await handle(promptIn(repo, "Add couponTotal."), cfg)).hookSpecificOutput.additionalContext;
+  assert.match(text, /rules the user set for shop/);
+  assert.equal(text.split("Never use `Intl`.").length - 1, 1, "a rule in both the file and the account is shown once");
+  assert.match(text, /- Always round totals down\./);
+  assert.doesNotMatch(text, /Use tabs/, "another repo's rules stay out, even one whose name starts the same");
+  assert.doesNotMatch(text, /CI runs on Fridays/, "only rules, not other memories");
+  assert.equal(searches().length, 0, "a prompt runs no memory search");
+});
+
+test("memory: a server without /rules falls back to a keyword search for the repo's prefix", async () => {
+  const repo = memoryRepo("shop");
+  serve(() => ({}));
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url.includes("/rules?")) { calls.push({ route: url.slice(cfg.api.length) }); return { ok: false, status: 404, json: async () => ({}) }; }
+    const out = await answer(url, init);
+    return url.includes("/search?") ? { ok: true, json: async () => ({ results: [
+      { content: "Rule for shop: Never push to main." }, { content: "Rule for other: Use tabs." }, { content: "shop uses Postgres" },
+    ] }) } : out;
+  };
+  const text = (await handle(promptIn(repo, "Ship it."), cfg)).hookSpecificOutput.additionalContext;
+  assert.deepEqual(searches().map((s) => [s.query, s.mode, s.limit]), [["Rule for shop:", "keyword", "20"]]);
+  assert.match(text, /- Never push to main\./);
+  assert.doesNotMatch(text, /Use tabs|Postgres/);
+});
+
+test("memory: a rule the user just stated is saved to the file and not echoed back as an earlier rule", async () => {
+  const repo = memoryRepo("shop");
+  serve((route) => route.startsWith("/rules") ? [] : route.startsWith("/coordination/active") ? { claims: [], intents: [] } : { granted: true });
+  const out = await handle(promptIn(repo, "Never use moment in this repo."), cfg);
+  assert.match(fs.readFileSync(path.join(repo, ".memro", "rules.md"), "utf8"), /^- Never use moment in this repo\.$/m);
+  assert.doesNotMatch(out?.hookSpecificOutput?.additionalContext || "", /earlier sessions/);
+  const next = await handle(promptIn(repo, "Add a date picker."), cfg);
+  assert.match(next.hookSpecificOutput.additionalContext, /- Never use moment in this repo\./, "and shown from the next prompt on");
+});
+
+test("memory: a file's first edit searches its repo path, keeps the top 3 at similarity >= 0.4, and leaves out rules", async () => {
+  serve((route) => route.startsWith("/search") ? { results: [
+    { content: "at the floor", similarity: 0.4 },
+    { content: "Rule for memro: never use Intl", similarity: 0.9 },
+    { content: "no similarity reported", score: 0.99 },
+    { content: "just under", similarity: 0.399 },
+  ] } : { granted: true });
+  const out = await handle(edit(inRepo("b.js"), { cwd: path.dirname(inRepo("b.js")) }), cfg);
+  assert.deepEqual(searches().map((s) => [s.query, s.limit]), [["memro/b.js", "3"]]);
+  // Sent, but as of v0.1.9 the server's /search ignores repo_id (see the review in PR #170).
+  assert.ok(searches()[0].repo_id, "the search names this repo");
+  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/b\.js:\n- at the floor$/);
+});
+
+test("memory: each file is looked up once per session, and again in a new session", async () => {
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "c.js is generated", similarity: 0.7 }] } : { granted: true });
+  await handle(edit(inRepo("c.js")), cfg);
+  await handle(edit(inRepo("c.js")), cfg);
+  await handle(edit(inRepo("d.js")), cfg);
+  assert.deepEqual(searches().map((s) => s.query), ["memro/c.js", "memro/d.js"]);
+  const other = await handle(edit(inRepo("c.js"), { session_id: "fedcba654321" }), cfg);
+  assert.match(other.hookSpecificOutput.additionalContext, /- c\.js is generated/);
+});
+
+test("memory: a file written by a shell command gets its memories too", async () => {
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "e.js is hand-tuned", similarity: 0.8 }] } : { granted: true });
+  const file = inRepo("e.js");
+  const out = await handle(bash(`touch ${file}`, { cwd: path.dirname(file) }), cfg);
+  assert.deepEqual(searches().map((s) => s.query), ["memro/e.js"]);
+  assert.match(out.hookSpecificOutput.additionalContext, /- e\.js is hand-tuned/);
+});
+
+test("memory: a failing memory search never blocks the edit", async () => {
+  serve(() => ({ granted: true }));
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (url, init) => (url.includes("/search?") ? { ok: false, status: 500, json: async () => ({}) } : answer(url, init));
+  const out = await handle(edit(inRepo("f.js")), cfg);
+  assert.notEqual(out?.hookSpecificOutput?.permissionDecision, "deny");
+  assert.doesNotMatch(out?.hookSpecificOutput?.additionalContext || "", /remembers this/);
+});
+
+test("memory: without an account nothing is searched or sent", async () => {
+  serve(() => { throw new Error("no server without an account"); });
+  assert.equal(await handle(edit(inRepo("g.js")), null), null);
+  assert.equal(calls.length, 0);
+});
+
+test("memory: the briefing names agents at work, not ones that finished", () => {
+  const claims = [
+    { resource: "agents/codex:1", session_id: "codex:1", reason: "working · shop — refactor cart [/a@h]" },
+    { resource: "agents/claude-code:2", session_id: "claude-code:2", reason: "finished · shop — add hasItem [/a@h]" },
+    { resource: "agents/claude-code:3", session_id: "claude-code:3", reason: "stopped · shop — x [/a@h]" },
+  ];
+  const note = briefing(claims, "claude-code:me", "shop", "");
+  assert.match(note, /codex:1: working/);
+  assert.doesNotMatch(note, /claude-code:2|claude-code:3/);
+  assert.equal(briefing(claims.slice(1), "claude-code:me", "shop", ""), null, "nobody at work: no briefing");
+  // A stale synced copy that still says idle doesn't bring a finished session back.
+  const stale = [...claims.slice(1), { resource: "agents/claude-code:2", session_id: "claude-code:2", reason: "idle · shop [/a@h]" }];
+  assert.equal(briefing(stale, "claude-code:me", "shop", ""), null);
+});

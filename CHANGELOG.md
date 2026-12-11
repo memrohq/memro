@@ -14,6 +14,8 @@ Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memr
 ### Fixed
 - **No `memro plan` request without an account** (`memro-cli` hooks): after `memro init` alone, the first prompt of every task asked the agent to run `memro plan`, which isn't on PATH for `npx` users and fails with "Not connected" anyway. The request now shows only in connected sessions, and names `npx memro-cli plan`.
 - **A finished agent no longer locks its worktree** (`memro-cli` hooks): an ended session's status lease stays up to 2 hours (and a synced copy could still say idle), and the git guard counted it as a live owner, so the next agent in that folder had `git add`/`commit` refused or sent for approval. Sessions with a finished, stopped or crashed status now own nothing.
+- **The prompt briefing no longer lists finished agents** (`memro-cli` hooks): "other agents are working in <repo> right now" named every session that had ended in the last 2 hours. It now names only agents still at work.
+- **`recall` shows how relevant each memory is** (MCP): results carry `similarity` (cosine to the query) beside `score`. `score` is rank-based and stays high even for unrelated hits (0.95 for a top hit at similarity 0.18), so agents had no way to tell a weak match from a real one.
 
 ## [v0.1.9] - 2026-12-11
 
