@@ -31,7 +31,7 @@ agent's worktree.
   The inbox remains usable in plain terminals, Orca, T3 Code and herdr; waking
   a session is optional and belongs to the board's workspace adapter.
 - At the first task prompt, ask the agent to declare expected directories or
-  modules with `memro plan <paths...>`. Compare plans and current edits in the
+  modules with `memro plan <paths...>` (connected sessions only: a plan needs an account). Compare plans and current edits in the
   same repository. A plan stores paths, branch and checkout identity only.
 - Make `memro land` the one-at-a-time merge queue. It rebases the selected
   branch on the target checkout, refuses a stacked branch until its configured

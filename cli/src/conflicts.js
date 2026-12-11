@@ -892,7 +892,8 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
-  const showPlan = Boolean(task && firstPlanPrompt(session, task));
+  // `plan` needs an account, so without one the note would only send the agent into an error.
+  const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
   const advice = readCachedConflictAdvice(session, state);

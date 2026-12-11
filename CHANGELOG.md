@@ -7,6 +7,13 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.10] - 2026-12-12
+
+Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.
+
+### Fixed
+- **No `memro plan` request without an account** (`memro-cli` hooks): after `memro init` alone, the first prompt of every task asked the agent to run `memro plan`, which isn't on PATH for `npx` users and fails with "Not connected" anyway. The request now shows only in connected sessions, and names `npx memro-cli plan`.
+
 ## [v0.1.9] - 2026-12-11
 
 Packages: `memro-cli` 0.1.15 on npm, which also carries v0.1.8's changes (0.1.14 was never published). `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.

@@ -85,7 +85,7 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
 
 export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "" }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
-  const notes = ["Before editing, declare the directories or modules you expect to change with `memro plan <paths...>`. Plans are advisory; files are still free to edit."];
+  const notes = ["Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
     notes.push(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);

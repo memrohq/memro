@@ -336,12 +336,12 @@ test("the first task prompt asks for a plan and reports declared paths overlappi
   const prompt = { hook_event_name: "UserPromptSubmit", session_id: "claude-plan-123456", cwd: repo,
     prompt: "Refactor cli/src/hook.js to handle new status updates" };
   const out = await handle(prompt, cfg);
-  assert.match(out.hookSpecificOutput.additionalContext, /memro plan <paths/);
+  assert.match(out.hookSpecificOutput.additionalContext, /memro-cli plan <paths/);
   assert.match(out.hookSpecificOutput.additionalContext, /Your task mentions shop\/cli\/src\/hook\.js/);
   assert.match(out.hookSpecificOutput.additionalContext, /plan:other on feat\/other/);
   assert.match(out.hookSpecificOutput.additionalContext, /codex:editing/);
   const again = await handle(prompt, cfg);
-  assert.doesNotMatch(again?.hookSpecificOutput?.additionalContext || "", /memro plan <paths/);
+  assert.doesNotMatch(again?.hookSpecificOutput?.additionalContext || "", /memro-cli plan <paths/);
 });
 
 test("tool calls after a stop keep status working and deduplicate identical activity refreshes", async () => {
@@ -1187,8 +1187,7 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
 test("without an account, prompts still save rules to the file and show them", async () => {
   const dir = fs.mkdtempSync(path.join(TEST_DIR, "offline-"));
   const prompt = (p) => ({ hook_event_name: "UserPromptSubmit", session_id: "off123", cwd: dir, prompt: p });
-  const plan = await handle(prompt("Never use `Intl` in cart code."), null);
-  assert.match(plan.hookSpecificOutput.additionalContext, /memro plan <paths/);
+  assert.equal(await handle(prompt("Never use `Intl` in cart code."), null), null, "no plan note: `plan` needs an account");
   const out = await handle(prompt("Add couponTotal."), null);
   assert.match(out.hookSpecificOutput.additionalContext, /- Never use `Intl` in cart code\./);
   assert.equal(await handle({ hook_event_name: "Stop", session_id: "off123", cwd: dir }, null), null, "nothing else runs without an account");
