@@ -7,6 +7,12 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### Added
+- **The apps show what an agent says while it works** (`memro-cli` hooks; ADR 0043 activity): with "Share agent activity" on, the agent's messages between tool calls (the lines a terminal shows, like "Checking the server's keep-alives") reach the activity feed after each tool call, once each, along with the steps; the final reply is no longer sent twice.
+
+### Fixed
+- **"New this week" in the weekly digest leaves out connector imports**: a GitHub PR or Slack thread the connectors copied in was listed whole as something new; the digest now counts and shows only what your agents saved.
+
 ## [v0.1.10] - 2026-12-12
 
 Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.

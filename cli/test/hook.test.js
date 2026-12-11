@@ -1484,3 +1484,24 @@ test("memory: the briefing names agents at work, not ones that finished", () => 
   const working = { ...idle, reason: "working · shop — resumed [/a@h]" };
   assert.match(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(working, "2026-12-12T08:09:00Z")], "claude-code:me", "shop", ""), /claude-code:2: working · shop — resumed/);
 });
+
+// What the agent tells the user between tool calls (the lines a terminal shows)
+// reaches the apps' activity feed once, and the final reply isn't sent twice.
+test("activity: the agent's messages between tool calls are shared once each", async () => {
+  const transcript = path.join(TEST_DIR, "narration.jsonl");
+  const say = (text) => fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n");
+  fs.writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: "fix the board" } }) + "\n");
+  serve(() => ({ granted: true }));
+  const base = { session_id: "narrate123456", cwd: TEST_DIR, transcript_path: transcript };
+  const tool = (command) => handle({ ...base, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command } }, cfg);
+  say("The live stream has no timeout; checking the server's keep-alives.");
+  await tool("grep -n ping stream.go");
+  await tool("sed -n 1,40p stream.go"); // nothing new said: no message
+  say("The server pings every 25 seconds.");
+  await tool("go test ./...");
+  await handle({ ...base, hook_event_name: "Stop", last_assistant_message: "The server pings every 25 seconds." }, cfg);
+  await new Promise((done) => setTimeout(done, 50)); // activity posts don't block the hook
+  const shared = calls.filter(({ route }) => route === "/coordination/activity").flatMap(({ body }) => body.activity)
+    .filter(({ kind }) => kind === "message").map(({ text }) => text);
+  assert.deepEqual(shared, ["The live stream has no timeout; checking the server's keep-alives.", "The server pings every 25 seconds."]);
+});

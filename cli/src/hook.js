@@ -506,6 +506,16 @@ export async function shareActivity(cfg, session, lines, post = call) {
   }
 }
 
+/** text, or "" when this session already shared it: the agent's newest message
+ * is read after every tool call and again at Stop, and should show once. */
+function sayOnce(session, text) {
+  text = String(text || "").trim();
+  return text && firstSighting(session, `said ${createHash("sha256").update(text).digest("hex").slice(0, 16)}`) ? text : "";
+}
+
+/** The agent's newest message to the user, from its transcript. */
+const transcriptText = (input, tool) => lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool);
+
 function activityStep(input, tool) {
   const files = TOOLS[tool]?.files?.(input) || [];
   const direct = input.tool_input?.file_path || input.tool_input?.notebook_path || input.tool_input?.path || input.tool_input?.target_file;
@@ -992,7 +1002,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     if (typed) writeTask(session, typed);
     const task = readTask(session);
     const said = event === "UserPromptSubmit" && humanPrompt(input) ? [{ kind: "prompt", text: String(input.prompt || "").replace(NOT_TYPED, "\n").trim() }]
-      : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: input.last_assistant_message || lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool) }]
+      : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: sayOnce(session, input.last_assistant_message || transcriptText(input, tool)) }]
       : [];
     const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
@@ -1046,7 +1056,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
-    if (now && now !== last.now) shareActivity(cfg, session, [{ kind: "step", text: now }]); // never throws or blocks
+    // What the agent tells the user between tool calls (the lines a terminal
+    // shows), then the step; both only when new. Never throws or blocks.
+    shareActivity(cfg, session, [
+      { kind: "message", text: sayOnce(session, transcriptText(input, tool)) },
+      ...(now && now !== last.now ? [{ kind: "step", text: now }] : []),
+    ]);
     const ctx = await postToolResult(input, cfg, session, tool);
     return coordination.onToolDone(input, (await shellWritesAfter(input, cfg, session, tool)) || ctx, { cfg, session, tool });
   }

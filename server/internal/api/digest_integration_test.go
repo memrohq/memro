@@ -32,6 +32,21 @@ func TestMeDigestCountsOnlyTheSignedInUsersScope(t *testing.T) {
 		[]store.CoordinationEvent{{Outcome: "deny"}, {Outcome: "waited"}, {Outcome: "git-deny"}}); err != nil {
 		t.Fatal(err)
 	}
+	// A GitHub PR the connector imported is a copy of a document, not something learned: not "new this week".
+	var tenant uuid.UUID
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT tenant_id FROM memories WHERE id = $1`, id).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	conn := uuid.New()
+	if _, err := e.st.Pool.Exec(context.Background(), `INSERT INTO connector_connections (id, tenant_id, agent_id, provider, account_id, credentials)
+		VALUES ($1, $2, $3, 'github', 'install-1', 'sealed')`, conn, tenant, a.id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.Pool.Exec(context.Background(), `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility, created_at, document_date, last_accessed_at, entity_tags, relationship_types, connection_id, source_item)
+		VALUES ($1, $2, $3, '[GitHub memrohq/memro#168 · Hooks] Imported PR body', 'semantic', 'private', NOW(), NOW(), NOW(), '{}', '{}', $4, 'pr-168')`,
+		uuid.New(), a.id, tenant, conn); err != nil {
+		t.Fatal(err)
+	}
 
 	code, body := e.do(nil, "", "GET", "/me/digest?days=7", nil, bearer(session))
 	e.must(200, code, body, "digest")
@@ -44,6 +59,9 @@ func TestMeDigestCountsOnlyTheSignedInUsersScope(t *testing.T) {
 	}
 	if strings.Contains(string(body), "Foreign tenant") {
 		t.Fatalf("digest leaked another user's memory: %s", body)
+	}
+	if strings.Contains(string(body), "Imported PR body") {
+		t.Fatalf("digest listed a connector import as new: %s", body)
 	}
 }
 
