@@ -550,9 +550,13 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        query=args.get("query"), limit=_limit(args, default),
                                        memory_type=args.get("type"), resolve_conflicts=True,
                                        context_mode=context_mode,
-                                       min_similarity=args.get("min_similarity", DEFAULT_MIN_SIMILARITY),
+                                       min_similarity=args.get("min_similarity"),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
+        if args.get("min_similarity") is None:
+            # Applied here, not sent: the server drops results without a similarity
+            # (a server without embeddings has none), and those must stay.
+            results = [r for r in results if r.get("similarity") is None or r["similarity"] >= DEFAULT_MIN_SIMILARITY]
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
