@@ -7,6 +7,20 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.10] - 2026-12-12
+
+Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.
+
+### Fixed
+- **No `memro plan` request without an account** (`memro-cli` hooks): after `memro init` alone, the first prompt of every task asked the agent to run `memro plan`, which isn't on PATH for `npx` users and fails with "Not connected" anyway. The request now shows only in connected sessions, and names `npx memro-cli plan`.
+- **A finished agent no longer locks its worktree** (`memro-cli` hooks): an ended session's status lease stays up to 2 hours (and a synced copy could still say idle), and the git guard counted it as a live owner, so the next agent in that folder had `git add`/`commit` refused or sent for approval. Sessions with a finished, stopped or crashed status now own nothing.
+- **The prompt briefing no longer lists finished agents** (`memro-cli` hooks): "other agents are working in <repo> right now" named every session that had ended in the last 2 hours. It now names only agents still at work.
+- **`recall` shows how relevant each memory is** (MCP): results carry `similarity` (cosine to the query) beside `score`. `score` is rank-based and stays high even for unrelated hits (0.95 for a top hit at similarity 0.18), so agents had no way to tell a weak match from a real one.
+- **`recall` leaves out unrelated memories by default** (MCP): with no `min_similarity`, it now drops matches whose similarity is below 0.25 (results without a similarity, from a server without embeddings, are kept). On a real account relevant hits scored 0.33–0.73 and unrelated queries' best hits 0.12–0.21; before, `recall` always filled its limit. Pass `min_similarity: 0` for every match.
+- **A file's memories are about that file** (`memro-cli` hooks): the first edit of a file showed any memory that resembled its path, which mostly meant its repo's name, so `README.md`, `plan.js` and `package-lock.json` all got the same release note, and memories from other projects came through. Now a memory must name the file (its path, or its file name with the repo's name), and each one shows its date. The hook no longer sends `repo_id`, which the server never used: memories don't record a repo.
+- **`connect` no longer offers "Separate for this project"**: it asked for a dashboard API key and promised that only the project would see its memory, but every key of an account reads the same memory. `--key` with a key from another Memro account still gives a project its own memory.
+- **The SDK examples remove the memory they save**, so running them with a real key no longer piles up copies of their sample sentence (six were found in one account).
+
 ## [v0.1.9] - 2026-12-11
 
 Packages: `memro-cli` 0.1.15 on npm, which also carries v0.1.8's changes (0.1.14 was never published). `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.

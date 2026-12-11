@@ -502,36 +502,8 @@ async function connect(opts) {
     }
     if (opts.scopeExplicit) ui.answered("Project", tilde(cwd));
 
-    // Ask about memory isolation if no key was passed and terminal is interactive
-    if (!opts.key && !process.env.MEMRO_API_KEY && interactive() && !opts.yes) {
-      const memoryChoice = await pickOne(
-        [
-          {
-            label: "Shared with my account",
-            hint: "Same memory as your other projects and tools",
-            summary: "Shared with your account",
-            value: "shared",
-          },
-          {
-            label: "Separate for this project",
-            hint: "Use a dedicated API key; only this project sees its memory",
-            summary: "Separate (project API key)",
-            value: "isolated",
-          },
-        ],
-        { title: "Which memory should this project use?" },
-      );
-      if (!memoryChoice) return ui.cancelled();
-      if (memoryChoice.value === "isolated") {
-        // Without a key in hand this used to cancel the whole setup, so say where
-        // to get one and let Enter fall back to shared memory instead.
-        ui.line(ui.c.dim("Create a key at app.memro.co → API keys, or press Enter to use shared memory."));
-        const enteredKey = await promptText(`${ui.bar()}  Project API key (memro_sk_…): `);
-        if (enteredKey) opts.key = enteredKey;
-        else ui.answered("Memory", "Shared with your account");
-        ui.gap();
-      }
-    }
+    // Memory belongs to the account, not to a key: every key the account makes
+    // reads the same memory, so there is no per-project choice to offer here.
   }
 
   // Choose first, so cancelling never creates an API key.

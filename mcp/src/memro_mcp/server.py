@@ -76,6 +76,10 @@ conversation. Never store secrets (API keys, passwords, tokens, private keys) or
 anything the user asks you not to keep. Don't announce routine saves; mention a \
 memory only when it changes your answer."""
 
+# recall's floor when the agent sets none. Measured on a real account (2026-12-12):
+# relevant hits scored 0.33-0.73, unrelated queries' top hits 0.12-0.21.
+DEFAULT_MIN_SIMILARITY = 0.25
+
 server = Server("memro-memory", version=SERVER_VERSION, instructions=INSTRUCTIONS)
 # Use a path that will be appended to our mount point
 sse = SseServerTransport("/messages/")
@@ -278,7 +282,7 @@ def _all_tools() -> list[Tool]:
                     },
                     "min_similarity": {
                         "type": "number", "minimum": 0, "maximum": 1,
-                        "description": "Abstain from search matches below this cosine similarity floor.",
+                        "description": "Abstain from search matches below this cosine similarity floor (default 0.25; 0 returns every match).",
                     },
                     "token_budget": {
                         "type": "integer",
@@ -545,20 +549,31 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         response = agent.client.search(agent_id=agent.agent_id, private_key=agent._private_key,
                                        query=args.get("query"), limit=_limit(args, default),
                                        memory_type=args.get("type"), resolve_conflicts=True,
-                                       context_mode=context_mode, min_similarity=args.get("min_similarity"),
+                                       context_mode=context_mode,
+                                       min_similarity=args.get("min_similarity"),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
+        contexts = response.get("contexts", []) if isinstance(response, dict) else []
+        if args.get("min_similarity") is None:
+            # Applied here, not sent: the server drops results without a similarity
+            # (a server without embeddings has none), and those must stay.
+            results = [r for r in results if r.get("similarity") is None or r["similarity"] >= DEFAULT_MIN_SIMILARITY]
+            # A session is kept only for a match that cleared the floor.
+            kept = {r["memory_id"] for r in results}
+            contexts = [c for c in contexts if any(i.get("matched") and i.get("memory_id") in kept for i in c.get("items", []))]
+        # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
+                  **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {})}
                  for r in results]
         if budget:
             if context_mode and isinstance(response, dict):
-                return _text({"contexts": _fit_context_budget(response.get("contexts", []), budget)})
+                return _text({"contexts": _fit_context_budget(contexts, budget)})
             # Compact JSON so the output matches what _tokens counted.
             return _text(json.dumps(_fit_budget(items, budget), separators=(",", ":"), default=str))
         if context_mode and isinstance(response, dict):
-            return _text({"results": items, "contexts": response.get("contexts", [])})
+            return _text({"results": items, "contexts": contexts})
         return _text(items)
 
     if name == "get_recent_memories":

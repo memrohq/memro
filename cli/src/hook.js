@@ -770,11 +770,21 @@ export async function rulesFor(cfg, repo) {
   return mems.filter((m) => m.content.startsWith(rulePrefix(repo))).map((m) => ({ id: m.id, text: m.content.slice(rulePrefix(repo).length) }));
 }
 
-/** What Memro holds about a file, shown the first time a session edits it. */
-async function memoriesAbout(cfg, resource, repoID = "") {
-  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "3", ...(repoID && { repo_id: repoID }) })}`);
-  // Below 0.4 a hit is as likely unrelated as not (ADR 0033); rules are shown at every prompt already.
-  return results.filter((m) => (m.similarity ?? 0) >= 0.4 && !m.content.startsWith("Rule for ")).map((m) => m.content);
+/** Whether `text` names `word` on its own, not inside a longer name ("hook.js", not "hook.json"). */
+const names = (text, word) => new RegExp(`(^|[^\\w.-])${escapeRe(word)}($|[^\\w-])`, "i").test(text);
+
+/** What Memro holds about a file, shown the first time a session edits it, dated. */
+async function memoriesAbout(cfg, resource) {
+  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10" })}`);
+  // A path query embeds mostly as its repo's name, so similarity alone let any
+  // memory about the repo (or another project) through: keep only memories that
+  // name the file, by its path or by its file name next to the repo's name.
+  // Memories carry no repo, so the server can't scope this search (as of v0.1.9).
+  const [repo, ...rest] = resource.split("/");
+  const about = (text) => names(text, rest.join("/")) || (names(text, path.posix.basename(resource)) && names(text, repo));
+  // Below 0.3 a hit is noise even when it names the file; rules are shown at every prompt already.
+  return results.filter((m) => (m.similarity ?? 0) >= 0.3 && !m.content.startsWith("Rule for ") && about(m.content))
+    .slice(0, 3).map((m) => `${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
 }
 
 /** Who else works in this repo right now, for the agent to plan around before
@@ -784,8 +794,9 @@ const WAITS = "an edit to a held file waits for it in the same checkout, and goe
 export function briefing(claims, session, repo, prompt = "") {
   const who = new Map();
   const entry = (s) => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
+  const ended = coordination.endedSessions(claims);
   for (const c of claims) {
-    if (c.session_id === session) continue;
+    if (c.session_id === session || ended.has(c.session_id)) continue;
     if (c.resource.startsWith("agents/")) {
       if (untagged(c.reason).split(" · ")[1]?.split(" — ")[0] === repo) entry(c.session_id).status = untagged(c.reason);
     } else if (c.resource.startsWith(`${repo}/`)) {
@@ -1113,7 +1124,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const { resource } = locate(file, input.cwd);
     // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
     if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource, repoIdentity(input.cwd)).catch(() => []);
+      const known = await memoriesAbout(cfg, resource).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }

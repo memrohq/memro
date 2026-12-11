@@ -52,7 +52,7 @@ test("plan reports directory overlaps with other plans and current edits", () =>
   assert.equal(overlaps[0].branch, "feature/hook");
   assert.equal(overlaps[0].overlaps[0].with_path, "cli/src/hook.js");
   const prompt = planPrompt({ paths: ["cli/src", "server/internal"], claims, session: "codex:me", repo: "repo" });
-  assert.match(prompt, /memro plan <paths/);
+  assert.match(prompt, /memro-cli plan <paths/);
   assert.match(prompt, /feature\/hook/);
   assert.match(prompt, /server\/internal overlaps server\/internal\/api\/coordination.go/);
   assert.doesNotMatch(prompt, /other-repo/);

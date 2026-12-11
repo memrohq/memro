@@ -150,9 +150,29 @@ const canonicalCheckout = (value = "") => {
   return (realDir(dir) + (at > 0 ? text.slice(at) : "")).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "").toLowerCase();
 };
 
+const ENDED = new Set(["finished", "stopped", "crashed"]);
+
+/** Sessions whose newest status says they ended. An ended session's status lease
+ * outlives it (up to the 2 h TTL), and the active list can hold older copies of a
+ * session (a synced one still saying idle, or a finished one from before a resume),
+ * so only the newest copy counts; on a tie the session is taken as running. */
+export function endedSessions(claims) {
+  const newest = new Map();
+  for (const c of claims) {
+    if (!String(c.resource || "").startsWith("agents/")) continue;
+    const session = statusAgent(c).session;
+    const at = Date.parse(c.heartbeat_at || "") || 0;
+    const state = statusOf(c).state || String(c.reason || c.intent || "").match(/^\w+/)?.[0];
+    const prev = newest.get(session);
+    if (!prev || at > prev.at || (at === prev.at && !ENDED.has(state))) newest.set(session, { at, state });
+  }
+  return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
+}
+
 /** Return the live owner of any worktree a git write would mutate. */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
   if (approved) return null;
+  const ended = endedSessions(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
@@ -160,7 +180,7 @@ export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
-      if (!agent.session || agent.session === sessionId || !agent.checkout) continue;
+      if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session)) continue;
       if (canonicalCheckout(agent.checkout) === here) {
         return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
       }
@@ -892,7 +912,8 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
-  const showPlan = Boolean(task && firstPlanPrompt(session, task));
+  // `plan` needs an account, so without one the note would only send the agent into an error.
+  const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
   const advice = readCachedConflictAdvice(session, state);

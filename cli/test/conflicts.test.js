@@ -113,6 +113,18 @@ test("worktree ownership denies git writes by a different session and permits ex
   }
   assert.equal(ownedWorktreeWrite({ command: "git reset --hard", cwd: ownerDir, sessionId: "codex:owner", claims }), null);
   assert.equal(ownedWorktreeWrite({ command: "git restore Dockerfile", cwd: ownerDir, sessionId: "claude:other", claims, approved: true }), null);
+  // A session that ended keeps its finished status lease for a while; it owns nothing.
+  for (const state of ["finished", "stopped", "crashed"]) {
+    const ended = [{ ...claims[0], status: { ...JSON.parse(claims[0].reason), state } }];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: ended }), null, state);
+    // ...even next to an older synced copy of the same session that still says idle.
+    const copy = (s, at) => ({ ...claims[0], heartbeat_at: at, status: { ...JSON.parse(claims[0].reason), state: s } });
+    const stale = [copy("idle", "2026-12-12T08:00:00Z"), copy(state, "2026-12-12T08:05:00Z")];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: stale }), null, `${state} + idle copy`);
+    // A session resumed after it ended owns its worktree again, though an older copy still says ended.
+    const resumed = [copy(state, "2026-12-12T08:05:00Z"), copy("working", "2026-12-12T08:09:00Z")];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: resumed })?.owner, "codex:owner", `resumed after ${state}`);
+  }
 });
 
 test("two worktrees with a real merge-tree conflict are detected and both sessions are told", async () => {
