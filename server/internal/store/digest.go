@@ -15,15 +15,17 @@ type DigestMemory struct {
 
 // UserDigestMemories returns recent memories written by identities owned by
 // this user in this tenant. It never widens to other members of the tenant.
+// Connector imports (a GitHub PR, a Slack thread) are left out: they are copies
+// of documents, not something an agent learned this week.
 func (s *Store) UserDigestMemories(ctx context.Context, userID, tenantID uuid.UUID, since time.Time, limit int) ([]DigestMemory, int, error) {
 	var count int
 	err := s.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM memories m JOIN agent_identities a ON a.id = m.agent_id
-		WHERE a.user_id = $1 AND m.tenant_id = $2 AND m.created_at >= $3 AND COALESCE(m.metadata->>'source', '') <> 'memro-hook'`, userID, tenantID, since).Scan(&count)
+		WHERE a.user_id = $1 AND m.tenant_id = $2 AND m.created_at >= $3 AND COALESCE(m.metadata->>'source', '') <> 'memro-hook' AND m.connection_id IS NULL`, userID, tenantID, since).Scan(&count)
 	if err != nil {
 		return nil, 0, err
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT m.content, m.created_at FROM memories m JOIN agent_identities a ON a.id = m.agent_id
-		WHERE a.user_id = $1 AND m.tenant_id = $2 AND m.created_at >= $3 AND COALESCE(m.metadata->>'source', '') <> 'memro-hook'
+		WHERE a.user_id = $1 AND m.tenant_id = $2 AND m.created_at >= $3 AND COALESCE(m.metadata->>'source', '') <> 'memro-hook' AND m.connection_id IS NULL
 		ORDER BY m.created_at DESC LIMIT $4`, userID, tenantID, since, limit)
 	if err != nil {
 		return nil, 0, err
