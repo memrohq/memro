@@ -1476,7 +1476,11 @@ test("memory: the briefing names agents at work, not ones that finished", () => 
   assert.match(note, /codex:1: working/);
   assert.doesNotMatch(note, /claude-code:2|claude-code:3/);
   assert.equal(briefing(claims.slice(1), "claude-code:me", "shop", ""), null, "nobody at work: no briefing");
-  // A stale synced copy that still says idle doesn't bring a finished session back.
-  const stale = [...claims.slice(1), { resource: "agents/claude-code:2", session_id: "claude-code:2", reason: "idle · shop [/a@h]" }];
-  assert.equal(briefing(stale, "claude-code:me", "shop", ""), null);
+  // An older synced copy that still says idle doesn't bring a finished session back...
+  const at = (claim, heartbeat_at) => ({ ...claim, heartbeat_at });
+  const idle = { resource: "agents/claude-code:2", session_id: "claude-code:2", reason: "idle · shop [/a@h]" };
+  assert.equal(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(idle, "2026-12-12T08:00:00Z")], "claude-code:me", "shop", ""), null);
+  // ...but a session resumed after it finished is at work again.
+  const working = { ...idle, reason: "working · shop — resumed [/a@h]" };
+  assert.match(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(working, "2026-12-12T08:09:00Z")], "claude-code:me", "shop", ""), /claude-code:2: working · shop — resumed/);
 });

@@ -150,12 +150,29 @@ const canonicalCheckout = (value = "") => {
   return (realDir(dir) + (at > 0 ? text.slice(at) : "")).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "").toLowerCase();
 };
 
+const ENDED = new Set(["finished", "stopped", "crashed"]);
+
+/** Sessions whose newest status says they ended. An ended session's status lease
+ * outlives it (up to the 2 h TTL), and the active list can hold older copies of a
+ * session (a synced one still saying idle, or a finished one from before a resume),
+ * so only the newest copy counts; on a tie the session is taken as running. */
+export function endedSessions(claims) {
+  const newest = new Map();
+  for (const c of claims) {
+    if (!String(c.resource || "").startsWith("agents/")) continue;
+    const session = statusAgent(c).session;
+    const at = Date.parse(c.heartbeat_at || "") || 0;
+    const state = statusOf(c).state || String(c.reason || c.intent || "").match(/^\w+/)?.[0];
+    const prev = newest.get(session);
+    if (!prev || at > prev.at || (at === prev.at && !ENDED.has(state))) newest.set(session, { at, state });
+  }
+  return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
+}
+
 /** Return the live owner of any worktree a git write would mutate. */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
   if (approved) return null;
-  // An ended session's status lease outlives it (up to the 2 h TTL), and a stale
-  // synced copy may still say idle, so any ended entry means the session owns nothing.
-  const ended = new Set(claims.filter((c) => ["finished", "stopped", "crashed"].includes(statusOf(c).state)).map((c) => statusAgent(c).session));
+  const ended = endedSessions(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;

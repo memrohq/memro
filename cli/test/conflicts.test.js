@@ -117,9 +117,13 @@ test("worktree ownership denies git writes by a different session and permits ex
   for (const state of ["finished", "stopped", "crashed"]) {
     const ended = [{ ...claims[0], status: { ...JSON.parse(claims[0].reason), state } }];
     assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: ended }), null, state);
-    // ...even next to a stale synced copy of the same session that still says idle.
-    const stale = [{ ...claims[0], status: { ...JSON.parse(claims[0].reason), state: "idle" } }, ...ended];
+    // ...even next to an older synced copy of the same session that still says idle.
+    const copy = (s, at) => ({ ...claims[0], heartbeat_at: at, status: { ...JSON.parse(claims[0].reason), state: s } });
+    const stale = [copy("idle", "2026-12-12T08:00:00Z"), copy(state, "2026-12-12T08:05:00Z")];
     assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: stale }), null, `${state} + idle copy`);
+    // A session resumed after it ended owns its worktree again, though an older copy still says ended.
+    const resumed = [copy(state, "2026-12-12T08:05:00Z"), copy("working", "2026-12-12T08:09:00Z")];
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: ownerDir, sessionId: "claude:other", claims: resumed })?.owner, "codex:owner", `resumed after ${state}`);
   }
 });
 

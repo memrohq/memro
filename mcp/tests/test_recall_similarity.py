@@ -50,3 +50,11 @@ def test_recall_abstains_below_a_default_floor_unless_told_otherwise():
     srv._run_tool(SimpleNamespace(client=client, agent_id="a1", _private_key=None), "s", "recall", {"query": "q"})
     assert client.kw["min_similarity"] is None, "the default isn't sent: the server would drop hits with no similarity"
     assert [i["id"] for i in recall(hits, min_similarity=0)] == ["m1", "m2", "m3"]
+
+
+def test_session_contexts_follow_the_floor():
+    ctx = lambda sid, mid: {"session_id": sid, "items": [{"memory_id": mid, "matched": True}, {"memory_id": "x", "matched": False}]}
+    response = {"results": [hit(1, 0.95, 0.18), hit(2, 0.9, 0.6)], "contexts": [ctx("s1", "m1"), ctx("s2", "m2")]}
+    out = recall(response, context_mode="session")
+    assert [c["session_id"] for c in out["contexts"]] == ["s2"]
+    assert [c["session_id"] for c in recall(response, context_mode="session", min_similarity=0)["contexts"]] == ["s1", "s2"]

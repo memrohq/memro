@@ -774,7 +774,7 @@ export async function rulesFor(cfg, repo) {
 const names = (text, word) => new RegExp(`(^|[^\\w.-])${escapeRe(word)}($|[^\\w-])`, "i").test(text);
 
 /** What Memro holds about a file, shown the first time a session edits it, dated. */
-export async function memoriesAbout(cfg, resource) {
+async function memoriesAbout(cfg, resource) {
   const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10" })}`);
   // A path query embeds mostly as its repo's name, so similarity alone let any
   // memory about the repo (or another project) through: keep only memories that
@@ -789,16 +789,12 @@ export async function memoriesAbout(cfg, resource) {
 
 /** Who else works in this repo right now, for the agent to plan around before
  * it starts; null when nobody does. */
-const ENDED = new Set(["finished", "stopped", "crashed"]);
 const WAITS = "an edit to a held file waits for it in the same checkout, and goes ahead with a merge-conflict warning in another clone or worktree.";
 
 export function briefing(claims, session, repo, prompt = "") {
   const who = new Map();
   const entry = (s) => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
-  // An ended session's status lease outlives it (up to the 2 h TTL), sometimes
-  // beside a stale copy that still says idle: it isn't working here.
-  const ended = new Set(claims.filter((c) => c.resource.startsWith("agents/")
-    && ENDED.has(c.status?.state || untagged(c.reason).split(" · ")[0])).map((c) => c.session_id));
+  const ended = coordination.endedSessions(claims);
   for (const c of claims) {
     if (c.session_id === session || ended.has(c.session_id)) continue;
     if (c.resource.startsWith("agents/")) {

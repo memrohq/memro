@@ -553,10 +553,14 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        min_similarity=args.get("min_similarity"),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
+        contexts = response.get("contexts", []) if isinstance(response, dict) else []
         if args.get("min_similarity") is None:
             # Applied here, not sent: the server drops results without a similarity
             # (a server without embeddings has none), and those must stay.
             results = [r for r in results if r.get("similarity") is None or r["similarity"] >= DEFAULT_MIN_SIMILARITY]
+            # A session is kept only for a match that cleared the floor.
+            kept = {r["memory_id"] for r in results}
+            contexts = [c for c in contexts if any(i.get("matched") and i.get("memory_id") in kept for i in c.get("items", []))]
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
@@ -565,11 +569,11 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                  for r in results]
         if budget:
             if context_mode and isinstance(response, dict):
-                return _text({"contexts": _fit_context_budget(response.get("contexts", []), budget)})
+                return _text({"contexts": _fit_context_budget(contexts, budget)})
             # Compact JSON so the output matches what _tokens counted.
             return _text(json.dumps(_fit_budget(items, budget), separators=(",", ":"), default=str))
         if context_mode and isinstance(response, dict):
-            return _text({"results": items, "contexts": response.get("contexts", [])})
+            return _text({"results": items, "contexts": contexts})
         return _text(items)
 
     if name == "get_recent_memories":
