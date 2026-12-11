@@ -1,6 +1,6 @@
 {
   "name": "@memro/sdk",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Memro — verified memory infrastructure for AI agents",
   "funding": ["https://github.com/sponsors/memrohq", "https://buymeacoffee.com/memro.co"],
   "main": "dist/cjs/index.js",

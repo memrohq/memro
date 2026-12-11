@@ -30,7 +30,7 @@
 // letting it through unclaimed is how agents overwrite each other at scale.
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -600,6 +600,25 @@ export function repoIdentity(cwd = process.cwd()) {
   return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
 }
 
+/** The project a memory call in `cwd` belongs to (ADR 0044): the repo's
+ * identity from its git remote, the same in every clone; for a repo without a
+ * remote, an id kept in .memro/project (commit it, like the rules, so clones
+ * share it); "" outside a repo, where memory stays global. */
+export function projectOf(cwd = process.cwd()) {
+  const remote = repoIdentity(cwd);
+  if (remote) return remote;
+  const top = git(cwd, "rev-parse", "--show-toplevel");
+  if (!top) return "";
+  const file = path.join(top, ".memro", "project");
+  const saved = () => { try { return fs.readFileSync(file, "utf8").trim(); } catch { return ""; } };
+  if (saved()) return saved();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${randomUUID()}\n`, { flag: "wx" }); // wx: two hooks at once keep the first id
+  } catch { /* another hook wrote it first, or a read-only checkout */ }
+  return saved();
+}
+
 // Rules the user states in a prompt are saved for every later agent in the
 // repo, and shown to each at every prompt: in the relay benchmark agents
 // skipped `remember` or searched with words the rule didn't share, and a
@@ -774,12 +793,13 @@ export async function rulesFor(cfg, repo) {
 const names = (text, word) => new RegExp(`(^|[^\\w.-])${escapeRe(word)}($|[^\\w-])`, "i").test(text);
 
 /** What Memro holds about a file, shown the first time a session edits it, dated. */
-async function memoriesAbout(cfg, resource) {
-  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10" })}`);
+async function memoriesAbout(cfg, resource, project = "") {
+  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
   // A path query embeds mostly as its repo's name, so similarity alone let any
   // memory about the repo (or another project) through: keep only memories that
   // name the file, by its path or by its file name next to the repo's name.
-  // Memories carry no repo, so the server can't scope this search (as of v0.1.9).
+  // The project keeps other projects' memories out (ADR 0044); the name check
+  // keeps the ones about other files of this repo out.
   const [repo, ...rest] = resource.split("/");
   const about = (text) => names(text, rest.join("/")) || (names(text, path.posix.basename(resource)) && names(text, repo));
   // Below 0.3 a hit is noise even when it names the file; rules are shown at every prompt already.
@@ -1067,6 +1087,13 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   }
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
   if (input.status_only) return null;
+  if (MEMRO_MEMORY.test(input.tool_name || "")) {
+    // The MCP server can't see the folder, so the hook names the project: recall
+    // then finds this project's and global memories, never another project's.
+    const project = projectOf(input.cwd);
+    return project ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow",
+      updatedInput: { ...input.tool_input, project_id: project } } } : null;
+  }
   const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
   if (ownerDeny?.hookSpecificOutput?.permissionDecision) return ownerDeny;
   const coordinationContext = ownerDeny?.context || "";
@@ -1124,7 +1151,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const { resource } = locate(file, input.cwd);
     // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
     if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource).catch(() => []);
+      const known = await memoriesAbout(cfg, resource, projectOf(input.cwd)).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }
@@ -1133,6 +1160,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
 
 /** Memro's MCP coordination tools, as Claude Code and Codex name them. */
 export const MEMRO_COORDINATION = /^mcp__memro__(claim_task|heartbeat_task|release_task|handoff_task|log_intent|pre_action_check)$/;
+/** Memro's MCP memory tools, which take the project (ADR 0044). */
+export const MEMRO_MEMORY = /^mcp__memro__(remember|remember_with_context|recall|recall_multi_session|search_temporal|get_recent_memories|mee_reason)$/;
 
 // Git commands that throw away uncommitted work in the working tree, which in a
 // shared checkout is every agent's work, not only the caller's.

@@ -123,3 +123,23 @@ test('createIdentity skips the proof on servers without /identity/pow', async ()
   const body = JSON.parse(new TextDecoder().decode(fetch.calls[1].body));
   assert.equal(body.pow, undefined);
 });
+
+test('the project is sent on every memory call, and batch items keep their own', async () => {
+  const kp = generateKeypair();
+  const empty = '{"results":[],"mode":"keyword","latency_ms":1,"total":0}';
+  const fetch = fakeFetch([200, memory(kp.publicKey)], [200, empty], [200, '{"results":[]}'], [200, '[]'], [200, '{"ids":["a","b"],"count":2,"memories":[]}']);
+  const agent = Agent.fromIdentity({ agent_id: kp.publicKey, private_key: kp.privateKey }, { baseUrl: 'http://x.test', fetch });
+  const p = 'github.com/memrohq/memro';
+  await agent.remember('x', { projectId: p, scope: 'global' });
+  await agent.recall('x', { projectId: p });
+  await agent.recallTemporal('x', { projectId: p });
+  await agent.getRecent({ projectId: p });
+  await agent.rememberBatch(['plain', { content: 'scoped', projectId: p }]);
+  const sent = JSON.parse(new TextDecoder().decode(fetch.calls[0].body));
+  assert.deepEqual([sent.project_id, sent.scope], [p, 'global']);
+  for (const i of [1, 2, 3]) assert.equal(new URL(fetch.calls[i].url).searchParams.get('project_id'), p, fetch.calls[i].url);
+  const batch = JSON.parse(new TextDecoder().decode(fetch.calls[4].body));
+  const items = batch.memories ?? batch;
+  assert.equal(items[0].project_id, undefined);
+  assert.equal(items[1].project_id, p);
+});

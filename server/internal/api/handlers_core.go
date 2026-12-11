@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -276,6 +277,34 @@ type createMemoryRequest struct {
 	SessionID  *string         `json:"session_id"`
 	IsAtomic   *bool           `json:"is_atomic"`
 	Metadata   json.RawMessage `json:"metadata"`
+	// ProjectID is the project the memory belongs to (ADR 0044); Scope
+	// "global" saves it for every project instead.
+	ProjectID *string `json:"project_id"`
+	Scope     string  `json:"scope"`
+}
+
+// memoryProject is the project a new memory belongs to: the one asked for,
+// unless the memory is a preference (profile memories are the user's, in
+// every project) or the caller asked for global.
+func memoryProject(req createMemoryRequest, t domain.MemoryType) (*string, error) {
+	id, err := projectParam(req.ProjectID)
+	if err != nil || id == "" || t == domain.Profile || strings.EqualFold(req.Scope, "global") {
+		return nil, err
+	}
+	return &id, nil
+}
+
+// projectParam trims and checks a project id from a request: up to 200
+// printable characters, such as "github.com/memrohq/memro".
+func projectParam(p *string) (string, error) {
+	if p == nil {
+		return "", nil
+	}
+	id := strings.TrimSpace(*p)
+	if utf8.RuneCountInString(id) > 200 || strings.ContainsFunc(id, unicode.IsControl) {
+		return "", errors.New("project_id must be at most 200 printable characters")
+	}
+	return id, nil
 }
 
 // isAutoType reports a memory_type that asks the server to choose.
@@ -351,6 +380,12 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	if req.IsAtomic != nil {
 		m.IsAtomic = *req.IsAtomic
 	}
+	project, err := memoryProject(req, memType)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	m.ProjectID = project
 	if !s.saveMemory(w, r, a, m, "memory.create") {
 		return
 	}
@@ -465,6 +500,12 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		if req.IsAtomic != nil {
 			m.IsAtomic = *req.IsAtomic
 		}
+		project, err := memoryProject(req, memType)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
+			return
+		}
+		m.ProjectID = project
 
 		memories[i] = m
 		totalTokens += extension.EstimateTokens(m.Content)
@@ -667,17 +708,22 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
 		limit = min(v, 100)
 	}
+	projectRaw := q.Get("project_id")
+	project, err := projectParam(&projectRaw)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var mems []domain.Memory
-	var err error
 	if v := q.Get("as_of"); v != "" {
 		asOf, perr := time.Parse(time.RFC3339, v)
 		if perr != nil {
 			httpError(w, http.StatusBadRequest, "as_of must be an RFC 3339 time")
 			return
 		}
-		mems, err = s.store.ListMemoriesAsOf(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), asOf, limit)
+		mems, err = s.store.ListMemoriesAsOf(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), project, asOf, limit)
 	} else {
-		mems, err = s.store.ListMemories(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), limit)
+		mems, err = s.store.ListMemories(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), project, limit)
 	}
 	if err != nil {
 		slog.Error("list memories", "err", err)

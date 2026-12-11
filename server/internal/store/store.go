@@ -434,7 +434,7 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, '')`
+	COALESCE(author_type, ''), project_id`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
@@ -442,7 +442,7 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID)
 	if err != nil {
 		return m, err
 	}
@@ -483,11 +483,11 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 	}
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''))`,
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22)`,
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType)
+		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID)
 	return err
 }
 
@@ -503,8 +503,8 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 
 	const insertQuery = `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''))`
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22)`
 
 	batch := &pgx.Batch{}
 	for _, m := range memories {
@@ -521,7 +521,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		batch.Queue(insertQuery,
 			m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 			m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType)
+			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID)
 	}
 
 	br := tx.SendBatch(ctx, batch)
@@ -543,7 +543,7 @@ func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) 
 	return n, err
 }
 
-func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility string, limit int) ([]domain.Memory, error) {
+func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int) ([]domain.Memory, error) {
 	q := `SELECT ` + memoryColumns + ` FROM memories WHERE agent_id = $1 AND tenant_id = $2`
 	args := []any{agentID, tenantID}
 	if memType != "" {
@@ -553,6 +553,10 @@ func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.
 	if visibility != "" {
 		args = append(args, visibility)
 		q += fmt.Sprintf(" AND visibility = $%d", len(args))
+	}
+	if project != "" { // this project's and global memories (ADR 0044)
+		args = append(args, project)
+		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
 	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
@@ -571,7 +575,7 @@ func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUI
 // then that were still live, whether they are live now or were archived (by a
 // delete or an update) later. Purged memories are gone from both tables.
 // shortcut: a memory archived and later restored counts as known while it was archived; track restores if that matters.
-func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility string, asOf time.Time, limit int) ([]domain.Memory, error) {
+func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, asOf time.Time, limit int) ([]domain.Memory, error) {
 	q := `SELECT ` + memoryColumns + ` FROM (
 		SELECT * FROM memories WHERE agent_id = $1 AND tenant_id = $2 AND created_at <= $3
 		UNION ALL
@@ -586,6 +590,10 @@ func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID u
 	if visibility != "" {
 		args = append(args, visibility)
 		q += fmt.Sprintf(" AND visibility = $%d", len(args))
+	}
+	if project != "" { // this project's and global memories (ADR 0044)
+		args = append(args, project)
+		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
 	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))

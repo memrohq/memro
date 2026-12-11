@@ -130,6 +130,8 @@ class Agent:
         session_id: Optional[str] = None,
         is_atomic: bool = False,
         metadata: Optional[Dict[str, Any]] = None,
+        project_id: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> Memory:
         """
         Store a new memory with optional temporal grounding.
@@ -143,6 +145,8 @@ class Agent:
             session_id: Session identifier for multi-session reasoning
             is_atomic:  Whether this is an atomic fact vs raw chunk
             metadata:   Optional dict of extra context
+            project_id: The project it belongs to (profile memories stay global)
+            scope:      "global" to save it for every project instead
         """
         data = self.client.create_memory(
             agent_id=self.agent_id,
@@ -154,6 +158,8 @@ class Agent:
             session_id=session_id,
             is_atomic=is_atomic,
             metadata=metadata,
+            project_id=project_id,
+            scope=scope,
         )
         return Memory(**data)
 
@@ -187,12 +193,14 @@ class Agent:
         min_score: Optional[float] = None,
         mode: str = "hybrid",
         resolve_conflicts: Optional[bool] = None,
+        project_id: Optional[str] = None,
     ) -> List[SearchResult]:
         """
         Search memories semantically or via hybrid retrieval.
 
         min_score drops results whose similarity to the query (0..1) is below it.
         resolve_conflicts ranks a memory below a newer one that contradicts it.
+        project_id searches that project's and global memories, not other projects'.
         """
         raw = self.client.search(
             agent_id=self.agent_id,
@@ -202,6 +210,7 @@ class Agent:
             memory_type=type,
             mode=mode,
             resolve_conflicts=resolve_conflicts,
+            project_id=project_id,
         )
         results = [SearchResult(**r) for r in raw]
         if min_score is not None:
@@ -220,6 +229,7 @@ class Agent:
         session_id: Optional[str] = None,
         atomic_only: bool = False,
         temporal_weight: float = 0.3,
+        project_id: Optional[str] = None,
     ) -> List[TemporalSearchResult]:
         """
         Perform temporal search with date-based filtering and recency weighting.
@@ -236,6 +246,7 @@ class Agent:
             session_id=session_id,
             atomic_only=atomic_only,
             temporal_weight=temporal_weight,
+            project_id=project_id,
         )
         return [TemporalSearchResult(**r) for r in raw.get("results", [])]
 
@@ -245,6 +256,7 @@ class Agent:
         type: Optional[str] = None,
         visibility: Optional[str] = None,
         as_of: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> List[Memory]:
         """Get most recent memories without semantic search. as_of (RFC 3339)
         returns what the agent knew at that time, including memories deleted since."""
@@ -255,6 +267,7 @@ class Agent:
             visibility=visibility,
             limit=limit,
             as_of=as_of,
+            project_id=project_id,
         )
         return [Memory(**m) for m in raw]
 
@@ -286,9 +299,9 @@ class Agent:
 
     # ── Memory engine ───────────────────────────────────────────────────────
 
-    def reason(self, query: str) -> ReasoningResult:
+    def reason(self, query: str, project_id: Optional[str] = None) -> ReasoningResult:
         """Answer a question from memory, with the memories and paths it used."""
-        return ReasoningResult(**self.client.reason(self.agent_id, self._private_key, query))
+        return ReasoningResult(**self.client.reason(self.agent_id, self._private_key, query, project_id=project_id))
 
     def resolve_conflict(self, memory_a_id: str, memory_b_id: str) -> dict:
         """{"Resolved": id} or {"Ambiguous": [a, b, expires_at]}."""

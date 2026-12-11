@@ -136,7 +136,7 @@ func (e *connEnv) drain() {
 
 func (e *connEnv) memories() []domain.Memory {
 	e.t.Helper()
-	ms, err := e.st.ListMemories(context.Background(), e.a.id, uuid.Nil, "", "", 100)
+	ms, err := e.st.ListMemories(context.Background(), e.a.id, uuid.Nil, "", "", "", 100)
 	if err != nil {
 		e.t.Fatal(err)
 	}

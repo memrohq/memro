@@ -7,6 +7,11 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+Packages: `memro` (Python SDK) 0.2.3, `memro-mcp` 0.2.4 (needs `memro` 0.2.3), `@memro/sdk` 0.2.2, and the next `memro-cli`. Server migration 0053 (one nullable column and an index; safe to apply live).
+
+### Added
+- **Project-scoped memory** (ADR 0044): a memory can belong to a project, and a search for a project finds that project's memories and global ones, never another project's. The CLI hooks add the current repo's project to every Memro memory call (`recall`, `remember`, `search_temporal`, `get_recent_memories`, `mee_reason` and the rest) and to the first-edit file lookup; the project is the repo's identity from its git remote, the same in every clone, or an id kept in `.memro/project` for a repo without one (commit it). Preferences (`profile` memories) stay global, and `scope: "global"` saves any memory for every project. The server scopes search, temporal search, graph expansion, session contexts, reasoning, the memory list and the search cache; save-time linking and `Evolve` never compare or merge two projects' memories, so one project's decision can't supersede another's. Requests without a project work as before, and existing memories stay global until they're assigned. The Python, JS and Go SDKs take an optional `project_id` / `projectId` / `ProjectID`.
+
 ## [v0.1.10] - 2026-12-12
 
 Packages: `memro-cli` 0.1.16 on npm. `memro` 0.2.2, `memro-mcp` 0.2.3 and `@memro/sdk` 0.2.1 are unchanged.
