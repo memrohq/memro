@@ -38,7 +38,7 @@ async function main() {
   // 2. Remember a typed procedural memory
   const observation = 'Always run database migrations before deploying billing services.';
   console.log(`\nStoring observation: "${observation}" [type: procedural]`);
-  await agent.remember(observation, { type: 'procedural' });
+  const mem = await agent.remember(observation, { type: 'procedural' });
   console.log('Memory stored successfully.');
 
   // 3. Recall verified context before prompting
@@ -51,6 +51,10 @@ async function main() {
     const scoreStr = typeof r.score === 'number' ? ` (score: ${r.score.toFixed(3)})` : '';
     console.log(`  ${idx + 1}. ${r.content}${scoreStr}`);
   });
+
+  // 4. Forget the example memory, so running this against a real account leaves nothing behind
+  await agent.deleteMemory(mem.id);
+  console.log('\nExample memory removed.');
 
   console.log('\n✓ Run completed successfully in < 5 seconds.');
 }

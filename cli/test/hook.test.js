@@ -1198,7 +1198,7 @@ test("the first edit of a file shows what Memro holds about it, once", async () 
     ? { results: [{ content: "a.js parses dates as UTC", similarity: 0.62 }, { content: "unrelated", similarity: 0.2 }] }
     : { granted: true }));
   const out = await handle(edit(inRepo("a.js")), cfg);
-  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/a\.js:\n- a\.js parses dates as UTC$/);
+  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/a\.js:\n- undated: a\.js parses dates as UTC$/);
   const again = await handle(edit(inRepo("a.js")), cfg);
   assert.equal(again, null, "shown once per session");
   // A scratch file outside any repo: no lookup, so no unrelated memories.
@@ -1414,18 +1414,23 @@ test("memory: a rule the user just stated is saved to the file and not echoed ba
   assert.match(next.hookSpecificOutput.additionalContext, /- Never use moment in this repo\./, "and shown from the next prompt on");
 });
 
-test("memory: a file's first edit searches its repo path, keeps the top 3 at similarity >= 0.4, and leaves out rules", async () => {
+test("memory: a file's first edit shows up to 3 dated memories that name the file, at similarity >= 0.3, without rules", async () => {
   serve((route) => route.startsWith("/search") ? { results: [
-    { content: "at the floor", similarity: 0.4 },
-    { content: "Rule for memro: never use Intl", similarity: 0.9 },
-    { content: "no similarity reported", score: 0.99 },
-    { content: "just under", similarity: 0.399 },
+    { content: "memro's b.js retries twice", similarity: 0.3, event_date: "2026-11-02T00:00:00Z", created_at: "2026-12-01T00:00:00Z" },
+    { content: "src/b.js must stay ES5", similarity: 0.5, created_at: "2026-12-04T10:00:00Z" },
+    { content: "Rule for memro: never edit b.js by hand", similarity: 0.9 },
+    { content: "memro-cli 0.1.12 was published", similarity: 0.62 },
+    { content: "b.json holds the memro fixtures", similarity: 0.7 },
+    { content: "b.js in another project", similarity: 0.7 },
+    { content: "memro b.js no similarity reported", score: 0.99 },
+    { content: "memro b.js just under", similarity: 0.299 },
   ] } : { granted: true });
-  const out = await handle(edit(inRepo("b.js"), { cwd: path.dirname(inRepo("b.js")) }), cfg);
-  assert.deepEqual(searches().map((s) => [s.query, s.limit]), [["memro/b.js", "3"]]);
-  // Sent, but as of v0.1.9 the server's /search ignores repo_id (see the review in PR #170).
-  assert.ok(searches()[0].repo_id, "the search names this repo");
-  assert.match(out.hookSpecificOutput.additionalContext, /remembers this about memro\/b\.js:\n- at the floor$/);
+  const file = inRepo(path.join("src", "b.js"));
+  const out = await handle(edit(file, { cwd: path.dirname(file) }), cfg);
+  assert.deepEqual(searches().map((s) => [s.query, s.limit]), [["memro/src/b.js", "10"]]);
+  assert.ok(!("repo_id" in searches()[0]), "memories carry no repo, so the server can't scope by one");
+  assert.equal(out.hookSpecificOutput.additionalContext,
+    "Memro remembers this about memro/src/b.js:\n- 2026-11-02: memro's b.js retries twice\n- 2026-12-04: src/b.js must stay ES5");
 });
 
 test("memory: each file is looked up once per session, and again in a new session", async () => {
@@ -1435,7 +1440,7 @@ test("memory: each file is looked up once per session, and again in a new sessio
   await handle(edit(inRepo("d.js")), cfg);
   assert.deepEqual(searches().map((s) => s.query), ["memro/c.js", "memro/d.js"]);
   const other = await handle(edit(inRepo("c.js"), { session_id: "fedcba654321" }), cfg);
-  assert.match(other.hookSpecificOutput.additionalContext, /- c\.js is generated/);
+  assert.match(other.hookSpecificOutput.additionalContext, /- undated: c\.js is generated/);
 });
 
 test("memory: a file written by a shell command gets its memories too", async () => {
@@ -1443,7 +1448,7 @@ test("memory: a file written by a shell command gets its memories too", async ()
   const file = inRepo("e.js");
   const out = await handle(bash(`touch ${file}`, { cwd: path.dirname(file) }), cfg);
   assert.deepEqual(searches().map((s) => s.query), ["memro/e.js"]);
-  assert.match(out.hookSpecificOutput.additionalContext, /- e\.js is hand-tuned/);
+  assert.match(out.hookSpecificOutput.additionalContext, /- undated: e\.js is hand-tuned/);
 });
 
 test("memory: a failing memory search never blocks the edit", async () => {

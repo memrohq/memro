@@ -55,7 +55,7 @@ func main() {
 	// 2. Remember a typed procedural observation
 	observation := "Always run database migrations before deploying billing services."
 	fmt.Printf("\nStoring observation: %q [type: procedural]\n", observation)
-	_, err = agent.Remember(ctx, observation, &memro.RememberOptions{
+	mem, err := agent.Remember(ctx, observation, &memro.RememberOptions{
 		Type: memro.MemoryTypeProcedural,
 	})
 	if err != nil {
@@ -77,6 +77,12 @@ func main() {
 	for idx, r := range results {
 		fmt.Printf("  %d. %s (score: %.3f)\n", idx+1, r.Content, r.Score)
 	}
+
+	// 4. Forget the example memory, so running this against a real account leaves nothing behind
+	if _, err := agent.DeleteMemory(ctx, mem.ID); err != nil {
+		log.Fatalf("Failed to delete the example memory: %v", err)
+	}
+	fmt.Println("\nExample memory removed.")
 
 	fmt.Println("\n✓ Run completed successfully in < 5 seconds.")
 }

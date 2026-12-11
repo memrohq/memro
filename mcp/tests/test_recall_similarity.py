@@ -10,9 +10,10 @@ import memro_mcp.server as srv
 
 class StubClient:
     def __init__(self, results):
-        self.results = results
+        self.results, self.kw = results, None
 
     def search(self, **kw):
+        self.kw = kw
         return self.results
 
 
@@ -40,3 +41,10 @@ def test_recall_without_similarity_omits_the_field():
 def test_token_budget_output_keeps_similarity():
     items = recall([hit(1, 0.9, 0.7)], token_budget=200)
     assert items[0]["similarity"] == 0.7
+
+
+def test_recall_abstains_below_a_default_floor_unless_told_otherwise():
+    for args, floor in (({}, 0.25), ({"min_similarity": 0}, 0), ({"min_similarity": 0.5}, 0.5)):
+        client = StubClient([])
+        srv._run_tool(SimpleNamespace(client=client, agent_id="a1", _private_key=None), "s", "recall", {"query": "q", **args})
+        assert client.kw["min_similarity"] == floor, args

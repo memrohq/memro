@@ -31,7 +31,8 @@ npx memro-cli connect --project
 2. Shows a code and opens the Memro dashboard. Sign in and press **Connect**.
 3. Receives a new API key (revocable in the dashboard → API keys) and stores
    it in `~/.memro/credentials.json` (readable only by you). Reuses existing credentials
-   by default, or accepts `--key <key>` for project-isolated credentials.
+   by default, or accepts `--key <key>`. Every key of one account reads the same
+   memory; a key from another Memro account gives a project its own memory.
 4. Adds the Memro MCP server to each tool you picked:
 
 | Tool | Global (`--scope user`) | Project (`--project`) |

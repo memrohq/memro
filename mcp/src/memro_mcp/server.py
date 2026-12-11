@@ -76,6 +76,10 @@ conversation. Never store secrets (API keys, passwords, tokens, private keys) or
 anything the user asks you not to keep. Don't announce routine saves; mention a \
 memory only when it changes your answer."""
 
+# recall's floor when the agent sets none. Measured on a real account (2026-12-12):
+# relevant hits scored 0.33-0.73, unrelated queries' top hits 0.12-0.21.
+DEFAULT_MIN_SIMILARITY = 0.25
+
 server = Server("memro-memory", version=SERVER_VERSION, instructions=INSTRUCTIONS)
 # Use a path that will be appended to our mount point
 sse = SseServerTransport("/messages/")
@@ -278,7 +282,7 @@ def _all_tools() -> list[Tool]:
                     },
                     "min_similarity": {
                         "type": "number", "minimum": 0, "maximum": 1,
-                        "description": "Abstain from search matches below this cosine similarity floor.",
+                        "description": "Abstain from search matches below this cosine similarity floor (default 0.25; 0 returns every match).",
                     },
                     "token_budget": {
                         "type": "integer",
@@ -545,7 +549,8 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         response = agent.client.search(agent_id=agent.agent_id, private_key=agent._private_key,
                                        query=args.get("query"), limit=_limit(args, default),
                                        memory_type=args.get("type"), resolve_conflicts=True,
-                                       context_mode=context_mode, min_similarity=args.get("min_similarity"),
+                                       context_mode=context_mode,
+                                       min_similarity=args.get("min_similarity", DEFAULT_MIN_SIMILARITY),
                                        return_response=bool(context_mode))
         results = response.get("results", []) if isinstance(response, dict) else response
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).

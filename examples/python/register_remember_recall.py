@@ -61,6 +61,10 @@ def main():
         score_str = f" (score: {score:.3f})" if score is not None else ""
         print(f"  {idx}. {content}{score_str}")
 
+    # 4. Forget the example memory, so running this against a real account leaves nothing behind
+    agent.delete_memory(mem.id)
+    print("\nExample memory removed.")
+
     print("\n✓ Run completed successfully in < 5 seconds.")
 
 if __name__ == "__main__":
