@@ -652,21 +652,25 @@ func TestAnExtensionsFixedSignInCode(t *testing.T) {
 	code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "someone@example.com"}), nil)
 	e.must(503, code, body, "an ordinary email without email configured")
 
-	signIn := func() string {
+	signIn := func() (string, bool) {
 		code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "AppReview@memro.co "}), nil)
 		e.must(200, code, body, "review login")
 		code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": fixed}), nil)
 		e.must(200, code, body, "review verify")
-		var out struct{ Token string }
+		var out struct {
+			Token   string
+			NewUser bool `json:"new_user"`
+		}
 		_ = json.Unmarshal(body, &out)
-		return out.Token
+		return out.Token, out.NewUser
 	}
-	if signIn() == "" {
-		t.Fatal("no session token")
+	// The first sign-in is the sign-up (the dashboard reports it to Google Ads).
+	if tok, isNew := signIn(); tok == "" || !isNew {
+		t.Fatalf("first sign-in: token %q, new_user %v", tok, isNew)
 	}
 	// The code works again on the next sign-in (the reviewer may come back) ...
-	if signIn() == "" {
-		t.Fatal("second sign-in")
+	if tok, isNew := signIn(); tok == "" || isNew {
+		t.Fatalf("second sign-in: token %q, new_user %v", tok, isNew)
 	}
 	// ... but each code is used once, and wrong codes count toward the limit as usual.
 	code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": fixed}), nil)
