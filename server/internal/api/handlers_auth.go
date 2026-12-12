@@ -172,6 +172,8 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
+	// First sign-in creates the identity; the dashboard reports it as a sign-up conversion.
+	resp["new_user"] = existing == nil
 	if existing != nil {
 		resp["agent_id"] = existing.ID
 	} else {
