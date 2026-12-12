@@ -30,7 +30,7 @@ export default function Login({ apiBaseUrl, onLoginSuccess }) {
     setLoading(true);
     try {
       const data = await api(apiBaseUrl, "/auth/verify", { method: "POST", json: { email: email.trim(), code: value } });
-      onLoginSuccess(data.token, data.agent_id, data.user_id, email.trim());
+      onLoginSuccess(data.token, data.agent_id, data.user_id, email.trim(), data.new_user);
     } catch (err) {
       setError(err.status ? err.message : "Couldn't reach the Memro API.");
       setCode("");

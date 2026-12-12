@@ -341,7 +341,9 @@ export default function App() {
     return (
       <Login
         apiBaseUrl={apiBase}
-        onLoginSuccess={(token, id, _userId, mail) => {
+        onLoginSuccess={(token, id, _userId, mail, newUser) => {
+          // First sign-in is a sign-up: count it as the Google Ads conversion.
+          if (newUser) window.gtag?.("event", "conversion", { send_to: "AW-18572206670/xn6RCKPRxcodEM7E9ZdF" });
           store.set("memro_session_token", token); store.set("memro_email", mail);
           if (id) { store.set("memro_did", id); setAgentId(id); }
           setEmail(mail); setSessionToken(token);
