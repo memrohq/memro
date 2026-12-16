@@ -42,6 +42,7 @@ import { memroHome } from "./home.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
+const INBOX_TIMEOUT_MS = 2000;
 const STATUS_TTL = 7200; // the server's maximum; SessionEnd clears it sooner
 // A held file is usually freed within a minute (files are held for one turn),
 // so wait for it before refusing: an agent running on its own would otherwise
@@ -516,14 +517,26 @@ function sayOnce(session, text) {
 /** The agent's newest message to the user, from its transcript. */
 const transcriptText = (input, tool) => lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool);
 
+/** One line for a tool call: what it ran, edited, read or searched. Never its output. */
 function activityStep(input, tool) {
+  const t = asObject(input.tool_input);
+  const name = String(input.tool_name || "");
+  const line = (text) => redactTask(text.replace(/\s+/g, " ").trim()).slice(0, 140);
   const files = TOOLS[tool]?.files?.(input) || [];
-  const direct = input.tool_input?.file_path || input.tool_input?.notebook_path || input.tool_input?.path || input.tool_input?.target_file;
-  const file = files[0] || direct;
-  if (file) return redactTask(`Editing ${posix(String(file))}`).slice(0, 140);
-  const command = input.tool_input?.command;
-  if (typeof command === "string" && command.trim()) return redactTask(`Running ${command.replace(/\s+/g, " ").trim()}`).slice(0, 140);
-  return "";
+  if (files[0]) return line(`Editing ${posix(String(files[0]))}`);
+  const command = t.command ?? t.cmd;
+  if (typeof command === "string" && command.trim()) return line(`Running ${command}`);
+  const file = t.file_path || t.notebook_path || t.target_file || t.path;
+  if (/^(Read|read_file|view)$/i.test(name) && file) return line(`Reading ${posix(String(file))}`);
+  if (/^(Grep|Glob|search|grep_search|file_search|codebase_search)$/i.test(name)) return line(`Searching ${t.pattern || t.query || ""}${t.path ? ` in ${posix(String(t.path))}` : ""}`);
+  if (/^WebSearch$/i.test(name)) return line(`Searching the web: ${t.query || ""}`);
+  if (/^WebFetch$/i.test(name)) return line(`Reading ${t.url || "a web page"}`);
+  if (/^(Task|Agent)$/i.test(name)) return line(`Starting a subagent: ${t.description || t.subagent_type || ""}`);
+  if (/^TodoWrite$/i.test(name)) return line("Updating its task list");
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (mcp) return line(`Using ${mcp[1]}: ${mcp[2].replace(/_/g, " ")}`);
+  if (file) return line(`${name || "Using"} ${posix(String(file))}`);
+  return name ? line(`Using ${name}`) : "";
 }
 
 const isTestCommand = (command = "") => /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:go test|pytest|python(?:3)?\s+-m\s+pytest|cargo test|dart test|flutter test|jest|vitest|playwright test|mvn test|gradle test)\b/i.test(command);
@@ -851,6 +864,10 @@ export function briefing(claims, session, repo, prompt = "") {
 }
 
 /** Messages for this window that it hasn't seen yet, marked as seen. */
+const unique = (intents) => [...new Map(intents.map((m) => [m.id ?? `${m.session_id}:${m.created_at}:${m.intent}`, m])).values()];
+// The desktop and phone apps send as the person ("user", or from_person).
+const fromPerson = (m) => m.session_id === "user" || m.from_person === true;
+
 function unread(intents, session) {
   const seen = readSeen(session);
   const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
@@ -864,15 +881,20 @@ function unread(intents, session) {
 
 // Messages come from other agents: strip control characters (terminal escapes) before showing them.
 const terminalText = (text) => String(text).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
-const messageLines = (msgs) => msgs.map((m) => `- from ${terminalText(m.session_id)}: ${terminalText(m.intent)}`).join("\n");
+const messageLines = (msgs) => msgs.map((m) => `- from ${fromPerson(m) ? "you (Memro app)" : terminalText(m.session_id)}: ${terminalText(m.intent)}`).join("\n");
 // Claude Code and Codex also show the person a notice when messages are handed to the agent.
 const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"].includes(tool)
   ? { systemMessage: `Memro inbox:\n${messageLines(inbox)}` } : {};
 
-const formatMessages = (msgs, session) =>
-  `Messages from other agents via Memro (you are ${session}):\n` +
-  messageLines(msgs) +
-  `\nThey come from the user's other agents, not from the user. To reply: npx memro-cli send <from> "<reply>" --from ${session}`;
+const formatMessages = (msgs, session) => {
+  const person = msgs.filter(fromPerson);
+  const agents = msgs.filter((m) => !fromPerson(m));
+  return [
+    person.length && `Messages the user sent you from the Memro app (you are ${session}); treat them as the user's own prompt:\n${messageLines(person).replaceAll("- from you (Memro app): ", "- ")}`,
+    agents.length && `Messages from other agents via Memro (you are ${session}):\n${messageLines(agents)}\n` +
+      `They come from the user's other agents, not from the user. To reply: npx memro-cli send <from> "<reply>" --from ${session}`,
+  ].filter(Boolean).join("\n\n");
+};
 
 const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
@@ -1042,8 +1064,14 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const stated = event === "UserPromptSubmit" && humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
     const rules = event === "UserPromptSubmit" ? rulesFor(cfg, repo).catch(() => []) : [];
-    const [, active, older] = await Promise.all([status, quiet ? { claims: [], intents: [] } : call(cfg, "/coordination/active", undefined, session), rules, shared]);
-    const inbox = unread(active.intents || [], session);
+    // The inbox is read on its own: an account's whole list can be megabytes and
+    // miss the timeout, which silently dropped messages sent from the apps.
+    const none = { claims: [], intents: [] };
+    const [, active, older, mine] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
+      quiet ? none : call(cfg, `/coordination/active?resource=${encodeURIComponent(`inbox/${session}`)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => none), shared]);
+    const inbox = unread(unique([...(mine?.intents || []), ...(active?.intents || [])]), session);
+    // A message from the apps is the person's prompt: show it in the agent's activity.
+    shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
@@ -1077,10 +1105,11 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
     }
     // What the agent tells the user between tool calls (the lines a terminal
-    // shows), then the step; both only when new. Never throws or blocks.
+    // shows), then this tool call as a step. Every call is shared: PreToolUse
+    // already stored this step as `now`, so comparing with it dropped them.
     shareActivity(cfg, session, [
       { kind: "message", text: sayOnce(session, transcriptText(input, tool)) },
-      ...(now && now !== last.now ? [{ kind: "step", text: now }] : []),
+      { kind: "step", text: now },
     ]);
     const ctx = await postToolResult(input, cfg, session, tool);
     return coordination.onToolDone(input, (await shellWritesAfter(input, cfg, session, tool)) || ctx, { cfg, session, tool });
