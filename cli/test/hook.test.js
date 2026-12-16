@@ -1585,3 +1585,17 @@ test("every tool call is shared as a step, including repeats and reads", async (
   assert.deepEqual(await steps({ tool_name: "Grep", tool_input: { pattern: "inbox", path: "/w/memro/src" } }), ["Searching inbox in /w/memro/src"]);
   assert.deepEqual(await steps({ tool_name: "mcp__memro__recall", tool_input: { query: "x" } }), ["Using memro: recall"]);
 });
+
+test("reads and searches don't post a status each time; edits and commands do", async () => {
+  serve(inbox([]));
+  const statusPosts = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource === "agents/claude-code:feedbeef").length;
+  // PostToolUse posts its status without waiting for it.
+  const post = async (input) => { await handle(ev("PostToolUse", input), cfg); await new Promise((done) => setTimeout(done, 50)); };
+  await post({ tool_name: "Bash", tool_input: { command: "npm test" } });
+  const afterCommand = statusPosts();
+  assert.ok(afterCommand >= 1, "a command posts the status");
+  for (const file of ["a.md", "b.md", "c.md"]) await post({ tool_name: "Read", tool_input: { file_path: `/w/memro/${file}` } });
+  assert.equal(statusPosts(), afterCommand, "three reads inside ten seconds post no status");
+  await post({ tool_name: "Bash", tool_input: { command: "npm run build" } });
+  assert.equal(statusPosts(), afterCommand + 1, "a new command updates the status");
+});

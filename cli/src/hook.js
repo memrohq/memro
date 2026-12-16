@@ -1099,7 +1099,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const now = activityStep(input, tool);
     const prs = urlsFrom(input.tool_response);
     const test = testStatus(input, last);
-    if ((now && now !== last.now) || prs.length || test !== last.test || last.state !== "working"
+    // Reads and searches now reach this hook too; only an edit or command moves
+    // the status at once, so a fast agent stays inside the per-session rate limit.
+    const moved = now && now !== last.now && /^(Editing|Running) /.test(now);
+    if (moved || prs.length || test !== last.test || last.state !== "working"
         || Date.now() - Number(last.at || 0) >= 10_000) {
       const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
       status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
