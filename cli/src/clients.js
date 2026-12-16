@@ -378,7 +378,7 @@ export function checkHooks({ scope = "user", cwd = process.cwd(), tool } = {}) {
 export const HOOK_TARGETS = {
   "claude-code": {
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".claude", "settings.local.json") : path.join(home(), ".claude", "settings.json")),
-    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command|mcp__memro__.*", PostToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command", UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
+    events: { SessionStart: null, PreToolUse: "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command|mcp__memro__.*", PostToolUse: null, UserPromptSubmit: null, Notification: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   codex: {

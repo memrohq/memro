@@ -46,3 +46,19 @@ and in every orchestrator. Older servers reject `prompt` lines (400); those
 lines are lost there, other kinds still work. Waking an agent that sits idle in
 a plain terminal still needs `memro run` or an orchestrator API; that is the
 next step.
+
+## Update 2026-12-16: every tool call, and the inbox on its own
+
+- Claude Code's PostToolUse hook is registered for every tool (no matcher), so
+  reads, searches, web fetches, subagents and MCP calls each become one step
+  line ("Reading README.md", "Searching inbox in src", "Using memro: recall").
+  Steps are still one line of what was called, never its output. Each step is
+  shared; comparing with the status's `now` (already set by PreToolUse) had
+  dropped almost all of them.
+- The hook reads the session's inbox with
+  `/coordination/active?resource=inbox/<session>` as well as the full list. A
+  busy account's full list reached 8 MB and missed the 800 ms timeout, so
+  messages from the apps were never delivered and nothing said so.
+- Messages the person sends from the apps are labelled as theirs, and the hook
+  adds them to the agent's activity as `prompt` lines when it hands them over;
+  the desktop shows a sent message as waiting until then.
