@@ -46,8 +46,21 @@ export function setConflicts(sessionId, conflicts = []) {
   writeState(sessionId, {
     ...current,
     conflicts: safe,
-    waiting_reason: safe.length ? "conflict" : (current.waiting_reason === "conflict" ? null : current.waiting_reason),
+    waiting_reason: current.state === "waiting_for_you" ? current.waiting_reason
+      : safe.length ? "conflict" : (current.waiting_reason === "conflict" ? null : current.waiting_reason),
   });
+}
+
+// memro land targets the primary checkout. A feature branch's upstream
+// often points to its own pushed commits, which are still part of its work.
+export function primaryBranch(worktrees) {
+  return worktrees.split(/\r?\n\r?\n/)[0].match(/^branch refs\/heads\/(.+)$/m)?.[1] || "";
+}
+
+function targets(branch, configured, worktrees, originHead, upstream) {
+  const primary = primaryBranch(worktrees);
+  return [...new Set([configured.trim(), primary !== branch && primary, originHead.trim(),
+    "origin/main", "main", upstream.trim()].filter(Boolean))];
 }
 
 /** Return only repo-relative paths and changed line ranges, never diff content. */
@@ -63,16 +76,14 @@ export function changedRanges(cwd) {
   if (!top) return [];
   const branch = git("branch", "--show-current").trim();
   const configured = branch ? git("config", `branch.${branch}.memro.base`).trim() : "";
-  let mergeBase = configured ? git("merge-base", configured, "HEAD").trim() : "";
-  if (!mergeBase) {
-    const upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").trim();
-    if (upstream) mergeBase = git("merge-base", upstream, "HEAD").trim();
+  const candidates = targets(branch, configured, git("worktree", "list", "--porcelain"),
+    git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
+    git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"));
+  let mergeBase = "";
+  for (const target of candidates) {
+    mergeBase = git("merge-base", target, "HEAD").trim();
+    if (mergeBase) break;
   }
-  if (!mergeBase) {
-    const originHead = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").trim();
-    if (originHead) mergeBase = git("merge-base", originHead, "HEAD").trim();
-  }
-  if (!mergeBase) mergeBase = git("merge-base", "origin/main", "HEAD").trim();
   if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
@@ -142,12 +153,13 @@ async function computeChangedRangesAsync(root) {
   const top = topRaw.trim();
   if (!top) return [];
   const branch = branchRaw.trim();
-  const [configuredRaw, upstreamRaw, originHeadRaw] = await Promise.all([
+  const [configuredRaw, upstreamRaw, originHeadRaw, worktrees] = await Promise.all([
     branch ? git("config", `branch.${branch}.memro.base`) : "",
     git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"),
     git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
+    git("worktree", "list", "--porcelain"),
   ]);
-  const candidates = [...new Set([configuredRaw.trim(), upstreamRaw.trim(), originHeadRaw.trim(), "origin/main"].filter(Boolean))];
+  const candidates = targets(branch, configuredRaw, worktrees, originHeadRaw, upstreamRaw);
   const bases = await Promise.all(candidates.map((base) => git("merge-base", base, "HEAD")));
   const mergeBase = bases.map((b) => b.trim()).find(Boolean);
   if (!mergeBase) return [];

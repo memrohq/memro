@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
-import { readState, setConflicts, writeState } from "../src/status.js";
+import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd, encoding: "utf8" }).trim();
@@ -140,7 +140,6 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
     for (const item of claims) item.status = { ...JSON.parse(item.reason), workspace: { kind } };
     const saved = new Map();
     const notices = [];
-    const selfNotices = [];
     const result = await detectConflicts({
       cwd: worktrees["agent-a"].dir,
       sessionId: "agent-b",
@@ -150,7 +149,6 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
       now: Date.UTC(2026, 11, 7),
       setConflicts(session, conflicts) { saved.set(session, conflicts); },
       async notify(message) { notices.push(message); return true; },
-      async notifySelf(message) { selfNotices.push(message); return true; },
     });
     assert.equal(result.conflicts.length, 1, `${kind}: real merge conflict predicted`);
     assert.equal(result.conflicts[0].with, "agent-a");
@@ -167,8 +165,7 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
     assert.equal(notices.length, 1);
     assert.equal(notices[0].other, "agent-a");
     assert.match(notices[0].message, /rebase onto it and rerun your tests/);
-    assert.equal(selfNotices.length, 1, `${kind}: the editing agent receives actionable inbox guidance`);
-    assert.match(selfNotices[0].message, /another task first/);
+    assert.doesNotMatch(notices[0].message, /agent-[ab]/, "the server copies the same text to both inboxes");
     assert.match(notices[0].message, /sandbox\/docker.go/);
     assert.doesNotMatch(notices[0].message, /Create/);
     assert.equal(saved.get("agent-b")[0].with, "agent-a");
@@ -205,6 +202,16 @@ test("cloud-only prompt returns cached conflicts and schedules detection without
     assert.match(out.hookSpecificOutput.additionalContext, /Memro predicts a conflict with agent-a/);
     assert.equal(scheduled, 1, "prompt-time detection starts in the background");
     assert.equal(readState("agent-b").conflicts[0].with, "agent-a");
+    const ctx = { cfg: { api: "https://api.test" }, session: "agent-b", scheduleScan() {} };
+    const cwd = worktrees["agent-b"].dir;
+    assert.equal(await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd }, null, ctx), null);
+    setConflicts("agent-b", [{ ...conflict, files: [{ path: "repo/Dockerfile", lines: "4-8" }] }]);
+    const echo = { session_id: "agent-a", intent: "Memro predicts a real merge conflict in repo/Dockerfile:2-4. Work elsewhere." };
+    assert.equal(await onPrompt({ hook_event_name: "UserPromptSubmit", cwd }, null, { ...ctx, notices: [echo] }), null,
+      "updated ranges and a delayed server copy do not repeat cached advice");
+    setConflicts("agent-b", [{ ...conflict, files: [{ path: "repo/other.go", lines: "1-2" }] }]);
+    const changed = await onPrompt({ hook_event_name: "UserPromptSubmit", cwd }, null, ctx);
+    assert.match(changed.hookSpecificOutput.additionalContext, /other\.go/);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -309,8 +316,12 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     const peer = await onToolStart({ hook_event_name: "PreToolUse", tool_name: "Edit", cwd: worktrees["agent-a"].dir }, {
       cfg: { api, apiKey: "test-key" }, session: "agent-a", tool: "codex",
     });
-    assert.match(peer.context, /inbox\/agent-a/);
-    assert.match(peer.context, /from agent-b: Memro predicts a real merge conflict/);
+    assert.equal(peer, null, "predictions are silent during a turn");
+    const promptReply = await onPrompt({ hook_event_name: "UserPromptSubmit", cwd: worktrees["agent-a"].dir }, null, {
+      session: "agent-a", notices: intents.filter((item) => item.resource === "inbox/agent-a"), scheduleScan() {},
+    });
+    assert.match(promptReply.hookSpecificOutput.additionalContext, /conflict with agent-b.*Dockerfile/);
+    assert.equal(intents.length, 2, "one server notice already reaches both inboxes");
     const lockFile = path.join(home, ".memro", "hooks", "conflict-scan-agent-b.lock");
     const workerDoneBy = Date.now() + 5_000;
     while (fs.existsSync(lockFile) && Date.now() < workerDoneBy) await new Promise((resolve) => setTimeout(resolve, 25));
@@ -324,6 +335,57 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     if (oldKey === undefined) delete process.env.MEMRO_API_KEY; else process.env.MEMRO_API_KEY = oldKey;
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("inherited main changes belong to neither agent, even if they edit the same file elsewhere", async (t) => {
+  const { repo, worktrees } = setup("inherited-main", { multiFile: false, uncommittedSession: "agent-b" });
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "forks-"));
+  t.after(() => { if (oldHome === undefined) delete process.env.MEMRO_HOME; else process.env.MEMRO_HOME = oldHome; });
+  const stale = worktrees["agent-a"].dir;
+  const fresh = worktrees["agent-b"].dir;
+  const claims = Object.entries(worktrees).map(([session, tree]) => claim(session, tree));
+  git(fresh, "restore", "Dockerfile");
+  git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+  fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main\nRUN setup\nCMD start\n");
+  git(repo, "commit", "-qam", "main changes line one");
+  git(fresh, "merge", "--ff-only", "main");
+  fs.appendFileSync(path.join(fresh, "src", "service.go"), "// fresh agent\n");
+  git(fresh, "commit", "-qam", "only service on the fresh branch");
+  assert.deepEqual(changedRanges(fresh).map((f) => f.path), ["repo/src/service.go"]);
+  assert.deepEqual(await changedRangesAsync(fresh), changedRanges(fresh));
+  const notices = [];
+  const scan = (sessionId) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: 15000,
+    notify: (notice) => notices.push(notice) });
+  assert.deepEqual((await scan("agent-b")).conflicts, []);
+  assert.deepEqual((await scan("agent-a")).conflicts, []);
+  assert.match(staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
+  assert.equal(staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
+  fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM main\nRUN setup\nCMD fresh\n");
+  assert.deepEqual((await scan("agent-b")).conflicts, [], "the fresh branch only changed line three");
+  assert.deepEqual(notices, []);
+  fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM fresh\nRUN setup\nCMD fresh\n");
+  assert.deepEqual((await scan("agent-b")).conflicts[0].files, [{ path: "repo/Dockerfile", lines: "1-1" }]);
+});
+
+test("a predicted pair is notified once per file set across scans in both directions", async (t) => {
+  const { worktrees } = setup("dedup-pair", { multiFile: false });
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "pair-"));
+  t.after(() => { if (oldHome === undefined) delete process.env.MEMRO_HOME; else process.env.MEMRO_HOME = oldHome; });
+  const claims = Object.entries(worktrees).map(([session, tree]) => claim(session, tree));
+  const notices = [];
+  const scan = (sessionId, files) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: 15000,
+    predictPair: () => files, notify: (notice) => notices.push(notice) });
+  const file = (path, line) => ({ path, lines: [line] });
+  const first = await scan("agent-a", [file("one", "1-2"), file("two", "2-3")]);
+  await scan("agent-b", [file("two", "7-8"), file("one", "2-3")]);
+  await scan("agent-a", [file("one", "1-5"), file("two", "1-1")]);
+  assert.equal(notices.length, 1);
+  assert.equal(readState("agent-a").conflicts[0].since, first.conflicts[0].since);
+  await scan("agent-a", [file("two", "2-4")]);
+  assert.equal(notices.length, 2, "a changed set is material");
+  assert.notEqual(notices[0].resource, notices[1].resource, "the server must not rate-limit a changed set");
 });
 
 test("same-file edits with clean merge-tree results are silent", async () => {
@@ -372,7 +434,6 @@ test("the scan budget keeps found conflicts and logs live agents skipped after t
       },
       setConflicts(session, conflicts) { saved.set(session, conflicts); },
       async notify(message) { notices.push(message); return true; },
-      async notifySelf() { return true; },
     });
     assert.equal(pairCalls, 1, "later agents are not inspected after the budget expires");
     assert.equal(result.conflicts[0].with, "agent-b");

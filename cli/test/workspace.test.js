@@ -8,10 +8,89 @@ import { detectWorkspace } from "../src/workspace.js";
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "memro-workspace-matrix-"));
 process.env.HOME = testHome;
 process.env.USERPROFILE = testHome;
+process.env.MEMRO_HOME = testHome;
+delete process.env.MEMRO_SESSION_ID;
 process.env.MEMRO_HOOKS_DIR = path.join(testHome, "hooks");
 fs.mkdirSync(path.join(testHome, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(testHome, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: true }));
-const { handle } = await import("../src/hook.js");
+const { handle, sessionOf } = await import("../src/hook.js");
+const { send } = await import("../src/cli.js");
+
+test("workspace conformance: detection, status, approval, wake and inbox delivery", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const cfg = { api: "https://matrix.test", apiKey: "test" };
+  const cases = [
+    ["herdr", { HERDR_ENV: "1", HERDR_PANE_ID: "wrong" }, "w1:p4", "prompt"],
+    ["orca", { ORCA_TERMINAL_HANDLE: "term4" }, "term4", "send"],
+    ["t3", { T3CODE_THREAD_ID: "thread4" }, "thread4", "send"],
+    ["vscode", { TERM_PROGRAM: "vscode", VSCODE_TERM_ID: "term5" }, "term5"],
+    ["terminal", { TERM_PROGRAM: "Apple_Terminal", TERM_SESSION_ID: "term6" }, "term6"],
+    ["terminal", { TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "term7" }, "term7"],
+    ["unknown", {}, null],
+  ];
+  for (const [i, [kind, env, id, action]] of cases.entries()) {
+    const raw = `01a24732-f3cc-7442-9e6d-699c4e44c5c${i}`;
+    const session = sessionOf({ session_id: raw }, "codex");
+    const workspace = { kind, id, verified: !!action };
+    const cwd = path.join(testHome, `case-${i}`);
+    fs.mkdirSync(cwd);
+    const wakes = [], intents = [], logs = [];
+    let claim;
+    const run = (bin, args) => {
+      if (bin === "herdr" && args.at(-1) === "list") {
+        return JSON.stringify({ result: { agents: [{ pane_id: id, agent_session: { value: raw } }] } });
+      }
+      wakes.push([bin, ...args]);
+    };
+    const detect = (name) => detectWorkspace(name, { ...env, ORCA_AGENT_SESSION_ID: raw, T3CODE_SESSION_ID: raw }, run);
+    const event = (hook_event_name, extra) => handle({ session_id: raw, hook_event_name, cwd, ...extra }, cfg, "codex", detect);
+    const message = (text) => send({ api: cfg.api, key: cfg.apiKey, from: "claude-code:sender", args: [session, text] },
+      { run, has: (bin) => bin !== "orca.cmd", log: (line) => logs.push(line) });
+    globalThis.fetch = async (url, init) => {
+      const route = new URL(url).pathname;
+      const body = init.body && JSON.parse(init.body);
+      if (route === "/coordination/claim" && body.resource === `agents/${session}`) claim = { ...body, reason: body.intent };
+      if (route === "/coordination/intent") intents.push({ ...body, id: String(intents.length) });
+      return Response.json(route === "/coordination/active" ? { claims: claim ? [claim] : [], intents } : { granted: true });
+    };
+    assert.deepEqual(detect(session), workspace, kind);
+    await event("SessionStart");
+    assert.equal(claim.status.state, "idle", kind);
+    assert.deepEqual(claim.status.workspace, workspace, kind);
+    await message("first message");
+    assert.equal(wakes.length, action ? 1 : 0, kind);
+    if (action) {
+      assert.ok(wakes[0].includes(action) && wakes[0].includes(id), kind);
+      assert.match(logs[0], /woke it/);
+    } else assert.ok(logs[0].includes(`Queued: will be delivered when ${session} next acts`), kind);
+    const prompt = await event("UserPromptSubmit", { prompt: "continue" });
+    assert.match(prompt.hookSpecificOutput.additionalContext, /first message/, kind);
+    assert.equal(claim.status.state, "working", kind);
+    const approval = { tool_name: "Bash", tool_input: { description: "Allow download? token=secret", command: "curl x" } };
+    assert.equal(await event("PermissionRequest", approval), null, "approval is left to Codex");
+    assert.equal(claim.status.state, "waiting_for_you", kind);
+    assert.equal(claim.status.waiting_reason, "Allow download? token=[redacted]", kind);
+    assert.deepEqual(claim.status.workspace, workspace, kind);
+    await message("during approval");
+    assert.match(logs.at(-1), /^Queued:/);
+    assert.equal(wakes.length, action ? 1 : 0, "never type into an approval");
+    const post = await event("PostToolUse", { tool_name: "mcp__example__read" });
+    assert.match(post.hookSpecificOutput.additionalContext, /during approval/, kind);
+    assert.equal(claim.status.state, "working", kind);
+    assert.equal(claim.status.waiting_reason, null, kind);
+    await message("next tool");
+    const pre = await event("PreToolUse", { tool_name: "mcp__memro__claim_task", tool_input: { resource: "x" } });
+    assert.match(pre.hookSpecificOutput.additionalContext, /next tool/, kind);
+    assert.equal(pre.hookSpecificOutput.updatedInput.holder_session, session);
+    await message("at stop");
+    const stop = await event("Stop");
+    assert.equal(stop.decision, "block", kind);
+    assert.match(stop.reason, /at stop/);
+    assert.doesNotMatch(stop.reason, /first message|during approval|next tool/);
+    assert.equal(await event("Stop"), null, "messages delivered only once");
+  }
+});
 
 test("workspace adapter matrix verifies herdr, Orca, and T3 and keeps plain terminals inbox-capable", () => {
   const session = "codex:abcdef12";

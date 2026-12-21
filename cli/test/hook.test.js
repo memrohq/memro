@@ -272,6 +272,29 @@ const inbox = (msgs) => (route) => (route.startsWith("/coordination/active")
   : { granted: true });
 const ev = (hook_event_name, extra = {}) => ({ hook_event_name, session_id: "feedbeef99", cwd: "/w/memro", ...extra });
 
+test("predictions wait through tools and Stop, then appear once per peer and file set at a prompt", async () => {
+  const prediction = (id, range, sender = "codex:peer") => ({ id, session_id: sender,
+    intent: `Memro predicts a real merge conflict with codex:peer (feature) in repo/board.go:${range}. Work on another task first.` });
+  serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts")]));
+  for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
+    const out = await handle(ev(event, { tool_name: "Read" }), cfg);
+    assert.doesNotMatch(JSON.stringify(out), /board\.go/);
+    assert.notEqual(out?.decision, "block");
+  }
+  const prompt = async () => (await handle(ev("UserPromptSubmit"), cfg))?.hookSpecificOutput?.additionalContext || "";
+  const first = await prompt();
+  assert.match(first, /conflict with codex:peer.*board\.go/);
+  assert.equal(first.match(/board\.go/g).length, 1);
+  serve(inbox([prediction("c", "4-7,10-12")]));
+  assert.doesNotMatch(await prompt(), /board\.go/);
+  serve(inbox([prediction("d", "2-3", "codex:another"), { id: "real", session_id: "user", intent: "please review" }]));
+  const stop = await handle(ev("Stop"), cfg);
+  assert.equal(stop.decision, "block");
+  assert.match(stop.reason, /please review/);
+  assert.doesNotMatch(stop.reason, /board\.go/);
+  assert.match(await prompt(), /conflict with codex:another.*board\.go/);
+});
+
 test("prompt, notification and stop set this window's status", async () => {
   for (const [event, state] of [["UserPromptSubmit", "working"], ["Notification", "waiting for you"], ["Stop", "idle"]]) {
     serve(inbox([]));
@@ -323,7 +346,8 @@ test("PostToolUse refreshes now to the concrete command without replacing the or
 
 test("the first task prompt asks for a plan and reports declared paths overlapping plans and live edits", async () => {
   const repo = path.join(TEST_DIR, "plan-prompt-repo");
-  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(path.join(repo, "cli", "src"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "cli", "src", "hook.js"), "");
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd: repo });
   const live = [
@@ -660,9 +684,10 @@ test("Codex hooks go to hooks.json with a 3-second SessionEnd and no Notificatio
   const file = installHooks({ tool: "codex" });
   assert.equal(file, path.join(HOME, ".codex", "hooks.json"));
   const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]);
+  assert.deepEqual(Object.keys(hooks), ["SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"]);
   assert.equal(hooks.PreToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__");
-  assert.equal(hooks.PostToolUse[0].matcher, "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$");
+  assert.equal(hooks.PostToolUse[0].matcher, undefined);
+  assert.match(hooks.PermissionRequest[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.match(hooks.Stop[0].hooks[0].command, /memro-hook\.mjs" codex$/);
   assert.equal(hooks.SessionEnd[0].hooks[0].timeout, 3);
   assert.equal(removeHooks({ tool: "codex" }), true);

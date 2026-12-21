@@ -113,8 +113,28 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
 
 /** Pull explicit repo paths from a task prompt for an immediate first-pass check. */
 export function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
-  const candidates = String(prompt || "").match(/(?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+(?:\.[\w.-]+)?|\b[\w.-]+\.(?:js|jsx|ts|tsx|go|py|rs|md|yml|yaml|json|toml|sql|css|html)\b/g) || [];
-  return normalizePlanPaths(candidates, cwd);
+  // Keep the edit clause in "Fix a.dart (see b.go for context)".
+  const candidates = String(prompt || "").split(/[;\n()]|\.\s+|,?\s+(?=(?:and )?(?:edit|fix|change|update)\s)|,\s+(?=for context)|\band (?=(?:see|read|use) )/i)
+    .filter((part) => !/\b(?:for context|as context|context only|for reference|context:)/i.test(part))
+    .flatMap((part) => part.match(/(?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+|\b[\w.-]+\.(?:dart|js|jsx|ts|tsx|go|py|rs|md|yml|yaml|json|toml|sql|css|html)\b/g) || [])
+    .map((file) => file.replace(/\.+$/, ""));
+  if (!candidates.length) return [];
+  let root = path.resolve(cwd);
+  while (path.dirname(root) !== root && !fs.existsSync(path.join(root, ".git"))) root = path.dirname(root);
+  if (!fs.existsSync(path.join(root, ".git"))) root = path.resolve(cwd);
+  const branches = new Set();
+  try {
+    const refs = execFileSync("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
+      { cwd: root, encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"] });
+    for (const ref of refs.trim().split(/\r?\n/)) {
+      branches.add(ref.replace(/^refs\/(heads|remotes)\//, ""));
+      if (ref.startsWith("refs/remotes/")) branches.add(ref.replace(/^refs\/remotes\/[^/]+\//, ""));
+    }
+  } catch { /* outside Git, existing paths still count */ }
+  const files = normalizePlanPaths(candidates, root).filter((file) => !branches.has(file))
+    .map((file) => fs.existsSync(path.resolve(cwd, file)) ? path.resolve(cwd, file) : path.resolve(root, file))
+    .filter((file) => fs.existsSync(file));
+  return normalizePlanPaths(files, root);
 }
 
 const promptFile = (session, home = memroHome()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);

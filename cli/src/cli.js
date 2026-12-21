@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { sessionMatches } from "./workspace.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
@@ -54,7 +55,7 @@ Usage
                              Let go of a resource you claimed
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
-                             reads it at its next prompt or when it stops
+                             and Codex read it at the next prompt, tool call or stop
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -776,7 +777,7 @@ async function unclaimResource(opts) {
   console.log(`Released ${resource}.`);
 }
 
-async function send(opts) {
+export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
   const message = words.join(" ").trim();
   if (!to || !message) throw new Error("Usage: npx memro-cli send <agent> <message>  (names from `npx memro-cli agents`)");
@@ -787,12 +788,14 @@ async function send(opts) {
     json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-  const herdr = await wakeInHerdrResult(api, key, to);
-  if (herdr.woke) return console.log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
-  const app = await wakeInApp(api, key, to);
-  if (app) return console.log(`Sent to ${to}, and woke it in its ${app}.`);
-  if (herdr.reason) return console.log(`Sent to ${to}. Inbox only: ${herdr.reason}. It reads the message at its next prompt or when it stops (within 2 hours).`);
-  console.log(`Sent to ${to}. It reads it at its next prompt or when it stops (within 2 hours).`);
+  // The intent is already queued even if the optional wake lookup fails.
+  const status = await agentStatus(api, key, to).catch(() => null);
+  const herdr = promptHerdr(status, to, run, has);
+  if (herdr.woke) return log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
+  const app = promptApp(status, run, has);
+  if (app) return log(`Sent to ${to}, and woke it in its ${app}.`);
+  const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
+  log(`Queued: will be delivered when ${to} next acts (expires in 2 hours).${detail}`);
 }
 
 async function plan(opts) {
@@ -1056,8 +1059,15 @@ export async function wakeInHerdr(api, key, to, run = execFileSync, has = onPath
 }
 
 export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = onPath) {
+  return promptHerdr(await agentStatus(api, key, to), to, run, has);
+}
+
+async function agentStatus(api, key, to) {
   const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
-  const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+  return res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+}
+
+function promptHerdr(status, to, run, has) {
   const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
   if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
   if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
@@ -1070,10 +1080,7 @@ export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = 
   if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
   const promptVerified = (where) => {
     const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
-    const matches = (result?.agents || []).filter((a) => {
-      const id = String(a.agent_session?.value || "").toLowerCase();
-      return id === sessionPrefix || id.startsWith(`${sessionPrefix}-`);
-    });
+    const matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
     if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
     run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
     return true;
@@ -1104,10 +1111,12 @@ const APPS = {
   orca: { where: "Orca terminal", bin: (has) => orcaCli(has), args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
 };
 export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
-  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
-  const status = res.data?.claims?.find((c) => c.resource === `agents/${to}`);
+  return promptApp(await agentStatus(api, key, to), run, has);
+}
+
+function promptApp(status, run, has) {
   const workspace = status?.status?.workspace;
-  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason.startsWith("idle")) return "";
+  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason?.startsWith("idle")) return "";
   const app = APPS[workspace.kind];
   const bin = app.bin(has);
   if (!bin) return "";

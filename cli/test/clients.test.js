@@ -271,9 +271,9 @@ test("memory tools and edit hooks share the file without undoing each other", ()
 test("Codex registers and removes edit and Bash post-tool hooks", () => {
   const file = installHooks({ tool: "codex" });
   const settings = JSON.parse(fs.readFileSync(file, "utf8"));
-  const postMatchers = settings.hooks.PostToolUse.map((group) => group.matcher || "").join("|");
-  assert.match(postMatchers, /\^apply_patch\$\|\^Edit\$\|\^Write\$/);
-  assert.match(postMatchers, /\^\(\?:Bash\|PowerShell\|pwsh\|shell\|exec_command\|/);
+  assert.deepEqual(settings.hooks.PostToolUse.map((group) => group.matcher), [undefined], "all tools deliver messages");
+  assert.deepEqual(settings.hooks.PermissionRequest.map((group) => group.matcher), [undefined]);
   assert.equal(removeHooks({ tool: "codex" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PostToolUse, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PermissionRequest, undefined);
 });

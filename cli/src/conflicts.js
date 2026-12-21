@@ -4,14 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
+import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
 const PAIR_RESOURCE = "coordination/conflict-pair";
-const NOTIFY_EVERY_MS = 60 * 60 * 1000;
 const DETECT_BUDGET_MS = 1500;
 // The detached worker holds no hook, so a slow disk (Windows CI) shouldn't cut its scan short.
 const WORKER_BUDGET_MS = 15_000;
@@ -331,16 +330,6 @@ function conflictFiles(cwd, left, right, deadline) {
   return { ok: result.status === 0, files: [...new Set(files)] };
 }
 
-function isAncestor(cwd, ancestor, descendant, deadline) {
-  const remaining = deadline === undefined ? 10_000 : deadline - Date.now();
-  if (remaining <= 0) return false;
-  const result = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
-    cwd, encoding: "utf8", timeout: Math.min(10_000, remaining), windowsHide: true,
-  });
-  if (result.error || result.status === null) return false;
-  return result.status === 0;
-}
-
 function diffRanges(cwd, base, head, deadline) {
   try {
     return parseDiffRanges(run(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, head, "--"], { deadline }));
@@ -395,43 +384,37 @@ function formatPaths(files, repo = "") {
   }));
 }
 
-function overlapRangesFromDiffs(cwd, left, right, conflicts, deadline) {
-  const base = mergeBase(cwd, left, right, deadline);
-  if (!base) return [];
-  const a = diffRanges(cwd, base, left, deadline);
-  const b = diffRanges(cwd, base, right, deadline);
-  const wanted = new Set(conflicts);
-  const rangeFiles = rangeOverlaps(a.filter((x) => wanted.has(x.path)), b.filter((x) => wanted.has(x.path)));
-  const overlaps = rangeFiles.map((file) => ({
-    ...file,
-    functions: [...new Set([...a, ...b].filter((item) => item.path === file.path).flatMap((item) => item.functions || []))],
-  }));
-  return overlaps.length ? overlaps : conflicts.map((path) => {
-    const both = [...a, ...b].filter((x) => x.path === path).flatMap((x) => x.lines);
-    return { path, lines: both.slice(0, MAX_RANGES) };
-  });
+// merge-tree tells us which files would conflict. A branch can also carry
+// changes from main, so attribute only hunks since *its own* fork point.
+async function ownDiff(cwd, ref, target, paths, deadline) {
+  const base = await runAsync(cwd, ["merge-base", target, ref], { deadline });
+  const diff = await runAsync(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, ref, "--", ...paths], { deadline });
+  return { base, files: parseDiffRanges(diff) };
 }
 
 async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
-  let base = "";
-  try { base = await runAsync(cwd, ["merge-base", left, right], { deadline }); } catch { return []; }
-  if (!base) return [];
-  const [leftDiff, rightDiff] = await Promise.all([
-    runAsync(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, left, "--"], { deadline }),
-    runAsync(cwd, ["diff", "--no-ext-diff", "--no-color", "--unified=0", base, right, "--"], { deadline }),
-  ]);
-  const a = parseDiffRanges(leftDiff);
-  const b = parseDiffRanges(rightDiff);
-  const wanted = new Set(conflicts);
-  const rangeFiles = rangeOverlaps(a.filter((x) => wanted.has(x.path)), b.filter((x) => wanted.has(x.path)));
-  const overlaps = rangeFiles.map((file) => ({
-    ...file,
-    functions: [...new Set([...a, ...b].filter((item) => item.path === file.path).flatMap((item) => item.functions || []))],
-  }));
-  return overlaps.length ? overlaps : conflicts.map((file) => ({
-    path: file,
-    lines: [...a, ...b].filter((item) => item.path === file).flatMap((item) => item.lines).slice(0, MAX_RANGES),
-  }));
+  const target = targetBranch(cwd, deadline);
+  if (!target) return [];
+  const [a, b] = await Promise.all([left, right].map(({ ref, branch }) =>
+    ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || target, conflicts, deadline)));
+  const overlaps = rangeOverlaps(a.files, b.files);
+  return conflicts.flatMap((path) => {
+    const first = a.files.find((item) => item.path === path);
+    const second = b.files.find((item) => item.path === path);
+    if (!first || !second) return [];
+    const overlap = overlaps.find((item) => item.path === path);
+    // Git can conflict on adjacent edits. Only trust that fallback when
+    // neither side has inherited changes from a newer target.
+    if (!overlap && a.base !== b.base) return [];
+    return [{ path, lines: overlap?.lines || [...first.lines, ...second.lines].slice(0, MAX_RANGES),
+      functions: [...new Set([...first.functions, ...second.functions])] }];
+  });
+}
+
+function configuredBase(cwd, branch, deadline) {
+  if (!branch) return "";
+  try { return run(cwd, ["config", "--get", `branch.${branch}.memro.base`], { deadline }); }
+  catch { return ""; }
 }
 
 function localCheckout(agent, cwd, deadline) {
@@ -455,16 +438,9 @@ function branchFor(agent, cwd, deadline) {
   return agent.branch || (localCheckout(agent, cwd, deadline) ? branchAt(localCheckout(agent, cwd, deadline), deadline) : "");
 }
 
-function targetWorktree(cwd, deadline) {
-  try {
-    const rows = run(cwd, ["worktree", "list", "--porcelain"], { deadline }).split(/\r?\n\r?\n/);
-    for (const row of rows) {
-      const dir = row.match(/^worktree (.+)$/m)?.[1];
-      const branch = row.match(/^branch refs\/heads\/(.+)$/m)?.[1];
-      if (dir && branch && gitCommon(dir, deadline) === gitCommon(cwd, deadline)) return { checkout: checkoutTag(dir, os.hostname(), deadline), branch, dir };
-    }
-  } catch { /* no usable main worktree */ }
-  return { checkout: "", branch: "", dir: "" };
+// The primary worktree is the landing target used by memro land.
+function targetBranch(cwd, deadline) {
+  return primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
@@ -475,22 +451,24 @@ export function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
   const deadline = Date.now() + budgetMs;
   try {
     const top = gitTop(cwd, deadline);
-    const target = top && targetWorktree(top, deadline);
-    if (!target?.branch || !target.dir || canonicalCheckout(target.dir) === canonicalCheckout(top)) return "";
-    const tip = run(top, ["rev-parse", target.branch], { deadline });
+    if (!top) return "";
+    const branch = branchAt(top, deadline);
+    const target = configuredBase(top, branch, deadline) || targetBranch(top, deadline);
+    if (!target || target === branch) return "";
+    const tip = run(top, ["rev-parse", target], { deadline });
     const state = readState(session);
     if (state.stale_base_tip === tip) return "";
-    const base = run(top, ["merge-base", "HEAD", target.branch], { deadline });
+    const base = run(top, ["merge-base", "HEAD", target], { deadline });
     if (base === tip) return "";
-    const theirs = run(top, ["diff", "--name-only", base, target.branch], { deadline }).split("\n").filter(Boolean);
+    const theirs = run(top, ["diff", "--name-only", base, target], { deadline }).split("\n").filter(Boolean);
     const mine = new Set(run(top, ["diff", "--name-only", base], { deadline }).split("\n").filter(Boolean));
     const both = theirs.filter((f) => mine.has(f));
     if (!both.length) return "";
     writeState(session, { ...readState(session), stale_base_tip: tip });
-    const commits = run(top, ["rev-list", "--count", `${base}..${target.branch}`], { deadline });
+    const commits = run(top, ["rev-list", "--count", `${base}..${target}`], { deadline });
     const shown = both.slice(0, 5).join(", ") + (both.length > 5 ? ` and ${both.length - 5} more` : "");
-    return `Memro: ${target.branch} moved ${commits} commit${commits === "1" ? "" : "s"} since this branch split off and changed files you're changing too: ${shown}. ` +
-      `Rebase now (\`git rebase ${target.branch}\`) and rerun the tests, rather than finding out at landing.`;
+    return `Memro: ${target} moved ${commits} commit${commits === "1" ? "" : "s"} since this branch split off and changed files you're changing too: ${shown}. ` +
+      `Rebase now (\`git rebase ${target}\`) and rerun the tests, rather than finding out at landing.`;
   } catch {
     return ""; // advisory: a slow or unusual repo never delays the prompt
   }
@@ -500,10 +478,14 @@ function pairFileStatus(repo, files) {
   return formatPaths(files, repo);
 }
 
-function makeConflict({ withSession, branch, checkout, files, now, session = "" }) {
+// Ranges and function headers drift during editing. Only a different set
+// of paths makes this a new prediction for the same peer.
+function fileSet(files) {
+  return JSON.stringify([...new Set(files.map((f) => f.path))].sort());
+}
+
+function makeConflict({ withSession, branch, checkout, files, now, previous }) {
   const normalizedFiles = files.flatMap((file) => file.lines.map((lines) => ({ path: file.path, lines })));
-  const previous = session ? readState(session).conflicts?.find((item) => item.with === withSession
-    && JSON.stringify(item.files || []) === JSON.stringify(normalizedFiles)) : null;
   return {
     with: withSession,
     with_branch: branch || "unknown",
@@ -513,10 +495,12 @@ function makeConflict({ withSession, branch, checkout, files, now, session = "" 
   };
 }
 
-function conflictMessage({ other, branch, files, target = "" }) {
+function conflictMessage({ other, branch, files }) {
   const details = files.map((file) => `${file.path}:${file.lines.join(",")}${file.functions?.length ? ` (${file.functions.join(", ")})` : ""}`).join(", ");
-  if (target) return `Memro predicts a real merge conflict with ${target} in ${details}. Work on another task or coordinate with the other agent; after that branch lands, rebase onto it and rerun your tests.`;
-  return `Memro predicts a real merge conflict with ${other}${branch ? ` (${branch})` : ""} in ${details}. Work on another task first or coordinate with memro send ${other}; after their branch lands, rebase onto it and rerun your tests.`;
+  // The server copies the same message to both inboxes, with the other
+  // session as sender. Only the local version can name a specific peer.
+  const peer = other ? ` with ${other}${branch ? ` (${branch})` : ""}` : "";
+  return `Memro predicts a real merge conflict${peer} in ${details}. Work on another task first or coordinate with the other agent. After their branch lands, rebase onto it and rerun your tests.`;
 }
 
 /** Compare two worktrees with merge-tree, then describe only conflict ranges. */
@@ -530,7 +514,8 @@ export async function predictLocalPair({ cwd, first, second, repo = "", deadline
     const merge = conflictFiles(root, a.ref, b.ref, deadline);
     if (!merge.ok && !merge.files.length) return null;
     if (!merge.files.length) return [];
-    const files = pairFileStatus(repo, await overlapRangesFromDiffsAsync(root, a.ref, b.ref, merge.files, deadline));
+    const files = pairFileStatus(repo, await overlapRangesFromDiffsAsync(root,
+      { ref: a.ref, branch: first.branch }, { ref: b.ref, branch: second.branch }, merge.files, deadline));
     return files;
   } finally {
     if (a.owned) try { run(root, ["update-ref", "-d", `refs/memro/conflicts/${a.ref}`]); } catch { /* snapshots are unreachable objects and will be pruned */ }
@@ -587,7 +572,6 @@ export async function detectConflicts({
   claims = [],
   setConflicts,
   notify = async () => false,
-  notifySelf = async () => false,
   now = Date.now(),
   repo = "",
   budgetMs = DETECT_BUDGET_MS,
@@ -613,7 +597,6 @@ export async function detectConflicts({
   own.repo_id ||= ownClaim?.repo_id || "";
   own.changed_files = own.changed_files.length ? own.changed_files : fileRangesForAgent(own);
 
-  const targetConflict = [];
   // Ended sessions keep their status lease for hours; comparing against them costs Git work per pair.
   const ended = endedSessions(claims);
   const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId
@@ -621,6 +604,8 @@ export async function detectConflicts({
   const conflicts = [];
   let firstMessage = "";
   const notifications = [];
+  const previous = readState(sessionId).conflicts || [];
+  const checked = new Set();
   let checkedAgents = 0;
   for (const claim of agentClaims) {
     if (overBudget()) {
@@ -637,8 +622,10 @@ export async function detectConflicts({
       if (otherRoot && changedPathsDisjoint(own.changed_files, other.changed_files)) files = [];
       else if (otherRoot) {
         const ownRoot = localCheckout(own, root, deadline);
-        files = await predictPair({ cwd: root, first: own, second: other, repo, deadline, root, firstRoot: ownRoot, secondRoot: otherRoot }) || [];
+        files = await predictPair({ cwd: root, first: own, second: other, repo, deadline, root, firstRoot: ownRoot, secondRoot: otherRoot });
+        if (!files) continue; // failed snapshot or merge, no evidence the conflict cleared
       } else files = rangeOverlaps(own.changed_files, other.changed_files);
+      checked.add(other.session);
     } catch (error) {
       if (error.code === "MEMRO_SCAN_BUDGET" || overBudget()) {
         debugFailure("scan-budget", `skipped ${agentClaims.length - checkedAgents} remaining live agents (${error.code || error.message}; ${error.gitOperation || "merge-tree"})`);
@@ -648,54 +635,24 @@ export async function detectConflicts({
       continue;
     }
     if (files.length) {
-      const conflict = makeConflict({ withSession: other.session, branch: other.branch || branchFor(other, root, deadline), checkout: other.checkout, files, now, session: sessionId });
+      const paths = fileSet(files);
+      const prior = previous.find((item) => item.with === other.session && fileSet(item.files) === paths);
+      const conflict = makeConflict({ withSession: other.session, branch: other.branch || branchFor(other, root, deadline),
+        checkout: other.checkout, files, now, previous: prior });
       conflicts.push(conflict);
-      const detail = conflictMessage({ other: other.session, branch: conflict.with_branch, files });
-      if (!firstMessage) firstMessage = detail;
-      const hadPair = (readState(sessionId).conflicts || []).some((item) => item.with === other.session);
-      if (!hadPair) notifications.push(() => notifySelf({ message: detail, other: other.session, files }));
-      const sharedDetail = conflictMessage({ other: other.session, branch: conflict.with_branch,
-        files: files.map(({ path, lines }) => ({ path, lines })) });
-      notifications.push(() => notify({ other: other.session, resource: PAIR_RESOURCE, message: sharedDetail, files, branch: conflict.with_branch }));
+      if (!firstMessage) firstMessage = conflictMessage({ other: other.session, branch: conflict.with_branch, files });
+      if (!prior) {
+        // /conflict-notice already delivers to BOTH sessions and rate-limits
+        // by unordered pair + resource. A changed file set gets a new key.
+        const resource = `${PAIR_RESOURCE}/${crypto.createHash("sha256").update(paths).digest("hex").slice(0, 24)}`;
+        const message = conflictMessage({ files: files.map(({ path, lines }) => ({ path, lines })) });
+        notifications.push(() => notify({ other: other.session, resource, message, files, branch: conflict.with_branch }));
+      }
     }
     if (overBudget()) {
       debugFailure("scan-budget", `skipped ${agentClaims.length - checkedAgents} remaining live agents`);
       break;
     }
-  }
-  if (!overBudget()) {
-    const target = targetWorktree(root, deadline);
-    if (target.branch && target.dir && target.dir !== root) {
-      let snapshot;
-      try {
-        const head = run(root, ["rev-parse", "HEAD"], { deadline });
-        if (!isAncestor(root, target.branch, head, deadline)) {
-          snapshot = await snapshotWorktree(root, deadline);
-          const merge = conflictFiles(root, target.branch, snapshot.ref, deadline);
-          if (merge.files.length) {
-            const files = overlapRangesFromDiffs(root, target.branch, snapshot.ref, merge.files, deadline);
-            targetConflict.push(makeConflict({ withSession: `target:${target.branch}`, branch: target.branch, checkout: target.checkout,
-              files: pairFileStatus(repo, files), now, session: sessionId }));
-          }
-          if (merge?.timedOut || Date.now() >= deadline) debugFailure("scan-budget", "target comparison exhausted budget");
-        }
-      } catch (error) {
-        if (error.code === "MEMRO_SCAN_BUDGET" || overBudget()) debugFailure("scan-budget", "target comparison exhausted budget");
-        else debugFailure("target-merge", error.code || error.message);
-      } finally {
-        if (snapshot?.owned) { /* snapshot commit remains unreachable and is reclaimed by git gc */ }
-      }
-      if (targetConflict.length) {
-        conflicts.push(...targetConflict);
-        const detail = conflictMessage({ other: sessionId,
-          files: targetConflict[0].files.map((file) => ({ path: file.path, lines: [file.lines], functions: [] })), target: target.branch });
-        if (!firstMessage) firstMessage = detail;
-        if (!(readState(sessionId).conflicts || []).some((item) => item.with === targetConflict[0].with))
-          notifications.push(() => notifySelf({ message: detail, other: targetConflict[0].with, files: targetConflict[0].files }));
-      }
-    }
-  } else {
-    debugFailure("scan-budget", "skipped target branch comparison after live-agent checks");
   }
   for (const send of notifications) {
     const remaining = Math.min(actualDeadline - Date.now(), budgetMs - (clock() - startedAt));
@@ -710,9 +667,15 @@ export async function detectConflicts({
     await Promise.race([delivery, new Promise((resolve) => { timer = setTimeout(() => resolve(false), remaining); })]);
     clearTimeout(timer);
   }
-  await (typeof setConflicts === "function" ? setConflicts : persistConflicts)(sessionId, conflicts);
+  // A partial scan cannot clear peers it never checked.
+  for (const item of previous) {
+    if (!checked.has(item.with) && agentClaims.some((c) => c.session_id === item.with)) conflicts.push(item);
+  }
+  const save = setConflicts || persistConflicts;
+  await save(sessionId, conflicts);
   for (const claim of agentClaims) {
     const other = statusAgent(claim);
+    if (!checked.has(other.session)) continue;
     const checkoutIsLocal = other.checkout.toLowerCase().endsWith(`@${os.hostname().toLowerCase()}`);
     const localStatusFastPath = Boolean(checkoutIsLocal && other.repo_id && (!own.repo_id || other.repo_id === own.repo_id)
       && fs.existsSync(other.checkout.slice(0, other.checkout.lastIndexOf("@"))));
@@ -722,15 +685,11 @@ export async function detectConflicts({
     }
     const local = localCheckout(other, root, deadline);
     if (!local) continue;
+    const others = (readState(other.session).conflicts || []).filter((item) => item.with !== sessionId);
     const reciprocal = conflicts.filter((conflict) => conflict.with === other.session).map((conflict) => ({
-      ...conflict,
-      with: sessionId,
-      with_branch: own.branch,
-      with_checkout: own.checkout,
-      since: readState(other.session).conflicts?.find((item) => item.with === sessionId
-        && JSON.stringify(item.files || []) === JSON.stringify(conflict.files))?.since || conflict.since,
+      ...conflict, with: sessionId, with_branch: own.branch, with_checkout: own.checkout,
     }));
-    (typeof setConflicts === "function" ? setConflicts : persistConflicts)(other.session, reciprocal);
+    await save(other.session, [...others, ...reciprocal]);
   }
   return { conflicts, message: firstMessage };
 }
@@ -795,21 +754,6 @@ export function startConflictMonitor({
     if (!response.ok) return false;
     return (await response.json()).notified === true;
   };
-  // A scan runs every few seconds and this monitor keeps no hook state, so the
-  // same warning went to the inbox on every scan: send each pair once an hour.
-  const told = new Map();
-  const notifySelf = async ({ message, other = "" }) => {
-    if (!cloud?.api || !cloud?.apiKey || !currentSession) return false;
-    const key = `${currentSession}\n${other}`;
-    if (Date.now() - (told.get(key) || 0) < 3_600_000) return false;
-    told.set(key, Date.now());
-    const response = await fetchImpl(`${cloud.api}/coordination/intent`, {
-      method: "POST", headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ resource: `inbox/${currentSession}`, intent: message.slice(0, 500), tool: "local-conflicts", session_id: "memro-conflicts", ttl_seconds: 7200 }),
-      signal: AbortSignal.timeout(3000),
-    });
-    return response.ok;
-  };
   let currentSession = "";
   const scan = async () => {
     let claims = [];
@@ -827,7 +771,7 @@ export function startConflictMonitor({
       const cwd = fs.existsSync(agent.checkout.slice(0, at)) ? agent.checkout.slice(0, at) : "";
       if (!cwd) continue;
       currentSession = agent.session;
-      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify, notifySelf });
+      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify });
     }
   };
   const scheduler = createConflictScheduler(scan, { debounceMs, everyMs, timers });
@@ -914,13 +858,6 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
       if (!response?.ok) return false;
       try { return (await response.json()).notified === true; } catch { return false; }
     },
-    async notifySelf({ message }) {
-      const response = await post("/coordination/intent", {
-        resource: "inbox/" + session, intent: message.slice(0, 500), tool: "cloud-prompt-conflicts",
-        session_id: "memro-conflicts", ttl_seconds: 7200,
-      });
-      return Boolean(response?.ok);
-    },
   });
   if ((result.conflicts.length || hadConflicts) && publishStatus) await publishStatus().catch(() => {});
   return result.message || "";
@@ -929,9 +866,41 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
 const sessionKey = (session) => String(session || "unknown").replace(/[^\w-]/g, "_");
 const cloudScanLock = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-scan-${sessionKey(session)}.lock`);
 
-function readCachedConflictAdvice(session, state = readState(session)) {
-  return (state.conflicts || []).map((item) =>
-    `Memro predicts a conflict with ${item.with} (${item.with_branch}) in ${(item.files || []).map((file) => `${file.path}:${file.lines}`).join(", ")}. Work elsewhere or coordinate via memro send; rebase onto their branch after it lands and rerun tests.`).join("\n");
+// Older workers also posted a second copy from "memro-conflicts".
+const PREDICTION = /^Memro predicts a (?:real merge )?conflict(?: with (\S+)(?: \([^)]*\))?)? in (.+?)(?:\. Work |$)/i;
+export function isPrediction(message) {
+  return !message.from_person && message.session_id !== "user" &&
+    (message.session_id === "memro-conflicts" || PREDICTION.test(message.intent));
+}
+
+// Combine live state and inbox echoes at the prompt. Prefer current ranges
+// over older copies, including those still in transit from another machine.
+function conflictAdvice(session, notices) {
+  const state = readState(session);
+  const pending = new Map();
+  for (const item of state.conflicts || []) {
+    if (item.with.startsWith("target:")) continue;
+    const details = item.files.map((file) => `${file.path}:${file.lines}`).join(", ");
+    pending.set(item.with, { paths: fileSet(item.files), details, branch: item.with_branch });
+  }
+  for (const message of notices) {
+    const match = PREDICTION.exec(message.intent);
+    if (!match) continue;
+    const peer = message.session_id === "memro-conflicts" ? match[1] : message.session_id;
+    if (!peer || peer === session || pending.has(peer)) continue;
+    const details = match[2];
+    const files = details.split(/, (?=[^,]+:\d)/).map((part) => ({ path: part.replace(/:\d.*$/, "") }));
+    pending.set(peer, { paths: fileSet(files), details });
+  }
+  const seen = new Map(state.conflict_advice_seen || []);
+  const notes = [];
+  for (const [peer, { paths, details, branch }] of pending) {
+    if (seen.get(peer) === paths) continue;
+    seen.set(peer, paths);
+    notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+  }
+  if (notes.length) writeState(session, { ...state, conflict_advice_seen: [...seen].slice(-200) });
+  return notes.join("\n");
 }
 
 /** Start a detached cloud detector and return without waiting for Git or network I/O. */
@@ -986,7 +955,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -994,7 +963,7 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = [readCachedConflictAdvice(session, state), staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
+  const advice = [conflictAdvice(session, notices), staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
   const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
   const cwd = input.cwd || process.cwd();
@@ -1030,25 +999,15 @@ export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code
   if (!cfg?.api || !session || !input.cwd) return ctx;
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay an edit */ }
-  const advice = readCachedConflictAdvice(session, state);
-  return advice ? appendToolContext(ctx, advice) : ctx;
-}
-
-function appendToolContext(ctx, text) {
-  const result = ctx || { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "" } };
-  const output = result.hookSpecificOutput || (result.hookSpecificOutput = { hookEventName: "PostToolUse", additionalContext: "" });
-  output.additionalContext = [output.additionalContext, text].filter(Boolean).join("\n\n");
-  return result;
+  return ctx;
 }
 
 /** PreToolUse denies git writes into another live agent's active worktree. */
 export async function onToolStart(input, { cfg, session, tool = "claude-code" } = {}) {
   const command = shellCommand(input);
   if (!cfg || !session) return null;
-  const cloudOnly = !localSettings().enabled;
-  const active = cloudOnly ? await activeCoordination(cfg, session) : null;
-  const claims = active?.claims || (command && gitWriteTargets(command, input.cwd).length ? await activeClaims(cfg, session) : []);
   if (command && gitWriteTargets(command, input.cwd).length && process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE !== "1") {
+    const claims = await activeClaims(cfg, session);
     const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims });
     if (owner) {
       const permissionDecision = tool === "claude-code" ? "ask" : "deny";
@@ -1058,14 +1017,7 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
           + " needs the user's approval before another session can change this worktree." } };
     }
   }
-  if (!active || !Array.isArray(active.intents)) return null;
-  const state = readState(session);
-  const seen = new Set(state.conflict_inbox_seen || []);
-  const messages = active.intents.filter((item) => item.resource === `inbox/${session}`
-    && !seen.has(item.id) && /Memro predicts a real merge conflict/i.test(item.intent || ""));
-  if (!messages.length) return null;
-  writeState(session, { ...state, conflict_inbox_seen: [...seen, ...messages.map((item) => item.id)].slice(-200) });
-  return { context: `Memro conflict notice from another agent (via inbox/${session}):\n${messages.map((item) => `- from ${item.session_id}: ${item.intent}`).join("\n")}` };
+  return null;
 }
 
 /** Publish the paths a task names as the agent's plan, marked inferred (ADR 0047),
