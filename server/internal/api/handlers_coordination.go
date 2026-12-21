@@ -490,51 +490,33 @@ func (s *Server) coordWriteAllowed(w http.ResponseWriter, a Agent) bool {
 	return false
 }
 
-// claimByMode applies claim modes (ADR 0047) before the exclusive lease. It
-// answers the request itself (true) for a shared or advisory hold, or when
-// another mode's holder refuses an exclusive claim; otherwise (false) the
-// exclusive claim goes on to the lease as before.
-// shortcut: the holder check and the claim aren't one transaction, so two
-// claims in the same few milliseconds could both pass; take the lease's
-// advisory lock here if that shows up.
+// claimByMode answers shared and advisory claims (ADR 0047) itself and returns
+// true; an exclusive claim returns false and goes to the lease, which refuses
+// it while others hold the resource shared. Shared holds and exclusive leases
+// are checked under the same per-resource lock, so they can't both pass.
 func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent, scopeKey, sessionID, resource, mode, intent string, ttl time.Duration) bool {
-	read := s.store.ResourceHolders
-	if mode == "exclusive" { // the lease itself is checked by ClaimLease
-		read = s.store.SharedHolds
+	if mode == "exclusive" {
+		return false
 	}
-	holders, err := read(r.Context(), scopeKey, resource)
+	blocker, err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to read holders: "+err.Error())
+		httpError(w, http.StatusInternalServerError, "Failed to hold: "+err.Error())
 		return true
+	}
+	if blocker != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"granted": false, "mode": mode,
+			"holder_session": blocker.Session, "holder_mode": blocker.Mode, "intent": blocker.Intent})
+		return true
+	}
+	holders, err := s.store.ResourceHolders(r.Context(), scopeKey, resource)
+	if err != nil {
+		holders = nil // the hold is recorded; only the "who else" list is missing
 	}
 	var others []store.Holder
 	for _, h := range holders {
 		if !(h.AgentID == agent.ID && h.Session == sessionID) {
 			others = append(others, h)
 		}
-	}
-	blocking := func(h store.Holder) bool {
-		switch mode {
-		case "exclusive":
-			return h.Mode == "shared"
-		case "shared":
-			return h.Mode == "exclusive"
-		}
-		return false // advisory never waits
-	}
-	for _, h := range others {
-		if blocking(h) {
-			writeJSON(w, http.StatusOK, map[string]any{"granted": false, "mode": mode,
-				"holder_session": h.Session, "holder_mode": h.Mode, "intent": h.Intent, "holders": others})
-			return true
-		}
-	}
-	if mode == "exclusive" {
-		return false
-	}
-	if err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl); err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to hold: "+err.Error())
-		return true
 	}
 	s.audit(r, agent, "coordination.claim."+mode, &resource)
 	s.changed(scopeKey)

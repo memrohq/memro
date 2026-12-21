@@ -6,6 +6,8 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -92,5 +94,44 @@ func TestClaimModes(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the board lists the advisory hold with its mode: %s", b)
+	}
+}
+
+// Racing shared and exclusive claims on one resource never leaves both held.
+func TestSharedAndExclusiveClaimsCantBothWinARace(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	e.register(a)
+	for round := 0; round < 5; round++ {
+		resource := fmt.Sprintf("db/race-%d", round)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		won := map[string]int{}
+		for i := 0; i < 20; i++ {
+			mode := "shared"
+			if i%2 == 0 {
+				mode = "exclusive"
+			}
+			wg.Add(1)
+			go func(i int, mode string) {
+				defer wg.Done()
+				code, b := e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{
+					"resource": resource, "session_id": fmt.Sprintf("agent:%d", i), "mode": mode}), nil)
+				var r struct{ Granted bool }
+				_ = json.Unmarshal(b, &r)
+				if code == 200 && r.Granted {
+					mu.Lock()
+					won[mode]++
+					mu.Unlock()
+				}
+			}(i, mode)
+		}
+		wg.Wait()
+		if won["exclusive"] > 1 || (won["exclusive"] == 1 && won["shared"] > 0) {
+			t.Fatalf("round %d: %d exclusive and %d shared claims both won", round, won["exclusive"], won["shared"])
+		}
+		if won["exclusive"]+won["shared"] == 0 {
+			t.Fatalf("round %d: nobody got it", round)
+		}
 	}
 }
