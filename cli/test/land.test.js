@@ -179,9 +179,15 @@ test("if main moves while the tests run, nothing lands", async () => {
 test("if main moves once during the tests, land tries again on the new main and lands", async () => {
   const repo = setupClean("moved-once");
   const marker = path.join(TEST_DIR, "moved-once.marker");
-  // Commits to main on the first test run only.
-  const once = `[ -f "${marker}" ] || { touch "${marker}"; git -C "${repo}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "a direct commit to main"; }`;
-  const r = await land(`${repo}-a`, { args: ["--test", once] });
+  // Commits to main on the first test run only (a Node script, so it runs in cmd.exe too).
+  const script = path.join(TEST_DIR, "move-main-once.cjs");
+  fs.writeFileSync(script, `const fs = require("fs"), { execFileSync } = require("child_process");
+if (!fs.existsSync(${JSON.stringify(marker)})) {
+  fs.writeFileSync(${JSON.stringify(marker)}, "");
+  execFileSync("git", ["-C", ${JSON.stringify(repo)}, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a direct commit to main"]);
+}
+`);
+  const r = await land(`${repo}-a`, { args: ["--test", `node "${script}"`] });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /trying again on the new main \(attempt 2 of 3\)/);
   assert.match(r.out, /Landed a on main/);
