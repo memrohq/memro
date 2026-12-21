@@ -80,3 +80,18 @@ test("a plan is compared with what other agents are actually changing, not only 
   assert.doesNotMatch(note, /Before editing, declare/);
   assert.equal(decodePlan(encodePlan({ paths: ["a"], inferred: true })).inferred, true);
 });
+
+test("plan warnings reflect both planned and active edits in either claim order", () => {
+  const claims = [
+    { resource: "plans/repo/a", session_id: "codex:1", intent: encodePlan({ paths: ["src/b.js"] }) },
+    { resource: "agents/codex:1", session_id: "codex:1", status: { branch: "feat/a", changed_files: [{ path: "repo/src/a.js" }] } },
+  ];
+  for (const ordered of [claims, [...claims].reverse()]) {
+    const options = { paths: ["src"], claims: ordered, repo: "repo", repoID: "repo" };
+    const [row] = planOverlaps(options);
+    assert.equal(row.plan, true);
+    assert.equal(row.changed, true);
+    assert.equal(row.branch, "feat/a");
+    assert.match(planPrompt(options), /codex:1 on feat\/a has overlapping plans and active edits/);
+  }
+});

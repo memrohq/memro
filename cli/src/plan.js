@@ -82,7 +82,13 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
       return { planned: a, with_path: b };
     });
     if (overlaps.length) {
-      const row = found.get(other) || { session: other, branch: plan?.branch || claim.status?.branch || "", plan: Boolean(plan), changed: changed.length > 0, overlaps: [] };
+      const row = found.get(other) || { session: other, branch: "", plan: false, changed: false, overlaps: [] };
+      // A plan and a live edit can arrive in either order for the same session.
+      // Prefer the live branch when it is known.
+      const branch = plan?.branch || claim.status?.branch;
+      if (branch && (changed.length > 0 || !row.branch)) row.branch = branch;
+      row.plan ||= Boolean(plan);
+      row.changed ||= changed.length > 0;
       row.overlaps.push(...overlaps);
       found.set(other, row);
     }
@@ -98,8 +104,9 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
     : "Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
-    const what = row.changed ? "already changing" : "planning";
-    notes.push(`Memro: ${row.session}${row.branch ? ` on ${row.branch}` : ""} is ${what} overlapping files: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
+    const what = row.plan && row.changed ? "has overlapping plans and active edits"
+      : row.changed ? "is already changing overlapping files" : "is planning overlapping files";
+    notes.push(`Memro: ${row.session}${row.branch ? ` on ${row.branch}` : ""} ${what}: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
   }
   return notes.join("\n");
 }
