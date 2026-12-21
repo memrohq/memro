@@ -134,6 +134,9 @@ func SafeClient(allowPrivate bool) *http.Client {
 	}
 }
 
+// lookupIP resolves hostnames; tests replace it so they don't depend on the runner's DNS.
+var lookupIP = net.LookupIP
+
 // ValidateDestinationURL checks against SSRF vulnerabilities.
 func ValidateDestinationURL(rawURL string, allowPrivate bool) error {
 	u, err := url.Parse(rawURL)
@@ -159,7 +162,7 @@ func ValidateDestinationURL(rawURL string, allowPrivate bool) error {
 	}
 
 	// Resolve IP addresses for the hostname
-	ips, err := net.LookupIP(hostname)
+	ips, err := lookupIP(hostname)
 	if err != nil {
 		return fmt.Errorf("resolve host %s: %w", hostname, err)
 	}

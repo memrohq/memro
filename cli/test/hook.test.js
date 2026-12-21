@@ -1541,3 +1541,61 @@ test("activity: the agent's messages between tool calls are shared once each", a
     .filter(({ kind }) => kind === "message").map(({ text }) => text);
   assert.deepEqual(shared, ["The live stream has no timeout; checking the server's keep-alives.", "The server pings every 25 seconds."]);
 });
+
+test("an app message arrives even when the account's whole coordination list times out", async () => {
+  calls = [];
+  globalThis.fetch = async (url, init) => {
+    const route = url.slice(cfg.api.length);
+    calls.push({ route, body: init.body ? JSON.parse(init.body) : null });
+    if (route === "/coordination/active") throw new Error("The operation was aborted due to timeout");
+    if (route.startsWith("/coordination/active?resource=")) {
+      return { ok: true, json: async () => ({ claims: [], intents: [
+        { id: "u1", resource: "inbox/claude-code:feedbeef", session_id: "user", intent: "hello from the app" },
+        { id: "a1", resource: "inbox/claude-code:feedbeef", session_id: "codex:aa", intent: "rebase first" },
+      ] }) };
+    }
+    return { ok: true, json: async () => ({ granted: true }) };
+  };
+  const out = await handle(ev("UserPromptSubmit", { prompt: "keep going" }), cfg);
+  const context = out.hookSpecificOutput.additionalContext;
+  assert.ok(calls.some((c) => c.route === `/coordination/active?resource=${encodeURIComponent("inbox/claude-code:feedbeef")}`));
+  assert.match(context, /Messages the user sent you from the Memro app[^]*- hello from the app/);
+  assert.match(context, /Messages from other agents[^]*- from codex:aa: rebase first/);
+  assert.match(out.systemMessage, /from you \(Memro app\): hello from the app/);
+  await new Promise((done) => setImmediate(done));
+  const shared = calls.filter((c) => c.route === "/coordination/activity").flatMap((c) => c.body.activity);
+  assert.deepEqual(shared.filter((l) => l.kind === "prompt").map((l) => l.text), ["keep going", "hello from the app"],
+    "the typed prompt and the app message are the person's; the agent's message isn't");
+});
+
+test("every tool call is shared as a step, including repeats and reads", async () => {
+  serve(inbox([]));
+  const steps = async (input) => {
+    calls.length = 0;
+    await handle(ev("PostToolUse", input), cfg);
+    await new Promise((done) => setImmediate(done));
+    return calls.filter((c) => c.route === "/coordination/activity").flatMap((c) => c.body.activity).filter((l) => l.kind === "step").map((l) => l.text);
+  };
+  const bash = { tool_name: "Bash", tool_input: { command: "npm test" } };
+  // PreToolUse stores the same step as `now` first; it must still be shared.
+  await handle(ev("PreToolUse", bash), cfg);
+  assert.deepEqual(await steps(bash), ["Running npm test"]);
+  assert.deepEqual(await steps(bash), ["Running npm test"], "a repeated command is a new step");
+  assert.deepEqual(await steps({ tool_name: "Read", tool_input: { file_path: "/w/memro/README.md" } }), ["Reading /w/memro/README.md"]);
+  assert.deepEqual(await steps({ tool_name: "Grep", tool_input: { pattern: "inbox", path: "/w/memro/src" } }), ["Searching inbox in /w/memro/src"]);
+  assert.deepEqual(await steps({ tool_name: "mcp__memro__recall", tool_input: { query: "x" } }), ["Using memro: recall"]);
+});
+
+test("reads and searches don't post a status each time; edits and commands do", async () => {
+  serve(inbox([]));
+  const statusPosts = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource === "agents/claude-code:feedbeef").length;
+  // PostToolUse posts its status without waiting for it.
+  const post = async (input) => { await handle(ev("PostToolUse", input), cfg); await new Promise((done) => setTimeout(done, 50)); };
+  await post({ tool_name: "Bash", tool_input: { command: "npm test" } });
+  const afterCommand = statusPosts();
+  assert.ok(afterCommand >= 1, "a command posts the status");
+  for (const file of ["a.md", "b.md", "c.md"]) await post({ tool_name: "Read", tool_input: { file_path: `/w/memro/${file}` } });
+  assert.equal(statusPosts(), afterCommand, "three reads inside ten seconds post no status");
+  await post({ tool_name: "Bash", tool_input: { command: "npm run build" } });
+  assert.equal(statusPosts(), afterCommand + 1, "a new command updates the status");
+});

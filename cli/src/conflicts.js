@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
-import { memroHome } from "./home.js";
+import { appendLog, memroHome } from "./home.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -34,11 +34,23 @@ function run(cwd, args, options = {}) {
   }
 }
 
-function debugFailure(operation, detail = "") {
+const REPEAT_MS = 10 * 60 * 1000;
+const lastLogged = new Map();
+
+/** Log a scan failure once per 10 minutes per kind (numbers ignored); the next line says how many were skipped.
+ * The local coordinator repeats the same failure every scan: it once wrote 4.4 million identical lines. */
+export function debugFailure(operation, detail = "", now = Date.now()) {
   try {
     const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "log.jsonl");
+    const text = String(detail).slice(0, 180);
+    const key = `${file} ${operation} ${text.replace(/\d+/g, "#")}`;
+    const seen = lastLogged.get(key);
+    if (seen && now - seen.at < REPEAT_MS) { seen.skipped++; return; }
+    if (lastLogged.size > 1000) lastLogged.clear();
+    lastLogged.set(key, { at: now, skipped: 0 });
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n", { mode: 0o600 });
+    appendLog(file, JSON.stringify({ at: new Date(now).toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: text,
+      ...(seen?.skipped ? { repeated: seen.skipped } : {}) }) + "\n");
   } catch { /* diagnostics must never block an edit */ }
 }
 
@@ -754,8 +766,14 @@ export function startConflictMonitor({
     if (!response.ok) return false;
     return (await response.json()).notified === true;
   };
-  const notifySelf = async ({ message }) => {
+  // A scan runs every few seconds and this monitor keeps no hook state, so the
+  // same warning went to the inbox on every scan: send each pair once an hour.
+  const told = new Map();
+  const notifySelf = async ({ message, other = "" }) => {
     if (!cloud?.api || !cloud?.apiKey || !currentSession) return false;
+    const key = `${currentSession}\n${other}`;
+    if (Date.now() - (told.get(key) || 0) < 3_600_000) return false;
+    told.set(key, Date.now());
     const response = await fetchImpl(`${cloud.api}/coordination/intent`, {
       method: "POST", headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ resource: `inbox/${currentSession}`, intent: message.slice(0, 500), tool: "local-conflicts", session_id: "memro-conflicts", ttl_seconds: 7200 }),
@@ -961,7 +979,8 @@ function isEditOrShellTool(name = "") {
 
 /** PostToolUse signals local detection, or runs a throttled cloud-only scan. */
 export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
-  if (input.hook_event_name !== "PostToolUse") return ctx;
+  // Reads and searches change nothing; PostToolUse now runs for every tool.
+  if (input.hook_event_name !== "PostToolUse" || !isEditOrShellTool(input.tool_name)) return ctx;
   const local = localSettings();
   if (local.enabled && local.port && local.token) {
     fetch(`http://127.0.0.1:${local.port}${LOCAL_CHANGED}`, {
@@ -970,7 +989,7 @@ export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code
     }).catch(() => {});
     return ctx;
   }
-  if (!cfg?.api || !session || !input.cwd || !isEditOrShellTool(input.tool_name)) return ctx;
+  if (!cfg?.api || !session || !input.cwd) return ctx;
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay an edit */ }
   const advice = readCachedConflictAdvice(session, state);
