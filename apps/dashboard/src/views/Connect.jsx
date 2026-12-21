@@ -32,6 +32,14 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
   const [busy, setBusy] = useState(false);
   const [approved, setApproved] = useState(false);
   const [confirmCode, setConfirmCode] = useState("");
+  // Teams this tool can join (ADR 0045): organisations whose role uses memory.
+  const [teams, setTeams] = useState([]);
+  const [teamId, setTeamId] = useState("");
+
+  useEffect(() => {
+    api(apiBase, "/orgs", { auth }).then((list) => setTeams((list || []).filter((o) => o.role !== "billing"))).catch(() => setTeams([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiBase]);
 
   useEffect(() => {
     api(apiBase, `/auth/device?user_code=${encodeURIComponent(code)}`, { auth })
@@ -43,7 +51,7 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
   const approve = async () => {
     setBusy(true);
     try {
-      await api(apiBase, "/auth/device/approve", { method: "POST", auth, json: { user_code: code } });
+      await api(apiBase, "/auth/device/approve", { method: "POST", auth, json: { user_code: code, ...(teamId ? { team_id: teamId } : {}) } });
       setApproved(true);
       notify("Connected", info?.client_name || code);
     } catch (err) {
@@ -100,6 +108,17 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
               <span className="text-ink font-mono mt-0.5 block">{info.expires_at ? formatDate(info.expires_at) : "—"}</span>
             </div>
           </div>
+
+          {teams.length > 0 && (
+            <div className="space-y-1.5 max-w-sm">
+              <label htmlFor="connect-team" className="text-subtle block text-[11px] uppercase tracking-wider font-medium">Use for</label>
+              <select id="connect-team" className="input" value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                <option value="">Personal (just you)</option>
+                {teams.map((t) => <option key={t.tenant_id} value={t.tenant_id}>{t.name} team</option>)}
+              </select>
+              <p className="text-[12px] text-muted">A team key shares what your organisation's sharing policy covers, and this tool's agents coordinate with your teammates'.</p>
+            </div>
+          )}
 
           <div>
             <span className="text-subtle block text-[11px] uppercase tracking-wider font-medium mb-1.5">Code to approve</span>
