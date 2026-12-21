@@ -16,6 +16,7 @@ import { codexTrusts, diagnose } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
+import { landTestCommand } from "./landtest.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -900,12 +901,6 @@ async function rules(opts) {
  * branch meets at merge time (the launch benchmark: 4 of 5 branches
  * conflicted). Holding `land/<repo>` means each agent rebases onto what landed
  * before it and sees those commits when it has to resolve a conflict. */
-/** The test command a repo lands with: the first line of .memro/land-test, read
- * from the main checkout so a branch can't change its own gate. */
-function landTestCommand(mainDir) {
-  try { return fs.readFileSync(path.join(mainDir, ".memro", "land-test"), "utf8").split(/\r?\n/)[0].trim(); } catch { return ""; }
-}
-
 async function land(opts) {
   const { api, key } = account(opts);
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -955,7 +950,8 @@ async function land(opts) {
   // main moved during the tests (a direct commit), try again on the new main
   // (ADR 0047 §6), a few times, before giving up.
   const attempts = Number(process.env.MEMRO_LAND_ATTEMPTS ?? 3);
-  const testCmd = opts.test || landTestCommand(mainDir);
+  const landTest = landTestCommand(mainDir, opts.test);
+  const testCmd = landTest?.command;
   let changedFiles = [];
   for (let attempt = 1; ; attempt++) {
     const base = git("merge-base", branch, target);
@@ -990,6 +986,7 @@ async function land(opts) {
     // on the rebased branch, which is exactly what main will become.
     if (testCmd) {
       console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
+      console.log(`memro land: testing with ${testCmd} (from ${landTest.source})`);
       const run = spawnSync(testCmd, { shell: true, stdio: "inherit", timeout: Number(process.env.MEMRO_LAND_TEST_SECONDS ?? 600) * 1000 });
       if (run.status !== 0) {
         process.exitCode = 1;
@@ -998,7 +995,7 @@ async function land(opts) {
           `Nothing landed. Your branch is rebased: fix it, commit, and run \`land\` again.`);
       }
     } else if (attempt === 1) {
-      console.log("No tests ran: pass --test \"<cmd>\" or put the command in .memro/land-test to land only when they pass.");
+      console.log("No tests ran: no supported test setup was detected; pass --test \"<cmd>\" or put the command in .memro/land-test to land only when they pass.");
     }
     changedFiles = rangesBetween(mainDir, target, branch);
     try {
