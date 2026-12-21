@@ -1051,7 +1051,7 @@ async function land(opts) {
   if (opts.done) {
     const active = await request(api, "/coordination/active", { key });
     if (!active.ok) throw new Error(`Couldn't check the live agent board before cleanup (${active.status}); keeping the worktree.`);
-    await landDone({ top, mainDir, branch, session, cwd: process.cwd(), git, activeClaims: active.data?.claims || [] });
+    await landDone({ top, mainDir, branch, session, cwd: process.cwd(), activeClaims: active.data?.claims || [] });
   }
 }
 
