@@ -401,6 +401,7 @@ type DeviceCode struct {
 	ConsumedAt *time.Time
 	AgentID    *string
 	TenantID   *uuid.UUID
+	TeamID     *uuid.UUID // the team the key will act in (ADR 0045), when chosen
 }
 
 func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName string, expires time.Time) error {
@@ -422,9 +423,9 @@ func (s *Store) DeviceCodeByUserCode(ctx context.Context, userCode string) (*Dev
 }
 
 // ApproveDeviceCode binds an unexpired, unapproved code to an agent.
-func (s *Store) ApproveDeviceCode(ctx context.Context, userCode, agentID string, tenantID uuid.UUID) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `UPDATE device_codes SET approved_at = NOW(), agent_id = $2, tenant_id = $3
-		WHERE user_code = $1 AND approved_at IS NULL AND expires_at > NOW()`, userCode, agentID, tenantID)
+func (s *Store) ApproveDeviceCode(ctx context.Context, userCode, agentID string, tenantID uuid.UUID, teamID *uuid.UUID) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `UPDATE device_codes SET approved_at = NOW(), agent_id = $2, tenant_id = $3, team_id = $4
+		WHERE user_code = $1 AND approved_at IS NULL AND expires_at > NOW()`, userCode, agentID, tenantID, teamID)
 	return tag.RowsAffected() > 0, err
 }
 
@@ -434,8 +435,8 @@ func (s *Store) ConsumeDeviceCode(ctx context.Context, deviceHash string) (*Devi
 	var d DeviceCode
 	err := s.Pool.QueryRow(ctx, `UPDATE device_codes SET consumed_at = NOW()
 		WHERE device_code_hash = $1 AND approved_at IS NOT NULL AND consumed_at IS NULL AND expires_at > NOW()
-		RETURNING user_code, client_name, expires_at, approved_at, consumed_at, agent_id, tenant_id`, deviceHash).
-		Scan(&d.UserCode, &d.ClientName, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
+		RETURNING user_code, client_name, expires_at, approved_at, consumed_at, agent_id, tenant_id, team_id`, deviceHash).
+		Scan(&d.UserCode, &d.ClientName, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID, &d.TeamID)
 	return nilIfNoRows(&d, err)
 }
 

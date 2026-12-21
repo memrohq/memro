@@ -108,10 +108,18 @@ func (s *Server) deviceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := d.ClientName + " · " + time.Now().UTC().Format("2 Jan 2006")
-	if err := s.store.CreateAPIKey(ctx, uuid.New(), *d.TenantID, *d.AgentID, name, prefix, keyHash); err != nil {
+	keyID := uuid.New()
+	if err := s.store.CreateAPIKey(ctx, keyID, *d.TenantID, *d.AgentID, name, prefix, keyHash); err != nil {
 		slog.Error("create api key", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to create key")
 		return
+	}
+	if d.TeamID != nil {
+		if err := s.store.SetAPIKeyTeam(ctx, keyID, *d.TeamID); err != nil {
+			slog.Error("set api key team", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to create key")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"api_key":  key,
@@ -152,13 +160,17 @@ func (s *Server) deviceApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		UserCode string `json:"user_code"`
+		UserCode string     `json:"user_code"`
+		TeamID   *uuid.UUID `json:"team_id"` // connect this tool to a team the person belongs to (ADR 0045)
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ok, err := s.store.ApproveDeviceCode(r.Context(), strings.ToUpper(strings.TrimSpace(req.UserCode)), a.ID, a.TenantID)
+	if req.TeamID != nil && !s.isTeamMember(w, r, a, *req.TeamID) {
+		return
+	}
+	ok, err := s.store.ApproveDeviceCode(r.Context(), strings.ToUpper(strings.TrimSpace(req.UserCode)), a.ID, a.TenantID, req.TeamID)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Database error")
 		return
@@ -199,19 +211,8 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
 		TeamID *uuid.UUID `json:"team_id"` // a key for a team the signed-in person belongs to (ADR 0045)
 	}
 	_ = decodeJSON(body(r), &req)
-	if req.TeamID != nil {
-		role := ""
-		if a.UserID != nil {
-			var err error
-			if role, err = s.store.TenantRole(r.Context(), *req.TeamID, *a.UserID); err != nil {
-				httpError(w, http.StatusInternalServerError, "Database error")
-				return
-			}
-		}
-		if role == "" {
-			httpError(w, http.StatusForbidden, "You are not a member of that team")
-			return
-		}
+	if req.TeamID != nil && !s.isTeamMember(w, r, a, *req.TeamID) {
+		return
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -266,4 +267,21 @@ func (s *Server) revokeAPIKey(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, a, "api_key.revoke", &kid)
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// isTeamMember refuses a team the signed-in person isn't a member of.
+func (s *Server) isTeamMember(w http.ResponseWriter, r *http.Request, a Agent, team uuid.UUID) bool {
+	role := ""
+	if a.UserID != nil {
+		var err error
+		if role, err = s.store.TenantRole(r.Context(), team, *a.UserID); err != nil {
+			httpError(w, http.StatusInternalServerError, "Database error")
+			return false
+		}
+	}
+	if role == "" {
+		httpError(w, http.StatusForbidden, "You are not a member of that team")
+		return false
+	}
+	return true
 }

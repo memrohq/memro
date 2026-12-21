@@ -430,3 +430,48 @@ func TestATeammatesNewerDecisionSupersedesOnlyInTheSameProject(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectingAToolForATeam(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "all"}, 200)
+	asha := e.person("member", team)
+	e.keySave(asha.key, "Shop releases are cut on Thursdays.", shop, "semantic")
+	ben := e.person("member", team)
+
+	connect := func(p teammate, teamID any, want int) string {
+		t.Helper()
+		code, b := e.do(nil, "", "POST", "/auth/device/code", j(map[string]string{"client_name": "memro connect (test)"}), nil)
+		e.must(200, code, b, "device code")
+		var start struct {
+			DeviceCode string `json:"device_code"`
+			UserCode   string `json:"user_code"`
+		}
+		_ = json.Unmarshal(b, &start)
+		req := map[string]any{"user_code": start.UserCode}
+		if teamID != nil {
+			req["team_id"] = teamID
+		}
+		code, b = e.do(nil, "", "POST", "/auth/device/approve", j(req), map[string]string{"Authorization": "Bearer " + p.session})
+		e.must(want, code, b, "approve")
+		if want != 200 {
+			return ""
+		}
+		code, b = e.do(nil, "", "POST", "/auth/device/token", j(map[string]string{"device_code": start.DeviceCode}), nil)
+		e.must(200, code, b, "token")
+		var tok struct {
+			APIKey string `json:"api_key"`
+		}
+		_ = json.Unmarshal(b, &tok)
+		return tok.APIKey
+	}
+	teamKey := connect(ben, team, 200)
+	if got := contents(e.keySearch(teamKey, "releases", shop)); !slices.Contains(got, "Shop releases are cut on Thursdays.") {
+		t.Fatalf("a tool connected for the team reads its shared memory, got %q", got)
+	}
+	personal := connect(ben, nil, 200)
+	if got := contents(e.keySearch(personal, "releases", shop)); len(got) != 0 {
+		t.Fatalf("a personal connection doesn't, got %q", got)
+	}
+	connect(e.person(""), team, 403)
+}
