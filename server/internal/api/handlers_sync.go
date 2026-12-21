@@ -41,6 +41,9 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	scopeKey := coordinationScope(agent)
 	ctx := r.Context()
 	lastSync, hasSynced, err := s.store.LastPresenceSync(ctx, scopeKey, req.MachineID)

@@ -77,6 +77,9 @@ type Memory struct {
 	// The project the memory belongs to (ADR 0044); nil is global, found in
 	// every project.
 	ProjectID *string `json:"project_id,omitempty"`
+	// TeamID is set when a team key saved it (ADR 0045); the team's sharing
+	// policy decides which members' agents read it.
+	TeamID *uuid.UUID `json:"team_id,omitempty"`
 }
 
 type AgentIdentity struct {
@@ -131,6 +134,17 @@ type Relation struct {
 
 // --- Search -----------------------------------------------------------------
 
+// TeamScope is the caller's team and what it shares (ADR 0045): listed
+// projects (or every project), listed topics, or all memory. Profile
+// memories are never shared.
+type TeamScope struct {
+	ID          uuid.UUID
+	Mode        string // projects | topics | all
+	AllProjects bool
+	Projects    []string
+	Topics      []string
+}
+
 type SearchQuery struct {
 	AgentID    string
 	Query      string
@@ -139,7 +153,9 @@ type SearchQuery struct {
 	// ProjectID, when set, limits results to that project's and global
 	// memories (ADR 0044); empty searches every memory.
 	ProjectID string
-	Mode      string // semantic | keyword | hybrid
+	// Team, when set, also finds memories the caller's team shares (ADR 0045).
+	Team *TeamScope
+	Mode string // semantic | keyword | hybrid
 	// PerSession, when above 0, caps results per conversation (session or
 	// file) while diversifying hybrid candidates. Zero disables the cap.
 	PerSession int
@@ -185,14 +201,16 @@ type SearchResult struct {
 	// Similarity is the cosine similarity between the query and the memory's
 	// embedding, when both exist. Score is rank-based (fused) and suits ordering;
 	// Similarity is the one to threshold on ("only relevant results").
-	Similarity   *float32         `json:"similarity,omitempty"`
-	MemoryType   string           `json:"memory_type"`
-	CreatedAt    string           `json:"created_at"`
-	DocumentDate *string          `json:"document_date,omitempty"`
-	EventDate    *string          `json:"event_date,omitempty"`
-	SessionID    *string          `json:"session_id,omitempty"`
-	AssetURL     *string          `json:"asset_url"`
-	IsSuperseded bool             `json:"is_superseded,omitempty"`
+	Similarity   *float32 `json:"similarity,omitempty"`
+	MemoryType   string   `json:"memory_type"`
+	CreatedAt    string   `json:"created_at"`
+	DocumentDate *string  `json:"document_date,omitempty"`
+	EventDate    *string  `json:"event_date,omitempty"`
+	SessionID    *string  `json:"session_id,omitempty"`
+	AssetURL     *string  `json:"asset_url"`
+	IsSuperseded bool     `json:"is_superseded,omitempty"`
+	// Author is the email of the person whose agent saved a team memory.
+	Author       string           `json:"author,omitempty"`
 	SupersededBy *string          `json:"superseded_by,omitempty"`
 	Graph        *ResultGraphInfo `json:"graph,omitempty"`
 }

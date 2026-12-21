@@ -31,6 +31,9 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	for i := range req.Events {
 		e := &req.Events[i]
 		if !eventOutcomes[e.Outcome] {
