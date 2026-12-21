@@ -351,6 +351,15 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     getClaims: () => c.routes["GET /coordination/active"]({})[1].claims,
     cloud,
     fetchImpl,
+    async endSession(session, claim) {
+      const status = { ...(claim.status || {}), state: "finished", state_since: new Date().toISOString(), ended_how: "terminal closed" };
+      c.routes["POST /coordination/claim"]({ resource: claim.resource, session_id: session, repo_id: claim.repo_id || "",
+        intent: "finished · terminal closed", status, ttl_seconds: 7200 });
+      const claims = c.routes["GET /coordination/active"]({})[1].claims;
+      for (const held of claims.filter((item) => item.session_id === session && !String(item.resource).startsWith("agents/"))) {
+        c.routes["POST /coordination/release"]({ resource: held.resource, session_id: session, status: "completed" });
+      }
+    },
     setConflicts(session, conflicts) {
       persistConflicts(session, conflicts);
       const claims = c.routes["GET /coordination/active"]({})[1].claims;

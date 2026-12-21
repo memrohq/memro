@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
+import { orcaCli, runOrca } from "./workspace.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -89,6 +90,32 @@ const statusOf = (claim) => {
   if (typeof text === "object") return text;
   try { return JSON.parse(text); } catch { return {}; }
 };
+
+/** A terminal is gone only when its own adapter reports not found. Other CLI
+ * errors are ambiguous and must leave the published status untouched. */
+export function probeClosedTerminal(workspace) {
+  if (!workspace?.verified || !workspace.id) return "unknown";
+  try {
+    let raw;
+    if (workspace.kind === "herdr") {
+      raw = execFileSync("herdr", ["--session", "default", "agent", "get", workspace.id], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1000, maxBuffer: 256 * 1024,
+      });
+      return raw ? "alive" : "unknown";
+    }
+    if (workspace.kind === "orca") {
+      raw = runOrca(execFileSync, orcaCli(), workspace, ["terminal", "show", "--terminal", workspace.id, "--json"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1000, maxBuffer: 256 * 1024 });
+      const response = JSON.parse(raw);
+      if (response.ok === false && /not found|no such terminal|unknown terminal/i.test(JSON.stringify(response))) return "gone";
+      return response.result?.terminal?.connected === true ? "alive" : "unknown";
+    }
+  } catch (error) {
+    const detail = `${error?.stderr || ""} ${error?.stdout || ""} ${error?.message || ""}`;
+    return /not found|no such (?:agent|terminal)|unknown (?:agent|terminal)|does not exist/i.test(detail) ? "gone" : "unknown";
+  }
+  return "unknown";
+}
 
 export function statusAgent(claim) {
   const status = statusOf(claim);
@@ -738,6 +765,8 @@ export function startConflictMonitor({
   everyMs = 60_000,
   debounceMs = 250,
   setConflicts,
+  probeTerminal = probeClosedTerminal,
+  endSession = () => {},
   timers = globalThis,
 }) {
   // Sessions whose status changed since the last scan; none means scan every local agent.
@@ -764,6 +793,18 @@ export function startConflictMonitor({
     const ended = endedSessions(claims);
     for (const claim of claims.filter((item) => String(item.resource || "").startsWith("agents/"))) {
       const agent = statusAgent(claim);
+      const status = statusOf(claim);
+      const workspace = status.workspace;
+      if (status.machine === os.hostname() && workspace?.verified === true && ["herdr", "orca"].includes(workspace.kind)
+          && workspace.id && !ended.has(agent.session)) {
+        let result = "unknown";
+        try { result = await probeTerminal(workspace, claim); } catch { /* unknown adapter failures never end a session */ }
+        if (result === "gone") {
+          await endSession(agent.session, claim);
+          ended.add(agent.session);
+          continue;
+        }
+      }
       if (!agent.session || !agent.checkout || ended.has(agent.session) || (only && !only.has(agent.session))) continue;
       const at = agent.checkout.lastIndexOf("@");
       if (at < 0 || agent.checkout.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) continue;

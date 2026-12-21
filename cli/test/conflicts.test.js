@@ -558,6 +558,52 @@ test("the conflict monitor scans only the agent that changed, and everyone on a 
   monitor.stop();
 });
 
+test("verified local adapter terminal-gone sessions end and release their holds", async () => {
+  const claims = [
+    { resource: "agents/codex:gone", session_id: "codex:gone", heartbeat_at: "2026-12-22T00:00:00Z", status: { machine: os.hostname(), state: "idle", workspace: { kind: "orca", id: "term-gone", verified: true } } },
+    { resource: "repo/file.go", session_id: "codex:gone" },
+  ];
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
+  const ended = [];
+  const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts() {}, timers,
+    probeTerminal: async (workspace) => workspace.id === "term-gone" ? "gone" : "alive",
+    endSession: async (session) => { ended.push(session); claims.splice(1, 1); },
+  });
+  await monitor.scanNow(); monitor.stop();
+  assert.deepEqual(ended, ["codex:gone"]);
+  assert.equal(claims.some((claim) => claim.resource === "repo/file.go"), false, "session end releases its file hold");
+});
+
+test("adapter terminal-alive sessions are untouched", async () => {
+  const claim = { resource: "agents/codex:alive", session_id: "codex:alive", status: { machine: os.hostname(), state: "working", workspace: { kind: "herdr", id: "pane-alive", verified: true } } };
+  const ended = [];
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
+  const monitor = startConflictMonitor({ getClaims: () => [claim], setConflicts() {}, timers,
+    probeTerminal: async () => "alive", endSession: async (session) => ended.push(session) });
+  await monitor.scanNow(); monitor.stop();
+  assert.deepEqual(ended, []);
+});
+
+test("adapter sessions from another machine are untouched", async () => {
+  const claim = { resource: "agents/codex:remote", session_id: "codex:remote", status: { machine: "some-other-machine", state: "idle", workspace: { kind: "orca", id: "term-remote", verified: true } } };
+  const probed = []; const ended = [];
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
+  const monitor = startConflictMonitor({ getClaims: () => [claim], setConflicts() {}, timers,
+    probeTerminal: async () => { probed.push(true); return "gone"; }, endSession: async (session) => ended.push(session) });
+  await monitor.scanNow(); monitor.stop();
+  assert.deepEqual(probed, []); assert.deepEqual(ended, []);
+});
+
+test("adapter errors leave sessions untouched", async () => {
+  const claim = { resource: "agents/codex:error", session_id: "codex:error", status: { machine: os.hostname(), state: "idle", workspace: { kind: "orca", id: "term-error", verified: true } } };
+  const ended = [];
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
+  const monitor = startConflictMonitor({ getClaims: () => [claim], setConflicts() {}, timers,
+    probeTerminal: async () => { throw new Error("adapter unavailable"); }, endSession: async (session) => ended.push(session) });
+  await monitor.scanNow(); monitor.stop();
+  assert.deepEqual(ended, []);
+});
+
 test("a repeated scan failure is logged once per 10 minutes, then with how many were skipped", async () => {
   const { debugFailure } = await import("../src/conflicts.js");
   const previous = process.env.MEMRO_HOOKS_DIR;
