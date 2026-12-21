@@ -80,6 +80,23 @@ The order puts stability first. None of this goes ahead of team spaces
 | 3. Unify coordination | The local coordinator moves into memrod; event-driven conflict detection (#180) and `memro land` run there | Fewer hook-spawned processes, one place for claims |
 | 4. Compatibility | More native adapters (Gemini CLI, OpenCode), herdr and tmux UI adapters | Fits existing workflows |
 
+## Phase 1 acceptance criteria (amended 2026-12-22)
+
+Phase 1 is done when each of these holds, under the chaos tests (crash, hang,
+output flood, reboot), and not before:
+
+| Capability | Done when |
+|---|---|
+| Concurrency | The configured agent limit is never exceeded |
+| Resource awareness | A start is admitted only when free RAM and CPU allow it, using each adapter's own estimate (a Claude session and a local-model OpenCode session differ) |
+| Backpressure | Output buffers stay bounded under sustained output; lifecycle events, permission requests, exit status and errors are never dropped; streamed output beyond the bound is truncated with an explicit marker |
+| Process cleanup | Stopping an agent ends its whole process tree, grandchildren included |
+| Logging | Rotation and retention keep disk use bounded |
+
+`memro status` says why a task is waiting ("waiting for memory", "waiting
+for capacity"), with active and queued agents, free memory and CPU load.
+Nothing else (resume, coordinator move, adapters) belongs to Phase 1.
+
 ## Alternatives considered
 
 - **A terminal multiplexer of our own.** Rejected on 2026-12-02; people
