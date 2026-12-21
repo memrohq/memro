@@ -515,3 +515,26 @@ test("a repeated scan failure is logged once per 10 minutes, then with how many 
     else process.env.MEMRO_HOOKS_DIR = previous;
   }
 });
+
+test("a prompt that names files publishes them as the agent's inferred plan; one that doesn't asks for a plan", async () => {
+  const { worktrees } = setup("inferred-plan", { multiFile: false });
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "inferred-home-"));
+  const published = [];
+  const prompt = (text, session) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session, claims: [], scheduleScan() {},
+    async publishPlan(p) { published.push(p); return true; },
+  });
+  try {
+    const named = await prompt("Fix the retry loop in src/service.go and the Dockerfile", "agent-a");
+    assert.deepEqual(published.map((p) => p.paths), [["src/service.go"]]); // paths with a folder or a known extension
+    assert.equal(published[0].session, "agent-a");
+    assert.match(named.hookSpecificOutput.additionalContext, /Memro noted the paths this task names as your plan/);
+    const vague = await prompt("Make checkout faster", "agent-b");
+    assert.equal(published.length, 1, "nothing named, nothing published");
+    assert.match(vague.hookSpecificOutput.additionalContext, /Before editing, declare/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
