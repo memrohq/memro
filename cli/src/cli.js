@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +72,9 @@ Usage
   npx memro-cli land         From a git worktree: rebase this branch on the main
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you; use --base
-                             <branch> for a stacked PR base
+                             <branch> for a stacked PR base, and --test "<cmd>"
+                             (or .memro/land-test) to land only if the tests
+                             pass on the combined result
 
 Options
   --project                  Configure the current project instead of global tools
@@ -130,6 +132,9 @@ export function parseArgs(argv) {
     } else if (a === "--key") {
       opts.key = argv[++i];
       if (!opts.key || opts.key.startsWith("-")) throw new Error("--key requires an API key (memro_sk_...)");
+    } else if (a === "--test") {
+      opts.test = argv[++i];
+      if (!opts.test) throw new Error("--test needs the command that runs your tests, such as \"npm test\"");
     } else if (a === "--base") {
       opts.base = argv[++i];
       if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
@@ -838,6 +843,12 @@ async function rules(opts) {
  * branch meets at merge time (the launch benchmark: 4 of 5 branches
  * conflicted). Holding `land/<repo>` means each agent rebases onto what landed
  * before it and sees those commits when it has to resolve a conflict. */
+/** The test command a repo lands with: the first line of .memro/land-test, read
+ * from the main checkout so a branch can't change its own gate. */
+function landTestCommand(mainDir) {
+  try { return fs.readFileSync(path.join(mainDir, ".memro", "land-test"), "utf8").split(/\r?\n/)[0].trim(); } catch { return ""; }
+}
+
 async function land(opts) {
   const { api, key } = account(opts);
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -896,8 +907,30 @@ async function land(opts) {
     return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
       "run the tests, then run `land` again.");
   }
+  // Git merging cleanly doesn't mean the changes work together (ADR 0047 §6):
+  // run the tests on the rebased branch, which is exactly what main will become.
+  const testCmd = opts.test || landTestCommand(mainDir);
+  if (testCmd) {
+    console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
+    const run = spawnSync(testCmd, { shell: true, stdio: "inherit", timeout: Number(process.env.MEMRO_LAND_TEST_SECONDS ?? 600) * 1000 });
+    if (run.status !== 0) {
+      process.exitCode = 1;
+      await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+      return console.log(`The tests failed on ${branch} combined with ${target}${run.error ? ` (${run.error.code || run.error.message})` : ""}. ` +
+        `Nothing landed. Your branch is rebased: fix it, commit, and run \`land\` again.`);
+    }
+  } else {
+    console.log("No tests ran: pass --test \"<cmd>\" or put the command in .memro/land-test to land only when they pass.");
+  }
   const changedFiles = rangesBetween(mainDir, target, branch);
-  git("-C", mainDir, "merge", "--ff-only", branch);
+  try {
+    git("-C", mainDir, "merge", "--ff-only", branch);
+  } catch {
+    // main moved during the tests (someone committed there directly): what was tested isn't what would land.
+    process.exitCode = 1;
+    await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+    return console.log(`${target} changed while the tests ran. Nothing landed; run \`land\` again to test on the new ${target}.`);
+  }
   if (changedFiles.length) {
     try {
       let active = null;

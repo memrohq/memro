@@ -31,7 +31,7 @@ function setup(name) {
 }
 
 /** Run `land` in a folder against a fake Memro API; returns what it printed and the API calls. */
-async function land(cwd, { granted = true, active = [] } = {}) {
+async function land(cwd, { granted = true, active = [], args = [] } = {}) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     calls.push({ route: new URL(url).pathname, body: JSON.parse(init.body || "{}") });
@@ -46,7 +46,7 @@ async function land(cwd, { granted = true, active = [] } = {}) {
   const was = process.cwd();
   process.chdir(cwd);
   try {
-    await main(["land", "--key", "memro_sk_test", "--local"]);
+    await main(["land", "--key", "memro_sk_test", "--local", ...args]);
   } finally {
     process.chdir(was);
     console.log = log;
@@ -106,4 +106,71 @@ test("landing tells live agents with overlapping changed ranges to rebase and re
   assert.equal(message.body.resource, `inbox/${other}`);
   assert.match(message.body.intent, /Rebase your branch onto main and rerun your tests/);
   assert.match(message.body.intent, /notify-overlap\/f.txt:1-1/);
+});
+
+/** Two worktrees that change different files: Git merges them cleanly. */
+function setupClean(name) {
+  const repo = path.join(TEST_DIR, name);
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(repo, "x.txt"), "x\n");
+  fs.writeFileSync(path.join(repo, "y.txt"), "y\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "base");
+  for (const [b, file] of [["a", "x.txt"], ["b", "y.txt"]]) {
+    const dir = path.join(TEST_DIR, `${name}-${b}`);
+    git(repo, "worktree", "add", "-q", "-b", b, dir);
+    fs.writeFileSync(path.join(dir, file), "changed\n");
+    git(dir, "commit", "-qam", `${b} change`);
+  }
+  return repo;
+}
+
+// Each change passes alone; together they break: the case Git can't see (ADR 0047 §6, #185).
+const bothChangedFails = `node -e "const f=require('fs');process.exit(f.readFileSync('x.txt','utf8')==='changed\\n'&&f.readFileSync('y.txt','utf8')==='changed\\n'?1:0)"`;
+
+test("land runs the tests on the combined result and refuses a clean merge that breaks them", async () => {
+  const repo = setupClean("combined");
+  const first = await land(`${repo}-a`, { args: ["--test", bothChangedFails] });
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.out, /Testing a on top of main/);
+  assert.match(first.out, /Landed a on main/);
+  const second = await land(`${repo}-b`, { args: ["--test", bothChangedFails] });
+  assert.equal(second.code, 1);
+  assert.match(second.out, /The tests failed on b combined with main\. Nothing landed/);
+  assert.equal(git(repo, "log", "-1", "--format=%s"), "a change", "main keeps only a");
+  assert.ok(second.calls.some((c) => c.route === "/coordination/release"), "the lease is released for the next lander");
+  assert.ok(!second.calls.some((c) => c.route === "/coordination/handoff"));
+});
+
+test("the test command comes from the main checkout's .memro/land-test, not the branch's", async () => {
+  const repo = setupClean("gate");
+  fs.mkdirSync(path.join(repo, ".memro"));
+  fs.writeFileSync(path.join(repo, ".memro", "land-test"), "exit 3\n");
+  const branch = `${repo}-a`;
+  fs.mkdirSync(path.join(branch, ".memro"));
+  fs.writeFileSync(path.join(branch, ".memro", "land-test"), "exit 0\n");
+  git(branch, "add", "-A");
+  git(branch, "commit", "-qm", "a weakens its own gate");
+  const r = await land(branch);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /Testing a on top of main: exit 3/);
+  assert.equal(git(repo, "log", "-1", "--format=%s"), "base");
+});
+
+test("without a test command land says so and lands as before", async () => {
+  const repo = setupClean("notests");
+  const r = await land(`${repo}-a`);
+  assert.equal(r.code, 0);
+  assert.match(r.out, /No tests ran/);
+  assert.match(r.out, /Landed a on main/);
+});
+
+test("if main moves while the tests run, nothing lands", async () => {
+  const repo = setupClean("moved");
+  const sneak = `git -C "${repo}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "someone committed to main"`;
+  const r = await land(`${repo}-a`, { args: ["--test", sneak] });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /main changed while the tests ran\. Nothing landed/);
+  assert.equal(git(repo, "log", "-1", "--format=%s"), "someone committed to main");
 });
