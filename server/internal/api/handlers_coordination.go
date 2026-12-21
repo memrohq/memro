@@ -63,6 +63,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		SessionID  string          `json:"session_id"`
 		TTLSeconds int             `json:"ttl_seconds"`
 		Status     json.RawMessage `json:"status"`
+		// Mode (ADR 0047): exclusive (the default: one holder), shared (any
+		// number, but no exclusive holder), or advisory (never blocks; tells).
+		Mode string `json:"mode"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
@@ -72,10 +75,26 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "resource is required")
 		return
 	}
+	if req.Mode == "" {
+		req.Mode = "exclusive"
+	}
+	if req.Mode != "exclusive" && req.Mode != "shared" && req.Mode != "advisory" {
+		httpError(w, http.StatusBadRequest, `mode must be "exclusive", "shared" or "advisory"`)
+		return
+	}
+	if req.Mode != "exclusive" && strings.HasPrefix(req.Resource, "agents/") {
+		httpError(w, http.StatusBadRequest, "agent status claims are always exclusive")
+		return
+	}
 	sessionID := coordinationSession(r, agent, req.SessionID)
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
+	if !strings.HasPrefix(req.Resource, "agents/") {
+		if done := s.claimByMode(w, r, agent, scopeKey, sessionID, req.Resource, req.Mode, req.Intent, ttl); done {
+			return
+		}
+	}
 	result, err := s.store.ClaimLease(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to claim lease: "+err.Error())
@@ -170,7 +189,15 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scopeKey := coordinationScope(agent)
-	if err := s.store.ReleaseLease(r.Context(), scopeKey, agent.ID, coordinationSession(r, agent, req.SessionID), req.LeaseID, req.Resource, req.Status); err != nil {
+	held := false
+	if req.Resource != "" { // a shared or advisory hold (ADR 0047) goes too
+		var err error
+		if held, err = s.store.ReleaseHold(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID)); err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to release: "+err.Error())
+			return
+		}
+	}
+	if err := s.store.ReleaseLease(r.Context(), scopeKey, agent.ID, coordinationSession(r, agent, req.SessionID), req.LeaseID, req.Resource, req.Status); err != nil && !(held && errors.Is(err, store.ErrLeaseNotFound)) {
 		if errors.Is(err, store.ErrLeaseNotFound) {
 			httpError(w, http.StatusNotFound, "Active lease not found or not owned by caller")
 			return
@@ -320,6 +347,9 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"expires_at":  it.ExpiresAt,
 			"from_person": it.FromPerson,
 		}
+		if it.Mode != "" { // a shared or advisory hold (ADR 0047)
+			intentList[i]["mode"] = it.Mode
+		}
 	}
 
 	// Every machine's local coordinator, from its last sync (ADR 0038).
@@ -458,4 +488,56 @@ func (s *Server) coordWriteAllowed(w http.ResponseWriter, a Agent) bool {
 	}
 	httpError(w, http.StatusForbidden, "Your role in this team can see the agents board but not claim files or send messages")
 	return false
+}
+
+// claimByMode applies claim modes (ADR 0047) before the exclusive lease. It
+// answers the request itself (true) for a shared or advisory hold, or when
+// another mode's holder refuses an exclusive claim; otherwise (false) the
+// exclusive claim goes on to the lease as before.
+// shortcut: the holder check and the claim aren't one transaction, so two
+// claims in the same few milliseconds could both pass; take the lease's
+// advisory lock here if that shows up.
+func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent, scopeKey, sessionID, resource, mode, intent string, ttl time.Duration) bool {
+	read := s.store.ResourceHolders
+	if mode == "exclusive" { // the lease itself is checked by ClaimLease
+		read = s.store.SharedHolds
+	}
+	holders, err := read(r.Context(), scopeKey, resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to read holders: "+err.Error())
+		return true
+	}
+	var others []store.Holder
+	for _, h := range holders {
+		if !(h.AgentID == agent.ID && h.Session == sessionID) {
+			others = append(others, h)
+		}
+	}
+	blocking := func(h store.Holder) bool {
+		switch mode {
+		case "exclusive":
+			return h.Mode == "shared"
+		case "shared":
+			return h.Mode == "exclusive"
+		}
+		return false // advisory never waits
+	}
+	for _, h := range others {
+		if blocking(h) {
+			writeJSON(w, http.StatusOK, map[string]any{"granted": false, "mode": mode,
+				"holder_session": h.Session, "holder_mode": h.Mode, "intent": h.Intent, "holders": others})
+			return true
+		}
+	}
+	if mode == "exclusive" {
+		return false
+	}
+	if err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl); err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to hold: "+err.Error())
+		return true
+	}
+	s.audit(r, agent, "coordination.claim."+mode, &resource)
+	s.changed(scopeKey)
+	writeJSON(w, http.StatusOK, map[string]any{"granted": true, "mode": mode, "resource": resource, "holders": others})
+	return true
 }

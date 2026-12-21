@@ -304,16 +304,22 @@ def _all_tools() -> list[Tool]:
         Tool(
             name="claim_task",
             description=(
-                "Claim a file or task with intent to work on it. Claims are shared with "
-                "agents in the same account/space and expire after the TTL."
+                "Claim a file, task or shared resource with intent to work on it. Claims are shared with "
+                "agents in the same account/space and expire after the TTL. For resources other agents "
+                "also use, such as port/3000@<machine>, db/local@<machine>, migration/0054 or deploy/staging, "
+                "use mode exclusive before a risky step (running migrations, deploying), shared when "
+                "several agents can use it at once, and advisory just to let others know."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "holder_session": HOLDER_SESSION_PROP,
-                    "resource": {"type": "string", "description": "File path or module"},
+                    "resource": {"type": "string", "description": "File path, module or resource name"},
                     "intent": {"type": "string", "description": "What you plan to do"},
                     "ttl": {"type": "integer", "description": "Lease duration in seconds (default 900, max 7200)"},
+                    "mode": {"type": "string", "enum": ["exclusive", "shared", "advisory"],
+                             "description": "exclusive (default): one holder; shared: many, but no exclusive holder; "
+                                            "advisory: never blocks, tells you who else holds it"},
                 },
                 "required": ["resource", "intent"],
             },
@@ -677,7 +683,8 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                 ttl = int(ttl)
             except (ValueError, TypeError):
                 ttl = None
-        res = agent.claim(resource=resource, intent=intent, session_id=session_id, ttl_seconds=ttl)
+        mode = args.get("mode") if args.get("mode") in ("exclusive", "shared", "advisory") else None
+        res = agent.claim(resource=resource, intent=intent, session_id=session_id, ttl_seconds=ttl, mode=mode)
         if not res.get("granted"):
             # Tools on one account share an agent id; the session names the tool.
             session = res.get("holder_session")
@@ -692,7 +699,10 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                 msg += f" Intent: {res.get('intent')}."
             msg += " Don't edit it; tell the user, or wait for it to be released."
             return CallToolResult(isError=True, content=[TextContent(type="text", text=msg)])
-        msg = f"Resource '{resource}' claimed."
+        msg = f"Resource '{resource}' claimed" + (f" ({mode})." if mode and mode != "exclusive" else ".")
+        others = [h for h in (res.get("holders") or []) if isinstance(h, dict)]
+        if others:
+            msg += " Also holding it: " + ", ".join(f"{h.get('session')} ({h.get('mode')})" for h in others) + "."
         if res.get("handoff_summary"):
             msg += f" Handoff summary from previous agent: {res.get('handoff_summary')}"
         return _text(msg)
