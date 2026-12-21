@@ -848,8 +848,13 @@ export async function rulesFor(cfg, repo) {
   return mems.filter((m) => m.content.startsWith(rulePrefix(repo))).map((m) => ({ id: m.id, text: m.content.slice(rulePrefix(repo).length) }));
 }
 
-/** Whether `text` names `word` on its own, not inside a longer name ("hook.js", not "hook.json"). */
+/** Whether a repo name appears on its own in prose. */
 const names = (text, word) => new RegExp(`(^|[^\\w.-])${escapeRe(word)}($|[^\\w-])`, "i").test(text);
+
+/** Match a complete path (or bare filename), allowing a leading ./ and sentence punctuation. */
+const namesPath = (file) => new RegExp(
+  `(?:^|[^\\w./\\\\-])(?:\\./)?${escapeRe(file)}(?![\\w/\\\\-]|\\.[\\w.-])`, "i",
+);
 
 /** What Memro holds about a file, shown the first time a session edits it, dated. */
 async function memoriesAbout(cfg, resource, project = "") {
@@ -860,7 +865,9 @@ async function memoriesAbout(cfg, resource, project = "") {
   // The project keeps other projects' memories out (ADR 0044); the name check
   // keeps the ones about other files of this repo out.
   const [repo, ...rest] = resource.split("/");
-  const about = (text) => names(text, rest.join("/")) || (names(text, path.posix.basename(resource)) && names(text, repo));
+  const exact = [namesPath(resource), namesPath(rest.join("/"))];
+  const basename = namesPath(path.posix.basename(resource));
+  const about = (text) => exact.some((re) => re.test(text)) || (basename.test(text) && names(text, repo));
   // Below 0.3 a hit is noise even when it names the file; rules are shown at every prompt already.
   return results.filter((m) => (m.similarity ?? 0) >= 0.3 && !m.content.startsWith("Rule for ") && about(m.content))
     .slice(0, 3).map((m) => `${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
