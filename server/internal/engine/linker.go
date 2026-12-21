@@ -97,20 +97,25 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	// fridays", which has no entity tags). Only memories this one can be
 	// compared with: the same project's and global ones, never another
 	// project's (ADR 0044), so one project's decision can't supersede another's.
+	// In a team (ADR 0045), a team save is also compared with teammates' shared
+	// memories in the same project ($8), so a teammate's newer decision
+	// supersedes an older one; never their global or profile memories.
+	const whose = `((agent_id = $1 AND tenant_id = $2)
+			   OR ($8::uuid IS NOT NULL AND $7::text IS NOT NULL AND team_id = $8 AND project_id = $7 AND memory_type <> 'profile'))`
 	rows, err := e.pool.Query(ctx, `
 		SELECT id, content, created_at, document_date, event_date, entity_tags FROM (
 			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
-			 WHERE agent_id = $1 AND tenant_id = $2 AND id != $3 AND cardinality($4::text[]) > 0 AND entity_tags && $4
+			 WHERE `+whose+` AND id != $3 AND cardinality($4::text[]) > 0 AND entity_tags && $4
 			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			 ORDER BY created_at DESC LIMIT $5)
 			UNION
 			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
-			 WHERE agent_id = $1 AND tenant_id = $2 AND id != $3 AND $6 != ''
+			 WHERE `+whose+` AND id != $3 AND $6 != ''
 			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			   AND to_tsvector('english', content) @@ to_tsquery('english', $6)
 			 ORDER BY created_at DESC LIMIT $5)) c
 		ORDER BY created_at DESC
-		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID)
+		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID)
 	if err != nil {
 		return err
 	}
