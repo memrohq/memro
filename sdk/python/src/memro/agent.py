@@ -369,6 +369,7 @@ class Agent:
         intent: str = "",
         session_id: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
+        mode: Optional[str] = None,
     ) -> "ClaimContext":
         """Claim a resource for multi-agent coordination.
         Can be used as a context manager:
@@ -379,7 +380,8 @@ class Agent:
             if res["granted"]: ...
         """
         raw = self.client.coordination_claim(
-            self.agent_id, self._private_key, resource, intent=intent, session_id=session_id, ttl_seconds=ttl_seconds
+            self.agent_id, self._private_key, resource, intent=intent, session_id=session_id, ttl_seconds=ttl_seconds,
+            mode=mode,
         )
         return ClaimContext(self, resource, raw, ttl_seconds)
 

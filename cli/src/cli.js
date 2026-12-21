@@ -44,6 +44,14 @@ Usage
   npx memro-cli release <file>
                              Free a file an agent left held (a closed or crashed
                              window), by its name in \`agents\`, e.g. memro/README.md
+  npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]
+                             Hold a shared resource your agents and teammates use,
+                             such as port/3000@laptop, migration/0054 or
+                             deploy/staging: exclusive (default) waits for nobody
+                             else to hold it; shared allows many but no exclusive
+                             holder; advisory only lets others know
+  npx memro-cli unclaim <resource>
+                             Let go of a resource you claimed
   npx memro-cli send <agent> <message>
                              Message an agent (a name from \`agents\`); Claude Code
                              reads it at its next prompt or when it stops
@@ -153,7 +161,11 @@ export function parseArgs(argv) {
       opts.command = "help";
     } else if (!opts.command) {
       opts.command = a;
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh"].includes(opts.command)) {
+    } else if ((a === "--shared" || a === "--advisory" || a === "--exclusive") && opts.command === "claim") {
+      opts.mode = a.slice(2);
+    } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
+      opts[a.slice(2)] = argv[++i];
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -722,6 +734,42 @@ async function release(opts) {
   }
 }
 
+/** Who a CLI claim is held as: --from, $MEMRO_SESSION, or this person on this machine. */
+const cliSession = (opts) => opts.from || process.env.MEMRO_SESSION || `cli:${os.userInfo().username}@${os.hostname()}`;
+
+// Resources other than files (ADR 0047): agents claim through the MCP tool,
+// whose session the hooks fill in; people and scripts use this.
+async function claimResource(opts) {
+  const [resource] = opts.args;
+  if (!resource) throw new Error('Usage: npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]');
+  const minutes = Number(opts.minutes ?? 15);
+  if (!(minutes > 0 && minutes <= 120)) throw new Error("--minutes must be between 1 and 120");
+  const { api, key } = account(opts);
+  const mode = opts.mode || "exclusive";
+  const res = await request(api, "/coordination/claim", { method: "POST", key, json: {
+    resource, mode, session_id: cliSession(opts), intent: opts.reason || "", ttl_seconds: Math.round(minutes * 60),
+  } });
+  if (!res.ok) throw new Error(`Couldn't claim: ${res.data?.message || res.status}`);
+  const others = (res.data.holders || []).map((h) => `${h.session} (${h.mode})`).join(", ");
+  if (!res.data.granted) {
+    process.exitCode = 2;
+    const holder = res.data.holder_session || "another agent";
+    return console.log(`${resource} is held by ${holder}${res.data.holder_mode ? ` (${res.data.holder_mode})` : ""}` +
+      `${res.data.intent ? `: ${untagged(res.data.intent)}` : ""}. Try again when it's free.`);
+  }
+  console.log(`Claimed ${resource} (${mode}) for ${minutes} minutes.${others ? ` Also holding it: ${others}.` : ""}`);
+}
+
+async function unclaimResource(opts) {
+  const [resource] = opts.args;
+  if (!resource) throw new Error("Usage: npx memro-cli unclaim <resource>");
+  const { api, key } = account(opts);
+  const res = await request(api, "/coordination/release", { method: "POST", key, json: { resource, session_id: cliSession(opts) } });
+  if (res.status === 404) return console.log(`You don't hold ${resource}.`);
+  if (!res.ok) throw new Error(`Couldn't release: ${res.data?.message || res.status}`);
+  console.log(`Released ${resource}.`);
+}
+
 async function send(opts) {
   const [to, ...words] = opts.args;
   const message = words.join(" ").trim();
@@ -1213,6 +1261,8 @@ export async function main(argv) {
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
+    case "claim": return claimResource(opts);
+    case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);
     case "land": return land(opts);
     case "local": return local(opts);

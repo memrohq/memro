@@ -454,12 +454,15 @@ class MemroClient:
         intent: str = "",
         session_id: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
+        mode: Optional[str] = None,
     ) -> dict:
         body: Dict[str, Any] = {"resource": resource, "intent": intent}
         if session_id:
             body["session_id"] = session_id
         if ttl_seconds:
             body["ttl_seconds"] = ttl_seconds
+        if mode:  # exclusive (default), shared or advisory (ADR 0047)
+            body["mode"] = mode
         return self._json("POST", "/coordination/claim", json_body=body, agent_id=agent_id, private_key=private_key)
 
     def coordination_heartbeat(

@@ -49,7 +49,7 @@ class FakeScopedAgent:
         self.calls.append(limit)
         return [m for m in self.memories if type is None or m.memory_type == type][:limit]
 
-    def claim(self, resource: str, intent: str = "", session_id: str = "default", ttl_seconds: int = None):
+    def claim(self, resource: str, intent: str = "", session_id: str = "default", ttl_seconds: int = None, mode: str = None):
         res = resource.strip()
         self.scope.reap_expired(res)
         ttl = ttl_seconds or 900

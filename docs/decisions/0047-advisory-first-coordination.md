@@ -1,5 +1,5 @@
 # 0047. Advisory-first coordination with risk-based enforcement
-Date: 2026-12-22 · Status: Proposed · Builds on 0019, 0038, 0040, 0045
+Date: 2026-12-22 · Status: Accepted, step 1 built · Builds on 0019, 0038, 0040, 0045
 
 ## Context
 
@@ -66,6 +66,42 @@ risk, and the final safety gate is landing, not editing.
 7. **Where state lives.** The cross-machine authority is Memro Cloud: claims,
    intents and presence, in a team's scope (ADR 0045). memrod handles local
    events and execution (ADR 0046).
+
+## Amended 2026-12-22 (from review, with step 1 built)
+
+- **Claim compatibility, exactly** (built: server, `memro claim`, MCP
+  `claim_task` `mode`):
+
+  | Existing \ new | advisory | shared | exclusive |
+  |---|---|---|---|
+  | advisory | allow | allow | allow (told) |
+  | shared | allow | allow | refuse |
+  | exclusive | allow (told) | refuse | refuse |
+
+  An advisory hold never stops anything. Exclusive is still a lease (the
+  default, so existing claims behave as before); shared and advisory holds
+  are intents tagged with their mode (migration 0055). Holds match the exact
+  name; machine-local resources carry the machine (`port/3000@laptop`).
+  Cloud is authoritative across machines: a disconnected machine never
+  decides an exclusive resource is free.
+- **Intent, claim and conflict are separate records.** An intent says what an
+  agent plans; a claim says what it uses; a conflict is computed from both and
+  from actual changes, even when nothing was claimed.
+- **Intents are inferred automatically** from the task the hooks already see
+  (and the files the agent mentions), marked `inferred`, and updated as the
+  task evolves; `memro plan` stays for people and scripts.
+- **Two dimensions, not one score:** how likely interference is, and how bad
+  it would be. A likely code conflict warns; only critical impact on a shared
+  resource (a migration on a shared database, a deploy) requires an exclusive
+  claim. Calibrated against real events before any machine-learned scoring.
+- **Actual changes from Git diffs** (base commit, branch, added, deleted,
+  renamed, modified), debounced, published as metadata only; memrod takes
+  this over from the hooks (ADR 0046).
+- **Landing is an integration transaction:** a short land lease (not a file
+  claim), test the candidate, then move `main` only if it is still the
+  commit that was tested (built in #191 with `merge --ff-only`; an
+  expected-old-value `update-ref` and an automatic retry are next), with
+  tests isolated from shared services where possible.
 
 ## Order
 
