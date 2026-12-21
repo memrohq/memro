@@ -38,8 +38,9 @@ export function pathsOverlap(a, b) {
   return Boolean(left && right && (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
 }
 
-export function encodePlan({ paths, branch, checkout }) {
-  return TAG + JSON.stringify({ paths: normalizePlanPaths(paths), branch: branch || "", checkout: checkout || "" });
+export function encodePlan({ paths, branch, checkout, inferred = false }) {
+  // inferred: Memro read the paths from the task, the agent didn't declare them (ADR 0047).
+  return TAG + JSON.stringify({ paths: normalizePlanPaths(paths), branch: branch || "", checkout: checkout || "", ...(inferred ? { inferred: true } : {}) });
 }
 
 export function decodePlan(intent = "") {
@@ -67,15 +68,21 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
     const plan = decodePlan(reasonOf(claim));
     if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
     if (!plan && repoID && claim.repo_id && claim.repo_id !== repoID) continue;
+    // An agent's status carries what it has actually changed (repo/path names):
+    // planned files are compared with real changes too, not only with plans.
+    const changed = resource.startsWith("agents/") && Array.isArray(claim.status?.changed_files)
+      ? claim.status.changed_files.map((f) => String(f?.path || "")).filter((p) => repo && p.startsWith(`${repo}/`)).map((p) => p.slice(repo.length + 1))
+      : [];
     const candidates = plan
       ? plan.paths
-      : (repo && resource.startsWith(`${repo}/`) ? [resource.slice(repo.length + 1)] : []);
+      : changed.length ? changed
+        : (repo && resource.startsWith(`${repo}/`) ? [resource.slice(repo.length + 1)] : []);
     const overlaps = mine.filter((a) => candidates.some((b) => pathsOverlap(a, b))).map((a) => {
       const b = candidates.find((x) => pathsOverlap(a, x));
       return { planned: a, with_path: b };
     });
     if (overlaps.length) {
-      const row = found.get(other) || { session: other, branch: plan?.branch || "", plan: Boolean(plan), overlaps: [] };
+      const row = found.get(other) || { session: other, branch: plan?.branch || claim.status?.branch || "", plan: Boolean(plan), changed: changed.length > 0, overlaps: [] };
       row.overlaps.push(...overlaps);
       found.set(other, row);
     }
@@ -83,12 +90,16 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
   return [...found.values()].map((row) => ({ ...row, overlaps: [...new Map(row.overlaps.map((x) => [`${x.planned}\0${x.with_path}`, x])).values()] }));
 }
 
-export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "" }) {
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
-  const notes = ["Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
+  const notes = [inferred
+    // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
+    ? `Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`
+    : "Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
-    notes.push(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
+    const what = row.changed ? "already changing" : "planning";
+    notes.push(`Memro: ${row.session}${row.branch ? ` on ${row.branch}` : ""} is ${what} overlapping files: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
   }
   return notes.join("\n");
 }
