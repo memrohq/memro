@@ -534,6 +534,14 @@ function findStatusClaim(claims, session) {
   return claims.find((c) => c.session_id === session && String(c.resource || "").startsWith("agents/"));
 }
 
+/** Both agents' changed files are known (non-empty, not cut at MAX_FILES) and share no path, so merge-tree can't conflict.
+ * shortcut: a rename on one side and an edit of the old path on the other is missed; compare old paths if that shows up. */
+export function changedPathsDisjoint(a = [], b = []) {
+  if (!a.length || !b.length || a.length >= MAX_FILES || b.length >= MAX_FILES) return false;
+  const paths = new Set(a.map((file) => file.path));
+  return !b.some((file) => paths.has(file.path));
+}
+
 function fileRangesForAgent(agent) {
   // Cross-machine ranges are published in status v1. Re-running the status
   // helper here can spawn many Git processes outside the scan's time budget.
@@ -597,7 +605,8 @@ export async function detectConflicts({
     let files;
     try {
       const otherRoot = localCheckout(other, root, deadline);
-      if (otherRoot) {
+      if (otherRoot && changedPathsDisjoint(own.changed_files, other.changed_files)) files = [];
+      else if (otherRoot) {
         const ownRoot = localCheckout(own, root, deadline);
         files = await predictPair({ cwd: root, first: own, second: other, repo, deadline, root, firstRoot: ownRoot, secondRoot: otherRoot }) || [];
       } else files = rangeOverlaps(own.changed_files, other.changed_files);
@@ -709,7 +718,10 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
     running = true;
     const input = latest;
     latest = null;
-    try { await scan(input); } finally { running = false; }
+    try { await scan(input); } finally {
+      running = false;
+      if (latest) void run(); // a change that arrived mid-scan shouldn't wait for the next interval
+    }
   };
   const changed = (input) => {
     lastInput = input;
@@ -735,11 +747,14 @@ export function startConflictMonitor({
   getClaims,
   cloud = null,
   fetchImpl = fetch,
-  everyMs = 5000,
+  everyMs = 60_000,
   debounceMs = 250,
   setConflicts,
   timers = globalThis,
 }) {
+  // Sessions whose status changed since the last scan; none means scan every local agent.
+  let changedSessions = new Set();
+  let scanAll = true;
   const notify = async ({ other, resource = PAIR_RESOURCE, message, branch = "" }) => {
     if (!cloud?.api || !cloud?.apiKey) return false;
     const response = await fetchImpl(`${cloud.api}/coordination/conflict-notice`, {
@@ -769,14 +784,18 @@ export function startConflictMonitor({
   let currentSession = "";
   const scan = async () => {
     let claims = [];
+    const only = scanAll || !changedSessions.size ? null : changedSessions;
+    changedSessions = new Set();
+    scanAll = false;
     try { claims = await getClaims() || []; } catch { return; }
     const ended = endedSessions(claims);
     for (const claim of claims.filter((item) => String(item.resource || "").startsWith("agents/"))) {
       const agent = statusAgent(claim);
-      if (!agent.session || !agent.checkout || ended.has(agent.session)) continue;
+      if (!agent.session || !agent.checkout || ended.has(agent.session) || (only && !only.has(agent.session))) continue;
       const at = agent.checkout.lastIndexOf("@");
       if (at < 0 || agent.checkout.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) continue;
-      const cwd = gitTop(agent.checkout.slice(0, at));
+      // The checkout tag already names the worktree's top folder, so no Git call is needed to find it.
+      const cwd = fs.existsSync(agent.checkout.slice(0, at)) ? agent.checkout.slice(0, at) : "";
       if (!cwd) continue;
       currentSession = agent.session;
       await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify, notifySelf });
@@ -784,7 +803,15 @@ export function startConflictMonitor({
   };
   const scheduler = createConflictScheduler(scan, { debounceMs, everyMs, timers });
   scheduler.changed({});
-  return scheduler;
+  return {
+    ...scheduler,
+    /** `session` limits the next scan to that agent; without one, every local agent is scanned. */
+    changed({ session = "" } = {}) {
+      if (session) changedSessions.add(session);
+      else scanAll = true;
+      scheduler.changed({});
+    },
+  };
 }
 
 export const conflictNoticeResource = PAIR_RESOURCE;
@@ -958,7 +985,7 @@ export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code
   if (local.enabled && local.port && local.token) {
     fetch(`http://127.0.0.1:${local.port}${LOCAL_CHANGED}`, {
       method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: input.cwd }), signal: AbortSignal.timeout(300),
+      body: JSON.stringify({ cwd: input.cwd, session_id: session }), signal: AbortSignal.timeout(300),
     }).catch(() => {});
     return ctx;
   }
