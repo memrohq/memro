@@ -81,7 +81,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if devLog {
 		// Staging only (prod forces DEV_LOG_OTP off): lets smoke tests sign in.
 		slog.Warn("DEV_LOG_OTP: sign-in code", "email", email, "code", code)
-		if !s.email.Configured() {
+		// A .test address (RFC 2606) can't receive mail: the smoke tests read the code
+		// from the log, and sending would only bounce and hurt the domain's reputation.
+		if !s.email.Configured() || strings.HasSuffix(email, ".test") {
 			writeJSON(w, http.StatusOK, authMessage{true, "OTP sent to email"})
 			return
 		}
