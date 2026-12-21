@@ -1,6 +1,6 @@
 # Build stage
 # The built files are the same on every platform, so build them natively (no emulated npm install for arm64).
-FROM --platform=$BUILDPLATFORM node:20-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS builder
 
 WORKDIR /app
 
