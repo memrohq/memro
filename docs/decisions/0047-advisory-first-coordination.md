@@ -80,7 +80,7 @@ risk, and the final safety gate is landing, not editing.
 
   An advisory hold never stops anything. Exclusive is still a lease (the
   default, so existing claims behave as before); shared and advisory holds
-  are intents tagged with their mode (migration 0055). Holds match the exact
+  are intents tagged with their mode (migration 0053). Holds match the exact
   name; machine-local resources carry the machine (`port/3000@laptop`).
   Cloud is authoritative across machines: a disconnected machine never
   decides an exclusive resource is free.

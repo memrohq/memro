@@ -12,6 +12,12 @@ var retired = map[string]string{
 	"0049": "0049_coordination_conflict_notices.sql",
 	"0050": "0050_coordination_repo_identity.sql",
 	"0051": "0051_coordination_machine_syncs.sql",
+	// 0053-0056 were squashed into one 0053 before reaching production; staging
+	// had applied them all. 0053 now names the squashed file.
+	"0053": "0053_projects_teams_claim_modes.sql",
+	"0054": "0054_team_spaces.sql",
+	"0055": "0055_claim_modes.sql",
+	"0056": "0056_device_code_team.sql",
 }
 
 func TestMigrationNumbersAreUniqueAndNotReused(t *testing.T) {
