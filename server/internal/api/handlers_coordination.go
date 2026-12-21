@@ -42,6 +42,9 @@ func coordinationSession(r *http.Request, agent Agent, fromBody string) string {
 // dedicated tenant share one scope, except a tenant's end users (ADR 0025),
 // who must never see each other's claims and get one each.
 func coordinationScope(a Agent) string {
+	if a.teamCan(permCoordView) { // every member's agents see each other (ADR 0045 §6)
+		return "team:" + a.Team.ID.String()
+	}
 	if a.EndUser != "" {
 		return store.CoordinationScopeKey(uuid.Nil, nil, a.ID)
 	}
@@ -51,6 +54,9 @@ func coordinationScope(a Agent) string {
 // POST /coordination/claim
 func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource   string          `json:"resource"`
 		Intent     string          `json:"intent"`
@@ -106,6 +112,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 // POST /coordination/heartbeat
 func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource   string     `json:"resource"`
 		LeaseID    *uuid.UUID `json:"lease_id"`
@@ -142,6 +151,9 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 // POST /coordination/release
 func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource  string     `json:"resource"`
 		LeaseID   *uuid.UUID `json:"lease_id"`
@@ -177,6 +189,9 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 // POST /coordination/handoff
 func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource    string     `json:"resource"`
 		LeaseID     *uuid.UUID `json:"lease_id"`
@@ -367,6 +382,9 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 // POST /coordination/intent
 func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource   string `json:"resource"`
 		Intent     string `json:"intent"`
@@ -398,6 +416,9 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 // unordered agent pair and resource per hour and records it as a board event.
 func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	var req struct {
 		Resource     string `json:"resource"`
 		OtherSession string `json:"other_session"`
@@ -427,4 +448,14 @@ func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Reque
 		s.changed(coordinationScope(agent))
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"notified": notified})
+}
+
+// coordWriteAllowed refuses claims, messages and syncs from a team member whose
+// role may only watch (a viewer); outside a team nothing changes.
+func (s *Server) coordWriteAllowed(w http.ResponseWriter, a Agent) bool {
+	if a.Team == nil || a.teamCan(permCoordClaim) {
+		return true
+	}
+	httpError(w, http.StatusForbidden, "Your role in this team can see the agents board but not claim files or send messages")
+	return false
 }

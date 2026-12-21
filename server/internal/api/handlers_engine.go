@@ -128,8 +128,12 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var team *domain.TeamScope
+	if a.teamCan(permMemoryRead) && agentID == a.ID {
+		team = a.Team
+	}
 	resp, err := s.engine.Search(r.Context(), domain.SearchQuery{
-		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50), ProjectID: project,
+		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50), ProjectID: project, Team: team,
 		MemoryType: q.Get("memory_type"), Mode: mode, PerSession: maxPerSession, MMRDiversity: s.cfg.SearchMMREnabled,
 		ContextMode: contextMode, MinSimilarity: minSimilarity, QueryDecomposition: s.cfg.SearchDecompose,
 		Order: order, ResolveContradictions: resolveConflicts, IncludeLedger: includeLedger,

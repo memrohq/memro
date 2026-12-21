@@ -195,9 +195,24 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name   string     `json:"name"`
+		TeamID *uuid.UUID `json:"team_id"` // a key for a team the signed-in person belongs to (ADR 0045)
 	}
 	_ = decodeJSON(body(r), &req)
+	if req.TeamID != nil {
+		role := ""
+		if a.UserID != nil {
+			var err error
+			if role, err = s.store.TenantRole(r.Context(), *req.TeamID, *a.UserID); err != nil {
+				httpError(w, http.StatusInternalServerError, "Database error")
+				return
+			}
+		}
+		if role == "" {
+			httpError(w, http.StatusForbidden, "You are not a member of that team")
+			return
+		}
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "API key"
@@ -216,6 +231,13 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
 		slog.Error("create api key", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to create key")
 		return
+	}
+	if req.TeamID != nil {
+		if err := s.store.SetAPIKeyTeam(r.Context(), id, *req.TeamID); err != nil {
+			slog.Error("set api key team", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to create key")
+			return
+		}
 	}
 	kid := id.String()
 	s.audit(r, a, "api_key.create", &kid)

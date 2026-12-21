@@ -233,6 +233,8 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /tenant/{id}/end-users/{agent_id}/{what}", s.viewEndUser)
 	protected("GET /orgs", s.listOrgs)
 	protected("GET /tenant/{id}/members", s.listMembers)
+	protected("GET /tenant/{id}/sharing", s.getTeamSharing)
+	protected("PUT /tenant/{id}/sharing", s.setTeamSharing)
 	protected("PATCH /tenant/{id}/members/{user_id}", s.changeMember)
 	protected("DELETE /tenant/{id}/members/{user_id}", s.changeMember)
 	protected("POST /tenant/{id}/invites", s.inviteMember)
@@ -335,6 +337,10 @@ type Agent struct {
 	EndUser string
 	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
 	RunClaims *workspaceRunClaims
+	// Team is set when a team key's person is still a member (ADR 0045), with
+	// their role there; the key acts as personal otherwise.
+	Team     *domain.TeamScope
+	TeamRole string
 }
 
 type ctxKey int
@@ -461,19 +467,35 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		type apiKeyOwner struct {
 			id              *domain.AgentIdentity
 			keyID, tenantID uuid.UUID
+			team            *domain.TeamScope
+			teamRole        string
 		}
 		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
 		var id *domain.AgentIdentity
 		var keyID, tenantID uuid.UUID
+		var team *domain.TeamScope
+		var teamRole string
 		if v, ok := s.auth.get("k:" + hash); ok {
 			o := v.(apiKeyOwner)
-			id, keyID, tenantID = o.id, o.keyID, o.tenantID
+			id, keyID, tenantID, team, teamRole = o.id, o.keyID, o.tenantID, o.team, o.teamRole
 		} else {
-			if id, keyID, tenantID, err = s.store.AgentForAPIKey(ctx, hash); err != nil {
+			var teamID *uuid.UUID
+			if id, keyID, tenantID, teamID, err = s.store.AgentForAPIKey(ctx, hash); err != nil {
 				return Agent{}, nil, http.StatusInternalServerError, "Database error"
 			}
+			// Membership is checked whenever this entry is refilled (authCacheTTL),
+			// so a removed person's agents lose the team within that time.
+			if teamID != nil && id != nil && id.UserID != nil {
+				role, scope, err := s.store.TeamAccess(ctx, *teamID, *id.UserID)
+				if err != nil {
+					return Agent{}, nil, http.StatusInternalServerError, "Database error"
+				}
+				if role != "" {
+					team, teamRole = &scope, role
+				}
+			}
 			if keyID != uuid.Nil {
-				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID})
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole})
 			}
 		}
 		if keyID == uuid.Nil {
@@ -496,7 +518,11 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusNotFound, "End user not found"
 			}
 		}
-		return Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext}, raw, 0, ""
+		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext}
+		if ext == "" { // an end user (ADR 0025) never joins a team
+			a.Team, a.TeamRole = team, teamRole
+		}
+		return a, raw, 0, ""
 	}
 
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {

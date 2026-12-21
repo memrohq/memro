@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/memrohq/memro/server/internal/domain"
 )
 
 // --- Usage per end user (ADR 0026) ------------------------------------------------
@@ -64,10 +66,11 @@ const (
 	RoleAdmin   = "admin"
 	RoleBilling = "billing"
 	RoleViewer  = "viewer"
+	RoleMember  = "member" // a developer whose agents use the team (ADR 0045)
 )
 
 // Roles lists the valid tenant roles.
-var Roles = []string{RoleOwner, RoleAdmin, RoleBilling, RoleViewer}
+var Roles = []string{RoleOwner, RoleAdmin, RoleMember, RoleBilling, RoleViewer}
 
 // ErrLastOwner means the change would leave the tenant without an owner.
 var ErrLastOwner = errors.New("a tenant must keep at least one owner")
@@ -257,4 +260,35 @@ func (s *Store) EndUserOf(ctx context.Context, tenantID uuid.UUID, agentID strin
 		return "", nil
 	}
 	return ext, err
+}
+
+// TeamAccess is a person's role in a team and what the team shares (ADR 0045).
+// The role is "" when they aren't a member: their key then acts as personal.
+func (s *Store) TeamAccess(ctx context.Context, teamID, userID uuid.UUID) (string, domain.TeamScope, error) {
+	scope := domain.TeamScope{ID: teamID, Mode: "projects"}
+	var role string
+	err := s.Pool.QueryRow(ctx, `SELECT m.role, COALESCE(p.mode, 'projects'), COALESCE(p.all_projects, false),
+			COALESCE(p.projects, '{}'), COALESCE(p.topics, '{}')
+		FROM tenant_members m LEFT JOIN team_sharing p ON p.tenant_id = m.tenant_id
+		WHERE m.tenant_id = $1 AND m.user_id = $2`, teamID, userID).
+		Scan(&role, &scope.Mode, &scope.AllProjects, &scope.Projects, &scope.Topics)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", scope, nil
+	}
+	return role, scope, err
+}
+
+// SetTeamSharing replaces what a team shares.
+func (s *Store) SetTeamSharing(ctx context.Context, teamID uuid.UUID, sc domain.TeamScope) error {
+	if sc.Projects == nil {
+		sc.Projects = []string{}
+	}
+	if sc.Topics == nil {
+		sc.Topics = []string{}
+	}
+	_, err := s.Pool.Exec(ctx, `INSERT INTO team_sharing (tenant_id, mode, all_projects, projects, topics, updated_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (tenant_id) DO UPDATE SET mode = $2, all_projects = $3, projects = $4, topics = $5, updated_at = NOW()`,
+		teamID, sc.Mode, sc.AllProjects, sc.Projects, sc.Topics)
+	return err
 }

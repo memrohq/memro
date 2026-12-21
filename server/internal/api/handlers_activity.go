@@ -58,6 +58,9 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 		return
 	}
 	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
 	for i := range req.Activity {
 		a := &req.Activity[i]
 		if a.Kind != "prompt" && a.Kind != "step" && a.Kind != "message" {

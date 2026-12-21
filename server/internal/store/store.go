@@ -277,32 +277,38 @@ func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentI
 	return err
 }
 
+// SetAPIKeyTeam makes a key act in a team (ADR 0045).
+func (s *Store) SetAPIKeyTeam(ctx context.Context, keyID, teamID uuid.UUID) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE api_keys SET team_id = $2 WHERE id = $1`, keyID, teamID)
+	return err
+}
+
 // AgentForAPIKey looks up an active key and records use (at most once a
 // minute, to avoid a write per request). keyID is uuid.Nil when there is no
 // such key. A tenant-wide key (ADR 0025) has no identity: it returns nil and
 // the key's tenant.
-func (s *Store) AgentForAPIKey(ctx context.Context, hash string) (a *domain.AgentIdentity, keyID, tenantID uuid.UUID, err error) {
+func (s *Store) AgentForAPIKey(ctx context.Context, hash string) (a *domain.AgentIdentity, keyID, tenantID uuid.UUID, teamID *uuid.UUID, err error) {
 	var id domain.AgentIdentity
 	var agentID *string
 	// A tenant-wide key joins no identity; COALESCE keeps its NULLs scannable.
 	err = s.Pool.QueryRow(ctx, `SELECT k.id, k.tenant_id, i.id, i.user_id,
-			COALESCE(i.tenant_id, k.tenant_id), COALESCE(i.created_at, k.created_at)
+			COALESCE(i.tenant_id, k.tenant_id), COALESCE(i.created_at, k.created_at), k.team_id
 		FROM api_keys k LEFT JOIN agent_identities i ON i.id = k.agent_id
 		WHERE k.key_hash = $1 AND k.revoked_at IS NULL`, hash).
-		Scan(&keyID, &tenantID, &agentID, &id.UserID, &id.TenantID, &id.CreatedAt)
+		Scan(&keyID, &tenantID, &agentID, &id.UserID, &id.TenantID, &id.CreatedAt, &teamID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, uuid.Nil, uuid.Nil, nil
+		return nil, uuid.Nil, uuid.Nil, nil, nil
 	}
 	if err != nil {
-		return nil, uuid.Nil, uuid.Nil, err
+		return nil, uuid.Nil, uuid.Nil, nil, err
 	}
 	_, _ = s.Pool.Exec(ctx, `UPDATE api_keys SET last_used_at = NOW()
 		WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '1 minute')`, keyID)
 	if agentID == nil {
-		return nil, keyID, tenantID, nil
+		return nil, keyID, tenantID, nil, nil
 	}
 	id.ID = *agentID
-	return &id, keyID, id.TenantID, nil
+	return &id, keyID, id.TenantID, teamID, nil
 }
 
 // CreateTenantKey stores a tenant-wide key (no agent): it acts for any end
@@ -483,11 +489,11 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 	}
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22)`,
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23)`,
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID)
+		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID)
 	return err
 }
 
@@ -503,8 +509,8 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 
 	const insertQuery = `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22)`
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23)`
 
 	batch := &pgx.Batch{}
 	for _, m := range memories {
@@ -521,7 +527,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		batch.Queue(insertQuery,
 			m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 			m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID)
+			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID)
 	}
 
 	br := tx.SendBatch(ctx, batch)
