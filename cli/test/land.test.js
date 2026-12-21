@@ -174,10 +174,16 @@ test("--done removes the landed worktree and local branch, and prints a return p
   const branch = `${repo}-a`;
   const r = await land(branch, { args: ["--done"] });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, new RegExp(`Removed worktree ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} and local branch a\\.`));
-  assert.ok(r.out.includes(`cd ${JSON.stringify(repo)}`), r.out);
-  assert.equal(fs.existsSync(branch), false);
-  assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
+  if (process.platform === "win32") {
+    assert.ok(r.out.includes(`On Windows, this terminal is inside the worktree. cd ${JSON.stringify(repo)}, then run: git worktree remove ${JSON.stringify(branch)}`), r.out);
+    assert.equal(fs.existsSync(branch), true);
+    assert.ok(git(repo, "show-ref", "--verify", "refs/heads/a"));
+  } else {
+    assert.match(r.out, new RegExp(`Removed worktree ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} and local branch a\\.`));
+    assert.ok(r.out.includes(`cd ${JSON.stringify(repo)}`), r.out);
+    assert.equal(fs.existsSync(branch), false);
+    assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
+  }
 });
 
 test("--done keeps a clean landed worktree used by another live board session", async () => {
@@ -241,6 +247,17 @@ test("on Windows, land --done leaves its current worktree and prints manual remo
   assert.match(output.join("\n"), /cd .*then run: git worktree remove/);
   assert.equal(fs.existsSync(branch), true);
   assert.equal(git(repo, "show-ref", "--verify", "refs/heads/a").length > 0, true);
+});
+
+test("on Windows, land --done removes a worktree when cwd is the main checkout", async () => {
+  const repo = setup("done-windows-main-cwd");
+  const branch = `${repo}-a`;
+  const landed = await land(branch);
+  assert.equal(landed.code, 0, landed.out);
+  await landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: repo,
+    activeClaims: [], platform: "win32" });
+  assert.equal(fs.existsSync(branch), false);
+  assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
 });
 
 test("land --done keeps tracked edits and untracked files", async () => {
