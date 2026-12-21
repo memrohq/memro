@@ -167,7 +167,8 @@ try {
   B.stop();
   C.stop();
   await signed("DELETE", `/identity/${agentId}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  // The coordinators exit after the signal and may still be saving their state.
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
 console.log(failed ? "\nE2E FAILED" : "\nE2E passed");
 process.exit(failed ? 1 : 0);
