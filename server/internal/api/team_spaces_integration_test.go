@@ -380,3 +380,53 @@ func TestTeamSharesByTopic(t *testing.T) {
 	code, b := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": "x", "topics": []string{"Not A Topic"}}), map[string]string{"Authorization": "Bearer " + asha.key})
 	e.must(400, code, b, "topics are lower-case words")
 }
+
+func TestATeammatesNewerDecisionSupersedesOnlyInTheSameProject(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "all"}, 200)
+	asha, ben := e.person("member", team), e.person("member", team)
+	edges := func(newer, older string) (n int) {
+		t.Helper()
+		if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM memory_relations
+			WHERE source_memory_id = $1 AND target_memory_id = $2 AND relation_type = 'updates'`, newer, older).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	save := func(key, content, project, when string) string {
+		id, _ := e.keySaveWith(key, map[string]any{"content": content, "memory_type": "episodic", "project_id": project, "event_date": when})
+		return id
+	}
+	older := save(asha.key, "I lived in that apartment for 6 months", shop, "2023-01-10T10:00:00Z")
+	newer := save(ben.key, "I lived in that apartment for 2 years", shop, "2023-08-20T14:00:00Z")
+	if edges(newer, older) == 0 {
+		t.Fatal("Ben's newer memory should supersede Asha's in the same project")
+	}
+	elsewhere := save(asha.key, "I lived in that apartment for 6 months", blog, "2023-01-10T10:00:00Z")
+	later := save(ben.key, "I lived in that apartment for 2 years", shop, "2023-09-01T10:00:00Z")
+	if edges(later, elsewhere) != 0 {
+		t.Fatal("a teammate's memory in another project is never superseded")
+	}
+	personal := e.personalKey(e.person("", team))
+	outside := save(personal, "I lived in that apartment for 6 months", shop, "2023-01-10T10:00:00Z")
+	if n := edges(save(ben.key, "I lived in that apartment for 3 years", shop, "2023-10-01T10:00:00Z"), outside); n != 0 {
+		t.Fatal("someone outside the team is never superseded by it")
+	}
+
+	code, b := e.do(nil, "", "GET", "/search?mode=keyword&limit=20&query=apartment&project_id="+url.QueryEscape(shop), nil,
+		map[string]string{"Authorization": "Bearer " + asha.key})
+	e.must(200, code, b, "search")
+	var r struct {
+		Results []struct {
+			MemoryID     string `json:"memory_id"`
+			IsSuperseded bool   `json:"is_superseded"`
+		}
+	}
+	_ = json.Unmarshal(b, &r)
+	for _, res := range r.Results {
+		if res.MemoryID == older && !res.IsSuperseded {
+			t.Fatal("Asha's search shows her older memory as superseded by Ben's")
+		}
+	}
+}
