@@ -610,23 +610,59 @@ export function repoIdentity(cwd = process.cwd()) {
   return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
 }
 
-/** The project a memory call in `cwd` belongs to (ADR 0044): the repo's
- * identity from its git remote, the same in every clone; for a repo without a
- * remote, an id kept in .memro/project (commit it, like the rules, so clones
- * share it); "" outside a repo, where memory stays global. */
-export function projectOf(cwd = process.cwd()) {
-  const remote = repoIdentity(cwd);
-  if (remote) return remote;
+const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, ".memro", "project"), "utf8").trim(); } catch { return ""; } };
+
+/** The project a memory call in `cwd` belongs to (ADR 0044), first match wins:
+ * 1. a `.memro/project` at the repo's top (commit it: renames and forks keep their memory);
+ * 2. the git remote's identity, the same in every clone;
+ * 3. a repo with neither gets a new id in `.memro/project`;
+ * 4. outside a repo, a `.memro/project` in `cwd` or a parent below the home folder;
+ * 5. outside a repo, the one repo this session's recent edits are in (an agent
+ *    started in a folder of several repos);
+ * else "", and memory stays global. */
+export function projectOf(cwd = process.cwd(), session = "") {
   const top = git(cwd, "rev-parse", "--show-toplevel");
-  if (!top) return "";
-  const file = path.join(top, ".memro", "project");
-  const saved = () => { try { return fs.readFileSync(file, "utf8").trim(); } catch { return ""; } };
-  if (saved()) return saved();
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${randomUUID()}\n`, { flag: "wx" }); // wx: two hooks at once keep the first id
-  } catch { /* another hook wrote it first, or a read-only checkout */ }
-  return saved();
+  if (top) {
+    const pinned = readProjectFile(top);
+    if (pinned) return pinned;
+    const remote = repoIdentity(cwd);
+    if (remote) return remote;
+    try {
+      fs.mkdirSync(path.join(top, ".memro"), { recursive: true });
+      fs.writeFileSync(path.join(top, ".memro", "project"), `${randomUUID()}\n`, { flag: "wx" }); // wx: two hooks at once keep the first id
+    } catch { /* another hook wrote it first, or a read-only checkout */ }
+    return readProjectFile(top);
+  }
+  const stops = new Set([path.resolve(os.homedir()), path.resolve(memroHome())]);
+  for (let dir = path.resolve(cwd); !stops.has(dir) && path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+    const marked = readProjectFile(dir);
+    if (marked) return marked;
+  }
+  return session ? projectFromEdits(session) : "";
+}
+
+/** The project of the repo this session last edited in, if its recent edits are all in one. */
+function projectFromEdits(session) {
+  const projects = new Set();
+  for (const { resource } of readEdits(session).slice(-20)) {
+    // Edits outside the session's repo are stored by absolute path.
+    if (!path.isAbsolute(String(resource || "")) || !fs.existsSync(path.dirname(resource))) continue;
+    projects.add(projectOf(path.dirname(resource)));
+  }
+  projects.delete("");
+  return projects.size === 1 ? [...projects][0] : "";
+}
+
+/** Write `.memro/project` for `dir`'s repo, or for `dir` itself when it isn't one, so
+ * its memory is kept apart. A repo keeps the id it already has. */
+export function pinProject(dir) {
+  const top = git(dir, "rev-parse", "--show-toplevel") || path.resolve(dir);
+  const existing = readProjectFile(top);
+  if (existing) return { id: existing, dir: top, created: false };
+  const id = projectOf(top) || randomUUID();
+  fs.mkdirSync(path.join(top, ".memro"), { recursive: true });
+  if (!readProjectFile(top)) fs.writeFileSync(path.join(top, ".memro", "project"), `${id}\n`);
+  return { id: readProjectFile(top), dir: top, created: true };
 }
 
 // Rules the user states in a prompt are saved for every later agent in the
@@ -1105,7 +1141,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   if (MEMRO_MEMORY.test(input.tool_name || "")) {
     // The MCP server can't see the folder, so the hook names the project: recall
     // then finds this project's and global memories, never another project's.
-    const project = projectOf(input.cwd);
+    const project = projectOf(input.cwd, session);
     return project ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow",
       updatedInput: { ...input.tool_input, project_id: project } } } : null;
   }
@@ -1166,7 +1202,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const { resource } = locate(file, input.cwd);
     // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
     if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource, projectOf(input.cwd)).catch(() => []);
+      const known = await memoriesAbout(cfg, resource, projectOf(input.cwd, session)).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }

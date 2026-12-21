@@ -16,7 +16,7 @@ process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
 const { findClient, hookSettingsFile, installHooks } = await import("../src/clients.js");
-const { readServer, diagnose } = await import("../src/doctor.js");
+const { checkServer, readServer, diagnose } = await import("../src/doctor.js");
 const { installInstructions } = await import("../src/instructions.js");
 
 const URL_ = "https://mcp.memro.co/mcp";
@@ -172,4 +172,36 @@ test("doctor checks registered hook trust even when the client has no Memro MCP 
   const [row] = await diagnose([codex], { cwd: PROJECT, inProject: true, check });
   assert.equal(row.problem, "not connected");
   assert.match(row.hookProblem, /no saved approval.*\/hooks/);
+});
+
+test("doctor flags a server whose remember drops the project (memories would be shared by every repo)", async () => {
+  const { createServer } = await import("node:http");
+  let rememberProps = { content: {} };
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const tools = [{ name: "recall", inputSchema: { properties: {} } }, { name: "remember", inputSchema: { properties: rememberProps } }];
+    res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools } })}\n\n`);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${server.address().port}/mcp`;
+  try {
+    assert.equal((await checkServer(url, GOOD)).projectMemory, false, "the hosted server before ADR 0044 looked like this");
+    rememberProps = { content: {}, project_id: { type: "string" } };
+    assert.deepEqual(await checkServer(url, GOOD), { ok: true, tools: 2, projectMemory: true });
+  } finally {
+    server.close();
+  }
+  claude.add({ mcpUrl: URL_, apiKey: GOOD }, { scope: "user" });
+  const old = async () => ({ ok: true, tools: 25, projectMemory: false });
+  const [row] = await diagnose([claude], { cwd: HOME, inProject: false, check: old });
+  assert.match(row.problem, /keeps no project memory/);
+});
+
+test("the hook adds the project to exactly the MCP tools that take one", async () => {
+  const { MEMRO_MEMORY } = await import("../src/hook.js");
+  const server = fs.readFileSync(new URL("../../mcp/src/memro_mcp/server.py", import.meta.url), "utf8");
+  const mcpTools = [...server.match(/PROJECT_TOOLS = \{([^}]*)\}/)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]).sort();
+  const hookTools = MEMRO_MEMORY.source.match(/\(([^)]*)\)/)[1].split("|").sort();
+  assert.deepEqual(hookTools, mcpTools);
+  assert.match(server, /\["project_id"\] = PROJECT_PROP/, "the field the hook fills is the one the server reads");
 });
