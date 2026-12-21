@@ -11,6 +11,7 @@ isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
 const { main } = await import("../src/cli.js");
+const { landDone } = await import("../src/landdone.js");
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 
@@ -46,7 +47,8 @@ async function land(cwd, { granted = true, active = [], args = [] } = {}) {
   const was = process.cwd();
   process.chdir(cwd);
   try {
-    await main(["land", "--key", "memro_sk_test", "--local", ...args]);
+    try { await main(["land", "--key", "memro_sk_test", "--local", ...args]); }
+    catch (err) { out.push(err.message); process.exitCode = 1; }
   } finally {
     process.chdir(was);
     console.log = log;
@@ -69,12 +71,13 @@ test("land fast-forwards main and hands the lease off with a note", async () => 
 test("a conflict stops the rebase, keeps the lease and shows what landed", async () => {
   const repo = setup("conflict");
   await land(`${repo}-a`);
-  const r = await land(`${repo}-b`);
+  const r = await land(`${repo}-b`, { args: ["--done"] });
   assert.equal(r.code, 1);
   assert.match(r.out, /Conflicts rebasing b onto main in: f.txt/);
   assert.match(r.out, /a change/);
   assert.ok(!r.calls.some((c) => c.route === "/coordination/handoff"));
   assert.equal(git(repo, "log", "-1", "--format=%s"), "a change"); // main untouched
+  assert.equal(fs.existsSync(`${repo}-b`), true, "a failed land never removes its worktree");
 });
 
 test("waits its turn: another agent landing leaves the branch untouched", async () => {
@@ -164,6 +167,56 @@ test("without a test command land says so and lands as before", async () => {
   assert.equal(r.code, 0);
   assert.match(r.out, /No tests ran/);
   assert.match(r.out, /Landed a on main/);
+});
+
+test("--done removes the landed worktree and local branch, and prints a return path", async () => {
+  const repo = setup("done");
+  const branch = `${repo}-a`;
+  const r = await land(branch, { args: ["--done"] });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`Removed worktree ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} and local branch a\\.`));
+  assert.ok(r.out.includes(`cd ${JSON.stringify(repo)}`), r.out);
+  assert.equal(fs.existsSync(branch), false);
+  assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
+});
+
+test("--done keeps a clean landed worktree used by another live board session", async () => {
+  const repo = setup("done-live");
+  const branch = `${repo}-a`;
+  const r = await land(branch, { args: ["--done"], active: [{
+    resource: "agents/codex:peer", session_id: "codex:peer",
+    intent: `working [${branch}@host] [memro-branch:a]`, status: { state: "working" },
+  }] });
+  assert.match(r.out, /Live agent codex:peer is using this worktree; keeping it\./);
+  assert.equal(fs.existsSync(branch), true);
+  assert.equal(git(repo, "show-ref", "--verify", "refs/heads/a").length > 0, true);
+});
+
+test("--done refuses when the branch tip is not contained in main", async () => {
+  const repo = setup("done-unlanded");
+  const branch = `${repo}-a`;
+  const gitFrom = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  await assert.rejects(landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: branch,
+    git: gitFrom, activeClaims: [] }), /is not in the main checkout; keeping the worktree/);
+  assert.equal(fs.existsSync(branch), true);
+});
+
+test("land --done keeps tracked edits and untracked files", async () => {
+  for (const kind of ["tracked", "untracked"]) {
+    const repo = setup(`done-dirty-${kind}`);
+    const branch = `${repo}-a`;
+    fs.writeFileSync(path.join(branch, kind === "tracked" ? "f.txt" : "new.txt"), "dirty\n");
+    const r = await land(branch, { args: ["--done"] });
+    assert.match(r.out, /uncommitted or untracked files/);
+    assert.equal(fs.existsSync(branch), true);
+  }
+});
+
+test("land --done refuses to run in the main checkout", async () => {
+  const repo = setup("done-main");
+  const r = await land(repo, { args: ["--done"] });
+  assert.match(r.out, /Run `land` from a worktree, not the main checkout/);
+  assert.equal(fs.existsSync(repo), true);
 });
 
 test("if main moves while the tests run, nothing lands", async () => {
