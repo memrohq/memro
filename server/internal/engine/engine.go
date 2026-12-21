@@ -72,7 +72,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if mode == "" {
 		mode = "hybrid"
 	}
-	if cached, ok := e.cache.Get(q, tenantID); ok {
+	// shortcut: a teammate's save doesn't clear this agent's cached results, so
+	// team searches skip the cache; key and invalidate by team if they get hot.
+	if cached, ok := e.cache.Get(q, tenantID); ok && q.Team == nil {
 		metrics.SearchCacheHits.Inc()
 		return cached, nil
 	}
@@ -264,7 +266,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		Ledger:    ledger,
 		Graph:     graphDiag,
 	}
-	e.cache.Set(q, tenantID, resp)
+	if q.Team == nil {
+		e.cache.Set(q, tenantID, resp)
+	}
 	return resp, nil
 }
 
@@ -724,7 +728,7 @@ const searchableFilter = `
 func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	args := []any{q.AgentID, tenantID, ids}
 	rows, err := e.pool.Query(ctx, `SELECT m.id FROM memories m
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args), args...)
+		WHERE `+ownerClause(q, &args)+` AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -738,6 +742,31 @@ func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenant
 		ok[id] = true
 	}
 	return ok, rows.Err()
+}
+
+// ownerClause is whose memories a search reads: the agent's own ($1, $2), and,
+// in a team, what the team's policy shares (ADR 0045). Profile memories are
+// never shared, and queryFilter still keeps a teammate's memory to this project.
+func ownerClause(q domain.SearchQuery, args *[]any) string {
+	own := "(m.agent_id = $1 AND m.tenant_id = $2)"
+	t := q.Team
+	if t == nil {
+		return own
+	}
+	*args = append(*args, t.ID)
+	shared := fmt.Sprintf("m.team_id = $%d AND m.memory_type <> 'profile'", len(*args))
+	switch {
+	case t.Mode == "all":
+	case t.Mode == "topics":
+		*args = append(*args, t.Topics)
+		shared += fmt.Sprintf(" AND m.topics && $%d::text[]", len(*args))
+	case t.AllProjects:
+		shared += " AND m.project_id IS NOT NULL"
+	default: // projects: only the ones the owner listed
+		*args = append(*args, t.Projects)
+		shared += fmt.Sprintf(" AND m.project_id = ANY($%d::text[])", len(*args))
+	}
+	return "(" + own + " OR (" + shared + "))"
 }
 
 // queryFilter narrows a search to the query's memory type and project: a
@@ -758,7 +787,7 @@ func queryFilter(q domain.SearchQuery, args *[]any) string {
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int) ([]uuid.UUID, error) {
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit}
 	sql := `SELECT m.id FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND e.dims = $4` + searchableFilter + queryFilter(q, &args) + `
+		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4` + searchableFilter + queryFilter(q, &args) + `
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -797,7 +826,7 @@ const bm25K1, bm25B = 1.2, 0.75
 // common words from the match first if agents grow that large.
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	args := []any{q.AgentID, tenantID, q.Query, limit}
-	scope := `m.agent_id = $1 AND m.tenant_id = $2` + searchableFilter + queryFilter(q, &args)
+	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
 	sql := fmt.Sprintf(`WITH corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
 	weights AS (
 		SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
@@ -846,8 +875,10 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		qvec = pgvector.NewVector(vec)
 	}
 	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, m.document_date,
-			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL
+			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, '')
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3
+		LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
+		LEFT JOIN users u ON u.id = ai.user_id
 		WHERE m.id = ANY($1)`, ids, qvec, len(vec))
 	if err != nil {
 		return nil, err
@@ -861,7 +892,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author); err != nil {
 			return nil, err
 		}
 		r.MemoryID = id.String()

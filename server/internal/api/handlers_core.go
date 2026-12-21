@@ -386,6 +386,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.ProjectID = project
+	m.TeamID = a.teamFor(m)
 	if !s.saveMemory(w, r, a, m, "memory.create") {
 		return
 	}
@@ -506,6 +507,7 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.ProjectID = project
+		m.TeamID = a.teamFor(m)
 
 		memories[i] = m
 		totalTokens += extension.EstimateTokens(m.Content)

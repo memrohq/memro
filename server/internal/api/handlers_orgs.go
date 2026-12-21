@@ -156,6 +156,7 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request) {
 	default:
 		resource := userID.String() + " in " + tid.String() + " -> " + newRole
 		s.audit(r, a, "tenant_member.change", &resource)
+		s.auth.clear() // their agents' team access changes now on this instance (ADR 0045 §9)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
