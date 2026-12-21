@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
-import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
+import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
 
 const MAX_FILES = 100;
@@ -957,7 +957,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -968,7 +968,16 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const advice = readCachedConflictAdvice(session, state);
   const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
-  const guidance = planPrompt({ claims, session, repo: repoName(input.cwd || process.cwd()), repoID: planRepoKey("", input.cwd || process.cwd()), paths: pathsMentionedInPrompt(task, input.cwd) });
+  const cwd = input.cwd || process.cwd();
+  const paths = pathsMentionedInPrompt(task, input.cwd);
+  const repoID = planRepoKey("", cwd);
+  // The task names files: publish them as this agent's plan (inferred) so others
+  // see it before anyone edits, instead of asking the agent to run a command.
+  let inferred = false;
+  if (paths.length) {
+    try { inferred = await publishPlan({ cfg, session, repoID, paths, cwd }); } catch { /* advisory */ }
+  }
+  const guidance = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred });
   return appendPromptContext(ctx, [guidance, advice].filter(Boolean).join("\n\n"));
 }
 
@@ -1028,4 +1037,28 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
   if (!messages.length) return null;
   writeState(session, { ...state, conflict_inbox_seen: [...seen, ...messages.map((item) => item.id)].slice(-200) });
   return { context: `Memro conflict notice from another agent (via inbox/${session}):\n${messages.map((item) => `- from ${item.session_id}: ${item.intent}`).join("\n")}` };
+}
+
+/** Publish the paths a task names as the agent's plan, marked inferred (ADR 0047),
+ * on the agent's own plan resource; the local coordinator first, then the cloud.
+ * Returns whether it was recorded. Never slows the prompt by more than ~0.5 s. */
+export async function publishInferredPlan({ cfg, session, repoID, paths, cwd }) {
+  const key = crypto.createHash("sha256").update(`${repoID}\0${session}`).digest("hex").slice(0, 24);
+  const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session, ttl_seconds: 7200,
+    intent: encodePlan({ paths, branch: branchAt(cwd), checkout: checkoutTag(cwd), inferred: true }) });
+  const local = localSettings();
+  const targets = [
+    local.enabled && local.port && local.token ? [`http://127.0.0.1:${local.port}`, local.token] : null,
+    cfg?.api && cfg?.apiKey ? [cfg.api, cfg.apiKey] : null,
+  ].filter(Boolean);
+  for (const [base, token] of targets) {
+    try {
+      const response = await fetch(`${base}/coordination/claim`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Session-Id": session },
+        body, signal: AbortSignal.timeout(500),
+      });
+      if (response.ok) return (await response.json()).granted !== false;
+    } catch { /* try the next */ }
+  }
+  return false;
 }

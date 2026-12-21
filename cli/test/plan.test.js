@@ -66,3 +66,17 @@ test("plan request is shown once per task and returns for a new task", () => {
   assert.equal(firstPlanPrompt("", "First task", { home }), false);
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test("a plan is compared with what other agents are actually changing, not only their plans", () => {
+  const claims = [{ resource: "agents/codex:1", session_id: "codex:1",
+    status: { branch: "feat/sessions", changed_files: [{ path: "shop/internal/auth/auth.go", lines: ["10-20"] }, { path: "other/x.go", lines: ["1-1"] }] } }];
+  const rows = planOverlaps({ paths: ["internal/auth"], claims, session: "claude-code:2", repo: "shop" });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].changed, true);
+  assert.deepEqual(rows[0].overlaps, [{ planned: "internal/auth", with_path: "internal/auth/auth.go" }]);
+  const note = planPrompt({ paths: ["internal/auth"], claims, session: "claude-code:2", repo: "shop", inferred: true });
+  assert.match(note, /Memro noted the paths this task names as your plan, so other agents see them: internal\/auth/);
+  assert.match(note, /codex:1 on feat\/sessions is already changing overlapping files: internal\/auth overlaps internal\/auth\/auth\.go/);
+  assert.doesNotMatch(note, /Before editing, declare/);
+  assert.equal(decodePlan(encodePlan({ paths: ["a"], inferred: true })).inferred, true);
+});
