@@ -269,6 +269,8 @@ type APIKey struct {
 	Prefix     string     `json:"prefix"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
+	// TeamID is the team the key acts in (ADR 0045); nil is personal.
+	TeamID *uuid.UUID `json:"team_id"`
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentID, name, prefix, hash string) error {
@@ -357,7 +359,7 @@ func (s *Store) RevokeTenantKey(ctx context.Context, id, tenantID uuid.UUID) (bo
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context, agentID string) ([]APIKey, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, name, prefix, created_at, last_used_at FROM api_keys
+	rows, err := s.Pool.Query(ctx, `SELECT id, name, prefix, created_at, last_used_at, team_id FROM api_keys
 		WHERE agent_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC`, agentID)
 	if err != nil {
 		return nil, err
@@ -366,7 +368,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, agentID string) ([]APIKey, erro
 	keys := []APIKey{}
 	for rows.Next() {
 		var k APIKey
-		if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt, &k.LastUsedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &k.CreatedAt, &k.LastUsedAt, &k.TeamID); err != nil {
 			return nil, err
 		}
 		keys = append(keys, k)

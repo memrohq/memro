@@ -8,12 +8,13 @@ import Graph from "./Graph";
 // A work email may create one; a verified domain (DNS TXT) proves the company
 // and lets colleagues ask to join (ADR 0027).
 
-const ROLES = ["owner", "admin", "billing", "viewer"];
+const ROLES = ["owner", "admin", "member", "billing", "viewer"];
 const ROLE_HINT = {
   owner: "Everything, including managing owners",
   admin: "Members, invitations, tenant keys and usage",
+  member: "Their agents share the team's memory and coordinate",
   billing: "Usage and billing",
-  viewer: "Read-only usage",
+  viewer: "Read-only usage; their agents can read shared memory",
 };
 const thisMonth = () => new Date().toISOString().slice(0, 7);
 const PAGE_SIZE = 50;
@@ -98,6 +99,7 @@ export default function Organization({ apiBase, auth, onCopy, notify, inviteToke
           <p className="text-[13px] text-muted">{org.name} · you're <span className="text-ink font-medium">{org.role}</span></p>
           <Usage key={`u-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} canRead={manage} />
           <Members key={`m-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} manage={manage} notify={notify} onCopy={onCopy} onLeft={loadOrgs} />
+          <Sharing key={`s-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} manage={manage} notify={notify} />
           {manage && <JoinRequests key={`j-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} />}
           {manage && <Domains key={`d-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} onCopy={onCopy} />}
           {manage && <TenantKeys key={`k-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} onCopy={onCopy} />}
@@ -238,7 +240,7 @@ function Members({ apiBase, auth, org, manage, notify, onCopy, onLeft }) {
   const [invites, setInvites] = useState([]);
   const [me, setMe] = useState(null);
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [draft, setDraft] = useState({ email: "", role: "viewer" });
+  const [draft, setDraft] = useState({ email: "", role: "member" });
   const [link, setLink] = useState(null);
   const [busy, setBusy] = useState(false);
   const base = `/tenant/${org.tenant_id}`;
@@ -267,7 +269,7 @@ function Members({ apiBase, auth, org, manage, notify, onCopy, onLeft }) {
       const res = await api(apiBase, `${base}/invites`, { method: "POST", auth, json: draft });
       notify(res.emailed ? "Invitation sent" : "Invitation created", draft.email);
       setLink(res.emailed ? null : res.link);
-      setDraft({ email: "", role: "viewer" }); setInviteOpen(false);
+      setDraft({ email: "", role: "member" }); setInviteOpen(false);
     });
   };
   const setRole = (m, role) => run("Couldn't change role", () => api(apiBase, `${base}/members/${m.user_id}`, { method: "PATCH", auth, json: { role } }));
@@ -640,5 +642,105 @@ function EndUserView({ apiBase, auth, org, member, onClose }) {
         )}
       </div>
     </Modal>
+  );
+}
+
+// What the team shares (ADR 0045 §3): members' team keys save to the team,
+// and this policy decides what their teammates' agents read. Profile memories
+// and anything saved before someone joined are never shared.
+const MODES = [
+  ["projects", "Listed projects", "Only the repos below (or every repo)"],
+  ["topics", "Topics", "Only memories tagged with the topics below"],
+  ["all", "All memory", "Everything members' team keys save"],
+];
+
+// A project id is the CLI's repoIdentity: SHA-256 of the remote's lower-case
+// host and path (ADR 0044). Owners type the repo; the dashboard hashes it the
+// same way. Anything that isn't a repo (an id already, a .memro/project uuid) is kept.
+export async function projectIdFor(line) {
+  const text = line.trim();
+  let host = "", repoPath = "";
+  const ssh = text.match(/^[^@\s]+@([^:\s]+):(.+)$/);
+  if (ssh) [, host, repoPath] = ssh;
+  else if (/^[a-z]+:\/\//i.test(text)) {
+    try { const u = new URL(text); host = u.hostname; repoPath = u.pathname; } catch { return text; }
+  } else if (/^[\w.-]+\.[a-z]{2,}\/[^\s]+$/i.test(text)) {
+    [host, ...repoPath] = text.split("/"); repoPath = repoPath.join("/");
+  } else return text;
+  repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+  if (!host || repoPath.split("/").length < 2) return text;
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${host.toLowerCase()}/${repoPath}`));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function Sharing({ apiBase, auth, org, manage, notify }) {
+  const base = `/tenant/${org.tenant_id}/sharing`;
+  const [policy, setPolicy] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+
+  useEffect(() => {
+    api(apiBase, base, { auth })
+      .then((p) => setPolicy({ ...p, projectsText: (p.projects || []).join("\n"), topicsText: (p.topics || []).join("\n") }))
+      .catch((err) => { notify("Couldn't load sharing", err.message, true); setPolicy(null); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base, auth.sessionToken]);
+
+  const save = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const saved = await api(apiBase, base, { method: "PUT", auth, json: {
+        mode: policy.mode, all_projects: policy.all_projects,
+        projects: await Promise.all(lines(policy.projectsText).map(projectIdFor)), topics: lines(policy.topicsText),
+      } });
+      setPolicy({ ...saved, projectsText: (saved.projects || []).join("\n"), topicsText: (saved.topics || []).join("\n") });
+      notify("Sharing saved", "It applies to every member's agents now");
+    } catch (err) {
+      notify("Couldn't save sharing", err.message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!policy) return <Panel title="What the team shares"><Skeleton className="h-4 w-1/2" /></Panel>;
+  const set = (patch) => setPolicy((p) => ({ ...p, ...patch }));
+  return (
+    <Panel title="What the team shares">
+      <form onSubmit={save} className="space-y-4">
+        <p className="text-[13px] text-muted">
+          Memories saved with a team key (API keys → Use for) are shared as this says. Personal preferences, and anything saved before someone joined, always stay theirs.
+        </p>
+        <fieldset className="space-y-2" disabled={!manage}>
+          {MODES.map(([value, label, hint]) => (
+            <label key={value} className="flex items-start gap-2 text-[13px]">
+              <input type="radio" name="mode" value={value} checked={policy.mode === value} onChange={() => set({ mode: value })} className="mt-1" />
+              <span><span className="font-medium">{label}</span> <span className="text-muted">· {hint}</span></span>
+            </label>
+          ))}
+        </fieldset>
+        {policy.mode === "projects" && (
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-[13px]">
+              <input type="checkbox" disabled={!manage} checked={!!policy.all_projects} onChange={(e) => set({ all_projects: e.target.checked })} />
+              Every repo
+            </label>
+            {!policy.all_projects && (
+              <Field label="Projects" hint="One repo per line, as github.com/acme/shop or its git URL. Saved as the project id every clone shares.">
+                <textarea className="input font-mono text-[12px] h-24" disabled={!manage} value={policy.projectsText} onChange={(e) => set({ projectsText: e.target.value })} />
+              </Field>
+            )}
+          </div>
+        )}
+        {policy.mode === "topics" && (
+          <Field label="Topics" hint="One per line, lower-case words like deploy or api-design. Agents tag memories with topics when they save them.">
+            <textarea className="input font-mono text-[12px] h-24" disabled={!manage} value={policy.topicsText} onChange={(e) => set({ topicsText: e.target.value })} />
+          </Field>
+        )}
+        {manage
+          ? <div className="flex justify-end"><button className="btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button></div>
+          : <p className="text-[12px] text-subtle">Owners and admins can change this.</p>}
+      </form>
+    </Panel>
   );
 }

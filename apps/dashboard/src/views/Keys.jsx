@@ -9,6 +9,15 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
   const [created, setCreated] = useState(null);
   const [revoking, setRevoking] = useState(null);
   const [busy, setBusy] = useState(false);
+  // Teams a key can act in (ADR 0045): organisations where the person's role uses memory.
+  const [teams, setTeams] = useState([]);
+  const [teamId, setTeamId] = useState("");
+
+  useEffect(() => {
+    api(apiBase, "/orgs", { auth }).then((list) => setTeams((list || []).filter((o) => o.role !== "billing"))).catch(() => setTeams([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiBase, auth.sessionToken]);
+  const teamName = (id) => teams.find((t) => t.tenant_id === id)?.name || "a team";
 
   const load = useCallback(async () => {
     try {
@@ -26,9 +35,10 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
     e.preventDefault();
     setBusy(true);
     try {
-      const res = await api(apiBase, "/api-keys", { method: "POST", auth, json: { name: name.trim() } });
+      const res = await api(apiBase, "/api-keys", { method: "POST", auth, json: { name: name.trim(), ...(teamId ? { team_id: teamId } : {}) } });
       setCreated(res);
       setName("");
+      setTeamId("");
       setCreateOpen(false);
       load();
     } catch (err) {
@@ -82,7 +92,10 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
             {keys.map((k) => (
               <li key={k.id} className="flex items-center gap-4 px-5 py-3.5 border-b border-line last:border-0">
                 <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-medium truncate">{k.name}</p>
+                  <p className="text-[13px] font-medium truncate">
+                    {k.name}
+                    {k.team_id && <span className="ml-2 text-[11px] font-normal text-muted border border-line rounded px-1.5 py-0.5">{teamName(k.team_id)} team</span>}
+                  </p>
                   <p className="text-[12px] text-subtle font-mono mt-0.5">{k.prefix}… · created {timeAgo(k.created_at)} · {k.last_used_at ? `used ${timeAgo(k.last_used_at)}` : "never used"}</p>
                 </div>
                 <button className="btn-ghost text-danger" onClick={() => setRevoking(k)}>Revoke</button>
@@ -97,6 +110,14 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
           <Field label="Name" hint="So you can recognise it later, e.g. “Work laptop” or “CI”.">
             <input autoFocus className="input" maxLength={60} value={name} onChange={(e) => setName(e.target.value)} placeholder="Work laptop" />
           </Field>
+          {teams.length > 0 && (
+            <Field label="Use for" hint="A team key shares what your organisation's sharing policy covers, and your agents coordinate with your teammates'. Personal preferences always stay yours.">
+              <select className="input" value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                <option value="">Personal (just you)</option>
+                {teams.map((t) => <option key={t.tenant_id} value={t.tenant_id}>{t.name} team</option>)}
+              </select>
+            </Field>
+          )}
           <div className="flex justify-end gap-2">
             <button type="button" className="btn-ghost" onClick={() => setCreateOpen(false)}>Cancel</button>
             <button className="btn-primary" disabled={busy}>{busy ? "Creating…" : "Create key"}</button>
