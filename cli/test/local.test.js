@@ -277,3 +277,17 @@ test("the coordinator starts when run through a symlinked path", { skip: process
     fs.rmSync(link, { force: true });
   }
 });
+
+test("the coordinator says which session changed, skips events, and notices other machines' agents", () => {
+  const seen = [];
+  const c = createCoordinator({ onChange: (session) => seen.push(session) });
+  call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s1", intent: "edit" });
+  call(c, "POST /coordination/events", { events: [{ outcome: "wait" }] });
+  assert.deepEqual(seen, ["s1", null], "a claim names its session; an event isn't a conflict change");
+  const teammate = { resource: "agents/codex:asha", session: "codex:asha", status: { state: "working", changed_files: [{ path: "repo/a.js", lines: ["1-2"] }] } };
+  c.syncPayload("m1").done({ presence: [teammate] });
+  c.syncPayload("m1").done({ presence: [teammate] });
+  assert.deepEqual(seen, ["s1", null, undefined], "a new remote agent status rescans everyone once");
+  c.syncPayload("m1").done({ presence: [{ ...teammate, status: { ...teammate.status, changed_files: [{ path: "repo/b.js", lines: ["1-1"] }] } }] });
+  assert.equal(seen.length, 4, "a remote agent's new files rescan again");
+});

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,7 +96,10 @@ func TestSSRFProtection(t *testing.T) {
 		}
 	}
 
-	// Permitted public URLs
+	// Permitted public URLs, resolved to a fixed public address: a CI runner's
+	// DNS once answered 127.0.0.2 for api.github.com.
+	defer func(orig func(string) ([]net.IP, error)) { lookupIP = orig }(lookupIP)
+	lookupIP = func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("140.82.112.6")}, nil }
 	allowedURLs := []string{
 		"https://api.linear.app",
 		"https://api.github.com",

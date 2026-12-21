@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { HOOK_FILE } from "../src/clients.js";
+import { appendLog } from "../src/home.js";
 import { localFile } from "../src/local.js";
 import { firstPlanPrompt } from "../src/plan.js";
 import { stateFile } from "../src/status.js";
@@ -26,6 +27,24 @@ test("MEMRO_HOME isolates hook, plan, status, and local coordinator state", () =
     else process.env.MEMRO_HOME = previous;
     if (previousHooks === undefined) delete process.env.MEMRO_HOOKS_DIR;
     else process.env.MEMRO_HOOKS_DIR = previousHooks;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a hook log past its cap moves to .1 and starts again", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-log-"));
+  const file = path.join(root, "log.jsonl");
+  try {
+    appendLog(file, "a\n", 4);
+    appendLog(file, "b\n", 4);
+    assert.equal(fs.readFileSync(file, "utf8"), "a\nb\n");
+    appendLog(file, "c\n", 4);
+    assert.equal(fs.readFileSync(file, "utf8"), "c\n");
+    assert.equal(fs.readFileSync(`${file}.1`, "utf8"), "a\nb\n");
+    appendLog(file, "d\n", 4);
+    appendLog(file, "e\n", 4);
+    assert.equal(fs.readFileSync(`${file}.1`, "utf8"), "c\nd\n", "only one old file is kept");
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
