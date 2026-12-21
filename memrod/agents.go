@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -221,8 +220,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 // requests from the server.
 func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 	// Its -c options (e.g. -c sandbox_workspace_write.network_access=true) go to the app server.
-	args := append(append([]string{"app-server"}, codexWorktreeArgs(a.cwd)...), a.extra...)
-	p, err := start(ctx, a.cwd, codexBin, args)
+	p, err := start(ctx, a.cwd, codexBin, append([]string{"app-server"}, a.extra...))
 	if err != nil {
 		return nil, err
 	}
@@ -378,17 +376,4 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		},
 		stop: stop,
 	}, nil
-}
-
-// codexWorktreeArgs lets Codex's workspace-write sandbox write the repo's
-// shared git folder when it runs in a worktree: commits write objects, refs
-// and .git/worktrees/<name> there, outside the worktree, and without it every
-// commit and landing fails (the first real Claude + Codex run, 2026-12-22).
-func codexWorktreeArgs(cwd string) []string {
-	common := git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	top := git(cwd, "rev-parse", "--show-toplevel")
-	if common == "" || top == "" || strings.HasPrefix(filepath.Clean(common), filepath.Clean(top)+string(filepath.Separator)) {
-		return nil // not a repo, or the main checkout: its .git is already inside the workspace
-	}
-	return []string{"-c", fmt.Sprintf("sandbox_workspace_write.writable_roots=[%q]", filepath.ToSlash(common))}
 }
