@@ -46,3 +46,38 @@ redacted reason without answering. Initial project and hook trust prompts
 precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
+
+## Stuck agents
+
+The server checks each coordination scope every 15 seconds and when an app
+reads `GET /coordination/board`. It can see cloud claims and the latest
+synced holds from every machine. A local conflict scan would miss remote
+waiters and might never run while everyone is idle. Agents can participate
+through claims and hooks alone, regardless of who launched them. Offline
+machines become visible again after sync.
+
+The board's `stuck` array lists the sessions, waits, resources or task IDs,
+and a suggested next step for each finding.
+
+| Finding | When it appears |
+|---|---|
+| `wait_cycle` | Each agent in a cycle waits for a file or resource held by another member. |
+| `task_cycle` | Unfinished tasks depend on each other through `after`. This check runs when the dispatcher tables exist. |
+| `idle_hold` | Another agent waits on a holder that has been idle or waiting for you for 15 minutes. Set `MEMRO_STUCK_HOLD_MINUTES` on the server to change this. |
+| `unanswered` | A question or approval has waited 10 minutes. Set `MEMRO_STUCK_QUESTION_MINUTES` on the server to change this. The board marks it `needs_human` and queues a note in `inbox/user`. |
+
+A refused claim or a hook waiting for a same-checkout edit counts as a
+wait for two minutes. Retries refresh it. The hold must still be live.
+A successful retry, release or expiry clears the wait. Advisory holds and
+edits allowed in a different checkout never block. A working holder alone
+never triggers an inactivity warning.
+
+Each involved session gets one inbox note per finding at its next prompt,
+within the usual two-hour delivery window. Repeated scans share a notice ID.
+Advice never starts a turn, holds Stop open, releases a resource, changes a
+task or answers an approval. Use `memro send` to coordinate with the holder.
+For cloud resources the holder can use `memro unclaim` when safe. A local
+file hold clears when the holder finishes editing.
+
+Covered by the server's `TestStuck*` tests, `cli/test/hook.test.js` and
+memrod's `TestStuckAdviceDoesNotStartATurn`.

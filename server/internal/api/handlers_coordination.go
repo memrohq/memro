@@ -66,6 +66,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		// Mode (ADR 0047): exclusive (the default: one holder), shared (any
 		// number, but no exclusive holder), or advisory (never blocks; tells).
 		Mode string `json:"mode"`
+		// File hooks report real waits themselves. A refused probe of a
+		// different checkout is advisory and the edit proceeds.
+		HookProbe bool `json:"hook_probe"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
@@ -101,6 +104,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, agent, "coordination.claim", &req.Resource)
+	if !result.Granted && !req.HookProbe {
+		s.blockedClaim(r, scopeKey, agent.ID, sessionID, req.Resource, result.HolderSession, result.HolderMode)
+	}
 	if result.Granted {
 		if strings.HasPrefix(req.Resource, "agents/") && len(req.Status) > 0 {
 			if err := s.store.UpdateLeaseStatus(r.Context(), scopeKey, agent.ID, sessionID, req.Resource, req.Status); err != nil {
@@ -386,7 +392,7 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to get agent board: "+err.Error())
 		return
 	}
-	active, _, err := s.store.ActiveCoordination(r.Context(), scope, "")
+	active, intents, err := s.store.ActiveCoordination(r.Context(), scope, "")
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to get active board: "+err.Error())
 		return
@@ -395,7 +401,8 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	for _, l := range active {
 		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status})
 	}
-	if presence, err := s.store.FreshPresence(r.Context(), scope, ""); err == nil {
+	presence, err := s.store.FreshPresence(r.Context(), scope, "")
+	if err == nil {
 		for _, p := range presence {
 			claims = append(claims, map[string]any{"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent, "session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt, "status": p.Status})
 		}
@@ -406,7 +413,8 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 		}
 		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status, "released_at": l.ReleasedAt, "release_status": l.ReleaseStatus})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims})
+	stuck := s.scanStuck(r.Context(), scope, active, presence, intents)
+	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims, "stuck": stuck})
 }
 
 // POST /coordination/intent
@@ -504,6 +512,7 @@ func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent
 		return true
 	}
 	if blocker != nil {
+		s.blockedClaim(r, scopeKey, agent.ID, sessionID, resource, blocker.Session, blocker.Mode)
 		writeJSON(w, http.StatusOK, map[string]any{"granted": false, "mode": mode,
 			"holder_session": blocker.Session, "holder_mode": blocker.Mode, "intent": blocker.Intent})
 		return true

@@ -158,8 +158,9 @@ func (m *memro) call(ctx context.Context, route string, body any, session string
 
 // setStatus claims agents/<session> with the same checkout, branch and changed
 // path tags as the CLI hooks; "waiting for you" also pushes to the phone.
-func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string) error {
-	intent := fmt.Sprintf("%s · %s — %s", state, repoOf(cwd), text)
+func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string, since time.Time) error {
+	repo := repoOf(cwd)
+	intent := fmt.Sprintf("%s · %s — %s", state, repo, text)
 	for _, tag := range statusTags(cwd) {
 		intent += " [" + tag + "]"
 	}
@@ -167,6 +168,7 @@ func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string)
 		"resource":    "agents/" + session,
 		"session_id":  session,
 		"intent":      intent,
+		"status":      map[string]any{"v": 1, "state": strings.ReplaceAll(state, " ", "_"), "state_since": since.UTC(), "task": text, "repo": repo},
 		"ttl_seconds": 7200,
 	}, session, nil)
 }
@@ -205,6 +207,11 @@ func (m *memro) answers(ctx context.Context, session string, anyone bool) ([]mes
 	}
 	var fresh []message
 	for _, msg := range active.Intents {
+		// A stuck notice is advice for the next prompt. Leave it unseen for
+		// the hook even when --listen accepts ordinary agent messages.
+		if msg.From == "memro-stuck" && !msg.FromPerson {
+			continue
+		}
 		if msg.Address == "inbox/"+session && (msg.FromPerson || anyone) && !slices.Contains(seen, msg.ID) {
 			fresh = append(fresh, msg)
 			seen = append(seen, msg.ID)

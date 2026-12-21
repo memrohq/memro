@@ -144,6 +144,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes,
 	})
 	go srv.RunHourlyJobs(ctx)
+	go srv.RunStuckMonitor(ctx)
 	go srv.RunRequestLog(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.Port),

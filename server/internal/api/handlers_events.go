@@ -10,7 +10,8 @@ import (
 
 // eventOutcomes are the moments the hooks report (see cli/src/hook.js log()).
 var eventOutcomes = map[string]bool{
-	"deny": true, "waited": true, "warn": true, "shared-edit": true, "git-deny": true, "busy": true, "rule-warn": true, "rule-shown": true,
+	"cross-checkout-open": true, "unclaimed-write": true,
+	"deny": true, "waiting": true, "waited": true, "warn": true, "shared-edit": true, "git-deny": true, "busy": true, "rule-warn": true, "rule-shown": true,
 	"conflict-pair-notified": true, "push-overlap-warned": true, "wip-commit-refused": true, "overlap-resolved": true,
 }
 

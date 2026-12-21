@@ -144,12 +144,17 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ...(l.status ? { status: l.status } : {}),
   });
 
-  function claim({ resource, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
     const held = blocking(resource, session);
     if (held) {
+      // A hook probe may still go ahead in a different checkout. The
+      // hook reports its own waits, including when it starts polling.
+      if (!hookProbe && !/^(agents|plans)\//.test(resource)) {
+        addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session }] });
+      }
       return [200, {
         granted: false, holder: "local", holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
         ...(held.resource !== resource ? { holder_resource: held.resource } : {}),
