@@ -28,6 +28,40 @@ Treat keys like passwords: keep them out of source control and client-side
 code, use one per tool or machine, and revoke any that leak. Keys start with
 `memro_sk_` so secret scanners can find them.
 
+## Team keys (teammates sharing memory)
+
+Teammates each keep their own account and key ([ADR 0045](decisions/0045-team-spaces.md)).
+An organisation is the team: the owner invites people, and each person
+creates a key **for the team**:
+
+- Dashboard → **API keys** → **New key** → **Use for: <organisation> team**, or
+  choose it when approving `npx memro-cli connect` in the browser.
+- API: `POST /api-keys {"name", "team_id"}`, or `team_id` on
+  `POST /auth/device/approve`. Only members of that organisation can.
+
+A team key acts as your own agent, plus:
+
+- **Memory:** what it saves (except `profile` memories) belongs to the team,
+  and the owner's sharing policy (`PUT /tenant/{id}/sharing`: listed
+  projects, every project, topics, or all memory) decides what teammates'
+  agents read. Results name the author. Anything saved before you joined,
+  or with a personal key, stays yours.
+- **Coordination:** claims, the agents board and `memro send` use the team's
+  scope, so every member's agents see each other.
+- **Roles decide what it may do:**
+
+  | Role | Reads shared memory | Saves to the team | Claims and messages | Edits teammates' memories | Sharing, members |
+  |---|---|---|---|---|---|
+  | owner, admin | yes | yes | yes | yes | yes |
+  | member | yes | yes | yes | own only | no |
+  | viewer | yes | no (saves stay personal) | sees the board only | no | no |
+  | billing | no | no | no | no | usage only |
+
+Membership is checked whenever the key's owner is looked up (at most every
+30 seconds; at once on the server that removed them). A removed member's
+key keeps working as a personal key; their shared memories stay with the
+team, still attributed to them.
+
 ## Tenant keys (one key for all your users)
 
 For a product that gives each of its own users a separate memory. Memro staff
@@ -111,8 +145,9 @@ The CLI never sees your email or session. It follows the OAuth device flow
    `{device_code, user_code, verification_uri_complete, expires_in, interval}`.
 2. The CLI shows `user_code` (e.g. `KQZT-HMRW`) and opens
    `verification_uri_complete` in the browser.
-3. You sign in to the dashboard, check that the code matches, and press
-   **Connect** (`POST /auth/device/approve`, dashboard session only).
+3. You sign in to the dashboard, check that the code matches, choose
+   **Use for** (personal or one of your teams), and press **Connect**
+   (`POST /auth/device/approve {"user_code", "team_id"?}`, dashboard session only).
 4. The CLI polls `POST /auth/device/token {"device_code": "…"}` every
    `interval` seconds. It gets `authorization_pending` until you approve,
    then `{api_key, agent_id, api_url, mcp_url}` exactly once.

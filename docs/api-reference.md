@@ -398,12 +398,32 @@ request). API keys can't manage API keys (`403`).
 
 | | |
 |---|---|
-| `GET /api-keys` | `[{"id", "name", "prefix", "created_at", "last_used_at"}]` |
-| `POST /api-keys` | Body `{"name"}` (≤ 60 chars) → `{"id", "name", "prefix", "key"}`. `key` is shown only here. |
+| `GET /api-keys` | `[{"id", "name", "prefix", "created_at", "last_used_at", "team_id"}]` (`team_id` null for a personal key) |
+| `POST /api-keys` | Body `{"name", "team_id"?}` (≤ 60 chars) → `{"id", "name", "prefix", "key"}`. `key` is shown only here. `team_id` makes a team key ([Authentication](authentication.md#team-keys-teammates-sharing-memory)); `403` unless you're a member. |
 | `DELETE /api-keys/{id}` | `204` |
 
 Device login endpoints are described in
 [Authentication](authentication.md#device-login-how-npx-memro-connect-works).
+
+## Teams (ADR 0045)
+
+| | |
+|---|---|
+| `GET /tenant/{id}/sharing` | Any member (dashboard session). `{"mode": "projects"\|"topics"\|"all", "all_projects", "projects": [ids], "topics": [words]}`. No policy yet means projects mode with none listed: nothing is shared. |
+| `PUT /tenant/{id}/sharing` | Owners and admins. Same body; at most 500 projects and 100 topics. Applies to every member's agents at once. Projects are project ids (the dashboard hashes a repo URL the way the CLI does). |
+
+With a team key:
+
+- `POST /memory` saves to the team (except `profile`), and takes `topics`
+  (up to 10 lower-case words) for topic sharing.
+- `GET /search`, `GET /search/temporal` and `GET /memory/agent/{id}` also
+  return what the team's policy shares, limited to the current project;
+  search results carry `author` (the saver's email). A teammate's newer
+  memory in the same project marks an older one superseded.
+- `PUT` and `DELETE /memory/{id}` work on a teammate's shared memory for
+  owners and admins (`404` for members).
+- Coordination uses the team's scope; viewers get `403` on claims, messages
+  and sync.
 
 ---
 
@@ -490,16 +510,26 @@ Multi-agent coordination for claiming work, heartbeating, releasing, handing off
 
 ### 🔒 `POST /coordination/claim`
 
-Acquire an exclusive atomic lease on a normalized resource path.
+Claim a resource ([ADR 0047](decisions/0047-advisory-first-coordination.md)).
+`mode` is `exclusive` (the default: one holder, an atomic lease), `shared`
+(any number of holders, never alongside an exclusive one) or `advisory`
+(never blocks or is blocked; the reply's `holders` names who else holds it).
+Resources needn't be files: `port/3000@laptop`, `migration/0054`,
+`deploy/staging`.
 
 Request body:
 ```json
 {
   "resource": "src/auth.go",
   "intent": "refactor oauth flow",
-  "ttl_seconds": 900
+  "ttl_seconds": 900,
+  "mode": "exclusive"
 }
 ```
+
+A shared or advisory claim answers `{"granted", "mode", "resource", "holders": [{"session", "mode", "intent"}]}`;
+a refused one adds `holder_session` and `holder_mode`. `POST /coordination/release`
+frees either kind.
 
 Response (granted):
 ```json

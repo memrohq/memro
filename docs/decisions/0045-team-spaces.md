@@ -1,5 +1,5 @@
 # 0045. Team spaces: teammates share repo memory and coordination
-Date: 2026-12-21 · Status: Proposed · Builds on 0019, 0026, 0038, 0044
+Date: 2026-12-21 · Status: Accepted, built (server 1a–1c, dashboard, connect) · Builds on 0019, 0026, 0038, 0044
 
 ## Context
 
