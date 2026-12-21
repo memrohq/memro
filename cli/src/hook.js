@@ -11,13 +11,12 @@
 // heartbeat. A file another session holds in the same checkout is denied with
 // who holds it; in another worktree or clone the edit goes ahead with a
 // warning, because separate branches only meet at merge time.
-// Status, as herdr shows it: UserPromptSubmit → working, Notification →
+// Status: UserPromptSubmit → working, Notification or PermissionRequest →
 // waiting for the user, Stop → idle. The status is a lease on
 // agents/<session> whose intent is "<state> · <folder>", so `memro agents`
 // and get_active_work list it, and it disappears when the window closes.
 // Messages: `memro send <session> "…"` leaves an intent on inbox/<session>.
-// This window reads its inbox when a prompt is submitted (the message is
-// added to the prompt) and when it stops (the message wakes it to act on it).
+// Claude and Codex read it on prompts, tool calls and Stop (which can wake them).
 // Files are held for one turn: a Stop with no new messages releases them, so
 // an idle agent never blocks anyone and nobody has to ask it to let go.
 // Inside herdr the status also records the pane, so `memro send` can prompt an
@@ -36,7 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
-import { detectWorkspace, workspaceTag } from "./workspace.js";
+import { detectWorkspace, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
 
@@ -55,7 +54,7 @@ const waitMs = () => Number(process.env.MEMRO_HOOK_WAIT_SECONDS ?? 60) * 1000;
 // stays protected from git by the agent's status, not by its file holds.
 const holdSeconds = () => Number(process.env.MEMRO_HOOK_HOLD_SECONDS ?? 45);
 const POLL_MS = 3000;
-const STATES = { SessionStart: "idle", UserPromptSubmit: "working", Notification: "waiting_for_you", Stop: "idle" };
+const STATES = { SessionStart: "idle", UserPromptSubmit: "working", Notification: "waiting_for_you", PermissionRequest: "waiting_for_you", Stop: "idle", Interrupt: "idle" };
 
 /** The files an apply_patch edit touches, from its "*** Add/Update/Delete File:" and "*** Move to:" lines. */
 export const patchFiles = (patch = "") => [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)].map((m) => m[1].trim());
@@ -189,11 +188,7 @@ export function sessionOf(input, tool = "claude-code") {
   const hosted = process.env.MEMRO_SESSION_ID;
   if (/^memro-hosted:[0-9a-f-]{36}$/i.test(hosted || "")) return hosted;
   const id = String(input.session_id || "unknown");
-  // UUIDv7 and OpenCode's sortable IDs start with a timestamp, not random bits.
-  const sortable = /^[a-f\d]{8}-[a-f\d]{4}-7[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(id)
-    || (tool === "opencode" && /^ses_[a-z\d]{16,}$/i.test(id));
-  const short = sortable ? createHash("sha256").update(id).digest("hex").slice(0, 12) : id.replace(/^ses_/, "").slice(0, 8);
-  return `${tool}:${short}`;
+  return `${tool}:${shortSessionId(id, tool)}`;
 }
 
 const git = (cwd, ...args) => {
@@ -573,6 +568,11 @@ export function redactTask(text = "") {
 }
 
 function waitingReason(input) {
+  if (input.hook_event_name === "PermissionRequest") {
+    const args = asObject(input.tool_input);
+    return taskOf(first(args.description, input.message, args.justification))
+      || activityStep(input, "codex") || "approval";
+  }
   const text = `${input.notification_type || ""} ${input.message || ""}`.toLowerCase();
   if (/spend|budget|limit reached|usage cap/.test(text)) return "spend_cap";
   if (/conflict|overlap|another agent/.test(text)) return "conflict";
@@ -908,6 +908,9 @@ export function briefing(claims, session, repo, prompt = "") {
 
 /** Messages for this window that it hasn't seen yet, marked as seen. */
 const unique = (intents) => [...new Map(intents.map((m) => [m.id ?? `${m.session_id}:${m.created_at}:${m.intent}`, m])).values()];
+const fetchInbox = (cfg, session, timeout = INBOX_TIMEOUT_MS) =>
+  call(cfg, `/coordination/active?resource=${encodeURIComponent(`inbox/${session}`)}`, undefined, session, timeout)
+    .then((data) => data?.intents || []).catch(() => []);
 // The desktop and phone apps send as the person ("user", or from_person).
 const fromPerson = (m) => m.session_id === "user" || m.from_person === true;
 
@@ -1093,11 +1096,13 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       : [];
     const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
-      waiting_reason: event === "Notification" ? waitingReason(input) : undefined,
+      waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       workspace: workspaceFor(session),
     });
-    if (event === "SessionStart" || input.status_only) {
+    // An approval hook is observational. Never decide a request or consume
+    // messages on an event that cannot inject them into the model context.
+    if (event === "SessionStart" || event === "PermissionRequest" || event === "Interrupt" || input.status_only) {
       await Promise.all([status, shared]);
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
@@ -1113,8 +1118,11 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     // miss the timeout, which silently dropped messages sent from the apps.
     const none = { claims: [], intents: [] };
     const [, active, older, mine] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
-      quiet ? none : call(cfg, `/coordination/active?resource=${encodeURIComponent(`inbox/${session}`)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => none), shared]);
-    const inbox = unread(unique([...(mine?.intents || []), ...(active?.intents || [])]), session);
+      quiet ? [] : fetchInbox(cfg, session), shared]);
+    // A prediction is an FYI. Leave it unread until a prompt, even if a
+    // regular message in the same batch restarts the turn at Stop.
+    const messages = unique([...mine, ...(active?.intents || [])]);
+    const inbox = unread(messages.filter((m) => !coordination.isPrediction(m)), session);
     // A message from the apps is the person's prompt: show it in the agent's activity.
     shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
@@ -1136,9 +1144,33 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     ].filter(Boolean);
     const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && inbox.length && { inbox: formatMessages(inbox, session) }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [] });
+    const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
+      .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
+    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices });
   }
 
+  if (event !== "PreToolUse" && event !== "PostToolUse") return null;
+  const canDeliver = !input.status_only && (tool === "claude-code" || tool === "codex");
+  // Fetch alongside the existing checks, but only mark messages seen after
+  // those checks succeed. A failed inbox lookup must never bypass a denial.
+  const [reply, messages] = await Promise.all([
+    handleTool(input, cfg, session, tool, workspaceFor),
+    canDeliver ? fetchInbox(cfg, session, TIMEOUT_MS) : [],
+  ]);
+  if (!messages.length) return reply;
+  let inbox;
+  try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m)), session); }
+  catch { return reply; } // A read-only inbox must not override a tool denial.
+  if (!inbox.length) return reply;
+  shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
+  const h = reply?.hookSpecificOutput;
+  return { ...reply, ...terminalNotice(inbox, tool), hookSpecificOutput: {
+    hookEventName: event, ...h, additionalContext: [h?.additionalContext, formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
+  } };
+}
+
+async function handleTool(input, cfg, session, tool, workspaceFor) {
+  const event = input.hook_event_name;
   if (event === "PostToolUse") {
     const last = readState(session);
     const now = activityStep(input, tool);
@@ -1149,8 +1181,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const moved = now && now !== last.now && /^(Editing|Running) /.test(now);
     if (moved || prs.length || test !== last.test || last.state !== "working"
         || Date.now() - Number(last.at || 0) >= 10_000) {
-      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test });
-      status.catch(() => {}); // PostToolUse must not hold an edit on network I/O.
+      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test, workspace: workspaceFor(session) }).catch(() => {});
+      if (last.state === "waiting_for_you") await status;
     }
     // What the agent tells the user between tool calls (the lines a terminal
     // shows), then this tool call as a step. Every call is shared: PreToolUse
@@ -1175,7 +1207,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   const now = activityStep(input, tool);
   const test = testStatus(input, last);
   if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
-    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test }).catch(() => {});
+    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test, workspace: workspaceFor(session) }).catch(() => {});
   }
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
   if (input.status_only) return null;
@@ -1187,8 +1219,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
       updatedInput: { ...input.tool_input, project_id: project } } } : null;
   }
   const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
-  if (ownerDeny?.hookSpecificOutput?.permissionDecision) return ownerDeny;
-  const coordinationContext = ownerDeny?.context || "";
+  if (ownerDeny) return ownerDeny;
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
@@ -1200,9 +1231,9 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
   if (gitCommitOrPush) {
     const task = readTask(session) || taskOf(input.plan || input.last_step || "");
     if (task && !readTask(session)) writeTask(session, task);
-    await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd).catch(() => {});
+    await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspace: workspaceFor(session) }).catch(() => {});
   }
-  const warnings = [...ruleWarnings(input, tool, session), coordinationContext].filter(Boolean);
+  const warnings = ruleWarnings(input, tool, session);
   if (command && GIT_WIPES.test(command)) {
     const why = await othersHere(cfg, input.cwd, session);
     if (why.length) {
@@ -1689,7 +1720,10 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
         const cfg = loadConfig();
         if (cfg) {
           await coordination.runCloudConflictWorker({ cwd, session, cfg });
-          await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+          // A detached scan may finish after an approval, stop or session end.
+          if (readState(session).state === "working") {
+            await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+          }
         }
       } finally {
         if (lockFile) fs.rmSync(lockFile, { force: true });

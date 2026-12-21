@@ -157,7 +157,7 @@ test("doctor reports MCP connected when agent reporting is missing or only Herdr
   installHooks({ tool: "codex" });
   const [registered] = await diagnose([codex], options);
   assert.match(registered.hookProblem, /no saved approval.*\/hooks/);
-  for (const event of ["user_prompt_submit", "stop", "session_end"]) {
+  for (const event of ["user_prompt_submit", "permission_request", "post_tool_use", "stop", "session_end"]) {
     const review = `[hooks.state.${JSON.stringify(`${hookFile}:${event}:0:0`)}]\ntrusted_hash = "sha256:${"0".repeat(64)}"\n`;
     fs.appendFileSync(codex.file("user"), "\n" + review);
   }

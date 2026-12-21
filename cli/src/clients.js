@@ -383,9 +383,10 @@ export const HOOK_TARGETS = {
   },
   codex: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "hooks.json"),
-    // Codex has no Notification event, and gives SessionEnd at most 3 seconds.
-    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__", PostToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$", UserPromptSubmit: null, Stop: null, SessionEnd: null },
-    reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
+    // PermissionRequest observes approvals. PostToolUse also covers reads
+    // and non-Memro MCP tools, so the next tool can carry inbox messages.
+    events: { SessionStart: null, PreToolUse: "^apply_patch$|^Edit$|^Write$|^(?:Bash|PowerShell|pwsh|shell|exec_command|local_shell|terminal|shell_command|run_in_terminal|run_shell_command)$|^mcp__memro__", PermissionRequest: null, PostToolUse: null, UserPromptSubmit: null, Stop: null, Interrupt: null, SessionEnd: null },
+    reporting: ["UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"],
     timeouts: { SessionEnd: 3 },
   },
   "gemini-cli": {

@@ -13,3 +13,31 @@ without it.
 | Resource safety | Agent output and logs can't grow without bounds (ADR 0046 Phase 1) | Partly: hook log capped and rate-limited; runtime buffers pending | `home.test.js`, Phase 1 |
 | Agent lifecycle | A crashed daemon doesn't silently duplicate work (ADR 0046) | Not yet | Phase 2 |
 | Recovery | An interrupted task has an observable, recoverable state (ADR 0046) | Not yet | Phase 2 |
+
+## Workspace delivery
+
+Claude Code and Codex share a session inbox. A message waits up to two hours
+for the next prompt, tool hook or stop. Only a verified idle destination can
+receive a wake. A busy or unverified agent stays queued.
+
+Predicted conflicts appear only at the next prompt. They never wake an
+agent or hold a turn open. A new file set or a different peer merits a new
+note. Line-number changes alone do not. Each branch's changes are measured
+from its own merge-base with the landing target. If the target changed
+the same files, the stale branch gets a separate warning once per target tip.
+
+| Workspace | Idle wake |
+|---|---|
+| herdr | Verified session and pane, locally or via a saved machine |
+| Orca | Verified local terminal handle |
+| T3 Code | Verified local thread |
+| VS Code terminal | Queued until the agent next acts |
+| Terminal.app, iTerm and other terminals | Queued until the agent next acts |
+| Unknown | Queued until the agent next acts |
+
+Across all rows, Claude Code reports permission notifications and Codex
+0.174 reports tool approvals through `PermissionRequest`. Memro records the
+redacted reason without answering. Initial project and hook trust prompts
+precede trusted hook execution and cannot be observed this way. Reconnect
+with `npx memro-cli connect --client codex` and review changed hooks in
+`/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.

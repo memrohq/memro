@@ -5,7 +5,27 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, pathsOverlap } from "../src/plan.js";
+import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, pathsOverlap } from "../src/plan.js";
+
+test("inferred plans use only existing checkout paths and ignore context, punctuation and branch refs", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "plan-inference-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd: root });
+  git("init", "-q", "-b", "main");
+  git("commit", "--allow-empty", "-qm", "base");
+  git("branch", "codex/desktop-blocked-agents");
+  git("update-ref", "refs/remotes/origin/feature/other", "HEAD");
+  for (const name of ["codex/desktop-blocked-agents", "feature/other", "mobile/navigation_test.dart", "desktop/board.go"]) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), "");
+  }
+  assert.deepEqual(pathsMentionedInPrompt("On codex/desktop-blocked-agents and feature/other, fix mobile/navigation_test.dart. " +
+    "See desktop/board.go for context. Skip missing/file.go.", root), ["mobile/navigation_test.dart"]);
+  assert.deepEqual(pathsMentionedInPrompt("Fix navigation_test.dart.", path.join(root, "mobile")), ["mobile/navigation_test.dart"]);
+  assert.deepEqual(pathsMentionedInPrompt("Edit mobile/navigation_test.dart (see desktop/board.go for context).", root),
+    ["mobile/navigation_test.dart"]);
+  assert.deepEqual(normalizePlanPaths(["missing/file.go"], root), ["missing/file.go"], "explicit plans still allow new files");
+});
 
 test("normalizes planned directories and files, rejects paths outside the repo", () => {
   const root = path.resolve(os.tmpdir(), "repo");
