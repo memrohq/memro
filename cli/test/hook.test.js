@@ -1433,6 +1433,21 @@ test("memory: a file's first edit shows up to 3 dated memories that name the fil
     "Memro remembers this about memro/src/b.js:\n- 2026-11-02: memro's b.js retries twice\n- 2026-12-04: src/b.js must stay ES5");
 });
 
+test("memory: explicit paths for other files do not crowd out the edited file", async () => {
+  serve((route) => route.startsWith("/search") ? { results: [
+    { content: "memro test/b.js is a fixture", similarity: 0.95 },
+    { content: "legacy/src/b.js is generated", similarity: 0.9 },
+    { content: "src/b.js.map is generated", similarity: 0.8 },
+    { content: "Use the current parser in ./src/b.js.", similarity: 0.7 },
+    { content: "Update memro/src/b.js.", similarity: 0.6 },
+    { content: "memro's b.js retries twice.", similarity: 0.5 },
+  ] } : { granted: true });
+  const repo = path.dirname(inRepo("b.js"));
+  const out = await handle(edit(path.join(repo, "src", "b.js"), { cwd: repo }), cfg);
+  assert.equal(out.hookSpecificOutput.additionalContext,
+    "Memro remembers this about memro/src/b.js:\n- undated: Use the current parser in ./src/b.js.\n- undated: Update memro/src/b.js.\n- undated: memro's b.js retries twice.");
+});
+
 test("memory: each file is looked up once per session, and again in a new session", async () => {
   serve((route) => route.startsWith("/search") ? { results: [{ content: "c.js is generated", similarity: 0.7 }] } : { granted: true });
   await handle(edit(inRepo("c.js")), cfg);
