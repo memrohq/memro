@@ -51,6 +51,7 @@ each decision; don't rewrite old ones — supersede them with a new record.
 | [0043](0043-activity-from-every-agent.md) | Agent activity from every hooked agent | 2026-12-10 | Accepted |
 | [0044](0044-project-scoped-memory.md) | Project-scoped memory with a global layer | 2026-12-12 | Accepted |
 | [0045](0045-team-spaces.md) | Team spaces: teammates share repo memory and coordination | 2026-12-21 | Proposed |
+| [0046](0046-memrod-agent-runtime.md) | memrod as the per-machine agent runtime | 2026-12-22 | Proposed |
 
 Template:
 
