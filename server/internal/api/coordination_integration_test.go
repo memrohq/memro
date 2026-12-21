@@ -1011,3 +1011,58 @@ func TestCoordination_RateLimitPerSession(t *testing.T) {
 		t.Fatalf("first claim as b = %d, want 200: sessions must not share a limit", code)
 	}
 }
+
+func TestRepeatedAgentMessageRefreshesButPersonMessagesAlwaysArrive(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	scope := "repeat-" + uuid.NewString()
+	inbox := "inbox/claude-code:aa"
+	count := func() int {
+		_, intents, err := e.st.ActiveCoordination(ctx, scope, inbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(intents)
+	}
+	first, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "memro-conflicts", "conflict in a.go", time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 { // a monitor rescanning every few seconds
+		again, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "memro-conflicts", "conflict in a.go", 2*time.Hour, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.ID != first.ID || !again.ExpiresAt.After(first.ExpiresAt) {
+			t.Fatalf("repeat = %v until %v, want the first message %v kept and extended past %v", again.ID, again.ExpiresAt, first.ID, first.ExpiresAt)
+		}
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("inbox holds %d messages after repeats, want 1", n)
+	}
+	// Different text, or another sender, is a new message.
+	if _, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "memro-conflicts", "conflict in b.go", time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.LogIntent(ctx, scope, inbox, "agent-2", "codex:bb", "conflict in a.go", time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	// The person answering two prompts with the same word: both arrive.
+	for _, fromPerson := range []bool{false, true} {
+		for range 2 {
+			if _, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "user", "yes", time.Hour, fromPerson); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n := count(); n != 7 {
+		t.Fatalf("inbox holds %d messages, want 7 (1 refreshed + 2 new + 4 from the person)", n)
+	}
+	// After the repeat window, the same text is a new reminder.
+	if _, err := e.st.Pool.Exec(ctx, `UPDATE coordination_intents SET created_at = NOW() - interval '11 minutes' WHERE scope_key = $1`, scope); err != nil {
+		t.Fatal(err)
+	}
+	if later, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "memro-conflicts", "conflict in a.go", time.Hour, false); err != nil || later.ID == first.ID {
+		t.Fatalf("a repeat after the window = (%v, %v), want a new message", later, err)
+	}
+}

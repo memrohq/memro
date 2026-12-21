@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, statusAgent } from "../src/conflicts.js";
+import { changedPathsDisjoint, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { readState, setConflicts, writeState } from "../src/status.js";
 
@@ -387,6 +387,27 @@ test("the scan budget keeps found conflicts and logs live agents skipped after t
   }
 });
 
+test("ended sessions are not compared", async () => {
+  const { worktrees } = setup("ended-skip", { multiFile: false });
+  const withState = (c, state) => ({ ...c, reason: JSON.stringify({ ...JSON.parse(c.reason), state }) });
+  const claims = [
+    claim("agent-a", worktrees["agent-a"]),
+    withState(claim("agent-b", worktrees["agent-b"]), "finished"),
+    withState(claim("agent-c", worktrees["agent-b"]), "crashed"),
+    withState(claim("agent-d", worktrees["agent-b"]), "working"),
+  ];
+  const compared = [];
+  await detectConflicts({
+    cwd: worktrees["agent-a"].dir,
+    sessionId: "agent-a",
+    claims,
+    budgetMs: 10_000,
+    predictPair({ second }) { compared.push(second.session); return []; },
+    setConflicts() {},
+  });
+  assert.deepEqual(compared, ["agent-d"]);
+});
+
 test("remote worktrees use changed line ranges only", async () => {
   const { repo, worktrees } = setup("remote-ranges");
   const local = claim("agent-a", worktrees["agent-a"]);
@@ -432,4 +453,65 @@ test("conflict scheduler debounces edits and scans periodically", async () => {
   assert.deepEqual(calls, ["second", "second"], "the interval repeats the latest repo scan");
   scheduler.stop();
   assert.equal(intervals.size, 0);
+});
+
+test("changed paths prove two agents can't conflict only when both lists are known", () => {
+  const a = [{ path: "repo/a.js", lines: ["1-1"] }];
+  const b = [{ path: "repo/b.js", lines: ["1-1"] }];
+  assert.equal(changedPathsDisjoint(a, b), true);
+  assert.equal(changedPathsDisjoint(a, [...b, { path: "repo/a.js", lines: ["9-9"] }]), false, "same file, any lines: let merge-tree decide");
+  assert.equal(changedPathsDisjoint(a, []), false, "unknown files are not proof");
+  const full = Array.from({ length: 100 }, (_, i) => ({ path: `repo/f${i}.js`, lines: ["1-1"] }));
+  assert.equal(changedPathsDisjoint(full, b), false, "a list cut at the cap may hide the shared file");
+});
+
+test("local agents with no changed file in common skip merge-tree", async () => {
+  const { worktrees } = setup("disjoint-skip", { multiFile: false });
+  const b = claim("agent-b", worktrees["agent-b"]);
+  b.reason = JSON.stringify({ ...JSON.parse(b.reason), changed_files: [{ path: "repo/src/service.go", lines: ["3-3"] }] });
+  let pairCalls = 0;
+  const result = await detectConflicts({
+    cwd: worktrees["agent-a"].dir, sessionId: "agent-a", claims: [claim("agent-a", worktrees["agent-a"]), b], budgetMs: 10_000,
+    predictPair() { pairCalls++; return []; }, setConflicts() {},
+  });
+  assert.equal(pairCalls, 0);
+  assert.deepEqual(result.conflicts, []);
+});
+
+test("the conflict monitor scans only the agent that changed, and everyone on a full scan", async () => {
+  const { worktrees } = setup("monitor-targeted", { multiFile: false });
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  const scanned = [];
+  // Timers never fire on their own: the test runs each scan with scanNow and waits for it.
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
+  const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts: (session) => scanned.push(session), timers });
+  await monitor.scanNow();
+  assert.deepEqual(new Set(scanned), new Set(["agent-a", "agent-b"]), "the first scan covers every local agent");
+  const full = scanned.length;
+  scanned.length = 0;
+  monitor.changed({ session: "agent-b" });
+  await monitor.scanNow();
+  assert.ok(scanned.length < full, `a targeted scan does less work (${scanned.length} vs ${full})`);
+  assert.equal(scanned[0], "agent-b");
+  monitor.stop();
+});
+
+test("a repeated scan failure is logged once per 10 minutes, then with how many were skipped", async () => {
+  const { debugFailure } = await import("../src/conflicts.js");
+  const previous = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = fs.mkdtempSync(path.join(TEMP, "repeat-log-"));
+  try {
+    const t = Date.parse("2026-12-21T10:00:00Z");
+    debugFailure("scan-budget", "skipped 89 remaining live agents", t);
+    debugFailure("scan-budget", "skipped 91 remaining live agents", t + 5_000);
+    debugFailure("scan-budget", "skipped 93 remaining live agents", t + 60_000);
+    debugFailure("git-top", "Command failed", t + 60_000);
+    const read = () => fs.readFileSync(path.join(process.env.MEMRO_HOOKS_DIR, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(read().map((l) => l.operation), ["scan-budget", "git-top"], "only a new kind of failure is written");
+    debugFailure("scan-budget", "skipped 95 remaining live agents", t + 11 * 60_000);
+    assert.equal(read().at(-1).repeated, 2);
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR;
+    else process.env.MEMRO_HOOKS_DIR = previous;
+  }
 });
