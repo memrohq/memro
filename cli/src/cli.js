@@ -952,9 +952,24 @@ async function land(opts) {
     const base = git("merge-base", branch, target);
     try {
       git("rebase", target);
-    } catch {
+    } catch (err) {
       const files = git("diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
       process.exitCode = 1;
+      if (!files.length) {
+        // Not a conflict: git itself failed (a sandbox blocking writes, no git identity…). Say what it said.
+        try { git("rebase", "--abort"); } catch { /* nothing to abort */ }
+        const lines = String(err.stderr || err.message || "").split(/\r\n|\r|\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("hint:"));
+        const said = (lines.filter((l) => /^(error|fatal):/.test(l)).slice(0, 2).join(" ") || lines.slice(-2).join(" ")) || "git failed";
+        console.log(`Couldn't rebase ${branch} onto ${target}: ${said}`);
+        if (/operation not permitted|read-only file system|permission denied|insufficient permission/i.test(said)) {
+          const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+          // Codex's workspace-write sandbox keeps every .git read-only, even with --add-dir (checked 2026-12-22).
+          console.log(`Your agent's sandbox can't write the repo's git folder (${common}), so it can't commit or land. ` +
+            "Approve the agent's request for more access when it asks, or run `memro land` yourself from a terminal outside the sandbox.");
+        }
+        await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+        return;
+      }
       // The lease stays ours (10 minutes, renewed when this runs again), so nobody lands under us while we resolve.
       console.log(`Conflicts rebasing ${branch} onto ${target} in: ${files.join(", ")}`);
       console.log(`What landed on ${target} since you branched, in those files:`);
