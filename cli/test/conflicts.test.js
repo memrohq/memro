@@ -433,3 +433,23 @@ test("conflict scheduler debounces edits and scans periodically", async () => {
   scheduler.stop();
   assert.equal(intervals.size, 0);
 });
+
+test("a repeated scan failure is logged once per 10 minutes, then with how many were skipped", async () => {
+  const { debugFailure } = await import("../src/conflicts.js");
+  const previous = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = fs.mkdtempSync(path.join(TEMP, "repeat-log-"));
+  try {
+    const t = Date.parse("2026-12-21T10:00:00Z");
+    debugFailure("scan-budget", "skipped 89 remaining live agents", t);
+    debugFailure("scan-budget", "skipped 91 remaining live agents", t + 5_000);
+    debugFailure("scan-budget", "skipped 93 remaining live agents", t + 60_000);
+    debugFailure("git-top", "Command failed", t + 60_000);
+    const read = () => fs.readFileSync(path.join(process.env.MEMRO_HOOKS_DIR, "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(read().map((l) => l.operation), ["scan-budget", "git-top"], "only a new kind of failure is written");
+    debugFailure("scan-budget", "skipped 95 remaining live agents", t + 11 * 60_000);
+    assert.equal(read().at(-1).repeated, 2);
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR;
+    else process.env.MEMRO_HOOKS_DIR = previous;
+  }
+});
