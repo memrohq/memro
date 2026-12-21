@@ -74,6 +74,10 @@ const foldersOf = (r) => {
 };
 
 /** The coordinator's state and API, without the network, so tests drive it directly. */
+const agentsFingerprint = (presence = []) => JSON.stringify(presence
+  .filter((p) => String(p.resource || "").startsWith("agents/"))
+  .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
+
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 } } = {}) {
@@ -86,10 +90,11 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   let dirty = true;
   let revision = 0;
   let syncMode = "batch";
-  const changed = () => {
+  // `session` is the agent whose claims changed; null means nothing a conflict scan cares about.
+  const changed = (session) => {
     revision++;
     dirty = true;
-    onChange();
+    onChange(session);
   };
 
   const iso = (t) => new Date(t).toISOString();
@@ -119,7 +124,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
           since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
           intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : { v: status.v, state: status.state, state_since: status.state_since, tool: status.tool, machine: status.machine } }].slice(-500);
         drop(l.resource);
-        changed();
+        changed(l.session);
         continue;
       }
       alive(l);
@@ -155,7 +160,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const fresh = !l;
     if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "" });
     else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, created: t, heartbeat: t, expires }));
-    if (fresh || intent) changed();
+    if (fresh || intent) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
     if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
@@ -178,7 +183,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       }].slice(-500);
     }
     drop(resource);
-    changed();
+    changed(session);
     return [200, { released: true, resource }];
   }
 
@@ -188,7 +193,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (l && l.session !== session) return [409, "Resource is held by another agent or session"];
     drop(resource);
     handoffs.set(resource, { summary, from: session });
-    changed();
+    changed(session);
     return [200, { handed_off: true, resource }];
   }
 
@@ -208,7 +213,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function addEvents({ events: list = [] }) {
     if (!Array.isArray(list) || !list.length) return [400, "events must hold 1 to 50 events"];
     events = [...events, ...list.slice(0, 50)].slice(-MAX_EVENTS);
-    changed();
+    changed(null);
     return [204, null];
   }
 
@@ -235,7 +240,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       done(answer) {
         events = events.slice(payload.events.length);
         if (changed && sentRevision === revision) dirty = false;
+        const before = agentsFingerprint(remote.presence);
         remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
+        // Another machine's agent (a teammate's too) changed its files or state: rescan this machine's agents against it.
+        if (agentsFingerprint(remote.presence) !== before) onChange(undefined);
       },
     };
   }
@@ -252,7 +260,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     resource = normalize(resource);
     if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
     add({ id: crypto.randomUUID(), resource, session, intent, created: now(), heartbeat: now(), expires });
-    changed();
+    changed(session);
     return true;
   }
 
@@ -261,7 +269,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (mode !== "fast" && mode !== "batch") return;
     if (mode === syncMode) return;
     syncMode = mode;
-    changed();
+    changed(null);
   };
   return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode };
 }
@@ -298,7 +306,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
-    onChange: () => { saveTimer ||= setTimeout(save, 200); conflictMonitor?.changed({}); },
+    onChange: (session) => { saveTimer ||= setTimeout(save, 200); if (session !== null) conflictMonitor?.changed({ session }); },
   });
   const syncMode = createSyncModeController();
 
@@ -315,7 +323,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
     if (req.method === "POST" && url.pathname === "/coordination/conflicts/changed") {
-      conflictMonitor?.changed({});
+      let session = "";
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try { session = String(JSON.parse(raw).session_id || ""); } catch { /* an old hook sends no session: scan everyone */ }
+      conflictMonitor?.changed({ session });
       return send(200, { accepted: true });
     }
     const route = c.routes[`${req.method} ${url.pathname}`];
