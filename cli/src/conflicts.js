@@ -565,7 +565,10 @@ export async function detectConflicts({
   own.changed_files = own.changed_files.length ? own.changed_files : fileRangesForAgent(own);
 
   const targetConflict = [];
-  const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId);
+  // Ended sessions keep their status lease for hours; comparing against them costs Git work per pair.
+  const ended = endedSessions(claims);
+  const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId
+    && !ended.has(statusAgent(c).session));
   const conflicts = [];
   let firstMessage = "";
   const notifications = [];
@@ -755,9 +758,10 @@ export function startConflictMonitor({
   const scan = async () => {
     let claims = [];
     try { claims = await getClaims() || []; } catch { return; }
+    const ended = endedSessions(claims);
     for (const claim of claims.filter((item) => String(item.resource || "").startsWith("agents/"))) {
       const agent = statusAgent(claim);
-      if (!agent.session || !agent.checkout) continue;
+      if (!agent.session || !agent.checkout || ended.has(agent.session)) continue;
       const at = agent.checkout.lastIndexOf("@");
       if (at < 0 || agent.checkout.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) continue;
       const cwd = gitTop(agent.checkout.slice(0, at));
