@@ -387,6 +387,27 @@ test("the scan budget keeps found conflicts and logs live agents skipped after t
   }
 });
 
+test("ended sessions are not compared", async () => {
+  const { worktrees } = setup("ended-skip", { multiFile: false });
+  const withState = (c, state) => ({ ...c, reason: JSON.stringify({ ...JSON.parse(c.reason), state }) });
+  const claims = [
+    claim("agent-a", worktrees["agent-a"]),
+    withState(claim("agent-b", worktrees["agent-b"]), "finished"),
+    withState(claim("agent-c", worktrees["agent-b"]), "crashed"),
+    withState(claim("agent-d", worktrees["agent-b"]), "working"),
+  ];
+  const compared = [];
+  await detectConflicts({
+    cwd: worktrees["agent-a"].dir,
+    sessionId: "agent-a",
+    claims,
+    budgetMs: 10_000,
+    predictPair({ second }) { compared.push(second.session); return []; },
+    setConflicts() {},
+  });
+  assert.deepEqual(compared, ["agent-d"]);
+});
+
 test("remote worktrees use changed line ranges only", async () => {
   const { repo, worktrees } = setup("remote-ranges");
   const local = claim("agent-a", worktrees["agent-a"]);

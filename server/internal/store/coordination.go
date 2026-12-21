@@ -685,6 +685,27 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 		return nil, fmt.Errorf("resource is required")
 	}
 	ttl = clampTTL(ttl)
+	// An agent or tool repeating itself (a monitor rescanning every few seconds)
+	// refreshes the same message instead of adding a copy: one account's list
+	// reached 12,765 copies of 48 messages and stopped the hooks reading their
+	// inbox. A person's messages always go in: two "yes" answer two prompts.
+	if !fromPerson && sessionID != "user" {
+		var same Intent
+		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6)
+			WHERE id = (SELECT id FROM coordination_intents
+				WHERE scope_key = $1 AND (resource COLLATE "C") = $2 AND session = $3 AND intent = $4 AND agent_id = $5
+				  AND created_at > NOW() - $7::interval AND expires_at > NOW()
+				ORDER BY created_at DESC LIMIT 1)
+			RETURNING id, created_at, expires_at`,
+			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String()).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
+		if err == nil {
+			same.ScopeKey, same.Resource, same.AgentID, same.Session, same.Intent = scopeKey, resource, agentID, sessionID, intent
+			return &same, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
@@ -707,6 +728,10 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 		FromPerson: fromPerson,
 	}, nil
 }
+
+// intentRepeatWindow is how long an identical message from the same agent
+// refreshes the earlier one; after it, a repeat is a new reminder.
+const intentRepeatWindow = 10 * time.Minute
 
 // coordinationRetention is how long released leases and expired intents are
 // kept (for handoff notes and audit) before they are purged.

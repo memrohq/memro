@@ -577,7 +577,10 @@ export async function detectConflicts({
   own.changed_files = own.changed_files.length ? own.changed_files : fileRangesForAgent(own);
 
   const targetConflict = [];
-  const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId);
+  // Ended sessions keep their status lease for hours; comparing against them costs Git work per pair.
+  const ended = endedSessions(claims);
+  const agentClaims = claims.filter((c) => String(c.resource || "").startsWith("agents/") && c.session_id !== sessionId
+    && !ended.has(statusAgent(c).session));
   const conflicts = [];
   let firstMessage = "";
   const notifications = [];
@@ -748,8 +751,14 @@ export function startConflictMonitor({
     if (!response.ok) return false;
     return (await response.json()).notified === true;
   };
-  const notifySelf = async ({ message }) => {
+  // A scan runs every few seconds and this monitor keeps no hook state, so the
+  // same warning went to the inbox on every scan: send each pair once an hour.
+  const told = new Map();
+  const notifySelf = async ({ message, other = "" }) => {
     if (!cloud?.api || !cloud?.apiKey || !currentSession) return false;
+    const key = `${currentSession}\n${other}`;
+    if (Date.now() - (told.get(key) || 0) < 3_600_000) return false;
+    told.set(key, Date.now());
     const response = await fetchImpl(`${cloud.api}/coordination/intent`, {
       method: "POST", headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ resource: `inbox/${currentSession}`, intent: message.slice(0, 500), tool: "local-conflicts", session_id: "memro-conflicts", ttl_seconds: 7200 }),
@@ -761,9 +770,10 @@ export function startConflictMonitor({
   const scan = async () => {
     let claims = [];
     try { claims = await getClaims() || []; } catch { return; }
+    const ended = endedSessions(claims);
     for (const claim of claims.filter((item) => String(item.resource || "").startsWith("agents/"))) {
       const agent = statusAgent(claim);
-      if (!agent.session || !agent.checkout) continue;
+      if (!agent.session || !agent.checkout || ended.has(agent.session)) continue;
       const at = agent.checkout.lastIndexOf("@");
       if (at < 0 || agent.checkout.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) continue;
       const cwd = gitTop(agent.checkout.slice(0, at));
@@ -942,7 +952,8 @@ function isEditOrShellTool(name = "") {
 
 /** PostToolUse signals local detection, or runs a throttled cloud-only scan. */
 export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code", scheduleScan = startCloudConflictScan } = {}) {
-  if (input.hook_event_name !== "PostToolUse") return ctx;
+  // Reads and searches change nothing; PostToolUse now runs for every tool.
+  if (input.hook_event_name !== "PostToolUse" || !isEditOrShellTool(input.tool_name)) return ctx;
   const local = localSettings();
   if (local.enabled && local.port && local.token) {
     fetch(`http://127.0.0.1:${local.port}${LOCAL_CHANGED}`, {
@@ -951,7 +962,7 @@ export async function onToolDone(input, ctx, { cfg, session, tool = "claude-code
     }).catch(() => {});
     return ctx;
   }
-  if (!cfg?.api || !session || !input.cwd || !isEditOrShellTool(input.tool_name)) return ctx;
+  if (!cfg?.api || !session || !input.cwd) return ctx;
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay an edit */ }
   const advice = readCachedConflictAdvice(session, state);

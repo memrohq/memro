@@ -257,10 +257,8 @@ test("memory tools and edit hooks share the file without undoing each other", ()
   allowMemoryTools();
   const both = readSettings();
   assert.ok(both.hooks.PreToolUse.length && both.permissions.allow.length);
-  const postMatchers = both.hooks.PostToolUse.map((group) => group.matcher || "").join("|");
-  assert.match(postMatchers, /Edit\|Write\|MultiEdit\|NotebookEdit/);
-  assert.match(postMatchers, /Bash\|PowerShell\|pwsh\|shell\|exec_command/,
-    "Claude Code observes edit results from each shell-like tool");
+  // No matcher: every tool call reaches the hook, so the apps show each step.
+  assert.deepEqual(both.hooks.PostToolUse.map((group) => group.matcher), [undefined]);
   assert.equal(removeHooks(), true);
   assert.deepEqual(readSettings().permissions.allow, MEMORY_TOOLS, "removing hooks kept the permissions");
   assert.equal(readSettings().hooks?.PostToolUse, undefined, "removing hooks removed the post-tool registration");
