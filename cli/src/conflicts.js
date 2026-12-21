@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
-import { memroHome } from "./home.js";
+import { appendLog, memroHome } from "./home.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -38,7 +38,7 @@ function debugFailure(operation, detail = "") {
   try {
     const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "log.jsonl");
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n", { mode: 0o600 });
+    appendLog(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n");
   } catch { /* diagnostics must never block an edit */ }
 }
 
