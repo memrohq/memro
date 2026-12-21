@@ -38,7 +38,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
 import { detectWorkspace, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
-import { memroHome } from "./home.js";
+import { appendLog, memroHome } from "./home.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -1555,7 +1555,7 @@ const reports = [];
 function log(event) {
   try {
     fs.mkdirSync(path.join(memroHome(), ".memro", "hooks"), { recursive: true });
-    fs.appendFileSync(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
+    appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
   if (!reportTo) return;
   const { session, tool, outcome, resource = "", holder = "", command, term } = event;

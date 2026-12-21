@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
-import { memroHome } from "./home.js";
+import { appendLog, memroHome } from "./home.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -34,11 +34,23 @@ function run(cwd, args, options = {}) {
   }
 }
 
-function debugFailure(operation, detail = "") {
+const REPEAT_MS = 10 * 60 * 1000;
+const lastLogged = new Map();
+
+/** Log a scan failure once per 10 minutes per kind (numbers ignored); the next line says how many were skipped.
+ * The local coordinator repeats the same failure every scan: it once wrote 4.4 million identical lines. */
+export function debugFailure(operation, detail = "", now = Date.now()) {
   try {
     const file = path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "log.jsonl");
+    const text = String(detail).slice(0, 180);
+    const key = `${file} ${operation} ${text.replace(/\d+/g, "#")}`;
+    const seen = lastLogged.get(key);
+    if (seen && now - seen.at < REPEAT_MS) { seen.skipped++; return; }
+    if (lastLogged.size > 1000) lastLogged.clear();
+    lastLogged.set(key, { at: now, skipped: 0 });
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: String(detail).slice(0, 180) }) + "\n", { mode: 0o600 });
+    appendLog(file, JSON.stringify({ at: new Date(now).toISOString(), component: "conflict-prediction", outcome: "unavailable", operation, detail: text,
+      ...(seen?.skipped ? { repeated: seen.skipped } : {}) }) + "\n");
   } catch { /* diagnostics must never block an edit */ }
 }
 
