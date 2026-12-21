@@ -204,6 +204,16 @@ test("Windows checkout matching ignores case and slash direction", () => {
   assert.equal(sameCheckout("C:\\Users\\Freya\\Memro\\done-a", "c:/users/freya/memro/done-a", "win32"), true);
 });
 
+test("Windows checkout matching resolves 8.3 short paths to the long path", () => {
+  const realpath = (value) => value.replace(/C:\\Users\\RUNNER~1/i, "C:\\Users\\runneradmin");
+  assert.equal(sameCheckout(
+    "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\done-a",
+    "C:/Users/runneradmin/AppData/Local/Temp/done-a",
+    "win32",
+    realpath,
+  ), true);
+});
+
 test("--done detects a live Windows board checkout with different path case and separators", async () => {
   const repo = setup("done-windows-peer");
   const branch = `${repo}-a`;

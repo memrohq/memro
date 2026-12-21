@@ -1,16 +1,20 @@
 import path from "node:path";
+import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
 const stopped = new Set(["finished", "stopped", "crashed"]);
 
-export function normalizeCheckout(value, platform = process.platform) {
+export function normalizeCheckout(value, platform = process.platform, realpath = fs.realpathSync.native) {
   const pathApi = platform === "win32" ? path.win32 : path;
-  const normalized = pathApi.resolve(value).replace(/\\/g, "/");
+  let resolved;
+  try { resolved = realpath(value); }
+  catch { resolved = pathApi.resolve(value); }
+  const normalized = pathApi.resolve(resolved).replace(/\\/g, "/");
   return platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-export function sameCheckout(left, right, platform = process.platform) {
-  return normalizeCheckout(left, platform) === normalizeCheckout(right, platform);
+export function sameCheckout(left, right, platform = process.platform, realpath = fs.realpathSync.native) {
+  return normalizeCheckout(left, platform, realpath) === normalizeCheckout(right, platform, realpath);
 }
 
 function withinCheckout(cwd, top, platform) {
