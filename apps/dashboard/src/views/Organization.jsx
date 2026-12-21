@@ -657,6 +657,22 @@ const MODES = [
 // A project id is the CLI's repoIdentity: SHA-256 of the remote's lower-case
 // host and path (ADR 0044). Owners type the repo; the dashboard hashes it the
 // same way. Anything that isn't a repo (an id already, a .memro/project uuid) is kept.
+// The readable half of a typed repo: owner/repo (e.g. memrohq/memro), or null
+// when the line isn't a repo the dashboard can parse.
+export function repoName(line) {
+  let host = "", repoPath = "";
+  const ssh = line.match(/^[^@\s]+@([^:\s]+):(.+)$/);
+  if (ssh) [, host, repoPath] = ssh;
+  else if (/^[a-z]+:\/\//i.test(line)) {
+    try { const u = new URL(line); host = u.hostname; repoPath = u.pathname; } catch { return null; }
+  } else if (/^[\w.-]+\.[a-z]{2,}\/[^\s]+$/i.test(line)) {
+    [host, ...repoPath] = line.split("/"); repoPath = repoPath.join("/");
+  } else return null;
+  repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
+  if (!host || repoPath.split("/").length < 2) return null;
+  return repoPath;
+}
+
 export async function projectIdFor(line) {
   const text = line.trim();
   let host = "", repoPath = "";
@@ -677,7 +693,20 @@ function Sharing({ apiBase, auth, org, manage, notify }) {
   const base = `/tenant/${org.tenant_id}/sharing`;
   const [policy, setPolicy] = useState(null);
   const [busy, setBusy] = useState(false);
+  // id → readable label, remembered from the repo URLs the owner types
+  const [labels, setLabels] = useState(() => {
+    try {
+      const raw = localStorage.getItem(`memro:sharing-labels:${org.tenant_id}`);
+      return raw ? new Map(JSON.parse(raw)) : new Map();
+    } catch { return new Map(); }
+  });
+  // shortcut: labels are per browser; store them server-side next to each
+  // project id (ADR 0045 known gap) to share them across browsers.
+  useEffect(() => {
+    try { localStorage.setItem(`memro:sharing-labels:${org.tenant_id}`, JSON.stringify([...labels.entries()])); } catch {}
+  }, [org.tenant_id, labels]);
   const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+  const labelOf = (id) => labels.get(id) ?? id.slice(0, 8);
 
   useEffect(() => {
     api(apiBase, base, { auth })
@@ -690,10 +719,17 @@ function Sharing({ apiBase, auth, org, manage, notify }) {
     e.preventDefault();
     setBusy(true);
     try {
+      const src = lines(policy.projectsText);
+      const next = new Map(labels);
+      await Promise.all(src.map(async (line) => {
+        const id = await projectIdFor(line);
+        if (id !== line) next.set(id, repoName(line) || id.slice(0, 8));
+      }));
       const saved = await api(apiBase, base, { method: "PUT", auth, json: {
         mode: policy.mode, all_projects: policy.all_projects,
-        projects: await Promise.all(lines(policy.projectsText).map(projectIdFor)), topics: lines(policy.topicsText),
+        projects: await Promise.all(src.map(projectIdFor)), topics: lines(policy.topicsText),
       } });
+      setLabels(next);
       setPolicy({ ...saved, projectsText: (saved.projects || []).join("\n"), topicsText: (saved.topics || []).join("\n") });
       notify("Sharing saved", "It applies to every member's agents now");
     } catch (err) {
@@ -726,9 +762,33 @@ function Sharing({ apiBase, auth, org, manage, notify }) {
               Every repo
             </label>
             {!policy.all_projects && (
-              <Field label="Projects" hint="One repo per line, as github.com/acme/shop or its git URL. Saved as the project id every clone shares.">
-                <textarea className="input font-mono text-[12px] h-24" disabled={!manage} value={policy.projectsText} onChange={(e) => set({ projectsText: e.target.value })} />
-              </Field>
+              <>
+                <Field label="Projects" hint="One repo per line, as github.com/acme/shop or its git URL. Saved as the project id every clone shares.">
+                  <textarea className="input font-mono text-[12px] h-24" disabled={!manage} value={policy.projectsText}                   onChange={async (e) => {
+                    const text = e.target.value;
+                    set({ projectsText: text });
+                    const next = new Map(labels);
+                    for (const line of lines(text)) {
+                      const id = await projectIdFor(line);
+                      if (id !== line) next.set(id, repoName(line) || id.slice(0, 8));
+                    }
+                    setLabels(next);
+                  }} />
+                </Field>
+                {policy.projects?.length && (
+                  <div className="px-5 py-3 border border-line rounded-lg">
+                    <p className="text-[12px] text-subtle">Shared with the team</p>
+                    <ul className="mt-1 space-y-1">
+                      {policy.projects.map((id) => (
+                        <li key={id} className="flex items-center gap-2 px-3 py-1">
+                          <span className="text-[12px] truncate flex-1" title={id}>{labelOf(id)}</span>
+                          <span className="text-[11px] text-muted font-mono truncate" title={id}>{id}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
