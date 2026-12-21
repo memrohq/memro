@@ -193,3 +193,21 @@ if (!fs.existsSync(${JSON.stringify(marker)})) {
   assert.match(r.out, /Landed a on main/);
   assert.deepEqual(git(repo, "log", "-2", "--format=%s").split("\n"), ["a change", "a direct commit to main"], "a landed on top of the new main");
 });
+
+test("when git itself can't write (a sandbox), land says why and how to fix it, not a phantom conflict", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async () => {
+  const repo = setupClean("sandboxed");
+  fs.writeFileSync(path.join(repo, "y.txt"), "main moved\n"); // main moves, so the branch must really rebase
+  git(repo, "commit", "-qam", "main moves");
+  const objects = path.join(repo, ".git", "objects");
+  execFileSync("chmod", ["-R", "a-w", objects]); // what a sandbox does to the shared git folder
+  try {
+    const r = await land(`${repo}-a`);
+    assert.equal(r.code, 1);
+    assert.doesNotMatch(r.out, /Conflicts rebasing/);
+    assert.match(r.out, /Couldn't rebase a onto main: .*permission/i);
+    assert.match(r.out, /sandbox can't write the repo's git folder .* run `memro land` yourself/);
+    assert.ok(r.calls.some((c) => c.route === "/coordination/release"), "the landing lease is freed");
+  } finally {
+    execFileSync("chmod", ["-R", "u+w", objects]);
+  }
+});
