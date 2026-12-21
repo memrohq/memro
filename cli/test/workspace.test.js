@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import "../test-support/workspace-env.js";
 import { detectWorkspace } from "../src/workspace.js";
 
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "memro-workspace-matrix-"));
@@ -13,55 +16,90 @@ delete process.env.MEMRO_SESSION_ID;
 process.env.MEMRO_HOOKS_DIR = path.join(testHome, "hooks");
 fs.mkdirSync(path.join(testHome, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(testHome, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: true }));
-const { handle, sessionOf } = await import("../src/hook.js");
+const { appOf, handle, sessionOf, whereOf } = await import("../src/hook.js");
 const { send } = await import("../src/cli.js");
 
+// Orca 1.4.287 supplies a terminal identity but no provider session id.
+const orcaEnv = {
+  ORCA_TERMINAL_HANDLE: "term_123", ORCA_PANE_KEY: "tab-1:leaf-1", ORCA_TAB_ID: "tab-1",
+  ORCA_WORKSPACE_ID: "workspace-1", ORCA_WORKTREE_ID: "worktree-1", ORCA_AGENT_LAUNCH: "1",
+  ORCA_AGENT_PANE: "1", TERM_PROGRAM: "Orca",
+};
+const orcaTerminal = (cwd) => ({
+  handle: orcaEnv.ORCA_TERMINAL_HANDLE, worktreeId: orcaEnv.ORCA_WORKTREE_ID, worktreePath: cwd,
+  tabId: orcaEnv.ORCA_TAB_ID, leafId: "leaf-1", connected: true, writable: true, orphaned: false, agentIdentity: "codex",
+});
+
 test("workspace conformance: detection, status, approval, wake and inbox delivery", async (t) => {
+  assert.equal(detectWorkspace("codex:before-fixtures").kind, "unknown");
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   const cfg = { api: "https://matrix.test", apiKey: "test" };
   const cases = [
-    ["herdr", { HERDR_ENV: "1", HERDR_PANE_ID: "wrong" }, "w1:p4", "prompt"],
-    ["orca", { ORCA_TERMINAL_HANDLE: "term4" }, "term4", "send"],
+    ["herdr", { HERDR_ENV: "1", HERDR_PANE_ID: "wrong" }, "w1:p4", "prompt", "PreToolUse"],
+    ["orca", orcaEnv, "term_123", "send", "PostToolUse"],
+    ["orca", { ...orcaEnv, ORCA_ENVIRONMENT: "build server" }, "term_123", "send", "PreToolUse", "build server"],
+    ["orca", { ...orcaEnv, ORCA_HOST: "runtime:server-2" }, "term_123", "send", "PostToolUse", "server-2"],
     ["t3", { T3CODE_THREAD_ID: "thread4" }, "thread4", "send"],
     ["vscode", { TERM_PROGRAM: "vscode", VSCODE_TERM_ID: "term5" }, "term5"],
     ["terminal", { TERM_PROGRAM: "Apple_Terminal", TERM_SESSION_ID: "term6" }, "term6"],
     ["terminal", { TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "term7" }, "term7"],
     ["unknown", {}, null],
   ];
-  for (const [i, [kind, env, id, action]] of cases.entries()) {
+  for (const [i, [kind, env, id, action, firstTool, environment]] of cases.entries()) {
     const raw = `01a24732-f3cc-7442-9e6d-699c4e44c5c${i}`;
     const session = sessionOf({ session_id: raw }, "codex");
-    const workspace = { kind, id, verified: !!action };
+    const workspace = { kind, id, verified: !!action, ...(environment && { environment }) };
     const cwd = path.join(testHome, `case-${i}`);
     fs.mkdirSync(cwd);
-    const wakes = [], intents = [], logs = [];
+    const wakes = [], intents = [], logs = [], lookups = [];
     let claim;
-    const run = (bin, args) => {
+    const run = (bin, args, opts) => {
       if (bin === "herdr" && args.at(-1) === "list") {
         return JSON.stringify({ result: { agents: [{ pane_id: id, agent_session: { value: raw } }] } });
       }
+      if (args.includes("show")) {
+        lookups.push({ args, timeout: opts.timeout });
+        return JSON.stringify({ ok: true, result: { terminal: orcaTerminal(cwd) } });
+      }
       wakes.push([bin, ...args]);
     };
-    const detect = (name) => detectWorkspace(name, { ...env, ORCA_AGENT_SESSION_ID: raw, T3CODE_SESSION_ID: raw }, run);
+    const detect = (name, dir) => detectWorkspace(name, kind === "t3" ? { ...env, T3CODE_SESSION_ID: raw } : env, run, dir);
     const event = (hook_event_name, extra) => handle({ session_id: raw, hook_event_name, cwd, ...extra }, cfg, "codex", detect);
     const message = (text) => send({ api: cfg.api, key: cfg.apiKey, from: "claude-code:sender", args: [session, text] },
       { run, has: (bin) => bin !== "orca.cmd", log: (line) => logs.push(line) });
     globalThis.fetch = async (url, init) => {
       const route = new URL(url).pathname;
       const body = init.body && JSON.parse(init.body);
-      if (route === "/coordination/claim" && body.resource === `agents/${session}`) claim = { ...body, reason: body.intent };
+      if (route === "/coordination/claim" && body.resource === `agents/${session}`) {
+        await new Promise((resolve) => setImmediate(resolve));
+        claim = { ...body, reason: body.intent };
+      }
       if (route === "/coordination/intent") intents.push({ ...body, id: String(intents.length) });
       return Response.json(route === "/coordination/active" ? { claims: claim ? [claim] : [], intents } : { granted: true });
     };
-    assert.deepEqual(detect(session), workspace, kind);
-    await event("SessionStart");
+    assert.deepEqual(detect(session, cwd), workspace, kind);
+    if (firstTool) {
+      await event(firstTool, { tool_name: "Read", tool_input: { file_path: "README.md" } });
+      assert.equal(claim?.status.state, "working", `${kind}: first ${firstTool} publishes before returning`);
+      assert.deepEqual(claim.status.workspace, workspace, kind);
+      await event("Stop");
+    } else await event("SessionStart");
     assert.equal(claim.status.state, "idle", kind);
     assert.deepEqual(claim.status.workspace, workspace, kind);
+    if (kind === "orca") {
+      const route = environment ? ["--environment", environment] : [];
+      assert.deepEqual(lookups[0].args, ["terminal", "show", "--terminal", id, "--json", ...route]);
+      assert.ok(lookups[0].timeout > 0 && lookups[0].timeout <= 1000);
+      assert.equal(appOf(claim.reason), `orca ${environment ? encodeURIComponent(environment) + " " : ""}${id}@${os.hostname()}`);
+      assert.doesNotMatch(whereOf(claim.reason), /orca /);
+      if (environment) claim.status.machine = "remote-machine";
+    }
     await message("first message");
     assert.equal(wakes.length, action ? 1 : 0, kind);
     if (action) {
       assert.ok(wakes[0].includes(action) && wakes[0].includes(id), kind);
+      if (environment) assert.deepEqual(wakes[0].slice(-2), ["--environment", environment]);
       assert.match(logs[0], /woke it/);
     } else assert.ok(logs[0].includes(`Queued: will be delivered when ${session} next acts`), kind);
     const prompt = await event("UserPromptSubmit", { prompt: "continue" });
@@ -90,6 +128,49 @@ test("workspace conformance: detection, status, approval, wake and inbox deliver
     assert.doesNotMatch(stop.reason, /first message|during approval|next tool/);
     assert.equal(await event("Stop"), null, "messages delivered only once");
   }
+});
+
+test("an inherited Orca terminal cannot override the workspace matrix or T3 hook", () => {
+  const env = { ...process.env, ...orcaEnv, ORCA_ENVIRONMENT: "inherited-server" };
+  // Start a new test runner with its own test protocol and temporary home.
+  delete env.NODE_TEST_CONTEXT;
+  delete env.MEMRO_HOME;
+  const child = spawnSync(process.execPath, ["--test", "--test-reporter=tap",
+    "--test-name-pattern=^(workspace conformance:|inside T3 Code )",
+    fileURLToPath(import.meta.url), fileURLToPath(new URL("hook.test.js", import.meta.url))],
+    { env, encoding: "utf8", timeout: 60000 });
+  assert.equal(child.status, 0, child.error?.message || child.stdout + child.stderr);
+  assert.match(child.stdout, /# pass 2\b/);
+});
+
+test("Orca verifies one live agent in this checkout and caches only that destination", () => {
+  const cwd = fs.mkdtempSync(path.join(testHome, "orca-checkout-"));
+  const child = path.join(cwd, "src");
+  fs.mkdirSync(child);
+  const good = orcaTerminal(cwd);
+  let count = 0;
+  const run = () => { count++; return JSON.stringify({ ok: true, result: { terminal: good } }); };
+  const detect = (env, runner = run, dir = child) => detectWorkspace("codex:cached01", env, runner, dir).verified;
+  assert.equal(detect(orcaEnv), true);
+  assert.equal(detect(orcaEnv), true);
+  assert.equal(count, 1);
+  assert.equal(detect({ ...orcaEnv, ORCA_TERMINAL_HANDLE: "term_other" }), false);
+  assert.equal(detect({ ...orcaEnv, ORCA_ENVIRONMENT: "remote" }, () => { throw Error("offline"); }), false);
+  assert.equal(detect(orcaEnv, run, testHome), false);
+  for (const [index, override] of [
+    { worktreeId: "another" }, { worktreePath: testHome + "-other" }, { tabId: "another" },
+    { agentIdentity: "claude" }, { agentIdentity: undefined }, { connected: false }, { writable: false }, { orphaned: true },
+  ].entries()) {
+    const fake = () => JSON.stringify({ ok: true, result: { terminal: { ...good, ...override } } });
+    assert.equal(detectWorkspace(`codex:negative${index}`, orcaEnv, fake, cwd).verified, false, JSON.stringify(override));
+  }
+  const ambiguous = () => JSON.stringify({ ok: true, result: { terminal: [good, good] } });
+  assert.equal(detect(orcaEnv, ambiguous), false);
+  const before = count;
+  assert.equal(detect({ ...orcaEnv, ORCA_SESSION_ID: "cached01" }), true);
+  assert.equal(detect({ ...orcaEnv, ORCA_AGENT_SESSION_ID: "different" }), false);
+  assert.equal(detect({ ...orcaEnv, ORCA_PAIRING_CODE: "private" }), false);
+  assert.equal(count, before, "legacy session ids remain authoritative");
 });
 
 test("workspace adapter matrix verifies herdr, Orca, and T3 and keeps plain terminals inbox-capable", () => {

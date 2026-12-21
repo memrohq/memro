@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import "../test-support/workspace-env.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-board-accuracy-"));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
-process.env.HERDR_ENV = "0";
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 
