@@ -103,6 +103,18 @@ risk, and the final safety gate is landing, not editing.
   expected-old-value `update-ref` and an automatic retry are next), with
   tests isolated from shared services where possible.
 
+## Offline (amended 2026-12-22)
+
+A machine that can't reach Memro Cloud **never grants a new exclusive claim
+from cached state**: two disconnected machines would both believe they own
+the resource. Exclusive and shared resource claims (`memro claim`, MCP
+`claim_task`, the `land` lease) go only to the cloud, so offline they fail
+closed. File holds stay local by design: strict within one machine, advisory
+across machines. Offline, advisory coordination continues with an offline
+indicator; a lease that expired can be taken under the server's rules; on
+reconnection local state is reconciled and a cached exclusive claim is never
+assumed valid.
+
 ## Order
 
 | # | Step | Builds on |
