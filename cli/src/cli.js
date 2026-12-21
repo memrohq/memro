@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { sessionMatches } from "./workspace.js";
+import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
@@ -1101,11 +1101,11 @@ function promptHerdr(status, to, run, has) {
   }
 }
 
-/** The same for an idle agent in a T3 Code thread or an Orca terminal on this machine:
+/** The same for an idle agent in a T3 Code thread or an Orca terminal:
  * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
 const APPS = {
   t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
-  orca: { where: "Orca terminal", bin: (has) => orcaCli(has), args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
+  orca: { where: "Orca terminal", bin: orcaCli, args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
 };
 export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
   return promptApp(await agentStatus(api, key, to), run, has);
@@ -1113,19 +1113,16 @@ export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) 
 
 function promptApp(status, run, has) {
   const workspace = status?.status?.workspace;
-  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || status.status.machine !== os.hostname() || !status.reason?.startsWith("idle")) return "";
+  if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || !status.reason?.startsWith("idle")) return "";
+  if (status.status.machine !== os.hostname() && !(workspace.kind === "orca" && workspace.environment)) return "";
   const app = APPS[workspace.kind];
   const bin = app.bin(has);
   if (!bin) return "";
   try {
     const args = app.args(workspace.id);
-    if (process.platform === "win32" && app === APPS.orca && /\.cmd$/i.test(bin)) {
-      if (!/^[\w.:-]+$/.test(workspace.id)) return "";
-      const command = `"${bin}" ${args.map(cmdQuote).join(" ")}`;
-      run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], { stdio: "ignore", timeout: 30_000, windowsHide: true });
-    } else {
-      run(bin, args, { stdio: "ignore", timeout: 30_000 });
-    }
+    const options = { stdio: "ignore", timeout: 30_000 };
+    if (app === APPS.orca) runOrca(run, bin, workspace, args, options);
+    else run(bin, args, options);
     return app.where;
   } catch {
     return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
@@ -1138,17 +1135,6 @@ const t3Installed = () => {
   const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
   return exe || "";
 };
-// Orca's CLI is `orca-ide` on Linux (plain `orca` there is the GNOME screen reader); the
-// macOS app carries it inside the bundle when it isn't linked onto PATH.
-// shortcut: Windows' orca.cmd needs a shell to run, so Orca agents there aren't woken yet.
-const orcaCli = (has) => {
-  if (process.platform === "win32") return has("orca.cmd") ? "orca.cmd" : has("orca.exe") ? "orca.exe" : "";
-  const name = process.platform === "linux" ? "orca-ide" : "orca";
-  if (has(name)) return name;
-  const bundled = "/Applications/Orca.app/Contents/Resources/bin/orca";
-  return process.platform === "darwin" && fs.existsSync(bundled) ? bundled : "";
-};
-const cmdQuote = (arg) => `"${String(arg).replaceAll('"', '""')}"`;
 const sameDir = (a = "", b = "") => {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return norm(a) === norm(b);

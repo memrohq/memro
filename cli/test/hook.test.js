@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isolateGit } from "../test-support/git-env.js";
+import "../test-support/workspace-env.js";
 
 // Isolate HOME so tests never touch real configs.
 const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
@@ -16,10 +17,6 @@ fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabl
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
-// This suite runs under ordinary terminals and herdr. Do not let a developer's
-// herdr session turn unrelated status tests into real CLI lookups; workspace
-// adapter coverage supplies an explicit fake environment and CLI instead.
-delete process.env.HERDR_ENV;
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");

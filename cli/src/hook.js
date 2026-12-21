@@ -274,8 +274,7 @@ export const herdrPaneForSession = (session, env = process.env, run = execFileSy
 /** This T3 Code thread, as "t3 <thread>@<host>", or "". T3 sets the id in its agents' environment. */
 export const t3Thread = (env = process.env) => (env.T3CODE_THREAD_ID ? `t3 ${env.T3CODE_THREAD_ID}@${os.hostname()}` : "");
 
-/** This Orca terminal, as "orca <handle>@<host>", or "". Orca exports the handle into its terminals. */
-export const orcaTerminal = (env = process.env) => (env.ORCA_TERMINAL_HANDLE ? `orca ${env.ORCA_TERMINAL_HANDLE}@${os.hostname()}` : "");
+export { orcaTerminal } from "./workspace.js";
 
 /** The saved key and API: $MEMRO_API_KEY / $MEMRO_API_URL, else memro connect's credentials. */
 export function loadConfig(env = process.env) {
@@ -434,7 +433,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = details.workspace || detectWorkspace(session);
+  const workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
@@ -1046,7 +1045,7 @@ function firstSighting(session, key) {
 }
 
 /** What to print for one hook event: a hook response, or null to stay silent. */
-export async function handle(input, cfg, tool = "claude-code", workspaceFor = detectWorkspace) {
+export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   if (!TOOLS[tool]) return null;
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
@@ -1098,7 +1097,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor = de
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
-      workspace: workspaceFor(session),
+      workspaceFor,
     });
     // An approval hook is observational. Never decide a request or consume
     // messages on an event that cannot inject them into the model context.
@@ -1179,10 +1178,12 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     // Reads and searches now reach this hook too; only an edit or command moves
     // the status at once, so a fast agent stays inside the per-session rate limit.
     const moved = now && now !== last.now && /^(Editing|Running) /.test(now);
-    if (moved || prs.length || test !== last.test || last.state !== "working"
+    if (moved || prs.length || test !== last.test || !last.status || last.state !== "working"
         || Date.now() - Number(last.at || 0) >= 10_000) {
-      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test, workspace: workspaceFor(session) }).catch(() => {});
-      if (last.state === "waiting_for_you") await status;
+      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test, workspaceFor }).catch(() => {});
+      // A launch with an argv prompt may skip UserPromptSubmit entirely.
+      // Publish the first working claim before this hook process exits.
+      if (!last.status || last.state !== "working") await status;
     }
     // What the agent tells the user between tool calls (the lines a terminal
     // shows), then this tool call as a step. Every call is shared: PreToolUse
@@ -1206,8 +1207,8 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   if (taskChanged) writeTask(session, exposedTask);
   const now = activityStep(input, tool);
   const test = testStatus(input, last);
-  if ((now && now !== last.now) || taskChanged || last.state !== "working" || Date.now() - last.at >= 10_000) {
-    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test, workspace: workspaceFor(session) }).catch(() => {});
+  if ((now && now !== last.now) || taskChanged || !last.status || last.state !== "working" || Date.now() - last.at >= 10_000) {
+    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test, workspaceFor }).catch(() => {});
   }
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
   if (input.status_only) return null;
@@ -1231,7 +1232,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   if (gitCommitOrPush) {
     const task = readTask(session) || taskOf(input.plan || input.last_step || "");
     if (task && !readTask(session)) writeTask(session, task);
-    await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspace: workspaceFor(session) }).catch(() => {});
+    await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspaceFor }).catch(() => {});
   }
   const warnings = ruleWarnings(input, tool, session);
   if (command && GIT_WIPES.test(command)) {

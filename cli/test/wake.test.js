@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import "../test-support/workspace-env.js";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
 process.env.USERPROFILE = process.env.HOME;
@@ -119,6 +120,20 @@ test("an idle agent in a T3 Code thread on this machine gets the wake as its nex
   board("claude-code:bbb5f032", `idle · shop — x [/w@${os.hostname()}]`);
   assert.equal(await wakeInApp("http://api", "k", "claude-code:bbb5f032", run, () => true), "");
   assert.equal(calls.length, 2);
+});
+
+test("a sender's own paired server cannot redirect a local Orca wake", async (t) => {
+  process.env.ORCA_ENVIRONMENT = "another-server";
+  t.after(() => { delete process.env.ORCA_ENVIRONMENT; });
+  const to = "codex:abcd1234";
+  const calls = [];
+  const run = (_bin, args) => calls.push(args);
+  board(to, `idle [orca term_1@${os.hostname()}]`);
+  assert.equal(await wakeInApp("http://api", "k", to, run, (bin) => bin !== "orca.cmd"), "Orca terminal");
+  assert.deepEqual(calls[0].slice(-2), ["--environment", "local"]);
+  board(to, "idle [orca term_1@another-machine]");
+  assert.equal(await wakeInApp("http://api", "k", to, run, () => true), "");
+  assert.equal(calls.length, 1, "another machine needs an explicit paired destination");
 });
 
 test("an idle agent in an Orca terminal on this machine is prompted through Orca's CLI", async () => {

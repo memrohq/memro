@@ -29,11 +29,16 @@ the same files, the stale branch gets a separate warning once per target tip.
 | Workspace | Idle wake |
 |---|---|
 | herdr | Verified session and pane, locally or via a saved machine |
-| Orca | Verified local terminal handle |
+| Orca | Verified terminal on the local or named paired server |
 | T3 Code | Verified local thread |
 | VS Code terminal | Queued until the agent next acts |
 | Terminal.app, iTerm and other terminals | Queued until the agent next acts |
 | Unknown | Queued until the agent next acts |
+
+Without a provider session ID, Memro asks Orca to confirm a live, writable
+terminal running the expected agent in this checkout. Lookup and wake use
+the same Orca environment. A pairing code alone stays private and the
+message remains queued.
 
 Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the

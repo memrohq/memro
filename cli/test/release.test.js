@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import "../test-support/workspace-env.js";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-release-test-"));
-delete process.env.HERDR_ENV;
 const { main } = await import("../src/cli.js");
 
 /** Run `release …` against a fake Memro API holding `claims`. */

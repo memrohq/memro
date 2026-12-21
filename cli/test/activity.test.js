@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import "../test-support/workspace-env.js";
 
 process.env.MEMRO_HOOKS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-activity-test-"));
 const { shareActivity } = await import("../src/hook.js");
