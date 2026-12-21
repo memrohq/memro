@@ -97,6 +97,45 @@ output flood, reboot), and not before:
 for capacity"), with active and queued agents, free memory and CPU load.
 Nothing else (resume, coordinator move, adapters) belongs to Phase 1.
 
+Each `memrod run` takes a ticket under `~/.memro/memrod/` before creating a
+worktree or starting the agent. An OS lock serializes admission across
+terminals. The oldest queued ticket goes first. Each supervisor holds a
+second lock on its ticket until exit. A crash or reboot releases that lock,
+so the next inspection removes the stale ticket without replaying the task.
+Tickets contain a short ID, adapter, limits and admission flag, never the
+prompt. `memrod status` and `memro status` use the same IDs and wait reasons.
+
+| Environment variable | Default | Meaning |
+|---|---:|---|
+| `MEMROD_MAX_AGENTS` | 4 | Concurrent agents across launches sharing this Memro home |
+| `MEMROD_MEM_CLAUDE_MB` | 512 | MiB reserved per Claude or Claude Code agent |
+| `MEMROD_CPU_CLAUDE` | 0.5 | CPU cores reserved per Claude or Claude Code agent |
+| `MEMROD_MEM_CODEX_MB` | 256 | MiB reserved per Codex agent |
+| `MEMROD_CPU_CODEX` | 0.25 | CPU cores reserved per Codex agent |
+| `MEMROD_OUTPUT_BYTES` | 262144 | Ordinary display bytes per second, minimum 64 |
+| `MEMROD_FRAME_BYTES` | 8388608 | JSON line buffer in bytes, minimum 8192 |
+| `MEMROD_ACTIVITY_LINES` | 100 | Pending shared activity lines, plus one truncation marker |
+| `MEMROD_CONTROL_SLOTS` | 4 | Concurrent control handlers before the pipe applies backpressure |
+| `MEMROD_LOG_MB` | 10 | MiB per runtime log file |
+| `MEMROD_LOG_KEEP` | 3 | Rotated files in addition to the current file (0–1000) |
+
+Limits are positive integers except for fractional CPU cores and zero
+retained logs. Each launch records its own reservations. The lowest cap on
+live tickets governs new starts. Lowering the cap leaves running agents
+alone. Admission checks available memory and CPU headroom against the new
+estimate plus active reservations, conservatively allowing for agents that
+have yet to reach peak use. Linux and macOS use one-minute load average
+against logical cores. Windows samples busy cores. Memory is Linux
+`MemAvailable`, macOS free plus inactive pages, or Windows available physical
+memory. Failed measurements prevent a start.
+
+Only ordinary output is rate limited. It shows `[output truncated]` on
+overflow. Errors go to stderr and permissions and lifecycle events take
+the control path. A permission request that itself exceeds the JSON frame
+limit gets an explicit denial and error, so a truncated command can never
+be approved. The runtime log (`memrod.log`, then `.1` through `.3` by
+default) records only IDs, adapters, timestamps and transitions.
+
 ## Alternatives considered
 
 - **A terminal multiplexer of our own.** Rejected on 2026-12-02; people

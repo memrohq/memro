@@ -21,6 +21,8 @@ import (
 // The test binary also plays the agent CLIs: MEMROD_FAKE=claude or codex.
 func TestMain(m *testing.M) {
 	switch os.Getenv("MEMROD_FAKE") {
+	case "flood":
+		fakeFlood()
 	case "claude":
 		fakeClaude()
 	case "codex":
@@ -34,6 +36,8 @@ func TestMain(m *testing.M) {
 	default:
 		// Set once, not per test: a run's goroutines can outlive the test that started it.
 		self, _ := os.Executable()
+		// Fake agents must not depend on the CI host's current load.
+		hostResources = func() (resources, error) { return resources{8192, 0, 8}, nil }
 		claudeBin, codexBin, pollEvery = self, self, 10*time.Millisecond
 		os.Exit(m.Run())
 	}
@@ -210,6 +214,7 @@ func setup(t *testing.T, reply string) (*fakeMemro, string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("MEMRO_HOME", home)
 	f := &fakeMemro{reply: reply}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)

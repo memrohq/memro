@@ -21,6 +21,7 @@ import (
 // there: an agent started here is one session to both.
 func memroDir(parts ...string) string {
 	home, _ := os.UserHomeDir()
+	home = cmp(os.Getenv("MEMRO_HOME"), home)
 	return filepath.Join(append([]string{home, ".memro"}, parts...)...)
 }
 
@@ -237,6 +238,7 @@ type activityLine struct {
 // activity batches what a run's agent does and says, and sends it every 2 s
 // while the account shares activity.
 type activity struct {
+	limit   int
 	m       *memro
 	mu      sync.Mutex
 	pending []activityLine
@@ -246,9 +248,13 @@ type activity struct {
 func (a *activity) add(kind, text string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.off {
-		a.pending = append(a.pending, activityLine{Kind: kind, Text: text})
+	if a.off || len(a.pending) > a.limit {
+		return
 	}
+	if len(a.pending) == a.limit {
+		kind, text = "message", truncated
+	}
+	a.pending = append(a.pending, activityLine{Kind: kind, Text: limitText(text, 2000)})
 }
 
 // flush sends what's pending as session, in batches the server accepts.

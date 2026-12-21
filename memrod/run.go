@@ -30,7 +30,7 @@ type runOptions struct {
 // run starts an agent on a task in its own worktree (or here) and answers its
 // permission prompts with the user's replies from Memro or this terminal
 // (ADR 0039). Memro has no agent loop of its own.
-func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer) error {
+func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer) (result error) {
 	drive := drivers[o.agent]
 	if drive == nil || strings.TrimSpace(o.task) == "" {
 		return fmt.Errorf("usage: memrod run <claude|codex> \"<task>\" [--here] [-- <agent flags>]")
@@ -39,6 +39,26 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	if err != nil {
 		return err
 	}
+	parent := ctx
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	l, err := readLimits()
+	if err != nil {
+		return err
+	}
+	release, err := localScheduler(l).acquire(ctx, o.agent, stdout)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		event := "completed"
+		if parent.Err() != nil {
+			event = "stopped"
+		} else if result != nil {
+			event = "failed"
+		}
+		release(event)
+	}()
 	stdout = &lockedWriter{w: stdout} // prompts and the agent's output print from different goroutines
 	slug := slugOf(o.task)
 	cwd, err := os.Getwd()
@@ -58,7 +78,11 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		go func() {
 			sc := bufio.NewScanner(terminal)
 			for sc.Scan() {
-				lines <- sc.Text()
+				select {
+				case lines <- sc.Text():
+				case <-ctx.Done():
+					return
+				}
 			}
 		}()
 	}
@@ -80,7 +104,11 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	// Memro or the terminal ("" if the run was stopped); only a person's reply
 	// counts unless anyone.
 	wait := func(st, label, prompt string, anyone bool) string {
-		<-ready
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return ""
+		}
 		asking.Lock()
 		defer asking.Unlock()
 		// The hook's own "waiting for you" status names the session's task, so
@@ -119,10 +147,10 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	// What the agent does and says reaches the apps only if the account shares activity.
 	var act *activity
 	if m.sharesActivity(ctx) {
-		act = &activity{m: m}
+		act = &activity{m: m, limit: l.activityLines}
 		fmt.Fprintln(stdout, "Sharing this agent's steps and messages with your Memro apps (turn it off in the apps' settings).")
 	}
-	out := func(text string, quiet bool) {
+	out := boundedOutput(l.outputBytes, func(text string, quiet bool) {
 		if act != nil {
 			kind := "message"
 			if quiet {
@@ -134,19 +162,15 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 			text = "\x1b[2m" + text + "\x1b[0m"
 		}
 		fmt.Fprintln(stdout, text)
-	}
+	})
 
-	agent, err := drive(ctx, driverArgs{cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, idle: idle, out: out})
+	agent, err := drive(ctx, driverArgs{limits: l, cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, idle: idle, out: out, cancelPrompts: cancelRun})
 	if err != nil {
 		return err
 	}
 	session = agent.session
 	fmt.Fprintf(stdout, "Session %s: answer its prompts here or in the Memro app on your phone\n", session)
 	close(ready) // prompts wait for this, so they print after the line above
-	go func() {
-		<-ctx.Done()
-		agent.stop()
-	}()
 	stopSharing := make(chan struct{})
 	// A status lasts at most 2 h on the server: renew it, so a long task or a
 	// prompt nobody answered yet stays on the board and in the apps.

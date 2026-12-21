@@ -32,6 +32,11 @@ function cached() {
   }
 }
 
+// Status is local. Never download a binary or require connectivity to read it.
+export function installedMemrod() {
+  return process.env.MEMROD_BIN || (onPath("memrod") ? "memrod" : cached());
+}
+
 /** The memrod to run: $MEMROD_BIN, memrod on PATH, or the latest release's,
  * downloaded once per release and checked against its .sha256. */
 export async function findMemrod({ env = process.env, fetchImpl = fetch, log = () => {} } = {}) {
