@@ -387,3 +387,14 @@ test("VS Code (Copilot) gets an instructions file that applies to every file", (
   assert.equal(uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter }), true);
   assert.equal(fs.existsSync(rulesFile), false);
 });
+
+test("connect says which memory a folder uses, and --project pins it", async () => {
+  const { memoryLine } = await import("../src/cli.js");
+  const folder = fs.mkdtempSync(path.join(TEST_DIR, "plain-"));
+  assert.match(memoryLine("user", folder), /global here/);
+  assert.ok(!fs.existsSync(path.join(folder, ".memro")));
+  assert.match(memoryLine("project", folder), /kept for plain-.*created \.memro\/project/);
+  assert.match(fs.readFileSync(path.join(folder, ".memro", "project"), "utf8"), /^[0-9a-f-]{36}\n$/);
+  assert.match(memoryLine("project", folder), /uses \.memro\/project/);
+  assert.match(memoryLine("user", folder), /kept per repo/, "once pinned, the folder has its own memory");
+});

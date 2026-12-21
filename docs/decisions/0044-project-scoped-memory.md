@@ -38,6 +38,22 @@ memories plus global ones, and never another project's.
    `.memro/project` on first use, committed with the repo's rules (ADR 0037)
    so every clone shares it. Outside a repo there is no project: memory stays
    global. The working directory alone is never the identity.
+
+   *Amended 2026-12-21.* The first match wins:
+   1. A committed `.memro/project` at the repo's top. A renamed repo, a fork,
+      or a repo that gains a remote later keeps its memory.
+   2. The remote's identity.
+   3. A new id written to `.memro/project`.
+   4. Outside a repo, a `.memro/project` in the folder or a parent below the
+      home folder, so a plain folder can opt in.
+   5. Outside a repo, the one repo this session's recent edits are in (an agent
+      started in a folder of several repos). Edits in two repos stay global.
+
+   `connect --project` writes `.memro/project`: the remote's id in a repo, so
+   clones agree before it is committed, or a new id in a plain folder. Plain
+   `connect` says which memory the folder uses. `memro doctor` reports a
+   server whose `remember` has no `project_id`, which is what hosted MCP ran
+   until the memro-cloud core pin caught up (2026-12-21).
 3. **Passing the project.** The hooks already see every `mcp__memro__*` call
    and rewrite the coordination ones to add the session (`hook.js`, PreToolUse,
    `updatedInput`); they add `project_id` to the memory calls the same way.

@@ -1542,6 +1542,93 @@ test("activity: the agent's messages between tool calls are shared once each", a
   assert.deepEqual(shared, ["The live stream has no timeout; checking the server's keep-alives.", "The server pings every 25 seconds."]);
 });
 
+// Project identity outside the simple "repo with a remote" case (ADR 0044).
+const plainFolder = (name) => fs.mkdtempSync(path.join(TEST_DIR, `${name}-`));
+const pinFile = (dir, id) => { fs.mkdirSync(path.join(dir, ".memro"), { recursive: true }); fs.writeFileSync(path.join(dir, ".memro", "project"), `${id}\n`); };
+const memoryCall = (cwd, session = "proj123456") => handle({ hook_event_name: "PreToolUse", session_id: session, cwd,
+  tool_name: "mcp__memro__remember", tool_input: { content: "a decision" } }, cfg);
+
+test("project: a folder that isn't a git repo saves to global memory and writes no file", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  const folder = plainFolder("not-git");
+  fs.mkdirSync(path.join(folder, "src"));
+  assert.equal(projectOf(folder), "");
+  assert.equal(projectOf(path.join(folder, "src")), "");
+  assert.ok(!fs.existsSync(path.join(folder, ".memro")), "nothing is written into a plain folder");
+  serve(() => ({ granted: true }));
+  assert.equal(await memoryCall(folder), null, "remember goes through without a project");
+});
+
+test("project: a plain folder marked with .memro/project keeps its memory apart, from any subfolder", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  const folder = plainFolder("marked");
+  pinFile(folder, "notes-project");
+  fs.mkdirSync(path.join(folder, "a", "b"), { recursive: true });
+  assert.equal(projectOf(folder), "notes-project");
+  assert.equal(projectOf(path.join(folder, "a", "b")), "notes-project");
+  serve(() => ({ granted: true }));
+  assert.equal((await memoryCall(path.join(folder, "a"))).hookSpecificOutput.updatedInput.project_id, "notes-project");
+});
+
+test("project: the search for .memro/project stops at the home folder", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  pinFile(HOME, "home-wide");
+  try {
+    const inHome = fs.mkdtempSync(path.join(HOME, "scratch-"));
+    assert.equal(projectOf(inHome), "", "a file in the home folder doesn't make every folder one project");
+  } finally {
+    fs.rmSync(path.join(HOME, ".memro", "project"), { force: true });
+  }
+});
+
+test("project: a committed .memro/project wins over the remote, so a renamed repo or a fork keeps its memory", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  const repo = memoryRepo("renamed");
+  const before = projectOf(repo);
+  pinFile(repo, before);
+  execFileSync("git", ["remote", "set-url", "origin", "git@github.com:someone/fork.git"], { cwd: repo });
+  assert.equal(projectOf(repo), before, "the pinned id survives a new remote");
+  const local = plainFolder("later-remote");
+  execFileSync("git", ["init", "-q"], { cwd: local });
+  const id = projectOf(local);
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/published.git"], { cwd: local });
+  assert.equal(projectOf(local), id, "adding a remote later doesn't move the memory");
+});
+
+test("project: an agent started in a folder of several repos uses the repo its edits are in, and only one", async () => {
+  const { projectOf } = await import("../src/hook.js");
+  const parent = plainFolder("workspace");
+  const shop = path.join(parent, "shop");
+  const blog = path.join(parent, "blog");
+  for (const [dir, name] of [[shop, "shop"], [blog, "blog"]]) {
+    fs.mkdirSync(dir);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["remote", "add", "origin", `git@github.com:memrohq/${name}.git`], { cwd: dir });
+  }
+  const edits = (session, files) => {
+    fs.mkdirSync(path.join(HOME, ".memro", "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(HOME, ".memro", "hooks", `edits-${session}.json`),
+      JSON.stringify(files.map((f) => ({ resource: f, checkout: `${parent}@host` }))));
+  };
+  edits("one-repo", [path.join(shop, "a.js"), path.join(shop, "b.js")]);
+  assert.equal(projectOf(parent, "one-repo"), repoIdentity(shop));
+  edits("two-repos", [path.join(shop, "a.js"), path.join(blog, "post.md")]);
+  assert.equal(projectOf(parent, "two-repos"), "", "edits in two repos: don't guess");
+  assert.equal(projectOf(parent, "no-edits"), "", "no edits yet: global");
+});
+
+test("project: pinProject writes the id a folder or repo should keep, once", async () => {
+  const { pinProject } = await import("../src/hook.js");
+  const repo = memoryRepo("pin");
+  const first = pinProject(repo);
+  assert.deepEqual([first.id, first.created], [repoIdentity(repo), true], "a repo with a remote pins the remote's id, the same in every clone");
+  assert.equal(pinProject(repo).created, false);
+  const folder = plainFolder("pin-plain");
+  const plain = pinProject(folder);
+  assert.match(plain.id, /^[0-9a-f-]{36}$/);
+  assert.equal(pinProject(folder).id, plain.id);
+});
+
 test("an app message arrives even when the account's whole coordination list times out", async () => {
   calls = [];
   globalThis.fetch = async (url, init) => {

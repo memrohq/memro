@@ -7,7 +7,7 @@ import { memroHome } from "./home.js";
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
 import { run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
 import { rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
@@ -598,6 +598,7 @@ async function connect(opts) {
       ui.fail(c.name.padEnd(width), err.message);
     }
   }
+  if (ok) ui.line(memoryLine(scope, cwd));
   ui.gap();
   if (usedEnvKey) {
     ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);
@@ -609,6 +610,21 @@ async function connect(opts) {
     "Manage or revoke the key in the dashboard → API keys.",
     ...(ok ? ["★ Find Memro useful? A star helps others find it: https://github.com/memrohq/memro"] : []),
   );
+}
+
+/** Which memory agents in `cwd` use. "Only this project" pins it, so the choice also keeps the memory apart. */
+export function memoryLine(scope, cwd) {
+  const name = path.basename(cwd);
+  if (scope === "project" && !isHomeOrRoot(cwd)) {
+    try {
+      const { dir, created } = pinProject(cwd);
+      return `Memory: kept for ${path.basename(dir)} (${created ? "created" : "uses"} .memro/project${created ? "; commit it so clones share it" : ""})`;
+    } catch (err) {
+      return `Memory: couldn't write .memro/project (${err.message}); memories here stay global`;
+    }
+  }
+  if (projectOf(cwd)) return `Memory: kept per repo; here, ${name}'s`;
+  return "Memory: global here (not a repo). Run `npx memro-cli connect --project` in a folder to keep its memory apart";
 }
 
 function printManual(creds) {

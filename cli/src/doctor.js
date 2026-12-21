@@ -102,7 +102,9 @@ function parseAuth(header) {
   return key ? { key } : {};
 }
 
-/** Ask the MCP server for its tools: { ok, status, tools } or { ok: false, error }. */
+/** Ask the MCP server for its tools: { ok, status, tools, projectMemory } or { ok: false, error }.
+ * `projectMemory` says whether `remember` takes the project the hook adds (ADR 0044): an older
+ * server drops it and saves every memory for all projects. */
 export async function checkServer(url, key) {
   let res;
   try {
@@ -121,7 +123,9 @@ export async function checkServer(url, key) {
   const text = await res.text();
   const json = text.trimStart().startsWith("{") ? text : text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).pop();
   try {
-    return { ok: true, tools: JSON.parse(json).result.tools.length };
+    const tools = JSON.parse(json).result.tools;
+    const remember = tools.find((t) => t.name === "remember");
+    return { ok: true, tools: tools.length, projectMemory: !remember || Boolean(remember.inputSchema?.properties?.project_id) };
   } catch {
     return { ok: false, error: "unexpected reply from the server" };
   }
@@ -206,6 +210,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       const res = await probe(url, key);
       if (res.ok) row.tools = res.tools;
       else row.problem = res.error;
+      if (res.ok && res.projectMemory === false) row.problem = "the server keeps no project memory (an older Memro server): every memory is shared by all your projects";
     }
     Object.assign(row, reportingHealth(c, scopes, cwd, active.scope));
     if (ignoredProject && !row.problem) row.problem = `uses the global config: ${CODEX_UNTRUSTED}`;
