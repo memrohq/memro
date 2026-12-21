@@ -942,42 +942,54 @@ async function land(opts) {
   }
   if (r.handoff_summary) console.log(`Landed before you: ${r.handoff_summary}`);
 
-  const base = git("merge-base", branch, target);
-  try {
-    git("rebase", target);
-  } catch {
-    const files = git("diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
-    process.exitCode = 1;
-    // The lease stays ours (10 minutes, renewed when this runs again), so nobody lands under us while we resolve.
-    console.log(`Conflicts rebasing ${branch} onto ${target} in: ${files.join(", ")}`);
-    console.log(`What landed on ${target} since you branched, in those files:`);
-    console.log(git("log", "--format=  %h %s", `${base}..${target}`, "--", ...files) || "  (nothing listed)");
-    return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
-      "run the tests, then run `land` again.");
-  }
-  // Git merging cleanly doesn't mean the changes work together (ADR 0047 §6):
-  // run the tests on the rebased branch, which is exactly what main will become.
+  // Rebase, test, then fast-forward only if main is still what was tested. If
+  // main moved during the tests (a direct commit), try again on the new main
+  // (ADR 0047 §6), a few times, before giving up.
+  const attempts = Number(process.env.MEMRO_LAND_ATTEMPTS ?? 3);
   const testCmd = opts.test || landTestCommand(mainDir);
-  if (testCmd) {
-    console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
-    const run = spawnSync(testCmd, { shell: true, stdio: "inherit", timeout: Number(process.env.MEMRO_LAND_TEST_SECONDS ?? 600) * 1000 });
-    if (run.status !== 0) {
+  let changedFiles = [];
+  for (let attempt = 1; ; attempt++) {
+    const base = git("merge-base", branch, target);
+    try {
+      git("rebase", target);
+    } catch {
+      const files = git("diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
+      process.exitCode = 1;
+      // The lease stays ours (10 minutes, renewed when this runs again), so nobody lands under us while we resolve.
+      console.log(`Conflicts rebasing ${branch} onto ${target} in: ${files.join(", ")}`);
+      console.log(`What landed on ${target} since you branched, in those files:`);
+      console.log(git("log", "--format=  %h %s", `${base}..${target}`, "--", ...files) || "  (nothing listed)");
+      return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
+        "run the tests, then run `land` again.");
+    }
+    // Git merging cleanly doesn't mean the changes work together: run the tests
+    // on the rebased branch, which is exactly what main will become.
+    if (testCmd) {
+      console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
+      const run = spawnSync(testCmd, { shell: true, stdio: "inherit", timeout: Number(process.env.MEMRO_LAND_TEST_SECONDS ?? 600) * 1000 });
+      if (run.status !== 0) {
+        process.exitCode = 1;
+        await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+        return console.log(`The tests failed on ${branch} combined with ${target}${run.error ? ` (${run.error.code || run.error.message})` : ""}. ` +
+          `Nothing landed. Your branch is rebased: fix it, commit, and run \`land\` again.`);
+      }
+    } else if (attempt === 1) {
+      console.log("No tests ran: pass --test \"<cmd>\" or put the command in .memro/land-test to land only when they pass.");
+    }
+    changedFiles = rangesBetween(mainDir, target, branch);
+    try {
+      git("-C", mainDir, "merge", "--ff-only", branch);
+      break;
+    } catch {
+      // main moved during the tests: what was tested isn't what would land.
+      if (attempt < attempts) {
+        console.log(`${target} changed while the tests ran; trying again on the new ${target} (attempt ${attempt + 1} of ${attempts}).`);
+        continue;
+      }
       process.exitCode = 1;
       await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
-      return console.log(`The tests failed on ${branch} combined with ${target}${run.error ? ` (${run.error.code || run.error.message})` : ""}. ` +
-        `Nothing landed. Your branch is rebased: fix it, commit, and run \`land\` again.`);
+      return console.log(`${target} kept changing while the tests ran (${attempts} tries). Nothing landed; run \`land\` again when it's quieter.`);
     }
-  } else {
-    console.log("No tests ran: pass --test \"<cmd>\" or put the command in .memro/land-test to land only when they pass.");
-  }
-  const changedFiles = rangesBetween(mainDir, target, branch);
-  try {
-    git("-C", mainDir, "merge", "--ff-only", branch);
-  } catch {
-    // main moved during the tests (someone committed there directly): what was tested isn't what would land.
-    process.exitCode = 1;
-    await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
-    return console.log(`${target} changed while the tests ran. Nothing landed; run \`land\` again to test on the new ${target}.`);
   }
   if (changedFiles.length) {
     try {

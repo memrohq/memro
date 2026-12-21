@@ -467,6 +467,35 @@ function targetWorktree(cwd, deadline) {
   return { checkout: "", branch: "", dir: "" };
 }
 
+/** A worktree's base went stale in a way that matters (ADR 0047): the branch it
+ * lands on moved since this branch split off, and changed files this branch
+ * changes too. Said once per new tip of that branch; "" otherwise. Git merging
+ * cleanly later wouldn't mean the two changes still fit together. */
+export function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
+  const deadline = Date.now() + budgetMs;
+  try {
+    const top = gitTop(cwd, deadline);
+    const target = top && targetWorktree(top, deadline);
+    if (!target?.branch || !target.dir || canonicalCheckout(target.dir) === canonicalCheckout(top)) return "";
+    const tip = run(top, ["rev-parse", target.branch], { deadline });
+    const state = readState(session);
+    if (state.stale_base_tip === tip) return "";
+    const base = run(top, ["merge-base", "HEAD", target.branch], { deadline });
+    if (base === tip) return "";
+    const theirs = run(top, ["diff", "--name-only", base, target.branch], { deadline }).split("\n").filter(Boolean);
+    const mine = new Set(run(top, ["diff", "--name-only", base], { deadline }).split("\n").filter(Boolean));
+    const both = theirs.filter((f) => mine.has(f));
+    if (!both.length) return "";
+    writeState(session, { ...readState(session), stale_base_tip: tip });
+    const commits = run(top, ["rev-list", "--count", `${base}..${target.branch}`], { deadline });
+    const shown = both.slice(0, 5).join(", ") + (both.length > 5 ? ` and ${both.length - 5} more` : "");
+    return `Memro: ${target.branch} moved ${commits} commit${commits === "1" ? "" : "s"} since this branch split off and changed files you're changing too: ${shown}. ` +
+      `Rebase now (\`git rebase ${target.branch}\`) and rerun the tests, rather than finding out at landing.`;
+  } catch {
+    return ""; // advisory: a slow or unusual repo never delays the prompt
+  }
+}
+
 function pairFileStatus(repo, files) {
   return formatPaths(files, repo);
 }
@@ -965,7 +994,7 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = readCachedConflictAdvice(session, state);
+  const advice = [readCachedConflictAdvice(session, state), staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
   const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
   const cwd = input.cwd || process.cwd();

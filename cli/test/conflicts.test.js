@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { changedPathsDisjoint, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
+import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { readState, setConflicts, writeState } from "../src/status.js";
 
@@ -533,6 +533,29 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
     const vague = await prompt("Make checkout faster", "agent-b");
     assert.equal(published.length, 1, "nothing named, nothing published");
     assert.match(vague.hookSpecificOutput.additionalContext, /Before editing, declare/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
+test("a worktree hears once when main changed files it changes too, and not for unrelated changes", async () => {
+  const { repo, worktrees } = setup("stale-base", { multiFile: false });
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "stale-home-"));
+  try {
+    const a = worktrees["agent-a"].dir;
+    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
+    fs.writeFileSync(path.join(repo, "src", "service.go"), "package main\n\nfunc Start() {\n  println(\"main\")\n}\n");
+    git(repo, "commit", "-qam", "unrelated change on main");
+    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
+    fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main-image\nRUN setup\nCMD start\n");
+    git(repo, "commit", "-qam", "main changes the Dockerfile");
+    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
+    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
+    git(repo, "commit", "-q", "--allow-empty", "-m", "main moves again");
+    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
+    assert.equal(staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
