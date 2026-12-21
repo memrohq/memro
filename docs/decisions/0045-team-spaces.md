@@ -37,18 +37,29 @@ repo memory and coordination are shared inside the team.
    `tenant_members` still lists the key's user (cached for at most 60 s).
    Once a member is removed, their key falls back to personal: no team reads
    and no team claims, without having to revoke the key.
-3. **What is shared: repo memory.** In a team, a memory saved with a
-   `project_id` (ADR 0044: the repo's identity hash) gets
-   `memories.team_id = Agent.TeamID`. Never shared:
+3. **What is shared: the owner decides.** Each team has a sharing policy
+   (`team_sharing`, one row per team), set by owners and admins in the
+   dashboard:
+   - **Projects** (the default): only the repos the owner lists
+     (ADR 0044 `project_id`), or "every repo".
+   - **Topics:** memories tagged with a topic the owner lists, such as
+     `deploy` or `api-design`. Memories get an optional `topics TEXT[]`, set
+     by the saving agent or by the person in the dashboard.
+   - **All memory:** everything except `profile`.
+   A memory is shared when it matches the policy at read time, so changing
+   the policy takes effect at once, with no re-tagging. In every mode these
+   are never shared:
    - `profile` memories (a person's own preferences);
-   - memories with no project (outside a repo, global);
-   - anything saved before the person joined, unless they run
-     `memro team share --project <repo>` for that repo.
-   Rules already travel with the repo through `.memro/rules.md` (ADR 0037).
+   - anything saved before the person joined, unless they opt in for a
+     repo or topic with `memro team share`.
+   Writes record `memories.team_id = Agent.TeamID` for the member's team
+   saves. Rules already travel with the repo through `.memro/rules.md`
+   (ADR 0037).
 4. **Reads.** Each memory query's filter becomes
-   `agent_id = $me OR (team_id = $team AND project_id = $project)`, plus the
-   existing global layer for `$me`. A teammate's memory is returned only for
-   the same repo. The search cache keys on the team as well as the project.
+   `agent_id = $me OR (team_id = $team AND <the team's policy matches>)`,
+   plus the existing global layer for `$me`. In Projects mode, a teammate's
+   memory is returned only for the same repo, and only if the owner listed
+   that repo. The search cache keys on the team as well as the project.
    Every returned memory carries `author` (the member's email), so agents and
    the dashboard can say "Asha decided …".
 5. **Changes to shared memories.** The author, or the team's owners and
@@ -70,7 +81,8 @@ repo memory and coordination are shared inside the team.
    pricing says otherwise.
 
 **Tests first.** Isolation tests that fail on `main`:
-- a teammate's repo memory is found;
+- in each mode (projects, topics, all), what the policy covers is found and nothing else;
+- changing the policy changes what is found at once;
 - another repo's memory is not;
 - a profile or global memory is not;
 - a non-member and a removed member see nothing;
@@ -92,7 +104,7 @@ repo memory and coordination are shared inside the team.
 
 - **A shared team key.** Quickest to build, but it records no authors, and
   revoking one person means rotating everyone's key.
-- **Share everything except profile.** People's side projects would leak to
+- **One fixed rule for every team.** Teams differ: some share one repo, some share everything. The owner picks instead; the default (listed repos) keeps side projects from leaking to
   teammates.
 - **Share only memories marked `shared`.** Safest, but agents rarely mark
   memories, so little would actually be shared.
