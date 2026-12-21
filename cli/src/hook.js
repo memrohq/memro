@@ -963,6 +963,33 @@ async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
       call(cfg, "/coordination/release", { resource, session_id: session, status: "completed" })).catch(() => {})));
 }
 
+/** End only a locally published session whose verified adapter positively says
+ * its terminal is gone. Any adapter error leaves the lease alone. */
+async function reapClosedTerminals(cfg, claims) {
+  const machine = os.hostname();
+  const newest = new Map();
+  for (const claim of claims || []) {
+    if (!String(claim.resource || "").startsWith("agents/")) continue;
+    const status = claim.status || {};
+    const session = claim.session_id || "";
+    if (!session || status.machine !== machine || status.state === "finished" || status.state === "stopped" || status.state === "crashed") continue;
+    if (!status.workspace?.verified || !["herdr", "orca"].includes(status.workspace.kind) || !status.workspace.id) continue;
+    const previous = newest.get(session);
+    if (!previous || Date.parse(claim.heartbeat_at || "") > Date.parse(previous.heartbeat_at || "")) newest.set(session, claim);
+  }
+  for (const [session, claim] of newest) {
+    let probe = "unknown";
+    try { probe = coordination.probeClosedTerminal(claim.status.workspace); } catch { /* unknown */ }
+    if (probe !== "gone") continue;
+    const status = { ...claim.status, state: "finished", state_since: new Date().toISOString(), ended_how: "terminal closed" };
+    await call(cfg, "/coordination/claim", { resource: claim.resource, session_id: session, repo_id: claim.repo_id || "",
+      intent: "finished · terminal closed", status, ttl_seconds: STATUS_TTL }).catch(() => {});
+    const active = await call(cfg, "/coordination/active", undefined, session).catch(() => ({ claims: [] }));
+    await Promise.all((active.claims || []).filter((item) => item.session_id === session && !String(item.resource).startsWith("agents/"))
+      .map((item) => call(cfg, "/coordination/release", { resource: item.resource, session_id: session, status: "completed" }).catch(() => {})));
+  }
+}
+
 // The files this turn edited, for the handoff note at its end.
 // Files a session edited and hasn't committed yet, as { resource, checkout }. Unlike
 // the touched list it outlives the turn, since an idle session's uncommitted edits
@@ -1105,6 +1132,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       await Promise.all([status, shared]);
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
+      await reapClosedTerminals(cfg, active?.claims || []);
       const inbox = unread(active?.intents || [], session);
       return inbox.length ? { inbox: formatMessages(inbox, session) } : null;
     }
@@ -1118,6 +1146,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const none = { claims: [], intents: [] };
     const [, active, older, mine] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
       quiet ? [] : fetchInbox(cfg, session), shared]);
+    if (!quiet) await reapClosedTerminals(cfg, active?.claims || []);
     // A prediction is an FYI. Leave it unread until a prompt, even if a
     // regular message in the same batch restarts the turn at Stop.
     const messages = unique([...mine, ...(active?.intents || [])]);
