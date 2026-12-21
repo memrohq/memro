@@ -939,7 +939,9 @@ const deny = (reason) => ({
 /** Release this session's file leases, and its status too when `all`. */
 async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const held = claims.filter((c) => c.session_id === session && (all || !c.resource.startsWith("agents/"))).map((c) => c.resource);
+  // A turn's end keeps the agent's status and its plan (ADR 0047: other agents
+  // should see what it intends between turns); the session's end frees both.
+  const held = claims.filter((c) => c.session_id === session && (all || !/^(agents|plans)\//.test(c.resource))).map((c) => c.resource);
   // Files this turn edited whose short holds already ran out still get the note
   // (the server records a handoff without an active lease).
   const resources = [...new Set([...held, ...(note ? readTouched(session) : [])])];

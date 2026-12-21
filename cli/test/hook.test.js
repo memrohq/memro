@@ -1686,3 +1686,20 @@ test("reads and searches don't post a status each time; edits and commands do", 
   await post({ tool_name: "Bash", tool_input: { command: "npm run build" } });
   assert.equal(statusPosts(), afterCommand + 1, "a new command updates the status");
 });
+
+test("a turn's end keeps the agent's plan; the session's end frees it", async () => {
+  const session = "claude-code:plan0000";
+  const held = [
+    { resource: "shop/src/a.js", session_id: session },
+    { resource: "plans/repo123/abc", session_id: session, reason: "memro-plan" },
+    { resource: `agents/${session}`, session_id: session, reason: "working" },
+  ];
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: held } : { granted: true }));
+  await handle({ hook_event_name: "Stop", session_id: "plan0000", cwd: "/w", last_assistant_message: "done" }, cfg);
+  const freed = () => calls.filter((c) => c.route === "/coordination/release" || c.route === "/coordination/handoff").map((c) => c.body.resource);
+  assert.ok(freed().includes("shop/src/a.js"), "files are freed at the end of a turn");
+  assert.ok(!freed().includes("plans/repo123/abc"), "the plan stays for other agents to see");
+  calls.length = 0;
+  await handle({ hook_event_name: "SessionEnd", session_id: "plan0000", cwd: "/w", reason: "exit" }, cfg);
+  assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
+});
