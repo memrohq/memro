@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Holder is one current holder of a resource (ADR 0047): the exclusive lease,
@@ -42,45 +45,45 @@ func (s *Store) ResourceHolders(ctx context.Context, scopeKey, resource string) 
 	return out, rows.Err()
 }
 
-// SharedHolds lists the shared holds on resource: all an exclusive claim must
-// check before the lease (one lookup on a small partial index).
-func (s *Store) SharedHolds(ctx context.Context, scopeKey, resource string) ([]Holder, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT agent_id, session, mode, intent FROM coordination_intents
-		WHERE scope_key = $1 AND resource = $2 AND mode = 'shared' AND expires_at > NOW()`, scopeKey, NormalizeResource(resource))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Holder
-	for rows.Next() {
-		var h Holder
-		if err := rows.Scan(&h.AgentID, &h.Session, &h.Mode, &h.Intent); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
 // HoldResource records a shared or advisory hold, replacing the caller's own.
-func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, sessionID, mode, intent string, ttl time.Duration) error {
+// A shared hold is refused (the holder returned, nothing recorded) while
+// someone else holds the resource exclusively. It takes the resource's lock,
+// the one ClaimLease takes, so a shared hold and an exclusive claim can't both
+// pass at the same moment.
+func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, sessionID, mode, intent string, ttl time.Duration) (*Holder, error) {
 	resource, sessionID, ttl = NormalizeResource(resource), sessionOrDefault(sessionID), clampTTL(ttl)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource); err != nil {
+		return nil, err
+	}
+	if mode == "shared" {
+		var h Holder
+		err := tx.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent FROM coordination_leases
+			WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at > NOW()
+			  AND NOT (holder_agent_id = $3 AND holder_session = $4)`, scopeKey, resource, agentID, sessionID).Scan(&h.AgentID, &h.Session, &h.Intent)
+		if err == nil {
+			h.Mode = "exclusive"
+			return &h, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM coordination_intents
 		WHERE scope_key = $1 AND resource = $2 AND agent_id = $3 AND session = $4 AND mode IS NOT NULL`,
 		scopeKey, resource, agentID, sessionID); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents (id, scope_key, resource, agent_id, session, intent, created_at, expires_at, mode)
 		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, NOW(), NOW() + $6, $7)`,
 		scopeKey, resource, agentID, sessionID, intent, ttl, mode); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit(ctx)
+	return nil, tx.Commit(ctx)
 }
 
 // ReleaseHold drops the caller's shared or advisory hold; it reports whether there was one.

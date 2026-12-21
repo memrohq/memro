@@ -83,6 +83,8 @@ type ClaimResult struct {
 	// the one asked for: a folder containing it, or a path inside it.
 	HolderResource string `json:"holder_resource,omitempty"`
 	Intent         string `json:"intent,omitempty"`
+	// HolderMode is "shared" when shared holds (ADR 0047) refused this exclusive claim.
+	HolderMode     string `json:"holder_mode,omitempty"`
 	HandoffSummary string `json:"handoff_summary,omitempty"`
 	HandoffFrom    string `json:"handoff_from,omitempty"`
 	// Elsewhere is who holds it on other machines (advisory, ADR 0038).
@@ -218,6 +220,12 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		FROM coordination_leases
 		WHERE scope_key = $1 AND resource = $2 AND release_status = 'handoff'
 		ORDER BY released_at DESC LIMIT 1`, scopeKey, resource)
+	// Someone else holding it shared (ADR 0047) refuses an exclusive claim. Read
+	// under the same lock HoldResource takes, so the two can't both pass.
+	b.Queue(`SELECT agent_id, session, intent, expires_at FROM coordination_intents
+		WHERE scope_key = $1 AND resource = $2 AND mode = 'shared' AND expires_at > NOW()
+		  AND NOT (agent_id = $3 AND session = $4)
+		ORDER BY created_at LIMIT 1`, scopeKey, resource, agentID, sessionID)
 
 	var existing struct {
 		id            uuid.UUID
@@ -231,8 +239,12 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		expiresAt                         time.Time
 	}
 	var prevHandoffSummary, prevHolder, prevHandoffTo *string
+	var sh struct {
+		agent, session, intent string
+		expiresAt              time.Time
+	}
 	br := tx.SendBatch(ctx, b)
-	var errExisting, errOverlap, errHandoff error
+	var errExisting, errOverlap, errHandoff, errShared error
 	for step, run := range []func() error{
 		func() error { _, err := br.Exec(); return err },
 		func() error { _, err := br.Exec(); return err },
@@ -253,6 +265,10 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		},
 		func() error {
 			errHandoff = br.QueryRow().Scan(&prevHandoffSummary, &prevHolder, &prevHandoffTo)
+			return nil
+		},
+		func() error {
+			errShared = br.QueryRow().Scan(&sh.agent, &sh.session, &sh.intent, &sh.expiresAt)
 			return nil
 		},
 	} {
@@ -315,6 +331,16 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		}, nil
 	} else if !errors.Is(errOverlap, pgx.ErrNoRows) {
 		return nil, errOverlap
+	}
+	if errShared == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		metrics.CoordinationClaims.WithLabelValues("denied").Inc()
+		return &ClaimResult{Granted: false, Holder: sh.agent, HolderSession: sh.session, HolderMode: "shared",
+			Intent: sh.intent, ExpiresAt: &sh.expiresAt}, nil
+	} else if !errors.Is(errShared, pgx.ErrNoRows) {
+		return nil, errShared
 	}
 
 	// No active lease: pass on the last handoff note for this resource.
