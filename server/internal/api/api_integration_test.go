@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -639,6 +640,24 @@ func TestDevLogOTPSignIn(t *testing.T) {
 	if code != 401 && code != 429 {
 		t.Fatalf("wrong code: status %d: %s", code, body)
 	}
+}
+
+func TestDevLogOTPNeverEmailsATestAddress(t *testing.T) {
+	// Email points at a closed port, so any attempt to send fails the login.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	e := setup(t, func(d *api.Deps) {
+		d.Config.DevLogOTP = true
+		d.Email = email.New("127.0.0.1", port, "", "", "noreply@memro.co")
+	})
+	code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "smoke-test@memro.test"}), nil)
+	e.must(200, code, body, "a .test address gets its code in the log only")
+	code, body = e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "dev@example.com"}), nil)
+	e.must(500, code, body, "a real address is still emailed")
 }
 
 type fixedCodes map[string]string
