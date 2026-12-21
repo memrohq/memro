@@ -72,11 +72,49 @@ repo memory and coordination are shared inside the team.
    conflict notices and presence sync (ADR 0038) are shared by every member's
    agents. Across machines the rules stay advisory, as before. Two people on
    one machine (a shared box) is the one case where claims are strict.
+   Coordination has three levels:
+   - **Awareness:** the board shows who (person and agent) is editing what.
+   - **Prediction:** overlapping changed lines, including another machine's,
+     raise a conflict notice to both agents (ADR 0038, 0040).
+   - **Prevention:** a risky step (landing over a teammate's held files, a
+     git write in a checkout another agent owns) needs the agent to name the
+     overlap and the person to approve, through the same "waiting for you"
+     flow as `memro run` approvals. Plain edits are never blocked across
+     machines; dangerous ones are never silent.
+   Line ranges alone miss some integration problems: a rename on one side, a
+   stale snapshot, or two changes that merge cleanly but break each other
+   (the settings benchmark, #185). Notices say they are predictions, and
+   `memro land` runs the tests on the combined result before it lands.
 7. **Leaving.** A removed member's shared memories stay with the team, still
    attributed to them; that knowledge belongs to the team. Their personal
    memories were never shared and stay theirs. Deleting the organisation
    deletes its team memories.
-8. **Limits.** Seats use the existing `max_members`. Team memories count
+8. **Permissions (RBAC).** One permission table, checked in one place (the
+   auth middleware turns the member's role into a permission set; handlers ask
+   for a permission, never a role):
+
+   | Permission | Owner | Admin | Member | Viewer | Billing |
+   |---|---|---|---|---|---|
+   | `memory.read` (recall shared memory) | ✓ | ✓ | ✓ | ✓ | |
+   | `memory.write` (save to shared memory) | ✓ | ✓ | ✓ | | |
+   | `memory.edit_own` | ✓ | ✓ | ✓ | | |
+   | `memory.edit_any` | ✓ | ✓ | | | |
+   | `coord.claim` (claims, `memro send`, land) | ✓ | ✓ | ✓ | | |
+   | `coord.view` (agents board) | ✓ | ✓ | ✓ | ✓ | |
+   | `policy.manage` (what is shared) | ✓ | ✓ | | | |
+   | `members.manage` (invite, remove, roles) | ✓ | ✓ | | | |
+   | `billing.view` | ✓ | ✓ | | | ✓ |
+
+   `member` is a new role; the existing four keep their meaning. Per-project
+   roles (a contractor on one repo) can come later as an override row.
+9. **People and agents are separate identities.** A person is a
+   `tenant_members` row; each of their agents (Claude Code, Codex, …) is a
+   key-backed agent identity linked to that person (`agent_identities.user_id`, migration 0007). An
+   agent never has permissions of its own: every request resolves agent →
+   person → role, so audit logs name both ("Asha's Codex"), and removing a
+   person, or lowering their role, changes what all their agents can do
+   within the 60 s membership cache, without revoking keys one by one.
+10. **Limits.** Seats use the existing `max_members`. Team memories count
    toward the author's own memory limit, not a separate team pool, until
    pricing says otherwise.
 
@@ -87,7 +125,15 @@ repo memory and coordination are shared inside the team.
 - a profile or global memory is not;
 - a non-member and a removed member see nothing;
 - end-user tenant keys (ADR 0025) are unaffected;
-- claims conflict across two members' agents.
+- claims conflict across two members' agents;
+- each permission in the table is refused to the roles without it;
+- removing a person stops all of their agents within the cache window;
+- **10 members on separate machines, mixed agents:** one shared project and
+  one private one; everyone finds the shared project's memories, nobody
+  finds another member's private ones, the board shows all 10 people's
+  agents, overlapping edits on two machines raise a notice on both, and a
+  removed member's agents lose access. Run with fake agents in CI, then once
+  with real Claude Code, Codex, Cursor and OpenCode across machines.
 
 ## Rollout
 
