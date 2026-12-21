@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -10,9 +9,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The agent CLIs, swapped for fakes in tests.
@@ -30,46 +29,94 @@ type agentRun struct {
 }
 
 type driverArgs struct {
-	cwd, task string
-	extra     []string
-	here      bool
-	ask       func(what string) answer // blocks until the user answers
-	question  func(text string) string // blocks until the user replies; "" ends the run
-	idle      func() string            // nil unless --listen: blocks until the next message; "" ends the run
-	out       func(text string, quiet bool)
+	limits
+	cwd, task     string
+	extra         []string
+	here          bool
+	ask           func(what string) answer // blocks until the user answers
+	question      func(text string) string // blocks until the user replies; "" ends the run
+	idle          func() string            // nil unless --listen: blocks until the next message; "" ends the run
+	out           func(text string, quiet bool)
+	cancelPrompts context.CancelFunc
 }
 
 var drivers = map[string]func(context.Context, driverArgs) (*agentRun, error){
 	"claude": claude, "claude-code": claude, "codex": codex,
 }
 
-// proc is an agent CLI that speaks JSON lines on stdin and stdout.
+// The protocol pipe belongs to the reader. Cmd.Wait must not close it
+// before the last error, approval or turn completion has been consumed.
 type proc struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.Reader
-	mu     sync.Mutex
+	stdin         io.WriteCloser
+	stdout        *os.File
+	mu            sync.Mutex
+	stopping      chan struct{}
+	stopped       sync.Once
+	exit          chan error
+	drained       chan struct{}
+	controls      chan struct{}
+	handlers      sync.WaitGroup
+	cancelPrompts context.CancelFunc
+	errMu         sync.Mutex
+	firstErr      error
 }
 
-// start runs an agent CLI; ctx ending interrupts it.
 func start(ctx context.Context, cwd, bin string, args []string) (*proc, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = cwd
-	cmd.Stderr = os.Stderr
-	cmd.Cancel = func() error { return interrupt(cmd.Process) }
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir, cmd.Stderr = cwd, os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	cmd.Stdout = w
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		r.Close()
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	signal, err := startTree(cmd)
 	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
+		r.Close()
+		stdin.Close()
 		return nil, fmt.Errorf("start %s: %w", bin, err)
 	}
-	return &proc{cmd: cmd, stdin: stdin, stdout: stdout}, nil
+	p := &proc{stdin: stdin, stdout: r, stopping: make(chan struct{}), exit: make(chan error, 1), drained: make(chan struct{})}
+	// One owner signals the group. A grandchild can ignore the interrupt,
+	// keep stdout open, or outlive the leader, so always sweep after Wait.
+	go func() {
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		var err error
+		select {
+		case err = <-exited:
+			signal(true)
+			p.exit <- err
+			return
+		case <-ctx.Done():
+		case <-p.stopping:
+		}
+		signal(false)
+		select {
+		case err = <-exited:
+			signal(true)
+		case <-time.After(time.Second):
+			signal(true)
+			err = <-exited
+		}
+		var e *exec.ExitError
+		if errors.As(err, &e) && e.ExitCode() == -1 {
+			err = nil
+		}
+		p.exit <- err
+	}()
+	return p, nil
 }
+
+func (p *proc) stop() { p.stopped.Do(func() { close(p.stopping) }); p.done() }
 
 func (p *proc) send(v any) {
 	b, _ := json.Marshal(v)
@@ -78,43 +125,47 @@ func (p *proc) send(v any) {
 	_, _ = p.stdin.Write(append(b, '\n'))
 }
 
-// interrupt asks the agent to stop. Windows has no interrupt signal for
-// another process, so there it is killed (Ctrl-C in the console still reaches
-// it first and lets it end its session cleanly).
-func interrupt(p *os.Process) error {
-	if runtime.GOOS == "windows" {
-		return p.Kill()
-	}
-	return p.Signal(os.Interrupt)
-}
-
 // done closes stdin, which tells the CLI to finish and exit on its own.
 func (p *proc) done() { _ = p.stdin.Close() }
 
-// read calls onLine for each JSON line the CLI prints, until it exits.
-func (p *proc) read(onLine func(map[string]any)) {
+// Limit outstanding control handlers too. When full, backpressure reaches
+// the provider through its pipe instead of dropping requests.
+func (p *proc) control(fn func()) {
+	p.controls <- struct{}{}
+	p.handlers.Go(func() { defer func() { <-p.controls }(); fn() })
+}
+
+func (p *proc) report(err error) {
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	fmt.Fprintln(os.Stderr, "memrod:", err)
+	if p.firstErr == nil {
+		p.firstErr = err
+	}
+}
+
+func (p *proc) read(a driverArgs, onLine func(map[string]any)) {
+	p.cancelPrompts = a.cancelPrompts
+	p.controls = make(chan struct{}, a.controls)
 	go func() {
-		r := bufio.NewReaderSize(p.stdout, 1<<20)
-		for {
-			line, err := r.ReadBytes('\n') // lines can be megabytes (file contents)
-			var m map[string]any
-			if json.Unmarshal(line, &m) == nil {
-				onLine(m)
-			}
-			if err != nil {
-				return
-			}
-		}
+		defer close(p.drained)
+		defer p.stdout.Close()
+		readEvents(p.stdout, a.frameBytes, onLine, func() { a.out(truncated, false) }, p.report)
 	}()
 }
 
-// wait returns once the CLI exits, with its exit code as the error if it failed.
 func (p *proc) wait() error {
-	var exit *exec.ExitError
-	if err := p.cmd.Wait(); errors.As(err, &exit) && exit.ExitCode() > 0 {
-		return fmt.Errorf("agent exited with code %d", exit.ExitCode())
+	err := <-p.exit
+	if p.cancelPrompts != nil {
+		p.cancelPrompts()
 	}
-	return nil
+	<-p.drained
+	p.handlers.Wait()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		err = fmt.Errorf("agent exited with code %d: %w", exit.ExitCode(), err)
+	}
+	return errors.Join(err, p.firstErr)
 }
 
 // asksUser tells a turn that ends on a question for the user from one that's done.
@@ -153,14 +204,22 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 		return nil, err
 	}
 	lastText := "" // the turn's latest message, to tell a question from a finished task
-	p.read(func(m map[string]any) {
+	p.read(a, func(m map[string]any) {
 		switch m["type"] {
+		case "error":
+			p.report(fmt.Errorf("claude: %v", m["error"]))
 		case "control_request":
+			if m["oversized"] == true {
+				p.send(map[string]any{"type": "control_response", "response": map[string]any{
+					"subtype": "success", "request_id": m["request_id"], "response": map[string]any{"behavior": "deny", "message": "Permission request exceeds MEMROD_FRAME_BYTES."},
+				}})
+				return
+			}
 			req := obj(m["request"])
 			if req["subtype"] != "can_use_tool" {
 				return
 			}
-			go func() {
+			p.control(func() {
 				tool, input := str(req["tool_name"]), obj(req["input"])
 				ans := answer{allow: true}
 				if !ownTool(tool) {
@@ -173,7 +232,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 				p.send(map[string]any{"type": "control_response", "response": map[string]any{
 					"subtype": "success", "request_id": m["request_id"], "response": decision,
 				}})
-			}()
+			})
 		case "assistant":
 			content, _ := obj(m["message"])["content"].([]any)
 			for _, c := range content {
@@ -189,6 +248,11 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 				}
 			}
 		case "result":
+			if m["is_error"] == true || strings.HasPrefix(str(m["subtype"]), "error") {
+				p.report(fmt.Errorf("claude: %s %v", str(m["result"]), m["errors"]))
+				p.done()
+				return
+			}
 			text := lastText
 			lastText = ""
 			next := func() string { return a.question(text) }
@@ -199,20 +263,20 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 				}
 				next = a.idle
 			}
-			go func() {
+			p.control(func() {
 				if reply := next(); reply != "" {
 					p.send(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": reply}})
 				} else {
 					p.done()
 				}
-			}()
+			})
 		}
 	})
 	p.send(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": a.task}})
 	return &agentRun{
 		session: "claude-code:" + id[:8],
 		wait:    p.wait,
-		stop:    func() { _ = interrupt(p.cmd.Process) },
+		stop:    p.stop,
 	}, nil
 }
 
@@ -237,7 +301,7 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 	finish := func() { once.Do(func() { close(finished) }) }
 	reply := func(id any, result any) { p.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}) }
 	exited := make(chan error, 1)
-	p.read(func(m map[string]any) {
+	p.read(a, func(m map[string]any) {
 		method := str(m["method"])
 		if id, ok := m["id"].(float64); ok && method == "" {
 			mu.Lock()
@@ -251,7 +315,11 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		}
 		q := obj(m["params"])
 		if m["id"] != nil { // a request from Codex
-			go func() {
+			if m["oversized"] == true {
+				p.send(map[string]any{"jsonrpc": "2.0", "id": m["id"], "error": map[string]any{"code": -32600, "message": "Permission request exceeds MEMROD_FRAME_BYTES."}})
+				return
+			}
+			p.control(func() {
 				switch method {
 				case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 					what := describe("Edit", map[string]any{"path": cmp(str(q["reason"]), "files")})
@@ -278,10 +346,12 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 					// refused; answer them once the apps have a way to show them.
 					p.send(map[string]any{"jsonrpc": "2.0", "id": m["id"], "error": map[string]any{"code": -32601, "message": "memrod doesn't answer " + method}})
 				}
-			}()
+			})
 			return
 		}
 		switch method {
+		case "error":
+			p.report(fmt.Errorf("codex: %v", q["error"]))
 		case "item/completed":
 			item := obj(q["item"])
 			switch item["type"] {
@@ -294,6 +364,11 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 				a.out("› "+describe("Bash", map[string]any{"command": item["command"]}), true)
 			}
 		case "turn/completed":
+			if turn := obj(q["turn"]); turn["status"] == "failed" || turn["error"] != nil {
+				p.report(fmt.Errorf("codex turn failed: %v", turn["error"]))
+				finish()
+				return
+			}
 			text := lastText
 			lastText = ""
 			next := func() string { return a.question(text) }
@@ -304,7 +379,7 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 				}
 				next = a.idle
 			}
-			go func() {
+			p.control(func() {
 				reply := next()
 				mu.Lock()
 				id := thread
@@ -314,9 +389,10 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 					return
 				}
 				if _, err := rpc("turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": reply}}}); err != nil {
+					p.report(err)
 					finish()
 				}
-			}()
+			})
 		}
 	})
 	go func() { exited <- p.wait(); finish() }()
@@ -335,6 +411,8 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 			return obj(m["result"]), nil
 		case <-finished:
 			return nil, errors.New("codex exited before answering " + method)
+		case <-p.drained:
+			return nil, errors.New("codex closed stdout before answering " + method)
 		}
 	}
 	sandbox := "workspace-write"
@@ -360,11 +438,10 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 		_, err = rpc("turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": a.task}}})
 		return id, err
 	}()
-	stop := func() { p.done(); _ = interrupt(p.cmd.Process) }
+	stop := p.stop
 	if err != nil {
 		stop()
-		<-exited
-		return nil, err
+		return nil, errors.Join(err, <-exited)
 	}
 	return &agentRun{
 		session: "codex:" + threadID[:8],

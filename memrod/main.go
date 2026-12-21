@@ -11,11 +11,15 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 const usage = `memrod — Memro's agent runtime
 
 Usage
+  memrod status
+      Show active and queued agents, wait reasons, free memory and CPU load.
+      Set MEMROD_MAX_AGENTS to change the shared limit (default 4).
   memrod run <claude|codex> "<task>" [--here] [--listen] [-- <agent flags>]
       Start the agent on the task in a new git worktree. Its permission prompts
       go to your phone and desktop; answer yes, no, or with an instruction,
@@ -27,15 +31,24 @@ Usage
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	o, err := parseArgs(os.Args[1:])
-	if err == nil {
-		var terminal io.Reader
-		if isTerminal(os.Stdin) { // answer prompts here too
-			terminal = os.Stdin
+	var err error
+	if len(os.Args) == 2 && os.Args[1] == "status" {
+		var l limits
+		if l, err = readLimits(); err == nil {
+			err = localScheduler(l).status(os.Stdout)
 		}
-		err = run(ctx, o, terminal, os.Stdout)
+	} else {
+		var o runOptions
+		o, err = parseArgs(os.Args[1:])
+		if err == nil {
+			var terminal io.Reader
+			if isTerminal(os.Stdin) { // answer prompts here too
+				terminal = os.Stdin
+			}
+			err = run(ctx, o, terminal, os.Stdout)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "memrod:", err)

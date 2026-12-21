@@ -6,7 +6,7 @@ import { memroHome } from "./home.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { localFile, readLocal } from "./local.js";
-import { run } from "./run.js";
+import { installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
 import { rangeOverlaps, rangesBetween } from "./conflicts.js";
@@ -652,6 +652,12 @@ function printManual(creds) {
 }
 
 async function status(opts) {
+  const bin = installedMemrod();
+  if (bin) {
+    const result = spawnSync(bin, ["status"], { encoding: "utf8", timeout: 5000 });
+    if (result.status === 0) process.stdout.write(result.stdout);
+    else if (result.stderr && !result.stderr.includes("unknown command")) console.error(result.stderr.trim());
+  }
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
   const creds = loadCredentials();
