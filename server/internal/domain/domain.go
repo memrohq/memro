@@ -80,6 +80,8 @@ type Memory struct {
 	// TeamID is set when a team key saved it (ADR 0045); the team's sharing
 	// policy decides which members' agents read it.
 	TeamID *uuid.UUID `json:"team_id,omitempty"`
+	// Topics a team can share by (ADR 0045 §3), set by the saving agent.
+	Topics []string `json:"topics,omitempty"`
 }
 
 type AgentIdentity struct {
@@ -320,4 +322,24 @@ type TimelineEvent struct {
 type MemoryTimeline struct {
 	MemoryID uuid.UUID       `json:"memory_id"`
 	Events   []TimelineEvent `json:"events"`
+}
+
+// SharedSQL is the condition for memories the team's policy shares (ADR 0045),
+// on the memories table aliased p ("m." or ""). Profile memories are never
+// shared. Values are appended to args and referenced by position.
+func (t *TeamScope) SharedSQL(p string, args *[]any) string {
+	*args = append(*args, t.ID)
+	cond := fmt.Sprintf("%steam_id = $%d AND %smemory_type <> 'profile'", p, len(*args), p)
+	switch {
+	case t.Mode == "all":
+	case t.Mode == "topics":
+		*args = append(*args, t.Topics)
+		cond += fmt.Sprintf(" AND %stopics && $%d::text[]", p, len(*args))
+	case t.AllProjects:
+		cond += " AND " + p + "project_id IS NOT NULL"
+	default: // projects: only the ones the owner listed
+		*args = append(*args, t.Projects)
+		cond += fmt.Sprintf(" AND %sproject_id = ANY($%d::text[])", p, len(*args))
+	}
+	return cond
 }

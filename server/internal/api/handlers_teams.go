@@ -1,6 +1,10 @@
 package api
 
 import (
+	"errors"
+	"regexp"
+
+	"github.com/google/uuid"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -59,4 +63,37 @@ func (s *Server) setTeamSharing(w http.ResponseWriter, r *http.Request) {
 
 func sharingJSON(sc domain.TeamScope) map[string]any {
 	return map[string]any{"mode": sc.Mode, "all_projects": sc.AllProjects, "projects": sc.Projects, "topics": sc.Topics}
+}
+
+// memoryOwner is who a memory change acts as: the caller, or, for an owner or
+// admin (memory.edit_any), the teammate whose agent saved a shared memory.
+func (s *Server) memoryOwner(r *http.Request, a Agent, id uuid.UUID) Agent {
+	if !a.teamCan(permMemoryEditAny) {
+		return a
+	}
+	agentID, tenantID, ok, err := s.store.TeamMemoryOwner(r.Context(), id, a.Team.ID)
+	if err != nil || !ok || agentID == a.ID {
+		return a
+	}
+	mid := id.String()
+	s.audit(r, a, "team_memory.change", &mid) // names the person who changed it
+	o := a
+	o.ID, o.TenantID = agentID, tenantID
+	return o
+}
+
+var topicPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+
+// memoryTopics checks the topics a memory is saved with: up to 10 short
+// lower-case words, as a team's sharing policy lists them.
+func memoryTopics(topics []string) ([]string, error) {
+	if len(topics) > 10 {
+		return nil, errors.New("at most 10 topics")
+	}
+	for _, t := range topics {
+		if !topicPattern.MatchString(t) {
+			return nil, errors.New("topics are lower-case words or hyphenated words, up to 40 characters")
+		}
+	}
+	return topics, nil
 }
