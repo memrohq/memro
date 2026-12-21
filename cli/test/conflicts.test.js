@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, statusAgent } from "../src/conflicts.js";
+import { changedPathsDisjoint, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { readState, setConflicts, writeState } from "../src/status.js";
 
@@ -453,4 +453,53 @@ test("conflict scheduler debounces edits and scans periodically", async () => {
   assert.deepEqual(calls, ["second", "second"], "the interval repeats the latest repo scan");
   scheduler.stop();
   assert.equal(intervals.size, 0);
+});
+
+test("changed paths prove two agents can't conflict only when both lists are known", () => {
+  const a = [{ path: "repo/a.js", lines: ["1-1"] }];
+  const b = [{ path: "repo/b.js", lines: ["1-1"] }];
+  assert.equal(changedPathsDisjoint(a, b), true);
+  assert.equal(changedPathsDisjoint(a, [...b, { path: "repo/a.js", lines: ["9-9"] }]), false, "same file, any lines: let merge-tree decide");
+  assert.equal(changedPathsDisjoint(a, []), false, "unknown files are not proof");
+  const full = Array.from({ length: 100 }, (_, i) => ({ path: `repo/f${i}.js`, lines: ["1-1"] }));
+  assert.equal(changedPathsDisjoint(full, b), false, "a list cut at the cap may hide the shared file");
+});
+
+test("local agents with no changed file in common skip merge-tree", async () => {
+  const { worktrees } = setup("disjoint-skip", { multiFile: false });
+  const b = claim("agent-b", worktrees["agent-b"]);
+  b.reason = JSON.stringify({ ...JSON.parse(b.reason), changed_files: [{ path: "repo/src/service.go", lines: ["3-3"] }] });
+  let pairCalls = 0;
+  const result = await detectConflicts({
+    cwd: worktrees["agent-a"].dir, sessionId: "agent-a", claims: [claim("agent-a", worktrees["agent-a"]), b], budgetMs: 10_000,
+    predictPair() { pairCalls++; return []; }, setConflicts() {},
+  });
+  assert.equal(pairCalls, 0);
+  assert.deepEqual(result.conflicts, []);
+});
+
+test("the conflict monitor scans only the agent that changed, and everyone on a full scan", async () => {
+  const { worktrees } = setup("monitor-targeted", { multiFile: false });
+  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  const scanned = [];
+  let fire = null;
+  const timers = {
+    setTimeout(fn) { fire = fn; return { unref() {} }; },
+    clearTimeout() {},
+    setInterval() { return { unref() {} }; },
+    clearInterval() {},
+  };
+  const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts: (session) => scanned.push(session), timers });
+  const settle = async () => { fire(); for (let i = 0; i < 200 && scanned.length < 2; i++) await new Promise((r) => setTimeout(r, 25)); };
+  await settle();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(new Set(scanned), new Set(["agent-a", "agent-b"]), "the first scan covers every local agent");
+  const full = scanned.length;
+  scanned.length = 0;
+  monitor.changed({ session: "agent-b" });
+  await settle();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(scanned.length < full, `a targeted scan does less work (${scanned.length} vs ${full})`);
+  assert.equal(scanned[0], "agent-b");
+  monitor.stop();
 });
