@@ -279,3 +279,104 @@ func TestTenMembersShareOneProject(t *testing.T) {
 		t.Fatalf("the board shows the team's claims, got %s", b)
 	}
 }
+
+func (e *env) keySaveWith(key string, req map[string]any) (id, agentID string) {
+	e.t.Helper()
+	code, b := e.do(nil, "", "POST", "/memory", j(req), map[string]string{"Authorization": "Bearer " + key})
+	e.must(200, code, b, "save")
+	var m struct {
+		ID      string `json:"id"`
+		AgentID string `json:"agent_id"`
+	}
+	_ = json.Unmarshal(b, &m)
+	return m.ID, m.AgentID
+}
+
+func (e *env) keyGet(key, path string) []byte {
+	e.t.Helper()
+	code, b := e.do(nil, "", "GET", path, nil, map[string]string{"Authorization": "Bearer " + key})
+	e.must(200, code, b, path)
+	return b
+}
+
+func TestTeamMemoryInTemporalSearchAndTheMemoryList(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "projects", "projects": []string{shop}}, 200)
+	asha, ben := e.person("member", team), e.person("member", team)
+	decision := "Shop invoices are numbered per year."
+	e.keySaveWith(asha.key, map[string]any{"content": decision, "memory_type": "semantic", "project_id": shop})
+	_, benAgent := e.keySaveWith(ben.key, map[string]any{"content": "Ben's own invoices note.", "memory_type": "semantic", "project_id": shop})
+
+	var temporal struct{ Results []struct{ Content string } }
+	_ = json.Unmarshal(e.keyGet(ben.key, "/search/temporal?query=invoices&project_id="+url.QueryEscape(shop)), &temporal)
+	var tc []string
+	for _, r := range temporal.Results {
+		tc = append(tc, r.Content)
+	}
+	if !slices.Contains(tc, decision) {
+		t.Fatalf("temporal search finds the teammate's decision, got %q", tc)
+	}
+	var list []struct{ Content string }
+	_ = json.Unmarshal(e.keyGet(ben.key, "/memory/agent/"+benAgent+"?project_id="+url.QueryEscape(shop)), &list)
+	var lc []string
+	for _, m := range list {
+		lc = append(lc, m.Content)
+	}
+	if !slices.Contains(lc, decision) || !slices.Contains(lc, "Ben's own invoices note.") {
+		t.Fatalf("the memory list shows own and shared memories, got %q", lc)
+	}
+}
+
+func TestOwnersEditTeammatesMemoriesMembersDont(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "all"}, 200)
+	asha, ben := e.person("member", team), e.person("member", team)
+	id, _ := e.keySaveWith(asha.key, map[string]any{"content": "Shop ships on Tuesdays.", "memory_type": "semantic", "project_id": shop})
+
+	code, b := e.do(nil, "", "PUT", "/memory/"+id, j(map[string]any{"content": "Shop ships on Mondays."}), map[string]string{"Authorization": "Bearer " + ben.key})
+	e.must(404, code, b, "a member can't change a teammate's memory")
+	code, b = e.do(nil, "", "PUT", "/memory/"+id, j(map[string]any{"content": "Shop ships on Wednesdays."}), map[string]string{"Authorization": "Bearer " + owner.key})
+	e.must(200, code, b, "an owner can")
+	got := e.keySearch(ben.key, "ships", shop)
+	if len(got) != 1 || got[0].Content != "Shop ships on Wednesdays." || got[0].Author != asha.email {
+		t.Fatalf("the edit replaces it in place and keeps Asha as the author, got %+v", got)
+	}
+	code, b = e.do(nil, "", "DELETE", "/memory/"+id, nil, map[string]string{"Authorization": "Bearer " + ben.key})
+	if code == 200 || code == 204 {
+		t.Fatalf("a member can't delete a teammate's memory: %d %s", code, b)
+	}
+}
+
+func TestUpdatingAMemoryKeepsItsProject(t *testing.T) {
+	e := setup(t)
+	p := e.person("")
+	key := e.personalKey(p)
+	id, _ := e.keySaveWith(key, map[string]any{"content": "Shop uses Postgres replicas.", "memory_type": "semantic", "project_id": shop})
+	code, b := e.do(nil, "", "PUT", "/memory/"+id, j(map[string]any{"content": "Shop uses Postgres read replicas."}), map[string]string{"Authorization": "Bearer " + key})
+	e.must(200, code, b, "update")
+	if got := contents(e.keySearch(key, "replicas", blog)); len(got) != 0 {
+		t.Fatalf("an edited project memory stays in its project, found in blog: %q", got)
+	}
+	if got := contents(e.keySearch(key, "replicas", shop)); !slices.Contains(got, "Shop uses Postgres read replicas.") {
+		t.Fatalf("and is still found in its own project, got %q", got)
+	}
+}
+
+func TestTeamSharesByTopic(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "topics", "topics": []string{"deploy"}}, 200)
+	asha, ben := e.person("member", team), e.person("member", team)
+	tagged := "Deploys go out after the smoke tests pass."
+	untagged := "Deploys of the blog are manual."
+	e.keySaveWith(asha.key, map[string]any{"content": tagged, "memory_type": "semantic", "project_id": shop, "topics": []string{"deploy"}})
+	e.keySaveWith(asha.key, map[string]any{"content": untagged, "memory_type": "semantic", "project_id": shop})
+	got := contents(e.keySearch(ben.key, "deploys", shop))
+	if !slices.Contains(got, tagged) || slices.Contains(got, untagged) {
+		t.Fatalf("only the deploy topic is shared, got %q", got)
+	}
+	code, b := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": "x", "topics": []string{"Not A Topic"}}), map[string]string{"Authorization": "Bearer " + asha.key})
+	e.must(400, code, b, "topics are lower-case words")
+}
