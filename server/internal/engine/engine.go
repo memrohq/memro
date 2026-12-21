@@ -360,6 +360,8 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	ctxArgs := []any{ids, q.AgentID, tenantID, q.ProjectID}
+	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	rows, err := e.pool.Query(ctx, `
 		WITH hits AS (
 			SELECT id, session_id, created_at FROM memories
@@ -378,10 +380,10 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		)
 		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date
 		FROM memories m JOIN context_ids c ON c.id = m.id
-		WHERE m.agent_id = $2 AND m.tenant_id = $3
+		WHERE `+ctxOwner+`
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
 		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
-		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ids, q.AgentID, tenantID, q.ProjectID)
+		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("session context: %w", err)
 	}
@@ -748,25 +750,15 @@ func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenant
 // in a team, what the team's policy shares (ADR 0045). Profile memories are
 // never shared, and queryFilter still keeps a teammate's memory to this project.
 func ownerClause(q domain.SearchQuery, args *[]any) string {
-	own := "(m.agent_id = $1 AND m.tenant_id = $2)"
-	t := q.Team
+	return teamOwner("(m.agent_id = $1 AND m.tenant_id = $2)", q.Team, args)
+}
+
+// teamOwner widens an own-memories condition with what the team shares.
+func teamOwner(own string, t *domain.TeamScope, args *[]any) string {
 	if t == nil {
 		return own
 	}
-	*args = append(*args, t.ID)
-	shared := fmt.Sprintf("m.team_id = $%d AND m.memory_type <> 'profile'", len(*args))
-	switch {
-	case t.Mode == "all":
-	case t.Mode == "topics":
-		*args = append(*args, t.Topics)
-		shared += fmt.Sprintf(" AND m.topics && $%d::text[]", len(*args))
-	case t.AllProjects:
-		shared += " AND m.project_id IS NOT NULL"
-	default: // projects: only the ones the owner listed
-		*args = append(*args, t.Projects)
-		shared += fmt.Sprintf(" AND m.project_id = ANY($%d::text[])", len(*args))
-	}
-	return "(" + own + " OR (" + shared + "))"
+	return "(" + own + " OR (" + t.SharedSQL("m.", args) + "))"
 }
 
 // queryFilter narrows a search to the query's memory type and project: a
@@ -1011,6 +1003,7 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 
 type TemporalQuery struct {
 	AgentID         string
+	Team            *domain.TeamScope // also what the agent's team shares (ADR 0045)
 	Query           string
 	AfterDate       *time.Time
 	BeforeDate      *time.Time
@@ -1037,7 +1030,7 @@ type TemporalItem struct {
 // score = similarity*(1-w) + recency*w, where recency = 1/(1 + age_days/30).
 func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID uuid.UUID) ([]TemporalItem, error) {
 	args := []any{q.AgentID, tenantID}
-	where := `m.agent_id = $1 AND m.tenant_id = $2 AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))`
+	where := teamOwner("(m.agent_id = $1 AND m.tenant_id = $2)", q.Team, &args) + ` AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))`
 	add := func(cond string, v any) {
 		args = append(args, v)
 		where += fmt.Sprintf(" AND "+cond, len(args))

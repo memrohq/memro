@@ -277,6 +277,18 @@ func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentI
 	return err
 }
 
+// TeamMemoryOwner is the agent and tenant that saved memory id, if it belongs
+// to team; owners and admins may change it (ADR 0045 memory.edit_any).
+func (s *Store) TeamMemoryOwner(ctx context.Context, id, teamID uuid.UUID) (string, uuid.UUID, bool, error) {
+	var agentID string
+	var tenantID uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT agent_id, tenant_id FROM memories WHERE id = $1 AND team_id = $2`, id, teamID).Scan(&agentID, &tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", uuid.Nil, false, nil
+	}
+	return agentID, tenantID, err == nil, err
+}
+
 // SetAPIKeyTeam makes a key act in a team (ADR 0045).
 func (s *Store) SetAPIKeyTeam(ctx context.Context, keyID, teamID uuid.UUID) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE api_keys SET team_id = $2 WHERE id = $1`, keyID, teamID)
@@ -440,7 +452,7 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id`
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}')`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
@@ -448,7 +460,7 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics)
 	if err != nil {
 		return m, err
 	}
@@ -489,11 +501,11 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 	}
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23)`,
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24)`,
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID)
+		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics)
 	return err
 }
 
@@ -509,8 +521,8 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 
 	const insertQuery = `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23)`
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24)`
 
 	batch := &pgx.Batch{}
 	for _, m := range memories {
@@ -527,7 +539,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		batch.Queue(insertQuery,
 			m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 			m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID)
+			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics)
 	}
 
 	br := tx.SendBatch(ctx, batch)
@@ -549,9 +561,13 @@ func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) 
 	return n, err
 }
 
-func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int) ([]domain.Memory, error) {
-	q := `SELECT ` + memoryColumns + ` FROM memories WHERE agent_id = $1 AND tenant_id = $2`
+func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
 	args := []any{agentID, tenantID}
+	owner := "(agent_id = $1 AND tenant_id = $2)"
+	if len(team) > 0 && team[0] != nil { // and what the agent's team shares (ADR 0045)
+		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
+	}
+	q := `SELECT ` + memoryColumns + ` FROM memories WHERE ` + owner
 	if memType != "" {
 		args = append(args, memType)
 		q += fmt.Sprintf(" AND memory_type = $%d", len(args))

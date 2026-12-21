@@ -129,8 +129,8 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var team *domain.TeamScope
-	if a.teamCan(permMemoryRead) && agentID == a.ID {
-		team = a.Team
+	if agentID == a.ID {
+		team = a.readTeam()
 	}
 	resp, err := s.engine.Search(r.Context(), domain.SearchQuery{
 		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50), ProjectID: project, Team: team,
@@ -213,6 +213,7 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 	if !s.gate(w, r, a, extension.MetricQueries, 1) {
 		return
 	}
+	tq.Team = a.readTeam()
 	items, err := s.engine.TemporalSearch(r.Context(), tq, a.TenantID)
 	if err != nil {
 		slog.Error("temporal search", "err", err)

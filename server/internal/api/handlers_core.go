@@ -281,6 +281,8 @@ type createMemoryRequest struct {
 	// "global" saves it for every project instead.
 	ProjectID *string `json:"project_id"`
 	Scope     string  `json:"scope"`
+	// Topics a team can share by (ADR 0045 §3).
+	Topics []string `json:"topics"`
 }
 
 // memoryProject is the project a new memory belongs to: the one asked for,
@@ -386,6 +388,10 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.ProjectID = project
+	if m.Topics, err = memoryTopics(req.Topics); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	m.TeamID = a.teamFor(m)
 	if !s.saveMemory(w, r, a, m, "memory.create") {
 		return
@@ -507,6 +513,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.ProjectID = project
+		if m.Topics, err = memoryTopics(req.Topics); err != nil {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
+			return
+		}
 		m.TeamID = a.teamFor(m)
 
 		memories[i] = m
@@ -725,7 +735,7 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 		}
 		mems, err = s.store.ListMemoriesAsOf(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), project, asOf, limit)
 	} else {
-		mems, err = s.store.ListMemories(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), project, limit)
+		mems, err = s.store.ListMemories(r.Context(), agentID, a.TenantID, q.Get("memory_type"), q.Get("visibility"), project, limit, a.readTeam())
 	}
 	if err != nil {
 		slog.Error("list memories", "err", err)
@@ -763,6 +773,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid memory ID format")
 		return
 	}
+	a = s.memoryOwner(r, a, id) // an owner or admin may delete a teammate's shared memory
 	reason := r.URL.Query().Get("reason")
 	purge, _ := strconv.ParseBool(r.URL.Query().Get("purge"))
 	var (
@@ -838,6 +849,7 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "content exceeds 10,000 character limit")
 		return
 	}
+	a = s.memoryOwner(r, a, id) // an owner or admin may edit a teammate's shared memory
 	old, err := s.store.GetMemory(r.Context(), id, a.ID, a.TenantID)
 	if err != nil {
 		slog.Error("get memory", "err", err)
@@ -863,6 +875,8 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		Visibility: old.Visibility, CreatedAt: now, DocumentDate: now, LastAccessedAt: now, Confidence: 1,
 		EventDate: old.EventDate, SessionID: old.SessionID, IsAtomic: old.IsAtomic,
 		EntityTags: extract.Entities(req.Content), RelationshipTypes: []string{}, Metadata: old.Metadata,
+		// The new version replaces the old in place: same project (ADR 0044), team and topics.
+		ProjectID: old.ProjectID, TeamID: old.TeamID, Topics: old.Topics,
 	}
 	// Saved first: if archiving the old version then fails, nothing is lost.
 	if !s.saveMemory(w, r, a, m, "memory.create") {

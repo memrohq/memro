@@ -52,3 +52,12 @@ func (a Agent) teamFor(m *domain.Memory) *uuid.UUID {
 	id := a.Team.ID
 	return &id
 }
+
+// readTeam is the team scope a search or list adds to the agent's own
+// memories, when its person may read the team's memory.
+func (a Agent) readTeam() *domain.TeamScope {
+	if !a.teamCan(permMemoryRead) {
+		return nil
+	}
+	return a.Team
+}
