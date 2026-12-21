@@ -7,13 +7,21 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
-Packages: `memro` (Python SDK) 0.2.3, `memro-mcp` 0.2.4 (needs `memro` 0.2.3), `@memro/sdk` 0.2.2, and the next `memro-cli`. Server migration 0053 (one nullable column and an index; safe to apply live).
+## [v0.1.11] - 2026-12-22
+
+Packages: `memro` (Python SDK) 0.2.3, `memro-mcp` 0.2.4 (needs `memro` 0.2.3), `@memro/sdk` 0.2.2, and `memro-cli` 0.1.17. Server migration 0053 (one nullable column and an index; safe to apply live).
 
 ### Added
 - **Project-scoped memory** (ADR 0044): a memory can belong to a project, and a search for a project finds that project's memories and global ones, never another project's. The CLI hooks add the current repo's project to every Memro memory call (`recall`, `remember`, `search_temporal`, `get_recent_memories`, `mee_reason` and the rest) and to the first-edit file lookup; the project is the repo's identity from its git remote, the same in every clone, or an id kept in `.memro/project` for a repo without one (commit it). Preferences (`profile` memories) stay global, and `scope: "global"` saves any memory for every project. The server scopes search, temporal search, graph expansion, session contexts, reasoning, the memory list and the search cache; save-time linking and `Evolve` never compare or merge two projects' memories, so one project's decision can't supersede another's. Requests without a project work as before, and existing memories stay global until they're assigned. The Python, JS and Go SDKs take an optional `project_id` / `projectId` / `ProjectID`.
 - **The apps show what an agent says while it works** (`memro-cli` hooks; ADR 0043 activity): with "Share agent activity" on, the agent's messages between tool calls (the lines a terminal shows, like "Checking the server's keep-alives") reach the activity feed after each tool call, once each, along with the steps; the final reply is no longer sent twice.
 
+- **Project memory follows the repo, not only its remote** (`memro-cli`): a committed `.memro/project` now wins over the git remote, so a renamed repo, a fork, or a repo that gains a remote later keeps its memory. Outside git, a `.memro/project` in the folder or a parent (below your home folder) makes it a project, and an agent started in a folder of several repos uses the one repo its recent edits are in. `connect` says which memory the folder uses, and `connect --project` writes `.memro/project`. `memro doctor` reports a server whose `remember` doesn't take a project (every memory would be shared by all your projects). ADR 0044 amended.
+- **Conflict prediction follows changes instead of a 5-second sweep** (`memro-cli` local coordinator): a scan covers only the agent that changed, another machine's agent (a teammate's too) triggers a rescan when its files change, two agents whose changed files share no path skip `git merge-tree`, and the fallback sweep runs every 60 s.
+- **App messages reach the agent, and every tool call is a step** (`memro-cli` hooks): messages sent from the desktop or phone apps are delivered as the person's prompt; the activity feed gets one line per tool call.
 ### Fixed
+- **Hooks no longer time out on a busy machine** (`memro-cli`): the local conflict monitor compared every agent status lease every 5 s, including finished and crashed sessions (93 of 95 on one Mac), running Git for every pair; ended sessions are now skipped.
+- **The hook log stays small** (`memro-cli`): `~/.memro/hooks/log.jsonl` had no limit (716 MB on one Mac). It now moves to `log.jsonl.1` at 10 MB, and a repeated scan failure is logged once per 10 minutes with a count.
+- **Staging never emails a `.test` sign-in address**: with `DEV_LOG_OTP` on, the smoke test's code is only logged instead of bouncing off a mailbox that doesn't exist.
 - **"New this week" in the weekly digest leaves out connector imports**: a GitHub PR or Slack thread the connectors copied in was listed whole as something new; the digest now counts and shows only what your agents saved.
 
 ## [v0.1.10] - 2026-12-12
