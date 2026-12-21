@@ -482,23 +482,15 @@ test("the conflict monitor scans only the agent that changed, and everyone on a 
   const { worktrees } = setup("monitor-targeted", { multiFile: false });
   const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
   const scanned = [];
-  let fire = null;
-  const timers = {
-    setTimeout(fn) { fire = fn; return { unref() {} }; },
-    clearTimeout() {},
-    setInterval() { return { unref() {} }; },
-    clearInterval() {},
-  };
+  // Timers never fire on their own: the test runs each scan with scanNow and waits for it.
+  const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
   const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts: (session) => scanned.push(session), timers });
-  const settle = async () => { fire(); for (let i = 0; i < 200 && scanned.length < 2; i++) await new Promise((r) => setTimeout(r, 25)); };
-  await settle();
-  await new Promise((r) => setTimeout(r, 300));
+  await monitor.scanNow();
   assert.deepEqual(new Set(scanned), new Set(["agent-a", "agent-b"]), "the first scan covers every local agent");
   const full = scanned.length;
   scanned.length = 0;
   monitor.changed({ session: "agent-b" });
-  await settle();
-  await new Promise((r) => setTimeout(r, 300));
+  await monitor.scanNow();
   assert.ok(scanned.length < full, `a targeted scan does less work (${scanned.length} vs ${full})`);
   assert.equal(scanned[0], "agent-b");
   monitor.stop();
