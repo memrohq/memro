@@ -804,7 +804,8 @@ test("a commit or add that would take another live session's uncommitted edits i
   for (const cmd of ["git add -A", "git add .", "git add a.js", "git add *.js", "git add -- ./", `git -C ${repo} add a.js`, "git commit -am wip"]) {
     const out = await handle(me(cmd), cfg);
     assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
-    assert.ok(out.hookSpecificOutput.permissionDecisionReason.includes(`claude-code:fff00000 in ${normalizedCheckout(repo)} (shop/a.js)`), out.hookSpecificOutput.permissionDecisionReason);
+    // The message shows the recorded spelling; Windows normalizes case, so compare without it.
+    assert.ok(out.hookSpecificOutput.permissionDecisionReason.toLowerCase().includes(`claude-code:fff00000 in ${normalizedCheckout(repo)} (shop/a.js)`.toLowerCase()), out.hookSpecificOutput.permissionDecisionReason);
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /git reset -q -- <file>/, cmd);
   }
   await flushReports();
@@ -863,7 +864,7 @@ test("git add checks changed files under pathspecs and only same-worktree holds"
   const denied = await handle(me("git add -A server"), cfg);
   assert.equal(denied?.hookSpecificOutput.permissionDecision, "deny");
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /claude-code:eee00000/);
-  assert.ok(denied.hookSpecificOutput.permissionDecisionReason.includes(`in ${normalizedCheckout(repo)} (`), denied.hookSpecificOutput.permissionDecisionReason);
+  assert.ok(denied.hookSpecificOutput.permissionDecisionReason.toLowerCase().includes(`in ${normalizedCheckout(repo)} (`.toLowerCase()), denied.hookSpecificOutput.permissionDecisionReason);
 });
 
 test("Windows-shaped checkout paths normalize separators and case", () => {
