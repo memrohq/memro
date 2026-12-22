@@ -21,10 +21,13 @@ var (
 )
 
 type runOptions struct {
-	agent, task string
-	here        bool
-	listen      bool     // stay idle after the task and take the next inbox message as a turn
-	extra       []string // the agent's own flags
+	agent, task     string
+	here            bool
+	listen          bool     // stay idle after the task and take the next inbox message as a turn
+	extra           []string // the agent's own flags
+	worktree        string
+	taskID          string
+	taskCoordinator *taskCoordinator
 }
 
 // run starts an agent on a task in its own worktree (or here) and answers its
@@ -65,7 +68,9 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	if err != nil {
 		return err
 	}
-	if !o.here {
+	if o.worktree != "" {
+		cwd = o.worktree
+	} else if !o.here {
 		if cwd, err = worktree(cwd, slug); err != nil {
 			return err
 		}
@@ -102,12 +107,16 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		}
 		since := stateSince
 		stateMu.Unlock()
-		_ = m.setStatus(ctx, session, cwd, st, label, since)
+		if o.taskCoordinator != nil {
+			_ = m.setTaskStatus(ctx, session, cwd, st, label, since, o.taskID, o.taskCoordinator.attemptID)
+		} else {
+			_ = m.setStatus(ctx, session, cwd, st, label, since)
+		}
 	}
 	// wait shows the agent as st with label, and returns the first reply from
 	// Memro or the terminal ("" if the run was stopped); only a person's reply
 	// counts unless anyone.
-	wait := func(st, label, prompt string, anyone bool) string {
+	wait := func(st, label, prompt string, anyone bool, questionKind, questionText string) string {
 		select {
 		case <-ready:
 		case <-ctx.Done():
@@ -123,13 +132,22 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		setStatus(st, label)
 		drain(lines) // only what's typed after the question answers it
 		fmt.Fprintln(stdout, prompt)
-		reply := waitForReply(ctx, m, session, lines, stdout, anyone)
+		var reply string
+		if o.taskCoordinator != nil {
+			t := coordinatedTask{ID: o.taskID}
+			if questionText == "" {
+				questionText = prompt
+			}
+			reply, _ = o.taskCoordinator.question(ctx, t, questionKind, questionText)
+		} else {
+			reply = waitForReply(ctx, m, session, lines, stdout, anyone)
+		}
 		writeTask(session, was)
 		setStatus("working", was)
 		return reply
 	}
 	ask := func(what string) answer {
-		reply := wait("waiting for you", "Approve: "+what, fmt.Sprintf("  %s\n  Allow? [y/n, or type an instruction]", what), false)
+		reply := wait("waiting for you", "Approve: "+what, fmt.Sprintf("  %s\n  Allow? [y/n, or type an instruction]", what), false, "approval", what)
 		if reply == "" {
 			return answer{message: "The run was stopped."}
 		}
@@ -138,20 +156,23 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	// An agent that ends its turn on a question waits for the user's reply,
 	// which goes back to it as its next message ("" ends the run).
 	question := func(text string) string {
-		return wait("waiting for you", "Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:", false)
+		return wait("waiting for you", "Question: "+clip(spaces.ReplaceAllString(text, " "), 300), "  Reply to continue, or Ctrl-C to end:", false, "question", text)
 	}
 	// With --listen a finished task leaves the agent idle, and the next message
 	// from a person or another agent (on any machine) starts its next turn.
 	var idle func() string
 	if o.listen {
 		idle = func() string {
-			return wait("idle", "", "  Done. Listening for messages; type one here, or Ctrl-C to end:", true)
+			return wait("idle", "", "  Done. Listening for messages; type one here, or Ctrl-C to end:", true, "question", "")
 		}
 	}
 	// What the agent does and says reaches the apps only if the account shares activity.
 	var act *activity
 	if m.sharesActivity(ctx) {
 		act = &activity{m: m, limit: l.activityLines}
+		if o.taskCoordinator != nil {
+			act.taskID, act.attemptID = o.taskID, o.taskCoordinator.attemptID
+		}
 		fmt.Fprintln(stdout, "Sharing this agent's steps and messages with your Memro apps (turn it off in the apps' settings).")
 	}
 	out := boundedOutput(l.outputBytes, func(text string, quiet bool) {
@@ -168,7 +189,11 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 		fmt.Fprintln(stdout, text)
 	})
 
-	agent, err := drive(ctx, driverArgs{limits: l, cwd: cwd, task: o.task, extra: o.extra, here: o.here, ask: ask, question: question, idle: idle, out: out, cancelPrompts: cancelRun})
+	var attemptID string
+	if o.taskCoordinator != nil {
+		attemptID = o.taskCoordinator.attemptID
+	}
+	agent, err := drive(ctx, driverArgs{limits: l, cwd: cwd, task: o.task, taskID: o.taskID, attemptID: attemptID, extra: o.extra, here: o.here, ask: ask, question: question, idle: idle, out: out, cancelPrompts: cancelRun})
 	if err != nil {
 		return err
 	}
@@ -188,7 +213,12 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 				stateMu.Lock()
 				st, since := state, stateSince
 				stateMu.Unlock()
-				_ = m.setStatus(ctx, session, cwd, st, cmp(readTask(session), taskOf(o.task)), since)
+				text := cmp(readTask(session), taskOf(o.task))
+				if o.taskCoordinator != nil {
+					_ = m.setTaskStatus(ctx, session, cwd, st, text, since, o.taskID, o.taskCoordinator.attemptID)
+				} else {
+					_ = m.setStatus(ctx, session, cwd, st, text, since)
+				}
 			case <-stopSharing:
 				return
 			}

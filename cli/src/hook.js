@@ -56,6 +56,14 @@ const holdSeconds = () => Number(process.env.MEMRO_HOOK_HOLD_SECONDS ?? 45);
 const POLL_MS = 3000;
 const STATES = { SessionStart: "idle", UserPromptSubmit: "working", Notification: "waiting_for_you", PermissionRequest: "waiting_for_you", Stop: "idle", Interrupt: "idle" };
 
+// Task context is inherited by hooks launched from a supervised task run.
+// Keep it on every coordination write so the task event log can reconstruct
+// activity across local, remote and hosted agents.
+const taskContext = () => ({
+  ...(process.env.MEMRO_TASK_ID ? { task_id: process.env.MEMRO_TASK_ID } : {}),
+  ...(process.env.MEMRO_ATTEMPT_ID ? { attempt_id: process.env.MEMRO_ATTEMPT_ID } : {}),
+});
+
 /** The files an apply_patch edit touches, from its "*** Add/Update/Delete File:" and "*** Move to:" lines. */
 export const patchFiles = (patch = "") => [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)].map((m) => m[1].trim());
 
@@ -471,6 +479,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   return call(cfg, "/coordination/claim", {
     resource: "agents/" + session, session_id: session, repo_id: repoId,
     intent: label, status: safeStatus, ...(localEnabled ? { process_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+    ...taskContext(),
   });
 }
 
@@ -490,7 +499,7 @@ export const taskOf = (prompt = "") => {
 // sending for 10 minutes, account-wide, so hooks don't call on every event.
 const activityOffFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "activity-off");
 export async function shareActivity(cfg, session, lines, post = call) {
-  lines = lines.filter((l) => l.text).map((l) => ({ session, kind: l.kind, text: redactTask(String(l.text)).slice(0, 2000) }));
+  lines = lines.filter((l) => l.text).map((l) => ({ session, kind: l.kind, text: redactTask(String(l.text)).slice(0, 2000), ...taskContext() }));
   if (!lines.length) return;
   try { if (Date.now() - fs.statSync(activityOffFile()).mtimeMs < 600_000) return; } catch { /* no pause */ }
   try {

@@ -28,6 +28,9 @@ Usage
       --listen when the task is done, stay idle: the next message sent to this
                session (npx memro-cli send, from any machine) starts a new turn
       --       pass the rest to the agent (e.g. -- --model haiku)
+  memrod dispatch [--once]
+      Coordinate ready Memro tasks on this machine; task runs still use the
+      shared Phase 1 queue and resource admission limits.
 `
 
 func main() {
@@ -38,6 +41,25 @@ func main() {
 		var l limits
 		if l, err = readLimits(); err == nil {
 			err = localScheduler(l).status(os.Stdout)
+		}
+	} else if len(os.Args) >= 2 && os.Args[1] == "dispatch" {
+		once := len(os.Args) == 3 && os.Args[2] == "--once"
+		if len(os.Args) > 3 || (len(os.Args) == 3 && !once) {
+			err = fmt.Errorf("usage: memrod dispatch [--once]")
+		} else {
+			var m *memro
+			m, err = loadConfig()
+			if err == nil {
+				var cwd string
+				cwd, err = os.Getwd()
+				if err == nil {
+					var machine string
+					machine, err = os.Hostname()
+					if err == nil {
+						err = (taskCoordinator{m: m, machine: machine}).dispatch(ctx, cwd, os.Stdout, once)
+					}
+				}
+			}
 		}
 	} else {
 		var o runOptions

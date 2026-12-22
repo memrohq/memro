@@ -338,6 +338,25 @@ test("agent lease carries structured v1 JSON and a UTF-8 legacy label", async ()
   assert.equal(claim.headers["Content-Type"], "application/json; charset=utf-8");
 });
 
+test("task-run hook writes carry task and attempt IDs", async (t) => {
+  const beforeTask = process.env.MEMRO_TASK_ID;
+  const beforeAttempt = process.env.MEMRO_ATTEMPT_ID;
+  t.after(() => {
+    if (beforeTask === undefined) delete process.env.MEMRO_TASK_ID; else process.env.MEMRO_TASK_ID = beforeTask;
+    if (beforeAttempt === undefined) delete process.env.MEMRO_ATTEMPT_ID; else process.env.MEMRO_ATTEMPT_ID = beforeAttempt;
+  });
+  process.env.MEMRO_TASK_ID = "tsk_01J";
+  process.env.MEMRO_ATTEMPT_ID = "att_7f3c";
+  serve(inbox([]));
+  await handle(ev("UserPromptSubmit", { prompt: "Implement the task" }), cfg);
+  const claim = calls.find((c) => c.route === "/coordination/claim");
+  assert.equal(claim.body.task_id, "tsk_01J");
+  assert.equal(claim.body.attempt_id, "att_7f3c");
+  const activity = calls.find((c) => c.route === "/coordination/activity");
+  assert.equal(activity.body.activity[0].task_id, "tsk_01J");
+  assert.equal(activity.body.activity[0].attempt_id, "att_7f3c");
+});
+
 test("share_intents off publishes only lifecycle fields and a state-only legacy label", async () => {
   fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: false }));
   serve(inbox([]));
