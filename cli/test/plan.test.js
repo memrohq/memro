@@ -14,6 +14,7 @@ test("inferred plans use only existing checkout paths and ignore context, punctu
   git("init", "-q", "-b", "main");
   git("commit", "--allow-empty", "-qm", "base");
   git("branch", "codex/desktop-blocked-agents");
+  git("branch", "codex/task-review-default-and-verify-limit");
   git("update-ref", "refs/remotes/origin/feature/other", "HEAD");
   for (const name of ["codex/desktop-blocked-agents", "feature/other", "mobile/navigation_test.dart", "desktop/board.go"]) {
     fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
@@ -24,6 +25,7 @@ test("inferred plans use only existing checkout paths and ignore context, punctu
   assert.deepEqual(pathsMentionedInPrompt("Fix navigation_test.dart.", path.join(root, "mobile")), ["mobile/navigation_test.dart"]);
   assert.deepEqual(pathsMentionedInPrompt("Edit mobile/navigation_test.dart (see desktop/board.go for context).", root),
     ["mobile/navigation_test.dart"]);
+  assert.deepEqual(pathsMentionedInPrompt("3/5 owner/admin crash/retry .git/worktrees codex/task-review-default-and-verify-limit", root), []);
   assert.deepEqual(normalizePlanPaths(["missing/file.go"], root), ["missing/file.go"], "explicit plans still allow new files");
 });
 
