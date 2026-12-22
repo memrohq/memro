@@ -87,7 +87,13 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
       repos: options.requires?.repos?.length ? options.requires.repos : null,
       can_commit: options.requires?.can_commit === true ? true : null,
     };
-    if (options.reviewer && options.review !== "agent") throw new Error("--reviewer requires --review agent");
+    if (options.reviewer) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.reviewer)) {
+        throw new Error("--reviewer must be a human user UUID");
+      }
+      if (options.review && options.review !== "human") throw new Error("--reviewer requires --review human");
+      options.review ||= "human";
+    }
     const task = await call("", { method: "POST", json: { title, ...options } });
     out(task);
     return task;
@@ -127,19 +133,29 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     out(result);
     return result;
   }
+  const currentAttemptID = async () => {
+    const task = await call(`/${encodeURIComponent(id)}`);
+    const attemptID = task?.attempt?.attempt_id;
+    if (!attemptID) throw new Error(`Task ${id} has no current attempt; refresh the task and retry.`);
+    return attemptID;
+  };
   if (verb === "answer") {
     const answer = args.join(" ").trim();
     if (!answer) throw new Error('Usage: memro task answer <id> "<text>"');
-    const result = await call(`/${encodeURIComponent(id)}/answer`, { method: "POST", json: { answer }, key: humanKey() });
+    const requestKey = humanKey();
+    const attempt_id = await currentAttemptID();
+    const result = await call(`/${encodeURIComponent(id)}/answer`, { method: "POST", json: { answer, attempt_id }, key: requestKey });
     out(result);
     return result;
   }
   if (verb === "approve" || verb === "changes") {
     const note = args.join(" ").trim();
+    const requestKey = humanKey();
+    const attempt_id = await currentAttemptID();
     const result = await call(`/${encodeURIComponent(id)}/review`, {
       method: "POST",
-      json: { decision: verb === "approve" ? "approve" : "changes", ...(note ? { note } : {}) },
-      key: humanKey(),
+      json: { decision: verb === "approve" ? "approve" : "changes", attempt_id, ...(note ? { note } : {}) },
+      key: requestKey,
     });
     out(result);
     return result;
