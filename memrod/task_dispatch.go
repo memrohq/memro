@@ -261,8 +261,27 @@ func (d taskCoordinator) claim(ctx context.Context, t coordinatedTask) (taskAtte
 	if err != nil {
 		return taskAttempt{}, err
 	}
-	if current.Attempt == nil || current.Attempt.ID == "" {
+	if current.Attempt == nil {
+		current.Attempt = &taskAttempt{}
+	}
+	if current.Attempt.ID == "" {
+		var response struct {
+			AttemptID string `json:"attempt_id"`
+		}
+		_ = json.Unmarshal(raw, &response)
+		current.Attempt.ID = response.AttemptID
+	}
+	if current.Attempt.ID == "" {
 		return taskAttempt{}, errors.New("task claim response did not contain attempt_id")
+	}
+	if current.Attempt.Worker.Machine == "" {
+		current.Attempt.Worker.Machine = d.machine
+	}
+	if current.Attempt.Worker.Session == "" {
+		current.Attempt.Worker.Session = d.workerSession
+	}
+	if current.Attempt.Worker.Kind == "" {
+		current.Attempt.Worker.Kind = kind
 	}
 	return *current.Attempt, nil
 }
@@ -461,7 +480,16 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 		brief += "\n\nMemro task ID: " + t.ID
 	}
 	verificationNote := ""
+	maxAgentRuns := t.RetryPolicy.MaxAttempts
+	if maxAgentRuns < 1 {
+		maxAgentRuns = 1
+	}
+	agentRuns := 0
 	for {
+		if agentRuns >= maxAgentRuns {
+			return fmt.Errorf("verification retry limit reached after %d agent run(s)", agentRuns)
+		}
+		agentRuns++
 		cycleBrief := brief
 		if verificationNote != "" {
 			cycleBrief += "\n\nDispatcher verification failed; fix the issue and complete the task again:\n" + verificationNote
@@ -521,6 +549,9 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 		if err := d.completedWork(ctx, t, branch, commit, worktree, cwd, out); err != nil {
 			if errors.Is(err, errTaskVerification) {
 				verificationNote = strings.TrimPrefix(err.Error(), errTaskVerification.Error()+": ")
+				if agentRuns >= maxAgentRuns {
+					return fmt.Errorf("verification retry limit reached after %d agent run(s): %w", agentRuns, err)
+				}
 				continue
 			}
 			return err

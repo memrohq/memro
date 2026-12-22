@@ -220,14 +220,17 @@ class DispatcherE2E:
         command("git", "remote", "set-head", "origin", "main", cwd=repo)
         return repo, repo_name, base
 
-    def cli(self, repo, *args, timeout=45):
-        result = command("node", str(CLI), *args, cwd=repo, env=self.base_env(), timeout=timeout)
+    def cli(self, repo, *args, timeout=45, human=False):
+        env = self.base_env()
+        if human:
+            env["MEMRO_API_KEY"] = self.human_session
+        result = command("node", str(CLI), *args, cwd=repo, env=env, timeout=timeout)
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as error:
             raise RuntimeError(f"CLI did not return JSON: {result.stdout}\n{result.stderr}") from error
 
-    def add_task(self, repo, repo_name, base, title, brief, *, after=None, max_attempts=1):
+    def add_task(self, repo, repo_name, base, title, brief, *, after=None, max_attempts=1, human=False):
         if max_attempts == 1:
             args = ["task", "add", title, "--repo", repo_name, "--brief", brief,
                     "--assign", "any:claude", "--requires-tool", "claude", "--review", "human"]
@@ -235,7 +238,7 @@ class DispatcherE2E:
                 args += ["--base", base]
             if after:
                 args += ["--after", after]
-            task = self.cli(repo, *args)
+            task = self.cli(repo, *args, human=human)
         else:
             body = {
                 "repo": repo_name, "base": base, "title": title, "brief": brief,
@@ -306,8 +309,8 @@ class DispatcherE2E:
 
     def scenario_dependency_land(self):
         repo, repo_name, base = self.scratch_repo("ordered")
-        task_a = self.add_task(repo, repo_name, None, "E2E task A", "Write task A output.")
-        task_b = self.add_task(repo, repo_name, None, "E2E task B", "Write task B output.", after=task_a["id"])
+        task_a = self.add_task(repo, repo_name, None, "E2E task A", "Write task A output.", human=True)
+        task_b = self.add_task(repo, repo_name, None, "E2E task B", "Write task B output.", after=task_a["id"], human=True)
         self.dispatch(repo, machine="ordered-worker")
         a = self.wait_state(task_a["id"], {"review_required"})
         b = self.get_task(task_b["id"])
@@ -322,7 +325,7 @@ class DispatcherE2E:
             raise AssertionError(f"task A lacks real verification: {verification}")
         if b["state"] != "queued":
             raise AssertionError(f"task B started before A landed: {b['state']}")
-        self.cli(repo, "task", "approve", task_a["id"], "verified by e2e")
+        self.cli(repo, "task", "approve", task_a["id"], "verified by e2e", human=True)
         self.dispatch(repo, machine="ordered-worker")
         a = self.get_task(task_a["id"])
         b = self.get_task(task_b["id"])
