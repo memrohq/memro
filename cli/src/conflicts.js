@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
-import { orcaCli, runOrca } from "./workspace.js";
+import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -93,22 +93,42 @@ const statusOf = (claim) => {
 
 /** A terminal is gone only when its own adapter reports not found. Other CLI
  * errors are ambiguous and must leave the published status untouched. */
-export function probeClosedTerminal(workspace) {
+export function probeClosedTerminal(workspace, claim = {}, run = execFileSync) {
   if (!workspace?.verified || !workspace.id) return "unknown";
+  const session = statusAgent(claim).session;
+  const differentSession = (actual) => actual && session && !sessionMatches(actual, session);
   try {
     let raw;
     if (workspace.kind === "herdr") {
-      raw = execFileSync("herdr", ["--session", "default", "agent", "get", workspace.id], {
+      const legacy = String(claim.reason || claim.intent || "");
+      const herdrSession = workspace.herdr_session || legacy.match(/\[?herdr\s+(\S+)\s+\S+@/)?.[1] || "default";
+      raw = run("herdr", ["--session", herdrSession, "agent", "get", workspace.id], {
         encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1000, maxBuffer: 256 * 1024,
       });
-      return raw ? "alive" : "unknown";
+      const response = JSON.parse(raw);
+      const agent = response.result?.agent || response.agent || response.result;
+      const actual = agent?.agent_session?.value || agent?.agent_session_id || agent?.session_id;
+      return differentSession(actual) ? "gone" : actual ? "alive" : "unknown";
     }
     if (workspace.kind === "orca") {
-      raw = runOrca(execFileSync, orcaCli(), workspace, ["terminal", "show", "--terminal", workspace.id, "--json"],
+      raw = runOrca(run, orcaCli(), workspace, ["terminal", "show", "--terminal", workspace.id, "--json"],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1000, maxBuffer: 256 * 1024 });
       const response = JSON.parse(raw);
       if (response.ok === false && /not found|no such terminal|unknown terminal/i.test(JSON.stringify(response))) return "gone";
-      return response.result?.terminal?.connected === true ? "alive" : "unknown";
+      const terminal = response.result?.terminal;
+      const actual = terminal?.agentSessionId || terminal?.agent_session_id || terminal?.sessionId || terminal?.session_id;
+      if (differentSession(actual)) return "gone";
+      return terminal?.connected === true ? "alive" : "unknown";
+    }
+    if (workspace.kind === "opencode") {
+      raw = run("opencode", ["session", "list", "--format", "json"], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1000, maxBuffer: 256 * 1024,
+      });
+      const response = JSON.parse(raw);
+      const sessions = Array.isArray(response) ? response : response.sessions;
+      if (!Array.isArray(sessions) || !session) return "unknown";
+      const match = sessions.find((item) => sessionMatches(item.id || item.sessionID || item.session_id, session));
+      return match ? "alive" : "gone";
     }
   } catch (error) {
     const detail = `${error?.stderr || ""} ${error?.stdout || ""} ${error?.message || ""}`;
@@ -795,7 +815,7 @@ export function startConflictMonitor({
       const agent = statusAgent(claim);
       const status = statusOf(claim);
       const workspace = status.workspace;
-      if (status.machine === os.hostname() && workspace?.verified === true && ["herdr", "orca"].includes(workspace.kind)
+      if (status.machine === os.hostname() && workspace?.verified === true && ["herdr", "orca", "opencode"].includes(workspace.kind)
           && workspace.id && !ended.has(agent.session)) {
         let result = "unknown";
         try { result = await probeTerminal(workspace, claim); } catch { /* unknown adapter failures never end a session */ }
