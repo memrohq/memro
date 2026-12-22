@@ -81,6 +81,23 @@ func taskSession(r *http.Request, a Agent) string {
 	return coordinationSession(r, a, "")
 }
 
+// A coordination session is a client-selected label. Bind it to the
+// authenticated credential before using it to identify a task worker.
+func taskWorker(r *http.Request, a Agent) store.TaskWorkerIdentity {
+	w := store.TaskWorkerIdentity{Session: safeTaskText(taskSession(r, a))}
+	switch {
+	case a.RunClaims != nil:
+		w.Principal = "workspace:" + a.RunClaims.WorkspaceID
+	case a.KeyID != nil:
+		w.Principal = "key:" + a.KeyID.String()
+	case a.SigningKey != "":
+		w.Principal = "sig:" + a.SigningKey
+	case a.Via == "session" && a.UserID != nil:
+		w.Principal = "user:" + a.UserID.String()
+	}
+	return w
+}
+
 func (s *Server) taskReadAllowed(w http.ResponseWriter, a Agent) bool {
 	if a.Team == nil || a.teamCan(permCoordView) {
 		return true
@@ -161,12 +178,12 @@ func (s *Server) taskReviewer(a Agent, t *store.Task) bool {
 	}
 	return a.Team != nil && a.teamCan(permPolicyManage)
 }
-func (s *Server) taskCanReview(r *http.Request, a Agent, t *store.Task) bool {
+func (s *Server) taskCanReview(a Agent, t *store.Task) bool {
 	if a.Via != "session" || a.UserID == nil {
 		return false
 	}
 	if t.Reviewer != nil {
-		return *t.Reviewer == taskSession(r, a)
+		return *t.Reviewer == a.UserID.String()
 	}
 	return s.taskReviewer(a, t)
 }
@@ -224,10 +241,6 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "requires.tool must be codex, claude, or null")
 		return
 	}
-	if req.Review == "human" && req.Reviewer != nil && strings.TrimSpace(*req.Reviewer) == "" {
-		httpError(w, 400, "reviewer must be a non-empty human session or null")
-		return
-	}
 	if req.Machine != nil {
 		m := strings.TrimSpace(*req.Machine)
 		if m == "" {
@@ -237,8 +250,12 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		req.Machine = &m
 	}
 	if req.Reviewer != nil {
-		v := strings.TrimSpace(*req.Reviewer)
-		v = safeTaskText(v)
+		userID, err := uuid.Parse(strings.TrimSpace(*req.Reviewer))
+		if err != nil || userID == uuid.Nil {
+			httpError(w, 400, "reviewer must be a user UUID or null")
+			return
+		}
+		v := userID.String()
 		req.Reviewer = &v
 	}
 	if req.TestCommand != nil {
@@ -353,7 +370,7 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 		kind = tool
 	}
 	scope := coordinationScope(a)
-	t, err := s.store.ClaimTask(r.Context(), scope, id, req.Machine, req.Session, kind, req.IdempotencyKey)
+	t, err := s.store.ClaimTask(r.Context(), scope, id, req.Machine, taskWorker(r, a), kind, req.IdempotencyKey)
 	if errors.Is(err, store.ErrTaskClaimConflict) {
 		httpError(w, 409, "Task is not ready, machine does not match, or another worker owns the claim")
 		return
@@ -387,8 +404,7 @@ func (s *Server) coordinationTaskHeartbeat(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	attempt := r.PathValue("attempt_id")
-	session := taskSession(r, a)
-	t, err := s.store.HeartbeatTaskAttempt(r.Context(), coordinationScope(a), id, attempt, session)
+	t, err := s.store.HeartbeatTaskAttempt(r.Context(), coordinationScope(a), id, attempt, taskWorker(r, a))
 	if errors.Is(err, store.ErrTaskFenced) {
 		httpError(w, 409, "Attempt is stale or fenced")
 		return
@@ -450,25 +466,27 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	sanitizeTaskResult(req.Result)
-	if req.To == "completed" && req.MainCommit != "" {
-		if req.Result == nil {
-			existing, getErr := s.store.GetTask(r.Context(), coordinationScope(a), id)
-			if getErr != nil || existing.Result == nil {
-				httpError(w, 409, "verified task result is missing")
-				return
-			}
-			copyResult := *existing.Result
-			req.Result = &copyResult
-		}
-		req.Result.Commit = safeTaskText(req.MainCommit)
+	switch req.To {
+	case "running", "waiting_for_input", "review_required", "failed", "completed":
+	default:
+		httpError(w, 409, "Use claim, review, or recover for this lifecycle action")
+		return
 	}
-	if (req.To == "running" && noteKind == "verification_failed") || (req.To == "review_required" && req.Result != nil && req.Result.Verification != nil && req.Result.Verification.Tests.Status != "passed") {
-		if req.AttemptID == "" {
-			httpError(w, 400, "attempt_id is required for worker writes")
+	if strings.TrimSpace(req.AttemptID) == "" {
+		httpError(w, 400, "attempt_id is required for worker writes")
+		return
+	}
+	if req.To == "completed" {
+		if strings.TrimSpace(req.MainCommit) == "" {
+			httpError(w, 400, "main_commit is required")
 			return
 		}
+		req.Result = &store.TaskResult{Commit: safeTaskText(req.MainCommit)}
+	}
+	worker := taskWorker(r, a)
+	if (req.To == "running" && noteKind == "verification_failed") || (req.To == "review_required" && req.Result != nil && req.Result.Verification != nil && req.Result.Verification.Tests.Status != "passed") {
 		scope := coordinationScope(a)
-		updated, verifyErr := s.store.RecordVerificationFailure(r.Context(), scope, id, req.AttemptID, taskSession(r, a), noteReason, note, req.Result)
+		updated, verifyErr := s.store.RecordVerificationFailure(r.Context(), scope, id, req.AttemptID, worker, noteReason, note, req.Result)
 		if errors.Is(verifyErr, store.ErrTaskFenced) {
 			httpError(w, 409, "Attempt is stale or fenced")
 			return
@@ -485,38 +503,9 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, 200, updated)
 		return
 	}
-	worker := req.To == "running" || req.To == "waiting_for_input" || req.To == "review_required" || req.To == "failed" || (req.To == "completed" && req.AttemptID != "")
-	if req.To == "review_required" && req.AttemptID == "" {
-		httpError(w, 400, "attempt_id is required for dispatcher verification")
-		return
-	}
-	if worker && req.AttemptID == "" {
-		httpError(w, 400, "attempt_id is required for worker writes")
-		return
-	}
-	if !worker {
-		if req.To != "completed" && req.To != "review_required" {
-			httpError(w, 409, "Use claim, review, or recover for this lifecycle action")
-			return
-		}
-		if req.To != "review_required" && !s.humanSession(w, a) {
-			return
-		}
-		if req.To != "review_required" {
-			task, readErr := s.store.GetTask(r.Context(), coordinationScope(a), id)
-			if readErr != nil {
-				httpError(w, 404, "Task not found")
-				return
-			}
-			if !s.taskCanReview(r, a, task) {
-				httpError(w, 403, "Only the configured human reviewer may land this task")
-				return
-			}
-		}
-	}
-	actor := taskActor(a, taskSession(r, a))
+	actor := taskActor(a, worker.Session)
 	scope := coordinationScope(a)
-	t, err := s.store.TransitionTask(r.Context(), scope, id, taskSession(r, a), req.To, note, req.Result, req.AttemptID, actor)
+	t, err := s.store.TransitionTask(r.Context(), scope, id, worker, req.To, note, req.Result, req.AttemptID, actor)
 	if errors.Is(err, store.ErrTaskFenced) {
 		httpError(w, 409, "Attempt is stale or fenced")
 		return
@@ -560,7 +549,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 	}
 	req.Text = safeTaskText(req.Text)
 	scope := coordinationScope(a)
-	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskSession(r, a))
+	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskWorker(r, a))
 	if errors.Is(err, store.ErrTaskFenced) {
 		httpError(w, 409, "Attempt is stale or fenced")
 		return
@@ -596,15 +585,16 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 		Answer    string `json:"answer"`
 		AttemptID string `json:"attempt_id"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" {
-		httpError(w, 400, "answer is required")
+	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" || strings.TrimSpace(req.AttemptID) == "" {
+		httpError(w, 400, "answer and attempt_id are required")
 		return
 	}
 	req.Answer = safeTaskText(req.Answer)
 	actor := taskActor(a, "")
-	t, err := s.store.AnswerTaskQuestion(r.Context(), coordinationScope(a), id, req.AttemptID, req.Answer, actor)
+	scope := coordinationScope(a)
+	t, err := s.store.AnswerTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Answer, actor)
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		httpError(w, 409, "Attempt is stale")
+		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
 	}
 	if errors.Is(err, store.ErrTaskTransition) {
@@ -647,6 +637,10 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 400, "decision must be approve or changes")
 		return
 	}
+	if strings.TrimSpace(req.AttemptID) == "" {
+		httpError(w, 400, "attempt_id is required")
+		return
+	}
 	req.Note = safeTaskText(req.Note)
 	scope := coordinationScope(a)
 	t, err := s.store.GetTask(r.Context(), scope, id)
@@ -654,7 +648,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 404, "Task not found")
 		return
 	}
-	if !s.taskCanReview(r, a, t) {
+	if !s.taskCanReview(a, t) {
 		httpError(w, 403, "Only the configured reviewer, task owner, or team owner/admin may review")
 		return
 	}
@@ -662,9 +656,9 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if req.Decision == "changes" {
 		to = "changes_requested"
 	}
-	updated, err := s.store.TransitionTask(r.Context(), scope, id, taskSession(r, a), to, req.Note, nil, "", taskActor(a, ""))
+	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, ""))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		httpError(w, 409, "Attempt is stale")
+		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
 	}
 	if errors.Is(err, store.ErrTaskTransition) {
@@ -695,17 +689,17 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Action    string `json:"action"`
-		AttemptID string `json:"attempt_id"`
-		Note      string `json:"note"`
+		Action    string  `json:"action"`
+		AttemptID *string `json:"attempt_id"`
+		Note      string  `json:"note"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil {
-		httpError(w, 400, "Invalid recovery request")
+	if err = decodeJSON(body(r), &req); err != nil || req.AttemptID == nil || (req.Action != "cancel" && strings.TrimSpace(*req.AttemptID) == "") {
+		httpError(w, 400, "attempt_id is required for recovery")
 		return
 	}
 	req.Note = safeTaskText(req.Note)
 	scope := coordinationScope(a)
-	t, err := s.store.RecoverTask(r.Context(), scope, id, req.Action, req.AttemptID, req.Note, taskActor(a, ""))
+	t, err := s.store.RecoverTask(r.Context(), scope, id, req.Action, *req.AttemptID, req.Note, taskActor(a, ""))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
@@ -905,7 +899,7 @@ func (s *Server) coordinationTaskLand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	expires, err := s.store.BeginTaskLanding(r.Context(), coordinationScope(a), id, req.AttemptID, taskSession(r, a), token)
+	expires, err := s.store.BeginTaskLanding(r.Context(), coordinationScope(a), id, req.AttemptID, taskWorker(r, a), token)
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeJSON(w, 409, map[string]string{"error": "stale_attempt"})
 		return

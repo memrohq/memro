@@ -648,12 +648,12 @@ Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `aft
 
 `machine` is null or a local `memrod` hostname. `workspace:<workspace-id>` is
 reserved for the hosted workspace runner; a local dispatcher does not claim
-it. Orca/SSH host IDs are only a future possibility. `review` is `human`
-(default) or `none`; `reviewer` is an optional human session. When omitted,
+it. Orca/SSH host IDs are only a future possibility. `review` defaults to
+`human`. Only the user identified by the optional `reviewer` UUID may decide
+a configured review. If `reviewer` is null, the task creator or a team
+owner/admin may decide. Neither agent keys nor `X-Session-Id` authorize review.
 `retry_policy.max_attempts` defaults to 2 verification failures before the task
-enters `needs_attention`; automatic retries remain off. A configured reviewer
-session is the only human allowed to decide review. Without one, the task
-creator or a team owner/admin may decide. Agent keys never authorize review.
+enters `needs_attention`. Automatic retries remain off.
 Human dashboard requests select a team with `X-Team-Id`.
 `test_command` is null to use land detection (`.memro/land-test`, then
 `package.json`, `go.mod`, or pytest); the resolved command is saved in
@@ -736,17 +736,15 @@ detected land test command (`--test`, `.memro/land-test`, or detection). A
 successful verification is recorded as `result.verification` with commit,
 diff_files, tests, `verified_by` (`memrod@<machine>`), and UTC `at`. Failed
 verification returns the task to `running` and records a redacted note; review
-surfaces show dispatcher verification, not the worker's test claim. Submitting
-the verification transition requires the configured human reviewer/owner
-session, or a hosted workspace dispatch token for its scoped task; ordinary
-agent API keys cannot submit it. The API server has no checkout or
-command runner, so this verification is performed by the dispatcher that owns
-the checkout and must complete before it requests review. With `review: none`,
-approval follows successful verification automatically and is audited. Human
-sessions alone may start landing and mark the task completed.
+surfaces show dispatcher verification. The claiming worker submits verification
+using the same authenticated credential and worker session as its claim.
+Hosted workers may renew their signed token for the same workspace.
+With `review: none`, approval follows successful verification automatically
+and is audited. Both automatic and human approvals bind the current attempt
+to its verified commit.
 
-When landing a hosted-workspace task, the landing worker requests an export
-after approval:
+After approval the claiming worker starts landing with the current attempt.
+The execution lease may have ended by then.
 
 ```json
 {"attempt_id":"att_7f3c"}
@@ -764,6 +762,10 @@ consumption, and streaming. Bundle bytes come from `extension.TaskBundles`
 provided through `app.WithTaskBundles`; without that extension the endpoint
 returns `501 {"error":"not_available"}`. Expired, invalid, or reused tokens
 return 403, and a stale attempt returns `409 {"error":"stale_attempt"}`.
+If the result or verification commit differs from the approved commit,
+the server refuses both token issuance and bundle download. Completion
+requires `attempt_id` and `main_commit`. The merge commit may differ from
+the reviewed commit and cannot replace the stored verification.
 The bundle contains `base..commit`. After fetching, the landing worker reports
 the landing outcome at `POST /coordination/tasks/{id}/transition`:
 
@@ -835,17 +837,18 @@ The worker requires `attempt_id`; the task moves to `waiting_for_input`.
 
 ### 🔒 `POST /coordination/tasks/{id}/answer`
 
-Human session only. The answer records the human actor and returns the task to
-`running`.
+Human session only. The answer must identify the attempt that asked the
+question. It records the authenticated user and returns the task to `running`.
 
 ```json
-{"answer":"yes"}
+{"answer":"yes", "attempt_id":"att_7f3c"}
 ```
 
 ### 🔒 `POST /coordination/tasks/{id}/review`
 
-Human session only. The review decision records the human actor. Agents cannot
-approve their own task.
+Human session only. Both decisions require the current `attempt_id` and record
+the authenticated user. As with answers and recovery, an omitted attempt
+returns 400 and a stale attempt returns 409 with `error: "stale_attempt"`.
 
 ```json
 {"decision":"changes", "attempt_id":"att_7f3c", "note":"Add a concurrent transition test."}
@@ -865,7 +868,8 @@ stale view returns `409 {"error":"stale_attempt","current_attempt_id":"..."}`.
 `retry` fences the old attempt and returns the task to `ready`; `resume`
 re-leases the same worker attempt and returns it to `running`; `cancel` fences
 the attempt and blocks dependents. Cancel is also valid from blocked, failed,
-ready, and queued tasks.
+ready, and queued tasks. Use an explicit `"attempt_id": ""` to cancel a task
+with no current attempt.
 
 ### 🔒 `GET /coordination/tasks/{id}/events`
 
