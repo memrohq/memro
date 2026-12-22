@@ -254,7 +254,10 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	registerTaskWorker(e, owner.key, "host-a", "recovery-host", 2)
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{"machine": "host-a", "session": "codex:worker", "idempotency_key": "first"})
+	claim := func(session, key string) (int, []byte) {
+		return taskCall(e, owner.key, session, "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{"machine": "host-a", "session": session, "idempotency_key": key})
+	}
+	status, b = claim("codex:worker", "first")
 	e.must(200, status, b, "claim")
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
@@ -263,6 +266,8 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_task_attempts SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1`, oldAttempt); err != nil {
 		t.Fatal(err)
 	}
+	status, b = claim("codex:worker", "first")
+	e.must(409, status, b, "expired key cannot replay before the next task read")
 	status, b = taskCall(e, owner.key, "codex:worker", "GET", "/coordination/tasks/"+task.ID, nil)
 	e.must(200, status, b, "expiry puts task in attention")
 	if err := json.Unmarshal(b, &task); err != nil {
@@ -308,13 +313,26 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 	if task.State != "ready" || task.Attempt != nil || task.Assignee != "any:codex" {
 		t.Fatalf("retry result %+v", task)
 	}
-	status, b = taskCall(e, owner.key, "codex:worker2", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{"machine": "host-a", "session": "codex:worker2", "idempotency_key": "second"})
+	status, b = claim("codex:worker", "first")
+	e.must(409, status, b, "superseded key cannot claim a ready task")
+	status, b = claim("codex:worker2", "second")
 	e.must(200, status, b, "claim retry attempt")
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
 	}
-	if task.Attempt.AttemptID == oldAttempt {
-		t.Fatal("retry reused fenced attempt")
+	if task.Attempt == nil || task.Attempt.AttemptID == "" || task.Attempt.AttemptID == oldAttempt {
+		t.Fatalf("retry did not create a new attempt: %+v", task.Attempt)
+	}
+	status, b = claim("codex:worker", "first")
+	e.must(409, status, b, "superseded key cannot return the replacement attempt")
+	status, b = claim("codex:worker2", "second")
+	e.must(200, status, b, "replay live retry attempt")
+	var replay taskView
+	if err := json.Unmarshal(b, &replay); err != nil {
+		t.Fatal(err)
+	}
+	if replay.Attempt == nil || replay.Attempt.AttemptID != task.Attempt.AttemptID {
+		t.Fatalf("live replay changed the attempt: %+v", replay.Attempt)
 	}
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": oldAttempt})
 	e.must(409, status, b, "old attempt is fenced")

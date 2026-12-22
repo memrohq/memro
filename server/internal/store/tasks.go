@@ -653,10 +653,24 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 		if oldPrincipal != worker.Principal || old.Worker.Machine != machine || old.Worker.Session != session || oldKind != kind {
 			return nil, ErrTaskClaimConflict
 		}
+		// Read the replay under the task lock. After commit, recovery could
+		// clear the attempt or replace it before a separate GetTask call.
+		t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks
+			WHERE scope_key=$1 AND id=$2 AND current_attempt_id=$3 AND state<>'needs_attention'
+			AND EXISTS (SELECT 1 FROM coordination_task_attempts WHERE id=$3 AND task_id=$2
+				AND status='current' AND lease_expires_at>statement_timestamp()) FOR UPDATE`, scope, id, old.AttemptID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTaskClaimConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		old.Worker.Kind = oldKind
+		t.Attempt = &old
 		if err = tx.Commit(ctx); err != nil {
 			return nil, err
 		}
-		return s.GetTask(ctx, scope, id)
+		return t, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
