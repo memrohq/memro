@@ -17,6 +17,7 @@ import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { landTestCommand } from "./landtest.js";
+import { landDone } from "./landdone.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -84,7 +85,8 @@ Usage
                              a time, showing what landed before you; use --base
                              <branch> for a stacked PR base, and --test "<cmd>"
                              (or .memro/land-test) to land only if the tests
-                             pass on the combined result
+                             pass on the combined result; --done also removes
+                             the clean landed worktree and its local branch
 
 Options
   --project                  Configure the current project instead of global tools
@@ -145,6 +147,8 @@ export function parseArgs(argv) {
     } else if (a === "--test") {
       opts.test = argv[++i];
       if (!opts.test) throw new Error("--test needs the command that runs your tests, such as \"npm test\"");
+    } else if (a === "--done" && opts.command === "land") {
+      opts.done = true;
     } else if (a === "--base") {
       opts.base = argv[++i];
       if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
@@ -910,7 +914,7 @@ async function land(opts) {
   if (fs.existsSync(git("rev-parse", "--git-path", "rebase-merge"))) {
     throw new Error("A rebase is still in progress: resolve the conflicts, `git add` the files, run `git -c core.editor=true rebase --continue`, then run `land` again.");
   }
-  if (git("status", "--porcelain")) throw new Error("Commit your changes first (git add <files> && git commit -m \"...\"), then run `land` again.");
+  if (git("status", "--porcelain")) throw new Error("This worktree has uncommitted or untracked files. Commit your changes first (git add <files> && git commit -m \"...\"), then run `land` again.");
   const branch = git("rev-parse", "--abbrev-ref", "HEAD");
   const target = git("-C", mainDir, "rev-parse", "--abbrev-ref", "HEAD");
   let configuredBase = "";
@@ -1044,6 +1048,11 @@ async function land(opts) {
   const summary = `${session} landed ${branch}: ${git("log", "-1", "--format=%s")}`;
   await request(api, "/coordination/handoff", { method: "POST", key, json: { resource, session_id: session, summary } });
   console.log(`Landed ${branch} on ${target}.`);
+  if (opts.done) {
+    const active = await request(api, "/coordination/active", { key });
+    if (!active.ok) throw new Error(`Couldn't check the live agent board before cleanup (${active.status}); keeping the worktree.`);
+    await landDone({ top, mainDir, branch, session, cwd: process.cwd(), activeClaims: active.data?.claims || [] });
+  }
 }
 
 /** An idle agent runs no hooks, so it would only see the message at its next

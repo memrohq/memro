@@ -11,6 +11,7 @@ isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
 const { main } = await import("../src/cli.js");
+const { landDone, normalizeCheckout, sameCheckout } = await import("../src/landdone.js");
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 
@@ -46,7 +47,8 @@ async function land(cwd, { granted = true, active = [], args = [] } = {}) {
   const was = process.cwd();
   process.chdir(cwd);
   try {
-    await main(["land", "--key", "memro_sk_test", "--local", ...args]);
+    try { await main(["land", "--key", "memro_sk_test", "--local", ...args]); }
+    catch (err) { out.push(err.message); process.exitCode = 1; }
   } finally {
     process.chdir(was);
     console.log = log;
@@ -69,12 +71,13 @@ test("land fast-forwards main and hands the lease off with a note", async () => 
 test("a conflict stops the rebase, keeps the lease and shows what landed", async () => {
   const repo = setup("conflict");
   await land(`${repo}-a`);
-  const r = await land(`${repo}-b`);
+  const r = await land(`${repo}-b`, { args: ["--done"] });
   assert.equal(r.code, 1);
   assert.match(r.out, /Conflicts rebasing b onto main in: f.txt/);
   assert.match(r.out, /a change/);
   assert.ok(!r.calls.some((c) => c.route === "/coordination/handoff"));
   assert.equal(git(repo, "log", "-1", "--format=%s"), "a change"); // main untouched
+  assert.equal(fs.existsSync(`${repo}-b`), true, "a failed land never removes its worktree");
 });
 
 test("waits its turn: another agent landing leaves the branch untouched", async () => {
@@ -164,6 +167,116 @@ test("without a test command land says so and lands as before", async () => {
   assert.equal(r.code, 0);
   assert.match(r.out, /No tests ran/);
   assert.match(r.out, /Landed a on main/);
+});
+
+test("--done removes the landed worktree and local branch, and prints a return path", async () => {
+  const repo = setup("done");
+  const branch = `${repo}-a`;
+  const r = await land(branch, { args: ["--done"] });
+  assert.equal(r.code, 0, r.out);
+  if (process.platform === "win32") {
+    const instruction = `On Windows, this terminal is inside the worktree. cd ${JSON.stringify(normalizeCheckout(repo))}, then run: git worktree remove ${JSON.stringify(normalizeCheckout(branch))}`;
+    assert.ok(r.out.replaceAll("\\", "/").toLowerCase().includes(instruction.replaceAll("\\", "/").toLowerCase()), r.out);
+    assert.equal(fs.existsSync(branch), true);
+    assert.ok(git(repo, "show-ref", "--verify", "refs/heads/a"));
+  } else {
+    assert.match(r.out, new RegExp(`Removed worktree ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} and local branch a\\.`));
+    assert.ok(r.out.includes(`cd ${JSON.stringify(repo)}`), r.out);
+    assert.equal(fs.existsSync(branch), false);
+    assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
+  }
+});
+
+test("--done keeps a clean landed worktree used by another live board session", async () => {
+  const repo = setup("done-live");
+  const branch = `${repo}-a`;
+  const r = await land(branch, { args: ["--done"], active: [{
+    resource: "agents/codex:peer", session_id: "codex:peer",
+    intent: `working [${branch}@host] [memro-branch:a]`, status: { state: "working" },
+  }] });
+  assert.match(r.out, /Live agent codex:peer is using this worktree; keeping it\./);
+  assert.equal(fs.existsSync(branch), true);
+  assert.equal(git(repo, "show-ref", "--verify", "refs/heads/a").length > 0, true);
+});
+
+test("--done refuses when the branch tip is not contained in main", async () => {
+  const repo = setup("done-unlanded");
+  const branch = `${repo}-a`;
+  await assert.rejects(landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: branch,
+    activeClaims: [] }), /is not in the main checkout; keeping the worktree/);
+  assert.equal(fs.existsSync(branch), true);
+});
+
+test("Windows checkout matching ignores case and slash direction", () => {
+  assert.equal(sameCheckout("C:\\Users\\Freya\\Memro\\done-a", "c:/users/freya/memro/done-a", "win32"), true);
+});
+
+test("Windows checkout matching resolves 8.3 short paths to the long path", () => {
+  const realpath = (value) => value.replace(/C:\\Users\\RUNNER~1/i, "C:\\Users\\runneradmin");
+  assert.equal(sameCheckout(
+    "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\done-a",
+    "C:/Users/runneradmin/AppData/Local/Temp/done-a",
+    "win32",
+    realpath,
+  ), true);
+});
+
+test("--done detects a live Windows board checkout with different path case and separators", async () => {
+  const repo = setup("done-windows-peer");
+  const branch = `${repo}-a`;
+  const landed = await land(branch);
+  assert.equal(landed.code, 0, landed.out);
+  const boardPath = branch.replaceAll("/", "\\").toUpperCase();
+  await assert.rejects(landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: branch,
+    activeClaims: [{ resource: "agents/codex:peer", session_id: "codex:peer", intent: `working [${boardPath}@host]`, status: { state: "working" } }],
+    platform: "win32" }), /Live agent codex:peer is using this worktree; keeping it/);
+  assert.equal(fs.existsSync(branch), true);
+});
+
+test("on Windows, land --done leaves its current worktree and prints manual removal steps", async () => {
+  const repo = setup("done-windows-cwd");
+  const branch = `${repo}-a`;
+  const landed = await land(branch);
+  assert.equal(landed.code, 0, landed.out);
+  const output = [];
+  const log = console.log;
+  console.log = (line) => output.push(line);
+  try {
+    await landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: branch,
+      activeClaims: [], platform: "win32" });
+  } finally { console.log = log; }
+  assert.match(output.join("\n"), /cd .*then run: git worktree remove/);
+  assert.equal(fs.existsSync(branch), true);
+  assert.equal(git(repo, "show-ref", "--verify", "refs/heads/a").length > 0, true);
+});
+
+test("on Windows, land --done removes a worktree when cwd is the main checkout", async () => {
+  const repo = setup("done-windows-main-cwd");
+  const branch = `${repo}-a`;
+  const landed = await land(branch);
+  assert.equal(landed.code, 0, landed.out);
+  await landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: repo,
+    activeClaims: [], platform: "win32" });
+  assert.equal(fs.existsSync(branch), false);
+  assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
+});
+
+test("land --done keeps tracked edits and untracked files", async () => {
+  for (const kind of ["tracked", "untracked"]) {
+    const repo = setup(`done-dirty-${kind}`);
+    const branch = `${repo}-a`;
+    fs.writeFileSync(path.join(branch, kind === "tracked" ? "f.txt" : "new.txt"), "dirty\n");
+    const r = await land(branch, { args: ["--done"] });
+    assert.match(r.out, /uncommitted or untracked files/);
+    assert.equal(fs.existsSync(branch), true);
+  }
+});
+
+test("land --done refuses to run in the main checkout", async () => {
+  const repo = setup("done-main");
+  const r = await land(repo, { args: ["--done"] });
+  assert.match(r.out, /Run `land` from a worktree, not the main checkout/);
+  assert.equal(fs.existsSync(repo), true);
 });
 
 test("if main moves while the tests run, nothing lands", async () => {
