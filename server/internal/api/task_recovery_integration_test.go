@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/store"
@@ -111,6 +112,56 @@ func TestTaskRecoveryAfterRestartWithoutPolling(t *testing.T) {
 	status, body = f.recover(restarted, "resume")
 	restarted.must(409, status, body, "duplicate resume after lost response")
 	f.checkHistory(restarted, "running")
+}
+
+func TestTaskRecoveryHeartbeatQueuedBeforeExpiry(t *testing.T) {
+	e := setup(t)
+	f := runningRecoveryTask(e)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := e.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err = tx.Exec(ctx, "SELECT id FROM coordination_tasks WHERE current_attempt_id=$1 FOR UPDATE", f.attempt); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the task row until the heartbeat transaction has started.
+	// PostgreSQL NOW() in that transaction will predate the lease deadline.
+	done := make(chan int, 1)
+	go func() {
+		status, _ := taskCall(e, f.owner.key, "codex:worker", "POST", f.path+"/attempts/"+f.attempt+"/heartbeat", nil)
+		done <- status
+	}()
+	for {
+		var waiting bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
+			AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err = tx.Exec(ctx, "UPDATE coordination_task_attempts SET lease_expires_at=clock_timestamp() WHERE id=$1", f.attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case status := <-done:
+		if status != 409 {
+			t.Fatalf("queued heartbeat renewed an expired lease: status %d, want 409", status)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	status, body := f.recover(e, "resume")
+	e.must(200, status, body, "only human recovery renews the expired lease")
+	f.checkHistory(e, "running")
 }
 
 func TestTaskRecoveryKeepsUnansweredQuestion(t *testing.T) {

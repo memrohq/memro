@@ -735,7 +735,7 @@ func checkExecutingWorker(ctx context.Context, tx pgx.Tx, id, attemptID string, 
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts
 		WHERE id=$1 AND task_id=$2 AND session=$3 AND worker_principal=$4
-		AND status='current' AND lease_expires_at>NOW())`, attemptID, id, worker.Session, worker.Principal).Scan(&active)
+		AND status='current' AND lease_expires_at>statement_timestamp())`, attemptID, id, worker.Session, worker.Principal).Scan(&active)
 	if err != nil {
 		return err
 	}
@@ -960,9 +960,11 @@ func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID s
 	if t.CurrentAttemptID() != attemptID || t.State == "needs_attention" {
 		return nil, ErrTaskFenced
 	}
-	now := time.Now().UTC()
-	expires := now.Add(TaskAttemptLease)
-	tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET heartbeat_at=$3,lease_expires_at=$4 WHERE id=$1 AND session=$2 AND status='current' AND lease_expires_at>NOW() AND worker_principal=$5`, attemptID, worker.Session, now, expires, worker.Principal)
+	// NOW() is the transaction start and can predate the task lock wait.
+	tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET heartbeat_at=statement_timestamp(),
+		lease_expires_at=statement_timestamp()+$4::interval
+		WHERE id=$1 AND task_id=$2 AND session=$3 AND worker_principal=$5
+		AND status='current' AND lease_expires_at>statement_timestamp()`, attemptID, id, worker.Session, TaskAttemptLease, worker.Principal)
 	if err != nil {
 		return nil, err
 	}
@@ -1316,16 +1318,20 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 		if old != "needs_attention" || current == "" {
 			return nil, ErrTaskTransition
 		}
-		now := time.Now().UTC()
-		tag, resumeErr := tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=$2,lease_expires_at=$3,approved_commit=NULL
-			WHERE id=$1 AND task_id=$4 AND worker_principal IS NOT NULL`, current, now, now.Add(TaskAttemptLease), id)
+		tag, resumeErr := tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=statement_timestamp(),
+			lease_expires_at=statement_timestamp()+$3::interval,approved_commit=NULL
+			WHERE id=$1 AND task_id=$2 AND worker_principal IS NOT NULL`, current, id, TaskAttemptLease)
 		if resumeErr != nil {
 			return nil, resumeErr
 		}
 		if tag.RowsAffected() != 1 {
 			return nil, fmt.Errorf("%w: cannot resume an unidentified worker, retry or cancel", ErrTaskTransition)
 		}
-		_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='running',approved_by=NULL,updated_at=NOW() WHERE id=$1`, id)
+		next := "running"
+		if t.pendingQuestion() {
+			next = "waiting_for_input"
+		}
+		_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$2,approved_by=NULL,updated_at=NOW() WHERE id=$1`, id, next)
 	case "cancel":
 		if old != "needs_attention" && old != "blocked" && old != "failed" && old != "ready" && old != "queued" {
 			return nil, ErrTaskTransition
@@ -1344,12 +1350,6 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 	}
 	if err != nil {
 		return nil, err
-	}
-	// Keep an unanswered question pending when re-leasing its worker.
-	if action == "resume" && t.pendingQuestion() {
-		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='waiting_for_input' WHERE id=$1`, id); err != nil {
-			return nil, err
-		}
 	}
 	// Snapshot the result while holding the lock. A replacement worker
 	// may claim immediately after commit, before the HTTP response.
