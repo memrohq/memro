@@ -53,6 +53,7 @@ each decision; don't rewrite old ones — supersede them with a new record.
 | [0045](0045-team-spaces.md) | Team spaces: teammates share repo memory and coordination | 2026-12-21 | Accepted |
 | [0046](0046-memrod-agent-runtime.md) | memrod as the per-machine agent runtime | 2026-12-22 | Proposed |
 | [0047](0047-advisory-first-coordination.md) | Advisory-first coordination with risk-based enforcement | 2026-12-22 | Accepted |
+| [0048](0048-memro-dispatches-agent-tasks.md) | Memro dispatches agent tasks | 2026-12-22 | Proposed |
 
 Template:
 

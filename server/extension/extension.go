@@ -1,12 +1,13 @@
-// Package extension defines the interfaces a Memro distribution can plug in
-// to customise behaviour without forking the server: usage metering and
-// quotas. The community server uses the defaults in this package.
+// Package extension defines interfaces a Memro distribution can plug in to
+// customise server behaviour without forking it: usage metering, quotas,
+// sign-in codes, and hosted task bundle export.
 package extension
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/google/uuid"
 )
@@ -122,4 +123,11 @@ type SignInCodes interface {
 	// FixedCode returns the account's code and true to skip the email, or false
 	// to email a random code as usual. email is lower-case and trimmed.
 	FixedCode(email string) (code string, ok bool)
+}
+
+// TaskBundles supplies an approved, attempt-scoped hosted-workspace commit as
+// a git bundle. The API server owns token issuance, authorization and fencing;
+// a distribution supplies only the bundle bytes.
+type TaskBundles interface {
+	Bundle(ctx context.Context, taskID, attemptID string, base, commit string) (io.ReadCloser, error)
 }

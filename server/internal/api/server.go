@@ -68,6 +68,7 @@ type Server struct {
 
 	lookupTXT   func(ctx context.Context, name string) ([]string, error)
 	signInCodes extension.SignInCodes
+	taskBundles extension.TaskBundles
 
 	suspMu sync.Mutex
 	susp   map[string]suspension // suspended accounts, see suspended()
@@ -94,6 +95,7 @@ type Deps struct {
 	Routes map[string]http.Handler // extra unauthenticated routes, e.g. billing webhooks
 	// SignInCodes gives chosen accounts a fixed sign-in code instead of an emailed one.
 	SignInCodes extension.SignInCodes
+	TaskBundles extension.TaskBundles
 
 	// Connectors syncs Slack and GitHub into memory. When nil, NewServer
 	// builds one from Config whose background jobs are not started.
@@ -140,7 +142,7 @@ func NewServer(d Deps) *Server {
 		stuck:      d.Stuck,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
-		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes,
+		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
@@ -306,6 +308,23 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /coordination/activity", s.coordinationActivityList)
 	protected("GET /coordination/stream", s.coordinationStream)
 	protected("POST /coordination/sync", s.coordinationSync)
+	protected("GET /coordination/tasks", s.coordinationTasks)
+	protected("POST /coordination/tasks", s.coordinationTasks)
+	protected("GET /coordination/tasks/graph", s.coordinationTaskGraph)
+	protected("PUT /coordination/tasks/{id}", s.coordinationTaskUpdate)
+	protected("GET /coordination/tasks/{id}", s.coordinationTaskGet)
+	protected("POST /coordination/tasks/{id}/claim", s.coordinationTaskClaim)
+	protected("POST /coordination/tasks/{id}/attempts/{attempt_id}/heartbeat", s.coordinationTaskHeartbeat)
+	protected("POST /coordination/tasks/{id}/transition", s.coordinationTaskTransition)
+	protected("POST /coordination/tasks/{id}/question", s.coordinationTaskQuestion)
+	protected("POST /coordination/tasks/{id}/answer", s.coordinationTaskAnswer)
+	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
+	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
+	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
+	protected("GET /coordination/tasks/{id}/events", s.coordinationTaskEvents)
+	public("GET /coordination/tasks/{id}/attempts/{attempt_id}/bundle", s.coordinationTaskBundle)
+	protected("POST /coordination/workers", s.coordinationWorkerRegister)
+	protected("GET /coordination/workers", s.coordinationWorkersList)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 
