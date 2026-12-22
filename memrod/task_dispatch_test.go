@@ -31,6 +31,7 @@ type fakeTaskAPI struct {
 	enforceCapabilities bool
 	bundleReads         int
 	staleClaimKey       string
+	staleClaimStatus    int
 	claimKeys           []string
 }
 
@@ -256,6 +257,11 @@ func (f *fakeTaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if claimKey == f.staleClaimKey {
 			// Mirrors ClaimTask replaying a prior idempotency row after recovery:
 			// the task is ready and GetTask has no current attempt.
+			if f.staleClaimStatus == http.StatusConflict {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"stale_attempt"}`))
+				return
+			}
 			_ = json.NewEncoder(w).Encode(t)
 			return
 		}
@@ -575,6 +581,9 @@ func TestTaskVerificationRejectsEmptyDiff(t *testing.T) {
 }
 
 func TestTaskDispatcherFailedLandStoresOutput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MEMRO_HOME", home)
 	root, base := fakeTaskRepo(t)
 	api := &fakeTaskAPI{questions: make(chan string, 1), tasks: map[string]*fakeTask{"bad": {ID: "bad", State: "approved", Base: base, Attempt: &taskAttempt{ID: "att_bad"}, Result: map[string]any{"branch": "memro/task-bad", "commit": base}}}, repoRoot: root}
 	srv := httptest.NewServer(api)
@@ -725,20 +734,27 @@ func TestClaimRetryParsesServerTaskResponseAndUsesFreshKey(t *testing.T) {
 	}
 
 	before := coordinatedTask{ID: "tsk_01J", State: "ready", UpdatedAt: time.Date(2026, 12, 23, 4, 10, 0, 0, time.UTC)}
-	api := &fakeTaskAPI{tasks: map[string]*fakeTask{"tsk_01J": {ID: "tsk_01J", State: "ready", Assignee: "any:claude"}}}
-	server := httptest.NewServer(api)
-	defer server.Close()
-	worker := taskCoordinator{m: &memro{api: server.URL, key: "worker", client: server.Client()}, machine: "subal-mbp", workerSession: "memrod:wkr_123"}
-	api.staleClaimKey, err = worker.idempotencyKey(before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attempt, err = worker.claim(context.Background(), before)
-	if err != nil {
-		t.Fatalf("claim after stale replay: %v", err)
-	}
-	if attempt.ID != "att_tsk_01J" || len(api.claimKeys) != 2 || api.claimKeys[0] == api.claimKeys[1] {
-		t.Fatalf("claim fallback attempt=%#v keys=%v", attempt, api.claimKeys)
+	for _, staleStatus := range []int{http.StatusOK, http.StatusConflict} {
+		t.Run(fmt.Sprintf("stale replay status %d", staleStatus), func(t *testing.T) {
+			api := &fakeTaskAPI{
+				tasks:            map[string]*fakeTask{"tsk_01J": {ID: "tsk_01J", State: "ready", Assignee: "any:claude"}},
+				staleClaimStatus: staleStatus,
+			}
+			server := httptest.NewServer(api)
+			defer server.Close()
+			worker := taskCoordinator{m: &memro{api: server.URL, key: "worker", client: server.Client()}, machine: "subal-mbp", workerSession: "memrod:wkr_123"}
+			api.staleClaimKey, err = worker.idempotencyKey(before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := worker.claim(context.Background(), before)
+			if err != nil {
+				t.Fatalf("claim after stale replay: %v", err)
+			}
+			if claimed.ID != "att_tsk_01J" || len(api.claimKeys) != 2 || api.claimKeys[0] == api.claimKeys[1] {
+				t.Fatalf("claim fallback attempt=%#v keys=%v", claimed, api.claimKeys)
+			}
+		})
 	}
 
 	after := before

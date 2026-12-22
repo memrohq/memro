@@ -261,6 +261,15 @@ func (d taskCoordinator) claim(ctx context.Context, t coordinatedTask) (taskAtte
 			if strings.Contains(err.Error(), `"error":"not_capable"`) || strings.Contains(err.Error(), `"error": "not_capable"`) {
 				return taskAttempt{}, fmt.Errorf("%w: %v", errTaskNotCapable, err)
 			}
+			if claimTry == 0 && strings.Contains(err.Error(), ": 409 ") {
+				var currentRaw json.RawMessage
+				if refreshErr := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, d.workerSession, &currentRaw); refreshErr == nil {
+					current, decodeErr := decodeTask(currentRaw)
+					if decodeErr == nil && current.State == "ready" && (current.Attempt == nil || current.Attempt.ID == "") {
+						continue
+					}
+				}
+			}
 			return taskAttempt{}, err
 		}
 		attempt, err := decodeClaimAttempt(raw, d.machine, d.workerSession, kind)
