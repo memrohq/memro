@@ -264,7 +264,7 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 		t.Review = "human"
 	}
 	if t.RetryPolicy.MaxAttempts < 1 {
-		t.RetryPolicy.MaxAttempts = 1
+		t.RetryPolicy.MaxAttempts = 2
 	}
 	if t.RetryPolicy.On == nil {
 		t.RetryPolicy.On = []string{}
@@ -743,12 +743,12 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 	if !active {
 		return nil, ErrTaskFenced
 	}
-	var attempts int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM coordination_task_attempts WHERE task_id=$1`, id).Scan(&attempts); err != nil {
+	var failures int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM coordination_task_events WHERE task_id=$1 AND event_type='verification_failed'`, id).Scan(&failures); err != nil {
 		return nil, err
 	}
 	newState := t.State
-	if attempts >= t.RetryPolicy.MaxAttempts {
+	if failures+1 >= t.RetryPolicy.MaxAttempts {
 		newState = "needs_attention"
 	}
 	raw, _ := json.Marshal(result)

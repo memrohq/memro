@@ -640,7 +640,7 @@ Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `aft
   "assignee": "any:codex",
   "review": "human",
   "reviewer": null,
-  "retry_policy": {"max_attempts": 1, "on": []},
+  "retry_policy": {"max_attempts": 2, "on": []},
   "test_command": null,
   "requires": {"tool":"codex", "repos":["memro"], "can_commit":true}
 }
@@ -649,8 +649,12 @@ Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `aft
 `machine` is null or a local `memrod` hostname. `workspace:<workspace-id>` is
 reserved for the hosted workspace runner; a local dispatcher does not claim
 it. Orca/SSH host IDs are only a future possibility. `review` is `human`
-(default) or `none`; `reviewer` is an optional human session. Automatic retries
-default off. Human dashboard requests select a team with `X-Team-Id`.
+(default) or `none`; `reviewer` is an optional human session. When omitted,
+`retry_policy.max_attempts` defaults to 2 verification failures before the task
+enters `needs_attention`; automatic retries remain off. A configured reviewer
+session is the only human allowed to decide review. Without one, the task
+creator or a team owner/admin may decide. Agent keys never authorize review.
+Human dashboard requests select a team with `X-Team-Id`.
 `test_command` is null to use land detection (`.memro/land-test`, then
 `package.json`, `go.mod`, or pytest); the resolved command is saved in
 `result.verification.tests.command`. In `requires`, null means no requirement.
@@ -786,8 +790,8 @@ For a failed landing, send `to: "failed"` with
 
 Verification failure is sent as `to: "running"` with a structured note:
 `{"kind":"verification_failed","reason":"not_descendant|empty_diff|tests_failed","summary":"..."}`.
-The server records a `verification_failed` event. Once the current attempt
-count reaches `retry_policy.max_attempts`, the task enters `needs_attention`.
+The server records a `verification_failed` event. Once the task's failure-event
+count reaches `retry_policy.max_attempts`, it enters `needs_attention`.
 
 Lifecycle: `queued → ready → claimed → running → waiting_for_input → running →
 review_required → changes_requested → running → review_required → approved →
