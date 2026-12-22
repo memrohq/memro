@@ -937,6 +937,11 @@ test("push overlap warnings identify the other branch and changed paths", async 
   assert.match(status, /\[memro-branch:feat%2Fcurrent\]/);
   assert.ok(status.includes(`[memro-files:${encodeURIComponent(overlapPath)}]`));
   assert.ok(calls.some((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "push-overlap-warned"));
+  // An uncommitted file is not part of this push and cannot cause an overlap warning.
+  fs.writeFileSync(path.join(repo, "docker.go"), "local only\n");
+  const unrelated = { ...other, resource: resourceFor("notes.md", repo) };
+  serve((route) => route === "/coordination/active" ? { claims: [unrelated] } : { granted: true });
+  assert.equal(await handle({ ...bash("git push"), cwd: repo }, cfg), null);
 });
 
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {

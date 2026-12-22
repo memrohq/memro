@@ -1517,9 +1517,10 @@ function filesPushed(command, cwd) {
   if (!top) return { files: [], cwd };
   const upstream = git(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}");
   const base = upstream || defaultBranchRef(cwd);
+  // A push moves commits, not the checkout's unrelated working tree. Compare
+  // the pushed branch with its merge base so only committed paths can warn.
   const committed = git(cwd, "diff", "--name-only", `${base}...HEAD`).split("\n").filter(Boolean);
-  const dirty = git(cwd, "status", "--porcelain").split("\n").filter(Boolean).map((x) => x.slice(3).replace(/^.* -> /, ""));
-  return { cwd, files: [...new Set([...committed, ...dirty])].map((f) => path.join(top, f)) };
+  return { cwd, files: [...new Set(committed)].map((f) => path.join(top, f)) };
 }
 
 function resolutionCommand(command) {
