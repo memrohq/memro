@@ -87,6 +87,8 @@ func (s *Store) ScanStuck(ctx context.Context, scope string, leases []Lease, pre
 		return items, false, nil
 	}
 	batch := &pgx.Batch{}
+	// "user" is a mailbox name within this scope. Escalations only write
+	// coordination intents and never resolve or provision an account.
 	for _, item := range items {
 		for _, target := range item.recipients() {
 			batch.Queue(`INSERT INTO coordination_intents

@@ -5,12 +5,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/api"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
 func TestStuckBoardAndInbox(t *testing.T) {
-	e := setup(t)
 	a := newAgent(t)
+	scope := store.CoordinationScopeKey(uuid.Nil, nil, a.id)
+	e := setup(t, func(d *api.Deps) {
+		d.Stuck = api.StuckConfig{Interval: 15 * time.Second, Scope: scope}
+	})
 	e.register(a)
 	request := func(method, path string, body any, out any) {
 		t.Helper()
@@ -88,5 +93,9 @@ func TestStuckBoardAndInbox(t *testing.T) {
 	}
 	if human != 1 {
 		t.Fatalf("human notes = %d", human)
+	}
+	identity, err := e.st.GetIdentity(t.Context(), a.id)
+	if err != nil || identity == nil || identity.UserID != nil {
+		t.Fatalf("escalation must leave the agent unowned: %+v, %v", identity, err)
 	}
 }

@@ -64,6 +64,7 @@ type Server struct {
 	push   *push.FCM // nil when no Firebase account is configured
 	auth   authCache
 	stream *broker
+	stuck  StuckConfig
 
 	lookupTXT   func(ctx context.Context, name string) ([]string, error)
 	signInCodes extension.SignInCodes
@@ -83,6 +84,9 @@ type Deps struct {
 	Indexer engine.Indexer
 	Files   *filestore.Local
 	Email   *email.Sender
+
+	// Stuck is opt-in. NewServer never starts a background worker.
+	Stuck StuckConfig
 
 	// Optional extension points; nil uses the community defaults.
 	Usage  extension.UsageMeter
@@ -133,6 +137,7 @@ func NewServer(d Deps) *Server {
 	}
 	s := &Server{
 		connectors: conns,
+		stuck:      d.Stuck,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
 		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes,
