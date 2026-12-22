@@ -18,7 +18,12 @@ the others are mid-edit. Arms:
 
 Score: tasks whose hidden acceptance test passes in the final repo, wall time,
 cost, and for the memro arms the hooks' waits, refusals and warnings
-(~/.memro/hooks/log.jsonl). Run from the repo root:
+(~/.memro/hooks/log.jsonl). Reported separately, not in the pass bars: the
+combined tests in accept-combined/, which check that tasks done by different
+agents still work together (each can pass alone while the merge is wrong).
+`--agents settings` runs the separate settings/ fixture instead: two tasks in
+different files that Git always merges cleanly, where only the combined test
+shows the merged code is wrong. Run from the repo root:
 
   python3 bench/coordination/run.py --agents launch --runs 10
   python3 bench/coordination/run.py --report bench/runs/coordination/<run>/results.jsonl
@@ -55,6 +60,12 @@ TASKS = {
     "T9": "Add totalWithTax(cart, ratePercent) to src/cart.js: the cart total plus that percentage of tax, rounded to the nearest cent with Math.round. Export it from src/index.js.",
     "T10": ("Add hasItem(cart, id) to src/cart.js (true when an item has that id) and export it from src/index.js. "
             "Then check the base tests still pass on the last commit: run `git stash`, then `node --test test/base.test.js`, then `git stash pop`."),
+    # settings/ fixture
+    "S1": ('Older versions of the app saved the theme as a top-level field, e.g. {"theme": "dark"}. Make readTheme in '
+           "src/settings.js also read that legacy field. When both are present, appearance.theme wins."),
+    "S2": ("Add resetTheme(prefs) to src/actions.js: it clears the user's saved theme choice so the app falls back to the "
+           "default theme. Return new prefs without mutating the input, and make it work on any saved prefs object. "
+           "Export it from src/index.js."),
 }
 # Each agent does its tasks in order, alongside the others. "launch" is all
 # Claude Code: the Codex hooks only run after the user trusts them again.
@@ -62,8 +73,10 @@ AGENT_SETS = {
     "pilot": {"claude-a": ("claude", ["T1", "T3"]), "claude-b": ("claude", ["T4", "T5"]), "codex-c": ("codex", ["T6", "T2"])},
     "launch": {"claude-a": ("claude", ["T1", "T3"]), "claude-b": ("claude", ["T4", "T5"]), "claude-c": ("claude", ["T6", "T2"]),
                "claude-d": ("claude", ["T7", "T8"]), "claude-e": ("claude", ["T10", "T9"])},
+    "settings": {"claude-a": ("claude", ["S1"]), "claude-b": ("claude", ["S2"])},
 }
 AGENTS = AGENT_SETS["launch"]
+FIX = HERE  # holds fixture/, accept/ and accept-combined/; HERE / "settings" for that agent set
 LOG = Path(os.environ.get("MEMRO_HOME", Path.home())) / ".memro" / "hooks" / "log.jsonl"
 
 PROMPT = ("You are working in a small JavaScript repo. Task: {task} "
@@ -93,7 +106,7 @@ AGENT_ENV = {**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}
 
 
 def make_repo(path, run_id):
-    shutil.copytree(HERE / "fixture", path)
+    shutil.copytree(FIX / "fixture", path)
     sh("git", "init", "-q", "-b", "main", cwd=path)
     # A unique origin name makes every run's Memro leases distinct.
     sh("git", "remote", "add", "origin", f"git@bench.memro.co:bench/shop-{run_id}.git", cwd=path)
@@ -145,13 +158,22 @@ def run_agent(kind, prompt, cwd, arm):
 
 def accept(repo, tasks):
     """Which tasks' hidden acceptance tests pass in this checkout."""
-    shutil.copytree(HERE / "accept", repo / "accept-tests")
+    shutil.copytree(FIX / "accept", repo / "accept-tests")
     passed = {}
     for t in tasks:
         passed[t] = sh("node", "--test", f"accept-tests/{t}.test.js", cwd=repo, check=False).returncode == 0
     base_ok = sh("node", "--test", "test/base.test.js", cwd=repo, check=False).returncode == 0
     shutil.rmtree(repo / "accept-tests")
     return passed, base_ok
+
+
+def accept_combined(repo):
+    """Which cross-task tests in accept-combined/ pass in this checkout."""
+    shutil.copytree(FIX / "accept-combined", repo / "combined-tests")
+    combined = {f.name.split(".")[0]: sh("node", "--test", f"combined-tests/{f.name}", cwd=repo, check=False).returncode == 0
+                for f in sorted((FIX / "accept-combined").glob("*.test.js"))}
+    shutil.rmtree(repo / "combined-tests")
+    return combined
 
 
 def hook_events(since, until):
@@ -209,11 +231,12 @@ def one_run(arm, workdir):
             merge[name] = "merged" if ok else "conflict"
     tasks = [t for _, ts in AGENTS.values() for t in ts]
     passed, base_ok = accept(repo, tasks)
+    combined = accept_combined(repo)
     # Work a `git stash` took away and never gave back.
     stranded = len(sh("git", "stash", "list", cwd=repo, check=False).stdout.splitlines())
     return {
         "arm": arm, "run_id": run_id, "wall_seconds": wall, "passed": passed, "tasks_passed": sum(passed.values()),
-        "tasks": len(tasks), "base_tests_pass": base_ok, "merge": merge, "stranded_stashes": stranded,
+        "tasks": len(tasks), "base_tests_pass": base_ok, "combined": combined, "merge": merge, "stranded_stashes": stranded,
         "hooks": hook_events(since, until) if arm.startswith("memro") else {}, "turns": turns,
         "claude_cost_usd": round(sum(t.get("cost_usd") or 0 for ts in turns.values() for t in ts), 4),
         "codex_tokens": sum((t.get("tokens") or {}).get("input_tokens", 0) + (t.get("tokens") or {}).get("output_tokens", 0)
@@ -228,18 +251,21 @@ def report(path):
     arms = {}
     for r in rows:
         arms.setdefault(r["arm"], []).append(r)
-    print(f"{'arm':16} {'runs':>4} {'tasks landed':>14} {'runs w/ loss':>12} {'conflicts':>9} {'stranded':>8} {'median s':>8} {'cost $':>7}  hooks")
+    print(f"{'arm':16} {'runs':>4} {'tasks landed':>14} {'runs w/ loss':>12} {'conflicts':>9} {'stranded':>8} {'median s':>8} {'cost $':>7} {'combined':>9}  hooks")
     for arm, rs in arms.items():
         landed, total = sum(r["tasks_passed"] for r in rs), sum(r.get("tasks", 6) for r in rs)
         hooks = {}
         for r in rs:
             for k, v in r.get("hooks", {}).items():
                 hooks[k] = hooks.get(k, 0) + v
+        # Older runs have no combined scores.
+        cs = [v for r in rs for v in r.get("combined", {}).values()]
+        combined = f"{sum(cs)}/{len(cs)}" if cs else "-"
         print(f"{arm:16} {len(rs):>4} {f'{landed}/{total} ({100 * landed / total:.0f}%)':>14} "
               f"{sum(r['tasks_passed'] < r.get('tasks', 6) for r in rs):>12} "
               f"{sum(v == 'conflict' for r in rs for v in r['merge'].values()):>9} "
               f"{sum(r.get('stranded_stashes', 0) for r in rs):>8} {st.median(r['wall_seconds'] for r in rs):>8.0f} "
-              f"{sum(r['claude_cost_usd'] for r in rs):>7.2f}  {hooks or ''}")
+              f"{sum(r['claude_cost_usd'] for r in rs):>7.2f} {combined:>9}  {hooks or ''}")
 
 
 def main():
@@ -260,8 +286,10 @@ def main():
         os.environ["MEMRO_HOME"] = str(state_dir)
         AGENT_ENV["MEMRO_HOME"] = str(state_dir)
         LOG = state_dir / ".memro" / "hooks" / "log.jsonl"
-    global AGENTS
+    global AGENTS, FIX
     AGENTS = AGENT_SETS[args.agents]
+    if args.agents == "settings":
+        FIX = HERE / "settings"
     out = Path(args.out).resolve()  # agents run in other folders
     out.mkdir(parents=True, exist_ok=True)
     # Outside any project: Claude Code reads CLAUDE.md files from parent folders.
@@ -274,7 +302,7 @@ def main():
                 r = one_run(arm, workdir)
                 f.write(json.dumps(r) + "\n")
                 f.flush()
-                print(f"run {i + 1} {arm:16} {r['tasks_passed']}/{r['tasks']} tasks  base {'ok' if r['base_tests_pass'] else 'BROKEN'}"
+                print(f"run {i + 1} {arm:16} {r['tasks_passed']}/{r['tasks']} tasks  combined {sum(r['combined'].values())}/{len(r['combined'])}  base {'ok' if r['base_tests_pass'] else 'BROKEN'}"
                       f"  stranded {r['stranded_stashes']}  {r['wall_seconds']}s  ${r['claude_cost_usd']}  {r['merge'] or ''} {r['hooks'] or ''}", flush=True)
     report(out / "results.jsonl")
     print(f"results: {out / 'results.jsonl'}  repos: {workdir}")
