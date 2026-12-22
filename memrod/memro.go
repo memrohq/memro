@@ -159,18 +159,29 @@ func (m *memro) call(ctx context.Context, route string, body any, session string
 // setStatus claims agents/<session> with the same checkout, branch and changed
 // path tags as the CLI hooks; "waiting for you" also pushes to the phone.
 func (m *memro) setStatus(ctx context.Context, session, cwd, state, text string, since time.Time) error {
+	return m.setTaskStatus(ctx, session, cwd, state, text, since, "", "")
+}
+
+func (m *memro) setTaskStatus(ctx context.Context, session, cwd, state, text string, since time.Time, taskID, attemptID string) error {
 	repo := repoOf(cwd)
-	intent := fmt.Sprintf("%s · %s — %s", state, repo, text)
+	intent := redactTask(fmt.Sprintf("%s · %s — %s", state, repo, text))
 	for _, tag := range statusTags(cwd) {
 		intent += " [" + tag + "]"
 	}
-	return m.call(ctx, "/coordination/claim", map[string]any{
+	body := map[string]any{
 		"resource":    "agents/" + session,
 		"session_id":  session,
 		"intent":      intent,
-		"status":      map[string]any{"v": 1, "state": strings.ReplaceAll(state, " ", "_"), "state_since": since.UTC(), "task": text, "repo": repo},
+		"status":      map[string]any{"v": 1, "state": strings.ReplaceAll(state, " ", "_"), "state_since": since.UTC(), "task": redactTask(text), "repo": repo},
 		"ttl_seconds": 7200,
-	}, session, nil)
+	}
+	if taskID != "" {
+		body["task_id"] = taskID
+	}
+	if attemptID != "" {
+		body["attempt_id"] = attemptID
+	}
+	return m.call(ctx, "/coordination/claim", body, session, nil)
 }
 
 func (m *memro) clearStatus(ctx context.Context, session string) error {
@@ -237,19 +248,22 @@ func (m *memro) sharesActivity(ctx context.Context) bool {
 }
 
 type activityLine struct {
-	Session string `json:"session"`
-	Kind    string `json:"kind"` // "step" or "message"
-	Text    string `json:"text"`
+	Session   string `json:"session"`
+	TaskID    string `json:"task_id,omitempty"`
+	AttemptID string `json:"attempt_id,omitempty"`
+	Kind      string `json:"kind"` // "step" or "message"
+	Text      string `json:"text"`
 }
 
 // activity batches what a run's agent does and says, and sends it every 2 s
 // while the account shares activity.
 type activity struct {
-	limit   int
-	m       *memro
-	mu      sync.Mutex
-	pending []activityLine
-	off     bool // the server refused: sharing was turned off
+	limit             int
+	m                 *memro
+	taskID, attemptID string
+	mu                sync.Mutex
+	pending           []activityLine
+	off               bool // the server refused: sharing was turned off
 }
 
 func (a *activity) add(kind, text string) {
@@ -261,7 +275,7 @@ func (a *activity) add(kind, text string) {
 	if len(a.pending) == a.limit {
 		kind, text = "message", truncated
 	}
-	a.pending = append(a.pending, activityLine{Kind: kind, Text: limitText(text, 2000)})
+	a.pending = append(a.pending, activityLine{TaskID: a.taskID, AttemptID: a.attemptID, Kind: kind, Text: limitText(redactTask(text), 2000)})
 }
 
 // flush sends what's pending as session, in batches the server accepts.

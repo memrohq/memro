@@ -30,14 +30,15 @@ type agentRun struct {
 
 type driverArgs struct {
 	limits
-	cwd, task     string
-	extra         []string
-	here          bool
-	ask           func(what string) answer // blocks until the user answers
-	question      func(text string) string // blocks until the user replies; "" ends the run
-	idle          func() string            // nil unless --listen: blocks until the next message; "" ends the run
-	out           func(text string, quiet bool)
-	cancelPrompts context.CancelFunc
+	cwd, task         string
+	taskID, attemptID string
+	extra             []string
+	here              bool
+	ask               func(what string) answer // blocks until the user answers
+	question          func(text string) string // blocks until the user replies; "" ends the run
+	idle              func() string            // nil unless --listen: blocks until the next message; "" ends the run
+	out               func(text string, quiet bool)
+	cancelPrompts     context.CancelFunc
 }
 
 var drivers = map[string]func(context.Context, driverArgs) (*agentRun, error){
@@ -61,12 +62,19 @@ type proc struct {
 	firstErr      error
 }
 
-func start(ctx context.Context, cwd, bin string, args []string) (*proc, error) {
+func start(ctx context.Context, cwd, bin string, args []string, taskContext ...string) (*proc, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir, cmd.Stderr = cwd, os.Stderr
+	if len(taskContext) > 0 && taskContext[0] != "" {
+		attemptID := ""
+		if len(taskContext) > 1 {
+			attemptID = taskContext[1]
+		}
+		cmd.Env = append(os.Environ(), "MEMRO_TASK_ID="+taskContext[0], "MEMRO_ATTEMPT_ID="+attemptID)
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -199,7 +207,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 	}
 	args := append([]string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--permission-prompt-tool", "stdio", "--session-id", id, "--permission-mode", mode}, a.extra...)
-	p, err := start(ctx, a.cwd, claudeBin, args)
+	p, err := start(ctx, a.cwd, claudeBin, args, a.taskID, a.attemptID)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +292,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 // requests from the server.
 func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 	// Its -c options (e.g. -c sandbox_workspace_write.network_access=true) go to the app server.
-	p, err := start(ctx, a.cwd, codexBin, append([]string{"app-server"}, a.extra...))
+	p, err := start(ctx, a.cwd, codexBin, append([]string{"app-server"}, a.extra...), a.taskID, a.attemptID)
 	if err != nil {
 		return nil, err
 	}

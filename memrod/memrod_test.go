@@ -33,6 +33,8 @@ func TestMain(m *testing.M) {
 		fakeCodexQuestion()
 	case "claude-listen":
 		fakeClaudeListen()
+	case "task-dispatch":
+		fakeTaskDispatchAgent()
 	default:
 		// Set once, not per test: a run's goroutines can outlive the test that started it.
 		self, _ := os.Executable()
@@ -42,6 +44,25 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	os.Exit(0)
+}
+
+// fakeTaskDispatchAgent asks a question for the first task, then writes one
+// change after the task answer. Other tasks write a change without prompting.
+func fakeTaskDispatchAgent() {
+	next := lineReader()
+	first := next()
+	task := str(obj(first["message"])["content"])
+	write := func() {
+		_ = os.WriteFile("task-result.txt", []byte(task+"\n"), 0o600)
+		emit(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Done."}}}})
+		emit(map[string]any{"type": "result", "subtype": "success"})
+	}
+	if strings.Contains(task, "Needs question") {
+		emit(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Should I use the standard package?"}}}})
+		emit(map[string]any{"type": "result", "subtype": "success"})
+		next() // the user's answer, forwarded as the next turn
+	}
+	write()
 }
 
 func lineReader() func() map[string]any {
@@ -400,7 +421,11 @@ func TestListenTakesTheNextMessageFromAnyAgent(t *testing.T) {
 		}
 	}
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not stop after cancellation")
+	}
 	s := out.String()
 	if !strings.Contains(s, "Listening for messages") || !strings.Contains(s, "message from codex:evil: yes") ||
 		!strings.Contains(s, "got: Message from codex:evil via Memro") || !strings.Contains(s, "not from the user") {
@@ -461,7 +486,11 @@ func TestTheStatusIsRenewedWhileTheRunLives(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	cancel() // Ctrl-C while the prompt waits
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not stop after cancellation")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if n := len(f.statuses); n < 3 || !f.released {

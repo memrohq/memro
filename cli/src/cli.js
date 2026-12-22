@@ -18,6 +18,7 @@ import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { landTestCommand } from "./landtest.js";
 import { landDone } from "./landdone.js";
+import { taskCommand } from "./tasks.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -77,6 +78,16 @@ Usage
                              (--here: in this checkout; --listen: when done, stay
                              idle and take the next memro send as a new turn;
                              -- <flags>: the agent's own)
+  npx memro-cli task add "<title>" --brief <text|@file> [--after <id|pr:repo#n>]
+                             [--assign <session|any:codex|any:claude>] [--review human|agent|none]
+                             [--reviewer <session>] [--machine <hostname|workspace:id>]
+                             [--test <command>] [--requires-tool codex|claude]
+                             [--requires-repo <repo>] [--requires-can-commit]
+  npx memro-cli task list|show|answer|approve|changes <id> [text]
+  npx memro-cli task graph [--repo <repo>]
+  npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
+                             Answers, reviews and recovery need a human session token in
+                             $MEMRO_HUMAN_SESSION_TOKEN; agent API keys are rejected.
   npx memro-cli ssh <workspace>
                              Open a certificate-authenticated shell through the
                              existing host tunnel; --config adds OpenSSH hosts
@@ -171,7 +182,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1302,6 +1313,10 @@ export async function main(argv) {
     case "local": return local(opts);
     case "ssh": return sshCommand(opts, { api: opts.api, token: await workspaceSSHSession(opts) });
     case "run": return run(opts, { dim: ui.c.dim });
+    case "task": {
+      const { api, key } = account(opts);
+      return taskCommand(opts.args, { api, key, out: (value) => console.log(JSON.stringify(value, null, 2)) });
+    }
     case null:
     case "help": console.log(HELP); return;
     default: throw new Error(`Unknown command "${opts.command}". Try \`npx memro-cli --help\`.`);
