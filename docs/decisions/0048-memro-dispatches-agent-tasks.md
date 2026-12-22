@@ -51,7 +51,12 @@ reruns the land test command. The result's verification records commit, base,
 `is_descendant`, diff files, test command/status/exit code/summary, verifier,
 and UTC time. Only verification is shown for review. Failed verification sends
 the task back to running with a structured, redacted `verification_failed`
-note; if attempts reach the maximum, the task becomes needs_attention.
+note; verification failures are counted per task and the task becomes
+needs_attention when they reach `retry_policy.max_attempts` (default 2).
+
+When a reviewer is configured, only that human session may decide the review.
+Without one, the task's created-by user or a team owner/admin may review.
+Agent API keys never authorize review decisions.
 
 One append-only event log records creation, assignment, claims, heartbeat
 gaps, plans, conflict warnings, questions/answers, completion, review, landing,

@@ -156,20 +156,19 @@ func (s *Server) humanSession(w http.ResponseWriter, a Agent) bool {
 	return false
 }
 func (s *Server) taskReviewer(a Agent, t *store.Task) bool {
-	if a.Team != nil {
-		return a.teamCan(permPolicyManage)
+	if a.UserID != nil && t.CreatedBy.UserID != nil && a.UserID.String() == *t.CreatedBy.UserID {
+		return true
 	}
-	return t.CreatedBy.Kind == "human" && a.UserID != nil && t.CreatedBy.UserID != nil && a.UserID.String() == *t.CreatedBy.UserID
+	return a.Team != nil && a.teamCan(permPolicyManage)
 }
 func (s *Server) taskCanReview(r *http.Request, a Agent, t *store.Task) bool {
 	if a.Via != "session" || a.UserID == nil {
 		return false
 	}
-	if s.taskReviewer(a, t) {
-		return true
+	if t.Reviewer != nil {
+		return *t.Reviewer == taskSession(r, a)
 	}
-	session := taskSession(r, a)
-	return t.Reviewer != nil && *t.Reviewer == session
+	return s.taskReviewer(a, t)
 }
 func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -253,7 +252,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		req.After[i] = safeTaskText(req.After[i])
 	}
 	if req.RetryPolicy.MaxAttempts == 0 {
-		req.RetryPolicy.MaxAttempts = 1
+		req.RetryPolicy.MaxAttempts = 2
 	}
 	if req.RetryPolicy.MaxAttempts < 1 {
 		httpError(w, 400, "retry_policy.max_attempts must be positive")
@@ -655,8 +654,8 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 404, "Task not found")
 		return
 	}
-	if !s.taskReviewer(a, t) && (t.Reviewer == nil || *t.Reviewer != taskSession(r, a)) {
-		httpError(w, 403, "Only the configured human reviewer may review")
+	if !s.taskCanReview(r, a, t) {
+		httpError(w, 403, "Only the configured reviewer, task owner, or team owner/admin may review")
 		return
 	}
 	to := "approved"

@@ -515,3 +515,124 @@ func TestTaskBundleExportTokensAndMissingExtension(t *testing.T) {
 	status, b = missing.do(nil, "", "GET", "/coordination/tasks/tsk_missing/attempts/att_missing/bundle", nil, map[string]string{"Authorization": "Bearer token"})
 	missing.must(501, status, b, "bundle extension missing")
 }
+
+func TestTaskReviewOwnerAdminAndConfiguredReviewer(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	admin := e.person("admin", team)
+	reviewer := e.person("member", team)
+
+	createReviewTask := func(key, session, title string, assignedReviewer *string, teamID *uuid.UUID) string {
+		req := map[string]any{"repo": "memro", "title": title, "brief": "review authorization", "review": "human"}
+		if assignedReviewer != nil {
+			req["reviewer"] = *assignedReviewer
+		}
+		var status int
+		var body []byte
+		if teamID != nil {
+			status, body = taskCall(e, key, session, "POST", "/coordination/tasks", req)
+		} else {
+			status, body = e.do(nil, "", "POST", "/coordination/tasks", j(req), map[string]string{"Authorization": "Bearer " + key, "X-Session-Id": session})
+		}
+		e.must(201, status, body, "create review task")
+		var task taskView
+		if err := json.Unmarshal(body, &task); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_tasks SET state='review_required' WHERE id=$1`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		return task.ID
+	}
+	review := func(session string, teamID uuid.UUID, taskID string) (int, []byte) {
+		return humanTaskCall(e, session, teamID, "POST", "/coordination/tasks/"+taskID+"/review", map[string]any{"decision": "approve"})
+	}
+
+	ownerTask := createReviewTask(owner.key, "codex:create", "team owner fallback", nil, &team)
+	status, body := review(owner.session, team, ownerTask)
+	e.must(200, status, body, "team owner reviews task without reviewer")
+
+	adminTask := createReviewTask(owner.key, "codex:create", "team admin fallback", nil, &team)
+	status, body = review(admin.session, team, adminTask)
+	e.must(200, status, body, "team admin reviews task without reviewer")
+
+	personalKey := e.personalKey(owner)
+	personalTask := createReviewTask(personalKey, "codex:create", "creator user fallback", nil, nil)
+	status, body = e.do(nil, "", "POST", "/coordination/tasks/"+personalTask+"/review", j(map[string]any{"decision": "approve"}), map[string]string{"Authorization": "Bearer " + owner.session})
+	e.must(200, status, body, "created-by user reviews personal task")
+
+	reviewerSession := "human:assigned-reviewer"
+	assignedTask := createReviewTask(owner.key, "codex:create", "configured reviewer", &reviewerSession, &team)
+	status, body = taskCall(e, reviewer.key, "codex:reviewer", "POST", "/coordination/tasks/"+assignedTask+"/review", map[string]any{"decision": "approve"})
+	e.must(403, status, body, "agent key cannot review even when it belongs to reviewer")
+	status, body = review(owner.session, team, assignedTask)
+	e.must(403, status, body, "team owner cannot override configured reviewer")
+	status, body = review(admin.session, team, assignedTask)
+	e.must(403, status, body, "team admin cannot override configured reviewer")
+	status, body = e.do(nil, "", "POST", "/coordination/tasks/"+assignedTask+"/review", j(map[string]any{"decision": "approve"}), map[string]string{"Authorization": "Bearer " + reviewer.session, "X-Team-Id": team.String(), "X-Session-Id": reviewerSession})
+	e.must(200, status, body, "configured human reviewer can review")
+}
+
+func TestVerificationFailuresReachNeedsAttentionAtDefaultLimit(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	status, body := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "verification limit", "brief": "stop repeated failures", "machine": "verify-host", "assignee": "any:codex"})
+	e.must(201, status, body, "create task with default retry policy")
+	var created struct {
+		ID          string `json:"id"`
+		RetryPolicy struct {
+			MaxAttempts int `json:"max_attempts"`
+		} `json:"retry_policy"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.RetryPolicy.MaxAttempts != 2 {
+		t.Fatalf("default retry_policy.max_attempts=%d, want 2", created.RetryPolicy.MaxAttempts)
+	}
+	registerTaskWorker(e, owner.key, "verify-host", "verify-runner", 1)
+	status, body = taskCall(e, owner.key, "codex:verify", "POST", "/coordination/tasks/"+created.ID+"/claim", map[string]any{"machine": "verify-host", "session": "codex:verify", "idempotency_key": "verify-limit"})
+	e.must(200, status, body, "claim verification task")
+	var claimed taskView
+	if err := json.Unmarshal(body, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := claimed.Attempt.AttemptID
+	status, body = taskCall(e, owner.key, "codex:verify", "POST", "/coordination/tasks/"+created.ID+"/transition", map[string]any{"to": "running", "attempt_id": attemptID})
+	e.must(200, status, body, "start verification task")
+	failure := map[string]any{"to": "running", "attempt_id": attemptID, "note": map[string]any{"kind": "verification_failed", "reason": "tests_failed", "summary": "verification failed"}, "result": map[string]any{"branch": "codex/verify", "commit": "abc123", "tests": map[string]any{"command": "go test ./...", "status": "failed", "exit_code": 1, "summary": "test failed"}, "summary": "work pending", "verification": map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "go test ./...", "status": "failed", "exit_code": 1, "summary": "test failed"}, "verified_by": "memrod@verify-host", "at": "2026-12-23T00:00:00Z"}}}
+	for i, wantState := range []string{"running", "needs_attention"} {
+		status, body = taskCall(e, owner.key, "codex:verify", "POST", "/coordination/tasks/"+created.ID+"/transition", failure)
+		e.must(200, status, body, "record verification failure")
+		var updated taskView
+		if err := json.Unmarshal(body, &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.State != wantState {
+			t.Fatalf("after verification failure %d, state=%s want %s", i+1, updated.State, wantState)
+		}
+	}
+	status, body = taskCall(e, owner.key, "codex:verify", "GET", "/coordination/tasks/"+created.ID+"/events", nil)
+	e.must(200, status, body, "read verification failure events")
+	var events struct {
+		Events []struct {
+			Type string  `json:"type"`
+			To   *string `json:"to"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(body, &events); err != nil {
+		t.Fatal(err)
+	}
+	failures := 0
+	for _, event := range events.Events {
+		if event.Type == "verification_failed" {
+			failures++
+			if failures == 2 && (event.To == nil || *event.To != "needs_attention") {
+				t.Fatalf("second verification event to=%v, want needs_attention", event.To)
+			}
+		}
+	}
+	if failures != 2 {
+		t.Fatalf("verification_failed event count=%d, want 2", failures)
+	}
+}
