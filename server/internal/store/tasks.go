@@ -44,6 +44,13 @@ type TaskWorker struct {
 	Session string `json:"session"`
 	Kind    string `json:"kind"`
 }
+
+// TaskWorkerIdentity is internal to the request and never serialized in an
+// event or task. Multiple workers may share a credential or a session label.
+type TaskWorkerIdentity struct {
+	Session   string
+	Principal string
+}
 type TaskAttempt struct {
 	AttemptID      string     `json:"attempt_id"`
 	Worker         TaskWorker `json:"worker"`
@@ -626,7 +633,11 @@ func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, mac
 	return out, rows.Err()
 }
 
-func (s *Store) ClaimTask(ctx context.Context, scope, id, machine, session, kind, key string) (*Task, error) {
+func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker TaskWorkerIdentity, kind, key string) (*Task, error) {
+	session := worker.Session
+	if worker.Principal == "" {
+		return nil, ErrTaskClaimConflict
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -636,10 +647,10 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine, session, kind
 		return nil, err
 	}
 	var old TaskAttempt
-	var oldKind string
-	err = tx.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at FROM coordination_task_attempts WHERE task_id=$1 AND idempotency_key=$2`, id, key).Scan(&old.AttemptID, &old.Worker.Machine, &old.Worker.Session, &oldKind, &old.ClaimedAt, &old.HeartbeatAt, &old.LeaseExpiresAt)
+	var oldKind, oldPrincipal string
+	err = tx.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at,COALESCE(worker_principal,'') FROM coordination_task_attempts WHERE task_id=$1 AND idempotency_key=$2`, id, key).Scan(&old.AttemptID, &old.Worker.Machine, &old.Worker.Session, &oldKind, &old.ClaimedAt, &old.HeartbeatAt, &old.LeaseExpiresAt, &oldPrincipal)
 	if err == nil {
-		if old.Worker.Machine != machine || old.Worker.Session != session || oldKind != kind {
+		if oldPrincipal != worker.Principal || old.Worker.Machine != machine || old.Worker.Session != session || oldKind != kind {
 			return nil, ErrTaskClaimConflict
 		}
 		if err = tx.Commit(ctx); err != nil {
@@ -677,7 +688,7 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine, session, kind
 	now := time.Now().UTC()
 	attemptID := newTaskID("att_")
 	expires := now.Add(TaskAttemptLease)
-	_, err = tx.Exec(ctx, `INSERT INTO coordination_task_attempts(id,task_id,idempotency_key,machine,session,kind,worker_id,status,lease_expires_at,heartbeat_at) VALUES($1,$2,$3,$4,$5,$6,$7,'current',$8,$9)`, attemptID, id, key, machine, session, kind, workerID, expires, now)
+	_, err = tx.Exec(ctx, `INSERT INTO coordination_task_attempts(id,task_id,idempotency_key,machine,session,kind,worker_id,status,lease_expires_at,heartbeat_at,worker_principal) VALUES($1,$2,$3,$4,$5,$6,$7,'current',$8,$9,$10)`, attemptID, id, key, machine, session, kind, workerID, expires, now, worker.Principal)
 	if err != nil {
 		return nil, err
 	}
@@ -714,7 +725,23 @@ func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID st
 	return nil
 }
 
-func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemptID, session, reason, note string, result *TaskResult) (*Task, error) {
+// The caller holds the task row lock. A completed execution lease is not
+// needed for review or landing, only for writes during execution.
+func checkExecutingWorker(ctx context.Context, tx pgx.Tx, id, attemptID string, worker TaskWorkerIdentity) error {
+	var active bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts
+		WHERE id=$1 AND task_id=$2 AND session=$3 AND worker_principal=$4
+		AND status='current' AND lease_expires_at>NOW())`, attemptID, id, worker.Session, worker.Principal).Scan(&active)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return ErrTaskFenced
+	}
+	return nil
+}
+
+func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemptID string, worker TaskWorkerIdentity, reason, note string, result *TaskResult) (*Task, error) {
 	if result == nil || result.Verification == nil || result.Verification.Tests.Status == "passed" || !validTaskVerifier(result.Verification.VerifiedBy) {
 		return nil, ErrTaskTransition
 	}
@@ -736,12 +763,8 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 	if current != attemptID || t.State != "running" {
 		return nil, ErrTaskFenced
 	}
-	var active bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND session=$3 AND status='current' AND lease_expires_at>NOW())`, attemptID, id, session).Scan(&active); err != nil {
+	if err = checkExecutingWorker(ctx, tx, id, attemptID, worker); err != nil {
 		return nil, err
-	}
-	if !active {
-		return nil, ErrTaskFenced
 	}
 	var failures int
 	if err = tx.QueryRow(ctx, `SELECT count(*) FROM coordination_task_events WHERE task_id=$1 AND event_type='verification_failed'`, id).Scan(&failures); err != nil {
@@ -756,7 +779,7 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 		return nil, err
 	}
 	from := t.State
-	if err = s.appendTaskEvent(ctx, tx, id, scope, "verification_failed", &attemptID, TaskActor{Kind: "agent", Session: strPtr(session)}, &from, &newState, strings.TrimSpace(reason+" "+note+" "+result.Verification.Tests.Summary)); err != nil {
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "verification_failed", &attemptID, TaskActor{Kind: "agent", Session: strPtr(worker.Session)}, &from, &newState, strings.TrimSpace(reason+" "+note+" "+result.Verification.Tests.Summary)); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -769,9 +792,35 @@ func validTaskVerifier(v string) bool {
 	return strings.HasPrefix(v, "memrod@") || strings.HasPrefix(v, "workspace-host@")
 }
 
+func verifiedTaskResult(t *Task, result *TaskResult) bool {
+	if result == nil || result.Commit == "" || result.Verification == nil {
+		return false
+	}
+	v := result.Verification
+	return v.Commit == result.Commit && v.Base != "" && v.IsDescendant && len(v.DiffFiles) > 0 &&
+		v.Tests.Status == "passed" && v.Tests.ExitCode != nil && *v.Tests.ExitCode == 0 &&
+		validTaskVerifier(v.VerifiedBy) && (t.TestCommand == nil || v.Tests.Command == *t.TestCommand)
+}
+
+// Check the approved snapshot under the task lock at issuance, redemption,
+// and landing outcome. Redemption authenticates with the scoped token.
+func checkTaskApproval(ctx context.Context, tx pgx.Tx, t *Task, worker *TaskWorkerIdentity) error {
+	if (t.State != "approved" && t.State != "landing") || !verifiedTaskResult(t, t.Result) {
+		return ErrTaskExportForbidden
+	}
+	var owner TaskWorkerIdentity
+	err := tx.QueryRow(ctx, `SELECT session,worker_principal FROM coordination_task_attempts
+		WHERE id=$1 AND task_id=$2 AND status='completed' AND approved_commit=$3
+		AND worker_principal IS NOT NULL`, t.CurrentAttempt, t.ID, t.Result.Verification.Commit).Scan(&owner.Session, &owner.Principal)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && worker != nil && *worker != owner) {
+		return ErrTaskExportForbidden
+	}
+	return err
+}
+
 // BeginTaskLanding atomically checks approval and the current worker attempt,
 // moves the task to landing, and stores only a hash of its one-use export token.
-func (s *Store) BeginTaskLanding(ctx context.Context, scope, id, attemptID, session, token string) (time.Time, error) {
+func (s *Store) BeginTaskLanding(ctx context.Context, scope, id, attemptID string, worker TaskWorkerIdentity, token string) (time.Time, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return time.Time{}, err
@@ -790,25 +839,15 @@ func (s *Store) BeginTaskLanding(ctx context.Context, scope, id, attemptID, sess
 	if current != attemptID {
 		return time.Time{}, ErrTaskStaleAttempt
 	}
-	if t.State != "approved" && t.State != "landing" {
-		return time.Time{}, ErrTaskExportForbidden
-	}
-	if t.Result == nil || t.Result.Verification == nil || t.Result.Verification.Base == "" || t.Result.Verification.Commit == "" {
-		return time.Time{}, ErrTaskExportForbidden
-	}
-	var attemptSession string
-	if err = tx.QueryRow(ctx, `SELECT session FROM coordination_task_attempts WHERE id=$1 AND task_id=$2`, attemptID, id).Scan(&attemptSession); err != nil {
-		return time.Time{}, ErrTaskStaleAttempt
-	}
-	if attemptSession != session {
-		return time.Time{}, ErrTaskExportForbidden
+	if err = checkTaskApproval(ctx, tx, t, &worker); err != nil {
+		return time.Time{}, err
 	}
 	from := t.State
 	if t.State == "approved" {
 		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='landing',updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope); err != nil {
 			return time.Time{}, err
 		}
-		if err = s.appendTaskEvent(ctx, tx, id, scope, "land_started", &attemptID, TaskActor{Kind: "agent", Session: strPtr(session)}, &from, strPtr("landing"), "hosted task export requested"); err != nil {
+		if err = s.appendTaskEvent(ctx, tx, id, scope, "land_started", &attemptID, TaskActor{Kind: "agent", Session: strPtr(worker.Session)}, &from, strPtr("landing"), "hosted task export requested"); err != nil {
 			return time.Time{}, err
 		}
 	}
@@ -875,11 +914,8 @@ func (s *Store) ConsumeTaskExportToken(ctx context.Context, id, attemptID, token
 	if current != attemptID || matchedAttempt != attemptID {
 		return "", TaskBundleRange{}, ErrTaskStaleAttempt
 	}
-	if t.State != "approved" && t.State != "landing" {
-		return "", TaskBundleRange{}, ErrTaskExportForbidden
-	}
-	if t.Result == nil || t.Result.Verification == nil {
-		return "", TaskBundleRange{}, ErrTaskExportForbidden
+	if err = checkTaskApproval(ctx, tx, t, nil); err != nil {
+		return "", TaskBundleRange{}, err
 	}
 	tag, err := tx.Exec(ctx, `UPDATE coordination_task_export_tokens SET used_at=NOW() WHERE token_hash=$1 AND task_id=$2 AND attempt_id=$3 AND used_at IS NULL AND expires_at>NOW()`, providedText, id, attemptID)
 	if err != nil {
@@ -895,7 +931,7 @@ func (s *Store) ConsumeTaskExportToken(ctx context.Context, id, attemptID, token
 	return t.ScopeKey, value, nil
 }
 
-func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID, session string) (*Task, error) {
+func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID string, worker TaskWorkerIdentity) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -916,14 +952,14 @@ func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID, 
 	}
 	now := time.Now().UTC()
 	expires := now.Add(TaskAttemptLease)
-	tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET heartbeat_at=$3,lease_expires_at=$4 WHERE id=$1 AND session=$2 AND status='current' AND lease_expires_at>NOW()`, attemptID, session, now, expires)
+	tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET heartbeat_at=$3,lease_expires_at=$4 WHERE id=$1 AND session=$2 AND status='current' AND lease_expires_at>NOW() AND worker_principal=$5`, attemptID, worker.Session, now, expires, worker.Principal)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() != 1 {
 		return nil, ErrTaskFenced
 	}
-	a := TaskActor{Kind: "agent", Session: strPtr(session)}
+	a := TaskActor{Kind: "agent", Session: strPtr(worker.Session)}
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "state_changed", &attemptID, a, nil, nil, "heartbeat"); err != nil {
 		return nil, err
 	}
@@ -934,7 +970,7 @@ func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID, 
 }
 func (t *Task) CurrentAttemptID() string { return t.CurrentAttempt }
 
-func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note string, result *TaskResult, attemptID string, actor TaskActor) (*Task, error) {
+func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker TaskWorkerIdentity, to, note string, result *TaskResult, attemptID string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -955,29 +991,40 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note str
 	if err != nil {
 		return nil, err
 	}
-	if attemptID != "" {
-		if current != attemptID {
-			return nil, ErrTaskFenced
+	reviewing := to == "approved" || to == "changes_requested"
+	if reviewing {
+		if attemptID == "" || current != attemptID {
+			return nil, ErrTaskStaleAttempt
 		}
-		var active bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND session=$3 AND ((status='current' AND lease_expires_at>NOW()) OR ($4='landing' AND status='completed')))`, attemptID, id, who, t.State).Scan(&active); err != nil {
+		if actor.Kind != "human" || deref(actor.UserID) == "" || (t.Reviewer != nil && *t.Reviewer != *actor.UserID) {
+			return nil, ErrTaskTransition
+		}
+		result = t.Result
+	} else if attemptID == "" || current != attemptID {
+		return nil, ErrTaskFenced
+	} else if t.State == "landing" {
+		if err = checkTaskApproval(ctx, tx, t, &worker); errors.Is(err, ErrTaskExportForbidden) {
+			return nil, ErrTaskFenced
+		} else if err != nil {
 			return nil, err
 		}
-		if !active {
-			return nil, ErrTaskFenced
+		// A merge may produce a different main commit. Keep the exact
+		// verification that was approved, regardless of the request body.
+		if to == "completed" {
+			if result == nil || result.Commit == "" {
+				return nil, fmt.Errorf("%w: completed requires main_commit", ErrTaskTransition)
+			}
+			t.Result.Commit = result.Commit
 		}
+		result = t.Result
+	} else if err = checkExecutingWorker(ctx, tx, id, attemptID, worker); err != nil {
+		return nil, err
 	}
 	if !legalTaskTransition(t.State, to) {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrTaskTransition, t.State, to)
 	}
-	if to == "completed" && (result == nil || result.Commit == "") {
-		return nil, fmt.Errorf("%w: completed requires result.commit", ErrTaskTransition)
-	}
-	if to == "review_required" && (result == nil || result.Verification == nil || result.Verification.Commit != result.Commit || result.Verification.Base == "" || !result.Verification.IsDescendant || len(result.Verification.DiffFiles) == 0 || result.Verification.Tests.Status != "passed" || result.Verification.Tests.ExitCode == nil || *result.Verification.Tests.ExitCode != 0 || !validTaskVerifier(result.Verification.VerifiedBy)) {
+	if (to == "review_required" || to == "approved") && !verifiedTaskResult(t, result) {
 		return nil, fmt.Errorf("%w: dispatcher verification is required before review", ErrTaskTransition)
-	}
-	if to == "review_required" && t.TestCommand != nil && result.Verification.Tests.Command != *t.TestCommand {
-		return nil, fmt.Errorf("%w: dispatcher must run the task test_command", ErrTaskTransition)
 	}
 	if result == nil {
 		result = t.Result
@@ -990,6 +1037,9 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note str
 		return nil, err
 	}
 	eventType := "state_changed"
+	if reviewing {
+		eventType = "review_decision"
+	}
 	if to == "failed" && t.State == "landing" {
 		eventType = "land_failed"
 	}
@@ -1040,16 +1090,25 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note str
 			return nil, err
 		}
 	}
-	if to == "review_required" {
-		if t.Review == "none" {
-			if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='approved',updated_at=NOW() WHERE id=$1`, id); err != nil {
+	autoApprove := to == "review_required" && t.Review == "none"
+	if to == "approved" || autoApprove {
+		approver := deref(actor.UserID)
+		if autoApprove {
+			approver = "system"
+			if err = s.appendTaskEvent(ctx, tx, id, scope, "review_decision", &attemptID, TaskActor{Kind: "system"}, &to, strPtr("approved"), "review=none; approved automatically"); err != nil {
 				return nil, err
 			}
-			r := "review_required"
-			a := "approved"
-			if err = s.appendTaskEvent(ctx, tx, id, scope, "review_decision", nil, TaskActor{Kind: "system"}, &r, &a, "review=none; approved automatically"); err != nil {
-				return nil, err
-			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET approved_commit=$3
+			WHERE id=$1 AND task_id=$2 AND status IN ('current','completed')`, current, id, result.Verification.Commit)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, ErrTaskStaleAttempt
+		}
+		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='approved',approved_by=$2,updated_at=NOW() WHERE id=$1`, id, approver); err != nil {
+			return nil, err
 		}
 	}
 	if to == "review_required" || to == "approved" || to == "failed" {
@@ -1076,18 +1135,11 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note str
 	return s.GetTask(ctx, scope, id)
 }
 
-func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind, session string) (*Task, error) {
+func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind string, worker TaskWorkerIdentity) (*Task, error) {
 	if kind != "question" && kind != "approval" {
 		return nil, ErrTaskTransition
 	}
-	t, err := s.GetTask(ctx, scope, id)
-	if err != nil {
-		return nil, err
-	}
-	if t.CurrentAttemptID() != attemptID {
-		return nil, ErrTaskFenced
-	}
-	q := TaskQuestion{Text: text, Kind: kind, AskedAt: time.Now().UTC(), AskedBy: TaskQuestionActor{Kind: "agent", Session: strPtr(session), AttemptID: strPtr(attemptID)}, Answer: nil}
+	q := TaskQuestion{Text: text, Kind: kind, AskedAt: time.Now().UTC(), AskedBy: TaskQuestionActor{Kind: "agent", Session: strPtr(worker.Session), AttemptID: strPtr(attemptID)}, Answer: nil}
 	raw, _ := json.Marshal(q)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -1097,24 +1149,24 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
 		return nil, err
 	}
-	t, _, err = scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
 	if err != nil {
 		return nil, err
+	}
+	if current != attemptID {
+		return nil, ErrTaskFenced
 	}
 	if t.State != "running" {
 		return nil, ErrTaskTransition
 	}
-	var current bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND status='current' AND lease_expires_at>NOW())`, attemptID, id).Scan(&current); err != nil {
+	if err = checkExecutingWorker(ctx, tx, id, attemptID, worker); err != nil {
 		return nil, err
-	} else if !current {
-		return nil, ErrTaskFenced
 	}
 	from, to := t.State, "waiting_for_input"
 	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,question=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
 		return nil, err
 	}
-	a := TaskActor{Kind: "agent", Session: strPtr(session)}
+	a := TaskActor{Kind: "agent", Session: strPtr(worker.Session)}
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "question_asked", &attemptID, a, &from, &to, text); err != nil {
 		return nil, err
 	}
@@ -1125,6 +1177,9 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 }
 
 func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, answer string, actor TaskActor) (*Task, error) {
+	if actor.Kind != "human" || deref(actor.UserID) == "" {
+		return nil, ErrTaskTransition
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -1140,11 +1195,14 @@ func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, an
 	if err != nil {
 		return nil, err
 	}
-	if attemptID != "" && current != attemptID {
+	if attemptID == "" || current != attemptID {
 		return nil, ErrTaskStaleAttempt
 	}
 	if t.State != "waiting_for_input" || t.Question == nil {
 		return nil, ErrTaskTransition
+	}
+	if deref(t.Question.AskedBy.AttemptID) != attemptID {
+		return nil, ErrTaskStaleAttempt
 	}
 	t.Question.Answer = strPtr(answer)
 	now := time.Now().UTC()
@@ -1165,6 +1223,9 @@ func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, an
 }
 
 func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, note string, actor TaskActor) (*Task, error) {
+	if actor.Kind != "human" || deref(actor.UserID) == "" {
+		return nil, ErrTaskTransition
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -1224,10 +1285,15 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 			return nil, ErrTaskTransition
 		}
 		now := time.Now().UTC()
-		_, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=$2,lease_expires_at=$3 WHERE id=$1`, current, now, now.Add(TaskAttemptLease))
-		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='running',updated_at=NOW() WHERE id=$1`, id)
+		tag, resumeErr := tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=$2,lease_expires_at=$3,approved_commit=NULL
+			WHERE id=$1 AND task_id=$4 AND worker_principal IS NOT NULL`, current, now, now.Add(TaskAttemptLease), id)
+		if resumeErr != nil {
+			return nil, resumeErr
 		}
+		if tag.RowsAffected() != 1 {
+			return nil, fmt.Errorf("%w: cannot resume an unidentified worker, retry or cancel", ErrTaskTransition)
+		}
+		_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='running',approved_by=NULL,updated_at=NOW() WHERE id=$1`, id)
 	case "cancel":
 		if old != "needs_attention" && old != "blocked" && old != "failed" && old != "ready" && old != "queued" {
 			return nil, ErrTaskTransition

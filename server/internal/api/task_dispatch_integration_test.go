@@ -129,25 +129,39 @@ func TestTaskDispatchLifecycleOrderingQuestionsReviewAndAudit(t *testing.T) {
 	}
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/question", map[string]any{"attempt_id": attemptID, "text": "Run migrations on staging?", "kind": "approval"})
 	e.must(200, status, b, "ask approval")
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/answer", map[string]any{"answer": "yes"})
+	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/answer", map[string]any{"answer": "yes", "attempt_id": attemptID})
 	e.must(403, status, b, "agent key cannot answer")
 	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/answer", map[string]any{"answer": "yes"})
+	e.must(400, status, b, "answer requires an attempt")
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/answer", map[string]any{"answer": "yes", "attempt_id": "att_stale"})
+	e.must(409, status, b, "stale answer")
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/answer", map[string]any{"answer": "yes", "attempt_id": attemptID})
 	e.must(200, status, b, "human answers")
 	var answered taskView
 	if err := json.Unmarshal(b, &answered); err != nil {
 		t.Fatal(err)
 	}
-	if answered.State != "running" || answered.Question == nil || answered.Question.AnsweredBy == nil || answered.Question.AnsweredBy.Kind != "human" {
+	if answered.State != "running" || answered.Question == nil || answered.Question.AnsweredBy == nil || answered.Question.AnsweredBy.Kind != "human" || answered.Question.AnsweredBy.UserID == nil || *answered.Question.AnsweredBy.UserID != owner.user.String() {
 		t.Fatalf("answer audit = %+v", answered)
 	}
 	workerTransition("review_required", map[string]any{"branch": "codex/x", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "292 passed"}, "summary": "work complete"}, 200)
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"decision": "approve"})
+	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"attempt_id": attemptID, "decision": "approve"})
 	e.must(403, status, b, "agent key cannot approve")
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"decision": "changes", "note": "fix one item"})
+	for _, decision := range []string{"changes", "approve"} {
+		status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"decision": decision})
+		e.must(400, status, b, decision+" requires an attempt")
+		status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"decision": decision, "attempt_id": "att_stale"})
+		e.must(409, status, b, "stale "+decision)
+		var stale map[string]any
+		if err := json.Unmarshal(b, &stale); err != nil || stale["error"] != "stale_attempt" || stale["current_attempt_id"] != attemptID {
+			t.Fatalf("stale review response: %s", b)
+		}
+	}
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"attempt_id": attemptID, "decision": "changes", "note": "fix one item"})
 	e.must(200, status, b, "request changes")
 	workerTransition("running", nil, 200)
 	workerTransition("review_required", map[string]any{"branch": "codex/x", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "292 passed"}, "summary": "updated work"}, 200)
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"decision": "approve", "note": "approved"})
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/review", map[string]any{"attempt_id": attemptID, "decision": "approve", "note": "approved"})
 	e.must(200, status, b, "approve")
 	var currentAttempt string
 	if err := e.st.Pool.QueryRow(context.Background(), `SELECT current_attempt_id FROM coordination_tasks WHERE id=$1`, parent.ID).Scan(&currentAttempt); err != nil {
@@ -158,6 +172,8 @@ func TestTaskDispatchLifecycleOrderingQuestionsReviewAndAudit(t *testing.T) {
 	}
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/land", map[string]any{"attempt_id": attemptID})
 	e.must(200, status, b, "start landing")
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/transition", map[string]any{"to": "completed", "main_commit": "bypass"})
+	e.must(400, status, b, "reviewer cannot bypass the landing attempt")
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", map[string]any{"to": "completed", "attempt_id": attemptID, "main_commit": "fedcba98"})
 	e.must(200, status, b, "complete landing")
 	status, b = taskCall(e, owner.key, "codex:creator", "GET", "/coordination/tasks/"+child.ID, nil)
@@ -257,6 +273,8 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 	}
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/recover", map[string]any{"action": "resume", "attempt_id": oldAttempt})
 	e.must(403, status, b, "agent key cannot recover")
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/recover", map[string]any{"action": "resume"})
+	e.must(400, status, b, "recovery requires an attempt")
 	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/recover", map[string]any{"action": "retry", "attempt_id": "att_stale", "note": "stale view"})
 	e.must(409, status, b, "stale human recovery")
 	var stale map[string]any
@@ -332,6 +350,8 @@ func TestTaskClaimIsOnlyReadyTransition(t *testing.T) {
 	if task.State != "approved" {
 		t.Fatalf("review none state %q, want approved", task.State)
 	}
+	status, b = taskCall(e, owner.key, "codex:auto", "POST", "/coordination/tasks/"+task.ID+"/land", map[string]any{"attempt_id": attempt})
+	e.must(200, status, b, "automatic approval binds the verified commit")
 	status, b = taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "cancel dependency", "brief": "block dependent on cancel", "assignee": "any:codex"})
 	e.must(201, status, b, "create cancel dependency")
 	var cancelledParent taskView
@@ -416,29 +436,36 @@ func TestTaskDependencyCycleAndCapabilityRegistry(t *testing.T) {
 	e.must(200, status, b, "capable claim")
 }
 
-func TestTaskBundleExportTokensAndMissingExtension(t *testing.T) {
-	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
-	team, owner := e.newTeam()
-	status, b := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "bundle", "brief": "export after approval", "machine": "host-a", "assignee": "any:codex", "retry_policy": map[string]any{"max_attempts": 2, "on": []string{}}})
+func verifiedReviewTask(t *testing.T, e *env, key string, reviewer *string) taskView {
+	t.Helper()
+	status, b := taskCall(e, key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "bundle", "brief": "export after approval", "machine": "host-a", "assignee": "any:codex", "reviewer": reviewer})
 	e.must(201, status, b, "create bundle task")
 	var task taskView
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
 	}
-	registerTaskWorker(e, owner.key, "host-a", "bundle-host", 2)
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{"machine": "host-a", "session": "codex:worker", "idempotency_key": "bundle-1"})
+	registerTaskWorker(e, key, "host-a", "bundle-host", 2)
+	status, b = taskCall(e, key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{"machine": "host-a", "session": "codex:worker", "idempotency_key": "bundle-1"})
 	e.must(200, status, b, "claim bundle task")
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
 	}
 	attemptID := task.Attempt.AttemptID
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attemptID})
+	status, b = taskCall(e, key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attemptID})
 	e.must(200, status, b, "start bundle task")
 	verification := map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"a.go"}, "tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:22:00Z"}
 	result := map[string]any{"branch": "codex/bundle", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "worker claimed passed"}, "summary": "done", "verification": verification}
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attemptID, "result": result})
+	status, b = taskCall(e, key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attemptID, "result": result})
 	e.must(200, status, b, "verify bundle task")
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"decision": "approve"})
+	return task
+}
+
+func TestTaskBundleExportTokensAndMissingExtension(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
+	team, owner := e.newTeam()
+	task := verifiedReviewTask(t, e, owner.key, nil)
+	attemptID := task.Attempt.AttemptID
+	status, b := humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"attempt_id": attemptID, "decision": "approve"})
 	e.must(200, status, b, "approve bundle task")
 	var currentAttempt string
 	if err := e.st.Pool.QueryRow(context.Background(), `SELECT current_attempt_id FROM coordination_tasks WHERE id=$1`, task.ID).Scan(&currentAttempt); err != nil {
@@ -522,55 +549,103 @@ func TestTaskReviewOwnerAdminAndConfiguredReviewer(t *testing.T) {
 	admin := e.person("admin", team)
 	reviewer := e.person("member", team)
 
-	createReviewTask := func(key, session, title string, assignedReviewer *string, teamID *uuid.UUID) string {
-		req := map[string]any{"repo": "memro", "title": title, "brief": "review authorization", "review": "human"}
-		if assignedReviewer != nil {
-			req["reviewer"] = *assignedReviewer
-		}
-		var status int
-		var body []byte
-		if teamID != nil {
-			status, body = taskCall(e, key, session, "POST", "/coordination/tasks", req)
-		} else {
-			status, body = e.do(nil, "", "POST", "/coordination/tasks", j(req), map[string]string{"Authorization": "Bearer " + key, "X-Session-Id": session})
-		}
-		e.must(201, status, body, "create review task")
-		var task taskView
-		if err := json.Unmarshal(body, &task); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_tasks SET state='review_required' WHERE id=$1`, task.ID); err != nil {
-			t.Fatal(err)
-		}
-		return task.ID
-	}
-	review := func(session string, teamID uuid.UUID, taskID string) (int, []byte) {
-		return humanTaskCall(e, session, teamID, "POST", "/coordination/tasks/"+taskID+"/review", map[string]any{"decision": "approve"})
+	member := e.person("member", team)
+	review := func(session string, task taskView) (int, []byte) {
+		return humanTaskCall(e, session, team, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"decision": "approve", "attempt_id": task.Attempt.AttemptID})
 	}
 
-	ownerTask := createReviewTask(owner.key, "codex:create", "team owner fallback", nil, &team)
-	status, body := review(owner.session, team, ownerTask)
+	ownerTask := verifiedReviewTask(t, e, owner.key, nil)
+	status, body := review(member.session, ownerTask)
+	e.must(403, status, body, "unassigned review is not open to other members")
+	status, body = review(owner.session, ownerTask)
 	e.must(200, status, body, "team owner reviews task without reviewer")
-
-	adminTask := createReviewTask(owner.key, "codex:create", "team admin fallback", nil, &team)
-	status, body = review(admin.session, team, adminTask)
+	adminTask := verifiedReviewTask(t, e, owner.key, nil)
+	status, body = review(admin.session, adminTask)
 	e.must(200, status, body, "team admin reviews task without reviewer")
 
-	personalKey := e.personalKey(owner)
-	personalTask := createReviewTask(personalKey, "codex:create", "creator user fallback", nil, nil)
-	status, body = e.do(nil, "", "POST", "/coordination/tasks/"+personalTask+"/review", j(map[string]any{"decision": "approve"}), map[string]string{"Authorization": "Bearer " + owner.session})
+	personalTask := verifiedReviewTask(t, e, e.personalKey(owner), nil)
+	status, body = taskCall(e, owner.session, "", "POST", "/coordination/tasks/"+personalTask.ID+"/review", map[string]any{"decision": "approve", "attempt_id": personalTask.Attempt.AttemptID})
 	e.must(200, status, body, "created-by user reviews personal task")
 
-	reviewerSession := "human:assigned-reviewer"
-	assignedTask := createReviewTask(owner.key, "codex:create", "configured reviewer", &reviewerSession, &team)
-	status, body = taskCall(e, reviewer.key, "codex:reviewer", "POST", "/coordination/tasks/"+assignedTask+"/review", map[string]any{"decision": "approve"})
+	status, body = taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "bad reviewer", "brief": "untrusted", "reviewer": "human:assigned-reviewer"})
+	e.must(400, status, body, "a session label is not a reviewer ID")
+
+	reviewerID := reviewer.user.String()
+	assigned := verifiedReviewTask(t, e, owner.key, &reviewerID)
+	path := "/coordination/tasks/" + assigned.ID
+	attemptID := assigned.Attempt.AttemptID
+	approval := map[string]any{"decision": "approve", "attempt_id": attemptID}
+	status, body = taskCall(e, reviewer.key, reviewerID, "POST", path+"/review", approval)
 	e.must(403, status, body, "agent key cannot review even when it belongs to reviewer")
-	status, body = review(owner.session, team, assignedTask)
+	status, body = review(owner.session, assigned)
 	e.must(403, status, body, "team owner cannot override configured reviewer")
-	status, body = review(admin.session, team, assignedTask)
+	status, body = review(admin.session, assigned)
 	e.must(403, status, body, "team admin cannot override configured reviewer")
-	status, body = e.do(nil, "", "POST", "/coordination/tasks/"+assignedTask+"/review", j(map[string]any{"decision": "approve"}), map[string]string{"Authorization": "Bearer " + reviewer.session, "X-Team-Id": team.String(), "X-Session-Id": reviewerSession})
-	e.must(200, status, body, "configured human reviewer can review")
+	headers := map[string]string{"Authorization": "Bearer " + member.session, "X-Team-Id": team.String(), "X-Session-Id": reviewerID}
+	status, body = e.do(nil, "", "POST", path+"/review", j(approval), headers)
+	e.must(403, status, body, "a member cannot impersonate the configured reviewer with X-Session-Id")
+	status, body = review(reviewer.session, assigned)
+	e.must(200, status, body, "configured human reviewer can review without X-Session-Id")
+	var approvedBy, commit, actor string
+	err := e.st.Pool.QueryRow(context.Background(), `SELECT t.approved_by,a.approved_commit,ev.actor->>'user_id'
+		FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id
+		JOIN coordination_task_events ev ON ev.task_id=t.id AND ev.attempt_id=a.id
+		WHERE t.id=$1 AND a.id=$2 AND ev.event_type='review_decision' AND ev.to_state='approved'`, assigned.ID, attemptID).Scan(&approvedBy, &commit, &actor)
+	if err != nil || approvedBy != reviewerID || actor != reviewerID || commit != "abc123" {
+		t.Fatalf("approval binding: approver=%s actor=%s commit=%s err=%v", approvedBy, actor, commit, err)
+	}
+	land := map[string]any{"attempt_id": attemptID}
+	headers["X-Session-Id"] = "codex:worker"
+	status, body = e.do(nil, "", "POST", path+"/land", j(land), headers)
+	e.must(403, status, body, "a human cannot impersonate the worker")
+	status, body = taskCall(e, member.key, "codex:worker", "POST", path+"/land", land)
+	e.must(403, status, body, "a different key cannot impersonate the worker")
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", path+"/land", land)
+	e.must(200, status, body, "the claiming worker can land under the reviewer's approval")
+}
+
+func TestTaskApprovalRejectsChangedCommit(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
+	team, owner := e.newTeam()
+	task := verifiedReviewTask(t, e, owner.key, nil)
+	path := "/coordination/tasks/" + task.ID
+	attemptID := task.Attempt.AttemptID
+	status, body := humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attemptID, "decision": "approve"})
+	e.must(200, status, body, "approve the verified commit")
+	setCommits := func(commit, verified string) {
+		t.Helper()
+		_, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_tasks SET result =
+			jsonb_set(jsonb_set(result,'{commit}',to_jsonb($2::text)),'{verification,commit}',to_jsonb($3::text)) WHERE id=$1`, task.ID, commit, verified)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	land := func(want int) []byte {
+		t.Helper()
+		status, body := taskCall(e, owner.key, "codex:worker", "POST", path+"/land", map[string]any{"attempt_id": attemptID})
+		e.must(want, status, body, "landing authorization")
+		return body
+	}
+	setCommits("def456", "abc123")
+	land(403)
+	setCommits("abc123", "def456")
+	land(403)
+	setCommits("def456", "def456")
+	land(403)
+	setCommits("abc123", "abc123")
+	var grant struct {
+		ExportURL string `json:"export_url"`
+		Token     string `json:"token"`
+	}
+	if err := json.Unmarshal(land(200), &grant); err != nil {
+		t.Fatal(err)
+	}
+	setCommits("def456", "def456")
+	land(403)
+	status, body = e.do(nil, "", "GET", grant.ExportURL, nil, map[string]string{"Authorization": "Bearer " + grant.Token})
+	e.must(403, status, body, "an outstanding token cannot export a different commit")
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", path+"/transition", map[string]any{"to": "completed", "attempt_id": attemptID, "main_commit": "fedcba98"})
+	e.must(409, status, body, "cannot complete a changed landing")
 }
 
 func TestVerificationFailuresReachNeedsAttentionAtDefaultLimit(t *testing.T) {

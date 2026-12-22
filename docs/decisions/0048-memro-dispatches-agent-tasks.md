@@ -54,9 +54,26 @@ the task back to running with a structured, redacted `verification_failed`
 note; verification failures are counted per task and the task becomes
 needs_attention when they reach `retry_policy.max_attempts` (default 2).
 
-When a reviewer is configured, only that human session may decide the review.
-Without one, the task's created-by user or a team owner/admin may review.
-Agent API keys never authorize review decisions.
+When a reviewer is configured, only a human session authenticated as that
+user UUID may decide the review. Without one, the task's created-by user or
+a team owner/admin may review. Agent API keys never authorize review decisions.
+`X-Session-Id` is a worker label and carries no human authority. The server
+checks the current `attempt_id` under the task lock for reviews, answers and
+recovery. An explicit empty ID is valid only for cancelling an unclaimed task.
+
+Approval records the approver and pins the verified commit on the attempt in
+the same transaction. This includes automatic approval for `review: none`.
+The landing worker must present the claiming credential and session, even
+after the execution lease ends. The server checks both commit fields against
+the approval at token issuance, bundle download and landing completion.
+The resulting main commit may differ, while verification retains the reviewed
+commit.
+
+Migration 0060 resolves legacy session IDs to user IDs. Opaque reviewer labels
+remain assigned and cannot authorize review until explicitly mapped to the
+intended user. A legacy human approval requires fresh review. In-flight landings
+and attempts without a recoverable worker credential enter `needs_attention`.
+Check the worker and main before retrying to avoid duplicate work.
 
 One append-only event log records creation, assignment, claims, heartbeat
 gaps, plans, conflict warnings, questions/answers, completion, review, landing,
