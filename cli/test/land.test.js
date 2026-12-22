@@ -11,7 +11,7 @@ isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
 const { main } = await import("../src/cli.js");
-const { landDone, sameCheckout } = await import("../src/landdone.js");
+const { landDone, normalizeCheckout, sameCheckout } = await import("../src/landdone.js");
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
 
@@ -175,7 +175,8 @@ test("--done removes the landed worktree and local branch, and prints a return p
   const r = await land(branch, { args: ["--done"] });
   assert.equal(r.code, 0, r.out);
   if (process.platform === "win32") {
-    assert.ok(r.out.includes(`On Windows, this terminal is inside the worktree. cd ${JSON.stringify(repo)}, then run: git worktree remove ${JSON.stringify(branch)}`), r.out);
+    const instruction = `On Windows, this terminal is inside the worktree. cd ${JSON.stringify(normalizeCheckout(repo))}, then run: git worktree remove ${JSON.stringify(normalizeCheckout(branch))}`;
+    assert.ok(r.out.replaceAll("\\", "/").toLowerCase().includes(instruction.replaceAll("\\", "/").toLowerCase()), r.out);
     assert.equal(fs.existsSync(branch), true);
     assert.ok(git(repo, "show-ref", "--verify", "refs/heads/a"));
   } else {
