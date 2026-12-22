@@ -30,6 +30,8 @@ type fakeTaskAPI struct {
 	repoRoot            string
 	enforceCapabilities bool
 	bundleReads         int
+	staleClaimKey       string
+	claimKeys           []string
 }
 
 var fakeLegalTransitions = map[string]map[string]bool{
@@ -115,7 +117,7 @@ type fakeTask struct {
 	VerificationFailures int            `json:"-"`
 	LastNote             any            `json:"-"`
 	After                []string       `json:"after"`
-	Attempt              *taskAttempt   `json:"attempt,omitempty"`
+	Attempt              *taskAttempt   `json:"attempt"`
 	ClaimKey             string         `json:"-"`
 	Result               map[string]any `json:"result,omitempty"`
 	Question             map[string]any `json:"question,omitempty"`
@@ -249,6 +251,14 @@ func (f *fakeTaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case len(parts) == 4 && parts[3] == "claim":
+		claimKey := str(body["idempotency_key"])
+		f.claimKeys = append(f.claimKeys, claimKey)
+		if claimKey == f.staleClaimKey {
+			// Mirrors ClaimTask replaying a prior idempotency row after recovery:
+			// the task is ready and GetTask has no current attempt.
+			_ = json.NewEncoder(w).Encode(t)
+			return
+		}
 		if f.enforceCapabilities && !fakeWorkerCanClaim(f.workers, t, str(body["machine"])) {
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"error":"not_capable"}`))
@@ -504,8 +514,8 @@ func TestTaskDispatcherQuestionReviewLandAndDependencyBase(t *testing.T) {
 	if first.State != "completed" {
 		t.Fatalf("first state = %s", first.State)
 	}
-	if api.bundleReads != 1 {
-		t.Fatalf("approved landing bundle reads = %d; want 1", api.bundleReads)
+	if api.bundleReads != 0 {
+		t.Fatalf("local approved landing bundle reads = %d; want 0", api.bundleReads)
 	}
 	dep := api.tasks["dependent"]
 	if dep.State != "review_required" {
@@ -694,5 +704,55 @@ func TestTaskClaimIsAtomic(t *testing.T) {
 	}
 	if success != 1 {
 		t.Fatalf("successful claims = %d; want exactly one", success)
+	}
+}
+
+func TestClaimRetryParsesServerTaskResponseAndUsesFreshKey(t *testing.T) {
+	// coordinationTaskClaim returns the Task directly (not an envelope). The
+	// attempt created by a retry is nested at task.attempt.attempt_id.
+	const response = `{"id":"tsk_01J","repo":"memro","title":"Retry me","brief":"...","state":"claimed","after":[],"base":"main","assignee":"claude:worker","machine":"subal-mbp","review":"human","reviewer":null,"retry_policy":{"max_attempts":2,"on":[]},"attempt":{"attempt_id":"att_retry","worker":{"machine":"subal-mbp","session":"memrod:wkr_123","kind":"claude"},"claimed_at":"2026-12-23T04:12:03Z","heartbeat_at":"2026-12-23T04:12:03Z","lease_expires_at":"2026-12-23T04:17:03Z"},"question":null,"result":null,"blocked_reason":null,"created_by":{"kind":"human","user_id":"usr_9","name":"Subal"},"created_at":"2026-12-23T04:10:00Z","updated_at":"2026-12-23T04:12:03Z"}`
+	attempt, err := decodeClaimAttempt(json.RawMessage(response), "local-fallback", "session:fallback", "codex")
+	if err != nil {
+		t.Fatalf("decode server claim response: %v", err)
+	}
+	if attempt.ID != "att_retry" || attempt.Worker.Machine != "subal-mbp" || attempt.Worker.Session != "memrod:wkr_123" || attempt.Worker.Kind != "claude" {
+		t.Fatalf("decoded retry attempt = %#v", attempt)
+	}
+
+	const staleResponse = `{"id":"tsk_01J","repo":"memro","title":"Retry me","brief":"...","state":"ready","after":[],"base":"main","assignee":"any:claude","machine":"subal-mbp","review":"human","reviewer":null,"retry_policy":{"max_attempts":2,"on":[]},"test_command":null,"requires":{"tool":"claude","repos":null,"can_commit":null},"attempt":null,"question":null,"result":null,"blocked_reason":null,"created_by":{"kind":"human","user_id":"usr_9","name":"Subal"},"created_at":"2026-12-23T04:10:00Z","updated_at":"2026-12-23T04:12:03Z"}`
+	if _, err := decodeClaimAttempt(json.RawMessage(staleResponse), "subal-mbp", "memrod:wkr_123", "claude"); !errors.Is(err, errTaskClaimMissingAttempt) {
+		t.Fatalf("decode stale idempotent replay error = %v; want missing attempt", err)
+	}
+
+	before := coordinatedTask{ID: "tsk_01J", State: "ready", UpdatedAt: time.Date(2026, 12, 23, 4, 10, 0, 0, time.UTC)}
+	api := &fakeTaskAPI{tasks: map[string]*fakeTask{"tsk_01J": {ID: "tsk_01J", State: "ready", Assignee: "any:claude"}}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	worker := taskCoordinator{m: &memro{api: server.URL, key: "worker", client: server.Client()}, machine: "subal-mbp", workerSession: "memrod:wkr_123"}
+	api.staleClaimKey, err = worker.idempotencyKey(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt, err = worker.claim(context.Background(), before)
+	if err != nil {
+		t.Fatalf("claim after stale replay: %v", err)
+	}
+	if attempt.ID != "att_tsk_01J" || len(api.claimKeys) != 2 || api.claimKeys[0] == api.claimKeys[1] {
+		t.Fatalf("claim fallback attempt=%#v keys=%v", attempt, api.claimKeys)
+	}
+
+	after := before
+	after.UpdatedAt = time.Date(2026, 12, 23, 4, 12, 0, 0, time.UTC)
+	d := taskCoordinator{machine: "subal-mbp"}
+	firstKey, err := d.idempotencyKey(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryKey, err := d.idempotencyKey(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retryKey == firstKey {
+		t.Fatalf("recovered task reused prior idempotency key %q", retryKey)
 	}
 }

@@ -29,6 +29,7 @@ var dispatchEvery = 3 * time.Second
 var taskHeartbeatEvery = 20 * time.Second
 var errTaskAssignment = errors.New("task assignment lost to another dispatcher")
 var errTaskVerification = errors.New("task verification failed")
+var errTaskClaimMissingAttempt = errors.New("task claim response did not contain attempt_id")
 var errTaskNotCapable = errors.New("dispatcher worker does not satisfy task requirements")
 var taskVerify = verifyTaskResult
 var taskLand = func(ctx context.Context, worktree, base, testCommand string) ([]byte, error) {
@@ -249,14 +250,46 @@ func (d taskCoordinator) claim(ctx context.Context, t coordinatedTask) (taskAtte
 	if err != nil {
 		return taskAttempt{}, err
 	}
-	var raw json.RawMessage
-	claim := map[string]string{"machine": d.machine, "kind": kind, "idempotency_key": key}
-	if err := d.m.call(ctx, "/coordination/tasks/"+t.ID+"/claim", claim, d.workerSession, &raw); err != nil {
-		if strings.Contains(err.Error(), `"error":"not_capable"`) || strings.Contains(err.Error(), `"error": "not_capable"`) {
-			return taskAttempt{}, fmt.Errorf("%w: %v", errTaskNotCapable, err)
+	for claimTry := 0; claimTry < 2; claimTry++ {
+		claimKey := key
+		if claimTry == 1 {
+			claimKey += "-reclaim"
 		}
-		return taskAttempt{}, err
+		var raw json.RawMessage
+		claim := map[string]string{"machine": d.machine, "kind": kind, "idempotency_key": claimKey}
+		if err := d.m.call(ctx, "/coordination/tasks/"+t.ID+"/claim", claim, d.workerSession, &raw); err != nil {
+			if strings.Contains(err.Error(), `"error":"not_capable"`) || strings.Contains(err.Error(), `"error": "not_capable"`) {
+				return taskAttempt{}, fmt.Errorf("%w: %v", errTaskNotCapable, err)
+			}
+			return taskAttempt{}, err
+		}
+		attempt, err := decodeClaimAttempt(raw, d.machine, d.workerSession, kind)
+		if errors.Is(err, errTaskClaimMissingAttempt) && claimTry == 0 {
+			// A stale idempotency row can return the ready task with no current
+			// attempt after recovery. Retry once with a distinct key so the
+			// server creates a fresh attempt instead of replaying that response.
+			continue
+		}
+		return attempt, err
 	}
+	return taskAttempt{}, errTaskClaimMissingAttempt
+}
+
+func (d taskCoordinator) idempotencyKey(t coordinatedTask) (string, error) {
+	seed := d.machine + "\x00" + t.ID
+	if !t.UpdatedAt.IsZero() {
+		// Recovery updates the task timestamp and clears its current attempt.
+		// Use that generation to avoid replaying an older idempotency row when
+		// this task is claimed again after retry.
+		seed += "\x00generation\x00" + t.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	} else if t.State == "ready" && t.Attempt != nil {
+		seed += "\x00retry\x00" + t.Attempt.ID
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return "memrod-" + hex.EncodeToString(sum[:16]), nil
+}
+
+func decodeClaimAttempt(raw json.RawMessage, machine, session, kind string) (taskAttempt, error) {
 	current, err := decodeTask(raw)
 	if err != nil {
 		return taskAttempt{}, err
@@ -272,27 +305,18 @@ func (d taskCoordinator) claim(ctx context.Context, t coordinatedTask) (taskAtte
 		current.Attempt.ID = response.AttemptID
 	}
 	if current.Attempt.ID == "" {
-		return taskAttempt{}, errors.New("task claim response did not contain attempt_id")
+		return taskAttempt{}, errTaskClaimMissingAttempt
 	}
 	if current.Attempt.Worker.Machine == "" {
-		current.Attempt.Worker.Machine = d.machine
+		current.Attempt.Worker.Machine = machine
 	}
 	if current.Attempt.Worker.Session == "" {
-		current.Attempt.Worker.Session = d.workerSession
+		current.Attempt.Worker.Session = session
 	}
 	if current.Attempt.Worker.Kind == "" {
 		current.Attempt.Worker.Kind = kind
 	}
 	return *current.Attempt, nil
-}
-
-func (d taskCoordinator) idempotencyKey(t coordinatedTask) (string, error) {
-	seed := d.machine + "\x00" + t.ID
-	if t.State == "ready" && t.Attempt != nil {
-		seed += "\x00retry\x00" + t.Attempt.ID
-	}
-	sum := sha256.Sum256([]byte(seed))
-	return "memrod-" + hex.EncodeToString(sum[:16]), nil
 }
 
 func (d taskCoordinator) tasks(ctx context.Context, state string) ([]coordinatedTask, error) {
@@ -812,8 +836,29 @@ func (d taskCoordinator) land(ctx context.Context, t coordinatedTask, cwd string
 	if grant.ExportURL == "" || grant.Token == "" {
 		return d.failLanding(ctx, t, errors.New("land authorization response did not contain export_url and token"))
 	}
-	if err := fetchTaskBundle(ctx, d.m.client, d.m.api, grant.ExportURL, grant.Token, root, t.Result.Commit); err != nil {
-		return d.failLanding(ctx, t, fmt.Errorf("fetch approved task bundle: %w", err))
+	localCommit := git(root, "rev-parse", "--verify", t.Result.Commit+"^{commit}") == t.Result.Commit
+	workspaceAttempt := t.Attempt != nil && strings.HasPrefix(t.Attempt.Worker.Machine, "workspace:")
+	needsBundle := workspaceAttempt || !localCommit
+	if needsBundle {
+		if err := fetchTaskBundle(ctx, d.m.client, d.m.api, grant.ExportURL, grant.Token, root, t.Result.Commit); err != nil {
+			if strings.Contains(err.Error(), "bundle export returned 501") {
+				return d.failLanding(ctx, t, errors.New("bundle export not available on this server; the task ran elsewhere"))
+			}
+			return d.failLanding(ctx, t, fmt.Errorf("fetch approved task bundle: %w", err))
+		}
+	}
+	if git(worktree, "rev-parse", "--show-toplevel") == "" {
+		if err := os.MkdirAll(filepath.Dir(worktree), 0o700); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %w", err))
+		}
+		if err := taskWorktree(root, worktree, t.Result.Branch, t.Result.Commit); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %w", err))
+		}
+	} else if git(worktree, "rev-parse", "HEAD") != t.Result.Commit {
+		cmd := exec.Command("git", "-C", worktree, "checkout", "-B", t.Result.Branch, t.Result.Commit)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %s: %w", strings.TrimSpace(string(output)), err))
+		}
 	}
 	combined, err := taskLand(ctx, worktree, base, t.Result.Verification.Tests.Command)
 	if len(combined) > 0 {
