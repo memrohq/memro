@@ -463,32 +463,13 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		}
 		req.Result.Commit = safeTaskText(req.MainCommit)
 	}
-	if req.To == "review_required" {
-		if a.RunClaims == nil {
-			if !s.humanSession(w, a) {
-				return
-			}
-			candidate, readErr := s.store.GetTask(r.Context(), coordinationScope(a), id)
-			if readErr != nil {
-				httpError(w, 404, "Task not found")
-				return
-			}
-			if !s.taskCanReview(r, a, candidate) {
-				httpError(w, 403, "Only the configured human reviewer may submit dispatcher verification")
-				return
-			}
-		}
-	}
-	if noteKind == "verification_failed" && a.RunClaims == nil && !s.humanSession(w, a) {
-		return
-	}
 	if (req.To == "running" && noteKind == "verification_failed") || (req.To == "review_required" && req.Result != nil && req.Result.Verification != nil && req.Result.Verification.Tests.Status != "passed") {
 		if req.AttemptID == "" {
 			httpError(w, 400, "attempt_id is required for worker writes")
 			return
 		}
 		scope := coordinationScope(a)
-		updated, verifyErr := s.store.RecordVerificationFailure(r.Context(), scope, id, req.AttemptID, noteReason, note, req.Result)
+		updated, verifyErr := s.store.RecordVerificationFailure(r.Context(), scope, id, req.AttemptID, taskSession(r, a), noteReason, note, req.Result)
 		if errors.Is(verifyErr, store.ErrTaskFenced) {
 			httpError(w, 409, "Attempt is stale or fenced")
 			return
@@ -505,7 +486,7 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, 200, updated)
 		return
 	}
-	worker := req.To == "running" || req.To == "waiting_for_input" || req.To == "failed" || (req.To == "completed" && req.AttemptID != "")
+	worker := req.To == "running" || req.To == "waiting_for_input" || req.To == "review_required" || req.To == "failed" || (req.To == "completed" && req.AttemptID != "")
 	if req.To == "review_required" && req.AttemptID == "" {
 		httpError(w, 400, "attempt_id is required for dispatcher verification")
 		return

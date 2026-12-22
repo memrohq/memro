@@ -714,7 +714,7 @@ func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID st
 	return nil
 }
 
-func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemptID, reason, note string, result *TaskResult) (*Task, error) {
+func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemptID, session, reason, note string, result *TaskResult) (*Task, error) {
 	if result == nil || result.Verification == nil || result.Verification.Tests.Status == "passed" || !validTaskVerifier(result.Verification.VerifiedBy) {
 		return nil, ErrTaskTransition
 	}
@@ -737,7 +737,7 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 		return nil, ErrTaskFenced
 	}
 	var active bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND status='current' AND lease_expires_at>NOW())`, attemptID).Scan(&active); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND session=$3 AND status='current' AND lease_expires_at>NOW())`, attemptID, id, session).Scan(&active); err != nil {
 		return nil, err
 	}
 	if !active {
@@ -756,7 +756,7 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 		return nil, err
 	}
 	from := t.State
-	if err = s.appendTaskEvent(ctx, tx, id, scope, "verification_failed", &attemptID, TaskActor{Kind: "system"}, &from, &newState, strings.TrimSpace(reason+" "+note+" "+result.Verification.Tests.Summary)); err != nil {
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "verification_failed", &attemptID, TaskActor{Kind: "agent", Session: strPtr(session)}, &from, &newState, strings.TrimSpace(reason+" "+note+" "+result.Verification.Tests.Summary)); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -960,7 +960,7 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note str
 			return nil, ErrTaskFenced
 		}
 		var active bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND ((status='current' AND lease_expires_at>NOW()) OR ($3='landing' AND status='completed')))`, attemptID, id, t.State).Scan(&active); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND session=$3 AND ((status='current' AND lease_expires_at>NOW()) OR ($4='landing' AND status='completed')))`, attemptID, id, who, t.State).Scan(&active); err != nil {
 			return nil, err
 		}
 		if !active {

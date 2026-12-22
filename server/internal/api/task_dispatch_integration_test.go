@@ -103,22 +103,25 @@ func TestTaskDispatchLifecycleOrderingQuestionsReviewAndAudit(t *testing.T) {
 			}
 			payload["result"] = result
 		}
-		var code int
-		var body []byte
-		if to == "review_required" {
-			code, body = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/transition", payload)
-		} else {
-			code, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", payload)
-		}
+		code, body := taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", payload)
 		e.must(want, code, body, "worker transition "+to)
 	}
 	workerTransition("running", nil, 200)
-	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attemptID, "result": map[string]any{"commit": "abc123", "verification": map[string]any{"commit": "abc123", "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "npm test", "status": "passed", "summary": "claimed passed"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:20:00Z"}}})
-	e.must(403, status, b, "agent cannot submit verification")
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+parent.ID+"/transition", map[string]any{"to": "running", "attempt_id": attemptID, "note": map[string]any{"kind": "verification_failed", "reason": "tests_failed", "summary": "dispatcher found 2 failures"}, "result": map[string]any{"branch": "codex/x", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "npm test", "status": "passed", "summary": "agent says passed"}, "verification": map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "npm test", "status": "failed", "exit_code": 1, "summary": "dispatcher found 2 failures"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:21:00Z"}, "summary": "work complete"}})
+	verificationFailurePayload := map[string]any{"to": "running", "attempt_id": attemptID, "note": map[string]any{"kind": "verification_failed", "reason": "tests_failed", "summary": "dispatcher found 2 failures"}, "result": map[string]any{"branch": "codex/x", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "npm test", "status": "passed", "summary": "agent says passed"}, "verification": map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "npm test", "status": "failed", "exit_code": 1, "summary": "dispatcher found 2 failures"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:21:00Z"}, "summary": "work complete"}}
+	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", verificationFailurePayload)
 	e.must(200, status, b, "failed verification stays running")
+	workerFailureBody := b
+	status, b = taskCall(e, owner.key, "codex:intruder", "POST", "/coordination/tasks/"+parent.ID+"/transition", verificationFailurePayload)
+	e.must(409, status, b, "verification failure from a non-owner is fenced")
+	staleVerification := map[string]any{}
+	for k, v := range verificationFailurePayload {
+		staleVerification[k] = v
+	}
+	staleVerification["attempt_id"] = "att_stale"
+	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+parent.ID+"/transition", staleVerification)
+	e.must(409, status, b, "verification failure from a stale attempt is fenced")
 	var verificationFailure taskView
-	if err := json.Unmarshal(b, &verificationFailure); err != nil {
+	if err := json.Unmarshal(workerFailureBody, &verificationFailure); err != nil {
 		t.Fatal(err)
 	}
 	if verificationFailure.State != "running" {
@@ -321,7 +324,7 @@ func TestTaskClaimIsOnlyReadyTransition(t *testing.T) {
 	attempt := task.Attempt.AttemptID
 	status, b = taskCall(e, owner.key, "codex:auto", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
 	e.must(200, status, b, "start review none task")
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": map[string]any{"branch": "codex/none", "commit": "cafe123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "passed"}, "verification": map[string]any{"commit": "cafe123", "base": "base123", "is_descendant": true, "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}, "verified_by": "memrod@local", "at": "2026-12-22T04:22:00Z"}, "summary": "complete"}})
+	status, b = taskCall(e, owner.key, "codex:auto", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": map[string]any{"branch": "codex/none", "commit": "cafe123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "passed"}, "verification": map[string]any{"commit": "cafe123", "base": "base123", "is_descendant": true, "diff_files": []string{"server/tasks.go"}, "tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}, "verified_by": "memrod@local", "at": "2026-12-22T04:22:00Z"}, "summary": "complete"}})
 	e.must(200, status, b, "complete review none task")
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
@@ -433,7 +436,7 @@ func TestTaskBundleExportTokensAndMissingExtension(t *testing.T) {
 	e.must(200, status, b, "start bundle task")
 	verification := map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"a.go"}, "tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:22:00Z"}
 	result := map[string]any{"branch": "codex/bundle", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "worker claimed passed"}, "summary": "done", "verification": verification}
-	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attemptID, "result": result})
+	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attemptID, "result": result})
 	e.must(200, status, b, "verify bundle task")
 	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"decision": "approve"})
 	e.must(200, status, b, "approve bundle task")
