@@ -802,13 +802,16 @@ test("destructive git is refused while another agent works in this checkout", as
   serve(() => ({ claims: others }));
   fs.writeFileSync(path.join(repo, "src", "a.js"), "dirty\n");
   const me = (command) => ({ ...bash(command), cwd: repo });
-  for (const cmd of ["git stash", "git stash push -u", "git checkout main", "git checkout -- src/a.js", "git checkout .", "git reset --hard HEAD", "git clean -fd", "git switch dev", "cd x && git -C . stash && ls"]) {
+  for (const cmd of ["git stash", "git stash push -u", "git checkout main", "git checkout -- src/a.js", "git checkout .", "git reset --hard HEAD", "git clean -fd", "git switch dev", "cd . && git -C . stash && ls"]) {
     const out = await handle(me(cmd), cfg);
     assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
   }
   const reason = (await handle(me("git stash"), cfg)).hookSpecificOutput.permissionDecisionReason;
   assert.ok(reason.includes("codex:1 (idle · memro)") && reason.includes("claude-code:2 (editing memro/src/a.js)"), reason);
   assert.ok(!reason.includes("claude-code:3"), "another checkout is not at risk");
+  for (const cmd of ["sudo git stash", "env X=1 git stash", "command git stash", "(git stash)"]) {
+    assert.equal((await handle(me(cmd), cfg))?.hookSpecificOutput.permissionDecision, "deny", cmd);
+  }
 
   // Clean operations don't discard work and quoted or heredoc text isn't run.
   g("checkout", "--", "src/a.js");
@@ -826,6 +829,28 @@ test("destructive git is refused while another agent works in this checkout", as
   for (const cmd of ["git stash list", "git checkout -b feature", "git status", "git commit -am x", "git reset HEAD~1"]) {
     assert.equal(await handle(me(cmd), cfg), null, cmd);
   }
+});
+
+test("the destructive-git guard follows cd and pushd into the target worktree", async () => {
+  const repo = path.join(TEST_DIR, "destructive-cd-origin");
+  fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  g("init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(repo, "src", "a.js"), "base\n");
+  g("add", "."); g("commit", "-q", "-m", "base");
+  fs.writeFileSync(path.join(repo, "src", "a.js"), "dirty\n");
+  const other = { resource: resourceFor("src/a.js", repo), session_id: "codex:other", reason: `editing a.js [${locate(path.join(repo, "_"), repo).checkout}]` };
+  const original = path.join(TEST_DIR, "destructive-cd-other");
+  fs.mkdirSync(path.join(original, "src"), { recursive: true });
+  const h = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: original, stdio: "pipe" });
+  h("init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(original, "src", "a.js"), "base\n");
+  h("add", "."); h("commit", "-q", "-m", "base");
+  fs.writeFileSync(path.join(original, "src", "a.js"), "dirty elsewhere\n");
+  serve(() => ({ claims: [other] }));
+  const runFrom = (command) => handle({ ...bash(command), cwd: repo }, cfg);
+  assert.equal(await runFrom(`cd ${original} && git restore src/a.js`), null);
+  assert.equal(await runFrom(`pushd ${original} && git switch -c clean-here`), null);
 });
 
 test("a commit or add that would take another live session's uncommitted edits is refused", async () => {

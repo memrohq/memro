@@ -1275,11 +1275,13 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspaceFor }).catch(() => {});
   }
   const warnings = ruleWarnings(input, tool, session);
-  if (command) for (const gitCommand of gitCommandSegments(command)) {
-    if (!GIT_WIPES.test(gitCommand)) continue;
-    const words = gitCommand.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
+  if (command) for (const invocation of gitCommandSegments(command, input.cwd)) {
+    const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
+    const words = originalWords.slice(gitIndex);
+    const normalizedCommand = words.join(" ");
+    if (!GIT_WIPES.test(normalizedCommand)) continue;
     const c = words.indexOf("-C");
-    const gitCwd = c >= 0 && words[c + 1] ? path.resolve(input.cwd || process.cwd(), words[c + 1].replace(/^["']|["']$/g, "")) : input.cwd;
+    const gitCwd = c >= 0 && words[c + 1] ? path.resolve(segmentCwd, words[c + 1].replace(/^["']|["']$/g, "")) : segmentCwd;
     const dirty = Boolean(git(gitCwd, "status", "--porcelain").trim());
     if (!dirty) continue;
     const operation = words[c >= 0 ? c + 2 : 1] || "";
@@ -1371,13 +1373,38 @@ function shellSegments(command = "") {
   return parts.map((part) => part.trim()).filter(Boolean);
 }
 
-function gitCommandSegments(command = "") {
-  return shellSegments(command).filter((part) => {
-    const words = part.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
+function gitCommandSegments(command = "", cwd = process.cwd()) {
+  let dir = cwd || process.cwd();
+  const found = [];
+  for (const part of shellSegments(command)) {
+    const words = part.replace(/^\(+\s*/, "").match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
+    const executable = words.map((word) => word.replace(/^(\()*/, "").replace(/[()]+$/, ""));
     let i = 0;
-    while (i < words.length && (/^[A-Za-z_][\w]*=/.test(words[i]) || words[i] === "env")) i++;
-    return words[i] === "git";
-  });
+    while (i < executable.length) {
+      const word = executable[i];
+      if (/^[A-Za-z_][\w]*=/.test(word)) { i++; continue; }
+      if (word === "env") { i++; continue; }
+      if (word === "sudo") {
+        i++;
+        while (i < executable.length && executable[i].startsWith("-")) {
+          const flag = executable[i++];
+          if (["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group", "--host", "--prompt", "--chdir"].includes(flag)) i++;
+        }
+        continue;
+      }
+      if (word === "command") { i++; continue; }
+      break;
+    }
+    const executableName = executable[i];
+    if (executableName === "cd" || executableName === "pushd") {
+      const target = words[i + 1]?.replace(/^["']|["']$/g, "");
+      if (target && target !== "-" && !/[$`*?]/.test(target)) dir = path.resolve(dir, target);
+      continue;
+    }
+    const gitIndex = executableName === "git" ? i : -1;
+    if (gitIndex >= 0) found.push({ command: part, cwd: dir, words, gitIndex });
+  }
+  return found;
 }
 
 /** Files a shell command writes or deletes: redirects, tee, sed -i, rm, touch,
