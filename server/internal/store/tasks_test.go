@@ -10,10 +10,10 @@ func TestTaskTransitionTable(t *testing.T) {
 		{"running", "waiting_for_input"}, {"running", "review_required"}, {"running", "needs_attention"}, {"running", "failed"},
 		{"waiting_for_input", "running"}, {"waiting_for_input", "needs_attention"},
 		{"review_required", "changes_requested"}, {"review_required", "approved"},
-		{"changes_requested", "running"}, {"approved", "landing"},
+		{"changes_requested", "running"}, {"changes_requested", "needs_attention"}, {"approved", "landing"},
 		{"landing", "completed"}, {"landing", "failed"}, {"landing", "needs_attention"},
 		{"blocked", "cancelled"}, {"failed", "cancelled"},
-		{"needs_attention", "running"}, {"needs_attention", "ready"}, {"needs_attention", "cancelled"},
+		{"needs_attention", "running"}, {"needs_attention", "waiting_for_input"}, {"needs_attention", "ready"}, {"needs_attention", "cancelled"},
 	}
 	for _, tt := range legal {
 		t.Run(tt.from+"_to_"+tt.to, func(t *testing.T) {

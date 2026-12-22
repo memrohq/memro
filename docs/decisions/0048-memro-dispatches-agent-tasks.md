@@ -30,6 +30,20 @@ attempt-fenced. Expired leases become needs_attention and need human retry,
 resume, or cancel at `POST /coordination/tasks/{id}/recover`, guarded by the
 attempt ID shown to the human. Retry is bounded by `retry_policy.max_attempts`.
 
+Recovery checks the stored lease under the task lock, including when the
+first request after a restart is a recovery action. The heartbeat gap and
+the accepted human decision commit together. Concurrent requests for the
+same recovery produce one state change. On a 409, read the current task
+before deciding what to do next. An expired lease cannot prove the old
+process has stopped. Check the worker before authorizing replacement work.
+
+Resume renews the same attempt and preserves its result. If that attempt
+has an unanswered question, resume restores `waiting_for_input` until a
+human answers. A late answer cannot revive an expired attempt. Retry fences
+the old attempt and keeps its question in history, outside the replacement
+attempt. Reaching the verification limit ends the worker lease. Only human
+recovery can authorize further execution.
+
 Task dependency cycles are rejected on create/update with 400
 `{"error":"dependency_cycle","path":[...]}`. `GET
 /coordination/tasks/graph?repo=` returns nodes, edges, and states. A landed

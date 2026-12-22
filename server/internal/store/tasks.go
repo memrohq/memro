@@ -182,12 +182,12 @@ var TaskTransitionTable = map[string][]string{
 	"running":           {"waiting_for_input", "review_required", "needs_attention", "failed"},
 	"waiting_for_input": {"running", "needs_attention"},
 	"review_required":   {"changes_requested", "approved"},
-	"changes_requested": {"running"},
+	"changes_requested": {"running", "needs_attention"},
 	"approved":          {"landing"},
 	"landing":           {"completed", "failed", "needs_attention"},
 	"blocked":           {"cancelled"},
 	"failed":            {"cancelled"},
-	"needs_attention":   {"running", "ready", "cancelled"},
+	"needs_attention":   {"running", "waiting_for_input", "ready", "cancelled"},
 }
 
 func legalTaskTransition(from, to string) bool {
@@ -251,8 +251,10 @@ func deref(s *string) string {
 func (s *Store) appendTaskEvent(ctx context.Context, q interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }, taskID, scope, kind string, attemptID *string, actor TaskActor, from, to *string, note string) error {
-	_, err := q.Exec(ctx, `INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,attempt_id,actor,from_state,to_state,note)
-		VALUES($1,$2,$3,COALESCE(($4::jsonb)->>'session',($4::jsonb)->>'user_id','system'),$5,$6,$4::jsonb,$7,$8,$9)`, newTaskID("evt_"), taskID, scope, actorJSON(actor), kind, attemptID, from, to, note)
+	// Expiry and recovery can share a transaction. NOW() would give both
+	// events the same timestamp and leave their order to random event IDs.
+	_, err := q.Exec(ctx, `INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,attempt_id,actor,from_state,to_state,note,occurred_at)
+		VALUES($1,$2,$3,COALESCE(($4::jsonb)->>'session',($4::jsonb)->>'user_id','system'),$5,$6,$4::jsonb,$7,$8,$9,clock_timestamp())`, newTaskID("evt_"), taskID, scope, actorJSON(actor), kind, attemptID, from, to, note)
 	return err
 }
 
@@ -556,14 +558,16 @@ func (s *Store) ListWorkers(ctx context.Context, scope string) ([]CoordinationWo
 	return out, rows.Err()
 }
 
-func (s *Store) loadTaskAttempt(ctx context.Context, t *Task, attemptID string) error {
+func loadTaskAttempt(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, t *Task, attemptID string) error {
 	if attemptID == "" {
 		t.Attempt = nil
 		return nil
 	}
 	a := new(TaskAttempt)
 	var kind string
-	err := s.Pool.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at FROM coordination_task_attempts WHERE id=$1`, attemptID).Scan(&a.AttemptID, &a.Worker.Machine, &a.Worker.Session, &kind, &a.ClaimedAt, &a.HeartbeatAt, &a.LeaseExpiresAt)
+	err := q.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at FROM coordination_task_attempts WHERE id=$1 AND task_id=$2`, attemptID, t.ID).Scan(&a.AttemptID, &a.Worker.Machine, &a.Worker.Session, &kind, &a.ClaimedAt, &a.HeartbeatAt, &a.LeaseExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -585,7 +589,7 @@ func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = s.loadTaskAttempt(ctx, t, attemptID); err != nil {
+	if err = loadTaskAttempt(ctx, s.Pool, t, attemptID); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -625,7 +629,7 @@ func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, mac
 		if e != nil {
 			return nil, e
 		}
-		if e = s.loadTaskAttempt(ctx, t, a); e != nil {
+		if e = loadTaskAttempt(ctx, s.Pool, t, a); e != nil {
 			return nil, e
 		}
 		out = append(out, *t)
@@ -715,7 +719,7 @@ func taskAssigneeEligible(assignee, session string) bool {
 
 func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {
 	var ok bool
-	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id WHERE t.scope_key=$1 AND t.id=$2 AND a.id=$3 AND a.status='current' AND a.lease_expires_at>NOW())`, scope, id, attemptID).Scan(&ok)
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id WHERE t.scope_key=$1 AND t.id=$2 AND a.id=$3 AND t.state<>'needs_attention' AND a.status='current' AND a.lease_expires_at>NOW())`, scope, id, attemptID).Scan(&ok)
 	if err != nil {
 		return err
 	}
@@ -773,6 +777,12 @@ func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemp
 	newState := t.State
 	if failures+1 >= t.RetryPolicy.MaxAttempts {
 		newState = "needs_attention"
+		// Stop the lease with the task. The attempt and its work stay
+		// available to a human deciding whether to resume or retry.
+		if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='expired',
+			lease_expires_at=LEAST(lease_expires_at,clock_timestamp()) WHERE id=$1 AND task_id=$2`, current, id); err != nil {
+			return nil, err
+		}
 	}
 	raw, _ := json.Marshal(result)
 	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET result=$3,state=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, raw, newState); err != nil {
@@ -947,7 +957,7 @@ func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID s
 	if err != nil {
 		return nil, err
 	}
-	if t.CurrentAttemptID() != attemptID {
+	if t.CurrentAttemptID() != attemptID || t.State == "needs_attention" {
 		return nil, ErrTaskFenced
 	}
 	now := time.Now().UTC()
@@ -1019,6 +1029,11 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 		result = t.Result
 	} else if err = checkExecutingWorker(ctx, tx, id, attemptID, worker); err != nil {
 		return nil, err
+	}
+	// These edges belong to human recovery and answer, even on older
+	// tasks that entered needs_attention with a still-current lease.
+	if t.State == "needs_attention" || (t.State == "waiting_for_input" && t.pendingQuestion()) {
+		return nil, ErrTaskTransition
 	}
 	if !legalTaskTransition(t.State, to) {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrTaskTransition, t.State, to)
@@ -1176,6 +1191,10 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 	return s.GetTask(ctx, scope, id)
 }
 
+func (t *Task) pendingQuestion() bool {
+	return t.Question != nil && t.Question.Answer == nil && deref(t.Question.AskedBy.AttemptID) == t.CurrentAttempt
+}
+
 func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, answer string, actor TaskActor) (*Task, error) {
 	if actor.Kind != "human" || deref(actor.UserID) == "" {
 		return nil, ErrTaskTransition
@@ -1210,8 +1229,16 @@ func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, an
 	t.Question.AnsweredBy = &actor
 	raw, _ := json.Marshal(t.Question)
 	from, to := t.State, "running"
-	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,question=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
+	// A human may answer only while the asking attempt is live. An
+	// expired worker must first be explicitly resumed, even before a GET.
+	tag, err := tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,question=$4,updated_at=NOW()
+		WHERE id=$1 AND scope_key=$2 AND EXISTS (SELECT 1 FROM coordination_task_attempts
+			WHERE id=$5 AND task_id=$1 AND status='current' AND lease_expires_at>statement_timestamp())`, id, scope, to, raw, current)
+	if err != nil {
 		return nil, err
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrTaskStaleAttempt
 	}
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "answered", nullable(current), actor, &from, &to, answer); err != nil {
 		return nil, err
@@ -1237,6 +1264,11 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 		}
 	}
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	// A recovery can be the first request after a process restart. Check
+	// the persisted lease here rather than depending on a prior GET.
+	if err = s.expireTaskLeaseTx(ctx, tx, scope, id); err != nil {
 		return nil, err
 	}
 	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
@@ -1276,7 +1308,7 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 			} else if kind == "hosted_workspace" || kind == "agent" {
 				assignee = "any:codex"
 			}
-			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='ready',assignee=$2,current_attempt_id=NULL,updated_at=NOW() WHERE id=$1`, id, assignee)
+			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='ready',assignee=$2,current_attempt_id=NULL,question=NULL,updated_at=NOW() WHERE id=$1`, id, assignee)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='ready',current_attempt_id=NULL,updated_at=NOW() WHERE id=$1`, id)
 		}
@@ -1313,14 +1345,28 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 	if err != nil {
 		return nil, err
 	}
-	to := map[string]string{"retry": "ready", "resume": "running", "cancel": "cancelled"}[action]
-	if err = s.appendTaskEvent(ctx, tx, id, scope, "recovered", nullable(current), actor, &old, &to, note); err != nil {
+	// Keep an unanswered question pending when re-leasing its worker.
+	if action == "resume" && t.pendingQuestion() {
+		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='waiting_for_input' WHERE id=$1`, id); err != nil {
+			return nil, err
+		}
+	}
+	// Snapshot the result while holding the lock. A replacement worker
+	// may claim immediately after commit, before the HTTP response.
+	updated, attempt, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, scope, id))
+	if err != nil {
+		return nil, err
+	}
+	if err = loadTaskAttempt(ctx, tx, updated, attempt); err != nil {
+		return nil, err
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "recovered", nullable(current), actor, &old, &updated.State, note); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetTask(ctx, scope, id)
+	return updated, nil
 }
 
 func (s *Store) expireTaskLease(ctx context.Context, scope, id string) error {
@@ -1332,29 +1378,38 @@ func (s *Store) expireTaskLease(ctx context.Context, scope, id string) error {
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
 		return err
 	}
-	var state, attemptID, session string
+	if err = s.expireTaskLeaseTx(ctx, tx, scope, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// The caller holds the task advisory lock. Use the database clock after
+// acquiring it, since the transaction may have waited behind a heartbeat.
+func (s *Store) expireTaskLeaseTx(ctx context.Context, tx pgx.Tx, scope, id string) error {
+	var state, attemptID string
 	var expires time.Time
-	err = tx.QueryRow(ctx, `SELECT t.state,a.id,a.session,a.lease_expires_at FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id WHERE t.scope_key=$1 AND t.id=$2 AND a.status='current'`, scope, id).Scan(&state, &attemptID, &session, &expires)
+	err := tx.QueryRow(ctx, `SELECT t.state,a.id,a.lease_expires_at FROM coordination_tasks t
+		JOIN coordination_task_attempts a ON a.id=t.current_attempt_id AND a.task_id=t.id
+		WHERE t.scope_key=$1 AND t.id=$2 AND a.status='current'
+		AND a.lease_expires_at<=statement_timestamp() FOR UPDATE OF t,a`, scope, id).Scan(&state, &attemptID, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return tx.Commit(ctx)
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if time.Now().Before(expires) {
-		return tx.Commit(ctx)
-	}
 	from, to := state, "needs_attention"
+	if !legalTaskTransition(from, to) {
+		return nil
+	}
 	if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='expired' WHERE id=$1`, attemptID); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$2,updated_at=NOW() WHERE id=$1`, id, to); err != nil {
 		return err
 	}
-	if err = s.appendTaskEvent(ctx, tx, id, scope, "heartbeat_gap", &attemptID, TaskActor{Kind: "system"}, &from, &to, "lease expired at "+expires.UTC().Format(time.RFC3339)+"; worker may still be running"); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return s.appendTaskEvent(ctx, tx, id, scope, "heartbeat_gap", &attemptID, TaskActor{Kind: "system"}, &from, &to, "lease expired at "+expires.UTC().Format(time.RFC3339)+"; worker may still be running")
 }
 
 func (s *Store) blockDependentsTx(ctx context.Context, tx pgx.Tx, scope, id, reason string) error {
