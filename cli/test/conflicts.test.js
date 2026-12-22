@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
+import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
 
@@ -602,6 +602,31 @@ test("adapter errors leave sessions untouched", async () => {
     probeTerminal: async () => { throw new Error("adapter unavailable"); }, endSession: async (session) => ended.push(session) });
   await monitor.scanNow(); monitor.stop();
   assert.deepEqual(ended, []);
+});
+
+test("a reused Herdr or Orca terminal ends the old session only on a positive session mismatch", () => {
+  const claim = { session_id: "opencode:ses_0123456789abcdef", status: {} };
+  const herdr = (actual) => probeClosedTerminal({ kind: "herdr", id: "pane-1", verified: true }, claim,
+    () => JSON.stringify({ result: { agent: { pane_id: "pane-1", agent_session: { value: actual } } } }));
+  assert.equal(herdr("ses_0123456789abcdef"), "alive");
+  assert.equal(herdr("ses_fedcba9876543210"), "gone");
+  assert.equal(probeClosedTerminal({ kind: "herdr", id: "pane-1", verified: true }, claim, () => JSON.stringify({ result: { agent: { pane_id: "pane-1" } } })), "unknown");
+
+  const orca = (actual) => probeClosedTerminal({ kind: "orca", id: "term-1", verified: true }, claim,
+    () => JSON.stringify({ ok: true, result: { terminal: { connected: true, sessionId: actual } } }));
+  assert.equal(orca("ses_fedcba9876543210"), "gone");
+  assert.equal(orca("ses_0123456789abcdef"), "alive");
+  assert.equal(probeClosedTerminal({ kind: "orca", id: "term-1", verified: true }, claim,
+    () => JSON.stringify({ ok: true, result: { terminal: { connected: true } } })), "alive", "missing session metadata is not evidence of a mismatch");
+});
+
+test("OpenCode terminal probes recognize the published session and report gone when it is absent", () => {
+  const workspace = { kind: "opencode", id: "session-handle", verified: true };
+  const claim = { session_id: "opencode:ses_0123456789abcdef", status: {} };
+  const run = (sessions) => () => JSON.stringify(sessions);
+  assert.equal(probeClosedTerminal(workspace, claim, run([{ id: "ses_0123456789abcdef" }])), "alive");
+  assert.equal(probeClosedTerminal(workspace, claim, run([{ id: "ses_fedcba9876543210" }])), "gone");
+  assert.equal(probeClosedTerminal(workspace, { status: {} }, run([])), "unknown", "without a published session identity, the probe cannot decide");
 });
 
 test("a repeated scan failure is logged once per 10 minutes, then with how many were skipped", async () => {

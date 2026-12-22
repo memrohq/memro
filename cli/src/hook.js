@@ -979,7 +979,7 @@ async function reapClosedTerminals(cfg, claims) {
   }
   for (const [session, claim] of newest) {
     let probe = "unknown";
-    try { probe = coordination.probeClosedTerminal(claim.status.workspace); } catch { /* unknown */ }
+    try { probe = coordination.probeClosedTerminal(claim.status.workspace, claim); } catch { /* unknown */ }
     if (probe !== "gone") continue;
     const status = { ...claim.status, state: "finished", state_since: new Date().toISOString(), ended_how: "terminal closed" };
     await call(cfg, "/coordination/claim", { resource: claim.resource, session_id: session, repo_id: claim.repo_id || "",
