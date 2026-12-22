@@ -175,9 +175,15 @@ test("a held file in the same checkout is waited for, then claimed", async () =>
   process.env.MEMRO_HOOK_WAIT_SECONDS = "5";
   try {
     let n = 0;
-    serve((route) => (route !== "/coordination/claim" ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
+    serve((route, body) => (route !== "/coordination/claim" || body.resource !== A ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
     assert.equal(await handle(edit("/x/a.js"), cfg), null);
     assert.equal(n, 2, "claimed on the second try");
+    await flushReports();
+    const events = calls.filter((c) => c.route === "/coordination/events").flatMap((c) => c.body.events);
+    assert.deepEqual(events.map((e) => e.outcome), ["waiting", "waited"]);
+    assert.equal(events[0].holder, "codex:1");
+    assert.equal(events[0].resource, A);
+    assert.ok(calls.findIndex((c) => c.route === "/coordination/events") < calls.lastIndexOf(fileClaims().at(-1)));
   } finally {
     process.env.MEMRO_HOOK_WAIT_SECONDS = "0";
   }
@@ -235,6 +241,8 @@ test("a clean cross-worktree claim is silent and leaves prediction to merge-tree
   serve(() => ({ granted: false, holder_session: "codex", intent: "Codex editing a.js [/other/worktree@laptop]" }));
   const out = await handle(edit("/x/a.js"), cfg);
   assert.equal(out, null);
+  assert.equal(fileClaims()[0].body.hook_probe, true);
+  assert.equal(calls.some((c) => c.route === "/coordination/events" && c.body.events.some((e) => ["waiting", "deny"].includes(e.outcome))), false);
   assert.equal(calls.some((c) => c.route === "/coordination/intent" || c.route === "/coordination/conflict-notice"), false);
 });
 
@@ -268,6 +276,18 @@ const inbox = (msgs) => (route) => (route.startsWith("/coordination/active")
   ? { intents: msgs.map((m) => ({ resource: "inbox/claude-code:feedbeef", ...m })) }
   : { granted: true });
 const ev = (hook_event_name, extra = {}) => ({ hook_event_name, session_id: "feedbeef99", cwd: "/w/memro", ...extra });
+
+test("stuck notes wait through tools and Stop, then reach the next prompt once", async () => {
+  serve(inbox([{ id: "deadlock", session_id: "memro-stuck", intent: "A waits for db held by B" }]));
+  for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
+    const reply = await handle(ev(event, { tool_name: "Read" }), cfg);
+    assert.doesNotMatch(JSON.stringify(reply), /waits for db/);
+    assert.notEqual(reply?.decision, "block");
+  }
+  const prompt = async () => (await handle(ev("UserPromptSubmit"), cfg))?.hookSpecificOutput?.additionalContext || "";
+  assert.match(await prompt(), /A waits for db held by B/);
+  assert.doesNotMatch(await prompt(), /waits for db/);
+});
 
 test("predictions wait through tools and Stop, then appear once per peer and file set at a prompt", async () => {
   const prediction = (id, range, sender = "codex:peer") => ({ id, session_id: sender,

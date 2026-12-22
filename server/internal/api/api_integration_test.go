@@ -665,14 +665,17 @@ type fixedCodes map[string]string
 func (f fixedCodes) FixedCode(email string) (string, bool) { c, ok := f[email]; return c, ok }
 
 func TestAnExtensionsFixedSignInCode(t *testing.T) {
-	const email, fixed = "appreview@memro.co", "k7Q2-vX9p-Lm4R"
+	// The database is shared across test runs. Only the code is fixed. The
+	// first verification must start with an address that has no identity.
+	email := "appreview-" + uuid.NewString() + "@memro.test"
+	const fixed = "k7Q2-vX9p-Lm4R"
 	// No email is configured: the account with a fixed code still gets in, nobody else does.
 	e := setup(t, func(d *api.Deps) { d.SignInCodes = fixedCodes{email: fixed} })
 	code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "someone@example.com"}), nil)
 	e.must(503, code, body, "an ordinary email without email configured")
 
 	signIn := func() (string, bool) {
-		code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": "AppReview@memro.co "}), nil)
+		code, body := e.do(nil, "", "POST", "/auth/login", j(map[string]string{"email": strings.ToUpper(email) + " "}), nil)
 		e.must(200, code, body, "review login")
 		code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": fixed}), nil)
 		e.must(200, code, body, "review verify")

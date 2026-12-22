@@ -88,17 +88,21 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 	}
 
 	var (
-		session string
-		ready   = make(chan struct{}) // session is known
-		asking  sync.Mutex            // one prompt at a time: one answer must not answer two
-		stateMu sync.Mutex
-		state   = "working" // what memrod last said, renewed while the run lives
+		session    string
+		ready      = make(chan struct{}) // session is known
+		asking     sync.Mutex            // one prompt at a time: one answer must not answer two
+		stateMu    sync.Mutex
+		state      = "working" // what memrod last said, renewed while the run lives
+		stateSince = time.Now()
 	)
 	setStatus := func(st, label string) {
 		stateMu.Lock()
-		state = st
+		if state != st {
+			state, stateSince = st, time.Now()
+		}
+		since := stateSince
 		stateMu.Unlock()
-		_ = m.setStatus(ctx, session, cwd, st, label)
+		_ = m.setStatus(ctx, session, cwd, st, label, since)
 	}
 	// wait shows the agent as st with label, and returns the first reply from
 	// Memro or the terminal ("" if the run was stopped); only a person's reply
@@ -182,9 +186,9 @@ func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer
 			select {
 			case <-tick.C:
 				stateMu.Lock()
-				st := state
+				st, since := state, stateSince
 				stateMu.Unlock()
-				_ = m.setStatus(ctx, session, cwd, st, cmp(readTask(session), taskOf(o.task)))
+				_ = m.setStatus(ctx, session, cwd, st, cmp(readTask(session), taskOf(o.task)), since)
 			case <-stopSharing:
 				return
 			}

@@ -38,6 +38,16 @@ test("one holder per file and per folder tree; your own claims extend", () => {
   assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s2" })[1].granted, true, "expired leases free the file");
 });
 
+test("local claim waits sync with the actual holder and exclude hook probes", () => {
+  const c = createCoordinator();
+  const claim = (body) => call(c, "POST /coordination/claim", body);
+  claim({ resource: "repo/src", session_id: "a" });
+  claim({ resource: "repo/src/file", session_id: "b", hook_probe: true });
+  claim({ resource: "repo/src/file", session_id: "c" });
+  assert.deepEqual(c.syncPayload("m1").payload.events,
+    [{ session: "c", tool: "claim", outcome: "deny", resource: "repo/src/file", holder: "a" }]);
+});
+
 test("the local active list returns the same structured status object as the cloud", () => {
   const c = createCoordinator();
   const status = { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", changed_files: [{ path: "repo/a.js", lines: ["1-2"] }], conflicts: [] };

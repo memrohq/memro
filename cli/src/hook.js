@@ -912,6 +912,7 @@ const fetchInbox = (cfg, session, timeout = INBOX_TIMEOUT_MS) =>
     .then((data) => data?.intents || []).catch(() => []);
 // The desktop and phone apps send as the person ("user", or from_person).
 const fromPerson = (m) => m.session_id === "user" || m.from_person === true;
+const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 
 function unread(intents, session) {
   const seen = readSeen(session);
@@ -1150,7 +1151,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // A prediction is an FYI. Leave it unread until a prompt, even if a
     // regular message in the same batch restarts the turn at Stop.
     const messages = unique([...mine, ...(active?.intents || [])]);
-    const inbox = unread(messages.filter((m) => !coordination.isPrediction(m)), session);
+    const inbox = unread(messages.filter((m) => !coordination.isPrediction(m) &&
+      (event === "UserPromptSubmit" || !stuckNotice(m))), session);
     // A message from the apps is the person's prompt: show it in the agent's activity.
     shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
@@ -1187,7 +1189,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   ]);
   if (!messages.length) return reply;
   let inbox;
-  try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m)), session); }
+  try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
   catch { return reply; } // A read-only inbox must not override a tool denial.
   if (!inbox.length) return reply;
   shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
@@ -1679,6 +1681,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     repo_id: repoIdentity(cwd),
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
+    hook_probe: true, // Only this hook knows whether a refusal really blocks the edit.
     ttl_seconds: holdSeconds(),
   });
   // shortcut: a claim made through the MCP tools can't be told apart from this
@@ -1688,6 +1691,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   let r = await claim();
   // Same checkout: wait in line for the holder's turn to end.
   const waited = wait && !ours(r) && whereOf(r.intent) === checkout ? waitMs() : 0;
+  if (waited) log({ tool, session, resource, outcome: "waiting", holder: r.holder_session || r.holder, term: r.holder_mode });
   for (const until = Date.now() + waited; !ours(r) && Date.now() < until;) {
     await new Promise((done) => setTimeout(done, POLL_MS));
     r = await claim();
@@ -1713,7 +1717,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     log({ tool, session, resource, outcome: "cross-checkout-open", holder });
     return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
   }
-  if (wait) log({ tool, session, resource, outcome: "deny", holder });
+  if (wait) log({ tool, session, resource, outcome: "deny", holder, term: r.holder_mode });
   return {
     resource, what, holder,
     // Benchmark agents told "ask the user" stopped and lost the task; the file
