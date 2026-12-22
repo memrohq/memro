@@ -270,7 +270,8 @@ func (f *fakeTaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t.ClaimKey = str(body["idempotency_key"])
 		t.Attempt = &taskAttempt{ID: "att_" + t.ID}
 		t.Attempt.ClaimedAt, t.Attempt.HeartbeatAt, t.Attempt.LeaseExpiresAt = time.Now().UTC(), time.Now().UTC(), time.Now().UTC().Add(time.Minute)
-		t.Attempt.Worker.Machine, t.Attempt.Worker.Session, t.Attempt.Worker.Kind = t.Machine, str(body["session"]), "claude"
+		t.Attempt.Worker.Machine, t.Attempt.Worker.Session = t.Machine, "key:test"
+		t.Attempt.Worker.Kind = str(body["kind"])
 		f.claims = append(f.claims, t.ID)
 		f.trans = append(f.trans, t.ID+":claimed")
 		f.events = append(f.events, t.ID+":claimed:"+t.Attempt.ID)
@@ -307,6 +308,13 @@ func (f *fakeTaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if result, ok := body["result"].(map[string]any); ok {
 			t.Result = result
 		}
+		if mainCommit := str(body["main_commit"]); mainCommit != "" {
+			if t.Result == nil {
+				t.Result = map[string]any{}
+			}
+			t.Result["main_commit"] = mainCommit
+			t.Result["commit"] = mainCommit
+		}
 		t.LastNote = body["note"]
 		f.trans = append(f.trans, t.ID+":"+from+">"+to)
 		f.events = append(f.events, t.ID+":"+to)
@@ -317,7 +325,7 @@ func (f *fakeTaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, dep := range f.tasks {
 				for _, after := range dep.After {
 					if after == t.ID {
-						dep.Base = str(t.Result["main_commit"])
+						dep.Base = str(body["main_commit"])
 						dep.State = "ready"
 					}
 				}

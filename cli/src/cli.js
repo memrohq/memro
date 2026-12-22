@@ -78,7 +78,7 @@ Usage
                              (--here: in this checkout; --listen: when done, stay
                              idle and take the next memro send as a new turn;
                              -- <flags>: the agent's own)
-  npx memro-cli task add "<title>" --brief <text|@file> [--after <id|pr:repo#n>]
+  npx memro-cli task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>]
                              [--assign <session|any:codex|any:claude>] [--review human|agent|none]
                              [--reviewer <session>] [--machine <hostname|workspace:id>]
                              [--test <command>] [--requires-tool codex|claude]

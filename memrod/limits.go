@@ -53,6 +53,9 @@ func readLimits() (limits, error) {
 }
 
 func (l limits) need(adapter string) estimate {
+	if os.Getenv("MEMROD_FAKE_AGENT") != "" {
+		return estimate{MiB: 1, CPU: 0.001}
+	}
 	if adapter == "codex" {
 		return l.codex
 	}

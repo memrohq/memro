@@ -35,6 +35,9 @@ type runOptions struct {
 // (ADR 0039). Memro has no agent loop of its own.
 func run(ctx context.Context, o runOptions, terminal io.Reader, stdout io.Writer) (result error) {
 	drive := drivers[o.agent]
+	if strings.TrimSpace(os.Getenv("MEMROD_FAKE_AGENT")) != "" {
+		drive = fakeAgent
+	}
 	if drive == nil || strings.TrimSpace(o.task) == "" {
 		return fmt.Errorf("usage: memrod run <claude|codex> \"<task>\" [--here] [-- <agent flags>]")
 	}

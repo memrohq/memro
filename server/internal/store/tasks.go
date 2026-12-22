@@ -689,11 +689,15 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	if t.State != "ready" || (t.Machine != nil && *t.Machine != machine) {
 		return nil, ErrTaskClaimConflict
 	}
-	if !taskAssigneeEligible(t.Assignee, session) {
+	if !taskAssigneeEligible(t.Assignee, session, kind) {
 		return nil, ErrTaskClaimConflict
 	}
 	var workerID string
-	err = tx.QueryRow(ctx, `SELECT worker_id FROM coordination_workers WHERE scope_key=$1 AND machine=$2 AND slots_free>0 AND lease_expires_at>NOW() AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->>'kind'=$3)) AND (COALESCE(cardinality($4::text[]),0)=0 OR repos @> to_jsonb($4::text[])) AND ($5::boolean IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->'can_commit'=to_jsonb($5::boolean))) ORDER BY worker_id LIMIT 1 FOR UPDATE`, scope, machine, t.Requires.Tool, t.Requires.Repos, t.Requires.CanCommit).Scan(&workerID)
+	var kindRequirement *string
+	if kind == "claude" || kind == "codex" {
+		kindRequirement = &kind
+	}
+	err = tx.QueryRow(ctx, `SELECT worker_id FROM coordination_workers WHERE scope_key=$1 AND machine=$2 AND slots_free>0 AND lease_expires_at>NOW() AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->>'kind'=$3)) AND (COALESCE(cardinality($4::text[]),0)=0 OR repos @> to_jsonb($4::text[])) AND ($5::boolean IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->'can_commit'=to_jsonb($5::boolean))) AND ($6::text IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->>'kind'=$6)) ORDER BY worker_id LIMIT 1 FOR UPDATE`, scope, machine, t.Requires.Tool, t.Requires.Repos, t.Requires.CanCommit, kindRequirement).Scan(&workerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTaskNotCapable
 	}
@@ -723,12 +727,11 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	}
 	return s.GetTask(ctx, scope, id)
 }
-func taskAssigneeEligible(assignee, session string) bool {
+func taskAssigneeEligible(assignee, session, kind string) bool {
 	if !strings.HasPrefix(assignee, "any:") {
 		return assignee == session
 	}
-	tool, _, ok := strings.Cut(session, ":")
-	return ok && tool == strings.TrimPrefix(assignee, "any:")
+	return kind == strings.TrimPrefix(assignee, "any:")
 }
 
 func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {

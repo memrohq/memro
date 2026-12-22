@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,38 +123,72 @@ func (m *memro) call(ctx context.Context, route string, body any, session string
 			base, token = l.url, l.token
 		}
 	}
-	method, reader := http.MethodGet, io.Reader(nil)
+	method, payload := http.MethodGet, []byte(nil)
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
-		method, reader = http.MethodPost, bytes.NewReader(b)
+		method, payload = http.MethodPost, b
 	}
-	req, err := http.NewRequestWithContext(ctx, method, base+route, reader)
-	if err != nil {
-		return err
+	for retry := 0; ; retry++ {
+		var reader io.Reader
+		if payload != nil {
+			reader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, base+route, reader)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if session != "" {
+			req.Header.Set("X-Session-Id", session)
+		}
+		res, err := m.client.Do(req)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode == http.StatusTooManyRequests {
+			res.Body.Close()
+			delay := rateLimitDelay(res.Header.Get("Retry-After"), retry)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+				continue
+			}
+		}
+		defer res.Body.Close()
+		if res.StatusCode >= 300 {
+			msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+			return fmt.Errorf("%s: %d %s", route, res.StatusCode, strings.TrimSpace(string(msg)))
+		}
+		if out == nil {
+			return nil
+		}
+		return json.NewDecoder(res.Body).Decode(out)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+}
+
+func rateLimitDelay(header string, retry int) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
 	}
-	if session != "" {
-		req.Header.Set("X-Session-Id", session)
+	if at, err := http.ParseTime(header); err == nil {
+		if delay := time.Until(at); delay > 0 {
+			return delay
+		}
 	}
-	res, err := m.client.Do(req)
-	if err != nil {
-		return err
+	seconds := 1 << min(retry, 5)
+	if seconds > 30 {
+		seconds = 30
 	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
-		return fmt.Errorf("%s: %d %s", route, res.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	if out == nil {
-		return nil
-	}
-	return json.NewDecoder(res.Body).Decode(out)
+	return time.Duration(seconds) * time.Second
 }
 
 // setStatus claims agents/<session> with the same checkout, branch and changed

@@ -347,11 +347,19 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Machine        string `json:"machine"`
 		Session        string `json:"session"`
+		Kind           string `json:"kind"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Machine) == "" || strings.TrimSpace(req.Session) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
-		httpError(w, 400, "machine, session, and idempotency_key are required")
+	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Machine) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
+		httpError(w, 400, "machine and idempotency_key are required")
 		return
+	}
+	if req.Kind != "" && req.Kind != "claude" && req.Kind != "codex" {
+		httpError(w, 400, "kind must be claude, codex, or omitted")
+		return
+	}
+	if strings.TrimSpace(req.Session) == "" {
+		req.Session = taskSession(r, a)
 	}
 	if req.Session != taskSession(r, a) {
 		httpError(w, 403, "session must match the authenticated session")
@@ -366,6 +374,8 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 	kind := "agent"
 	if strings.HasPrefix(req.Machine, "workspace:") {
 		kind = "hosted_workspace"
+	} else if req.Kind == "claude" || req.Kind == "codex" {
+		kind = req.Kind
 	} else if tool, _, ok := strings.Cut(req.Session, ":"); ok {
 		kind = tool
 	}

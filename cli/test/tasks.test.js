@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { taskCommand } from "../src/tasks.js";
 
 test("task add sends machine, reviewer, dependencies and a file brief", async (t) => {
@@ -17,7 +19,7 @@ test("task add sends machine, reviewer, dependencies and a file brief", async (t
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
 
   await taskCommand([
-    "add", "Indexed search", "--brief", `@${briefPath}`,
+    "add", "Indexed search", "--repo", "memro", "--base", "9fd998bb", "--brief", `@${briefPath}`,
     "--after", "parent-id", "--assign", "any:codex", "--review", "agent",
     "--reviewer", "codex:reviewer", "--machine", "workspace:ws-123",
     "--test", "npm test", "--requires-repo", "memro", "--requires-can-commit",
@@ -26,6 +28,8 @@ test("task add sends machine, reviewer, dependencies and a file brief", async (t
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, "https://memro.test/coordination/tasks");
   assert.equal(requests[0].body.title, "Indexed search");
+  assert.equal(requests[0].body.repo, "memro");
+  assert.equal(requests[0].body.base, "9fd998bb");
   assert.equal(requests[0].body.brief, "Implement the indexed search path.\n");
   assert.deepEqual(requests[0].body.after, ["parent-id"]);
   assert.equal(requests[0].body.assignee, "any:codex");
@@ -52,8 +56,16 @@ test("task add sends null test and capability requirements when omitted", async 
     body = JSON.parse(init.body);
     return new Response("{}", { status: 201 });
   };
-  await taskCommand(["add", "Small task", "--brief", "Do it"], { api: "https://memro.test", key: "fake", fetchImpl, out: () => {} });
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "memro-task-base-test-"));
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base"], { cwd: dir });
+    await taskCommand(["add", "Small task", "--brief", "Do it"], { api: "https://memro.test", key: "fake", cwd: dir, fetchImpl, out: () => {} });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
   assert.equal(body.test_command, null);
+  assert.equal(body.base, "main");
   assert.deepEqual(body.requires, { tool: null, repos: null, can_commit: null });
 });
 

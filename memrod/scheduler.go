@@ -24,7 +24,13 @@ type scheduler struct {
 var hostResources = sampleHost
 
 func localScheduler(l limits) scheduler {
-	return scheduler{l, memroDir("memrod"), hostResources, time.Second}
+	s := scheduler{l, memroDir("memrod"), hostResources, time.Second}
+	if os.Getenv("MEMROD_FAKE_AGENT") != "" {
+		// Test adapters must not queue behind host load. Keep this opt-in scoped
+		// to the explicit fake process adapter; real agents use sampled capacity.
+		s.sample = func() (resources, error) { return resources{freeMiB: 1 << 40, cores: 1 << 20}, nil }
+	}
+	return s
 }
 
 type resources struct {

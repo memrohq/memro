@@ -419,7 +419,6 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			return
 		}
 		key := agent.ID + ":" + r.URL.Path
-		allowed := false
 		if strings.HasPrefix(r.URL.Path, "/coordination/") {
 			// Every agent on a key claims on every edit, so each session gets its
 			// own allowance; the key as a whole is capped at coordinationSessionsPerKey times that.
@@ -427,14 +426,26 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				SessionID string `json:"session_id"`
 			}
 			_ = json.Unmarshal(raw, &req)
-			allowed = s.agentLimiter.Allow(key+":"+coordinationSession(r, agent, req.SessionID)) && s.coordinationLimiter.Allow(key)
+			sessionKey := key + ":" + coordinationSession(r, agent, req.SessionID)
+			if !s.agentLimiter.Allow(sessionKey) {
+				writeRateLimit(w, s.agentLimiter, sessionKey)
+				metrics.RateLimitHits.Inc()
+				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
+				return
+			}
+			if !s.coordinationLimiter.Allow(key) {
+				writeRateLimit(w, s.coordinationLimiter, key)
+				metrics.RateLimitHits.Inc()
+				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
+				return
+			}
 		} else {
-			allowed = s.agentLimiter.Allow(key)
-		}
-		if !allowed {
-			metrics.RateLimitHits.Inc()
-			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
-			return
+			if !s.agentLimiter.Allow(key) {
+				writeRateLimit(w, s.agentLimiter, key)
+				metrics.RateLimitHits.Inc()
+				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
+				return
+			}
 		}
 		if l, ok := s.meeLimiters[r.URL.Path]; ok && !l.Allow(agent.ID) {
 			metrics.RateLimitHits.Inc()
@@ -873,6 +884,28 @@ type window struct {
 
 func NewRateLimiter(max int, w time.Duration) *RateLimiter {
 	return &RateLimiter{max: max, window: w, hits: map[string]*window{}}
+}
+
+func writeRateLimit(w http.ResponseWriter, limiter *RateLimiter, key string) {
+	seconds := int((limiter.RetryAfter(key) + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+}
+
+func (l *RateLimiter) RetryAfter(key string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.hits[key]
+	if !ok {
+		return time.Second
+	}
+	remaining := l.window - time.Since(w.start)
+	if remaining < time.Second {
+		return time.Second
+	}
+	return remaining
 }
 
 func (l *RateLimiter) Allow(key string) bool {
