@@ -1401,12 +1401,29 @@ export function filesStaged(command, cwd) {
   if (words[at] === "add") {
     const args = dash >= 0 ? specs : rest.filter((w) => !w.startsWith("-"));
     const everything = rest.some((w) => ["-A", "--all", "-u", "--update"].includes(w)) || args.includes(".");
-    return { files: everything ? changed() : args.length ? changed(args) : [], cwd };
+    // Even -A/--update only applies to the supplied pathspecs when present.
+    // Resolve those against Git's changed-file list so a directory doesn't
+    // sweep in another held file elsewhere in the checkout.
+    return { files: args.length ? changed(args) : everything ? changed() : [], cwd };
   }
   if (specs.length) return { files: changed(specs), cwd };
   const staged = fromTop("diff", "--cached", "--name-only");
   const all = rest.some((w) => w === "--all" || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(w));
   return { files: all ? [...new Set([...staged, ...fromTop("diff", "--name-only")])] : staged, cwd };
+}
+
+// Checkout tags are shared across platforms and may arrive through a Windows
+// short path or a symlink. Resolve the native path before comparing, then
+// normalize separators and case so equivalent Windows paths match.
+export function normalizedCheckout(value = "") {
+  const text = String(value);
+  const at = text.lastIndexOf("@");
+  const dir = at > 0 ? text.slice(0, at) : text;
+  let real = dir;
+  try { real = fs.realpathSync.native(dir); } catch { /* keep the recorded spelling */ }
+  const normalized = real.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+  const windowsPath = /^[a-z]:\//i.test(normalized);
+  return `${process.platform === "win32" || windowsPath ? normalized.toLowerCase() : normalized}${at > 0 ? text.slice(at).toLowerCase() : ""}`;
 }
 
 /** Keep only ledger entries whose file is still changed on disk: a committed or
@@ -1446,12 +1463,15 @@ async function commitCheck(cfg, command, cwd, session) {
       if (n === own) continue;
       let list = [];
       try { list = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")); } catch { continue; }
-      const hit = list.filter((e) => e.checkout === here && mine.has(e.resource)).map((e) => e.resource);
+      const hit = list.filter((e) => normalizedCheckout(e.checkout) === normalizedCheckout(here) && mine.has(e.resource));
       if (hit.length) theirs.set(n.slice("edits-".length, -".json".length), hit);
     }
     const live = new Map(liveClaims.filter((c) => c.resource.startsWith("agents/")).map((c) => [c.session_id.replace(/[^\w-]/g, "_"), c]));
-    const who = [...theirs].filter(([k]) => live.has(k)).map(([k, rs]) => `${live.get(k).session_id} (${rs.join(", ")})`);
-    if (who.length) return { deny: `Memro: git ${command.match(/\b(commit|add)\b/)?.[1]} would take files another live agent in this checkout holds: ${who.join("; ")}. Their work would land in your commit under your name. Commit only your own files by path, and unstage theirs with git reset -q -- <file>. If the user wants them committed together, ask the user; a user-approved retry may set MEMRO_ALLOW_WIP_COMMIT=1.`, outcome: "wip-commit-refused", resource: [...mine].join(",").slice(0, 500) };
+    const who = [...theirs].filter(([k]) => live.has(k)).map(([k, entries]) => {
+      const worktree = entries[0].checkout.slice(0, entries[0].checkout.lastIndexOf("@"));
+      return `${live.get(k).session_id} in ${worktree} (${entries.map((e) => e.resource).join(", ")})`;
+    });
+    if (who.length) return { deny: `Memro: git ${command.match(/\b(commit|add)\b/)?.[1]} would take files another live agent holds: ${who.join("; ")}. Their work would land in your commit under your name. Commit only your own files by path, and unstage theirs with git reset -q -- <file>. If the user wants them committed together, ask the user; a user-approved retry may set MEMRO_ALLOW_WIP_COMMIT=1.`, outcome: "wip-commit-refused", resource: [...mine].join(",").slice(0, 500) };
   }
   const overlaps = new Map();
   for (const c of liveClaims) {

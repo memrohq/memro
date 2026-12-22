@@ -19,7 +19,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -804,7 +804,8 @@ test("a commit or add that would take another live session's uncommitted edits i
   for (const cmd of ["git add -A", "git add .", "git add a.js", "git add *.js", "git add -- ./", `git -C ${repo} add a.js`, "git commit -am wip"]) {
     const out = await handle(me(cmd), cfg);
     assert.equal(out?.hookSpecificOutput.permissionDecision, "deny", cmd);
-    assert.match(out.hookSpecificOutput.permissionDecisionReason, /claude-code:fff00000 \(shop\/a\.js\).*git reset -q -- <file>/, cmd);
+    assert.ok(out.hookSpecificOutput.permissionDecisionReason.includes(`claude-code:fff00000 in ${normalizedCheckout(repo)} (shop/a.js)`), out.hookSpecificOutput.permissionDecisionReason);
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /git reset -q -- <file>/, cmd);
   }
   await flushReports();
   const refusal = calls.find((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "wip-commit-refused");
@@ -828,6 +829,45 @@ test("a commit or add that would take another live session's uncommitted edits i
   await handle(them("Stop", { last_assistant_message: "done" }), cfg);
   fs.writeFileSync(path.join(repo, "a.js"), "mine now");
   assert.equal(await handle(me("git add a.js"), cfg), null);
+});
+
+test("git add checks changed files under pathspecs and only same-worktree holds", async () => {
+  const repo = path.join(TEST_DIR, "add-pathspec-worktree");
+  fs.mkdirSync(path.join(repo, "server"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "docs"), { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  g("init", "-q"); g("remote", "add", "origin", "git@github.com:acme/shop.git");
+  fs.writeFileSync(path.join(repo, "server", "held.go"), "base\n");
+  fs.writeFileSync(path.join(repo, "server", "clean.go"), "base\n");
+  fs.writeFileSync(path.join(repo, "docs", "notes.md"), "base\n");
+  g("add", "."); g("commit", "-q", "-m", "init");
+  const holder = "eee0000011112222";
+  const live = [{ resource: "agents/claude-code:eee00000", session_id: "claude-code:eee00000", reason: "idle · shop" }];
+  serve((route) => (route.startsWith("/coordination/active") ? { claims: live } : { granted: true }));
+  await handle({ ...edit(path.join(repo, "server", "held.go")), session_id: holder, cwd: repo }, cfg);
+  const ledger = path.join(HOME, ".memro", "hooks", "edits-claude-code_eee00000.json");
+  assert.ok(fs.existsSync(ledger));
+  const me = (command) => ({ ...bash(command), cwd: repo });
+  // A directory pathspec with no changed files must not match the held file.
+  assert.equal(await handle(me("git add -A server"), cfg), null);
+  fs.writeFileSync(path.join(repo, "server", "held.go"), "mine\n");
+  fs.writeFileSync(path.join(repo, "docs", "notes.md"), "also mine\n");
+  // The same repository path in another checkout is not a same-worktree hold.
+  const original = JSON.parse(fs.readFileSync(ledger, "utf8"));
+  fs.writeFileSync(ledger, JSON.stringify(original.map((e) => ({ ...e, checkout: `${path.join(TEST_DIR, "other-worktree")}@${os.hostname()}` }))));
+  assert.equal(await handle(me("git add -A server"), cfg), null);
+  // A same-worktree hold outside the pathspec does not affect the add.
+  fs.writeFileSync(ledger, JSON.stringify(original));
+  assert.equal(await handle(me("git add -A docs"), cfg), null);
+  // Restoring the local checkout blocks only when that held file is staged.
+  const denied = await handle(me("git add -A server"), cfg);
+  assert.equal(denied?.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /claude-code:eee00000/);
+  assert.ok(denied.hookSpecificOutput.permissionDecisionReason.includes(`in ${normalizedCheckout(repo)} (`), denied.hookSpecificOutput.permissionDecisionReason);
+});
+
+test("Windows-shaped checkout paths normalize separators and case", () => {
+  assert.equal(normalizedCheckout("C:\\Users\\Freya\\Repo@HOST"), normalizedCheckout("c:/users/freya/repo@host"));
 });
 
 test("the legacy file claim does not warn when branch conflict prediction has no evidence", async () => {
