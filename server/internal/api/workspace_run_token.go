@@ -82,11 +82,11 @@ func (c workspaceRunClaims) validate(now time.Time) error {
 	userID, userErr := uuid.Parse(c.UserID)
 	_, tenantErr := uuid.Parse(c.TenantID)
 	workspaceID, workspaceErr := uuid.Parse(c.WorkspaceID)
-	taskID, taskErr := uuid.Parse(c.TaskID)
-	if c.Issuer != "memro-cloud" || c.Audience != "memro-api" || userErr != nil || userID == uuid.Nil || tenantErr != nil || workspaceErr != nil || workspaceID == uuid.Nil || taskErr != nil || taskID == uuid.Nil {
+	taskID, taskErr := uuid.Parse(strings.TrimPrefix(c.TaskID, "tsk_"))
+	if c.Issuer != "memro-cloud" || c.Audience != "memro-api" || userErr != nil || userID == uuid.Nil || tenantErr != nil || workspaceErr != nil || workspaceID == uuid.Nil || taskErr != nil || taskID == uuid.Nil || !strings.HasPrefix(c.TaskID, "tsk_") {
 		return errors.New("invalid run token claims")
 	}
-	if !workspaceRepoIDPattern.MatchString(c.RepoID) || !workspaceRepoNamePattern.MatchString(c.RepoName) || c.SessionID != "memro-hosted:"+taskID.String() {
+	if !workspaceRepoIDPattern.MatchString(c.RepoID) || !workspaceRepoNamePattern.MatchString(c.RepoName) || c.SessionID != "memro-hosted:"+c.TaskID {
 		return errors.New("invalid run token scope")
 	}
 	issued := time.Unix(c.IssuedAt, 0)
@@ -97,7 +97,7 @@ func (c workspaceRunClaims) validate(now time.Time) error {
 	if len(c.Scopes) == 0 || len(c.Scopes) > 4 {
 		return errors.New("invalid run token scopes")
 	}
-	allowed := map[string]bool{"rules:read": true, "memory:search": true, "coordination:task": true, "memory:save-rules": true}
+	allowed := map[string]bool{"rules:read": true, "memory:search": true, "coordination:task": true, "coordination:workspace-dispatch": true, "memory:save-rules": true}
 	seen := map[string]bool{}
 	for _, scope := range c.Scopes {
 		if !allowed[scope] || seen[scope] {
@@ -120,6 +120,55 @@ func workspaceRunRequestAllowed(r *http.Request, raw []byte, claims *workspaceRu
 		}
 		return false
 	}
+	coordinationAllowed := has("coordination:task") || has("coordination:workspace-dispatch")
+	// Hosted task workers receive a short-lived token scoped to one task and
+	// workspace. They can claim that workspace task, perform fenced worker
+	// writes, and request its approved attempt-scoped bundle, but never create
+	// tasks, answer, review, or recover.
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if r.Method == http.MethodPost && len(parts) == 2 && parts[0] == "coordination" && parts[1] == "workers" && has("coordination:workspace-dispatch") {
+		var req struct {
+			WorkerID string `json:"worker_id"`
+			Machine  string `json:"machine"`
+		}
+		return json.Unmarshal(raw, &req) == nil && req.WorkerID != "" && req.Machine == "workspace:"+claims.WorkspaceID
+	}
+	if len(parts) >= 3 && parts[0] == "coordination" && parts[1] == "tasks" && parts[2] == claims.TaskID && has("coordination:workspace-dispatch") {
+		workspaceMachine := "workspace:" + claims.WorkspaceID
+		if r.Method == http.MethodGet && len(parts) == 3 {
+			return true
+		}
+		if r.Method == http.MethodPost && len(parts) == 4 && parts[3] == "claim" {
+			var req struct {
+				Machine        string `json:"machine"`
+				Session        string `json:"session"`
+				IdempotencyKey string `json:"idempotency_key"`
+			}
+			return json.Unmarshal(raw, &req) == nil && req.Machine == workspaceMachine && req.Session == claims.SessionID && req.IdempotencyKey != ""
+		}
+		if r.Method == http.MethodPost && len(parts) == 6 && parts[3] == "attempts" && parts[5] == "heartbeat" {
+			return true
+		}
+		if r.Method == http.MethodPost && len(parts) == 4 && parts[3] == "transition" {
+			var req struct {
+				AttemptID string `json:"attempt_id"`
+				To        string `json:"to"`
+			}
+			return json.Unmarshal(raw, &req) == nil && req.AttemptID != "" && (req.To == "running" || req.To == "waiting_for_input" || req.To == "review_required" || req.To == "completed" || req.To == "failed")
+		}
+		if r.Method == http.MethodPost && len(parts) == 4 && parts[3] == "question" {
+			var req struct {
+				AttemptID string `json:"attempt_id"`
+			}
+			return json.Unmarshal(raw, &req) == nil && req.AttemptID != ""
+		}
+		if r.Method == http.MethodPost && len(parts) == 4 && parts[3] == "land" {
+			var req struct {
+				AttemptID string `json:"attempt_id"`
+			}
+			return json.Unmarshal(raw, &req) == nil && req.AttemptID != ""
+		}
+	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /auth/whoami":
 		return true
@@ -133,9 +182,9 @@ func workspaceRunRequestAllowed(r *http.Request, raw []byte, claims *workspaceRu
 		}
 		return has("memory:save-rules") && json.Unmarshal(raw, &req) == nil && strings.HasPrefix(req.Content, "Rule for "+claims.RepoName+": ")
 	case "GET /coordination/active", "GET /coordination/stream":
-		return has("coordination:task")
+		return coordinationAllowed
 	case "POST /coordination/claim", "POST /coordination/heartbeat", "POST /coordination/release", "POST /coordination/handoff":
-		if !has("coordination:task") {
+		if !coordinationAllowed {
 			return false
 		}
 		var req struct {
@@ -148,7 +197,7 @@ func workspaceRunRequestAllowed(r *http.Request, raw []byte, claims *workspaceRu
 		}
 		return workspaceRunResourceAllowed(req.Resource, claims)
 	case "POST /coordination/events":
-		if !has("coordination:task") {
+		if !coordinationAllowed {
 			return false
 		}
 		var req struct {
@@ -167,7 +216,7 @@ func workspaceRunRequestAllowed(r *http.Request, raw []byte, claims *workspaceRu
 		}
 		return true
 	case "POST /coordination/sync":
-		if !has("coordination:task") {
+		if !coordinationAllowed {
 			return false
 		}
 		var req struct {

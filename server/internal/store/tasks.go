@@ -1,0 +1,1345 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+var (
+	ErrTaskNotFound        = errors.New("task not found")
+	ErrTaskTransition      = errors.New("illegal task transition")
+	ErrTaskDependency      = errors.New("invalid task dependency")
+	ErrTaskFenced          = errors.New("attempt is stale or fenced")
+	ErrTaskClaimConflict   = errors.New("task claim conflict")
+	ErrTaskStaleAttempt    = errors.New("stale attempt")
+	ErrTaskRetryLimit      = errors.New("task retry limit reached")
+	ErrTaskDependencyCycle = errors.New("task dependency cycle")
+	ErrTaskNotCapable      = errors.New("worker is not capable")
+	ErrTaskExportForbidden = errors.New("task export is not authorized")
+	ErrTaskExportToken     = errors.New("task export token is invalid, expired, or used")
+)
+
+const TaskAttemptLease = 5 * time.Minute
+
+type TaskActor struct {
+	Kind    string  `json:"kind"`
+	UserID  *string `json:"user_id"`
+	Name    *string `json:"name"`
+	Session *string `json:"session"`
+}
+type TaskWorker struct {
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+	Kind    string `json:"kind"`
+}
+type TaskAttempt struct {
+	AttemptID      string     `json:"attempt_id"`
+	Worker         TaskWorker `json:"worker"`
+	ClaimedAt      time.Time  `json:"claimed_at"`
+	HeartbeatAt    time.Time  `json:"heartbeat_at"`
+	LeaseExpiresAt time.Time  `json:"lease_expires_at"`
+}
+type TaskRetryPolicy struct {
+	MaxAttempts int      `json:"max_attempts"`
+	On          []string `json:"on"`
+}
+type TaskQuestion struct {
+	Text       string            `json:"text"`
+	Kind       string            `json:"kind"`
+	AskedAt    time.Time         `json:"asked_at"`
+	AskedBy    TaskQuestionActor `json:"asked_by"`
+	Answer     *string           `json:"answer"`
+	AnsweredAt *time.Time        `json:"answered_at"`
+	AnsweredBy *TaskActor        `json:"answered_by"`
+}
+type TaskQuestionActor struct {
+	Kind      string  `json:"kind"`
+	UserID    *string `json:"user_id"`
+	Name      *string `json:"name"`
+	Session   *string `json:"session"`
+	AttemptID *string `json:"attempt_id"`
+}
+type TaskTestResult struct {
+	Command  string `json:"command"`
+	Status   string `json:"status"`
+	ExitCode *int   `json:"exit_code"`
+	Summary  string `json:"summary"`
+}
+type TaskResult struct {
+	Branch       string            `json:"branch"`
+	Commit       string            `json:"commit"`
+	PRURL        *string           `json:"pr_url"`
+	Tests        TaskTestResult    `json:"tests"`
+	Summary      string            `json:"summary"`
+	Verification *TaskVerification `json:"verification"`
+}
+type TaskVerification struct {
+	Commit       string         `json:"commit"`
+	Base         string         `json:"base"`
+	IsDescendant bool           `json:"is_descendant"`
+	DiffFiles    []string       `json:"diff_files"`
+	Tests        TaskTestResult `json:"tests"`
+	VerifiedBy   string         `json:"verified_by"`
+	At           time.Time      `json:"at"`
+}
+type TaskRequirements struct {
+	Tool      *string  `json:"tool"`
+	Repos     []string `json:"repos"`
+	CanCommit *bool    `json:"can_commit"`
+}
+type WorkerTool struct {
+	Kind      string `json:"kind"`
+	Model     string `json:"model"`
+	CanCommit bool   `json:"can_commit"`
+	Sandbox   string `json:"sandbox"`
+}
+type CoordinationWorker struct {
+	WorkerID       string       `json:"worker_id"`
+	Machine        string       `json:"machine"`
+	Tools          []WorkerTool `json:"tools"`
+	Repos          []string     `json:"repos"`
+	SlotsFree      int          `json:"slots_free"`
+	HeartbeatAt    time.Time    `json:"heartbeat_at"`
+	LeaseExpiresAt time.Time    `json:"lease_expires_at"`
+}
+type Task struct {
+	ID             string           `json:"id"`
+	Repo           string           `json:"repo"`
+	Title          string           `json:"title"`
+	Brief          string           `json:"brief"`
+	State          string           `json:"state"`
+	After          []string         `json:"after"`
+	Base           string           `json:"base"`
+	Assignee       string           `json:"assignee"`
+	Machine        *string          `json:"machine"`
+	Review         string           `json:"review"`
+	Reviewer       *string          `json:"reviewer"`
+	RetryPolicy    TaskRetryPolicy  `json:"retry_policy"`
+	TestCommand    *string          `json:"test_command"`
+	Requires       TaskRequirements `json:"requires"`
+	Attempt        *TaskAttempt     `json:"attempt"`
+	Question       *TaskQuestion    `json:"question"`
+	Result         *TaskResult      `json:"result"`
+	BlockedReason  *string          `json:"blocked_reason"`
+	CreatedBy      TaskActor        `json:"created_by"`
+	CreatedAt      time.Time        `json:"created_at"`
+	UpdatedAt      time.Time        `json:"updated_at"`
+	ScopeKey       string           `json:"-"`
+	TeamID         *uuid.UUID       `json:"-"`
+	CurrentAttempt string           `json:"-"`
+}
+type TaskEvent struct {
+	ID        string    `json:"id"`
+	TaskID    string    `json:"task_id"`
+	AttemptID *string   `json:"attempt_id"`
+	Type      string    `json:"type"`
+	From      *string   `json:"from"`
+	To        *string   `json:"to"`
+	Actor     TaskActor `json:"actor"`
+	Note      string    `json:"note"`
+	At        time.Time `json:"at"`
+}
+type TaskBundleRange struct {
+	Base   string
+	Commit string
+}
+
+func newTaskID(prefix string) string { return prefix + strings.ReplaceAll(uuid.NewString(), "-", "") }
+func actorJSON(a TaskActor) []byte   { b, _ := json.Marshal(a); return b }
+func strPtr(s string) *string        { return &s }
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// TaskTransitionTable is the single lifecycle definition. Claim and recovery
+// use their own atomic methods; this table also drives transition tests.
+var TaskTransitionTable = map[string][]string{
+	"queued":            {"ready", "blocked", "cancelled"},
+	"ready":             {"claimed", "cancelled"},
+	"claimed":           {"running", "needs_attention", "failed"},
+	"running":           {"waiting_for_input", "review_required", "needs_attention", "failed"},
+	"waiting_for_input": {"running", "needs_attention"},
+	"review_required":   {"changes_requested", "approved"},
+	"changes_requested": {"running"},
+	"approved":          {"landing"},
+	"landing":           {"completed", "failed", "needs_attention"},
+	"blocked":           {"cancelled"},
+	"failed":            {"cancelled"},
+	"needs_attention":   {"running", "ready", "cancelled"},
+}
+
+func legalTaskTransition(from, to string) bool {
+	for _, next := range TaskTransitionTable[from] {
+		if next == to {
+			return true
+		}
+	}
+	return false
+}
+
+const taskColumns = `id,scope_key,team_id,repo,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at`
+
+func scanTask(row pgx.Row) (*Task, string, error) {
+	t := new(Task)
+	var deps, policy, requires, question, result, creator []byte
+	var attemptID *string
+	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return nil, "", err
+	}
+	if err = json.Unmarshal(deps, &t.After); err != nil {
+		return nil, "", err
+	}
+	if t.After == nil {
+		t.After = []string{}
+	}
+	if err = json.Unmarshal(policy, &t.RetryPolicy); err != nil {
+		return nil, "", err
+	}
+	if err = json.Unmarshal(requires, &t.Requires); err != nil {
+		return nil, "", err
+	}
+	if t.RetryPolicy.On == nil {
+		t.RetryPolicy.On = []string{}
+	}
+	if err = json.Unmarshal(creator, &t.CreatedBy); err != nil {
+		return nil, "", err
+	}
+	if len(question) > 0 && string(question) != "null" {
+		t.Question = new(TaskQuestion)
+		if err = json.Unmarshal(question, t.Question); err != nil {
+			return nil, "", err
+		}
+	}
+	if len(result) > 0 && string(result) != "null" {
+		t.Result = new(TaskResult)
+		if err = json.Unmarshal(result, t.Result); err != nil {
+			return nil, "", err
+		}
+	}
+	t.CurrentAttempt = deref(attemptID)
+	return t, t.CurrentAttempt, nil
+}
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+func (s *Store) appendTaskEvent(ctx context.Context, q interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, taskID, scope, kind string, attemptID *string, actor TaskActor, from, to *string, note string) error {
+	_, err := q.Exec(ctx, `INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,attempt_id,actor,from_state,to_state,note)
+		VALUES($1,$2,$3,COALESCE(($4::jsonb)->>'session',($4::jsonb)->>'user_id','system'),$5,$6,$4::jsonb,$7,$8,$9)`, newTaskID("evt_"), taskID, scope, actorJSON(actor), kind, attemptID, from, to, note)
+	return err
+}
+
+func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
+	if t.ID == "" {
+		t.ID = newTaskID("tsk_")
+	}
+	if t.Assignee == "" {
+		t.Assignee = "any:codex"
+	}
+	if t.Requires.Tool == nil && strings.HasPrefix(t.Assignee, "any:") {
+		tool := strings.TrimPrefix(t.Assignee, "any:")
+		t.Requires.Tool = &tool
+	}
+	if t.Review == "" {
+		t.Review = "human"
+	}
+	if t.RetryPolicy.MaxAttempts < 1 {
+		t.RetryPolicy.MaxAttempts = 1
+	}
+	if t.RetryPolicy.On == nil {
+		t.RetryPolicy.On = []string{}
+	}
+	if t.After == nil {
+		t.After = []string{}
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-scope:'||$1,0))`, t.ScopeKey); err != nil {
+		return nil, err
+	}
+	if path, cycleErr := dependencyCycleTx(ctx, tx, t.ScopeKey, t.ID, t.After); cycleErr != nil {
+		return nil, cycleErr
+	} else if len(path) > 0 {
+		return nil, &TaskDependencyCycleError{Path: path}
+	}
+	state := "ready"
+	for _, dep := range t.After {
+		if strings.HasPrefix(dep, "pr:") {
+			ref := strings.TrimPrefix(dep, "pr:")
+			i := strings.LastIndex(ref, "#")
+			n, e := strconv.Atoi(ref[i+1:])
+			if i <= 0 || i == len(ref)-1 || e != nil || n < 1 {
+				return nil, fmt.Errorf("%w: %q", ErrTaskDependency, dep)
+			}
+			state = "queued"
+			continue
+		}
+		var depState string
+		var raw []byte
+		if err = tx.QueryRow(ctx, `SELECT state,result FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, t.ScopeKey, dep).Scan(&depState, &raw); errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTaskNotFound
+		} else if err != nil {
+			return nil, err
+		}
+		if depState == "failed" || depState == "cancelled" || depState == "blocked" {
+			state = "blocked"
+			t.BlockedReason = strPtr("dependency " + dep + " is " + depState)
+			continue
+		}
+		if depState != "completed" {
+			state = "queued"
+			continue
+		}
+		var result TaskResult
+		if json.Unmarshal(raw, &result) != nil || result.Commit == "" {
+			return nil, errors.New("completed dependency has no commit")
+		}
+		t.Base = result.Commit
+	}
+	deps, _ := json.Marshal(t.After)
+	policy, _ := json.Marshal(t.RetryPolicy)
+	requires, _ := json.Marshal(t.Requires)
+	question, _ := json.Marshal(t.Question)
+	result, _ := json.Marshal(t.Result)
+	creator := actorJSON(t.CreatedBy)
+	ownerID := t.ScopeKey
+	_, err = tx.Exec(ctx, `INSERT INTO coordination_tasks(id,scope_key,team_id,owner_id,repo,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`, t.ID, t.ScopeKey, t.TeamID, ownerID, t.Repo, t.Title, t.Brief, state, deps, t.Base, t.Assignee, t.Machine, t.Review, t.Reviewer, policy, requires, t.TestCommand, question, result, t.BlockedReason, creator)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.appendTaskEvent(ctx, tx, t.ID, t.ScopeKey, "created", nil, t.CreatedBy, nil, strPtr(state), ""); err != nil {
+		return nil, err
+	}
+	if t.Assignee != "" {
+		if err = s.appendTaskEvent(ctx, tx, t.ID, t.ScopeKey, "assigned", nil, t.CreatedBy, nil, nil, t.Assignee); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, t.ScopeKey, t.ID)
+}
+
+type TaskDependencyCycleError struct{ Path []string }
+
+func (e *TaskDependencyCycleError) Error() string { return ErrTaskDependencyCycle.Error() }
+func (e *TaskDependencyCycleError) Unwrap() error { return ErrTaskDependencyCycle }
+
+func dependencyCycleTx(ctx context.Context, tx pgx.Tx, scope, candidate string, after []string) ([]string, error) {
+	graph := map[string][]string{}
+	rows, err := tx.Query(ctx, `SELECT id,after_tasks FROM coordination_tasks WHERE scope_key=$1`, scope)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err = rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var deps []string
+		_ = json.Unmarshal(raw, &deps)
+		graph[id] = deps
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	graph[candidate] = after
+	var find func(string, map[string]bool) ([]string, bool)
+	find = func(id string, seen map[string]bool) ([]string, bool) {
+		if id == candidate && seen[id] {
+			return []string{id}, true
+		}
+		if seen[id] {
+			return nil, false
+		}
+		seen[id] = true
+		for _, dep := range graph[id] {
+			if strings.HasPrefix(dep, "pr:") {
+				continue
+			}
+			if path, ok := find(dep, seen); ok {
+				return append([]string{id}, path...), true
+			}
+		}
+		delete(seen, id)
+		return nil, false
+	}
+	for _, dep := range after {
+		if strings.HasPrefix(dep, "pr:") {
+			continue
+		}
+		if path, ok := find(dep, map[string]bool{candidate: true}); ok {
+			return append([]string{candidate}, path...), nil
+		}
+	}
+	return nil, nil
+}
+
+type TaskGraphNode struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+}
+type TaskGraphEdge struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (s *Store) TaskGraph(ctx context.Context, scope, repo string) ([]TaskGraphNode, []TaskGraphEdge, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id,state,after_tasks FROM coordination_tasks WHERE scope_key=$1 AND ($2='' OR repo=$2) ORDER BY id`, scope, repo)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	nodes := []TaskGraphNode{}
+	edges := []TaskGraphEdge{}
+	for rows.Next() {
+		var n TaskGraphNode
+		var raw []byte
+		if err = rows.Scan(&n.ID, &n.State, &raw); err != nil {
+			return nil, nil, err
+		}
+		nodes = append(nodes, n)
+		var deps []string
+		_ = json.Unmarshal(raw, &deps)
+		for _, d := range deps {
+			if !strings.HasPrefix(d, "pr:") {
+				edges = append(edges, TaskGraphEdge{From: d, To: n.ID})
+			}
+		}
+	}
+	return nodes, edges, rows.Err()
+}
+
+func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, after []string, requires TaskRequirements, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-scope:'||$1,0))`, scope); err != nil {
+		return nil, err
+	}
+	t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.State != "queued" && t.State != "ready" {
+		return nil, ErrTaskTransition
+	}
+	if requires.Tool == nil && strings.HasPrefix(t.Assignee, "any:") {
+		tool := strings.TrimPrefix(t.Assignee, "any:")
+		requires.Tool = &tool
+	}
+	if path, e := dependencyCycleTx(ctx, tx, scope, id, after); e != nil {
+		return nil, e
+	} else if len(path) > 0 {
+		return nil, &TaskDependencyCycleError{Path: path}
+	}
+	state := "ready"
+	var blocked *string
+	var base string
+	for _, dep := range after {
+		if strings.HasPrefix(dep, "pr:") {
+			state = "queued"
+			continue
+		}
+		var ds string
+		var raw []byte
+		e := tx.QueryRow(ctx, `SELECT state,result FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, scope, dep).Scan(&ds, &raw)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil, ErrTaskNotFound
+		}
+		if e != nil {
+			return nil, e
+		}
+		if ds == "failed" || ds == "cancelled" || ds == "blocked" {
+			state = "blocked"
+			blocked = strPtr("dependency " + dep + " is " + ds)
+		} else if ds != "completed" && state != "blocked" {
+			state = "queued"
+		} else if ds == "completed" {
+			var res TaskResult
+			_ = json.Unmarshal(raw, &res)
+			base = res.Commit
+		}
+	}
+	deps, _ := json.Marshal(after)
+	req, _ := json.Marshal(requires)
+	from := t.State
+	_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET after_tasks=$3,requires=$4,state=$5,base=CASE WHEN $5='ready' AND $6<>'' THEN $6 ELSE base END,blocked_reason=$7,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, deps, req, state, base, blocked)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "state_changed", nil, actor, &from, &state, "dependencies or capability requirements updated"); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func (s *Store) RegisterWorker(ctx context.Context, scope string, w CoordinationWorker) error {
+	if w.WorkerID == "" || w.Machine == "" || w.SlotsFree < 0 {
+		return errors.New("invalid worker")
+	}
+	if w.Tools == nil {
+		w.Tools = []WorkerTool{}
+	}
+	if w.Repos == nil {
+		w.Repos = []string{}
+	}
+	tools, _ := json.Marshal(w.Tools)
+	repos, _ := json.Marshal(w.Repos)
+	w.HeartbeatAt = time.Now().UTC()
+	w.LeaseExpiresAt = w.HeartbeatAt.Add(90 * time.Second)
+	_, err := s.Pool.Exec(ctx, `INSERT INTO coordination_workers(scope_key,worker_id,machine,tools,repos,slots_free,heartbeat_at,lease_expires_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(scope_key,worker_id) DO UPDATE SET machine=EXCLUDED.machine,tools=EXCLUDED.tools,repos=EXCLUDED.repos,slots_free=EXCLUDED.slots_free,heartbeat_at=EXCLUDED.heartbeat_at,lease_expires_at=EXCLUDED.lease_expires_at`, scope, w.WorkerID, w.Machine, tools, repos, w.SlotsFree, w.HeartbeatAt, w.LeaseExpiresAt)
+	return err
+}
+func (s *Store) ListWorkers(ctx context.Context, scope string) ([]CoordinationWorker, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT worker_id,machine,tools,repos,slots_free,heartbeat_at,lease_expires_at FROM coordination_workers WHERE scope_key=$1 AND lease_expires_at>NOW() ORDER BY worker_id`, scope)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CoordinationWorker{}
+	for rows.Next() {
+		var w CoordinationWorker
+		var tools, repos []byte
+		if err = rows.Scan(&w.WorkerID, &w.Machine, &tools, &repos, &w.SlotsFree, &w.HeartbeatAt, &w.LeaseExpiresAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(tools, &w.Tools)
+		_ = json.Unmarshal(repos, &w.Repos)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) loadTaskAttempt(ctx context.Context, t *Task, attemptID string) error {
+	if attemptID == "" {
+		t.Attempt = nil
+		return nil
+	}
+	a := new(TaskAttempt)
+	var kind string
+	err := s.Pool.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at FROM coordination_task_attempts WHERE id=$1`, attemptID).Scan(&a.AttemptID, &a.Worker.Machine, &a.Worker.Session, &kind, &a.ClaimedAt, &a.HeartbeatAt, &a.LeaseExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	a.Worker.Kind = kind
+	t.Attempt = a
+	return nil
+}
+func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
+	if err := s.expireTaskLease(ctx, scope, id); err != nil {
+		return nil, err
+	}
+	t, attemptID, err := scanTask(s.Pool.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = s.loadTaskAttempt(ctx, t, attemptID); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, machine string) ([]Task, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM coordination_tasks WHERE scope_key=$1`, scope)
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err = s.expireTaskLease(ctx, scope, id); err != nil {
+			return nil, err
+		}
+	}
+	rows, err = s.Pool.Query(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND ($2='' OR repo=$2) AND ($3='' OR state=$3) AND ($4='' OR assignee=$4) AND ($5='' OR machine=$5) ORDER BY created_at,id`, scope, repo, state, assignee, machine)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Task{}
+	for rows.Next() {
+		t, a, e := scanTask(rows)
+		if e != nil {
+			return nil, e
+		}
+		if e = s.loadTaskAttempt(ctx, t, a); e != nil {
+			return nil, e
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ClaimTask(ctx context.Context, scope, id, machine, session, kind, key string) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	var old TaskAttempt
+	var oldKind string
+	err = tx.QueryRow(ctx, `SELECT id,machine,session,kind,created_at,heartbeat_at,lease_expires_at FROM coordination_task_attempts WHERE task_id=$1 AND idempotency_key=$2`, id, key).Scan(&old.AttemptID, &old.Worker.Machine, &old.Worker.Session, &oldKind, &old.ClaimedAt, &old.HeartbeatAt, &old.LeaseExpiresAt)
+	if err == nil {
+		if old.Worker.Machine != machine || old.Worker.Session != session || oldKind != kind {
+			return nil, ErrTaskClaimConflict
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return s.GetTask(ctx, scope, id)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.State != "ready" || (t.Machine != nil && *t.Machine != machine) {
+		return nil, ErrTaskClaimConflict
+	}
+	if !taskAssigneeEligible(t.Assignee, session) {
+		return nil, ErrTaskClaimConflict
+	}
+	var workerID string
+	err = tx.QueryRow(ctx, `SELECT worker_id FROM coordination_workers WHERE scope_key=$1 AND machine=$2 AND slots_free>0 AND lease_expires_at>NOW() AND ($3::text IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->>'kind'=$3)) AND (COALESCE(cardinality($4::text[]),0)=0 OR repos @> to_jsonb($4::text[])) AND ($5::boolean IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(tools) AS x(tool) WHERE tool->'can_commit'=to_jsonb($5::boolean))) ORDER BY worker_id LIMIT 1 FOR UPDATE`, scope, machine, t.Requires.Tool, t.Requires.Repos, t.Requires.CanCommit).Scan(&workerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotCapable
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE coordination_workers SET slots_free=slots_free-1 WHERE scope_key=$1 AND worker_id=$2`, scope, workerID); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	attemptID := newTaskID("att_")
+	expires := now.Add(TaskAttemptLease)
+	_, err = tx.Exec(ctx, `INSERT INTO coordination_task_attempts(id,task_id,idempotency_key,machine,session,kind,worker_id,status,lease_expires_at,heartbeat_at) VALUES($1,$2,$3,$4,$5,$6,$7,'current',$8,$9)`, attemptID, id, key, machine, session, kind, workerID, expires, now)
+	if err != nil {
+		return nil, err
+	}
+	from, to := "ready", "claimed"
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,assignee=$4,current_attempt_id=$5,updated_at=$6 WHERE id=$1 AND scope_key=$2`, id, scope, to, session, attemptID, now); err != nil {
+		return nil, err
+	}
+	a := TaskActor{Kind: "agent", Session: strPtr(session)}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "claimed", &attemptID, a, &from, &to, ""); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+func taskAssigneeEligible(assignee, session string) bool {
+	if !strings.HasPrefix(assignee, "any:") {
+		return assignee == session
+	}
+	tool, _, ok := strings.Cut(session, ":")
+	return ok && tool == strings.TrimPrefix(assignee, "any:")
+}
+
+func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id WHERE t.scope_key=$1 AND t.id=$2 AND a.id=$3 AND a.status='current' AND a.lease_expires_at>NOW())`, scope, id, attemptID).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrTaskFenced
+	}
+	return nil
+}
+
+func (s *Store) RecordVerificationFailure(ctx context.Context, scope, id, attemptID, reason, note string, result *TaskResult) (*Task, error) {
+	if result == nil || result.Verification == nil || result.Verification.Tests.Status == "passed" || !validTaskVerifier(result.Verification.VerifiedBy) {
+		return nil, ErrTaskTransition
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current != attemptID || t.State != "running" {
+		return nil, ErrTaskFenced
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND status='current' AND lease_expires_at>NOW())`, attemptID).Scan(&active); err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, ErrTaskFenced
+	}
+	var attempts int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM coordination_task_attempts WHERE task_id=$1`, id).Scan(&attempts); err != nil {
+		return nil, err
+	}
+	newState := t.State
+	if attempts >= t.RetryPolicy.MaxAttempts {
+		newState = "needs_attention"
+	}
+	raw, _ := json.Marshal(result)
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET result=$3,state=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, raw, newState); err != nil {
+		return nil, err
+	}
+	from := t.State
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "verification_failed", &attemptID, TaskActor{Kind: "system"}, &from, &newState, strings.TrimSpace(reason+" "+note+" "+result.Verification.Tests.Summary)); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func validTaskVerifier(v string) bool {
+	return strings.HasPrefix(v, "memrod@") || strings.HasPrefix(v, "workspace-host@")
+}
+
+// BeginTaskLanding atomically checks approval and the current worker attempt,
+// moves the task to landing, and stores only a hash of its one-use export token.
+func (s *Store) BeginTaskLanding(ctx context.Context, scope, id, attemptID, session, token string) (time.Time, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return time.Time{}, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if current != attemptID {
+		return time.Time{}, ErrTaskStaleAttempt
+	}
+	if t.State != "approved" && t.State != "landing" {
+		return time.Time{}, ErrTaskExportForbidden
+	}
+	if t.Result == nil || t.Result.Verification == nil || t.Result.Verification.Base == "" || t.Result.Verification.Commit == "" {
+		return time.Time{}, ErrTaskExportForbidden
+	}
+	var attemptSession string
+	if err = tx.QueryRow(ctx, `SELECT session FROM coordination_task_attempts WHERE id=$1 AND task_id=$2`, attemptID, id).Scan(&attemptSession); err != nil {
+		return time.Time{}, ErrTaskStaleAttempt
+	}
+	if attemptSession != session {
+		return time.Time{}, ErrTaskExportForbidden
+	}
+	from := t.State
+	if t.State == "approved" {
+		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='landing',updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope); err != nil {
+			return time.Time{}, err
+		}
+		if err = s.appendTaskEvent(ctx, tx, id, scope, "land_started", &attemptID, TaskActor{Kind: "agent", Session: strPtr(session)}, &from, strPtr("landing"), "hosted task export requested"); err != nil {
+			return time.Time{}, err
+		}
+	}
+	hash := sha256.Sum256([]byte(token))
+	hashText := hex.EncodeToString(hash[:])
+	expires := time.Now().UTC().Add(10 * time.Minute)
+	if _, err = tx.Exec(ctx, `INSERT INTO coordination_task_export_tokens(token_hash,task_id,attempt_id,expires_at) VALUES($1,$2,$3,$4)`, hashText, id, attemptID, expires); err != nil {
+		return time.Time{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return time.Time{}, err
+	}
+	return expires, nil
+}
+
+func (s *Store) ConsumeTaskExportToken(ctx context.Context, id, attemptID, token string) (string, TaskBundleRange, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-export:'||$1,0))`, id); err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", TaskBundleRange{}, ErrTaskNotFound
+	}
+	if err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	provided := sha256.Sum256([]byte(token))
+	providedText := hex.EncodeToString(provided[:])
+	rows, err := tx.Query(ctx, `SELECT token_hash,attempt_id,expires_at,used_at FROM coordination_task_export_tokens WHERE task_id=$1`, id)
+	if err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	matchedAttempt := ""
+	matched := false
+	usable := false
+	for rows.Next() {
+		var stored, storedAttempt string
+		var expires time.Time
+		var used *time.Time
+		if err = rows.Scan(&stored, &storedAttempt, &expires, &used); err != nil {
+			rows.Close()
+			return "", TaskBundleRange{}, err
+		}
+		same := subtle.ConstantTimeCompare([]byte(stored), []byte(providedText))
+		if same == 1 {
+			matched = true
+			matchedAttempt = storedAttempt
+			usable = used == nil && time.Now().UTC().Before(expires)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	if !matched || !usable {
+		return "", TaskBundleRange{}, ErrTaskExportToken
+	}
+	if current != attemptID || matchedAttempt != attemptID {
+		return "", TaskBundleRange{}, ErrTaskStaleAttempt
+	}
+	if t.State != "approved" && t.State != "landing" {
+		return "", TaskBundleRange{}, ErrTaskExportForbidden
+	}
+	if t.Result == nil || t.Result.Verification == nil {
+		return "", TaskBundleRange{}, ErrTaskExportForbidden
+	}
+	tag, err := tx.Exec(ctx, `UPDATE coordination_task_export_tokens SET used_at=NOW() WHERE token_hash=$1 AND task_id=$2 AND attempt_id=$3 AND used_at IS NULL AND expires_at>NOW()`, providedText, id, attemptID)
+	if err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	if tag.RowsAffected() != 1 {
+		return "", TaskBundleRange{}, ErrTaskExportToken
+	}
+	value := TaskBundleRange{Base: t.Result.Verification.Base, Commit: t.Result.Verification.Commit}
+	if err = tx.Commit(ctx); err != nil {
+		return "", TaskBundleRange{}, err
+	}
+	return t.ScopeKey, value, nil
+}
+
+func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID, session string) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.CurrentAttemptID() != attemptID {
+		return nil, ErrTaskFenced
+	}
+	now := time.Now().UTC()
+	expires := now.Add(TaskAttemptLease)
+	tag, err := tx.Exec(ctx, `UPDATE coordination_task_attempts SET heartbeat_at=$3,lease_expires_at=$4 WHERE id=$1 AND session=$2 AND status='current' AND lease_expires_at>NOW()`, attemptID, session, now, expires)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrTaskFenced
+	}
+	a := TaskActor{Kind: "agent", Session: strPtr(session)}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "state_changed", &attemptID, a, nil, nil, "heartbeat"); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+func (t *Task) CurrentAttemptID() string { return t.CurrentAttempt }
+
+func (s *Store) TransitionTask(ctx context.Context, scope, id, who, to, note string, result *TaskResult, attemptID string, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if to == "completed" || to == "failed" {
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-scope:'||$1,0))`, scope); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if attemptID != "" {
+		if current != attemptID {
+			return nil, ErrTaskFenced
+		}
+		var active bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND ((status='current' AND lease_expires_at>NOW()) OR ($3='landing' AND status='completed')))`, attemptID, id, t.State).Scan(&active); err != nil {
+			return nil, err
+		}
+		if !active {
+			return nil, ErrTaskFenced
+		}
+	}
+	if !legalTaskTransition(t.State, to) {
+		return nil, fmt.Errorf("%w: %s -> %s", ErrTaskTransition, t.State, to)
+	}
+	if to == "completed" && (result == nil || result.Commit == "") {
+		return nil, fmt.Errorf("%w: completed requires result.commit", ErrTaskTransition)
+	}
+	if to == "review_required" && (result == nil || result.Verification == nil || result.Verification.Commit != result.Commit || result.Verification.Base == "" || !result.Verification.IsDescendant || len(result.Verification.DiffFiles) == 0 || result.Verification.Tests.Status != "passed" || result.Verification.Tests.ExitCode == nil || *result.Verification.Tests.ExitCode != 0 || !validTaskVerifier(result.Verification.VerifiedBy)) {
+		return nil, fmt.Errorf("%w: dispatcher verification is required before review", ErrTaskTransition)
+	}
+	if to == "review_required" && t.TestCommand != nil && result.Verification.Tests.Command != *t.TestCommand {
+		return nil, fmt.Errorf("%w: dispatcher must run the task test_command", ErrTaskTransition)
+	}
+	if result == nil {
+		result = t.Result
+	} else if result.Verification == nil && t.Result != nil {
+		result.Verification = t.Result.Verification
+	}
+	raw, _ := json.Marshal(result)
+	from := t.State
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,result=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
+		return nil, err
+	}
+	eventType := "state_changed"
+	if to == "failed" && t.State == "landing" {
+		eventType = "land_failed"
+	}
+	if to == "review_required" {
+		eventType = "completed"
+	}
+	if to == "landing" {
+		eventType = "land_started"
+	}
+	if to == "completed" {
+		eventType = "completed"
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, eventType, nullable(attemptID), actor, &from, &to, note); err != nil {
+		return nil, err
+	}
+	if to == "review_required" {
+		if err = s.appendTaskEvent(ctx, tx, id, scope, "tests_passed", nullable(attemptID), TaskActor{Kind: "system"}, nil, nil, result.Verification.Tests.Summary); err != nil {
+			return nil, err
+		}
+	}
+	if to == "completed" {
+		verifiedTests := result.Tests
+		if result.Verification != nil {
+			verifiedTests = result.Verification.Tests
+		}
+		if verifiedTests.Status == "passed" {
+			if err = s.appendTaskEvent(ctx, tx, id, scope, "tests_passed", nullable(attemptID), TaskActor{Kind: "system"}, nil, nil, verifiedTests.Summary); err != nil {
+				return nil, err
+			}
+		}
+		if verifiedTests.Status == "failed" {
+			if err = s.appendTaskEvent(ctx, tx, id, scope, "tests_failed", nullable(attemptID), TaskActor{Kind: "system"}, nil, nil, verifiedTests.Summary); err != nil {
+				return nil, err
+			}
+		}
+		if err = s.appendTaskEvent(ctx, tx, id, scope, "main_updated", nullable(attemptID), actor, nil, nil, result.Commit); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx, `WITH ready AS (
+			UPDATE coordination_tasks SET state='ready',base=$2,updated_at=NOW()
+			WHERE scope_key=$1 AND state='queued' AND after_tasks @> to_jsonb(ARRAY[$3]::text[])
+			AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(after_tasks) AS deps(dep)
+				LEFT JOIN coordination_tasks p ON p.id=deps.dep AND p.scope_key=coordination_tasks.scope_key
+				WHERE deps.dep LIKE 'pr:%' OR p.id IS NULL OR p.state<>'completed')
+			RETURNING id,scope_key)
+			INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,actor,from_state,to_state,note)
+			SELECT 'evt_'||replace(gen_random_uuid()::text,'-',''),id,scope_key,'system','state_changed','{"kind":"system"}'::jsonb,'queued','ready','dependencies completed; base set from final dependency' FROM ready`, scope, result.Commit, id); err != nil {
+			return nil, err
+		}
+	}
+	if to == "review_required" {
+		if t.Review == "none" {
+			if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='approved',updated_at=NOW() WHERE id=$1`, id); err != nil {
+				return nil, err
+			}
+			r := "review_required"
+			a := "approved"
+			if err = s.appendTaskEvent(ctx, tx, id, scope, "review_decision", nil, TaskActor{Kind: "system"}, &r, &a, "review=none; approved automatically"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if to == "review_required" || to == "approved" || to == "failed" {
+		if current != "" {
+			if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='completed' WHERE id=$1 AND status='current'`, current); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if to == "changes_requested" && current != "" {
+		now := time.Now().UTC()
+		if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=$2,lease_expires_at=$3 WHERE id=$1`, current, now, now.Add(TaskAttemptLease)); err != nil {
+			return nil, err
+		}
+	}
+	if to == "failed" {
+		if err = s.blockDependentsTx(ctx, tx, scope, id, "dependency failed"); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind, session string) (*Task, error) {
+	if kind != "question" && kind != "approval" {
+		return nil, ErrTaskTransition
+	}
+	t, err := s.GetTask(ctx, scope, id)
+	if err != nil {
+		return nil, err
+	}
+	if t.CurrentAttemptID() != attemptID {
+		return nil, ErrTaskFenced
+	}
+	q := TaskQuestion{Text: text, Kind: kind, AskedAt: time.Now().UTC(), AskedBy: TaskQuestionActor{Kind: "agent", Session: strPtr(session), AttemptID: strPtr(attemptID)}, Answer: nil}
+	raw, _ := json.Marshal(q)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, _, err = scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if err != nil {
+		return nil, err
+	}
+	if t.State != "running" {
+		return nil, ErrTaskTransition
+	}
+	var current bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts WHERE id=$1 AND task_id=$2 AND status='current' AND lease_expires_at>NOW())`, attemptID, id).Scan(&current); err != nil {
+		return nil, err
+	} else if !current {
+		return nil, ErrTaskFenced
+	}
+	from, to := t.State, "waiting_for_input"
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,question=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
+		return nil, err
+	}
+	a := TaskActor{Kind: "agent", Session: strPtr(session)}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "question_asked", &attemptID, a, &from, &to, text); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, answer string, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if attemptID != "" && current != attemptID {
+		return nil, ErrTaskStaleAttempt
+	}
+	if t.State != "waiting_for_input" || t.Question == nil {
+		return nil, ErrTaskTransition
+	}
+	t.Question.Answer = strPtr(answer)
+	now := time.Now().UTC()
+	t.Question.AnsweredAt = &now
+	t.Question.AnsweredBy = &actor
+	raw, _ := json.Marshal(t.Question)
+	from, to := t.State, "running"
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,question=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
+		return nil, err
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "answered", nullable(current), actor, &from, &to, answer); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, note string, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if action == "cancel" {
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-scope:'||$1,0))`, scope); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if current != attemptID {
+		return nil, ErrTaskStaleAttempt
+	}
+	old := t.State
+	switch action {
+	case "retry":
+		if old != "needs_attention" {
+			return nil, ErrTaskTransition
+		}
+		var count int
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM coordination_task_attempts WHERE task_id=$1`, id).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count >= t.RetryPolicy.MaxAttempts {
+			return nil, ErrTaskRetryLimit
+		}
+		if current != "" {
+			var kind string
+			if err = tx.QueryRow(ctx, `SELECT kind FROM coordination_task_attempts WHERE id=$1`, current).Scan(&kind); err != nil {
+				return nil, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='superseded' WHERE id=$1`, current); err != nil {
+				return nil, err
+			}
+			assignee := "any:" + kind
+			if t.Requires.Tool != nil {
+				assignee = "any:" + *t.Requires.Tool
+			} else if kind == "hosted_workspace" || kind == "agent" {
+				assignee = "any:codex"
+			}
+			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='ready',assignee=$2,current_attempt_id=NULL,updated_at=NOW() WHERE id=$1`, id, assignee)
+		} else {
+			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='ready',current_attempt_id=NULL,updated_at=NOW() WHERE id=$1`, id)
+		}
+	case "resume":
+		if old != "needs_attention" || current == "" {
+			return nil, ErrTaskTransition
+		}
+		now := time.Now().UTC()
+		_, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='current',heartbeat_at=$2,lease_expires_at=$3 WHERE id=$1`, current, now, now.Add(TaskAttemptLease))
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='running',updated_at=NOW() WHERE id=$1`, id)
+		}
+	case "cancel":
+		if old != "needs_attention" && old != "blocked" && old != "failed" && old != "ready" && old != "queued" {
+			return nil, ErrTaskTransition
+		}
+		if current != "" {
+			if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='cancelled' WHERE id=$1`, current); err != nil {
+				return nil, err
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state='cancelled',updated_at=NOW() WHERE id=$1`, id)
+		if err == nil {
+			err = s.blockDependentsTx(ctx, tx, scope, id, "dependency cancelled")
+		}
+	default:
+		return nil, ErrTaskTransition
+	}
+	if err != nil {
+		return nil, err
+	}
+	to := map[string]string{"retry": "ready", "resume": "running", "cancel": "cancelled"}[action]
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "recovered", nullable(current), actor, &old, &to, note); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+func (s *Store) expireTaskLease(ctx context.Context, scope, id string) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return err
+	}
+	var state, attemptID, session string
+	var expires time.Time
+	err = tx.QueryRow(ctx, `SELECT t.state,a.id,a.session,a.lease_expires_at FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id WHERE t.scope_key=$1 AND t.id=$2 AND a.status='current'`, scope, id).Scan(&state, &attemptID, &session, &expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if time.Now().Before(expires) {
+		return tx.Commit(ctx)
+	}
+	from, to := state, "needs_attention"
+	if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='expired' WHERE id=$1`, attemptID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$2,updated_at=NOW() WHERE id=$1`, id, to); err != nil {
+		return err
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "heartbeat_gap", &attemptID, TaskActor{Kind: "system"}, &from, &to, "lease expired at "+expires.UTC().Format(time.RFC3339)+"; worker may still be running"); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) blockDependentsTx(ctx context.Context, tx pgx.Tx, scope, id, reason string) error {
+	rows, err := tx.Query(ctx, `WITH RECURSIVE blocked(id) AS (SELECT t.id FROM coordination_tasks t WHERE t.scope_key=$1 AND t.state='queued' AND t.after_tasks @> to_jsonb(ARRAY[$2]::text[]) UNION SELECT d.id FROM coordination_tasks d JOIN blocked b ON d.after_tasks @> to_jsonb(ARRAY[b.id]::text[]) WHERE d.scope_key=$1 AND d.state='queued') SELECT id FROM blocked`, scope, id)
+	if err != nil {
+		return err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var v string
+		if err = rows.Scan(&v); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, v)
+	}
+	rows.Close()
+	for _, dep := range ids {
+		from, to := "queued", "blocked"
+		if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$2,blocked_reason=$3,updated_at=NOW() WHERE id=$1`, dep, to, reason); err != nil {
+			return err
+		}
+		if err = s.appendTaskEvent(ctx, tx, dep, scope, "state_changed", nil, TaskActor{Kind: "system"}, &from, &to, reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) TaskEvents(ctx context.Context, scope, id string) ([]TaskEvent, error) {
+	if _, err := s.GetTask(ctx, scope, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,task_id,attempt_id,event_type,from_state,to_state,actor,note,occurred_at FROM coordination_task_events WHERE scope_key=$1 AND task_id=$2
+		UNION ALL SELECT 'evt_hook_'||e.id::text,e.task_id,e.attempt_id,CASE e.outcome WHEN 'warn' THEN 'conflict_warning' ELSE 'plan_registered' END,NULL,NULL,jsonb_build_object('kind','agent','session',e.session,'user_id',NULL,'name',NULL),e.detail,e.created_at FROM coordination_events e WHERE e.scope_key=$1 AND e.task_id=$2
+		ORDER BY 9,id`, scope, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskEvent{}
+	for rows.Next() {
+		var ev TaskEvent
+		var raw []byte
+		if err = rows.Scan(&ev.ID, &ev.TaskID, &ev.AttemptID, &ev.Type, &ev.From, &ev.To, &raw, &ev.Note, &ev.At); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(raw, &ev.Actor); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}

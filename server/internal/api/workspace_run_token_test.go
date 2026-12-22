@@ -19,12 +19,12 @@ func signedWorkspaceRunToken(t *testing.T, now time.Time) (string, ed25519.Publi
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskID := uuid.New()
+	taskID := "tsk_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	claims := workspaceRunClaims{
 		Issuer: "memro-cloud", Audience: "memro-api", UserID: uuid.NewString(), TenantID: uuid.NewString(),
-		WorkspaceID: uuid.NewString(), TaskID: taskID.String(), RepoID: strings.Repeat("a", 64), RepoName: "memro",
-		SessionID: "memro-hosted:" + taskID.String(), IssuedAt: now.Unix(), ExpiresAt: now.Add(15 * time.Minute).Unix(),
-		Scopes: []string{"rules:read", "memory:search", "coordination:task", "memory:save-rules"},
+		WorkspaceID: uuid.NewString(), TaskID: taskID, RepoID: strings.Repeat("a", 64), RepoName: "memro",
+		SessionID: "memro-hosted:" + taskID, IssuedAt: now.Unix(), ExpiresAt: now.Add(15 * time.Minute).Unix(),
+		Scopes: []string{"rules:read", "memory:search", "coordination:workspace-dispatch", "memory:save-rules"},
 	}
 	header, _ := json.Marshal(map[string]string{"alg": "EdDSA", "typ": "JWT"})
 	payload, _ := json.Marshal(claims)
@@ -95,6 +95,17 @@ func TestWorkspaceRunTokenRouteAndResourceScope(t *testing.T) {
 		{httpMethod("POST"), "/coordination/claim", `{"resource":"memro/README.md","session_id":"other","repo_id":"` + claims.RepoID + `"}`, false},
 		{httpMethod("POST"), "/coordination/sync", `{"leases":[{"resource":"memro/README.md","session":"` + claims.SessionID + `","repo_id":"` + claims.RepoID + `"}]}`, true},
 		{httpMethod("POST"), "/coordination/sync", `{"leases":[{"resource":"other/README.md","session":"` + claims.SessionID + `","repo_id":"` + claims.RepoID + `"}]}`, false},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/claim", `{"machine":"workspace:` + claims.WorkspaceID + `","session":"` + claims.SessionID + `","idempotency_key":"k1"}`, true},
+		{httpMethod("POST"), "/coordination/workers", `{"worker_id":"wkr_cloud","machine":"workspace:` + claims.WorkspaceID + `"}`, true},
+		{httpMethod("POST"), "/coordination/workers", `{"worker_id":"wkr_cloud","machine":"subal-mbp"}`, false},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/attempts/att_1/heartbeat", "{}", true},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/question", `{"attempt_id":"att_1","text":"question","kind":"question"}`, true},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/transition", `{"to":"review_required","attempt_id":"att_1"}`, true},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/land", `{"attempt_id":"att_1"}`, true},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/answer", `{"answer":"yes"}`, false},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/review", `{"decision":"approve"}`, false},
+		{httpMethod("POST"), "/coordination/tasks/" + claims.TaskID + "/recover", `{"action":"resume","attempt_id":"att_1"}`, false},
+		{httpMethod("GET"), "/coordination/tasks/" + claims.TaskID + "/attempts/att_1/bundle", "", false},
 		{httpMethod("POST"), "/memory", `{"content":"Rule for memro: always use gofmt"}`, true},
 		{httpMethod("POST"), "/memory", `{"content":"unrelated account memory"}`, false},
 	} {

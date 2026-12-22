@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/memrohq/memro/server/internal/store"
@@ -42,10 +43,23 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		e.Session = coordinationSession(r, agent, e.Session)
+		if e.TaskID != nil && !strings.HasPrefix(*e.TaskID, "tsk_") {
+			httpError(w, http.StatusBadRequest, "invalid task_id")
+			return
+		}
+		if (e.TaskID == nil) != (e.AttemptID == nil) {
+			httpError(w, http.StatusBadRequest, "task_id and attempt_id must be sent together")
+			return
+		}
+		if e.AttemptID != nil && !strings.HasPrefix(*e.AttemptID, "att_") {
+			httpError(w, http.StatusBadRequest, "invalid attempt_id")
+			return
+		}
 		for _, f := range []*string{&e.Session, &e.Tool, &e.Resource, &e.Holder, &e.Detail} {
 			if len(*f) > 500 {
 				*f = (*f)[:500]
 			}
+			*f = safeTaskText(*f)
 		}
 	}
 	scopeKey := coordinationScope(agent)

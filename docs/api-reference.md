@@ -625,6 +625,249 @@ Declare a soft, non-blocking intention for a resource without acquiring a lease.
 ```
 → `{"logged": true}`
 
+### 🔒 `POST /coordination/tasks`
+
+Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `after` holds task IDs or `pr:<repo>#<n>` references. Tasks with unfinished dependencies start `queued`; failed/cancelled dependencies block them.
+
+```json
+{
+  "repo": "memro",
+  "title": "Add task dispatch",
+  "brief": "Implement the server task lifecycle",
+  "after": [],
+  "base": "main",
+  "machine": "buildbox-1",
+  "assignee": "any:codex",
+  "review": "human",
+  "reviewer": null,
+  "retry_policy": {"max_attempts": 1, "on": []},
+  "test_command": null,
+  "requires": {"tool":"codex", "repos":["memro"], "can_commit":true}
+}
+```
+
+`machine` is null or a local `memrod` hostname. `workspace:<workspace-id>` is
+reserved for the hosted workspace runner; a local dispatcher does not claim
+it. Orca/SSH host IDs are only a future possibility. `review` is `human`
+(default) or `none`; `reviewer` is an optional human session. Automatic retries
+default off. Human dashboard requests select a team with `X-Team-Id`.
+`test_command` is null to use land detection (`.memro/land-test`, then
+`package.json`, `go.mod`, or pytest); the resolved command is saved in
+`result.verification.tests.command`. In `requires`, null means no requirement.
+
+The response uses the canonical task shape, including attempt, question, result,
+blocked reason, created_by, retry policy, and RFC 3339 UTC timestamps.
+
+### 🔒 `GET /coordination/tasks?repo=&state=&assignee=&machine=`
+
+List tasks in the caller's coordination scope. All filters are optional.
+`GET /coordination/tasks/{id}` returns one task in that scope.
+
+### 🔒 `PUT /coordination/tasks/{id}`
+
+Updates `after` and `requires` while a task is queued or ready. The server
+rejects dependency cycles on create and update with `400
+{"error":"dependency_cycle","path":[...]}`. Task ID dependencies are scoped
+to the same team or owner. External PR dependencies remain unresolved until a
+future integration reports them landed.
+
+### 🔒 `GET /coordination/tasks/graph?repo=`
+
+Returns `{"nodes":[{"id":"tsk_...","state":"queued"}],"edges":[{"from":"tsk_parent","to":"tsk_child"}]}`.
+Edges represent task-ID `after` dependencies; external PR dependencies are not
+task graph nodes.
+
+### 🔒 `POST /coordination/workers`
+
+Workers refresh a 90-second capability lease. `slots_free` is the number of
+currently free execution slots.
+
+```json
+{"worker_id":"wkr_1","machine":"subal-mbp","tools":[{"kind":"codex","model":"gpt-x","can_commit":true,"sandbox":"workspace-write"}],"repos":["memro"],"slots_free":2}
+```
+
+The 200 response includes `heartbeat_at` and `lease_expires_at`. Re-posting
+refreshes the worker lease.
+
+### 🔒 `GET /coordination/workers`
+
+Lists currently leased workers in the caller's team or owner scope.
+
+Hosted workspace workers use a short-lived, workspace/task scoped
+`coordination:workspace-dispatch` token. It permits claim, heartbeat, question,
+result, and verification writes for that task. It never authorizes answers,
+human reviews, or recovery; those require a human session. The token must also
+be revocable by memro-cloud.
+
+### 🔒 `POST /coordination/tasks/{id}/claim`
+
+The only operation that takes a ready task. It checks the state, optional
+machine, eligible assignee, and `idempotency_key` atomically, creates an
+attempt, and moves the task to `claimed`. It also requires a live registered
+worker on that machine with a free slot satisfying `requires`; otherwise it
+returns `409 {"error":"not_capable"}`. `requires.tool`, `requires.repos`, and
+`requires.can_commit` constrain the matching tool record and repo coverage.
+Repeating the key from the same
+worker returns the same attempt; another worker receives `409`.
+
+```json
+{"machine":"subal-mbp", "session":"codex:dispatch-17", "idempotency_key":"run-17"}
+```
+
+Attempts contain worker machine/session/kind and claimed, heartbeat, and lease
+expiry times.
+
+### 🔒 `POST /coordination/tasks/{id}/attempts/{attempt_id}/heartbeat`
+
+Extend the current attempt lease. Expired or superseded attempts are fenced
+with `409`.
+
+### 🔒 `POST /coordination/tasks/{id}/transition`
+
+Worker transitions carry `attempt_id`; stale attempts receive `409`. An agent's
+result and test report are claims only. Before the task can move to
+`review_required`, the trusted dispatcher outside the sandbox must verify the
+commit exists, descends from `base`, has a non-empty diff, and rerun the
+detected land test command (`--test`, `.memro/land-test`, or detection). A
+successful verification is recorded as `result.verification` with commit,
+diff_files, tests, `verified_by` (`memrod@<machine>`), and UTC `at`. Failed
+verification returns the task to `running` and records a redacted note; review
+surfaces show dispatcher verification, not the worker's test claim. Submitting
+the verification transition requires the configured human reviewer/owner
+session, or a hosted workspace dispatch token for its scoped task; ordinary
+agent API keys cannot submit it. The API server has no checkout or
+command runner, so this verification is performed by the dispatcher that owns
+the checkout and must complete before it requests review. With `review: none`,
+approval follows successful verification automatically and is audited. Human
+sessions alone may start landing and mark the task completed.
+
+When landing a hosted-workspace task, the landing worker requests an export
+after approval:
+
+```json
+{"attempt_id":"att_7f3c"}
+```
+
+`POST /coordination/tasks/{id}/land` returns:
+
+```json
+{"export_url":"/coordination/tasks/tsk_01J/attempts/att_7f3c/bundle","token":"<base64url token>","expires_at":"2026-12-22T04:22:03Z"}
+```
+
+The worker fetches `export_url` with `Authorization: Bearer <token>`. The
+server owns token issuance, state checks, attempt fencing, single-use
+consumption, and streaming. Bundle bytes come from `extension.TaskBundles`
+provided through `app.WithTaskBundles`; without that extension the endpoint
+returns `501 {"error":"not_available"}`. Expired, invalid, or reused tokens
+return 403, and a stale attempt returns `409 {"error":"stale_attempt"}`.
+The bundle contains `base..commit`. After fetching, the landing worker reports
+the landing outcome at `POST /coordination/tasks/{id}/transition`:
+
+```json
+{"to":"completed","attempt_id":"att_7f3c","main_commit":"fedcba98"}
+```
+
+For a failed landing, send `to: "failed"` with
+`note: {"kind":"land_failed","summary":"<redacted summary>"}`.
+
+```json
+{
+  "to": "review_required",
+  "attempt_id": "att_7f3c",
+  "note": "work complete",
+  "result": {
+    "branch": "codex/x", "commit": "abc123", "pr_url": null,
+    "tests": {"command": "npm test", "status": "passed", "summary": "292 passed"},
+    "verification": {"commit":"abc123", "base":"9fd998bb", "is_descendant":true, "diff_files":["server/tasks.go"], "tests":{"command":"npm test", "status":"passed", "exit_code":0, "summary":"292 passed"}, "verified_by":"memrod@subal-mbp", "at":"2026-12-22T04:22:00Z"},
+    "summary": "Implemented task dispatch"
+  }
+}
+```
+
+Verification failure is sent as `to: "running"` with a structured note:
+`{"kind":"verification_failed","reason":"not_descendant|empty_diff|tests_failed","summary":"..."}`.
+The server records a `verification_failed` event. Once the current attempt
+count reaches `retry_policy.max_attempts`, the task enters `needs_attention`.
+
+Lifecycle: `queued → ready → claimed → running → waiting_for_input → running →
+review_required → changes_requested → running → review_required → approved →
+landing → completed`. `blocked`, `failed`, `cancelled`, and `needs_attention`
+are explicit outcomes. Completing work, approval, and landing are separate.
+
+### Hosted-workspace landing export contract (memro-cloud integration)
+
+After review approval, the landing worker requests the attempt-scoped hosted
+export. The canonical response is:
+
+```json
+{"export_url":"/coordination/tasks/tsk_01J/attempts/att_7f3c/bundle","token":"<short-lived single-task and attempt token>","expires_at":"2026-12-22T04:22:03Z"}
+```
+
+The token contains 32 random bytes encoded as base64url; the server stores only
+its SHA-256 hash and marks it used after authorization. It is valid for 10
+minutes. The bundle is a `git bundle` containing
+`base..commit`; it is available only after approval and is fenced by the
+attempt ID at `GET /coordination/tasks/{id}/attempts/{attempt_id}/bundle`
+using the returned token. Fetching while the task is not approved returns 403;
+a stale attempt returns `409 {"error":"stale_attempt"}`; expired, invalid,
+or reused export tokens return 403. The
+landing worker then transitions `landing` to `completed` with `main_commit`,
+or to `failed` with `{"kind":"land_failed","summary":"..."}`. This
+handoff requires the hosted workspace export service in memro-cloud. The API
+server owns issuance, expiry, approval checks, attempt fencing, single-use
+consumption, and streaming. A deployment supplies bundle bytes through
+`extension.TaskBundles` (`app.WithTaskBundles`); without it, the bundle route
+returns `501 {"error":"not_available"}`.
+
+### 🔒 `POST /coordination/tasks/{id}/question`
+
+The worker requires `attempt_id`; the task moves to `waiting_for_input`.
+
+```json
+{"attempt_id":"att_7f3c","text":"Run migrations on staging?","kind":"approval"}
+```
+
+`kind` is `question` or `approval`.
+
+### 🔒 `POST /coordination/tasks/{id}/answer`
+
+Human session only. The answer records the human actor and returns the task to
+`running`.
+
+```json
+{"answer":"yes"}
+```
+
+### 🔒 `POST /coordination/tasks/{id}/review`
+
+Human session only. The review decision records the human actor. Agents cannot
+approve their own task.
+
+```json
+{"decision":"changes", "attempt_id":"att_7f3c", "note":"Add a concurrent transition test."}
+```
+
+`approve` moves to `approved`; `changes` moves to `changes_requested`.
+
+### 🔒 `POST /coordination/tasks/{id}/recover`
+
+Human session only. `attempt_id` must match the attempt shown to the human; a
+stale view returns `409 {"error":"stale_attempt","current_attempt_id":"..."}`.
+
+```json
+{"action":"retry", "attempt_id":"att_7f3c", "note":"agent box rebooted"}
+```
+
+`retry` fences the old attempt and returns the task to `ready`; `resume`
+re-leases the same worker attempt and returns it to `running`; `cancel` fences
+the attempt and blocks dependents. Cancel is also valid from blocked, failed,
+ready, and queued tasks.
+
+### 🔒 `GET /coordination/tasks/{id}/events`
+
+Returns the append-only task stream, including linked hook plan/conflict events:
+`{"events":[...],"next":null}`. Events keep summaries, never terminal output.
+
 ---
 
 ## Health

@@ -14,14 +14,16 @@ import (
 // CoordinationEvent is one moment a hook logged: an agent refused, made to
 // wait, warned about another worktree, or stopped from wiping a checkout.
 type CoordinationEvent struct {
-	ID       int64     `json:"id"`
-	Session  string    `json:"session"`
-	Tool     string    `json:"tool"`
-	Outcome  string    `json:"outcome"`
-	Resource string    `json:"resource,omitempty"`
-	Holder   string    `json:"holder,omitempty"`
-	Detail   string    `json:"detail,omitempty"`
-	At       time.Time `json:"t"`
+	ID        int64     `json:"id"`
+	Session   string    `json:"session"`
+	Tool      string    `json:"tool"`
+	Outcome   string    `json:"outcome"`
+	Resource  string    `json:"resource,omitempty"`
+	Holder    string    `json:"holder,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
+	TaskID    *string   `json:"task_id,omitempty"`
+	AttemptID *string   `json:"attempt_id,omitempty"`
+	At        time.Time `json:"t"`
 }
 
 // AddCoordinationEvents records events reported by an agent's hooks.
@@ -32,10 +34,28 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 	}
 	defer tx.Rollback(ctx)
 	for _, e := range events {
+		if e.TaskID != nil {
+			var valid bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_tasks WHERE id=$1 AND scope_key=$2)`, *e.TaskID, scopeKey).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				return ErrTaskNotFound
+			}
+		}
+		if e.AttemptID != nil {
+			var valid bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_task_attempts a JOIN coordination_tasks t ON t.id=a.task_id WHERE a.id=$1 AND t.scope_key=$2 AND a.status='current' AND a.lease_expires_at>NOW() AND ($3::text IS NULL OR a.task_id=$3))`, *e.AttemptID, scopeKey, e.TaskID).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				return ErrTaskFenced
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
-			(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-			scopeKey, agentID, sessionOrDefault(e.Session), e.Tool, e.Outcome, NormalizeResource(e.Resource), e.Holder, e.Detail); err != nil {
+			(scope_key, agent_id, session, tool, outcome, resource, holder, detail, task_id, attempt_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			scopeKey, agentID, sessionOrDefault(e.Session), e.Tool, e.Outcome, NormalizeResource(e.Resource), e.Holder, e.Detail, e.TaskID, e.AttemptID); err != nil {
 			return err
 		}
 	}

@@ -15,15 +15,16 @@ const (
 	permMemoryEditAny = "memory.edit_any"
 	permCoordClaim    = "coord.claim"
 	permCoordView     = "coord.view"
+	permCoordTask     = "coord.task"
 	permPolicyManage  = "policy.manage"
 	permMembersManage = "members.manage"
 	permBillingView   = "billing.view"
 )
 
 var rolePermissions = map[string][]string{
-	"owner":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permPolicyManage, permMembersManage, permBillingView},
-	"admin":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permPolicyManage, permMembersManage, permBillingView},
-	"member":  {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permCoordClaim, permCoordView},
+	"owner":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permPolicyManage, permMembersManage, permBillingView},
+	"admin":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permPolicyManage, permMembersManage, permBillingView},
+	"member":  {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permCoordClaim, permCoordView, permCoordTask},
 	"viewer":  {permMemoryRead, permCoordView},
 	"billing": {permBillingView},
 }
