@@ -7,14 +7,54 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
-Packages: `memro` (Python SDK) 0.2.3, `memro-mcp` 0.2.4 (needs `memro` 0.2.3), `@memro/sdk` 0.2.2, and the next `memro-cli`. Server migration 0053 (one nullable column and an index; safe to apply live).
+## [v0.1.11] - 2026-12-22
 
-### Added
-- **Project-scoped memory** (ADR 0044): a memory can belong to a project, and a search for a project finds that project's memories and global ones, never another project's. The CLI hooks add the current repo's project to every Memro memory call (`recall`, `remember`, `search_temporal`, `get_recent_memories`, `mee_reason` and the rest) and to the first-edit file lookup; the project is the repo's identity from its git remote, the same in every clone, or an id kept in `.memro/project` for a repo without one (commit it). Preferences (`profile` memories) stay global, and `scope: "global"` saves any memory for every project. The server scopes search, temporal search, graph expansion, session contexts, reasoning, the memory list and the search cache; save-time linking and `Evolve` never compare or merge two projects' memories, so one project's decision can't supersede another's. Requests without a project work as before, and existing memories stay global until they're assigned. The Python, JS and Go SDKs take an optional `project_id` / `projectId` / `ProjectID`.
-- **The apps show what an agent says while it works** (`memro-cli` hooks; ADR 0043 activity): with "Share agent activity" on, the agent's messages between tool calls (the lines a terminal shows, like "Checking the server's keep-alives") reach the activity feed after each tool call, once each, along with the steps; the final reply is no longer sent twice.
+This release includes `memro-cli` 0.1.17, the Python SDK `memro` 0.2.3, `memro-mcp` 0.2.4 and the JavaScript SDK `@memro/sdk` 0.2.2. The MCP server requires `memro` 0.2.3 or later in the 0.2.x series.
 
-### Fixed
-- **"New this week" in the weekly digest leaves out connector imports**: a GitHub PR or Slack thread the connectors copied in was listed whole as something new; the digest now counts and shows only what your agents saved.
+### Working with other agents
+
+- **Messages reach Claude Code and Codex across workspaces.** `memro send` can wake an idle agent in a verified herdr pane, Orca terminal or T3 Code thread. In Terminal.app, iTerm, VS Code and other terminals, the sender sees that the message is queued. The agent picks it up at its next prompt, tool call or stop. Messages expire after two hours.
+- **Memro can wake Orca agents even when Orca supplies no session ID.** It checks that the terminal is running the expected agent in this checkout and uses the same local or paired Orca server to wake it.
+- **Agents launched with a prompt appear on the board sooner.** When Orca or herdr passes a task on the command line, the first tool call shows the agent as working in its workspace.
+- **The board shows when Codex needs your approval.** On Codex 0.174, the `PermissionRequest` hook shows the request with sensitive details redacted and leaves the decision to you. Run `npx memro-cli connect --client codex` and review the updated hooks in `/hooks`. Initial trust prompts happen before hooks can run.
+- **The activity feed follows the conversation.** With “Share agent activity” on, the apps show each tool call and what the agent says between calls. The final reply appears once. Agents treat messages from your desktop or phone as your prompts.
+
+### Plans and conflict warnings
+
+- **Agents can see each other's plans before editing.** Memro infers a plan from existing paths in the task, skipping branch names, trailing punctuation and explicit references given only for context. Plans survive the end of a turn. Overlap notices show both planned work and active edits, whichever arrived first.
+- **Conflict warnings point to the agents who made the changes.** Memro compares each branch with the point where it split from its target. Changes inherited from a newer `main` no longer count as another agent's edits. If `main` changed files you're editing, you get one rebase reminder until `main` advances again.
+- **Predicted conflicts wait for the next prompt.** They never wake an agent or keep a turn open. A change in line numbers alone won't repeat a warning for the same agent and files.
+- **Conflict checks do less work on busy machines.** The local coordinator checks agents whose files changed, including teammates on other machines. It skips ended sessions and avoids a Git merge check when two agents have no changed files in common. A full check runs once a minute.
+- **Agents can share resources such as a port or a staging environment.** `memro claim` remains exclusive by default. Use `--shared` to allow multiple holders or `--advisory` to see other holders without blocking them. The MCP `claim_task` tool and Python SDK also accept a claim mode.
+
+### Landing a branch
+
+- **`memro land` tests the rebased branch before updating `main`.** Pass `--test "<command>"` to override the first line of `.memro/land-test` in the main checkout.
+- **Common projects get a test command automatically.** Without an explicit command, Memro checks the root of the main checkout in order. It runs `npm test` for a package with a test script, `go test ./...` for `go.mod`, or `python -m pytest` for `pyproject.toml` or `pytest.ini`. It prints the command and how it chose it. If it finds none, it says no tests ran and continues landing.
+- **A failed test leaves `main` untouched.** If `main` advances during testing, Memro rebases and tests again, up to three attempts by default.
+- **Rebase errors show what Git reported.** If a sandbox blocks writes to the Git directory, Memro identifies the directory and explains how to proceed. It reports a merge conflict only when Git lists unresolved files.
+
+### Running agents with memrod
+
+- **Extra agents queue across terminals.** By default, up to four agents run at once per Memro home. You can change the limit with `MEMROD_MAX_AGENTS`. Tasks start in order when enough memory and CPU are available, using separate estimates for Claude and Codex.
+- **`memro status` explains why a task is waiting.** With memrod installed, it shows active and queued counts, free memory, CPU load and whether a task needs memory, CPU or a free slot.
+- **An agent that produces a flood of output uses a limited buffer.** `memrod` marks omitted output with `[output truncated]` and preserves permission requests, lifecycle events, exit status and errors.
+- **Stopping an agent stops its entire process tree**, including commands launched by its child processes.
+- **Runtime logs rotate at 10 MiB.** `memrod` keeps three older files by default. The CLI's separate hook log rotates at 10 MiB, keeps one backup and groups repeated scan failures into one report per ten minutes.
+
+### Project and team memory
+
+- **Each project can have its own memory.** Agents recall the current project's memories alongside global ones. Preferences stay global, and you can save other memories globally with `scope: "global"`. Existing memories stay global until assigned. Editing a memory now keeps its project.
+- **Memory follows the checkout.** Memro usually identifies a repo by its Git remote. A committed `.memro/project` takes precedence, so a fork or rename can keep the same memory. `memro connect --project` can also give a folder outside Git its own project. `memro doctor` warns if the server cannot save project information. The Python, JavaScript and Go SDKs accept `project_id`, `projectId` and `ProjectID`, respectively.
+- **First-edit reminders match the file more precisely.** When you edit `src/b.js`, memories about `test/b.js` or `src/b.js.map` no longer crowd out the relevant ones. Memro recognizes complete paths even with a leading `./` or a period at the end of a sentence.
+- **Teammates can share memory and coordinate with their own keys.** Choose a team when approving `npx memro-cli connect` or creating a dashboard key. Owners and admins choose which projects, topics or memories to share. Results name the author. Personal memories and preferences stay private, and a teammate's newer decision can replace an older one in the same project.
+- **Team roles control access.** Members can save shared memories, claim resources and message agents. Viewers can read shared memories and see the board. Removing a member ends their team access and leaves their key usable for personal work.
+- **The weekly digest counts what your agents saved.** “New this week” leaves out imports from connectors such as GitHub and Slack.
+
+### For self-hosted installations
+
+- Server migration `0053_projects_teams_claim_modes.sql` combines project memory, team spaces, claim modes and team sign-in. If a development database already applied only the earlier version of 0053, run the combined SQL file once by hand. The migration runner skips numbers it has already recorded.
+- With `DEV_LOG_OTP` enabled, staging logs sign-in codes for `.test` addresses without sending email.
 
 ## [v0.1.10] - 2026-12-12
 
