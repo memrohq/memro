@@ -865,8 +865,17 @@ stale view returns `409 {"error":"stale_attempt","current_attempt_id":"..."}`.
 {"action":"retry", "attempt_id":"att_7f3c", "note":"agent box rebooted"}
 ```
 
-`retry` fences the old attempt and returns the task to `ready`; `resume`
-re-leases the same worker attempt and returns it to `running`; `cancel` fences
+Recovery checks for lease expiry even if no client has read the task since
+the worker disconnected. If a response is lost, read the task and its events
+before deciding whether to act again. A repeated decision for a task that
+has already resumed or moved to a new attempt returns 409.
+
+`resume` renews the same attempt and preserves its result. It restores
+`waiting_for_input` if that attempt has an unanswered question. Otherwise
+it returns to `running`. Resume an expired attempt before answering its question.
+
+`retry` fences the old attempt and returns the task to `ready`. The previous
+question remains in the event history. The `cancel` action fences
 the attempt and blocks dependents. Cancel is also valid from blocked, failed,
 ready, and queued tasks. Use an explicit `"attempt_id": ""` to cancel a task
 with no current attempt.
