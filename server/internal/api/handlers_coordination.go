@@ -16,6 +16,24 @@ import (
 // per-session rate, or 1000 at a tenth of it.
 const coordinationSessionsPerKey = 100
 
+var bareToolSessions = map[string]struct{}{
+	"claude-code": {}, "codex": {}, "gemini-cli": {}, "cursor": {}, "opencode": {},
+	"antigravity": {}, "vscode": {}, "windsurf": {},
+}
+
+func invalidBareToolSession(session string) bool {
+	_, ok := bareToolSessions[session]
+	return ok
+}
+
+func (s *Server) scopedResource(r *http.Request, scopeKey, resource string) (string, error) {
+	if strings.TrimSpace(resource) == "" {
+		return resource, nil
+	}
+	normalized, _, err := s.store.NormalizeScopedResource(r.Context(), scopeKey, resource)
+	return normalized, err
+}
+
 // coordinationSession identifies which session of an agent is acting, so two
 // tools sharing one agent (Claude Code and Cursor on one account) are
 // different holders: the request's session_id, else X-Session-Id, else the
@@ -90,9 +108,36 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := coordinationSession(r, agent, req.SessionID)
+	if invalidBareToolSession(sessionID) {
+		httpError(w, http.StatusBadRequest, "session_id must include a session identifier after the tool name (for example, codex:<id>)")
+		return
+	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
+	resource, repo, err := s.store.NormalizeScopedResource(r.Context(), scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
+	req.Resource = resource
+	if req.Mode != "advisory" {
+		legacy, err := s.store.LegacyResourceConflict(r.Context(), scopeKey, resource, repo, agent.ID, sessionID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to check legacy resource claims")
+			return
+		}
+		if legacy != nil {
+			s.blockedClaim(r, scopeKey, agent.ID, sessionID, req.Resource, legacy.HolderSession, "exclusive")
+			if req.Mode == "shared" {
+				writeJSON(w, http.StatusOK, map[string]any{"granted": false, "mode": req.Mode,
+					"holder_session": legacy.HolderSession, "holder_mode": "exclusive", "intent": legacy.Intent})
+			} else {
+				writeJSON(w, http.StatusOK, legacy)
+			}
+			return
+		}
+	}
 	if !strings.HasPrefix(req.Resource, "agents/") {
 		if done := s.claimByMode(w, r, agent, scopeKey, sessionID, req.Resource, req.Mode, req.Intent, ttl); done {
 			return
@@ -157,6 +202,12 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
+	resource, err := s.scopedResource(r, scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
+	req.Resource = resource
 	newExpires, err := s.store.HeartbeatLease(r.Context(), scopeKey, agent.ID, coordinationSession(r, agent, req.SessionID), req.LeaseID, req.Resource, ttl)
 	if err != nil {
 		if errors.Is(err, store.ErrLeaseNotFound) {
@@ -195,6 +246,12 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scopeKey := coordinationScope(agent)
+	resource, err := s.scopedResource(r, scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
+	req.Resource = resource
 	held := false
 	if req.Resource != "" { // a shared or advisory hold (ADR 0047) goes too
 		var err error
@@ -246,6 +303,12 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scopeKey := coordinationScope(agent)
+	resource, err := s.scopedResource(r, scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
+	req.Resource = resource
 	if err := s.store.HandoffLease(r.Context(), scopeKey, agent.ID, coordinationSession(r, agent, req.SessionID), req.LeaseID, req.Resource, req.Summary, req.NextAgentID); err != nil {
 		if errors.Is(err, store.ErrLeaseHeldByOther) {
 			httpError(w, http.StatusConflict, "Resource is held by another agent or session")
@@ -284,10 +347,25 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	scopeKey := coordinationScope(agent)
-	result, err := s.store.CheckCoordination(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent)
+	resource, repo, err := s.store.NormalizeScopedResource(r.Context(), scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
+	result, err := s.store.CheckCoordination(r.Context(), scopeKey, resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to check coordination: "+err.Error())
 		return
+	}
+	legacy, err := s.store.LegacyResourceConflict(r.Context(), scopeKey, resource, repo, agent.ID, coordinationSession(r, agent, req.SessionID))
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to check legacy resource claims")
+		return
+	}
+	if legacy != nil {
+		result.Decision = "block"
+		result.Reason = "Resource '" + resource + "' is currently claimed by session '" + legacy.HolderSession + "'."
+		result.Details = map[string]any{"agent": legacy.Holder, "session": legacy.HolderSession, "resource": legacy.HolderResource, "reason": legacy.Intent, "expires_at": legacy.ExpiresAt}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -437,11 +515,21 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "resource and intent are required")
 		return
 	}
+	sessionID := coordinationSession(r, agent, req.SessionID)
+	if invalidBareToolSession(sessionID) {
+		httpError(w, http.StatusBadRequest, "session_id must include a session identifier after the tool name (for example, codex:<id>)")
+		return
+	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
+	resource, err := s.scopedResource(r, scopeKey, req.Resource)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to normalize resource")
+		return
+	}
 	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
-	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session")
+	it, err := s.store.LogIntent(r.Context(), scopeKey, resource, agent.ID, sessionID, req.Intent, ttl, agent.Via == "session")
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to log intent: "+err.Error())
 		return

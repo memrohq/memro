@@ -805,31 +805,31 @@ func TestCoordination_FolderAndFileClaimsOverlap(t *testing.T) {
 		return c
 	}
 
-	if r := claim("memro/bench", "claude-code"); !r.Granted {
+	if r := claim("memro/bench", "claude-code:folder123"); !r.Granted {
 		t.Fatalf("folder claim should be granted: %+v", r)
 	}
-	if r := claim("memro/bench/longmemeval/run.py", "antigravity"); r.Granted || r.HolderResource != "memro/bench" || r.HolderSession != "claude-code" {
+	if r := claim("memro/bench/longmemeval/run.py", "antigravity:child123"); r.Granted || r.HolderResource != "memro/bench" || r.HolderSession != "claude-code:folder123" {
 		t.Fatalf("a file inside a claimed folder must be denied, naming the folder: %+v", r)
 	}
-	if c := check("./memro/bench//longmemeval/run.py", "antigravity"); c.Decision != "block" {
+	if c := check("./memro/bench//longmemeval/run.py", "antigravity:child123"); c.Decision != "block" {
 		t.Fatalf("check on a file inside a claimed folder = %+v, want block", c)
 	}
-	if c := check("memro/bench/longmemeval/run.py", "claude-code"); c.Decision != "allow" {
+	if c := check("memro/bench/longmemeval/run.py", "claude-code:folder123"); c.Decision != "allow" {
 		t.Fatalf("the folder's holder may edit inside it: %+v", c)
 	}
-	if r := claim("memro/bench/longmemeval/run.py", "claude-code"); !r.Granted {
+	if r := claim("memro/bench/longmemeval/run.py", "claude-code:folder123"); !r.Granted {
 		t.Fatalf("the folder's holder may claim a file inside it: %+v", r)
 	}
-	if r := claim("memro", "antigravity"); r.Granted {
+	if r := claim("memro", "antigravity:child123"); r.Granted {
 		t.Fatalf("a parent of a claimed path must be denied: %+v", r)
 	}
-	if r := claim("memro/benchmarks", "antigravity"); !r.Granted {
+	if r := claim("memro/benchmarks", "antigravity:child123"); !r.Granted {
 		t.Fatalf("a sibling sharing a prefix is not inside the folder: %+v", r)
 	}
-	if r := claim("https://example.com/a", "claude-code"); !r.Granted {
+	if r := claim("https://example.com/a", "claude-code:folder123"); !r.Granted {
 		t.Fatalf("url claim: %+v", r)
 	}
-	if r := claim("https://example.com/a/b", "antigravity"); !r.Granted {
+	if r := claim("https://example.com/a/b", "antigravity:child123"); !r.Granted {
 		t.Fatalf("URLs only overlap exactly: %+v", r)
 	}
 }
