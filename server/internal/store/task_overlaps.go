@@ -237,7 +237,7 @@ func shortTaskTitle(title string) string {
 
 // TaskOverlaps returns same-repo work in this coordination scope. It only
 // reads tasks and active coordination state visible to the caller's scope.
-func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, paths []string) ([]TaskOverlap, error) {
+func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, paths []string, excludeSession string) ([]TaskOverlap, error) {
 	repo = strings.TrimSpace(repo)
 	paths = NormalizeTaskPaths(repo, paths)
 	tasks, err := s.ListTasks(ctx, scope, repo, "", "", "")
@@ -269,10 +269,10 @@ func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, pat
 	if err != nil {
 		return nil, err
 	}
-	ended := map[string]struct{}{}
+	newestHistory := map[string]string{}
 	for _, lease := range history {
-		if terminalAgentState(statusOf(lease.Status).State) {
-			ended[lease.HolderSession] = struct{}{}
+		if _, seen := newestHistory[lease.HolderSession]; !seen {
+			newestHistory[lease.HolderSession] = statusOf(lease.Status).State
 		}
 	}
 
@@ -287,6 +287,7 @@ func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, pat
 		}
 	}
 	work := map[string]*taskAgentWork{}
+	currentAgentState := map[string]string{}
 	getWork := func(session string) *taskAgentWork {
 		if session == "" {
 			return nil
@@ -308,6 +309,7 @@ func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, pat
 		}
 		if strings.HasPrefix(lease.Resource, "agents/") {
 			status := statusOf(lease.Status)
+			currentAgentState[lease.HolderSession] = status.State
 			w.title, w.repo, w.state = taskAgentTitle(status, lease.Intent), status.Repo, status.State
 			if w.state == "" {
 				w.state = "working"
@@ -378,7 +380,14 @@ func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, pat
 	sort.Strings(ids)
 	for _, id := range ids {
 		w := work[id]
-		if _, done := ended[id]; done || (w.repo != "" && w.repo != repo) {
+		if id == excludeSession || (w.repo != "" && w.repo != repo) {
+			continue
+		}
+		state, hasCurrentAgent := currentAgentState[id]
+		if !hasCurrentAgent {
+			state = newestHistory[id]
+		}
+		if terminalAgentState(state) {
 			continue
 		}
 		agentPaths := make([]string, 0, len(w.paths))

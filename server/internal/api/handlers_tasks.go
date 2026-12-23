@@ -284,7 +284,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	for i := range req.Paths {
 		req.Paths[i] = safeTaskText(req.Paths[i])
 	}
-	overlaps, err := s.store.TaskOverlaps(r.Context(), scope, req.Repo, req.Title, req.Paths)
+	overlaps, err := s.store.TaskOverlaps(r.Context(), scope, req.Repo, req.Title, req.Paths, taskSession(r, a))
 	if err != nil {
 		taskInternalError(w, "Failed to check for overlapping work", err)
 		return
@@ -341,7 +341,7 @@ func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request
 	for i := range req.Paths {
 		req.Paths[i] = safeTaskText(req.Paths[i])
 	}
-	overlaps, err := s.store.TaskOverlaps(r.Context(), coordinationScope(a), req.Repo, req.Title, req.Paths)
+	overlaps, err := s.store.TaskOverlaps(r.Context(), coordinationScope(a), req.Repo, req.Title, req.Paths, taskSession(r, a))
 	if err != nil {
 		taskInternalError(w, "Failed to check for overlapping work", err)
 		return

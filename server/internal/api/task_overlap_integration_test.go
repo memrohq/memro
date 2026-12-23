@@ -186,6 +186,31 @@ func TestTaskDuplicateWorkDetectionAndPaths(t *testing.T) {
 	if len(overlaps) != 1 || overlaps[0].ID != planSession || overlaps[0].Branch == nil || *overlaps[0].Branch != "plan-branch" {
 		t.Fatalf("plan overlap = %+v", overlaps)
 	}
+	status, body = taskCall(e, owner.key, planSession, "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "Implement planned file", "brief": "same session owns this plan", "paths": []string{"server/planned/file.go"},
+	})
+	e.must(201, status, body, "same session can create its planned task")
+	status, body = taskCall(e, owner.key, "codex:other-planner", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "Implement planned file elsewhere", "brief": "different session", "paths": []string{"server/planned/file.go"},
+	})
+	if status != 409 {
+		t.Fatalf("different session create status = %d, body %s; want 409", status, body)
+	}
+	var planConflict struct {
+		Overlaps []overlapItem `json:"overlaps"`
+	}
+	if err := json.Unmarshal(body, &planConflict); err != nil {
+		t.Fatalf("decode plan conflict: %v\n%s", err, body)
+	}
+	foundPlan := false
+	for _, item := range planConflict.Overlaps {
+		if item.Kind == "agent" && item.ID == planSession {
+			foundPlan = true
+		}
+	}
+	if !foundPlan {
+		t.Fatalf("different session did not see planned agent overlap: %+v", planConflict.Overlaps)
+	}
 
 	fileSession := "codex:file-hold-overlap-test"
 	status, body = taskCall(e, owner.key, fileSession, "POST", "/coordination/claim", map[string]any{
@@ -227,6 +252,36 @@ func TestTaskDuplicateWorkDetectionAndPaths(t *testing.T) {
 		if item.Kind == "agent" && item.ID == endedSession {
 			t.Fatalf("ended agent was reported: %+v", item)
 		}
+	}
+
+	// A later working lease supersedes the terminal status in the session's
+	// history, so resumed work remains visible to duplicate detection.
+	resumedSession := "codex:resumed-after-crash-overlap-test"
+	status, body = taskCall(e, owner.key, resumedSession, "POST", "/coordination/claim", map[string]any{
+		"resource": "agents/" + resumedSession, "session_id": resumedSession,
+		"intent": "crashed · memro — Previously crashed work", "ttl_seconds": 600,
+		"status": map[string]any{"state": "crashed", "task": "Previously crashed work", "repo": "memro", "machine": "win-machine", "branch": "old-branch", "changed_files": []any{map[string]any{"path": "server/resumed/file.go"}}},
+	})
+	e.must(200, status, body, "record prior crashed agent lease")
+	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_leases SET released_at=NOW(), release_status='completed' WHERE holder_session=$1 AND resource=$2 AND released_at IS NULL`, resumedSession, "agents/"+resumedSession); err != nil {
+		t.Fatal(err)
+	}
+	status, body = taskCall(e, owner.key, resumedSession, "POST", "/coordination/claim", map[string]any{
+		"resource": "agents/" + resumedSession, "session_id": resumedSession,
+		"intent": "working · memro — Resumed work", "ttl_seconds": 600,
+		"status": map[string]any{"state": "working", "task": "Resumed work", "repo": "memro", "machine": "win-machine", "branch": "new-branch", "changed_files": []any{map[string]any{"path": "server/resumed/file.go"}}},
+	})
+	e.must(200, status, body, "record current working lease after crash")
+	status, overlaps = queryOverlaps(t, e, owner.key, "Unrelated resumed work", []string{"server/resumed/file.go"})
+	e.must(200, status, nil, "current lease overrides terminal history")
+	resumed := false
+	for _, item := range overlaps {
+		if item.Kind == "agent" && item.ID == resumedSession && item.State == "working" {
+			resumed = true
+		}
+	}
+	if !resumed {
+		t.Fatalf("resumed agent was hidden by terminal history: %+v", overlaps)
 	}
 
 	// Separate account/team scopes do not expose tasks or agent sessions.
