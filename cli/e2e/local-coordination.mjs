@@ -5,7 +5,7 @@
 //   MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
 //
 // Exits non-zero on the first failed check. CI runs it in the end-to-end job.
-import { spawnSync } from "node:child_process";
+import { spawnSync } from "../src/child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -55,7 +55,7 @@ function machine(name, port) {
   // The installed hook imports these beside itself. Copy the same adapters as
   // clients.installHooks so the e2e exercises the installed layout, not a
   // broken single-file approximation that exits before the coordinator runs.
-  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js"]) {
     const source = new URL(module, SRC);
     if (fs.existsSync(source)) fs.copyFileSync(source, path.join(hooks, module));
   }
