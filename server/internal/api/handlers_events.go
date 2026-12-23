@@ -18,6 +18,19 @@ var eventOutcomes = map[string]bool{
 
 const maxEventsPerPost = 50
 
+func knownCoordinationEvents(events []store.CoordinationEvent) ([]store.CoordinationEvent, int) {
+	known := make([]store.CoordinationEvent, 0, len(events))
+	skipped := 0
+	for _, event := range events {
+		if !eventOutcomes[event.Outcome] {
+			skipped++
+			continue
+		}
+		known = append(known, event)
+	}
+	return known, skipped
+}
+
 // POST /coordination/events: hooks report refusals, waits and warnings, so
 // every machine's conflicts show in the apps, not only the one they happened on.
 func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) {
@@ -36,12 +49,10 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 	if !s.coordWriteAllowed(w, agent) {
 		return
 	}
+	known, skipped := knownCoordinationEvents(req.Events)
+	req.Events = known
 	for i := range req.Events {
 		e := &req.Events[i]
-		if !eventOutcomes[e.Outcome] {
-			httpError(w, http.StatusBadRequest, "unknown outcome "+strconv.Quote(e.Outcome))
-			return
-		}
 		e.Session = coordinationSession(r, agent, e.Session)
 		if e.TaskID != nil && !strings.HasPrefix(*e.TaskID, "tsk_") {
 			httpError(w, http.StatusBadRequest, "invalid task_id")
@@ -63,12 +74,14 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	scopeKey := coordinationScope(agent)
-	if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, req.Events); err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to record events")
-		return
+	if len(req.Events) > 0 {
+		if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, req.Events); err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to record events")
+			return
+		}
+		s.changed(scopeKey)
 	}
-	s.changed(scopeKey)
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
 }
 
 // GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
