@@ -46,12 +46,12 @@ The guard never runs the proposed operation.
   a branch, inspect `git worktree list --porcelain` and `git branch --merged`
   and coordinate with the named peer.
 
-Claude Code and Codex receive hook context. Cursor and Gemini CLI receive
-native messages. OpenCode requests a warning toast when available and repeats
-the latest warning at the next prompt. Antigravity has a status-only pre-tool
-adapter, so it receives the latest warning at the next prompt. Queued warnings
-expire after ten minutes. VS Code Copilot and Windsurf have no shell pre-tool
-event in the current integration.
+Claude Code, Codex and VS Code Copilot receive hook context. Cursor and
+Gemini CLI receive native messages. OpenCode requests a warning toast when
+available. OpenCode and Antigravity deliver the latest queued warning at
+the next prompt. Queued warnings expire after ten minutes. Windsurf has no
+shell pre-tool registration. See [adapter support](support.md) for the
+fixture coverage and limits.
 
 Advice is best effort. Offline machines can miss a peer. Shell aliases,
 dynamic refspecs, concurrent pushes and unavailable reflogs can leave ownership
@@ -181,8 +181,8 @@ the terminal. With intent sharing disabled neither list nor checkout is sent.
 The hook uses tool directories, edit paths and literal Git directories
 including chained `-C` options. It cannot infer paths hidden in scripts.
 Pre-tool-only clients can report an intended edit even if it later fails.
-VS Code Copilot and Windsurf currently provide lifecycle events only, so
-their cards use the supplied workspace directory.
+Windsurf provides lifecycle events only, so its card uses the supplied
+workspace directory.
 
 ## Hook version
 
@@ -243,10 +243,11 @@ the status when taking over a cloud lease.
 Updates require a hook event and connectivity. A long command without
 events does not generate synthetic activity. A tool that supplies no
 post-tool result cannot report a PR URL or a completed test through this
-path. Claude Code and Codex register post-tool hooks. Gemini CLI, Cursor
-and OpenCode currently expose pre-tool activity here. VS Code, Windsurf
-and Antigravity provide a subset of lifecycle or activity events. A PR
-opened outside the reporting session is not discovered by polling GitHub.
+path. Claude Code, Codex, Gemini CLI, OpenCode, VS Code Copilot and
+Antigravity register shell completion events. Gemini reports an unknown
+test outcome if its output contains neither an error nor a recognizable
+exit code. Cursor has pre-tool events only. Windsurf reports lifecycle
+events only. Memro does not poll GitHub for PRs opened in other sessions.
 
 ## Stuck agents
 
@@ -304,17 +305,17 @@ A fresh action appears as the current step and in
 revision fingerprint. The event expires after two hours. Each receiving
 session shows a given change once, at a prompt. It does not wake a pane.
 
-Claude Code and Codex use post-tool evidence from GitHub CLI or GitHub
-MCP mutations and Git pushes. A relevant operation can trigger a bounded
-`gh pr view` lookup. Gemini CLI, Cursor, OpenCode and Antigravity can
-compare before and after snapshots when the adapter exposes the command.
+Recognized GitHub CLI and MCP mutations and Git pushes can produce
+post-tool evidence. A relevant operation can trigger a bounded
+`gh pr view` lookup. Cursor, Gemini CLI, OpenCode and Antigravity can
+compare snapshots when the adapter exposes the command but omits a result.
+A reported failure cancels the pending notice.
 No background GitHub polling is required. Missing GitHub CLI access,
 unsupported commands, long-running operations and offline delivery can
 leave gaps. A push to a branch other than the active one is not reliably
 attributable.
 
-Claude Code, Codex, Gemini CLI, OpenCode and Antigravity can receive a
-notice in prompt context. Current Cursor, VS Code and Windsurf adapters
-cannot inject this prompt notice. VS Code and Windsurf also lack tool
-results here. These clients can still use the agent list. A session that
+Claude Code, Codex, VS Code Copilot, Gemini CLI, OpenCode and Antigravity
+can receive a notice in prompt context. Cursor and Windsurf cannot inject
+this prompt notice. These clients can still use the agent list. A session that
 does not run another prompt before expiry can miss the notice.

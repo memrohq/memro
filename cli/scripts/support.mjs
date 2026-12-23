@@ -14,11 +14,11 @@ const checks = {
 const limits = {
   "claude-code": "File protection covers reported edits and recognized shell writes.",
   codex: "Patch headers identify the edited files. A shell script can hide writes.",
-  "gemini-cli": "Pre-only. The hook sees the command before it runs. It cannot report the test result.",
+  "gemini-cli": "AfterTool reports shell output. Without an error or a readable Exit Code line, the test outcome stays unknown. PRs can require a changed gh snapshot.",
   cursor: "Pre-only. The hook sees planned writes and shell commands, without their results. Registration is unverified, needs a live client check.",
-  opencode: "Pre-only. The plugin can refuse a conflicting edit but cannot observe the result of the command.",
-  antigravity: "Pre-only. Tool activity updates status. The tested write does not claim a file, and the command cannot confirm PRs. Git advice arrives at the next prompt.",
-  vscode: "Lifecycle-only. Prompts and stops update status. No tool events reach the hook.",
+  opencode: "The plugin must be enabled. The V1 and V2 fixtures cover shell completion events.",
+  antigravity: "Git advice arrives at the next prompt. Older versions may omit command output.",
+  vscode: "The PascalCase compatibility hooks use Claude-style Write and Edit events. Nested sessions with a parent agent ID are excluded.",
   windsurf: "Lifecycle-only. Prompts and responses update status. No tool events reach the hook. Registration is unverified, needs a live client check.",
 };
 const target = fileURLToPath(new URL("../../docs/support.md", import.meta.url));
@@ -67,6 +67,7 @@ export function formatReports(windows, linux, mac) {
     "checks the destination. An inbox message cannot wake a plain terminal by itself.",
     "Remote control needs a separate authenticated command runner. These hooks do",
     "not apply remote approvals, denials or stops.", "",
+    "Run `memro connect` again to register new events on an existing installation.", "",
     "With gh means the hook needs a later event and a changed GitHub CLI snapshot.",
     "The fixture supplies that snapshot locally. It never signs in to GitHub.", "",
   ];
@@ -78,7 +79,7 @@ export function formatReports(windows, linux, mac) {
         throw new Error("macOS differs from the portable requirement for " + id + "/" + key);
       }
       const cell = (value) => !value ? "No" : key === "wake" ? "Verified pane" :
-        key === "pr_events" && ["gemini-cli", "cursor", "opencode"].includes(id) ? "With gh" :
+        key === "pr_events" && id === "cursor" ? "With gh" :
         key === "git_guard_warnings" && id === "antigravity" ? "Next prompt" : "Yes";
       lines.push("| " + label + " | " + cell(windows[id][key]) + " | " + cell(linux[id][key]) + " | Not run on PRs |");
     }
