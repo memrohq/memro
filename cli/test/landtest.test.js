@@ -111,7 +111,35 @@ test("uses an installed TypeScript compiler and runs it in the candidate checkou
   assert.equal(runLandChecks(main, top), null);
 });
 
-test("each checker has a hard cap and a missing tool or timeout stops the sequence", (t) => {
+test("missing automatic tools emit one notice per binary and later checks run", (t) => {
+  const dir = project({ "go.mod": "", "mypy.ini": "" });
+  const log = t.mock.method(console, "log", () => {});
+  const calls = [];
+  assert.equal(runLandChecks(dir, dir, (bin) => {
+    calls.push(bin);
+    return bin === "go" ? { error: { code: "ENOENT" } } : { status: 0 };
+  }), null);
+  assert.deepEqual(calls, ["go", "mypy"]);
+  assert.equal(log.mock.calls.filter(({ arguments: [line] }) => /skipping go.*Install go.*check:/.test(line)).length, 1);
+});
+
+test("a missing tsc on an empty PATH skips the automatic check", (t) => {
+  const dir = project({ "tsconfig.json": "{}" });
+  const log = t.mock.method(console, "log", () => {});
+  const saved = process.env.PATH;
+  t.after(() => { process.env.PATH = saved; });
+  process.env.PATH = dir;
+  assert.equal(runLandChecks(dir, dir), null);
+  assert.match(log.mock.calls.at(-1).arguments[0], /skipping tsc.*Install tsc.*check:/);
+});
+
+test("explicit checks fail closed for missing commands and ENOENT", () => {
+  const dir = project({ ".memro/land-test": "\ncheck: memro-unavailable-checker-312\n" });
+  assert.equal(runLandChecks(dir, dir).command, "memro-unavailable-checker-312");
+  assert.equal(runLandChecks(dir, dir, () => ({ error: { code: "ENOENT" } })).reason, "ENOENT");
+});
+
+test("each checker has a hard cap and an installed tool failure or timeout stops the sequence", (t) => {
   const dir = project({ "go.mod": "" });
   const previous = process.env.MEMRO_LAND_CHECK_SECONDS;
   t.after(() => {
@@ -122,10 +150,10 @@ test("each checker has a hard cap and a missing tool or timeout stops the sequen
   const calls = [];
   const failure = runLandChecks(dir, dir, (file, args, opts) => {
     calls.push([file, args, opts.timeout]);
-    return { status: null, error: { code: "ENOENT" } };
+    return { status: 1 };
   });
   assert.deepEqual(calls, [["go", ["build", "./..."], 120000]]);
-  assert.equal(failure.reason, "ENOENT");
+  assert.equal(failure.reason, "exit 1");
   process.env.MEMRO_LAND_CHECK_SECONDS = "0.1";
   const slow = project({ "tsconfig.json": "{}", "node_modules/typescript/bin/tsc": "setTimeout(() => {}, 30000)" });
   assert.match(runLandChecks(slow, slow).reason, /timed out/);

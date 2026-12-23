@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { onPath } from "./clients.js";
 import { spawnSync } from "./child.js";
 
 function read(mainDir, name) {
@@ -65,21 +66,37 @@ export function landChecks(mainDir) {
 export function runLandChecks(mainDir, top, run = spawnSync) {
   const seconds = Number(process.env.MEMRO_LAND_CHECK_SECONDS);
   const timeout = seconds > 0 ? Math.min(Math.ceil(seconds * 1000), 120_000) : 120_000;
+  const unavailable = new Set();
   for (const { command, source } of landChecks(mainDir)) {
-    console.log("memro land: checking with " + command + " (from " + source + ")");
     const options = { cwd: top, timeout, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"] };
     const [bin, ...args] = command.split(" ");
+    const explicit = source === ".memro/land-test";
+    if (!explicit && unavailable.has(bin)) continue;
     const npmTool = bin === "tsc" ? "typescript/bin/tsc" : bin === "pyright" ? "pyright/index.js" : "";
     const local = npmTool && [mainDir, top].map((dir) => path.join(dir, "node_modules", npmTool))
       .find((file) => fs.existsSync(file));
     // Prefer direct children. Windows npm shims require a shell, as do
     // user-provided commands. Never ask a package manager to install tools.
+    const skip = () => {
+      unavailable.add(bin);
+      console.log(`memro land: skipping ${bin} (not installed). Install ${bin} or add a check: line in .memro/land-test.`);
+    };
+    // cmd.exe uses the same exit code for a missing shim and a real failure.
+    if (!explicit && !local && process.platform === "win32" && npmTool && !onPath(bin)) {
+      skip();
+      continue;
+    }
+    console.log("memro land: checking with " + command + " (from " + source + ")");
     let result;
-    if (source === ".memro/land-test") result = run(command, [], { ...options, shell: true });
+    if (explicit) result = run(command, [], { ...options, shell: true });
     else if (local) result = run(process.execPath, [local, ...args], options);
     else if (process.platform === "win32" && npmTool) result = run(command, [], { ...options, shell: true });
     else result = run(bin, args, options);
+    if (!explicit && !local && result.error?.code === "ENOENT") {
+      skip();
+      continue;
+    }
     if (result.status === 0 && !result.error) continue;
     const reason = result.error?.code === "ETIMEDOUT" ? "timed out after " + timeout / 1000 + "s"
       : result.error?.code || result.signal || "exit " + result.status;

@@ -186,8 +186,10 @@ check: go -C server vet ./...
 ```
 
 `--test` overrides only the test command. Checks run even without tests.
-Install the tools before landing. A missing tool, failed check or timeout stops
-the landing and releases the queue. Each check has 120 seconds at most.
+If an automatically detected checker is missing, land names it and skips it.
+Install the tool or add a `check:` line to require it. A missing explicit
+checker, a failed check or a timeout stops the landing and releases the queue.
+Each check has 120 seconds at most.
 Set `MEMRO_LAND_CHECK_SECONDS` to a smaller positive value to shorten it.
 
 On failure the CLI reports compiler diagnostics and looks for matching files
