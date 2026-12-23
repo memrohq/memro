@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // The "use Memro automatically" note `memro connect` adds to each tool's
 // global instructions file, between markers so it can be updated in place and
 // removed by `memro disconnect`. The MCP server sends the same guidance to

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, Icon, PageHeader, Modal, Drawer, Empty, Skeleton, timeAgo } from "../components/ui";
 import { api } from "../lib/api";

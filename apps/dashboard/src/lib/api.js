@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * The dashboard talks to the Memro API with the session token from email
  * sign-in. It never holds an agent's private key: tools use API keys, and

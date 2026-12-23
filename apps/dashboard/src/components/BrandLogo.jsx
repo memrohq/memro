@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import {
   siAirtable, siAsana, siBitbucket, siBuildkite, siCircleci, siClickup, siCoda, siConfluence, siDatadog,
   siDiscord, siFigma, siGithub, siGitlab, siGrafana, siHubspot, siIntercom, siJira, siLinear, siNetlify,

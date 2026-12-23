@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // memrod is Memro's agent runtime: it starts the agent CLIs people already use
 // (Claude Code, Codex) on a task and routes their permission prompts to the
 // Memro apps (ADR 0039). `npx memro-cli run` hands its arguments to it.

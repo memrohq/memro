@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """
 Calls every MCP tool through the Streamable HTTP transport against a running
 Memro API. Skipped unless MEMRO_TEST_BASE_URL is set.

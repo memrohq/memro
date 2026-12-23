@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package engine implements memory search, reasoning, conflict resolution and
 // consolidation on top of Postgres + pgvector.
 package engine

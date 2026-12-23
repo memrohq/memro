@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Status reads only a bounded, projected cache. The detached process imports
 // the scanners and reads Git objects. It never modifies a session or a lease.
 import fs from "node:fs";

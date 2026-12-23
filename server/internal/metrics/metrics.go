@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package metrics defines the Prometheus metrics exposed on /metrics. Names
 // match the Rust backend so existing dashboards keep working.
 package metrics

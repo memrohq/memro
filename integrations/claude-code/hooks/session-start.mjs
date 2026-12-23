@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // SessionStart hook: recall this project's memories from Memro and hand them
 // to Claude with the "use Memro" note, so a session starts with the project's
 // decisions instead of relying on the model to call `recall` first. Any failure

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Compare the full UserPromptSubmit hook with the cloud conflict scan disabled
 // and enabled. Git worktrees and a local deterministic API server are used;
 // conflict detection in the enabled arm runs in its detached worker.

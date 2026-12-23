@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Controlled 4-arm ablation runner for graph retrieval & temporal conflict resolution.
 
 Evaluates 4 arms on identical questions, dataset snapshots, models, prompts, and server settings:

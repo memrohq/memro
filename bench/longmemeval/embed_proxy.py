@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """A caching OpenAI-compatible /v1/embeddings relay for the benchmark.
 
 Memro's server is pointed at it (EMBEDDING_BASE_URL). Every text's embedding

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Memro's local coordinator (memro ADR 0038): holds this machine's file claims
 // in memory on 127.0.0.1, so agents on one machine coordinate in milliseconds
 // and never touch the cloud per edit. Every few seconds it syncs one batch to

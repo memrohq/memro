@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // MCP clients `memro connect` knows how to configure. Each entry says where
 // the client keeps its MCP config, how to tell it is installed, and how to add
 // or remove the Memro server in that file's format.
