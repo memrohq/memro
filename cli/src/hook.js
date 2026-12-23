@@ -174,11 +174,19 @@ async function handleInBudget(input, cfg, tool, budgetMs = PROMPT_BUDGET_MS) {
   if (input.hook_event_name !== "UserPromptSubmit" || !cfg) return full;
   let timer;
   const late = new Promise((done) => { timer = setTimeout(() => done(LATE), budgetMs); });
-  const out = await Promise.race([full, late]);
-  clearTimeout(timer);
-  if (out !== LATE) return out;
-  log({ tool, session: sessionOf(input, tool), outcome: "prompt-over-budget" });
-  return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
+  let outcome = "prompt-over-budget";
+  try {
+    const out = await Promise.race([full, late]);
+    if (out !== LATE) return out;
+  } catch {
+    outcome = "prompt-failed";
+  } finally {
+    // A rejected status request must not keep the hook alive until the deadline.
+    clearTimeout(timer);
+  }
+  const session = sessionOf(input, tool);
+  log({ tool, session, outcome }, true);
+  return coordination.onPrompt(input, rulesOnly(input, tool), { session });
 }
 const LATE = Symbol("late");
 
@@ -1882,12 +1890,12 @@ const reports = [];
 /** Append one coordination event to ~/.memro/hooks/log.jsonl, for `memro`
  * and the benchmark to count waits and refusals, and report it to Memro so the
  * apps show conflicts from every machine. Never fails the hook. */
-function log(event) {
+function log(event, localOnly = false) {
   try {
     fs.mkdirSync(path.join(memroHome(), ".memro", "hooks"), { recursive: true });
     appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
-  if (!reportTo) return;
+  if (localOnly || !reportTo) return;
   const { session, tool, outcome, resource = "", holder = "", command, term } = event;
   reports.push(call(reportTo, "/coordination/events", { events: [{ session, tool, outcome, resource, holder, detail: command || term || "" }] }, session).catch(() => {}));
 }
