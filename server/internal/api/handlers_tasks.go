@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -289,6 +290,8 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		taskInternalError(w, "Failed to check for overlapping work", err)
 		return
 	}
+	// A task that runs after another one continues it; it doesn't duplicate it.
+	overlaps = slices.DeleteFunc(overlaps, func(o store.TaskOverlap) bool { return o.Kind == "task" && slices.Contains(req.After, o.ID) })
 	if len(overlaps) > 0 && !req.AllowDuplicate {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "possible duplicate work", "overlaps": overlaps})
 		return

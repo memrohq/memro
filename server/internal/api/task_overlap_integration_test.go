@@ -302,3 +302,19 @@ func TestTaskDuplicateWorkDetectionAndPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskDependentIsNotDuplicateOfItsParent(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	parent := createOverlapTask(t, e, owner.key, "E2E task A", []string{"cli/src/hook.js"})
+	status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "E2E task B", "brief": "runs after A", "paths": []string{"cli/src/hook.js"}, "after": []string{parent.ID},
+	})
+	e.must(201, status, body, "a dependent task is created without a duplicate warning")
+	status, body = taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "E2E task C", "brief": "independent", "paths": []string{"cli/src/hook.js"},
+	})
+	if status != 409 {
+		t.Fatalf("an unrelated task on the same file = %d, body %s; want 409", status, body)
+	}
+}
