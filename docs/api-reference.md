@@ -478,29 +478,41 @@ signed requests get `403`.
 
 ## Connectors
 
-Slack and GitHub connections that sync into the agent's memory (see
-[Connectors](connectors.md)). Dashboard session only: API keys and signed
-requests get `403`.
+[Connectors](connectors.md) sync provider content into the agent's memory.
+These routes require a dashboard session. API keys and signed requests get `403`.
 
 | | |
 |---|---|
 | `GET /connectors` | `{"providers": [{"name", "enabled", "sources_managed_by"}], "connections": [Connection]}` |
-| `POST /connectors/{provider}/authorize` | `provider` is `slack` or `github` → `{"url"}`. Open `url` in the same browser; it sets a short-lived cookie checked on the way back. `503` if the connector isn't configured. |
-| `GET /connectors/{id}/sources` | `[{"id", "name", "private", "enabled", "last_synced_at"}]` — Slack channels or GitHub repositories |
-| `PUT /connectors/{id}/sources` | Slack only. Body `{"enabled": {"C0123": true, "C0456": false}}` (≤ 500) → the updated list. `400` with a message for a channel you can't use. |
+| `POST /connectors/{provider}/authorize` | For enabled providers with `kind: "oauth"`, returns `{"url"}`. Open it in the same browser for the callback cookie. `503` if the connector isn't configured. |
+| `POST /connectors/{provider}/token` | For enabled providers with `kind: "token"`, send `{"fields": {"token": "…"}}` using the names in the provider's `fields` array. |
+| `GET /connectors/{id}/sources` | `[{"id", "name", "private", "enabled", "last_synced_at"}]` |
+| `PUT /connectors/{id}/sources` | For `sources_managed_by: "memro"`, send `{"enabled": {"C0123": true, "C0456": false}}` (≤ 500) to get the updated list. |
 | `POST /connectors/{id}/sync` | Sync now; also resumes a paused connection. `202` |
 | `DELETE /connectors/{id}` | Disconnect. `?delete_memories=true` also deletes its memories. → `{"deleted_memories": n}` |
 
 A `Connection` is `{"id", "provider", "account_id", "account_name",
 "external_user_id", "external_user_name", "status", "status_detail",
 "created_at", "last_synced_at", "sources_enabled", "sources_total",
-"memories", "pending_jobs", "manage_url"}`. `status` is `active`, `paused`
-(memory limit reached, or suspended on GitHub), `error` (sync keeps failing;
-`status_detail` says why) or `revoked` (reconnect to use it again).
+"memories", "pending_jobs", "manage_url", "last_error", "items_synced_total",
+"items_synced_last_run", "sync_lag_seconds", "next_retry_at"}`. `status` is
+`active`, `paused`, `error` or `revoked`. Reconnect a revoked account.
 
-Called by providers, not by you: `GET /connectors/{provider}/callback`
-(OAuth redirect), `POST /connectors/slack/events` (Slack signature) and
-`POST /connectors/github/webhook` (`X-Hub-Signature-256`).
+Read the status card from `GET /connectors` → `connections[]`. All health fields are read-only.
+The scheduler syncs each source independently, so a run means one full source pass across all pages.
+
+| Field | Meaning |
+|---|---|
+| `last_synced_at` | RFC 3339 time of the most recently completed source pass, or `null` before the first completion. |
+| `last_error` | Plain English explanation of an outstanding error or scheduled retry. Empty string when clear. `status_detail` retains the connection-level reason for a pause, error or revocation. |
+| `items_synced_total` | Current distinct live source items across this connection, excluding tombstones. Slack counts individual messages. `memories` counts chunks separately. |
+| `items_synced_last_run` | Source records processed in the last completed pass, including unchanged records and work queued for rendering. Starts at zero. An interrupted page contributes only when it finishes. |
+| `sync_lag_seconds` | Whole seconds since `last_synced_at`, clamped at zero, or `null` before the first completion. |
+| `next_retry_at` | Earliest scheduled retry time in RFC 3339, or `null` when none is pending. Ordinary sync jobs are excluded. |
+
+OAuth redirects use `GET /connectors/{provider}/callback`. Slack events use
+`POST /connectors/slack/events`. The other six native providers use
+`POST /connectors/{provider}/webhook`. Catalog providers use polling.
 
 ---
 

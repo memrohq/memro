@@ -178,6 +178,22 @@ func TestCatalogConnectorEndToEnd(t *testing.T) {
 		t.Fatalf("first pass requests = %+v", f.requests)
 	}
 
+	// Assert the public card contract with raw JSON, including keys that
+	// must be present when null. Internal Go fields could hide a tag typo.
+	resp, raw := e.call("GET", "/connectors", nil, nil)
+	var card struct {
+		Connections []map[string]any `json:"connections"`
+	}
+	if resp.StatusCode != 200 || json.Unmarshal(raw, &card) != nil || len(card.Connections) != 1 {
+		t.Fatalf("connections: %d %s", resp.StatusCode, raw)
+	}
+	health := card.Connections[0]
+	_, hasRetry := health["next_retry_at"]
+	if !hasRetry || health["next_retry_at"] != nil || health["last_synced_at"] == nil ||
+		health["last_error"] != "" || health["items_synced_total"] != float64(13) ||
+		health["items_synced_last_run"] != float64(13) || health["sync_lag_seconds"] == nil {
+		t.Fatalf("missing or wrong connection health: %v", health)
+	}
 	// A second pass starts from page one with the checkpoint as a filter.
 	f.requests = nil
 	if resp, b := e.call("POST", "/connectors/"+conn.ID.String()+"/sync", nil, nil); resp.StatusCode != 202 {

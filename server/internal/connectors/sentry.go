@@ -7,9 +7,8 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+
 	"net/http"
 	"net/url"
 	"strconv"
@@ -89,6 +88,9 @@ func (p *sentryProvider) complete(ctx context.Context, q url.Values) (*authorize
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if err := apiStatus("Sentry", resp); err != nil {
+		return nil, err
+	}
 
 	var tResp sentryTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
@@ -156,17 +158,9 @@ func (p *sentryProvider) get(ctx context.Context, token, path string, out any) e
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return &revokedError{"Sentry authorization revoked or expired."}
+	if err := apiStatus("Sentry", resp); err != nil {
+		return err
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return &rateLimitedError{after: time.Minute}
-	}
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sentry api status %d: %s", resp.StatusCode, string(b))
-	}
-
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
@@ -194,7 +188,7 @@ func (p *sentryProvider) call(ctx context.Context, c *conn, path string, out any
 		return "", err
 	}
 	defer resp.Body.Close()
-	if err := apiStatus("sentry", resp); err != nil {
+	if err := apiStatus("Sentry", resp); err != nil {
 		return "", err
 	}
 	return parseSentryNextCursor(resp.Header.Get("Link")), json.NewDecoder(resp.Body).Decode(out)
@@ -209,7 +203,7 @@ func (p *sentryProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobItem:
 		return p.syncIssue(ctx, c, j.Key)
 	default:
-		return &permanentError{"unknown sentry job " + j.Kind}
+		return &permanentError{msg: "unknown sentry job " + j.Kind}
 	}
 }
 
@@ -277,12 +271,12 @@ func (p *sentryProvider) syncProject(ctx context.Context, c *conn, projectSlug s
 		}
 	}
 	if next != "" && len(issues) > 0 {
-		if err := p.m.saveCursor(ctx, c.ID, projectSlug, next, false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, projectSlug, next, false, len(issues)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, projectSlug, nil, 0)
 	}
-	return p.m.saveCursor(ctx, c.ID, projectSlug, "", true)
+	return p.m.saveCursor(ctx, c.ID, projectSlug, "", true, len(issues))
 }
 
 func (p *sentryProvider) syncIssue(ctx context.Context, c *conn, issueID string) error {
@@ -302,8 +296,7 @@ func (p *sentryProvider) syncIssue(ctx context.Context, c *conn, issueID string)
 func (p *sentryProvider) ingest(ctx context.Context, c *conn, issue *sentryIssue) error {
 	var ev sentryEvent
 	_, err := p.call(ctx, c, fmt.Sprintf("/issues/%s/events/latest/", url.PathEscape(issue.ID)), &ev)
-	var pe *permanentError
-	if errors.As(err, &pe) {
+	if inaccessible(err) {
 		return p.m.storeItem(ctx, c, sentryItem(issue, nil)) // no event to show
 	}
 	if err != nil {
@@ -397,21 +390,6 @@ func (m *Manager) SentryWebhook(ctx context.Context, hdr http.Header, body []byt
 		}
 	}
 
-	deliveryID := hdr.Get("Request-ID")
-	if deliveryID == "" {
-		deliveryID = hdr.Get("Request-Id")
-	}
-	if deliveryID != "" {
-		claimed, err := m.ClaimWebhookDelivery(ctx, ProviderSentry, deliveryID)
-		if err != nil {
-			return http.StatusInternalServerError
-		}
-		if !claimed {
-			metrics.ConnectorWebhooks.WithLabelValues(ProviderSentry, "duplicate").Inc()
-			return http.StatusOK
-		}
-	}
-
 	var p sentryWebhookPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return http.StatusBadRequest
@@ -431,26 +409,15 @@ func (m *Manager) SentryWebhook(ctx context.Context, hdr http.Header, body []byt
 		return http.StatusOK
 	}
 
-	if m.deps.Pool == nil {
-		return http.StatusOK
-	}
-
-	conns, err := m.connectionsWithSource(ctx, ProviderSentry, "", slug)
-	if err != nil {
-		return http.StatusOK
-	}
-
-	for _, c := range conns {
-		if p.Action == "archived" {
-			if cc, err := m.open(ctx, c); err == nil {
-				_ = m.removeItem(ctx, cc, "issue:"+issueID)
-			}
-			continue
+	ch := webhookChange{source: slug, kind: jobItem, key: issueID, delay: 5 * time.Second}
+	if p.Action == "archived" {
+		ch.deleteKey = "issue:" + issueID
+		if stamp := hdr.Get("Sentry-Hook-Timestamp"); stamp != "" {
+			sec, _ := strconv.ParseInt(stamp, 10, 64)
+			ch.deletedAt = time.Unix(sec, 0)
 		}
-		_ = m.enqueue(ctx, nil, c.ID, jobItem, issueID, nil, 5*time.Second)
 	}
-
-	return http.StatusOK
+	return m.receiveChange(ctx, ProviderSentry, hdr.Get("Request-ID"), ch)
 }
 
 // parseSentryNextCursor parses Sentry pagination Link header:

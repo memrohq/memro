@@ -190,8 +190,8 @@ func sentryItem(issue *sentryIssue, latestEvent *sentryEvent) item {
 		Header:    header,
 		Body:      body,
 		Type:      domain.Episodic,
-		EventDate: &eventDate,
-		Meta:      meta,
+		EventDate: &eventDate, Version: eventDate,
+		Meta: meta,
 	}
 }
 

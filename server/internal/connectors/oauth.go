@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -78,7 +80,7 @@ func (m *Manager) refreshToken(ctx context.Context, c *conn, ep tokenEndpoint, f
 	}
 	latest := map[string]any{}
 	if _, err := m.sealer.Open(sealed, c.ID.String(), &latest); err != nil {
-		return "", &permanentError{"cannot decrypt connector credentials: " + err.Error()}
+		return "", &permanentError{msg: "cannot decrypt connector credentials: " + err.Error()}
 	}
 	if tok, _ := latest["access_token"].(string); tok != "" && tok != c.str("access_token") {
 		c.creds = latest
@@ -154,17 +156,22 @@ func (m *Manager) exchangeRefresh(ctx context.Context, ep tokenEndpoint, refresh
 		return nil, fmt.Errorf("refresh token: %w", err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	var t refreshedToken
-	_ = json.Unmarshal(raw, &t)
 	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, &rateLimitedError{after: time.Minute}
-	case resp.StatusCode >= 500:
-		return nil, fmt.Errorf("refresh token: provider status %d", resp.StatusCode)
-	case resp.StatusCode >= 400 || t.AccessToken == "":
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout:
+		return nil, apiStatus("The provider", resp)
+	case resp.StatusCode >= 400:
 		// invalid_grant and friends: the grant is gone; only a new sign-in helps.
-		return nil, &revokedError{"The provider refused to renew access (" + truncate(t.Error, 60) + "). Reconnect it."}
+		return nil, &revokedError{"The provider refused to renew access. Reconnect it."}
+	}
+	var t refreshedToken
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&t); err != nil {
+		return nil, fmt.Errorf("invalid token refresh response")
+	}
+	if t.Error != "" {
+		return nil, &revokedError{"The provider refused to renew access. Reconnect it."}
+	}
+	if t.AccessToken == "" {
+		return nil, fmt.Errorf("missing refreshed access token")
 	}
 	return &t, nil
 }
@@ -199,25 +206,42 @@ func (m *Manager) oauthDo(ctx context.Context, c *conn, ep tokenEndpoint, build 
 	}
 }
 
-// apiStatus maps a provider API status to the job error it implies. 403
-// means the token cannot read this one thing (a project the user lost access
-// to), not that the connection is gone.
+// apiStatus classifies provider failures without including response bodies,
+// URLs or tokens in durable job errors. The job queue owns the retry budget.
 func apiStatus(provider string, resp *http.Response) error {
+	return providerStatus(provider, resp.StatusCode, resp.Header)
+}
+
+func providerStatus(provider string, status int, h http.Header) error {
 	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		after := time.Minute
-		if s := resp.Header.Get("Retry-After"); s != "" {
-			if d, err := time.ParseDuration(strings.TrimSpace(s) + "s"); err == nil && d > 0 {
-				after = min(d, time.Hour)
-			}
-		}
-		return &rateLimitedError{after: after}
-	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return &permanentError{fmt.Sprintf("%s: no access (%d): %s", provider, resp.StatusCode, string(b))}
-	case resp.StatusCode >= 400:
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return fmt.Errorf("%s api status %d: %s", provider, resp.StatusCode, string(b))
+	case status == http.StatusTooManyRequests || (status == http.StatusForbidden && (h.Get("Retry-After") != "" || h.Get("X-RateLimit-Remaining") == "0")):
+		return &rateLimitedError{after: retryAfter(h, time.Minute)}
+	case status == http.StatusUnauthorized:
+		return &revokedError{provider + " no longer accepts this connection. Reconnect it."}
+	case status >= 500 || status == http.StatusRequestTimeout || status == http.StatusConflict:
+		return fmt.Errorf("%s temporarily unavailable (HTTP %d)", provider, status)
+	case status >= 400:
+		return &permanentError{status: status, msg: fmt.Sprintf("%s refused the request (HTTP %d). Check access and the selected sources.", provider, status)}
 	}
 	return nil
+}
+
+// Only an explicit access denial or missing resource may remove content.
+func inaccessible(err error) bool {
+	var pe *permanentError
+	return errors.As(err, &pe) && (pe.status == http.StatusForbidden || pe.status == http.StatusNotFound || pe.status == http.StatusGone)
+}
+
+func retryAfter(h http.Header, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if s, err := strconv.ParseUint(v, 10, 32); err == nil {
+		return max(time.Duration(s)*time.Second, time.Second)
+	}
+	if at, err := http.ParseTime(v); err == nil {
+		return max(time.Until(at), time.Second)
+	}
+	if reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		return max(time.Until(time.Unix(reset, 0))+time.Second, time.Second)
+	}
+	return fallback
 }

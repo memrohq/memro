@@ -57,30 +57,6 @@ func (m *Manager) connectionsForAccount(ctx context.Context, provider, accountID
 	return out, rows.Err()
 }
 
-// connectionsWithSource returns the active connections of a provider that
-// sync sourceID (a project, team or repository), optionally only those of
-// one account. Webhooks use it to reach exactly the connections whose user
-// chose that source.
-func (m *Manager) connectionsWithSource(ctx context.Context, provider, accountID, sourceID string) ([]*Connection, error) {
-	rows, err := m.deps.Pool.Query(ctx, `SELECT `+connectionColumns+` FROM connector_connections c
-		WHERE c.provider = $1 AND c.status = 'active' AND ($2 = '' OR c.account_id = $2)
-			AND EXISTS (SELECT 1 FROM connector_sources s WHERE s.connection_id = c.id AND s.external_id = $3 AND s.enabled)`,
-		provider, accountID, sourceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*Connection
-	for rows.Next() {
-		c, err := scanConnection(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
 // saveConnection creates the connection or, when the agent reconnects the
 // same account, replaces its credentials and reactivates it.
 func (m *Manager) saveConnection(ctx context.Context, agentID string, tenantID uuid.UUID, provider string, a *authorized) (uuid.UUID, error) {
@@ -171,32 +147,39 @@ func (m *Manager) replaceSources(ctx context.Context, connID uuid.UUID, list []S
 
 func (m *Manager) setSourceEnabled(ctx context.Context, connID uuid.UUID, id string, enabled bool) error {
 	_, err := m.deps.Pool.Exec(ctx, `UPDATE connector_sources SET enabled = $3,
-		cursor = CASE WHEN $3 THEN cursor ELSE '' END WHERE connection_id = $1 AND external_id = $2`, connID, id, enabled)
+		items_in_run = CASE WHEN $3 THEN items_in_run ELSE 0 END, cursor = CASE WHEN $3 THEN cursor ELSE '' END WHERE connection_id = $1 AND external_id = $2`, connID, id, enabled)
 	return err
 }
 
 // sourceItemKeys lists the keys of the items stored under one source.
 func (m *Manager) sourceItemKeys(ctx context.Context, connID uuid.UUID, sourceID string) ([]string, error) {
-	rows, err := m.deps.Pool.Query(ctx, `SELECT item_key FROM connector_items WHERE connection_id = $1 AND source_id = $2`, connID, sourceID)
+	rows, err := m.deps.Pool.Query(ctx, `SELECT item_key FROM connector_items WHERE connection_id = $1 AND source_id = $2 AND NOT deleted`, connID, sourceID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-func (m *Manager) saveCursor(ctx context.Context, connID uuid.UUID, id, cursor string, finished bool) error {
-	q := `UPDATE connector_sources SET cursor = $3 WHERE connection_id = $1 AND external_id = $2`
-	if finished {
-		q = `UPDATE connector_sources SET cursor = $3, last_synced_at = NOW() WHERE connection_id = $1 AND external_id = $2`
-	}
-	if _, err := m.deps.Pool.Exec(ctx, q, connID, id, cursor); err != nil {
+// saveCursor commits a page only after all of its items have been accepted.
+// On the last page publish the entire pass and reset the source accumulator
+// in the same statement. Concurrent sources have independent accumulators.
+func (m *Manager) saveCursor(ctx context.Context, connID uuid.UUID, id, cursor string, finished bool, items int) error {
+	if !finished {
+		_, err := m.deps.Pool.Exec(ctx, `UPDATE connector_sources SET cursor = $3, items_in_run = items_in_run + $4
+			WHERE connection_id = $1 AND external_id = $2 AND enabled`, connID, id, cursor, items)
 		return err
 	}
-	if finished {
-		_, err := m.deps.Pool.Exec(ctx, `UPDATE connector_connections SET last_synced_at = NOW() WHERE id = $1`, connID)
-		return err
-	}
-	return nil
+	_, err := m.deps.Pool.Exec(ctx, `WITH previous AS (
+		SELECT items_in_run FROM connector_sources
+		WHERE connection_id = $1 AND external_id = $2 AND enabled FOR UPDATE
+	), finished AS (
+		UPDATE connector_sources SET cursor = $3, last_synced_at = NOW(), items_in_run = 0
+		FROM previous WHERE connection_id = $1 AND external_id = $2
+		RETURNING previous.items_in_run AS prior_count
+	)
+	UPDATE connector_connections SET last_synced_at = NOW(), items_synced_last_run = finished.prior_count + $4
+	FROM finished WHERE id = $1`, connID, id, cursor, items)
+	return err
 }
 
 // --- OAuth state --------------------------------------------------------------------

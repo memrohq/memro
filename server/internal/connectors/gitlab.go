@@ -5,7 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"log/slog"
+
 	"net/http"
 	"net/url"
 	"slices"
@@ -88,6 +88,9 @@ func (p *gitlabProvider) complete(ctx context.Context, q url.Values) (*authorize
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if err := apiStatus("GitLab", resp); err != nil {
+		return nil, err
+	}
 
 	var tResp gitlabTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
@@ -113,6 +116,9 @@ func (p *gitlabProvider) complete(ctx context.Context, q url.Values) (*authorize
 		return nil, err
 	}
 	defer uResp.Body.Close()
+	if err := apiStatus("GitLab", uResp); err != nil {
+		return nil, err
+	}
 
 	var user gitlabUser
 	if err := json.NewDecoder(uResp.Body).Decode(&user); err != nil {
@@ -164,7 +170,7 @@ func (p *gitlabProvider) apiGetPage(ctx context.Context, c *conn, path string, o
 		return "", err
 	}
 	defer resp.Body.Close()
-	if err := apiStatus("gitlab", resp); err != nil {
+	if err := apiStatus("GitLab", resp); err != nil {
 		return "", err
 	}
 	return resp.Header.Get("X-Next-Page"), json.NewDecoder(resp.Body).Decode(out)
@@ -179,7 +185,7 @@ func (p *gitlabProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobItem:
 		return p.syncMR(ctx, c, j.Key)
 	default:
-		return &permanentError{"unknown gitlab job " + j.Kind}
+		return &permanentError{msg: "unknown gitlab job " + j.Kind}
 	}
 }
 
@@ -249,7 +255,7 @@ func (p *gitlabProvider) syncProject(ctx context.Context, c *conn, projectIDStr 
 	if next != "" && len(mrs) > 0 {
 		st.Cursor = next
 		b, _ := json.Marshal(st)
-		if err := p.m.saveCursor(ctx, c.ID, projectIDStr, string(b), false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, projectIDStr, string(b), false, len(mrs)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, projectIDStr, nil, 0)
@@ -260,7 +266,11 @@ func (p *gitlabProvider) syncProject(ctx context.Context, c *conn, projectIDStr 
 	if st.Checkpoint != "" {
 		pq.Set("updated_after", st.Checkpoint)
 	}
-	if err := p.apiGet(ctx, c, fmt.Sprintf("/projects/%s/pipelines?%s", url.PathEscape(projectIDStr), pq.Encode()), &pipelines); err == nil {
+	if err := p.apiGet(ctx, c, fmt.Sprintf("/projects/%s/pipelines?%s", url.PathEscape(projectIDStr), pq.Encode()), &pipelines); err != nil {
+		if !inaccessible(err) {
+			return err
+		}
+	} else {
 		for i := range pipelines {
 			if err := p.ingestPipelineFailure(ctx, c, projectIDStr, &pipelines[i]); err != nil {
 				return err
@@ -268,7 +278,7 @@ func (p *gitlabProvider) syncProject(ctx context.Context, c *conn, projectIDStr 
 		}
 	}
 	b, _ := json.Marshal(syncState{Checkpoint: laterOf(st.Checkpoint, st.High)})
-	return p.m.saveCursor(ctx, c.ID, projectIDStr, string(b), true)
+	return p.m.saveCursor(ctx, c.ID, projectIDStr, string(b), true, len(mrs)+len(pipelines))
 }
 
 func (p *gitlabProvider) syncMR(ctx context.Context, c *conn, key string) error {
@@ -317,8 +327,8 @@ func (p *gitlabProvider) ingestMR(ctx context.Context, c *conn, projectID string
 		Header:    header,
 		Body:      body,
 		Type:      domain.Episodic,
-		EventDate: &evDate,
-		Meta:      meta,
+		EventDate: &evDate, Version: evDate,
+		Meta: meta,
 	}
 	return p.m.storeItem(ctx, c, it)
 }
@@ -341,8 +351,8 @@ func (p *gitlabProvider) ingestPipelineFailure(ctx context.Context, c *conn, pro
 		Header:    header,
 		Body:      body,
 		Type:      domain.Episodic,
-		EventDate: &evDate,
-		Meta:      meta,
+		EventDate: &evDate, Version: evDate,
+		Meta: meta,
 	}
 	return p.m.storeItem(ctx, c, it)
 }
@@ -420,18 +430,18 @@ func (m *Manager) GitLabWebhook(ctx context.Context, hdr http.Header, body []byt
 		return http.StatusOK
 	}
 	projectIDStr := strconv.Itoa(p.Project.ID)
-	conns, err := m.connectionsWithSource(ctx, ProviderGitLab, "", projectIDStr)
-	if err != nil {
-		slog.Error("gitlab webhook", "err", err)
+	ch := webhookChange{source: projectIDStr, delay: 5 * time.Second}
+	switch {
+	case p.ObjectKind == "merge_request" && p.ObjectAttributes.IID > 0:
+		ch.kind, ch.key = jobItem, fmt.Sprintf("%s:%d", projectIDStr, p.ObjectAttributes.IID)
+	case p.ObjectKind == "pipeline":
+		ch.kind, ch.key = jobSync, projectIDStr
+	default:
 		return http.StatusOK
 	}
-	for _, c := range conns {
-		switch {
-		case p.ObjectKind == "merge_request" && p.ObjectAttributes.IID > 0:
-			_ = m.enqueue(ctx, nil, c.ID, jobItem, fmt.Sprintf("%s:%d", projectIDStr, p.ObjectAttributes.IID), nil, 5*time.Second)
-		case p.ObjectKind == "pipeline":
-			_ = m.enqueue(ctx, nil, c.ID, jobSync, projectIDStr, nil, 5*time.Second)
-		}
+	deliveryID := hdr.Get("Idempotency-Key")
+	if deliveryID == "" {
+		deliveryID = hdr.Get("X-Gitlab-Event-UUID")
 	}
-	return http.StatusOK
+	return m.receiveChange(ctx, ProviderGitLab, deliveryID, ch)
 }

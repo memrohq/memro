@@ -108,6 +108,9 @@ func (p *notionProvider) complete(ctx context.Context, q url.Values) (*authorize
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if err := apiStatus("Notion", resp); err != nil {
+		return nil, err
+	}
 
 	var tResp notionTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
@@ -172,10 +175,7 @@ func (p *notionProvider) request(ctx context.Context, token, method, path string
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return &revokedError{"Notion authorization revoked or expired."}
-	}
-	if err := apiStatus("notion", resp); err != nil {
+	if err := apiStatus("Notion", resp); err != nil {
 		return err
 	}
 
@@ -197,7 +197,7 @@ func (p *notionProvider) handle(ctx context.Context, c *conn, j *job) error {
 		}
 		return p.syncPage(ctx, c, j.Key, false)
 	default:
-		return &permanentError{"unknown notion job " + j.Kind}
+		return &permanentError{msg: "unknown notion job " + j.Kind}
 	}
 }
 
@@ -319,8 +319,10 @@ func (p *notionProvider) syncSource(ctx context.Context, c *conn, sourceID strin
 	err = p.request(ctx, token, http.MethodPost, fmt.Sprintf("/databases/%s/query", sourceID), qBody, &qRes)
 	if err == nil {
 		for _, pg := range qRes.Results {
-			if pg.Archived {
-				_ = p.m.removeItem(ctx, c, "page:"+pg.ID)
+			if pg.Archived || pg.InTrash {
+				if err := p.m.removeItemAt(ctx, c, "page:"+pg.ID, pg.LastEditedTime); err != nil {
+					return err
+				}
 				continue
 			}
 			blocks, err := p.fetchBlocks(ctx, token, pg.ID)
@@ -337,7 +339,7 @@ func (p *notionProvider) syncSource(ctx context.Context, c *conn, sourceID strin
 		if qRes.HasMore && qRes.NextCursor != "" {
 			st.Cursor = qRes.NextCursor
 			b, _ := json.Marshal(st)
-			if err := p.m.saveCursor(ctx, c.ID, sourceID, string(b), false); err != nil {
+			if err := p.m.saveCursor(ctx, c.ID, sourceID, string(b), false, len(qRes.Results)); err != nil {
 				return err
 			}
 			return p.m.enqueue(ctx, nil, c.ID, jobSync, sourceID, nil, 0)
@@ -347,9 +349,14 @@ func (p *notionProvider) syncSource(ctx context.Context, c *conn, sourceID strin
 			return err
 		}
 		b, _ := json.Marshal(syncState{Checkpoint: laterOf(st.Checkpoint, st.High)})
-		return p.m.saveCursor(ctx, c.ID, sourceID, string(b), true)
+		return p.m.saveCursor(ctx, c.ID, sourceID, string(b), true, len(qRes.Results))
 	}
 
+	// Only a missing database indicates a possible standalone page.
+	var missing *permanentError
+	if !errors.As(err, &missing) || missing.status != http.StatusNotFound {
+		return err
+	}
 	// Not a database: a page. Sync it and its sub-pages, and re-check every
 	// page stored under it, so ones moved away or no longer shared are removed.
 	keys, err := p.m.sourceItemKeys(ctx, c.ID, sourceID)
@@ -366,7 +373,7 @@ func (p *notionProvider) syncSource(ctx context.Context, c *conn, sourceID strin
 	if err := p.syncPage(ctx, c, sourceID, true); err != nil {
 		return err
 	}
-	return p.m.saveCursor(ctx, c.ID, sourceID, "", true)
+	return p.m.saveCursor(ctx, c.ID, sourceID, "", true, 1)
 }
 
 // notionSweepPages bounds the row listing that finds deleted rows.
@@ -470,15 +477,14 @@ func (p *notionProvider) syncPage(ctx context.Context, c *conn, pageID string, w
 
 	var pg notionPage
 	err := p.request(ctx, token, http.MethodGet, fmt.Sprintf("/pages/%s", pageID), nil, &pg)
-	var pe *permanentError
-	if errors.As(err, &pe) {
+	if inaccessible(err) {
 		return p.m.removeItem(ctx, c, "page:"+pageID) // deleted or no longer shared
 	}
 	if err != nil {
 		return err
 	}
 	if pg.Archived || pg.InTrash {
-		return p.m.removeItem(ctx, c, "page:"+pg.ID)
+		return p.m.removeItemAt(ctx, c, "page:"+pg.ID, pg.LastEditedTime)
 	}
 	sourceID, err := p.chosenRoot(ctx, c, token, &pg)
 	if err != nil {
@@ -546,8 +552,7 @@ func (p *notionProvider) chosenRoot(ctx context.Context, c *conn, token string, 
 			path = "/databases/" + id
 		}
 		err := p.request(ctx, token, http.MethodGet, path, nil, &up)
-		var pe *permanentError
-		if errors.As(err, &pe) {
+		if inaccessible(err) {
 			return "", nil // above here Memro cannot read
 		}
 		if err != nil {
@@ -608,8 +613,10 @@ func VerifyNotionSignature(secret, sig string, body []byte) bool {
 // notionWebhookPayload is a Notion integration webhook event
 // (developers.notion.com/reference/webhooks).
 type notionWebhookPayload struct {
-	Type        string `json:"type"` // page.created, page.content_updated, page.deleted, ...
-	WorkspaceID string `json:"workspace_id"`
+	ID          string    `json:"id"`
+	Timestamp   time.Time `json:"timestamp"`
+	Type        string    `json:"type"` // page.created, page.content_updated, page.deleted, ...
+	WorkspaceID string    `json:"workspace_id"`
 	Entity      struct {
 		ID   string `json:"id"`
 		Type string `json:"type"` // page, database, comment
@@ -654,19 +661,10 @@ func (m *Manager) NotionWebhook(ctx context.Context, hdr http.Header, body []byt
 	if pageID == "" || p.WorkspaceID == "" {
 		return http.StatusOK // database and other events: the periodic sync covers them
 	}
-	conns, err := m.connectionsForAccount(ctx, ProviderNotion, p.WorkspaceID, true)
-	if err != nil {
-		slog.Error("notion webhook", "err", err)
-		return http.StatusOK
+	ch := webhookChange{account: p.WorkspaceID, kind: jobItem, key: pageID, delay: 5 * time.Second}
+	if p.Type == "page.deleted" {
+		ch.deleteKey = "page:" + pageID
+		ch.deletedAt = p.Timestamp
 	}
-	for _, c := range conns {
-		if p.Type == "page.deleted" {
-			if cc, err := m.open(ctx, c); err == nil {
-				_ = m.removeItem(ctx, cc, "page:"+pageID)
-			}
-			continue
-		}
-		_ = m.enqueue(ctx, nil, c.ID, jobItem, pageID, nil, 5*time.Second)
-	}
-	return http.StatusOK
+	return m.receiveChange(ctx, ProviderNotion, p.ID, ch)
 }

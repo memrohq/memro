@@ -9,7 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log/slog"
+
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,6 +104,9 @@ func (p *jiraProvider) complete(ctx context.Context, q url.Values) (*authorized,
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if err := apiStatus("Jira", resp); err != nil {
+		return nil, err
+	}
 
 	var tResp jiraTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
@@ -126,6 +129,9 @@ func (p *jiraProvider) complete(ctx context.Context, q url.Values) (*authorized,
 		return nil, err
 	}
 	defer resResp.Body.Close()
+	if err := apiStatus("Jira", resResp); err != nil {
+		return nil, err
+	}
 
 	var resources []jiraAccessibleResource
 	if err := json.NewDecoder(resResp.Body).Decode(&resources); err != nil {
@@ -150,6 +156,9 @@ func (p *jiraProvider) complete(ctx context.Context, q url.Values) (*authorized,
 		return nil, err
 	}
 	defer userResp.Body.Close()
+	if err := apiStatus("Jira", userResp); err != nil {
+		return nil, err
+	}
 
 	var user struct {
 		AccountID   string `json:"accountId"`
@@ -200,7 +209,7 @@ func (p *jiraProvider) apiGet(ctx context.Context, c *conn, path string, out any
 		return err
 	}
 	defer resp.Body.Close()
-	if err := apiStatus("jira", resp); err != nil {
+	if err := apiStatus("Jira", resp); err != nil {
 		return err
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -215,7 +224,7 @@ func (p *jiraProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobItem:
 		return p.syncIssue(ctx, c, j.Key)
 	default:
-		return &permanentError{"unknown jira job " + j.Kind}
+		return &permanentError{msg: "unknown jira job " + j.Kind}
 	}
 }
 
@@ -286,13 +295,13 @@ func (p *jiraProvider) syncProject(ctx context.Context, c *conn, projectKey stri
 	if res.NextPageToken != "" && !res.IsLast && len(res.Issues) > 0 {
 		st.Cursor = res.NextPageToken
 		b, _ := json.Marshal(st)
-		if err := p.m.saveCursor(ctx, c.ID, projectKey, string(b), false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, projectKey, string(b), false, len(res.Issues)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, projectKey, nil, 0)
 	}
 	b, _ := json.Marshal(syncState{Checkpoint: laterOf(st.Checkpoint, st.High)})
-	return p.m.saveCursor(ctx, c.ID, projectKey, string(b), true)
+	return p.m.saveCursor(ctx, c.ID, projectKey, string(b), true, len(res.Issues))
 }
 
 func (p *jiraProvider) syncIssue(ctx context.Context, c *conn, issueKey string) error {
@@ -321,8 +330,8 @@ func (p *jiraProvider) ingestIssue(ctx context.Context, c *conn, issue *jiraIssu
 		Header:    header,
 		Body:      body,
 		Type:      domain.Episodic,
-		EventDate: &evDate,
-		Meta:      meta,
+		EventDate: &evDate, Version: evDate,
+		Meta: meta,
 	}
 	return p.m.storeItem(ctx, c, it)
 }
@@ -407,21 +416,14 @@ func (m *Manager) JiraWebhook(ctx context.Context, hdr http.Header, body []byte)
 	if ev.Issue.Key == "" || ev.Issue.Fields.Project.Key == "" {
 		return http.StatusOK
 	}
-	conns, err := m.connectionsWithSource(ctx, ProviderJira, jiraCloudID(ev.Issue.Self), ev.Issue.Fields.Project.Key)
-	if err != nil {
-		slog.Error("jira webhook", "err", err)
-		return http.StatusOK
-	}
-	for _, c := range conns {
-		if ev.WebhookEvent == "jira:issue_deleted" {
-			if cc, err := m.open(ctx, c); err == nil {
-				_ = m.removeItem(ctx, cc, "issue:"+ev.Issue.Key)
-			}
-			continue
+	ch := webhookChange{account: jiraCloudID(ev.Issue.Self), source: ev.Issue.Fields.Project.Key, kind: jobItem, key: ev.Issue.Key, delay: 5 * time.Second}
+	if ev.WebhookEvent == "jira:issue_deleted" {
+		ch.deleteKey = "issue:" + ev.Issue.Key
+		if ev.Timestamp > 0 {
+			ch.deletedAt = time.UnixMilli(ev.Timestamp)
 		}
-		_ = m.enqueue(ctx, nil, c.ID, jobItem, ev.Issue.Key, nil, 5*time.Second)
 	}
-	return http.StatusOK
+	return m.receiveChange(ctx, ProviderJira, hdr.Get("X-Atlassian-Webhook-Identifier"), ch)
 }
 
 // jiraCloudID is the site ID in an issue's API URL

@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -83,11 +82,8 @@ func (p *slackProvider) call(ctx context.Context, token, method string, params u
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return &rateLimitedError{after: retryAfter(resp.Header, time.Minute)}
-	}
-	if resp.StatusCode >= 500 {
-		return fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode)
+	if err := apiStatus("Slack", resp); err != nil {
+		return err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 	if err != nil {
@@ -103,10 +99,10 @@ func (p *slackProvider) call(ctx context.Context, token, method string, params u
 	if !base.OK {
 		switch base.Error {
 		case "ratelimited":
-			return &rateLimitedError{after: time.Minute}
+			return &rateLimitedError{after: retryAfter(resp.Header, time.Minute)}
 		case "invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
 			"team_access_not_granted", "org_login_required", "ekm_access_denied":
-			return &revokedError{"Slack no longer accepts this connection (" + base.Error + "). Reconnect it."}
+			return &revokedError{"Slack no longer accepts this connection. Reconnect it."}
 		case "missing_scope":
 			return &revokedError{"The Slack app is missing a permission. Reconnect to grant it."}
 		}
@@ -116,13 +112,6 @@ func (p *slackProvider) call(ctx context.Context, token, method string, params u
 		return json.Unmarshal(body, out)
 	}
 	return nil
-}
-
-func retryAfter(h http.Header, def time.Duration) time.Duration {
-	if s, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && s >= 0 {
-		return max(time.Duration(s)*time.Second, time.Second)
-	}
-	return def
 }
 
 // token returns the connection's bot token, refreshing it first when Slack
@@ -456,7 +445,7 @@ func (p *slackProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobRender:
 		return p.render(ctx, c, j.Key)
 	}
-	return &permanentError{"unknown slack job " + j.Kind}
+	return &permanentError{msg: "unknown slack job " + j.Kind}
 }
 
 // slackMessage is a message as returned by the Web API and Events API.
@@ -564,18 +553,18 @@ func (p *slackProvider) syncChannel(ctx context.Context, c *conn, channel string
 	}
 	if r.HasMore && r.Metadata.NextCursor != "" {
 		cur.Page = r.Metadata.NextCursor
-		if err := p.m.saveCursor(ctx, c.ID, channel, mustJSON(cur), false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, channel, mustJSON(cur), false, len(keep)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, channel, nil, 0)
 	}
-	return p.m.saveCursor(ctx, c.ID, channel, mustJSON(slackCursor{HW: cur.RunHW}), true)
+	return p.m.saveCursor(ctx, c.ID, channel, mustJSON(slackCursor{HW: cur.RunHW}), true, len(keep))
 }
 
 func (p *slackProvider) syncThread(ctx context.Context, c *conn, payload json.RawMessage) error {
 	var t struct{ Channel, TS string }
 	if err := json.Unmarshal(payload, &t); err != nil {
-		return &permanentError{"bad thread job"}
+		return &permanentError{msg: "bad thread job"}
 	}
 	src, err := p.m.source(ctx, c.ID, t.Channel)
 	if err != nil || src == nil || !src.Enabled {
@@ -687,7 +676,7 @@ func (p *slackProvider) updateDoc(ctx context.Context, c *conn, key, channel, ch
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, _, err := lockItem(ctx, tx, c.ID, key, channel); err != nil {
+	if _, err := lockItem(ctx, tx, c.ID, key, channel); err != nil {
 		return err
 	}
 	var raw []byte
@@ -745,12 +734,11 @@ func (p *slackProvider) render(ctx context.Context, c *conn, key string) error {
 	}
 	var doc slackDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return &permanentError{"corrupt slack document " + key}
+		return &permanentError{msg: "corrupt slack document " + key}
 	}
 	body, first := renderSlackDoc(&doc)
-	if body == "" {
-		return p.m.removeItem(ctx, c, key)
-	}
+	// Even an empty day retains the message versions in document. Rendering
+	// zero chunks clears the memories without discarding deletion history.
 	header := fmt.Sprintf("[Slack #%s · %s · %s]", doc.ChannelName, doc.Day, c.AccountName)
 	return p.m.storeItem(ctx, c, item{
 		Key: key, SourceID: sourceID, Header: header, Body: body, Type: "episodic", EventDate: &first,
@@ -792,6 +780,7 @@ func (m *Manager) SlackEvents(ctx context.Context, h http.Header, body []byte) (
 	var env struct {
 		Type      string          `json:"type"`
 		Challenge string          `json:"challenge"`
+		EventID   string          `json:"event_id"`
 		TeamID    string          `json:"team_id"`
 		Event     json.RawMessage `json:"event"`
 	}
@@ -811,39 +800,42 @@ func (m *Manager) SlackEvents(ctx context.Context, h http.Header, body []byte) (
 	}
 	_ = json.Unmarshal(env.Event, &ev)
 	result := "ignored"
-	var err error
-	switch ev.Type {
-	case "app_uninstalled":
-		result = "uninstalled"
-		err = m.revokeAccount(ctx, ProviderSlack, env.TeamID, "Memro was removed from this Slack workspace.")
-	case "tokens_revoked":
-		var t struct {
-			Tokens struct {
-				Bot []string `json:"bot"`
-			} `json:"tokens"`
-		}
-		_ = json.Unmarshal(env.Event, &t)
-		if len(t.Tokens.Bot) > 0 {
-			result = "revoked"
-			err = m.revokeAccount(ctx, ProviderSlack, env.TeamID, "Slack revoked Memro's access to this workspace.")
-		}
-	case "channel_rename", "group_rename":
-		var r struct {
-			Channel struct{ ID, Name string } `json:"channel"`
-		}
-		_ = json.Unmarshal(env.Event, &r)
-		_, err = m.deps.Pool.Exec(ctx, `UPDATE connector_sources s SET name = $3 FROM connector_connections c
+	_, err := m.delivery(ctx, ProviderSlack, env.EventID, func(tx pgx.Tx) error {
+		var err error
+		switch ev.Type {
+		case "app_uninstalled":
+			result = "uninstalled"
+			err = revokeAccount(ctx, tx, ProviderSlack, env.TeamID, "Memro was removed from this Slack workspace.")
+		case "tokens_revoked":
+			var t struct {
+				Tokens struct {
+					Bot []string `json:"bot"`
+				} `json:"tokens"`
+			}
+			_ = json.Unmarshal(env.Event, &t)
+			if len(t.Tokens.Bot) > 0 {
+				result = "revoked"
+				err = revokeAccount(ctx, tx, ProviderSlack, env.TeamID, "Slack revoked Memro's access to this workspace.")
+			}
+		case "channel_rename", "group_rename":
+			var r struct {
+				Channel struct{ ID, Name string } `json:"channel"`
+			}
+			_ = json.Unmarshal(env.Event, &r)
+			_, err = tx.Exec(ctx, `UPDATE connector_sources s SET name = $3 FROM connector_connections c
 			WHERE s.connection_id = c.id AND c.provider = 'slack' AND c.account_id = $1 AND s.external_id = $2`,
-			env.TeamID, r.Channel.ID, r.Channel.Name)
-		result = "renamed"
-	case "message":
-		channel, _ := ev.Channel.(string)
-		if channel == "" {
-			break
+				env.TeamID, r.Channel.ID, r.Channel.Name)
+			result = "renamed"
+		case "message":
+			channel, _ := ev.Channel.(string)
+			if channel == "" {
+				break
+			}
+			result = "queued"
+			_, err = m.applyChange(ctx, tx, ProviderSlack, webhookChange{account: env.TeamID, source: channel, kind: jobEvent, payload: env.Event})
 		}
-		result = "queued"
-		err = m.queueSlackEvent(ctx, env.TeamID, channel, env.Event)
-	}
+		return err
+	})
 	if err != nil {
 		slog.Error("slack event", "type", ev.Type, "err", err)
 		metrics.ConnectorWebhooks.WithLabelValues(ProviderSlack, "error").Inc()
@@ -851,27 +843,6 @@ func (m *Manager) SlackEvents(ctx context.Context, h http.Header, body []byte) (
 	}
 	metrics.ConnectorWebhooks.WithLabelValues(ProviderSlack, result).Inc()
 	return http.StatusOK, map[string]bool{"ok": true}
-}
-
-// queueSlackEvent queues a message event for every connection that syncs
-// the channel.
-func (m *Manager) queueSlackEvent(ctx context.Context, team, channel string, event json.RawMessage) error {
-	rows, err := m.deps.Pool.Query(ctx, `SELECT c.id FROM connector_connections c
-		JOIN connector_sources s ON s.connection_id = c.id AND s.external_id = $2 AND s.enabled
-		WHERE c.provider = 'slack' AND c.account_id = $1 AND c.status = 'active'`, team, channel)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := m.enqueue(ctx, nil, id, jobEvent, "", event, 0); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (p *slackProvider) applyEvent(ctx context.Context, c *conn, payload json.RawMessage) error {
@@ -884,7 +855,7 @@ func (p *slackProvider) applyEvent(ctx context.Context, c *conn, payload json.Ra
 		PrevMessag *slackMessage `json:"previous_message"`
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
-		return &permanentError{"bad slack event"}
+		return &permanentError{msg: "bad slack event"}
 	}
 	src, err := p.m.source(ctx, c.ID, ev.Channel)
 	if err != nil || src == nil || !src.Enabled {

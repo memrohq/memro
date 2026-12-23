@@ -114,6 +114,7 @@ func (m *Manager) runJob(ctx context.Context, j *job) {
 		return
 	}
 
+	var bookkeeping error
 	var rl *rateLimitedError
 	var rv *revokedError
 	var qe *quotaError
@@ -123,33 +124,48 @@ func (m *Manager) runJob(ctx context.Context, j *job) {
 	case errors.As(err, &rl):
 		result = "rate_limited"
 		log.Info("connector job rate limited", "retry_in", rl.after)
-		_ = m.retryJob(bctx, j.ID, rl.after, false, err.Error())
+		bookkeeping = m.retryJob(bctx, j.ID, rl.after, false, rl.Error())
 	case errors.As(err, &rv):
 		result = "revoked"
 		log.Warn("connector revoked", "err", err)
-		_ = m.setStatus(bctx, j.ConnectionID, StatusRevoked, rv.msg)
-		_, _ = m.deps.Pool.Exec(bctx, `DELETE FROM connector_jobs WHERE connection_id = $1`, j.ConnectionID)
+		bookkeeping = m.stopJobs(bctx, j, StatusRevoked, rv.msg)
 	case errors.As(err, &qe):
 		result = "quota"
 		log.Info("connector paused: memory limit", "err", err)
-		_ = m.setStatus(bctx, j.ConnectionID, StatusPaused, qe.msg)
-		_, _ = m.deps.Pool.Exec(bctx, `DELETE FROM connector_jobs WHERE connection_id = $1`, j.ConnectionID)
+		bookkeeping = m.stopJobs(bctx, j, StatusPaused, qe.msg)
 	case errors.As(err, &pe):
 		result = "dropped"
 		log.Warn("connector job dropped", "err", err)
-		_ = m.finishJob(bctx, j.ID)
+		bookkeeping = m.stopJobs(bctx, j, StatusError, "Sync could not read this source. Check access and try syncing again.")
 	case j.Attempts >= maxAttempts:
 		result = "failed"
 		log.Error("connector job failed", "err", err)
-		_ = m.finishJob(bctx, j.ID)
-		if j.Kind == jobSync || j.Kind == jobSources {
-			_ = m.setStatus(bctx, j.ConnectionID, StatusError, "Sync keeps failing: "+err.Error())
-		}
+		bookkeeping = m.stopJobs(bctx, j, StatusError, "Sync failed repeatedly. Check access and try syncing again.")
 	default:
 		result = "retry"
 		log.Warn("connector job will retry", "err", err)
-		_ = m.retryJob(bctx, j.ID, backoff(j.Attempts), true, err.Error())
+		bookkeeping = m.retryJob(bctx, j.ID, backoff(j.Attempts), true, "Sync was interrupted. It will retry automatically.")
 	}
+	if bookkeeping != nil {
+		log.Error("persist connector job outcome", "err", bookkeeping)
+	}
+}
+
+// Commit terminal status and queue cleanup together. A stale failure cannot
+// overwrite a revocation or affect a job removed by another worker.
+func (m *Manager) stopJobs(ctx context.Context, j *job, status, detail string) error {
+	if status == StatusError && j.Kind != jobSync && j.Kind != jobSources {
+		return m.finishJob(ctx, j.ID)
+	}
+	_, err := m.deps.Pool.Exec(ctx, `WITH stopped AS (
+		UPDATE connector_connections SET status = $3, status_detail = $4, updated_at = NOW()
+		WHERE id = $1 AND status = 'active'
+			AND EXISTS (SELECT 1 FROM connector_jobs WHERE connection_id = $1 AND id = $2)
+		RETURNING id
+	)
+	DELETE FROM connector_jobs WHERE connection_id IN (SELECT id FROM stopped)
+		AND ($3 <> 'error' OR id = $2)`, j.ConnectionID, j.ID, status, truncate(detail, 500))
+	return err
 }
 
 // backoff is 30s, 1m, 2m, … capped at an hour.

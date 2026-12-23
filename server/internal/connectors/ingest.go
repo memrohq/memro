@@ -30,7 +30,10 @@ type item struct {
 	Body      string
 	Type      domain.MemoryType
 	EventDate *time.Time
-	Meta      map[string]any
+	// Version is the provider edit time. It can differ from the event
+	// date (e.g. the date an issue was opened).
+	Version time.Time
+	Meta    map[string]any
 }
 
 // quotaError stops a sync: the agent cannot store more memories.
@@ -91,11 +94,21 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 	}
 	defer tx.Rollback(ctx)
 
-	prevHash, prevChunks, err := lockItem(ctx, tx, c.ID, it.Key, it.SourceID)
+	prev, err := lockItem(ctx, tx, c.ID, it.Key, it.SourceID)
 	if err != nil {
 		return err
 	}
-	if prevHash == contentHash {
+	if prev.stale(it.Version, false) {
+		return nil
+	}
+	if prev.hash == contentHash && !prev.deleted && prev.source == it.SourceID && !it.Version.After(prev.version) {
+		return tx.Commit(ctx)
+	}
+	// Advance the fence even if a newer edit rendered identical text.
+	if prev.hash == contentHash && !prev.deleted {
+		if _, err := tx.Exec(ctx, `UPDATE connector_items SET source_id=$3, source_version=$4 WHERE connection_id=$1 AND item_key=$2`, c.ID, it.Key, it.SourceID, nullableTime(it.Version)); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	}
 
@@ -110,7 +123,7 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 		present[e.hash] = true
 	}
 	deletedByUser := map[string]bool{}
-	for _, h := range prevChunks {
+	for _, h := range prev.chunks {
 		if !present[h] {
 			deletedByUser[h] = true
 		}
@@ -178,8 +191,8 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 	if len(created) > 0 {
 		_ = m.linkCrossReferences(ctx, tx, c, created)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE connector_items SET content_hash = $3, chunk_hashes = $4, updated_at = NOW()
-		WHERE connection_id = $1 AND item_key = $2`, c.ID, it.Key, contentHash, hashes); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE connector_items SET content_hash = $3, chunk_hashes = $4, updated_at = NOW(), source_id=$5, source_version=$6, deleted=false
+		WHERE connection_id = $1 AND item_key = $2`, c.ID, it.Key, contentHash, hashes, it.SourceID, nullableTime(it.Version)); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -189,17 +202,44 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 	return nil
 }
 
-// removeItem deletes an item that no longer exists at the provider.
+// Deleting and writing compete for the same row lock. Leave only a
+// tombstone so an old page cannot recreate the item, even after a restart.
 func (m *Manager) removeItem(ctx context.Context, c *conn, key string) error {
-	tag, err := m.deps.Pool.Exec(ctx, `DELETE FROM memories WHERE connection_id = $1 AND source_item = $2`, c.ID, key)
+	return m.removeItemAt(ctx, c, key, m.now())
+}
+
+func (m *Manager) removeItemAt(ctx context.Context, c *conn, key string, at time.Time) error {
+	tx, err := m.deps.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := m.deps.Pool.Exec(ctx, `DELETE FROM connector_items WHERE connection_id = $1 AND item_key = $2`, c.ID, key); err != nil {
+	defer tx.Rollback(ctx)
+	n, err := deleteItem(ctx, tx, c.ID, key, at)
+	if err != nil {
 		return err
 	}
-	m.afterWrite(ctx, c, nil, int(tag.RowsAffected()))
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	m.afterWrite(ctx, c, nil, n)
 	return nil
+}
+
+func deleteItem(ctx context.Context, tx pgx.Tx, id uuid.UUID, key string, at time.Time) (int, error) {
+	prev, err := lockItem(ctx, tx, id, key, "")
+	if err != nil {
+		return 0, err
+	}
+	if prev.stale(at, true) {
+		return 0, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE connector_items SET deleted = true, source_version = $3,
+		content_hash = '', chunk_hashes = '{}', document = NULL, updated_at = NOW()
+		WHERE connection_id = $1 AND item_key = $2`, id, key, nullableTime(at)); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM memories WHERE connection_id=$1 AND source_item=$2`, id, key)
+	return int(tag.RowsAffected()), err
 }
 
 func (m *Manager) afterWrite(ctx context.Context, c *conn, created []domain.Memory, removed int) {
@@ -241,20 +281,42 @@ func (m *Manager) afterWrite(ctx context.Context, c *conn, created []domain.Memo
 	}
 }
 
-// lockItem creates the item row if needed and locks it for this transaction,
-// so concurrent jobs for one item apply one after the other.
-func lockItem(ctx context.Context, tx pgx.Tx, connID uuid.UUID, key, sourceID string) (string, []string, error) {
-	// An item keeps the source it is stored under now (a Notion page can move).
-	if _, err := tx.Exec(ctx, `INSERT INTO connector_items (connection_id, item_key, source_id) VALUES ($1, $2, $3)
-		ON CONFLICT (connection_id, item_key) DO UPDATE SET source_id = EXCLUDED.source_id
-		WHERE connector_items.source_id IS DISTINCT FROM EXCLUDED.source_id`, connID, key, sourceID); err != nil {
-		return "", nil, err
+type itemState struct {
+	hash, source string
+	chunks       []string
+	version      time.Time
+	deleted      bool
+}
+
+func nullableTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
 	}
-	var hash string
-	var chunks []string
-	err := tx.QueryRow(ctx, `SELECT content_hash, chunk_hashes FROM connector_items
-		WHERE connection_id = $1 AND item_key = $2 FOR UPDATE`, connID, key).Scan(&hash, &chunks)
-	return hash, chunks, err
+	return &t
+}
+
+// Postgres stores microseconds. A delete wins a tie, but allow same-timestamp
+// metadata and comment changes on live items (some APIs have coarse clocks).
+func (p itemState) stale(at time.Time, deleting bool) bool {
+	at = at.Truncate(time.Microsecond)
+	return at.Before(p.version) || (!deleting && p.deleted && !at.After(p.version))
+}
+
+// Do not move the source until the version check succeeds. In particular
+// an old poll of a moved page cannot pull it back into its former source.
+func lockItem(ctx context.Context, tx pgx.Tx, connID uuid.UUID, key, sourceID string) (itemState, error) {
+	var p itemState
+	if _, err := tx.Exec(ctx, `INSERT INTO connector_items (connection_id, item_key, source_id) VALUES ($1, $2, $3)
+		ON CONFLICT (connection_id, item_key) DO NOTHING`, connID, key, sourceID); err != nil {
+		return p, err
+	}
+	var version *time.Time
+	err := tx.QueryRow(ctx, `SELECT content_hash, chunk_hashes, source_id, source_version, deleted FROM connector_items
+		WHERE connection_id = $1 AND item_key = $2 FOR UPDATE`, connID, key).Scan(&p.hash, &p.chunks, &p.source, &version, &p.deleted)
+	if version != nil {
+		p.version = *version
+	}
+	return p, err
 }
 
 // storedMeta returns the metadata of an item's stored memories, or nil.

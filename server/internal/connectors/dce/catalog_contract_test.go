@@ -261,7 +261,7 @@ func TestErrorsNeverCarryTheToken(t *testing.T) {
 	rt := NewRuntimeWithOptions(srv.Client(), nil, Options{AllowPrivateIPs: true})
 	_, _, err := rt.Verify(context.Background(), Call{Manifest: m, Config: map[string]string{"apiKey": "k-secret-123", "token": "t-secret-456"}})
 	var he *HTTPError
-	if !errors.As(err, &he) && err == nil {
+	if !errors.As(err, &he) || he.Status != http.StatusUnauthorized {
 		t.Fatal("want an error")
 	}
 	if strings.Contains(err.Error(), "k-secret-123") || strings.Contains(err.Error(), "t-secret-456") {
