@@ -6,6 +6,7 @@ import { memroHome } from "./home.js";
 import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { readState } from "./status.js";
 import { localFile, readLocal } from "./local.js";
 import { installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
@@ -806,22 +807,48 @@ const ago = (t) => {
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
 };
 
+/** Reconcile direct and synced rows without letting history hide a live agent. */
+export function agentRows(claims, local = readState, now = Date.now()) {
+  const bySession = new Map();
+  const row = (s) => bySession.get(s) || bySession.set(s, { status: null, files: [] }).get(s);
+  for (const c of claims) {
+    if (c.released_at) continue;
+    const agent = c.resource.startsWith("agents/");
+    const session = c.session_id || c.holder_session || (agent && c.resource.slice(7));
+    if (!session) continue;
+    const item = row(session);
+    if (!agent) {
+      if (!item.files.includes(c.resource)) item.files.push(c.resource);
+      continue;
+    }
+    const stamp = Date.parse(c.heartbeat_at || c.created_at) || 0;
+    if (item.status && stamp < item.stamp) continue;
+    item.status = { ...c, reason: c.reason || c.intent || c.status?.state || "unknown" };
+    item.stamp = stamp;
+  }
+  for (const [session, item] of bySession) {
+    if (item.status || !/^[\w-]+:[\w-]+$/.test(session)) continue;
+    // This is local evidence, never a claim of successful cloud delivery.
+    // Only display lifecycle data, even when the cached task is visible.
+    const { at, status } = local(session);
+    if (status?.v !== 1 || status.machine !== os.hostname() || !Number.isFinite(at)
+        || now < at || now - at > 60_000 || !["idle", "working", "waiting_for_you"].includes(status.state)) continue;
+    item.status = { reason: status.state + " (local hook)", heartbeat_at: new Date(at).toISOString() };
+  }
+  return bySession;
+}
+
 /** Every agent session with a status or a claim, like herdr's sidebar. */
 async function agents(opts) {
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/active", { key });
   if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
-  const bySession = new Map();
-  const row = (s) => bySession.get(s) || bySession.set(s, { status: null, files: [] }).get(s);
-  for (const c of res.data?.claims || []) {
-    if (c.resource.startsWith("agents/")) row(c.session_id).status = c;
-    else row(c.session_id).files.push(c.resource);
-  }
+  const bySession = agentRows(res.data?.claims || []);
   if (!bySession.size) return console.log("No agents are active right now.");
   const width = Math.max(...[...bySession.keys()].map((s) => s.length)) + 2;
   for (const [session, { status: st, files }] of bySession) {
     if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
-    console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
+    console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no recent hook status")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
   }
   if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
