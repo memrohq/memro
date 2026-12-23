@@ -16,7 +16,7 @@ import (
 const waitWindow = 2 * time.Minute
 
 func (s *Store) recentWaits(ctx context.Context, scope string) ([]CoordinationEvent, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT ON (session,resource) session,resource,holder,outcome,detail,created_at
+	rows, err := s.Pool.Query(ctx, `SELECT session,resource,holder,outcome,detail,created_at
 		FROM coordination_events WHERE scope_key=$1 AND created_at > NOW()-$2::interval
 		AND outcome IN ('waiting','waited','deny','claim-blocked')
 		ORDER BY session,resource,created_at DESC,id DESC`, scope, waitWindow)
@@ -32,7 +32,7 @@ func (s *Store) recentWaits(ctx context.Context, scope string) ([]CoordinationEv
 		}
 		events = append(events, e)
 	}
-	return events, rows.Err()
+	return pendingEvents(events), rows.Err()
 }
 
 // Task dispatch is optional. Check the catalog before referencing either
@@ -114,6 +114,11 @@ func (s *Store) ScanStuck(ctx context.Context, scope string, leases []Lease, pre
 }
 
 func (item Stuck) recipients() []string {
+	// The earliest refusal slides as old events expire. Keep long waits
+	// on the board so a retry cannot generate a new inbox note.
+	if item.Kind == "long_wait" {
+		return nil
+	}
 	if item.NeedsHuman {
 		return append([]string{"user"}, item.Sessions...)
 	}

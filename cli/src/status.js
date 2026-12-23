@@ -33,11 +33,10 @@ function redact(value = "") {
 // Commands can arrive in bursts. Publish the first concrete step, then
 // sample ordinary activity. Lifecycle changes and new results bypass the timer.
 const ACTIVITY_INTERVAL_MS = 10_000;
-export function shouldRefreshStatus(last, { now, task, prs = [], test }, time = Date.now()) {
+export function shouldRefreshStatus(last, { now, task, test }, time = Date.now()) {
   const elapsed = time - Number(last.at || 0);
   if (!last.status || last.state !== "working" || elapsed < 0 || elapsed >= ACTIVITY_INTERVAL_MS) return true;
   if (task && task !== last.task) return true;
-  if (prs.some((url) => !last.prs?.includes(url))) return true;
   if (test?.command && (test.command !== last.test?.command || test.ok !== last.test?.ok)) return true;
   if (!now || now === last.now || !/^(Running|Editing) /.test(now)) return false;
   return !last.now || last.now === "Running " + last.test?.command;
