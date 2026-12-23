@@ -315,9 +315,10 @@ const posix = (p) => p.split(path.sep).join("/");
 const tagged = (text, ...tags) => text + tags.filter(Boolean).map((t) => ` [${t}]`).join("");
 const tagsOf = (intent = "") => [...(intent.match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
 const WORKSPACE = /^(herdr|t3|orca) /; // tags naming where to wake an agent, not its checkout
-const HOOK_META = /^(memro-branch|memro-files):/;
+const HOOK_META = /^(memro-branch|memro-files|memro-machine):/;
 export const whereOf = (intent) => tagsOf(intent).find((t) => !WORKSPACE.test(t) && !HOOK_META.test(t)) || "";
 const metadataOf = (intent = "", key) => tagsOf(intent).find((t) => t.startsWith(`${key}:`))?.slice(key.length + 1) || "";
+export const machineOf = (intent = "") => metadataOf(intent, "memro-machine");
 const branchOf = (intent = "") => { try { return decodeURIComponent(metadataOf(intent, "memro-branch")); } catch { return ""; } };
 const filesOf = (intent = "") => metadataOf(intent, "memro-files").split(",").filter(Boolean).flatMap((x) => { try { return [decodeURIComponent(x)]; } catch { return []; } });
 export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herdr ")) || "";
@@ -561,17 +562,26 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repoName + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
-  writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
     changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,
     prs, test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
-  return call(cfg, "/coordination/claim", {
-    resource: "agents/" + session, session_id: session, repo_id: repoId,
-    intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
-    ...taskContext(),
-  });
+  try {
+    const result = await call(cfg, "/coordination/claim", {
+      resource: "agents/" + session, session_id: session, repo_id: repoId,
+      intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+      ...taskContext(),
+    });
+    if (result?.granted === false) throw new Error("Status lease refused");
+    return result;
+  } catch (error) {
+    // A locally cached card does not prove the coordinator received it.
+    const current = readState(session);
+    if (current.at === now) writeState(session, { ...current, status_failed: true });
+    throw error;
+  }
 }
 
 // Agents took "shop/src/cart.js" for a different file than their src/cart.js.
@@ -1443,7 +1453,9 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
   const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
     .some((invocation) => ["switch", "checkout"].includes(gitOperation(invocation)));
-  if (!moved && !switched && !shouldRefreshStatus(last, { now, task, prs, test })) {
+  const retry = last.status_failed && input.hook_event_name === "PreToolUse"
+    && /^mcp__memro__(claim_task|heartbeat_task)$/.test(input.tool_name);
+  if (!retry && !moved && !switched && !shouldRefreshStatus(last, { now, task, prs, test })) {
     // Publish branch and file metadata before commit/push overlap checks,
     // even during a burst. Avoid a second claim when already refreshing.
     if (input.hook_event_name !== "PreToolUse" || !coordination.gitCommandSegments(commandOf(input), input.cwd)
@@ -1494,7 +1506,13 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   if (MEMRO_COORDINATION.test(input.tool_name || "")) {
     // Make the window, not the tool, the holder of what it claims through
     // MCP, so those claims and the hook's are one holder.
-    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input.tool_input, holder_session: session } } };
+    const updatedInput = { ...input.tool_input, holder_session: session };
+    // MCP leases can outlive synced presence. Carry the same host as the
+    // lifecycle card without disclosing a local path or changing the resource.
+    if (input.tool_name === "mcp__memro__claim_task" && !machineOf(updatedInput.intent || "")) {
+      updatedInput.intent = tagged(updatedInput.intent || "", "memro-machine:" + os.hostname());
+    }
+    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput } };
   }
   const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
