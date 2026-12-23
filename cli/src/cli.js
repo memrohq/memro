@@ -13,7 +13,8 @@ import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProjec
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
 import { rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
-import { codexTrusts, diagnose } from "./doctor.js";
+import { boardVersion, renderAgents, renderMachines } from "./board.js";
+import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -43,7 +44,8 @@ Usage
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
-  npx memro-cli agents       Show your agents: what each is doing and the files it holds
+  npx memro-cli machines     List reporting machines, hook versions and agent counts
+  npx memro-cli agents       Show tasks, branches, files and results by machine
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
@@ -713,11 +715,6 @@ function account(opts) {
   return { api: creds?.api_url || opts.api, key };
 }
 
-const ago = (t) => {
-  const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000));
-  return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
-};
-
 /** Reconcile direct and synced rows without letting history hide a live agent. */
 export function agentRows(claims, local = readState, now = Date.now()) {
   const bySession = new Map();
@@ -749,22 +746,19 @@ export function agentRows(claims, local = readState, now = Date.now()) {
   return bySession;
 }
 
-/** Every agent session with a status or a claim, like herdr's sidebar. */
+/** Use one account snapshot and the same session reconciliation for both views. */
 async function agents(opts) {
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/active", { key });
   if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
-  const bySession = agentRows(res.data?.claims || []);
-  if (!bySession.size) return console.log("No agents are active right now.");
-  const width = Math.max(...[...bySession.keys()].map((s) => s.length)) + 2;
-  for (const [session, { status: st, files }] of bySession) {
-    if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
-    console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no recent hook status")}`);
-    for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
-  }
-  if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
-    console.log(ui.c.dim("\nA file held by a window that's gone stays held until its claim expires; free it with `npx memro-cli release <file>`."));
-  }
+  const machines = opts.command === "machines";
+  const now = Date.now();
+  const claims = (res.data?.claims || []).filter((c) => typeof c.resource === "string"
+    && !/^(?:plans\/|agents\/doctor:)/.test(c.resource)
+    && (!machines || c.resource.startsWith("agents/"))
+    && !(Date.parse(c.expires_at) <= now));
+  const rows = agentRows(claims, readState, now);
+  console.log(machines ? renderMachines(rows, now, await boardVersion()) : renderAgents(rows, now));
 }
 
 /** Free a file whatever session holds it. For the person: an agent told a file
@@ -1219,6 +1213,15 @@ async function doctor(opts) {
   }
   ui.gap();
 
+  const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
+  const board = await probeBoard({ api: creds?.api_url || opts.api, key: boardKey,
+    local: boardKey === creds?.api_key ? readLocal() : {} });
+  const boardFailed = !board.skipped && !board.ok;
+  if (board.skipped) ui.warn("Account board  " + board.message);
+  else (board.ok ? ui.ok : ui.fail)("Account board", board.message);
+  if (boardFailed) process.exitCode = 1;
+  ui.gap();
+
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
   const rows = await diagnose(clients, { cwd, inProject });
   if (!rows.length) {
@@ -1242,9 +1245,10 @@ async function doctor(opts) {
   }
   ui.gap();
   const broken = rows.filter((r) => r.hookProblem || (r.problem && r.problem !== "not connected")).length;
-  process.exitCode = broken ? 1 : 0;
+  process.exitCode = broken || boardFailed ? 1 : 0;
   ui.outro(
-    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.` : "No errors found in configured integrations.",
+    broken ? `${broken} ${broken === 1 ? "tool needs" : "tools need"} attention.`
+      : boardFailed ? "Account board needs attention." : "No errors found in configured integrations.",
     "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
 }
@@ -1343,6 +1347,7 @@ export async function main(argv) {
     case "status": return status(opts);
     case "doctor": return doctor(opts);
     case "disconnect": return disconnect(opts);
+    case "machines":
     case "agents": return agents(opts);
     case "send": return send(opts);
     case "plan": return plan(opts);
