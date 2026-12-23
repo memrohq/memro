@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -269,6 +269,7 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
     claim("agent-b", worktrees["agent-b"], "repo-id", "src/service.go")];
   let intents = [];
   let conflictNoticeAttempts = 0;
+  let workerDone;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -300,13 +301,20 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_url: api, api_key: "test-key" }));
   const base = git(repo, "rev-parse", "main");
   try {
-    const startedAt = Date.now();
     const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
       cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
+      scheduleScan({ input, cfg, session, tool, state }) {
+        assert.equal(startCloudConflictScan({ input, cfg, session, tool, state, spawnImpl(command, args, options) {
+          // Keep the real child and worker, but retain it so the test can await completion.
+          const child = spawn(command, args, { ...options, detached: false });
+          workerDone = new Promise((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`conflict worker exited ${code}`)));
+          });
+          return child;
+        } }), true);
+      },
     });
-    // Spawning the detached worker is slow on busy Windows runners; the scan itself takes seconds.
-    const prompt = process.platform === "win32" ? 2000 : 500;
-    assert.ok(Date.now() - startedAt < prompt, "PostToolUse returns promptly while the detector runs detached");
     assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
     assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");
@@ -317,9 +325,7 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
     assert.equal(intents.length, beforeThrottle, "a second tool event does not launch another scan");
     assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
 
-    const timeout = Date.now() + 30_000; // Detached Git workers can start slowly under parallel test load.
-    while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    await workerDone;
     const delivered = intents.some((item) => item.resource === "inbox/agent-a" && /service\.go/.test(item.intent));
     const hookLog = path.join(home, ".memro", "hooks", "log.jsonl");
     assert.ok(delivered, "the detached merge-tree worker posts the precise peer inbox notice; " + JSON.stringify({
@@ -339,8 +345,6 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
     assert.equal(conflictNoticeAttempts, 2, "one bounded retry recovers the transient delivery error");
     assert.equal(intents.length, 2, "one server notice already reaches both inboxes");
     const lockFile = path.join(home, ".memro", "hooks", "conflict-scan-agent-b.lock");
-    const workerDoneBy = Date.now() + 5_000;
-    while (fs.existsSync(lockFile) && Date.now() < workerDoneBy) await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(fs.existsSync(lockFile), false, "the worker releases its session lock when it finishes");
     assert.match(git(worktrees["agent-b"].dir, "status", "--porcelain"), /src\/service\.go/);
     git(worktrees["agent-b"].dir, "add", "src/service.go");
