@@ -403,7 +403,7 @@ func TestTaskDependencyCycleAndCapabilityRegistry(t *testing.T) {
 	if err := json.Unmarshal(b, &a); err != nil {
 		t.Fatal(err)
 	}
-	status, b = taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "cycle B", "brief": "B", "after": []string{a.ID}, "assignee": "any:codex"})
+	status, b = taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "cycle B", "brief": "B", "after": []string{a.ID}, "assignee": "any:codex", "allow_duplicate": true})
 	e.must(201, status, b, "create B")
 	var child taskView
 	if err := json.Unmarshal(b, &child); err != nil {
@@ -456,7 +456,7 @@ func TestTaskDependencyCycleAndCapabilityRegistry(t *testing.T) {
 
 func verifiedReviewTask(t *testing.T, e *env, key string, reviewer *string) taskView {
 	t.Helper()
-	status, b := taskCall(e, key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "bundle", "brief": "export after approval", "machine": "host-a", "assignee": "any:codex", "reviewer": reviewer})
+	status, b := taskCall(e, key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "bundle", "brief": "export after approval", "machine": "host-a", "assignee": "any:codex", "reviewer": reviewer, "allow_duplicate": true})
 	e.must(201, status, b, "create bundle task")
 	var task taskView
 	if err := json.Unmarshal(b, &task); err != nil {
