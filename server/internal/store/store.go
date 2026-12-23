@@ -500,7 +500,7 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 	return insertMemory(ctx, s.Pool, m)
 }
 
-func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
+func memoryValues(m *domain.Memory) []any {
 	var meta any
 	if len(m.Metadata) > 0 && string(m.Metadata) != "null" {
 		meta = []byte(m.Metadata)
@@ -511,13 +511,19 @@ func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error 
 	if m.RelationshipTypes == nil {
 		m.RelationshipTypes = []string{}
 	}
+	return []any{
+		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
+		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
+		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, nullable(m.Source),
+		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus),
+	}
+}
+
+func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
 	_, err := db.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
 			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24,$25,$26,NULLIF($27,''))`,
-		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
-		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, m.FactStatus)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`, memoryValues(m)...)
 	return err
 }
 
@@ -525,46 +531,17 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 	if len(memories) == 0 {
 		return nil
 	}
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	const insertQuery = `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24,$25,$26,NULLIF($27,''))`
-
-	batch := &pgx.Batch{}
-	for _, m := range memories {
-		var meta any
-		if len(m.Metadata) > 0 && string(m.Metadata) != "null" {
-			meta = []byte(m.Metadata)
-		}
-		if m.EntityTags == nil {
-			m.EntityTags = []string{}
-		}
-		if m.RelationshipTypes == nil {
-			m.RelationshipTypes = []string{}
-		}
-		batch.Queue(insertQuery,
-			m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
-			m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, m.FactStatus)
-	}
-
-	br := tx.SendBatch(ctx, batch)
-	for range memories {
-		if _, err := br.Exec(); err != nil {
-			br.Close()
-			return err
-		}
-	}
-	if err := br.Close(); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	// COPY is one atomic statement. A batch of separate INSERTs would still
+	// lock and rewrite each owner's revision once per memory.
+	_, err := s.Pool.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
+		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
+		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
+		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status",
+	}, pgx.CopyFromSlice(len(memories), func(i int) ([]any, error) {
+		return memoryValues(memories[i]), nil
+	}))
+	return err
 }
 
 func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) {

@@ -247,3 +247,23 @@ func TestProviderStatusAndBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiChunkItemReplay(t *testing.T) {
+	m := failureManager(t, http.NotFoundHandler())
+	c := testConnection(t, m, m.providers[ProviderLinear].info(), "123", "42")
+	it := item{Key: "issue-1", SourceID: "42", Type: "semantic", Header: "Issue",
+		Body: strings.Repeat("Multiple chunks of a long issue. ", 600), Meta: map[string]any{"priority": "high"}}
+	want := len(it.chunks())
+	if want < 2 {
+		t.Fatal("expected several chunks")
+	}
+	for range 2 {
+		check(t, m.storeItem(t.Context(), c, it))
+		var count int
+		check(t, m.deps.Pool.QueryRow(t.Context(), `SELECT count(*) FROM memories
+			WHERE connection_id = $1 AND source_item = $2 AND metadata->>'priority' = 'high'`, c.ID, it.Key).Scan(&count))
+		if count != want {
+			t.Fatalf("stored %d chunks, want %d", count, want)
+		}
+	}
+}

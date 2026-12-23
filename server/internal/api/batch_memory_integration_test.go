@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/auth"
+	"github.com/memrohq/memro/server/internal/domain"
 )
 
 func TestBatchMemoryIngest(t *testing.T) {
@@ -224,4 +225,36 @@ func TestBatchMemoryIngest(t *testing.T) {
 			t.Fatalf("expected count 2, got %d", resp.Count)
 		}
 	})
+}
+
+func TestBatchMemoryCopyAtomicity(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	e.register(a)
+	now := time.Now().UTC().Truncate(time.Second)
+	m := &domain.Memory{ID: uuid.New(), AgentID: a.id, TenantID: uuid.Nil, Content: "batch test",
+		MemoryType: "semantic", Visibility: "private", CreatedAt: now, LastAccessedAt: now, DocumentDate: now,
+		Metadata: json.RawMessage(`{"test": true}`), Topics: []string{"test"}, Source: "import", AuthorType: "user"}
+	m.ValidFrom, m.FactStatus = &now, "confirmed"
+	ctx := t.Context()
+	if err := e.st.InsertMemories(ctx, []*domain.Memory{m, m}); err == nil {
+		t.Fatal("duplicate ID should fail the whole batch")
+	}
+	if n, err := e.st.CountMemories(ctx, a.id); err != nil || n != 0 {
+		t.Fatalf("partial batch persisted: count=%d err=%v", n, err)
+	}
+	second := *m
+	second.ID = uuid.New()
+	if err := e.st.InsertMemories(ctx, []*domain.Memory{m, &second}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.st.GetMemory(ctx, m.ID, a.id, m.TenantID)
+	if err != nil || got == nil {
+		t.Fatalf("read back batch: %v", err)
+	}
+	if got.ValidFrom == nil || !got.ValidFrom.Equal(now) || got.FactStatus != m.FactStatus ||
+		got.Source != m.Source || got.AuthorType != m.AuthorType || len(got.Topics) != 1 ||
+		got.Topics[0] != "test" || string(got.Metadata) != string(m.Metadata) {
+		t.Fatalf("batch fields did not round-trip: %+v", got)
+	}
 }
