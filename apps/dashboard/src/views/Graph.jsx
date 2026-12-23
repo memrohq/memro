@@ -365,7 +365,12 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
           const text = short(node.label, 34);
           ctx.font = `${settings.labelWeight} ${settings.labelSize}px ${settings.labelFont}`;
           ctx.fillStyle = palette.ink;
-          ctx.fillText(text, node.x + node.size + 4, node.y + 4);
+          const { width, height } = renderer.getDimensions();
+          const w = ctx.measureText(text).width;
+          const right = node.x + node.size + 4;
+          const x = right + w <= width - 6 ? right : node.x - node.size - 4 - w;
+          const y = Math.max(settings.labelSize + 2, Math.min(height - 6, node.y + 4));
+          ctx.fillText(text, Math.max(6, x), y, Math.max(1, width - 12));
         },
         renderEdgeLabels: false,
         labelFont: '"Geist", ui-sans-serif, system-ui, sans-serif',
