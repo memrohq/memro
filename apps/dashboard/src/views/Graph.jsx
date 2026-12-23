@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import GraphModel from "graphology";
-import FA2Layout from "graphology-layout-forceatlas2/worker";
-import forceAtlas2 from "graphology-layout-forceatlas2";
-import louvain from "graphology-communities-louvain";
 import Sigma from "sigma";
-import { Icon, PageHeader, Empty, TypePill, TYPE_INFO, formatDate } from "../components/ui";
+import LayoutWorker from "./graphLayout?worker";
+import { Icon, PageHeader, Empty, Drawer, TypePill, TYPE_INFO, formatDate } from "../components/ui";
 import { api } from "../lib/api";
 
 // The memory graph, drawn with WebGL (sigma.js) in 2D: thousands of nodes stay
@@ -20,19 +18,12 @@ const SIZES = [300, 1000, 5000]; // 5,000 is the server's maximum
 // coloured cluster is also labelled, so colour is never the only cue.
 const CLUSTER_COLORS = { light: ["#2a78d6", "#eb6834", "#1baf7a"], dark: ["#3987e5", "#d95926", "#199e70"] };
 
-// Tighter, more separated clusters than ForceAtlas2's defaults (LinLog pulls
-// communities together; hubs are pushed outward).
-const layoutSettings = (g) => ({
-  ...forceAtlas2.inferSettings(g), linLogMode: true, outboundAttractionDistribution: true,
-  gravity: 1, scalingRatio: 10, slowDown: 2, barnesHutOptimize: g.order > 500,
-});
-
 /** Link styles, keyed by link type from GET /memory/graph. */
 const LINK_INFO = {
   updates: { label: "Replaces", color: "--danger" },
   extends: { label: "Extends", color: "--accent" },
-  derives: { label: "Derived from", color: "--accent" },
-  associated: { label: "Related", color: "--accent" },
+  derives: { label: "Derived from", color: "--t-episodic" },
+  associated: { label: "Related", color: "--ok" },
   causes: { label: "Causes", color: "--warn" },
   mentions: { label: "Mentions", color: "--subtle" },
   same_session: { label: "Same conversation", color: "--muted" },
@@ -65,27 +56,26 @@ const mix = (a, b, t) => {
 const hoverDrawer = (pal) => (ctx, data, settings) => {
   const size = settings.labelSize, font = settings.labelFont, weight = settings.labelWeight;
   ctx.font = `${weight} ${size}px ${font}`;
-  const label = data.label || "";
+  const label = short(data.label, ctx.canvas.clientWidth < 500 ? 36 : 60);
   const w = label ? ctx.measureText(label).width + 12 : 0, h = size + 10;
   ctx.fillStyle = pal.surface;
-  ctx.strokeStyle = pal.line;
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = label ? pal.line : pal.highlight;
+  ctx.lineWidth = label ? 1 : 2;
   ctx.beginPath();
   ctx.arc(data.x, data.y, data.size + 3, 0, Math.PI * 2);
   ctx.fill(); ctx.stroke();
   if (label) {
-    const x = data.x + data.size + 6, y = data.y - h / 2;
+    const x = Math.max(2, Math.min(ctx.canvas.clientWidth - w - 2, data.x + data.size + 6));
+    const y = Math.max(2, Math.min(ctx.canvas.clientHeight - h - 2, data.y - h / 2));
     ctx.beginPath();
     ctx.roundRect(x, y, w, h, 6);
     ctx.fill(); ctx.stroke();
     ctx.fillStyle = pal.ink;
-    ctx.fillText(label, x + 6, data.y + size / 3);
+    ctx.fillText(label, x + 6, y + h / 2 + size / 3, Math.max(1, ctx.canvas.clientWidth - 16));
   }
 };
 
-// Two looks (ADR 0031): Studio Mono in light (neutral at rest, the accent only
-// where you look) and Observatory in dark (deep background, glowing names,
-// faint hazes behind clusters, drawn by the glow layer below).
+// Keep the neutral light surface and the deeper Observatory background (ADR 0031).
 const readPalette = () => {
   const dark = document.documentElement.classList.contains("dark");
   const muted = cssVar("--muted"), surface = cssVar("--surface"), ink = cssVar("--ink"), accent = cssVar("--accent");
@@ -93,7 +83,7 @@ const readPalette = () => {
     dark,
     clusters: CLUSTER_COLORS[dark ? "dark" : "light"],
     highlight: dark ? "#ffffff" : accent,
-    glow: accent,
+
     bg: dark ? "#06070c" : surface,
     calm: dark
       ? { memory: "#7d88b8", entity: "#e8ecff", edge: mix("#06070c", "#96aaff", 0.16) }
@@ -111,51 +101,53 @@ const readTokens = () => ({
   link: Object.fromEntries(Object.entries(LINK_INFO).map(([k, v]) => [k, cssVar(v.color)])),
 });
 
-// Observatory's glow, on a 2D canvas under sigma's WebGL layers: a faint haze
-// behind each coloured cluster and a soft halo on the labelled names and the
-// focus. Dark mode only; drawn after every frame, so it follows pan and zoom.
-function drawGlow(renderer, canvas, model, palette, focus) {
+// Keep annotations above the WebGL layers. Only project the cached bounds
+// of the largest islands on camera moves, never walk all nodes per frame.
+function drawClusters(renderer, canvas, clusters, palette, focus) {
   const { width, height } = renderer.getDimensions();
   const dpr = window.devicePixelRatio || 1;
-  if (canvas.width !== width * dpr) { canvas.width = width * dpr; canvas.height = height * dpr; }
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  const halo = (x, y, r, color, a) => {
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, alpha(color, a));
-    g.addColorStop(1, alpha(color, 0));
-    ctx.fillStyle = g;
-    ctx.fillRect(x - r, y - r, r * 2, r * 2);
-  };
-  for (const c of model.getAttribute("clusters") || []) {
-    let sx = 0, sy = 0, n = 0;
-    const pts = [];
-    model.forEachNode((id, a) => {
-      if (a.community !== c.community) return;
-      const p = renderer.graphToViewport(a);
-      pts.push(p); sx += p.x; sy += p.y; n++;
-    });
-    if (!n) continue;
-    const cx = sx / n, cy = sy / n;
-    const spread = Math.sqrt(pts.reduce((t, p) => t + (p.x - cx) ** 2 + (p.y - cy) ** 2, 0) / n);
-    if (palette.dark) halo(cx, cy, Math.max(60, spread * 1.6), c.color, 0.1);
-    // The cluster's name above it; hidden while something is in focus.
-    if (!focus && c.hub) {
-      ctx.font = '600 13px "Geist", ui-sans-serif, system-ui, sans-serif';
-      ctx.textAlign = "center";
-      ctx.fillStyle = alpha(palette.muted, 0.9);
-      ctx.fillText(`${c.name} · ${c.size.toLocaleString()}`, cx, Math.max(16, cy - spread * 1.2));
+  if (focus || renderer.getCamera().ratio < 0.72) return;
+  const placed = [];
+  ctx.font = `600 ${width < 520 ? 11 : 12}px Geist, system-ui, sans-serif`;
+  ctx.textBaseline = "middle";
+  for (const c of clusters) {
+    const center = renderer.graphToViewport(c.center);
+    if (center.x < 0 || center.y < 0 || center.x > width || center.y > height) continue;
+    const top = renderer.graphToViewport(c.top);
+    if (palette.dark) {
+      const radius = Math.max(30, (center.y - top.y) * 1.5);
+      const halo = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, radius);
+      halo.addColorStop(0, alpha(c.color, 0.16));
+      halo.addColorStop(1, alpha(c.color, 0));
+      ctx.fillStyle = halo;
+      ctx.fillRect(center.x - radius, center.y - radius, radius * 2, radius * 2);
     }
+    const label = `${short(c.name, width < 520 ? 14 : 26)} · ${c.size.toLocaleString()}`;
+    const w = ctx.measureText(label).width + 26;
+    const x = Math.max(4, Math.min(width - w - 4, center.x - w / 2));
+    const y = Math.max(3, top.y - 32);
+    if (y > height - 24 || placed.some((p) => Math.abs(y - p.y) < 25 && x < p.x + p.w + 3 && p.x < x + w + 3)) continue;
+    placed.push({ x, y, w });
+    ctx.fillStyle = alpha(palette.surface, 0.96);
+    ctx.strokeStyle = palette.line;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, 22, 11);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = c.color;
+    ctx.beginPath(); ctx.arc(x + 11, y + 11, 3.5, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = palette.ink;
+    ctx.fillText(label, x + 19, y + 11);
   }
-  if (!palette.dark) return;
-  model.forEachNode((id, a) => {
-    if (!(a.forceLabel || id === focus)) return;
-    const p = renderer.graphToViewport(a);
-    const r = renderer.scaleSize(a.size) * (id === focus ? 9 : 5);
-    halo(p.x, p.y, r, id === focus ? palette.glow : "#9fb4ff", id === focus ? 0.55 : 0.22);
-  });
 }
+
+const motion = (duration) => window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration;
 
 /** Theme colors, re-read whenever the page's theme class changes (the app
  * switches it after this view has rendered, so a prop alone is too early). */
@@ -206,9 +198,9 @@ const short = (s, n = 60) => (s && s.length > n ? `${s.slice(0, n - 1)}…` : s 
 // path, title, description and height let another page show someone else's
 // graph, e.g. an organisation's end user (ADR 0030). path has no limit; the
 // size picker adds it.
-export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/graph", title = "Graph",
-  description = "Your memories and the people, companies and conversations that connect them. Hover to see a neighbourhood, click for details.",
-  height = "calc(100vh - 230px)" }) {
+export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/graph", title = "Memory graph",
+  description = "Explore the people and conversations that connect your memories.",
+  height }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [size, setSize] = useState(SIZES[0]);
@@ -216,13 +208,24 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
   const [showSessions, setShowSessions] = useState(true);
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState("");
-  const [laying, setLaying] = useState(false);
-  const [colorBy, setColorBy] = useState("calm");
+  const [layout, setLayout] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [active, setActive] = useState(0);
+  const [legend, setLegend] = useState(false);
+  const searchRef = useRef(null);
+  const request = useRef(0);
+  const [portrait, setPortrait] = useState(() => window.innerWidth < 768);
+  const [colorBy, setColorBy] = useState("cluster");
   const colorRef = useRef(colorBy);
   const ringsRef = useRef(null); // { focus, near: Set, far: Set } for hover or selection
   const matchRef = useRef(new Set()); // search hits, highlighted while typing
   const boxRef = useRef(null);
-  const cardRef = useRef(null);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 767px)");
+    const change = () => setPortrait(media.matches);
+    media.addEventListener("change", change);
+    return () => media.removeEventListener("change", change);
+  }, []);
   // Full screen: the graph covers the whole window as an overlay, and also
   // asks the browser for real full screen. Browsers may refuse that (it needs
   // a direct click and can be blocked), and the overlay works either way.
@@ -231,7 +234,7 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
   useEffect(() => {
     requestAnimationFrame(() => { sigmaRef.current?.resize(true); sigmaRef.current?.refresh(); });
     if (!full) return;
-    const onKey = (e) => { if (e.key === "Escape") setFull(false); };
+    const onKey = (e) => { if (e.key === "Escape" && !e.defaultPrevented && !selRef.current) setFull(false); };
     const onChange = () => { if (!document.fullscreenElement) setFull(false); };
     window.addEventListener("keydown", onKey);
     document.addEventListener("fullscreenchange", onChange);
@@ -251,24 +254,29 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
   const selRef = useRef(null);
   const palette = usePalette();
 
+  const { sessionToken } = auth;
   const load = useCallback(async () => {
+    const id = ++request.current;
     setError(null);
     setData(null);
+    setSelected(null);
+    setQuery("");
+    setActive(0);
+    setDetail(null);
     try {
-      setData(await api(apiBase, `${path}${path.includes("?") ? "&" : "?"}limit=${size}`, { auth }));
-    } catch (err) {
-      setError(err.message || "Couldn't load the graph");
+      const result = await api(apiBase, `${path}${path.includes("?") ? "&" : "?"}limit=${size}`, { auth: { sessionToken } });
+      if (id === request.current) setData(result);
+    } catch {
+      if (id === request.current) setError("Check your connection and try again.");
     }
-  }, [apiBase, auth, path, size]);
-  useEffect(() => { load(); }, [load]);
+  }, [apiBase, sessionToken, path, size]);
+  useEffect(() => { load(); return () => { request.current++; }; }, [load]);
 
-  // The model: memories and entities as nodes, sized by how connected they are.
-  const model = useMemo(() => {
-    if (!data) return null;
-    const g = new GraphModel({ multi: false, type: "undirected" });
+  const topology = useMemo(() => {
+    if (!data?.nodes.length) return null;
+    const g = new GraphModel({ type: "undirected" });
     for (const n of data.nodes) {
-      if (!showEntities && n.kind === "entity") continue;
-      g.addNode(n.id, { ...n, x: Math.random() * 100, y: Math.random() * 100 });
+      if (showEntities || n.kind !== "entity") g.addNode(n.id, n);
     }
     for (const l of data.links) {
       const s = endId(l.source), t = endId(l.target);
@@ -276,141 +284,168 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
       if (!showSessions && l.type === "same_session") continue;
       g.addEdge(s, t, { type: "line", linkType: l.type });
     }
+    return g;
+  }, [data, showEntities, showSessions]);
+
+  useEffect(() => {
+    if (!topology?.order) return;
+    const worker = new LayoutWorker();
+    worker.onmessage = ({ data }) => { setLayout({ ...data, topology }); worker.terminate(); };
+    worker.onerror = () => setError("The graph could not be arranged. Try loading it again.");
+    worker.postMessage({ ids: topology.nodes(), edges: topology.mapEdges((e, a, s, t) => [s, t]),
+      aspect: portrait ? 0.8 : 1.9 });
+    return () => worker.terminate();
+  }, [topology, portrait]);
+
+  const model = useMemo(() => {
+    if (!topology || layout?.topology !== topology) return null;
+    const g = topology.copy();
+    const clusters = layout.groups.flatMap((ids, i) => {
+      if (ids.length < 2 || !g.degree(ids[0])) return [];
+      const hub = ids.find((id) => g.getNodeAttribute(id, "kind") === "entity");
+      const points = ids.map((id) => layout.positions[id]);
+      const x = points.reduce((n, p) => n + p.x, 0) / points.length;
+      const y = points.reduce((n, p) => n + p.y, 0) / points.length;
+      const name = hub ? g.getNodeAttribute(hub, "label").replace(/\b\w/g, (c) => c.toUpperCase()) : `Group ${i + 1}`;
+      return [{ community: i, color: palette.clusters[i] || palette.muted, name, hub, size: ids.length,
+        center: { x, y }, top: { x, y: Math.max(...points.map((p) => p.y)) } }];
+    });
+    g.setAttribute("clusters", clusters);
+    const scale = Math.min(1, Math.sqrt((portrait ? 140 : 580) / g.order) ** 0.65);
+    let index = 0;
     g.forEachNode((id, a) => {
       const deg = g.degree(id);
       const entity = a.kind === "entity";
+      const pos = layout.positions[id], typeColor = palette.type[a.memory_type] || palette.muted;
+      const recency = 1 - index++ / g.order; // API order is newest first.
+      const radius = entity ? Math.min(5 + Math.sqrt(deg), 12) : 1.5 + Math.min(4, Math.sqrt(deg) * 0.9) + recency * 1.6;
       g.mergeNodeAttributes(id, {
-        size: entity ? Math.min(3.5 + Math.sqrt(deg) * 0.9, 10) : 2.5 + Math.min(Math.sqrt(deg), 2),
-        color: entity ? palette.entity : palette.type[a.memory_type] || palette.muted,
-        label: entity ? a.label : short(a.content || a.label),
-        forceLabel: false, // set below for the most connected names
-        zIndex: entity ? 1 : 0,
+        ...pos, size: radius * scale, color: entity ? palette.entity : typeColor,
+        typeColor: entity ? palette.entity : typeColor,
+        calm: entity ? palette.calm.entity : mix(palette.calm.memory, typeColor, 0.38),
+        clusterColor: palette.clusters[pos.community] || palette.muted,
+        label: entity ? a.label : short(a.content || a.label), zIndex: entity ? 1 : 0,
       });
-    });
-    // Only the 20 most connected people and companies are always labelled;
-    // the rest show when zoomed in or highlighted.
-    g.filterNodes((id, a) => a.kind === "entity").sort((x, y) => g.degree(y) - g.degree(x)).slice(0, 20)
-      .forEach((id) => g.setNodeAttribute(id, "forceLabel", true));
-    // Clusters: Louvain communities; the three biggest get a colour and are
-    // named after their most connected person or company.
-    const clusters = [];
-    if (g.size > 0) {
-      louvain.assign(g, { nodeCommunityAttribute: "community" });
-      const bySize = {};
-      g.forEachNode((id, a) => { (bySize[a.community] ||= []).push(id); });
-      const ranked = Object.entries(bySize).sort((x, y) => y[1].length - x[1].length);
-      // Start each community around its own point on a circle, biggest first,
-      // so the layout settles into visible groups instead of one round blob.
-      const ring = Math.sqrt(g.order) * 12;
-      ranked.forEach(([, ids], i) => {
-        const angle = (2 * Math.PI * i) / ranked.length, spread = Math.sqrt(ids.length) * 3;
-        const cx = ranked.length > 1 ? Math.cos(angle) * ring : 0, cy = ranked.length > 1 ? Math.sin(angle) * ring : 0;
-        for (const id of ids) g.mergeNodeAttributes(id, { x: cx + (Math.random() - 0.5) * spread, y: cy + (Math.random() - 0.5) * spread });
-      });
-      ranked.slice(0, 3).forEach(([community, ids], i) => {
-        const hub = ids.filter((id) => g.getNodeAttribute(id, "kind") === "entity").sort((x, y) => g.degree(y) - g.degree(x))[0];
-        clusters.push({ community: Number(community), color: palette.clusters[i], size: ids.length,
-          name: hub ? g.getNodeAttribute(hub, "label") : `Group ${i + 1}`, hub });
-      });
-    }
-    g.setAttribute("clusters", clusters);
-    g.forEachNode((id, a) => {
-      const c = clusters.find((x) => x.community === a.community);
-      g.mergeNodeAttributes(id, { typeColor: a.color, clusterColor: c ? c.color : palette.muted, clusterHub: c?.hub === id });
     });
     g.forEachEdge((e, a) => {
-      const c = palette.link[a.linkType] || palette.faint;
+      const c = palette.link[a.linkType] || palette.muted;
       // Sizes are pixels: thinner than ~1px and the line disappears.
       // Solid colours faded into the background: WebGL adds transparent lines
       // onto a dark background, so they would glare instead of fading.
-      g.mergeEdgeAttributes(e, { color: mix(palette.bg, c, a.linkType === "mentions" ? 0.35 : a.linkType === "same_session" ? 0.45 : 0.8), size: a.linkType === "updates" || a.linkType === "causes" ? 2 : 1, zIndex: 0 });
+      g.mergeEdgeAttributes(e, { color: mix(palette.bg, c, a.linkType === "mentions" ? 0.21 : a.linkType === "same_session" ? 0.28 : 0.58), size: a.linkType === "updates" || a.linkType === "causes" ? 2 : 1, zIndex: 0 });
     });
     return g;
-  }, [data, showEntities, showSessions, palette]);
+  }, [topology, layout, palette, portrait]);
 
   // Renderer and layout. ForceAtlas2 runs in a worker so the page stays
   // responsive, then stops once the shape has settled.
   useEffect(() => {
     if (!model || !boxRef.current || model.order === 0) return;
-    // A few synchronous passes give a sensible first frame.
-    forceAtlas2.assign(model, { iterations: 50, settings: layoutSettings(model) });
-    const renderer = new Sigma(model, boxRef.current, {
-      renderEdgeLabels: false,
-      labelFont: '"Geist", ui-sans-serif, system-ui, sans-serif',
-      labelSize: 12,
-      labelWeight: "600",
-      labelColor: { color: palette.ink },
-      labelDensity: 0.6,
-      labelGridCellSize: 90,
-      labelRenderedSizeThreshold: 9,
-      defaultEdgeType: "line",
-      zIndex: true,
-      defaultDrawNodeHover: hoverDrawer(palette),
-      minCameraRatio: 0.05,
-      maxCameraRatio: 4,
-      nodeReducer: (id, attrs) => {
-        const mode = colorRef.current, cluster = mode === "cluster";
-        const calm = attrs.kind === "entity" ? palette.calm.entity : palette.calm.memory;
-        const base = { ...attrs, color: cluster ? attrs.clusterColor : mode === "type" ? attrs.typeColor : calm,
-          ...(cluster && attrs.clusterHub ? { forceLabel: true, size: Math.max(attrs.size, 9), zIndex: 3 } : {}) };
-        const rings = ringsRef.current;
-        if (rings) {
-          if (id === rings.focus) return { ...base, color: colorRef.current === "calm" ? palette.highlight : base.color, forceLabel: true, zIndex: 4, highlighted: true };
-          // Neighbouring memories can be dozens: they light up, and only people
-          // and companies are labelled (the side card lists the memories).
-          if (rings.near.has(id)) return { ...base, color: colorRef.current === "calm" ? palette.highlight : base.color,
-            forceLabel: attrs.kind === "entity", label: attrs.kind === "entity" ? attrs.label : "", zIndex: 3 };
-          // The blast radius' second ring: present, but clearly behind the first.
-          if (rings.far.has(id)) return { ...base, color: mix(base.color, palette.bg, 0.55), label: "", zIndex: 2 };
-          return { ...base, color: mix(base.color, palette.bg, 0.85), label: "", zIndex: 0 };
-        }
-        if (matchRef.current.size) {
-          return matchRef.current.has(id)
-            // Memory hits can be hundreds: colour them all, label only people and
-            // companies (the dropdown lists the memories).
-            ? { ...base, color: palette.highlight, forceLabel: attrs.kind === "entity", label: attrs.kind === "entity" ? attrs.label : "", size: Math.max(attrs.size, 5), zIndex: 3 }
-            : { ...base, color: mix(base.color, palette.bg, 0.85), label: "", zIndex: 0 };
-        }
-        return base;
-      },
-      edgeReducer: (id, attrs) => {
-        const rings = ringsRef.current;
-        const restEdge = colorRef.current === "calm" ? { ...attrs, color: palette.calm.edge } : attrs;
-        if (!rings) return matchRef.current.size ? { ...attrs, hidden: true } : restEdge;
-        const [a, b] = model.extremities(id);
-        const touches = (n) => n === rings.focus || rings.near.has(n);
-        if (touches(a) && touches(b) && (a === rings.focus || b === rings.focus)) {
-          return { ...attrs, color: colorRef.current === "calm" ? mix(palette.bg, palette.highlight, 0.7) : mix(palette.bg, palette.link[attrs.linkType] || palette.muted, 0.9), size: Math.max(attrs.size, 1.4), zIndex: 2 };
-        }
-        if (touches(a) || touches(b)) return { ...attrs, color: mix(palette.bg, palette.muted, 0.25), zIndex: 1 };
-        return { ...attrs, hidden: true };
-      },
-    });
+    const container = boxRef.current;
+    const cameraDuration = motion(550);
+    let renderer;
+    try {
+      renderer = new Sigma(model, container, {
+        stagePadding: portrait ? 26 : 36,
+        hideEdgesOnMove: model.order > 2000,
+        hideLabelsOnMove: model.order > 2000,
+        defaultDrawNodeLabel: (ctx, node, settings) => {
+          if (!renderer || renderer.getCamera().ratio >= 0.72) return;
+          const text = short(node.label, 34);
+          ctx.font = `${settings.labelWeight} ${settings.labelSize}px ${settings.labelFont}`;
+          ctx.fillStyle = palette.ink;
+          ctx.fillText(text, node.x + node.size + 4, node.y + 4);
+        },
+        renderEdgeLabels: false,
+        labelFont: '"Geist", ui-sans-serif, system-ui, sans-serif',
+        labelSize: 12,
+        labelWeight: "600",
+        labelColor: { color: palette.ink },
+        labelDensity: 0.6,
+        labelGridCellSize: 90,
+        labelRenderedSizeThreshold: 9,
+        defaultEdgeType: "line",
+        zIndex: true,
+        defaultDrawNodeHover: hoverDrawer(palette),
+        minCameraRatio: 0.05,
+        maxCameraRatio: 4,
+        nodeReducer: (id, attrs) => {
+          const mode = colorRef.current, cluster = mode === "cluster";
+          const base = { ...attrs, color: cluster ? attrs.clusterColor : mode === "type" ? attrs.typeColor : attrs.calm };
+          const rings = ringsRef.current;
+          if (rings) {
+            // The inspector already contains the selected label. Keep the
+            // focus ring visible without a tooltip covering the node.
+            if (id === rings.focus) return { ...base, color: mode === "calm" ? palette.highlight : base.color,
+              label: selRef.current ? "" : attrs.label, zIndex: 4, highlighted: true };
+            // Neighbouring memories can be dozens: they light up, and only people
+            // and companies are labelled (the side card lists the memories).
+            if (rings.near.has(id)) return { ...base, color: colorRef.current === "calm" ? palette.highlight : base.color,
+              forceLabel: false, label: attrs.kind === "entity" ? attrs.label : "", zIndex: 3 };
+            // The blast radius' second ring: present, but clearly behind the first.
+            if (rings.far.has(id)) return { ...base, color: mix(base.color, palette.bg, 0.55), label: "", zIndex: 2 };
+            return { ...base, color: mix(base.color, palette.bg, 0.85), label: "", zIndex: 0 };
+          }
+          if (matchRef.current.size) {
+            return matchRef.current.has(id)
+              // Memory hits can be hundreds: colour them all, label only people and
+              // companies (the dropdown lists the memories).
+              ? { ...base, color: palette.highlight, forceLabel: false, label: attrs.kind === "entity" ? attrs.label : "", size: Math.max(attrs.size, 5), zIndex: 3 }
+              : { ...base, color: mix(base.color, palette.bg, 0.85), label: "", zIndex: 0 };
+          }
+          return base;
+        },
+        edgeReducer: (id, attrs) => {
+          const rings = ringsRef.current;
+          const restEdge = colorRef.current === "calm" ? { ...attrs, color: palette.calm.edge } : attrs;
+          if (!rings) return matchRef.current.size ? { ...attrs, hidden: true } : restEdge;
+          const [a, b] = model.extremities(id);
+          const touches = (n) => n === rings.focus || rings.near.has(n);
+          if (touches(a) && touches(b) && (a === rings.focus || b === rings.focus)) {
+            return { ...attrs, color: mix(palette.bg, palette.link[attrs.linkType] || palette.muted, 0.9), size: Math.max(attrs.size, 1.4), zIndex: 2 };
+          }
+          if (touches(a) || touches(b)) return { ...attrs, color: mix(palette.bg, palette.muted, 0.25), zIndex: 1 };
+          return { ...attrs, hidden: true };
+        },
+      });
+    } catch {
+      container.replaceChildren();
+      setError("The graph needs WebGL. Enable graphics acceleration in your browser and try again.");
+      return;
+    }
     sigmaRef.current = renderer;
-    const glowCanvas = document.createElement("canvas");
-    glowCanvas.setAttribute("aria-hidden", "true");
-    glowCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none";
-    boxRef.current.prepend(glowCanvas);
-    renderer.on("afterRender", () => drawGlow(renderer, glowCanvas, model, palette, ringsRef.current?.focus));
+    const annotations = document.createElement("canvas");
+    annotations.setAttribute("aria-hidden", "true");
+    annotations.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none";
+    container.append(annotations);
+    const clusters = model.getAttribute("clusters");
+    renderer.on("afterRender", () => drawClusters(renderer, annotations, clusters, palette, ringsRef.current?.focus || matchRef.current.size));
+    // Sigma normalizes actual node bounds on both axes. Finish at its padded
+    // default camera and let any user interaction interrupt the reveal.
+    if (cameraDuration && !selRef.current) {
+      renderer.getCamera().setState({ ratio: 1.14 });
+      renderer.getCamera().animatedReset({ duration: cameraDuration });
+    }
     // Hover shows a node's neighbours; a selection keeps its blast radius
     // (two rings) until something else is chosen.
     const setRings = () => {
-      const focus = hoverRef.current || selRef.current;
-      ringsRef.current = focus && model.hasNode(focus) ? rings(model, focus, hoverRef.current ? 1 : 2) : null;
+      const focus = selRef.current || hoverRef.current;
+      ringsRef.current = focus && model.hasNode(focus) ? rings(model, focus, selRef.current ? 2 : 1) : null;
       renderer.refresh({ skipIndexation: true });
     };
     renderer.on("enterNode", ({ node }) => { hoverRef.current = node; boxRef.current.style.cursor = "pointer"; setRings(); });
     renderer.on("leaveNode", () => { hoverRef.current = null; boxRef.current.style.cursor = "default"; setRings(); });
-    renderer.on("clickNode", ({ node }) => setSelected(node));
-    renderer.on("clickStage", () => setSelected(null));
+    renderer.on("clickNode", ({ node }) => { setQuery(""); setSelected(node); });
+    renderer.on("clickStage", () => { setQuery(""); setSelected(null); });
 
-    const layout = new FA2Layout(model, { settings: layoutSettings(model) });
-    layout.start();
-    setLaying(true);
-    const stop = setTimeout(() => { layout.stop(); setLaying(false); renderer.getCamera().animatedReset({ duration: 400 }); },
-      Math.min(2000 + model.order * 2, 10000));
-    return () => { clearTimeout(stop); layout.kill(); renderer.kill(); glowCanvas.remove(); sigmaRef.current = null; setLaying(false); };
-  }, [model, palette]);
+    return () => {
+      renderer.kill();
+      annotations.remove();
+      sigmaRef.current = null;
+      hoverRef.current = null;
+      ringsRef.current = null;
+    };
+  }, [model, palette, portrait]);
 
   // Selection lights up its neighbourhood and moves the camera to it.
   useEffect(() => {
@@ -421,14 +456,22 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
     r.refresh({ skipIndexation: true });
     if (selected && model?.hasNode(selected)) {
       const pos = r.getNodeDisplayData(selected);
-      if (pos) r.getCamera().animate({ x: pos.x, y: pos.y, ratio: Math.min(r.getCamera().ratio, 0.5) }, { duration: 600 });
+      if (!pos) return;
+      // Aim at the unobscured area beside (or above) the inspector.
+      const { width, height } = r.getDimensions();
+      const ratio = Math.min(r.getCamera().ratio, 0.42);
+      const cameraState = { x: pos.x, y: pos.y, ratio, angle: 0 };
+      const target = r.viewportToFramedGraph(width < 640
+        ? { x: width / 2, y: height * 0.81 }
+        : { x: width / 2 + 160, y: height / 2 }, { cameraState });
+      r.getCamera().animate({ ...target, ratio, angle: 0 }, { duration: motion(500) });
     }
   }, [selected, model]);
 
-  const fit = useCallback(() => sigmaRef.current?.getCamera().animatedReset({ duration: 500 }), []);
+  const fit = useCallback(() => { setSelected(null); sigmaRef.current?.getCamera().animatedReset({ duration: motion(400) }); }, []);
   const zoom = useCallback((f) => {
     const cam = sigmaRef.current?.getCamera();
-    if (cam) f > 1 ? cam.animatedUnzoom({ duration: 250, factor: f }) : cam.animatedZoom({ duration: 250, factor: 1 / f });
+    if (cam) f > 1 ? cam.animatedUnzoom({ duration: motion(250), factor: f }) : cam.animatedZoom({ duration: motion(250), factor: 1 / f });
   }, []);
 
   // Search: people, companies and memory text; Enter jumps to the best match.
@@ -459,22 +502,55 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
 
   const sel = selected && model?.hasNode(selected) ? model.getNodeAttributes(selected) : null;
   const neighbours = useMemo(() => {
-    if (!sel || !model) return [];
-    return model.edges(selected).slice(0, 10).map((e) => {
-      const other = model.opposite(selected, e);
-      return { type: model.getEdgeAttribute(e, "linkType"), id: other, node: model.getNodeAttributes(other) };
-    });
-  }, [sel, selected, model]);
+    const groups = new Map();
+    if (!sel) return groups;
+    for (const link of data.links) {
+      const from = endId(link.source), to = endId(link.target);
+      if (from !== selected && to !== selected) continue;
+      if (!showSessions && link.type === "same_session") continue;
+      const id = from === selected ? to : from;
+      if (!model.hasNode(id)) continue;
+      const inverse = { updates: "Replaced by", extends: "Extended by", derives: "Derived memories", causes: "Caused by", mentions: "Mentioned in" };
+      const label = (to === selected && inverse[link.type]) || LINK_INFO[link.type]?.label || link.type;
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push({ id, node: model.getNodeAttributes(id), type: link.type });
+    }
+    return groups;
+  }, [data, model, selected, sel, showSessions]);
 
+  const [saved, setSaved] = useState(null);
+  const personal = path === "/memory/graph";
+  useEffect(() => {
+    if (!personal || sel?.kind !== "memory") return;
+    let current = true;
+    api(apiBase, `/memory/history/${selected}`, { auth: { sessionToken } }).then(({ history }) => {
+      const created = history.find((h) => h.action === "memory.create");
+      if (current && created) setSaved({ id: selected, at: created.at });
+    }).catch(() => {}); // Older memories may have no audit history.
+    return () => { current = false; };
+  }, [apiBase, sessionToken, personal, selected, sel?.kind]);
+
+  const openMemory = async () => {
+    setDetail({ id: selected });
+    try {
+      const { root_memory } = await api(apiBase, `/memory/chain/${selected}`, { auth });
+      setDetail((d) => d?.id === selected ? { id: selected, text: root_memory.content } : d);
+    } catch {
+      setDetail((d) => d?.id === selected ? { id: selected, failed: true } : d);
+    }
+  };
+  const select = (id) => { setQuery(""); setActive(0); setSelected(id); };
+  const close = () => { setSelected(null); searchRef.current?.focus({ preventScroll: true }); };
   const memoryCount = data?.nodes.filter((n) => n.kind === "memory").length ?? 0;
   const entityCount = data?.nodes.filter((n) => n.kind === "entity").length ?? 0;
-  const linkTypes = useMemo(() => [...new Set((data?.links || []).map((l) => l.type))], [data]);
+  const linkTypes = [...new Set((data?.links || []).map((l) => l.type))].filter((t) =>
+    LINK_INFO[t] && (showSessions || t !== "same_session") && (showEntities || t !== "mentions"));
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {(title || description) && (
         <PageHeader title={title} description={description}>
-          <Toggle on={showEntities} onChange={setShowEntities}>People &amp; companies</Toggle>
+          <Toggle on={showEntities} onChange={(v) => { setSelected(null); setShowEntities(v); }}>People &amp; companies</Toggle>
           <Toggle on={showSessions} onChange={setShowSessions}>Conversations</Toggle>
         </PageHeader>
       )}
@@ -490,108 +566,129 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
           </Empty>
         </div>
       ) : (
-        <div ref={cardRef} className={full ? "fixed inset-0 z-[60] overflow-hidden" : "card relative overflow-hidden"}
-          style={{ height: full ? "100dvh" : height, minHeight: 420, background: palette.bg }}>
+        <div className={`flex flex-col overflow-hidden ${full ? "fixed inset-0 z-[60]" : "card relative"}`}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !detail && sel && !query) { e.preventDefault(); close(); }
+          }}
+          style={{ height: full ? "100dvh" : height || `calc(100dvh - ${portrait ? 236 : 210}px)`, minHeight: portrait ? 530 : 440,
+            backgroundColor: palette.bg, backgroundImage: `radial-gradient(${alpha(palette.muted, 0.12)} 0.7px, transparent 0.7px)`, backgroundSize: "18px 18px" }}>
           {/* Toolbar: search, size, view controls. */}
-          <div className="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-start gap-2">
-            <div className="relative w-72 max-w-full">
+          <div className="relative z-20 flex flex-wrap items-center gap-2 bg-surface border-b border-line p-2 sm:p-3">
+            <div className="relative w-full md:w-64 lg:flex-1 lg:max-w-sm">
               <Icon name="search" className="!text-[17px] absolute left-2.5 top-2 text-subtle pointer-events-none" />
-              <input className="input h-9 w-full pl-8 bg-surface/95" value={query} placeholder="Find a person, company or memory"
-                aria-label="Search the graph" onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && matches[0]) { setSelected(matches[0].id); setQuery(""); } if (e.key === "Escape") setQuery(""); }} />
-              {matches.length > 0 && (
-                <ul className="absolute mt-1 w-full card p-1 shadow-[var(--shadow-pop)] max-h-72 overflow-y-auto">
-                  {matches.map((m) => (
-                    <li key={m.id}>
-                      <button className="w-full text-left px-2 py-1.5 rounded-md hover:bg-panel text-[12.5px] flex gap-2 items-center"
-                        onClick={() => { setSelected(m.id); setQuery(""); }}>
-                        <span className="size-2 rounded-full shrink-0" style={{ background: m.a.color }} />
-                        <span className="truncate">{m.a.kind === "entity" ? m.a.label : short(m.a.content, 70)}</span>
-                      </button>
+              <input ref={searchRef} className="input pl-8" value={query} placeholder="Find a person or memory"
+                aria-label="Search the graph" role="combobox" aria-autocomplete="list" aria-controls="graph-results"
+                aria-expanded={!!query.trim()} aria-activedescendant={matches[active] ? `graph-hit-${active}` : undefined}
+                onChange={(e) => { setSelected(null); setActive(0); setQuery(e.target.value); }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && matches[active]) select(matches[active].id);
+                  if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); }
+                  if (matches.length && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+                    e.preventDefault();
+                    const next = (active + (e.key === "ArrowDown" ? 1 : -1) + matches.length) % matches.length;
+                    setActive(next);
+                    document.getElementById(`graph-hit-${next}`)?.scrollIntoView({ block: "nearest" });
+                  }
+                }} />
+              {query.trim() && (
+                <ul role="listbox" id="graph-results" aria-label="Graph results" className="absolute mt-1 w-full card p-1 shadow-pop max-h-64 overflow-y-auto">
+                  {!matches.length && <li role="option" aria-disabled="true" className="p-3 text-[13px] text-muted">No matches in this view</li>}
+                  {matches.map(({ id, a }, i) => (
+                    <li key={id} role="option" id={`graph-hit-${i}`} aria-selected={active === i}
+                      className={`cursor-pointer px-2 py-2 rounded-md text-[13px] flex gap-2 items-center hover:bg-panel ${active === i ? "bg-accent-soft" : ""}`}
+                      onClick={() => select(id)}>
+                      <Icon name={a.kind === "entity" ? "person" : "notes"} className="!text-[16px]" />
+                      <span className="truncate">{a.kind === "entity" ? a.label : a.content}</span>
                     </li>
                   ))}
                 </ul>
               )}
             </div>
-            <div className="inline-flex items-center h-9 p-0.5 rounded-[10px] bg-surface/95 border border-line" role="radiogroup" aria-label="How many memories">
+            <div className="inline-flex items-center h-9 p-0.5 rounded-[10px] bg-surface border border-line" role="group" aria-label="How many memories">
               {SIZES.map((n) => (
-                <button key={n} role="radio" aria-checked={size === n} onClick={() => setSize(n)}
-                  className={`h-full px-2.5 rounded-[8px] text-[12px] ${size === n ? "bg-panel text-ink font-medium border border-line" : "text-muted hover:text-ink border border-transparent"}`}>
+                <button key={n} aria-pressed={size === n} onClick={() => { setSelected(null); setSize(n); }}
+                  className={`h-full px-1.5 sm:px-2.5 rounded-[8px] text-[12px] ${size === n ? "bg-panel text-ink font-medium border border-line" : "text-muted hover:text-ink border border-transparent"}`}>
                   {n.toLocaleString()}
                 </button>
               ))}
             </div>
-            <div className="inline-flex items-center h-9 p-0.5 rounded-[10px] bg-surface/95 border border-line" role="radiogroup" aria-label="Colour by">
+            <div className="inline-flex items-center h-9 p-0.5 rounded-[10px] bg-surface/95 border border-line" role="group" aria-label="Colour by">
               {[["calm", "Calm"], ["cluster", "Clusters"], ["type", "Types"]].map(([id, label]) => (
-                <button key={id} role="radio" aria-checked={colorBy === id} onClick={() => setColorBy(id)}
-                  className={`h-full px-2.5 rounded-[8px] text-[12px] ${colorBy === id ? "bg-panel text-ink font-medium border border-line" : "text-muted hover:text-ink border border-transparent"}`}>
+                <button key={id} aria-pressed={colorBy === id} onClick={() => setColorBy(id)}
+                  className={`h-full px-1.5 sm:px-2.5 rounded-[8px] text-[12px] ${colorBy === id ? "bg-panel text-ink font-medium border border-line" : "text-muted hover:text-ink border border-transparent"}`}>
                   {label}
                 </button>
               ))}
             </div>
-            <span className="flex-1" />
-            <ToolButton icon="add" label="Zoom in" onClick={() => zoom(0.66)} />
-            <ToolButton icon="remove" label="Zoom out" onClick={() => zoom(1.5)} />
-            <ToolButton icon="center_focus_strong" label="Fit to view" onClick={fit} />
-            <ToolButton icon="refresh" label="Reload" onClick={load} />
-            <ToolButton icon={full ? "fullscreen_exit" : "fullscreen"} label={full ? "Exit full screen (Esc)" : "Full screen"} active={full} onClick={toggleFull} />
-          </div>
-
-          <div ref={boxRef} className="absolute inset-0" />
-          {!data && <p className="absolute inset-0 grid place-items-center text-[13px] text-muted">Loading the graph…</p>}
-
-          {/* Counts and legend. */}
-          <div className="absolute bottom-3 left-4 z-10 space-y-1.5 max-w-[60%] pointer-events-none">
-            <p className="text-[12px] text-muted font-mono">
-              {data ? `${memoryCount.toLocaleString()} memories · ${entityCount.toLocaleString()} people & companies · ${data.links.length.toLocaleString()} links${data.truncated ? ` · newest ${size.toLocaleString()}` : ""}${laying ? " · arranging…" : ""}` : ""}
-            </p>
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-muted">
-              {colorBy === "cluster" ? <>
-                {clusters.map((c) => (
-                  <span key={c.community} className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: c.color }} />{c.name} · {c.size.toLocaleString()}</span>
-                ))}
-                <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: palette.muted }} />Other clusters</span>
-              </> : colorBy === "calm" ? <>
-                <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: palette.calm.memory }} />Memory</span>
-                <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full" style={{ background: palette.calm.entity }} />Person or company</span>
-                <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: palette.highlight, boxShadow: palette.dark ? `0 0 6px ${palette.glow}` : "none" }} />In focus</span>
-              </> : Object.keys(TYPE_INFO).map((t) => (
-                <span key={t} className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: palette.type[t] }} />{TYPE_INFO[t].label}</span>
-              ))}
-              {colorBy === "type" && showEntities && entityCount > 0 && (
-                <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-full" style={{ background: palette.entity }} />Person or company</span>
-              )}
-              {colorBy !== "calm" && linkTypes.filter((t) => LINK_INFO[t] && (showSessions || t !== "same_session") && (showEntities || t !== "mentions")).map((t) => (
-                <span key={t} className="inline-flex items-center gap-1.5"><span className="h-0.5 w-3.5 rounded-full" style={{ background: palette.link[t] }} />{LINK_INFO[t].label}</span>
-              ))}
+            <span className="flex-1 hidden lg:block" />
+            <div className="hidden lg:flex gap-2">
+              <ToolButton icon="refresh" label="Reload" onClick={load} />
+              <ToolButton icon={full ? "fullscreen_exit" : "fullscreen"} label={full ? "Exit full screen (Esc)" : "Full screen"} active={full} onClick={toggleFull} />
             </div>
           </div>
 
-          {sel && (
-            <aside aria-label="Selected node" className="absolute bottom-3 right-3 z-10 w-80 max-w-[calc(100%-24px)] card p-4 shadow-[var(--shadow-pop)]">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  {sel.kind === "entity"
-                    ? <span className="text-[12px] text-muted">Mentioned in {model.degree(selected)} memories</span>
-                    : <span className="flex items-center gap-2 text-[12px] text-muted"><TypePill type={sel.memory_type} />{sel.at && formatDate(sel.at)}</span>}
-                </div>
-                <button onClick={() => setSelected(null)} aria-label="Close" className="text-subtle hover:text-ink"><Icon name="close" className="!text-[18px]" /></button>
+          <div className="relative flex-1 min-h-0">
+            <div ref={boxRef} className="absolute inset-0 max-lg:bottom-11" role="img" aria-label={`Memory graph. ${clusters.map((c) => c.name).join(", ")}. Use search to select a node.`} />
+            {!model && <div role="status" className="absolute inset-0 grid place-content-center justify-items-center gap-3 text-[13px] text-muted">
+              <Icon name="bubble_chart" className="!text-[32px] motion-safe:animate-pulse text-accent" />
+              {data ? "Arranging memories…" : "Loading memories…"}
+            </div>}
+            <div className="absolute right-2 bottom-2 flex lg:flex-col gap-1">
+              <ToolButton icon="add" label="Zoom in" onClick={() => zoom(0.66)} />
+              <ToolButton icon="remove" label="Zoom out" onClick={() => zoom(1.5)} />
+              <ToolButton icon="center_focus_strong" label="Fit to view" onClick={fit} />
+              <div className="flex gap-1 lg:hidden">
+                <ToolButton icon="refresh" label="Reload" onClick={load} />
+                <ToolButton icon={full ? "fullscreen_exit" : "fullscreen"} label={full ? "Exit full screen" : "Full screen"} active={full} onClick={toggleFull} />
               </div>
-              <p className="mt-2 text-[13.5px] leading-relaxed text-ink line-clamp-6">{sel.kind === "entity" ? sel.label : sel.content || sel.label}</p>
-              {neighbours.length > 0 && (
-                <ul className="mt-3 pt-3 border-t border-line space-y-1.5 max-h-48 overflow-y-auto">
-                  {neighbours.map(({ type, id, node }) => (
-                    <li key={`${type}-${id}`}>
-                      <button onClick={() => setSelected(id)} className="w-full text-left text-[12.5px] flex gap-2 hover:text-accent">
-                        <span className="text-subtle shrink-0 w-[112px] truncate">{LINK_INFO[type]?.label || type}</span>
-                        <span className="truncate text-ink">{node.kind === "entity" ? node.label : short(node.content || node.label, 50)}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
+            </div>
+          {sel && (
+            <aside aria-label="Selected node" key={selected} className="absolute inset-x-2 bottom-2 sm:inset-x-auto sm:right-3 sm:top-3 sm:bottom-auto sm:w-80 max-h-[65%] sm:max-h-[calc(100%-24px)] card p-4 overflow-y-auto shadow-pop">
+              <div className="flex items-center justify-between gap-2">
+                {sel.kind === "entity" ? <h2 className="font-semibold capitalize break-words">{sel.label}</h2> : <TypePill type={sel.memory_type} />}
+                <button autoFocus onClick={close} aria-label="Close details" className="btn-ghost size-8 px-0"><Icon name="close" /></button>
+              </div>
+              <div aria-live="polite" className="text-[13px] leading-relaxed break-words">
+                {sel.kind === "memory" && <>
+                  <p className="mt-2 whitespace-pre-wrap">{sel.content || sel.label}</p>
+                  {sel.at && <p className="text-xs text-muted my-2">{saved?.id === selected ? `Saved ${formatDate(saved.at)}` : `Dated ${formatDate(sel.at)}`}</p>}
+                  {personal && <button className="btn-primary w-full justify-center mt-1" onClick={openMemory}>Open memory <Icon name="arrow_forward" className="!text-[16px]" /></button>}
+                </>}
+              </div>
+              {[...neighbours].map(([label, items]) => (
+                <details key={label} open={items.length <= 10 || neighbours.size === 1} className="border-t border-line pt-2 mt-3">
+                  <summary className="text-[12px] font-semibold cursor-pointer">{label} · {items.length}</summary>
+                  <ul className="mt-1">
+                    {items.map(({ id, node, type }) => (
+                      <li key={id}><button onClick={() => select(id)} className="flex items-center gap-2 w-full py-1.5 text-[13px] hover:text-accent">
+                        <span className="shrink-0 w-3 h-0.5" style={{ background: palette.link[type] }} />
+                        <span className="truncate">{node.content || node.label}</span>
+                      </button></li>
+                    ))}
+                  </ul>
+                </details>
+              ))}
             </aside>
           )}
+          </div>
+          <div className="px-3 sm:px-4 py-2.5 bg-surface border-t border-line text-xs text-muted space-y-2 relative">
+            <div className="flex items-center justify-between gap-2">
+              <p role="status" className="tabular">{model && <><b className="font-medium text-ink">{data.truncated ? "Newest " : ""}{memoryCount.toLocaleString()} memories</b>{showEntities && ` · ${entityCount} entities`} · {model.size.toLocaleString()} links</>}</p>
+              <span className="hidden md:inline">Click a node for details</span>
+              <button className="md:hidden font-medium text-accent" aria-expanded={legend} onClick={() => setLegend(!legend)}>Legend</button>
+            </div>
+            <div className={`${legend ? "flex" : "hidden"} md:flex flex-wrap gap-x-4 gap-y-2`}>
+              {colorBy === "type" && Object.keys(TYPE_INFO).map((t) => <span key={t} className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ background: palette.type[t] }} />{TYPE_INFO[t].label}</span>)}
+              {linkTypes.map((t) => (
+                <span key={t} className="inline-flex items-center gap-1.5"><span className="h-[3px] w-4 rounded-full" style={{ background: palette.link[t] }} />{LINK_INFO[t].label}</span>
+              ))}
+            </div>
+          </div>
+          {detail && <Drawer open title="Memory" onClose={() => setDetail(null)}>
+            <TypePill type={sel?.memory_type} />
+            <p className="mt-4 whitespace-pre-wrap break-words text-[14px] leading-relaxed">{detail.text || (detail.failed ? "Couldn’t load this memory." : "Loading memory…")}</p>
+            {detail.failed && <button className="btn-secondary mt-3" onClick={openMemory}>Try again</button>}
+          </Drawer>}
         </div>
       )}
     </div>
