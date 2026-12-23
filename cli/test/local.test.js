@@ -273,7 +273,7 @@ test("the coordinator starts when run through a symlinked path", { skip: process
   const link = path.join(HOME, "linked-local.mjs");
   fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
   const port = 47000 + Math.floor(Math.random() * 900);
-  const { spawn } = await import("node:child_process");
+  const { spawn } = await import("../src/child.js");
   const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
   try {
     let ok = false;

@@ -5,7 +5,7 @@
 //   MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
 //
 // Exits non-zero on the first failed check. CI runs it in the end-to-end job.
-import { spawnSync } from "node:child_process";
+import { spawnSync } from "../src/child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
