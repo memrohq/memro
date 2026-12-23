@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 import { main, taskListText, taskOverlapCommand } from "../src/cli.js";
 import { repoIdentity } from "../src/hook.js";
 import { taskCommand } from "../src/tasks.js";
