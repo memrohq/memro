@@ -53,12 +53,8 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	wasOffline := req.Reconnected || !hasSynced || time.Since(lastSync) > store.PresenceFresh
 
-	for _, e := range req.Events {
-		if !eventOutcomes[e.Outcome] {
-			httpError(w, http.StatusBadRequest, "unknown outcome in events")
-			return
-		}
-	}
+	knownEvents, skippedEvents := knownCoordinationEvents(req.Events)
+	req.Events = knownEvents
 	if err := s.store.ReplacePresence(ctx, scopeKey, req.MachineID, req.Leases); err != nil {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
@@ -133,7 +129,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox})
+	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
 }
 
 func resourcesOverlap(a, b string) bool {

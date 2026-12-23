@@ -17,6 +17,21 @@ This release includes `memro-cli` 0.1.18.
 - **Idle agents can be reached from Herdr.** Claude Code and Codex sessions in Herdr panes can receive messages and start a new turn. [#234](https://github.com/memrohq/memro/pull/234)
 - **Hooks do less repeated work.** Rules lookups are reused to keep hook responses quick. [#235](https://github.com/memrohq/memro/pull/235)
 - **Conflict notices are more reliable and less repetitive.** Background scans retry a failed delivery, while old or repeated notices are dropped. [#236](https://github.com/memrohq/memro/pull/236) [#237](https://github.com/memrohq/memro/pull/237)
+- **Finished agents no longer trigger push or commit warnings.** [#249](https://github.com/memrohq/memro/pull/249)
+- **A failed prompt hook no longer hangs.** The prompt deadline is released when coordination fails, for every supported tool. [#247](https://github.com/memrohq/memro/pull/247)
+- **No more flashing console windows on Windows.** Child processes started by the CLI, hooks and tests are hidden. [#253](https://github.com/memrohq/memro/pull/253) [#262](https://github.com/memrohq/memro/pull/262)
+
+### Seeing agents on every machine
+
+- **`memro machines` and agents grouped by machine.** List every machine on your account with its OS and when it was last seen, and see each machine's agents with their task, branch, changed files, tests and PRs. [#259](https://github.com/memrohq/memro/pull/259)
+- **A fresher, more accurate board.** Status updates within about 10 seconds, including tasks, PRs and tests. Changed files are measured against the right base branch and include untracked files in subfolders. Status follows the checkout an agent last edited or ran Git in. [#248](https://github.com/memrohq/memro/pull/248) [#250](https://github.com/memrohq/memro/pull/250) [#251](https://github.com/memrohq/memro/pull/251) [#261](https://github.com/memrohq/memro/pull/261)
+- **Honest agent states.** No false "crashed" label when a hook's shell exits, the newest status wins, and a session without a recent status says so. [#254](https://github.com/memrohq/memro/pull/254) [#255](https://github.com/memrohq/memro/pull/255)
+- **No junk file claims** from quoted script code or PowerShell here-strings. [#256](https://github.com/memrohq/memro/pull/256)
+- **PR events reach every machine.** When an agent opens, updates or merges a PR, other agents hear about it at their next prompt. [#257](https://github.com/memrohq/memro/pull/257)
+
+### Avoiding duplicate work
+
+- **`memro task new` and `memro task check`.** Create a task with the files it will touch; Memro warns when an open task or a live agent on any machine is already working there or on the same thing. `--anyway` overrides. Requires a server with duplicate-work detection. [#246](https://github.com/memrohq/memro/pull/246) [#258](https://github.com/memrohq/memro/pull/258)
 
 ## [v0.1.11] - 2026-12-22
 

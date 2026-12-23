@@ -17,7 +17,7 @@ process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
 const { findClient, hookSettingsFile, installHooks } = await import("../src/clients.js");
-const { checkServer, readServer, diagnose } = await import("../src/doctor.js");
+const { checkServer, readServer, diagnose, probeBoard } = await import("../src/doctor.js");
 const { installInstructions } = await import("../src/instructions.js");
 
 const URL_ = "https://mcp.memro.co/mcp";
@@ -196,6 +196,23 @@ test("doctor flags a server whose remember drops the project (memories would be 
   const old = async () => ({ ok: true, tools: 25, projectMemory: false });
   const [row] = await diagnose([claude], { cwd: HOME, inProject: false, check: old });
   assert.match(row.problem, /keeps no project memory/);
+});
+
+test("doctor includes the local coordinator's last sync status when its board probe fails", async () => {
+  const calls = [];
+  const result = await probeBoard({
+    api: URL_, key: GOOD, local: { enabled: true, port: 47817, token: "local-token" },
+    fetchImpl: async (url, init) => {
+      calls.push([url, init.headers.Authorization]);
+      if (url.endsWith("/coordination/status")) {
+        return { ok: true, json: async () => ({ last_sync: { status: 400, reason: "events rejected; retry without events succeeded" } }) };
+      }
+      return { ok: false, status: 400 };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /Last local sync: HTTP 400 · events rejected; retry without events succeeded/);
+  assert.ok(calls.some(([url, auth]) => url.endsWith("/coordination/status") && auth === "Bearer local-token"));
 });
 
 test("the hook adds the project to exactly the MCP tools that take one", async () => {

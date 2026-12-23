@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { expectedHookVersion, hookSource } from "./hook-version.js";
 
 export const SERVER_NAME = "memro";
 export const MCP_REMOTE_VERSION = "0.15.1";
@@ -431,8 +432,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
   "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
-  // Include these helpers as their features land independently.
-  ...["pr-events.js", "hook-version.js"].filter((name) => fs.existsSync(new URL(name, import.meta.url))),
+  "pr-events.js", "hook-version.js",
 ]);
 
 /** Install the runtime without registering a tool or touching its settings. */
@@ -442,7 +442,10 @@ export function installHookFiles(hooks) {
     fs.copyFileSync(new URL(name, import.meta.url), path.join(hooks, name));
   }
   fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(hooks, "memro-local.mjs"));
-  fs.copyFileSync(new URL("./hook.js", import.meta.url), path.join(hooks, "memro-hook.mjs"));
+  const source = hookSource();
+  const hook = expectedHookVersion(source);
+  writeFileSafely(path.join(hooks, "memro-hook.mjs"), source);
+  writeJSON(path.join(hooks, "hook-version.json"), { hook });
 }
 
 /** Copy the hook to ~/.memro/hooks/ and register it for the tool's coordination events. */

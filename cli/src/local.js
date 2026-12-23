@@ -78,6 +78,11 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .filter((p) => String(p.resource || "").startsWith("agents/"))
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
+// Keep version and platform visible without publishing tasks or checkout data.
+function lifecycleStatus({ v, state, state_since, tool, machine, platform, hook }) {
+  return { v, state, state_since, tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown" };
+}
+
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
@@ -122,7 +127,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
           summary: l.status.summary || "Agent process exited unexpectedly." };
         history = [...history.filter((item) => item.resource !== l.resource), { resource: l.resource, session: l.session,
           since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
-          intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : { v: status.v, state: status.state, state_since: status.state_since, tool: status.tool, machine: status.machine } }].slice(-500);
+          intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : lifecycleStatus(status) }].slice(-500);
         drop(l.resource);
         changed(l.session);
         continue;
@@ -194,7 +199,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       history = [...history.filter((item) => item.resource !== resource), {
         resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : l.status.state,
-        status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine },
+        status: shareIntents ? l.status : lifecycleStatus(l.status),
       }].slice(-500);
     }
     drop(resource);
@@ -238,6 +243,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const changed = dirty;
     const sentRevision = revision;
     const sent = events;
+    let eventsDiscarded = false;
     const payload = {
       machine_id: machine,
       changed,
@@ -245,15 +251,20 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         resource: l.resource, session: l.session, since: iso(l.created),
         repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
-        ...(l.status ? { status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine } } : {}),
+        ...(l.status ? { status: shareIntents ? l.status : lifecycleStatus(l.status) } : {}),
       })),
-      history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: h.intent, repo_id: h.repo_id, sync_mode: syncMode, status: h.status })),
+      history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: shareIntents ? h.intent : h.status?.state,
+        repo_id: h.repo_id, sync_mode: syncMode, status: shareIntents || !h.status ? h.status : lifecycleStatus(h.status) })),
       events: sent.slice(0, 200),
     };
     return {
       payload,
+      discardEvents(count = payload.events.length) {
+        events = events.slice(Math.max(0, count));
+        eventsDiscarded = true;
+      },
       done(answer) {
-        events = events.slice(payload.events.length);
+        if (!eventsDiscarded) events = events.slice(payload.events.length);
         if (changed && sentRevision === revision) dirty = false;
         const before = agentsFingerprint(remote.presence);
         remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
@@ -305,7 +316,8 @@ export function createSyncModeController({ now = () => Date.now() } = {}) {
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch } = {}) {
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch,
+  onSyncReject = (message) => console.warn("memro local: " + message) } = {}) {
   const settings = readLocal();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
   const machine = settings.machine_id || crypto.randomUUID();
@@ -324,6 +336,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     onChange: (session) => { saveTimer ||= setTimeout(save, 200); if (session !== null) conflictMonitor?.changed({ session }); },
   });
   const syncMode = createSyncModeController();
+  let lastSync = { status: null, reason: "no cloud sync attempted yet" };
 
   const server = http.createServer(async (req, res) => {
     const send = (code, body) => {
@@ -333,7 +346,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     const url = new URL(req.url, "http://127.0.0.1");
     if (url.pathname === "/health") return send(200, { ok: true, machine_id: machine });
     if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
-      return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt() });
+      return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt(), last_sync: lastSync });
     }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
@@ -409,19 +422,29 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     if (!forcePending && c.isDirty() && last && now - last < minimum) return;
     forcePending = false;
     inFlight = true;
-    const { payload, done } = c.syncPayload(machine);
+    const { payload, done, discardEvents } = c.syncPayload(machine);
     payload.sync_mode = mode;
     payload.reconnected = offline;
+    let rejectedEventsStatus = null;
     try {
-      const res = await fetchImpl(`${cloud.api}/coordination/sync`, {
+      const requestSync = (body) => fetchImpl(`${cloud.api}/coordination/sync`, {
         method: "POST",
         headers: { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json; charset=utf-8", "X-Session-Id": `local:${machine}` },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(5000),
       });
+      let res = await requestSync(payload);
+      const shouldRetryWithoutEvents = !res.ok && res.status >= 400 && res.status < 500 && payload.events.length > 0;
+      if (shouldRetryWithoutEvents) {
+        rejectedEventsStatus = res.status;
+        discardEvents(payload.events.length);
+        onSyncReject(`sync HTTP ${res.status} rejected its event batch; retrying once without events`);
+        res = await requestSync({ ...payload, events: [] });
+      }
       if (res.ok) {
         const answer = await res.json();
         done(answer);
+        lastSync = { status: res.status, reason: rejectedEventsStatus == null ? "" : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events succeeded` };
         offline = false;
         last = Date.now();
         retryAt = 0;
@@ -431,11 +454,17 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
         if (nextMode === "fast") ensureStream();
         else streamController?.abort();
       } else {
+        lastSync = { status: res.status, reason: rejectedEventsStatus == null
+          ? "sync request was rejected"
+          : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events returned HTTP ${res.status}` };
         offline = true;
         retryAt = Date.now() + retryDelay;
         retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);
       }
-    } catch {
+    } catch (err) {
+      lastSync = rejectedEventsStatus == null
+        ? { status: null, reason: `sync request failed (${err?.name || "network error"})` }
+        : { status: rejectedEventsStatus, reason: `events rejected; retry without events failed (${err?.name || "network error"})` };
       offline = true;
       retryAt = Date.now() + retryDelay;
       retryDelay = Math.min(SYNC_IDLE_MS, retryDelay * 2);

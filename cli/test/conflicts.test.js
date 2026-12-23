@@ -383,8 +383,8 @@ test("inherited main changes belong to neither agent, even if they edit the same
     notify: (notice) => notices.push(notice) });
   assert.deepEqual((await scan("agent-b")).conflicts, []);
   assert.deepEqual((await scan("agent-a")).conflicts, []);
-  assert.match(staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
-  assert.equal(staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
+  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
+  assert.equal(await staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
   fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM main\nRUN setup\nCMD fresh\n");
   assert.deepEqual((await scan("agent-b")).conflicts, [], "the fresh branch only changed line three");
   assert.deepEqual(notices, []);
@@ -724,17 +724,17 @@ test("a worktree hears once when main changed files it changes too, and not for 
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "stale-home-"));
   try {
     const a = worktrees["agent-a"].dir;
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
     fs.writeFileSync(path.join(repo, "src", "service.go"), "package main\n\nfunc Start() {\n  println(\"main\")\n}\n");
     git(repo, "commit", "-qam", "unrelated change on main");
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
     fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main-image\nRUN setup\nCMD start\n");
     git(repo, "commit", "-qam", "main changes the Dockerfile");
-    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
     git(repo, "commit", "-q", "--allow-empty", "-m", "main moves again");
-    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
-    assert.equal(staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
+    assert.equal(await staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
