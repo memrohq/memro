@@ -83,6 +83,9 @@ type Memory struct {
 	TeamID *uuid.UUID `json:"team_id,omitempty"`
 	// Topics a team can share by (ADR 0045 §3), set by the saving agent.
 	Topics []string `json:"topics,omitempty"`
+	// Deduplicated is set only on create responses when an exact normalized
+	// match was reused instead of storing a new memory.
+	Deduplicated bool `json:"deduplicated,omitempty"`
 }
 
 type AgentIdentity struct {

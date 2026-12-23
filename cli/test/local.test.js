@@ -265,6 +265,56 @@ test("offline sync backs off without dropping the queued local claims", async ()
   }
 });
 
+test("a 4xx sync retries once without events, drops the rejected batch, and reports why", async () => {
+  const attempts = [];
+  const rejected = [];
+  const s = await serve({
+    port: 0,
+    cloud: { api: "https://api.test", apiKey: "memro_sk_test" },
+    onSyncReject: (message) => rejected.push(message),
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      attempts.push(payload);
+      return payload.events.length
+        ? { ok: false, status: 400 }
+        : { ok: true, status: 200, json: async () => ({ presence: [], intents: [] }) };
+    },
+  });
+  try {
+    call(s.coordinator, "POST /coordination/claim", { resource: "repo/visible.js", session_id: "s1" });
+    call(s.coordinator, "POST /coordination/events", { events: [{ outcome: "future-event", detail: "private event text" }] });
+    await s.tick(true);
+    for (let i = 0; i < 20 && !attempts.some((payload) => payload.events.length); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const withEvents = attempts.findIndex((payload) => payload.events.length > 0);
+    assert.ok(withEvents >= 0, "the first request sends its queued event");
+    for (let i = 0; i < 80 && !attempts.slice(withEvents + 1).some((payload) => payload.events.length === 0); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const retry = attempts.slice(withEvents + 1).find((payload) => payload.events.length === 0);
+    assert.ok(retry, `retry without events missing: events=${JSON.stringify(attempts.map((payload) => payload.events.length))}, rejections=${JSON.stringify(rejected)}`);
+    assert.ok(retry.leases.some((lease) => lease.resource === "repo/visible.js"), "claims remain in the retry");
+    assert.equal(s.coordinator.snapshot().events.length, 0, "the rejected event batch is not retried later");
+    assert.deepEqual(rejected, ["sync HTTP 400 rejected its event batch; retrying once without events"]);
+    const status = await fetch(`http://127.0.0.1:${s.port}/coordination/status`, { headers: { Authorization: `Bearer ${s.token}` } }).then((r) => r.json());
+    assert.equal(status.last_sync.status, 200);
+    assert.match(status.last_sync.reason, /HTTP 400; retry without events succeeded/);
+    assert.doesNotMatch(status.last_sync.reason, /private event text/);
+  } finally {
+    s.close();
+  }
+});
+
+test("discarding a rejected sync batch keeps events queued after the request began", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/events", { events: [{ outcome: "warn", detail: "old" }] });
+  const batch = c.syncPayload("machine");
+  call(c, "POST /coordination/events", { events: [{ outcome: "warn", detail: "new" }] });
+  batch.discardEvents();
+  assert.deepEqual(c.snapshot().events.map((event) => event.detail), ["new"]);
+});
+
 test("claims survive a restart of the coordinator", async () => {
   const claim = (s, session) => fetch(`http://127.0.0.1:${s.port}/coordination/claim`, {
     method: "POST", headers: { Authorization: `Bearer ${s.token}`, "Content-Type": "application/json" },
