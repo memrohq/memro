@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -299,7 +299,7 @@ test("if main moves once during the tests, land tries again on the new main and 
   fs.writeFileSync(script, `const fs = require("fs"), { execFileSync } = require("child_process");
 if (!fs.existsSync(${JSON.stringify(marker)})) {
   fs.writeFileSync(${JSON.stringify(marker)}, "");
-  execFileSync("git", ["-C", ${JSON.stringify(repo)}, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a direct commit to main"]);
+  execFileSync("git", ["-C", ${JSON.stringify(repo)}, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a direct commit to main"], { windowsHide: true });
 }
 `);
   const r = await land(`${repo}-a`, { args: ["--test", `node "${script}"`] });

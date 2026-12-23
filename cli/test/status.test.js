@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 import { changedRanges, changedRangesAsync, readState, setConflicts, stateFile } from "../src/status.js";
 import { isolateGit } from "../test-support/git-env.js";
 
@@ -27,6 +27,35 @@ test("setConflicts merges capped, content-free conflict details into local statu
     if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR; else process.env.MEMRO_HOOKS_DIR = previous;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a nested hook reports untracked files across the checkout with repo-relative paths", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro nested "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR;
+    else process.env.MEMRO_HOOKS_DIR = previous;
+  });
+  const root = path.join(home, "checkout");
+  const dir = path.join(root, "Client Code");
+  fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: root, stdio: "ignore", windowsHide: true });
+  git("init", "-b", "main");
+  git("remote", "add", "origin", "https://example.test/org/repo.git");
+  git("commit", "--allow-empty", "-m", "base");
+  fs.writeFileSync(path.join(root, "common.txt"), "root");
+  fs.writeFileSync(path.join(dir, "common.txt"), "one\r\ntwo");
+  fs.writeFileSync(path.join(dir, "caf\u00e9.txt"), "new");
+  const expected = [
+    { path: "repo/Client Code/caf\u00e9.txt", lines: ["1-1"] },
+    { path: "repo/Client Code/common.txt", lines: ["1-2"] },
+    { path: "repo/common.txt", lines: ["1-1"] },
+  ];
+  const cwd = process.platform === "win32" ? dir.replace(/^[A-Z]:/, (s) => s.toLowerCase()) : dir;
+  assert.deepEqual(changedRanges(cwd), expected);
+  assert.deepEqual(await changedRangesAsync(cwd), expected);
 });
 
 test("changedRanges reports changed paths and line spans without diff contents", () => {
@@ -64,4 +93,36 @@ test("changedRanges excludes edits inherited from a stacked parent branch in syn
     assert.equal(ranges.length, 1);
     assert.match(ranges[0].path, /child\.txt$/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a linked worktree tracking the default branch excludes history missing from the primary checkout", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro base "));
+  const primary = path.join(root, "primary");
+  const linked = path.join(root, "Windows Agent");
+  const git = (...args) => execFileSync("git", args, { cwd: primary, stdio: "ignore" });
+  fs.mkdirSync(primary);
+  try {
+    git("init", "-b", "old-fix");
+    git("remote", "add", "origin", "https://example.test/org/repo.git");
+    git("commit", "--allow-empty", "-m", "old checkout");
+    git("switch", "-c", "main");
+    fs.writeFileSync(path.join(primary, "inherited.txt"), "upstream\n");
+    git("add", "."); git("commit", "-m", "upstream");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("remote", "set-head", "origin", "main");
+    git("switch", "old-fix");
+    git("worktree", "add", "-b", "topic", linked, "origin/main");
+    fs.writeFileSync(path.join(linked, "probe.txt"), "probe");
+    const cwd = process.platform === "win32" ? linked.replace(/^[A-Z]:/, (s) => s.toLowerCase()) : linked;
+    const expected = [{ path: "repo/probe.txt", lines: ["1-1"] }];
+    assert.deepEqual(changedRanges(cwd), expected);
+    assert.deepEqual(await changedRangesAsync(cwd), expected);
+
+    // Once topic tracks its own pushed tip, its commits still belong on the board.
+    git("-C", linked, "add", "probe.txt");
+    git("-C", linked, "commit", "-m", "topic change");
+    git("update-ref", "refs/remotes/origin/topic", "topic");
+    git("-C", linked, "branch", "--set-upstream-to=origin/topic");
+    assert.ok(changedRanges(cwd).some((f) => f.path === "repo/probe.txt"));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
