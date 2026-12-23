@@ -56,6 +56,7 @@ func main() {
 					var machine string
 					machine, err = os.Hostname()
 					if err == nil {
+						machine = cmp(strings.TrimSpace(os.Getenv("MEMROD_MACHINE")), machine)
 						err = (taskCoordinator{m: m, machine: machine}).dispatch(ctx, cwd, os.Stdout, once)
 					}
 				}

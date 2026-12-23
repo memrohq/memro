@@ -45,6 +45,38 @@ var drivers = map[string]func(context.Context, driverArgs) (*agentRun, error){
 	"claude": claude, "claude-code": claude, "codex": codex,
 }
 
+// fakeAgent runs an explicitly selected test script without an agent service.
+// It is unreachable unless MEMROD_FAKE_AGENT names an executable.
+func fakeAgent(ctx context.Context, a driverArgs) (*agentRun, error) {
+	script := strings.TrimSpace(os.Getenv("MEMROD_FAKE_AGENT"))
+	if script == "" {
+		return nil, errors.New("MEMROD_FAKE_AGENT is empty")
+	}
+	id := uuid()
+	cmd := exec.CommandContext(ctx, script)
+	cmd.Dir = a.cwd
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	cmd.Env = append(os.Environ(),
+		"MEMRO_TASK_ID="+a.taskID,
+		"MEMRO_ATTEMPT_ID="+a.attemptID,
+		"MEMRO_FAKE_TASK_TEXT="+a.task,
+	)
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start fake agent script: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	return &agentRun{
+		session: "claude-code:" + id[:8],
+		wait:    func() error { return <-done },
+		stop: func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		},
+	}, nil
+}
+
 // The protocol pipe belongs to the reader. Cmd.Wait must not close it
 // before the last error, approval or turn completion has been consumed.
 type proc struct {

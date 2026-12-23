@@ -21,10 +21,15 @@ import (
 	"time"
 )
 
+// Each worker lists every state route 20 times/minute at this cadence, below
+// the default 200 requests/minute allowance per route and coordination session.
 var dispatchEvery = 3 * time.Second
+
+// Worker and attempt leases refresh every 20 seconds, or 3 heartbeats/minute.
 var taskHeartbeatEvery = 20 * time.Second
 var errTaskAssignment = errors.New("task assignment lost to another dispatcher")
 var errTaskVerification = errors.New("task verification failed")
+var errTaskClaimMissingAttempt = errors.New("task claim response did not contain attempt_id")
 var errTaskNotCapable = errors.New("dispatcher worker does not satisfy task requirements")
 var taskVerify = verifyTaskResult
 var taskLand = func(ctx context.Context, worktree, base, testCommand string) ([]byte, error) {
@@ -126,30 +131,48 @@ type workerTool struct {
 }
 
 func (d taskCoordinator) registerWorker(ctx context.Context, cwd string) error {
+	worker, err := d.workerRegistration(cwd)
+	if err != nil {
+		return err
+	}
+	return d.m.call(ctx, "/coordination/workers", worker, d.workerSession, nil)
+}
+
+func (d taskCoordinator) workerRegistration(cwd string) (registeredWorker, error) {
 	tools := []workerTool{}
-	for _, kind := range []string{"claude", "codex"} {
-		if _, err := exec.LookPath(kind); err != nil {
-			continue
+	if os.Getenv("MEMROD_FAKE_AGENT") != "" {
+		kind := cmp(strings.TrimSpace(os.Getenv("MEMROD_FAKE_AGENT_KIND")), "claude")
+		if kind != "claude" && kind != "codex" {
+			return registeredWorker{}, fmt.Errorf("MEMROD_FAKE_AGENT_KIND must be claude or codex, got %q", kind)
 		}
-		model := os.Getenv("MEMRO_" + strings.ToUpper(kind) + "_MODEL")
-		tools = append(tools, workerTool{Kind: kind, Model: model, CanCommit: false, Sandbox: "workspace-write"})
+		tools = append(tools, workerTool{Kind: kind, CanCommit: false, Sandbox: "workspace-write"})
+	} else {
+		for _, kind := range []string{"claude", "codex"} {
+			if _, err := exec.LookPath(kind); err != nil {
+				continue
+			}
+			model := os.Getenv("MEMRO_" + strings.ToUpper(kind) + "_MODEL")
+			tools = append(tools, workerTool{Kind: kind, Model: model, CanCommit: false, Sandbox: "workspace-write"})
+		}
 	}
 	var repos []string
 	if repo := repoOf(cwd); repo != "" {
 		repos = append(repos, repo)
 	}
 	free := 0
-	if limits, err := readLimits(); err == nil {
-		free = limits.agents
-		if snapshot, err := localScheduler(limits).inspect(); err == nil {
-			free = max(0, limits.agents-snapshot.active)
-		}
+	limits, err := readLimits()
+	if err != nil {
+		return registeredWorker{}, fmt.Errorf("read dispatcher worker limits: %w", err)
+	}
+	free = limits.agents
+	if snapshot, err := localScheduler(limits).inspect(); err == nil {
+		free = max(0, limits.agents-snapshot.active)
 	}
 	worker := registeredWorker{
 		WorkerID: workerID(d.machine), Machine: d.machine, Tools: tools, Repos: repos,
 		SlotsFree: free,
 	}
-	return d.m.call(ctx, "/coordination/workers", worker, "", nil)
+	return worker, nil
 }
 
 func workerID(machine string) string {
@@ -163,7 +186,25 @@ func (d taskCoordinator) transition(ctx context.Context, t coordinatedTask, to s
 		body["attempt_id"] = d.attemptID
 	}
 	if result != nil {
-		body["result"] = result
+		// The API accepts the main branch commit as a top-level transition
+		// field. Keep it out of TaskResult, where it would be ignored and the
+		// dependent task would retain its stale base.
+		if resultMap, ok := result.(map[string]any); ok {
+			if mainCommit, exists := resultMap["main_commit"]; exists {
+				body["main_commit"] = mainCommit
+				resultMap = make(map[string]any, len(resultMap)-1)
+				for key, value := range result.(map[string]any) {
+					if key != "main_commit" {
+						resultMap[key] = value
+					}
+				}
+				body["result"] = resultMap
+			} else {
+				body["result"] = redactTaskNote(resultMap)
+			}
+		} else {
+			body["result"] = result
+		}
 	}
 	return d.m.call(ctx, "/coordination/tasks/"+t.ID+"/transition", body, d.workerSession, nil)
 }
@@ -192,44 +233,105 @@ func redactTaskNote(note any) any {
 // claim is the only operation that may take a task from ready. The server
 // atomically checks state and machine targeting and returns 409 to a loser.
 func (d taskCoordinator) claim(ctx context.Context, t coordinatedTask) (taskAttempt, error) {
-	session := "memrod-dispatch:" + d.machine
-	if t.Assignee != "" && !strings.HasPrefix(t.Assignee, "any:") {
-		session = t.Assignee
+	kind := t.Requires.Tool
+	if strings.HasPrefix(t.Assignee, "any:") {
+		kind = strings.TrimPrefix(t.Assignee, "any:")
+	} else if t.Assignee != "" {
+		kind = strings.SplitN(t.Assignee, ":", 2)[0]
+	}
+	if kind != "claude" && kind != "codex" {
+		if _, err := exec.LookPath("codex"); err == nil {
+			kind = "codex"
+		} else {
+			kind = "claude"
+		}
 	}
 	key, err := d.idempotencyKey(t)
 	if err != nil {
 		return taskAttempt{}, err
 	}
-	var raw json.RawMessage
-	if err := d.m.call(ctx, "/coordination/tasks/"+t.ID+"/claim", map[string]string{"machine": d.machine, "session": session, "idempotency_key": key}, "", &raw); err != nil {
-		if strings.Contains(err.Error(), `"error":"not_capable"`) || strings.Contains(err.Error(), `"error": "not_capable"`) {
-			return taskAttempt{}, errTaskNotCapable
+	for claimTry := 0; claimTry < 2; claimTry++ {
+		claimKey := key
+		if claimTry == 1 {
+			claimKey += "-reclaim"
 		}
-		return taskAttempt{}, err
+		var raw json.RawMessage
+		claim := map[string]string{"machine": d.machine, "kind": kind, "idempotency_key": claimKey}
+		if err := d.m.call(ctx, "/coordination/tasks/"+t.ID+"/claim", claim, d.workerSession, &raw); err != nil {
+			if strings.Contains(err.Error(), `"error":"not_capable"`) || strings.Contains(err.Error(), `"error": "not_capable"`) {
+				return taskAttempt{}, fmt.Errorf("%w: %v", errTaskNotCapable, err)
+			}
+			if claimTry == 0 && strings.Contains(err.Error(), ": 409 ") {
+				var currentRaw json.RawMessage
+				if refreshErr := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, d.workerSession, &currentRaw); refreshErr == nil {
+					current, decodeErr := decodeTask(currentRaw)
+					if decodeErr == nil && current.State == "ready" && (current.Attempt == nil || current.Attempt.ID == "") {
+						continue
+					}
+				}
+			}
+			return taskAttempt{}, err
+		}
+		attempt, err := decodeClaimAttempt(raw, d.machine, d.workerSession, kind)
+		if errors.Is(err, errTaskClaimMissingAttempt) && claimTry == 0 {
+			// A stale idempotency row can return the ready task with no current
+			// attempt after recovery. Retry once with a distinct key so the
+			// server creates a fresh attempt instead of replaying that response.
+			continue
+		}
+		return attempt, err
 	}
-	current, err := decodeTask(raw)
-	if err != nil {
-		return taskAttempt{}, err
-	}
-	if current.Attempt == nil || current.Attempt.ID == "" {
-		return taskAttempt{}, errors.New("task claim response did not contain attempt_id")
-	}
-	return *current.Attempt, nil
+	return taskAttempt{}, errTaskClaimMissingAttempt
 }
 
 func (d taskCoordinator) idempotencyKey(t coordinatedTask) (string, error) {
 	seed := d.machine + "\x00" + t.ID
-	if t.State == "ready" && t.Attempt != nil {
+	if !t.UpdatedAt.IsZero() {
+		// Recovery updates the task timestamp and clears its current attempt.
+		// Use that generation to avoid replaying an older idempotency row when
+		// this task is claimed again after retry.
+		seed += "\x00generation\x00" + t.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	} else if t.State == "ready" && t.Attempt != nil {
 		seed += "\x00retry\x00" + t.Attempt.ID
 	}
 	sum := sha256.Sum256([]byte(seed))
 	return "memrod-" + hex.EncodeToString(sum[:16]), nil
 }
 
+func decodeClaimAttempt(raw json.RawMessage, machine, session, kind string) (taskAttempt, error) {
+	current, err := decodeTask(raw)
+	if err != nil {
+		return taskAttempt{}, err
+	}
+	if current.Attempt == nil {
+		current.Attempt = &taskAttempt{}
+	}
+	if current.Attempt.ID == "" {
+		var response struct {
+			AttemptID string `json:"attempt_id"`
+		}
+		_ = json.Unmarshal(raw, &response)
+		current.Attempt.ID = response.AttemptID
+	}
+	if current.Attempt.ID == "" {
+		return taskAttempt{}, errTaskClaimMissingAttempt
+	}
+	if current.Attempt.Worker.Machine == "" {
+		current.Attempt.Worker.Machine = machine
+	}
+	if current.Attempt.Worker.Session == "" {
+		current.Attempt.Worker.Session = session
+	}
+	if current.Attempt.Worker.Kind == "" {
+		current.Attempt.Worker.Kind = kind
+	}
+	return *current.Attempt, nil
+}
+
 func (d taskCoordinator) tasks(ctx context.Context, state string) ([]coordinatedTask, error) {
 	var raw json.RawMessage
 	route := "/coordination/tasks?state=" + state
-	if err := d.m.call(ctx, route, nil, "", &raw); err != nil {
+	if err := d.m.call(ctx, route, nil, d.workerSession, &raw); err != nil {
 		return nil, err
 	}
 	var out taskListResponse
@@ -251,7 +353,7 @@ func (d taskCoordinator) question(ctx context.Context, t coordinatedTask, kind, 
 	defer heartbeat.Stop()
 	for {
 		var raw json.RawMessage
-		if err := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, "", &raw); err != nil {
+		if err := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, d.workerSession, &raw); err != nil {
 			return "", err
 		}
 		current, err := decodeTask(raw)
@@ -313,7 +415,7 @@ func (d taskCoordinator) latestReviewNote(ctx context.Context, id string) (strin
 			Note string `json:"note"`
 		} `json:"events"`
 	}
-	if err := d.m.call(ctx, "/coordination/tasks/"+id+"/events", nil, "", &response); err != nil {
+	if err := d.m.call(ctx, "/coordination/tasks/"+id+"/events", nil, d.workerSession, &response); err != nil {
 		return "", err
 	}
 	for i := len(response.Events) - 1; i >= 0; i-- {
@@ -325,16 +427,13 @@ func (d taskCoordinator) latestReviewNote(ctx context.Context, id string) (strin
 }
 
 func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd string, out io.Writer) error {
-	if t.Base == "" {
-		return errors.New("server returned a ready task without its base commit")
-	}
 	lock, err := lockTask(t.ID)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
 	var raw json.RawMessage
-	if err := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, "", &raw); err != nil {
+	if err := d.m.call(ctx, "/coordination/tasks/"+t.ID, nil, d.workerSession, &raw); err != nil {
 		return err
 	}
 	current, err := decodeTask(raw)
@@ -356,7 +455,7 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 		attempt, err = d.claim(ctx, t)
 		if err != nil {
 			if errors.Is(err, errTaskNotCapable) {
-				return errTaskNotCapable
+				return err
 			}
 			return fmt.Errorf("%w: %v", errTaskAssignment, err)
 		}
@@ -389,6 +488,14 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 	if root == "" {
 		return failAttempt(fmt.Errorf("%s is not inside a git repository", cwd))
 	}
+	if changesRequested && t.Result.Verification.Base != "" {
+		t.Base = t.Result.Verification.Base
+	} else {
+		t.Base, err = resolveTaskBase(ctx, root, t.Base)
+		if err != nil {
+			return failAttempt(err)
+		}
+	}
 	worktree := filepath.Join(memroDir("worktrees"), filepath.Base(root)+"-task-"+safeBranch(t.ID))
 	if err := taskWorktree(root, worktree, branch, t.Base); err != nil {
 		return failAttempt(err)
@@ -406,7 +513,16 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 		brief += "\n\nMemro task ID: " + t.ID
 	}
 	verificationNote := ""
+	maxAgentRuns := t.RetryPolicy.MaxAttempts
+	if maxAgentRuns < 1 {
+		maxAgentRuns = 1
+	}
+	agentRuns := 0
 	for {
+		if agentRuns >= maxAgentRuns {
+			return fmt.Errorf("verification retry limit reached after %d agent run(s)", agentRuns)
+		}
+		agentRuns++
 		cycleBrief := brief
 		if verificationNote != "" {
 			cycleBrief += "\n\nDispatcher verification failed; fix the issue and complete the task again:\n" + verificationNote
@@ -466,6 +582,9 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 		if err := d.completedWork(ctx, t, branch, commit, worktree, cwd, out); err != nil {
 			if errors.Is(err, errTaskVerification) {
 				verificationNote = strings.TrimPrefix(err.Error(), errTaskVerification.Error()+": ")
+				if agentRuns >= maxAgentRuns {
+					return fmt.Errorf("verification retry limit reached after %d agent run(s): %w", agentRuns, err)
+				}
 				continue
 			}
 			return err
@@ -611,8 +730,20 @@ func lockTask(id string) (*os.File, error) {
 }
 
 func (d taskCoordinator) dispatch(ctx context.Context, cwd string, out io.Writer, once bool) error {
-	if err := d.registerWorker(ctx, cwd); err != nil {
+	worker, err := d.workerRegistration(cwd)
+	if err != nil {
+		return fmt.Errorf("prepare dispatcher worker: %w", err)
+	}
+	d.workerSession = "memrod:" + worker.WorkerID
+	if err := d.m.call(ctx, "/coordination/workers", worker, d.workerSession, nil); err != nil {
 		return fmt.Errorf("register dispatcher worker: %w", err)
+	}
+	if once {
+		kinds := make([]string, 0, len(worker.Tools))
+		for _, tool := range worker.Tools {
+			kinds = append(kinds, tool.Kind)
+		}
+		fmt.Fprintf(out, "dispatcher registered machine=%s tools=%v repos=%v slots_free=%d\n", d.machine, kinds, worker.Repos, worker.SlotsFree)
 	}
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	workerDone := make(chan struct{})
@@ -644,12 +775,17 @@ func (d taskCoordinator) dispatch(ctx context.Context, cwd string, out io.Writer
 		if err != nil {
 			return err
 		}
+		if once {
+			fmt.Fprintf(out, "dispatcher found %d ready task(s)\n", len(ready))
+		}
 		for _, t := range ready {
 			if t.Machine != "" && t.Machine != d.machine {
+				fmt.Fprintf(out, "task %s skipped: assigned machine %s, this worker is %s\n", t.ID, t.Machine, d.machine)
 				continue
 			}
 			if err := d.runTask(ctx, t, cwd, out); err != nil {
 				if errors.Is(err, errTaskNotCapable) {
+					fmt.Fprintf(out, "task %s skipped: %v\n", t.ID, err)
 					continue
 				}
 				fmt.Fprintf(out, "task %s failed: %v\n", t.ID, err)
@@ -679,7 +815,11 @@ func (d taskCoordinator) dispatch(ctx context.Context, cwd string, out io.Writer
 }
 
 func (d taskCoordinator) land(ctx context.Context, t coordinatedTask, cwd string, out io.Writer) error {
-	if t.Result.Branch == "" || t.Base == "" {
+	base := t.Result.Verification.Base
+	if base == "" {
+		base = t.Base
+	}
+	if t.Result.Branch == "" || base == "" {
 		return errors.New("approved task is missing branch or base")
 	}
 	root := git(cwd, "rev-parse", "--show-toplevel")
@@ -705,10 +845,31 @@ func (d taskCoordinator) land(ctx context.Context, t coordinatedTask, cwd string
 	if grant.ExportURL == "" || grant.Token == "" {
 		return d.failLanding(ctx, t, errors.New("land authorization response did not contain export_url and token"))
 	}
-	if err := fetchTaskBundle(ctx, d.m.client, d.m.api, grant.ExportURL, grant.Token, root, t.Result.Commit); err != nil {
-		return d.failLanding(ctx, t, fmt.Errorf("fetch approved task bundle: %w", err))
+	localCommit := git(root, "rev-parse", "--verify", t.Result.Commit+"^{commit}") == t.Result.Commit
+	workspaceAttempt := t.Attempt != nil && strings.HasPrefix(t.Attempt.Worker.Machine, "workspace:")
+	needsBundle := workspaceAttempt || !localCommit
+	if needsBundle {
+		if err := fetchTaskBundle(ctx, d.m.client, d.m.api, grant.ExportURL, grant.Token, root, t.Result.Commit); err != nil {
+			if strings.Contains(err.Error(), "bundle export returned 501") {
+				return d.failLanding(ctx, t, errors.New("bundle export not available on this server; the task ran elsewhere"))
+			}
+			return d.failLanding(ctx, t, fmt.Errorf("fetch approved task bundle: %w", err))
+		}
 	}
-	combined, err := taskLand(ctx, worktree, t.Base, t.Result.Verification.Tests.Command)
+	if git(worktree, "rev-parse", "--show-toplevel") == "" {
+		if err := os.MkdirAll(filepath.Dir(worktree), 0o700); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %w", err))
+		}
+		if err := taskWorktree(root, worktree, t.Result.Branch, t.Result.Commit); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %w", err))
+		}
+	} else if git(worktree, "rev-parse", "HEAD") != t.Result.Commit {
+		cmd := exec.Command("git", "-C", worktree, "checkout", "-B", t.Result.Branch, t.Result.Commit)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return d.failLanding(ctx, t, fmt.Errorf("prepare local landing worktree: %s: %w", strings.TrimSpace(string(output)), err))
+		}
+	}
+	combined, err := taskLand(ctx, worktree, base, t.Result.Verification.Tests.Command)
 	if len(combined) > 0 {
 		fmt.Fprint(out, string(combined))
 	}
@@ -897,6 +1058,51 @@ func detectedLandTest(root string) string {
 		}
 	}
 	return ""
+}
+
+func resolveTaskBase(ctx context.Context, root, base string) (string, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return "", errors.New("ready task has no base branch or commit")
+	}
+	branch := strings.TrimPrefix(base, "origin/")
+	localRef := "refs/heads/" + branch
+	remoteRef := "refs/remotes/origin/" + branch
+	localBranch := git(root, "rev-parse", "--verify", localRef+"^{commit}") != ""
+	remoteBranch := git(root, "rev-parse", "--verify", remoteRef+"^{commit}") != ""
+	origin := git(root, "remote", "get-url", "origin")
+	if localBranch || remoteBranch || (origin != "" && !commitHash(base)) {
+		if origin != "" {
+			refspec := "+refs/heads/" + branch + ":" + remoteRef
+			cmd := exec.CommandContext(ctx, "git", "-C", root, "fetch", "--no-tags", "origin", refspec)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				return "", fmt.Errorf("fetch task base branch %q: %s: %w", branch, strings.TrimSpace(string(output)), err)
+			}
+		}
+		resolved := git(root, "rev-parse", "--verify", remoteRef+"^{commit}")
+		if resolved == "" {
+			resolved = git(root, "rev-parse", "--verify", localRef+"^{commit}")
+		}
+		if resolved != "" {
+			return resolved, nil
+		}
+	}
+	if resolved := git(root, "rev-parse", "--verify", base+"^{commit}"); resolved != "" {
+		return resolved, nil
+	}
+	return "", fmt.Errorf("task base %q is neither an available branch nor a commit", base)
+}
+
+func commitHash(value string) bool {
+	if len(value) < 7 || len(value) > 64 {
+		return false
+	}
+	for _, char := range value {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", char) {
+			return false
+		}
+	}
+	return true
 }
 
 func taskWorktree(root, dir, branch, base string) error {
