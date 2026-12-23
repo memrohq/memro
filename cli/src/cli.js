@@ -86,7 +86,8 @@ Usage
                              [--reviewer <session>] [--machine <hostname|workspace:id>]
                              [--test <command>] [--requires-tool codex|claude]
                              [--requires-repo <repo>] [--requires-can-commit]
-  npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--anyway]
+  npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--machine <name>] [--anyway]
+  npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
@@ -249,7 +250,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
       options.allow_duplicate = true;
       continue;
     }
-    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee"] : ["--paths", "--repo", "--brief"];
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine"] : ["--paths", "--repo", "--brief"];
     if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -257,6 +258,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     else if (name === "--repo") options.repo = value;
     else if (name === "--brief") options.brief = value;
     else if (name === "--assignee") options.assignee = value;
+    else if (name === "--machine") options.machine = value;
   }
   options.repo ||= repoIdentity(cwd);
   if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
@@ -265,6 +267,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
   const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
   if (verb === "new" && options.assignee) body.assignee = options.assignee;
+  if (verb === "new" && options.machine) body.machine = options.machine;
   if (verb === "new" && options.allow_duplicate) body.allow_duplicate = true;
   const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
   const response = await fetchImpl(`${api}${route}`, {

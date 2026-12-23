@@ -72,6 +72,21 @@ test("task new reports 409 overlaps and tells the user how to override", async (
   assert.deepEqual(output, ["task-7 is already doing 'Board freshness' — similar title"]);
 });
 
+test("task new can assign a machine and leaves omitted assignments unassigned", async () => {
+  const requests = [];
+  const fetchImpl = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ id: `task-${requests.length}`, title: "New task" }), { status: 201 });
+  };
+  const deps = { api: "https://memro.test", key: "fake", fetchImpl, out: () => {} };
+  await taskOverlapCommand(["new", "New task", "--brief", "Keep it unassigned", "--paths", "cli/src/tasks.js", "--repo", "memro"], deps);
+  await taskOverlapCommand(["new", "New task", "--brief", "Assign it", "--paths", "cli/src/tasks.js", "--repo", "memro", "--assignee", "codex:window-1", "--machine", "Windows"], deps);
+  assert.equal(Object.hasOwn(requests[0], "assignee"), false);
+  assert.equal(Object.hasOwn(requests[0], "machine"), false);
+  assert.equal(requests[1].assignee, "codex:window-1");
+  assert.equal(requests[1].machine, "Windows");
+});
+
 test("task new --anyway sends allow_duplicate true", async () => {
   let body;
   const output = [];
@@ -100,6 +115,21 @@ test("help lists task new and check", async () => {
   try { await main(["--help"]); } finally { console.log = log; }
   assert.match(lines.join("\n"), /task new .*--paths/);
   assert.match(lines.join("\n"), /task check .*--paths/);
+  assert.match(lines.join("\n"), /task assign <id> <assignee>/);
+});
+
+test("task assign sends the assignment and optional machine via PUT", async () => {
+  let request;
+  const fetchImpl = async (url, init) => {
+    request = { url, init, body: JSON.parse(init.body) };
+    return new Response(JSON.stringify({ id: "task-1", assignee: "codex:window-2", machine: "Windows" }), { status: 200 });
+  };
+  await taskCommand(["assign", "task-1", "codex:window-2", "--machine", "Windows"], {
+    api: "https://memro.test", key: "fake", fetchImpl, out: () => {},
+  });
+  assert.equal(request.url, "https://memro.test/coordination/tasks/task-1");
+  assert.equal(request.init.method, "PUT");
+  assert.deepEqual(request.body, { assignee: "codex:window-2", machine: "Windows" });
 });
 
 test("task add sends machine, reviewer, dependencies and a file brief", async (t) => {

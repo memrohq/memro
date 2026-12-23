@@ -53,6 +53,95 @@ func registerTaskWorker(e *env, key, machine, id string, slots int) []byte {
 	return b
 }
 
+func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "unassigned task", "brief": "assign before dispatch",
+	})
+	e.must(201, status, body, "create unassigned task")
+	var task taskView
+	if err := json.Unmarshal(body, &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Assignee != "" {
+		t.Fatalf("new task assignee = %q, want unassigned", task.Assignee)
+	}
+	status, body = taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "queued child", "brief": "assign while queued", "after": []string{task.ID},
+	})
+	e.must(201, status, body, "create queued task")
+	var queued taskView
+	if err := json.Unmarshal(body, &queued); err != nil {
+		t.Fatal(err)
+	}
+	status, body = taskCall(e, owner.key, "codex:creator", "PUT", "/coordination/tasks/"+queued.ID, map[string]any{
+		"assignee": "codex:queued", "machine": "host-a",
+	})
+	e.must(200, status, body, "assign queued task")
+	if err := json.Unmarshal(body, &queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued.State != "queued" || queued.Assignee != "codex:queued" {
+		t.Fatalf("queued assignment = %+v", queued)
+	}
+	registerTaskWorker(e, owner.key, "host-a", "worker-host-a", 1)
+	status, body = taskCall(e, owner.key, "codex:runner", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{
+		"machine": "host-a", "session": "codex:runner", "idempotency_key": "unassigned-claim",
+	})
+	e.must(409, status, body, "unassigned task cannot be claimed")
+
+	status, body = taskCall(e, owner.key, "codex:creator", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
+		"assignee": "codex:runner", "machine": "host-a",
+	})
+	e.must(200, status, body, "assign ready task")
+	var assigned taskView
+	if err := json.Unmarshal(body, &assigned); err != nil {
+		t.Fatal(err)
+	}
+	if assigned.Assignee != "codex:runner" {
+		t.Fatalf("assigned task = %+v", assigned)
+	}
+	status, body = taskCall(e, owner.key, "codex:runner", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{
+		"machine": "host-a", "session": "codex:runner", "idempotency_key": "assigned-claim",
+	})
+	e.must(200, status, body, "claim assigned task")
+	var claimed taskView
+	if err := json.Unmarshal(body, &claimed); err != nil {
+		t.Fatal(err)
+	}
+	status, body = taskCall(e, owner.key, "codex:runner", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{
+		"to": "running", "attempt_id": claimed.Attempt.AttemptID,
+	})
+	e.must(200, status, body, "start assigned task")
+	status, body = taskCall(e, owner.key, "codex:creator", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
+		"assignee": "codex:other",
+	})
+	e.must(409, status, body, "refuse running task reassignment")
+
+	status, body = taskCall(e, owner.key, "codex:creator", "GET", "/coordination/tasks/"+task.ID+"/events", nil)
+	e.must(200, status, body, "read assignment audit")
+	var events struct {
+		Events []struct {
+			Type string `json:"type"`
+			To   string `json:"to"`
+			Note string `json:"note"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(body, &events); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events.Events {
+		if event.Type == "assigned" && event.To == "codex:runner" && strings.Contains(event.Note, "host-a") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("assignment event missing from task history: %s", body)
+	}
+}
+
 func TestTaskDispatchLifecycleOrderingQuestionsReviewAndAudit(t *testing.T) {
 	e := setup(t)
 	team, owner := e.newTeam()
@@ -343,7 +432,7 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 func TestTaskClaimIsOnlyReadyTransition(t *testing.T) {
 	e := setup(t)
 	team, owner := e.newTeam()
-	status, b := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "personal", "brief": "approval boundary", "review": "none"})
+	status, b := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "personal", "brief": "approval boundary", "review": "none", "assignee": "any:codex"})
 	e.must(201, status, b, "review none task")
 	var task taskView
 	if err := json.Unmarshal(b, &task); err != nil {

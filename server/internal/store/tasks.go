@@ -267,9 +267,6 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 	if t.ID == "" {
 		t.ID = newTaskID("tsk_")
 	}
-	if t.Assignee == "" {
-		t.Assignee = "any:codex"
-	}
 	if t.Requires.Tool == nil && strings.HasPrefix(t.Assignee, "any:") {
 		tool := strings.TrimPrefix(t.Assignee, "any:")
 		t.Requires.Tool = &tool
@@ -746,10 +743,55 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	return s.GetTask(ctx, scope, id)
 }
 func taskAssigneeEligible(assignee, session, kind string) bool {
+	if assignee == "" {
+		return false
+	}
 	if !strings.HasPrefix(assignee, "any:") {
 		return assignee == session
 	}
 	return kind == strings.TrimPrefix(assignee, "any:")
+}
+
+// UpdateTaskAssignment changes the owner of a task before a worker starts it.
+// The assignment event is written in the same transaction as the update.
+func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee *string, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.State != "queued" && t.State != "ready" {
+		return nil, ErrTaskTransition
+	}
+	newAssignee := t.Assignee
+	if assignee != nil {
+		newAssignee = *assignee
+	}
+	newMachine := t.Machine
+	if machineSet {
+		newMachine = machine
+	}
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET assignee=$3,machine=$4,updated_at=NOW() WHERE scope_key=$1 AND id=$2`, scope, id, newAssignee, newMachine); err != nil {
+		return nil, err
+	}
+	note := ""
+	if deref(t.Machine) != deref(newMachine) {
+		note = "machine: " + deref(t.Machine) + " -> " + deref(newMachine)
+	}
+	if err = s.appendTaskEvent(ctx, tx, t.ID, scope, "assigned", nil, actor, nullable(t.Assignee), nullable(newAssignee), note); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
 }
 
 func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {
