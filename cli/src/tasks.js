@@ -113,6 +113,24 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return result;
   }
 
+  if (verb === "assign") {
+    const id = args.shift();
+    const assignee = args.shift();
+    if (!id || !assignee || assignee.startsWith("--")) throw new Error("Usage: memro task assign <id> <assignee> [--machine <name>]");
+    let machine;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] !== "--machine") throw new Error(`Unexpected task assign argument: ${args[i]}`);
+      if (machine !== undefined) throw new Error("task assign accepts --machine once");
+      machine = args[++i];
+      if (!machine || machine.startsWith("--")) throw new Error("--machine needs a value");
+    }
+    const result = await call(`/${encodeURIComponent(id)}`, {
+      method: "PUT", json: { assignee, ...(machine !== undefined ? { machine } : {}) },
+    });
+    out(result);
+    return result;
+  }
+
   if (verb === "graph") {
     const params = new URLSearchParams();
     for (let i = 0; i < args.length; i++) {
@@ -176,5 +194,5 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     out(result);
     return result;
   }
-  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, answer, approve or changes.`);
+  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, answer, approve or changes.`);
 }

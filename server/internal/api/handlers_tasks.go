@@ -849,9 +849,62 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		After    *[]string               `json:"after"`
 		Requires *store.TaskRequirements `json:"requires"`
 		Paths    *[]string               `json:"paths"`
+		Assignee *string                 `json:"assignee"`
+		Machine  json.RawMessage         `json:"machine"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || (req.After == nil && req.Requires == nil && req.Paths == nil) {
-		httpError(w, 400, "after, requires, or paths are required")
+	if err = decodeJSON(body(r), &req); err != nil {
+		httpError(w, 400, "invalid task update")
+		return
+	}
+	assignmentUpdate := req.Assignee != nil || len(req.Machine) > 0
+	dependencyUpdate := req.After != nil || req.Requires != nil || req.Paths != nil
+	if assignmentUpdate && dependencyUpdate {
+		httpError(w, 400, "assignment fields cannot be combined with dependency or path updates")
+		return
+	}
+	if assignmentUpdate {
+		if req.Assignee == nil && len(req.Machine) == 0 {
+			httpError(w, 400, "assignee or machine is required")
+			return
+		}
+		if req.Assignee != nil {
+			assignee := safeTaskText(strings.TrimSpace(*req.Assignee))
+			if assignee == "" {
+				httpError(w, 400, "assignee must be non-empty")
+				return
+			}
+			req.Assignee = &assignee
+		}
+		machineSet := len(req.Machine) > 0
+		var machine *string
+		if machineSet && string(req.Machine) != "null" {
+			var value string
+			if json.Unmarshal(req.Machine, &value) != nil || strings.TrimSpace(value) == "" {
+				httpError(w, 400, "machine must be a non-empty string or null")
+				return
+			}
+			value = safeTaskText(strings.TrimSpace(value))
+			machine = &value
+		}
+		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, machineSet, machine, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "Task not found")
+			return
+		}
+		if errors.Is(err, store.ErrTaskTransition) {
+			httpError(w, 409, "Only queued or ready tasks can be assigned")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to assign task", err)
+			return
+		}
+		s.changed(t.ScopeKey)
+		writeJSON(w, 200, t)
+		return
+	}
+	if !dependencyUpdate {
+		httpError(w, 400, "after, requires, paths, assignee, or machine are required")
 		return
 	}
 	if req.After != nil {
