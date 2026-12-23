@@ -1433,7 +1433,10 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     }
     shellSnapshot(input, session);
   }
-  for (const file of command ? shellFiles(command) : TOOLS[tool].files(input)) {
+  const shell = command || coordination.shellCommand({ ...input, tool_input: {
+    ...input.tool_input, command: input.tool_input?.command ?? input.tool_input?.cmd,
+  } });
+  for (const file of shell ? shellFiles(shell) : TOOLS[tool].files(input)) {
     const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
       if (err.status !== 429) throw err;
       log({ tool, session, resource: locate(file, input.cwd).resource, outcome: "busy" });
@@ -1468,16 +1471,19 @@ const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|res
  * (shellWritesAfter). */
 export function shellFiles(command = "") {
   const files = [];
+  // PowerShell here-strings can contain arbitrary source, including nested
+  // quotes, redirection operators and commands. Keep the outer redirects.
+  command = command.replace(/@(["'])[ \t]*\r?\n[\s\S]*?^\1@/gm, '""');
   // A heredoc's body is input to a command, not shell: its "> x" and words aren't writes.
   command = command.replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
   // Inside quotes, > < ; | & and newlines are text (python -c 'a > b', awk '$1 > 3',
   // grep "a\|b"): hide them until the file names are picked out.
-  command = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => q.replace(/[<>;|&\n]/g, (c) => QUOTED[c]));
+  command = command.replace(/"(?:[^"\\`]|[\\`][\s\S])*"|'[^']*'/g, (q) => q.replace(/[<>;|&\n]/g, (c) => QUOTED[c]));
   let dir = ""; // where a cd moved the command: "" not moved, null somewhere we can't know
   const at = (f) => (f = tilde(f), path.isAbsolute(f) || /^[A-Za-z]:[\\/]/.test(f) ? f : dir === null ? "" : dir ? path.join(dir, f) : f);
   for (const seg of command.split(/&&|\|\||[;|\n]/)) {
     const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
-    for (const m of seg.matchAll(/(?:^|[^<>&\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(at(m[1]));
+    for (const m of seg.matchAll(/(?:^|[^<>&=\d])>>?\s*("[^"]*"|'[^']*'|[^\s<>&]+)/g)) files.push(at(m[1]));
     const args = [];
     let into = ""; // cp/mv/ln -t DIR: the destination folder
     for (let i = 1; i < words.length; i++) {
