@@ -277,7 +277,7 @@ var reDurationOrNumber = regexp.MustCompile(`\b(\d+(?:\.\d+)?)\s*(years?|months?
 
 // DetectContradiction returns a 0..1 likelihood that a and b contradict.
 func DetectContradiction(a, b string) float32 {
-	return DetectContradictionWithIntent(a, b, false)
+	return decisionContradiction(a, b, decisionClauses(a))
 }
 
 // DetectContradictionWithIntent returns contradiction likelihood, skipping number-based

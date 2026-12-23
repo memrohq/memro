@@ -84,8 +84,8 @@ def get_supermemory_tools():
         Tool(
             name="get_memory_chain",
             description=(
-                "Get the knowledge chain for a memory, showing how it evolved. "
-                "Returns updates (state changes), extends (refinements), and derives (inferences)."
+                "Get a memory and its recorded direct links, such as updates, associations, "
+                "or consolidation links. The related list can be empty."
             ),
             inputSchema={
                 "type": "object",
@@ -101,9 +101,9 @@ def get_supermemory_tools():
         Tool(
             name="find_contradictions",
             description=(
-                "Summarize contradictions the memory engine has found: how many beliefs were "
-                "updated by newer memories and how many are still unresolved. Use mee_resolve "
-                "to settle a specific pair."
+                "Count recorded updates, including restatements, and those whose two memories "
+                "still have high enough confidence to be unresolved. This tool does not scan for "
+                "new contradictions. Use mee_resolve to compare a specific pair."
             ),
             inputSchema={"type": "object", "properties": {}},
         ),
@@ -143,7 +143,10 @@ def get_supermemory_tools():
         ),
         Tool(
             name="mee_reason",
-            description="Trigger the Memory Evolution Engine to reason about a specific query using its internal knowledge graph.",
+            description=(
+                "Retrieve the best memory for a question. For why/how questions, follow recorded "
+                "outgoing links when available. A graph path supplies context but does not prove causation."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {

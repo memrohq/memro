@@ -83,7 +83,8 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 			break
 		}
 	}
-	words := ftsWords(m.Content)
+	clauses := decisionClauses(m.Content)
+	words := ftsWords(m.Content, clauses)
 	if len(specificTags) == 0 && words == "" {
 		return nil
 	}
@@ -93,7 +94,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 		maxCand = 8
 	}
 
-	// The most recent memories of this agent that share a specific entity tag
+	// Relevant memories of this agent that share a specific entity tag
 	// or content words (so "deploys moved to tuesdays" finds "deploys happen on
 	// fridays", which has no entity tags). Only memories this one can be
 	// compared with: the same project's and global ones, never another
@@ -104,18 +105,15 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	const whose = `((agent_id = $1 AND tenant_id = $2)
 			   OR ($8::uuid IS NOT NULL AND $7::text IS NOT NULL AND team_id = $8 AND project_id = $7 AND memory_type <> 'profile'))`
 	rows, err := e.pool.Query(ctx, `
-		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM (
-			(SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM memories
-			 WHERE `+whose+` AND id != $3 AND cardinality($4::text[]) > 0 AND entity_tags && $4
-			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
-			 ORDER BY created_at DESC LIMIT $5)
-			UNION
-			(SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM memories
-			 WHERE `+whose+` AND id != $3 AND $6 != ''
-			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
-			   AND to_tsvector('english', content) @@ to_tsquery('english', $6)
-			 ORDER BY created_at DESC LIMIT $5)) c
-		ORDER BY created_at DESC
+		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status
+		FROM memories
+		WHERE `+whose+` AND id != $3
+		  AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
+		  AND (entity_tags && $4::text[] OR to_tsvector('english', content) @@ to_tsquery('english', NULLIF($6, '')))
+		ORDER BY (project_id IS NOT DISTINCT FROM $7::text) DESC,
+		         COALESCE(ts_rank(to_tsvector('english', content), to_tsquery('english', NULLIF($6, '')), 32), 0) DESC,
+		         COALESCE(entity_tags && $4::text[], false) DESC,
+		         created_at DESC, id
 		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID)
 	if err != nil {
 		return err
@@ -135,6 +133,9 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	}
 
 	for _, cand := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Calculate shared specific entities
 		var shared []string
 		for _, t := range cand.EntityTags {
@@ -146,13 +147,17 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 
 		// A newer fact replaces an older one when they contradict, or when it
 		// restates it (not for episodes: a repeated event is a second event).
-		conf, basis := DetectContradiction(m.Content, cand.Content), "contradiction"
-		if conf < 0.7 && m.MemoryType != domain.Episodic && NearDuplicate(m.Content, cand.Content) {
+		conf, basis := decisionContradiction(m.Content, cand.Content, clauses), "contradiction"
+		if conf < 0.7 && m.MemoryType != domain.Episodic &&
+			!hasDecisionParagraph(m.Content) && !hasDecisionParagraph(cand.Content) && NearDuplicate(m.Content, cand.Content) {
 			conf, basis = 0.9, "duplicate"
 		}
 		if conf >= 0.7 && (m.FactStatus == "" || m.FactStatus == "confirmed") && (cand.FactStatus == "" || cand.FactStatus == "confirmed") {
 			// Updates edge: directed newer -> older
 			newerID, olderID := determineTemporalOrder(m, cand)
+			if newerID == uuid.Nil {
+				continue // No direction can be inferred for simultaneous decisions.
+			}
 			meta, _ := json.Marshal(map[string]any{
 				"basis":           basis,
 				"confidence":      conf,
@@ -187,17 +192,38 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 
 // ftsWords turns content into an OR full-text query of its distinctive words
 // ("deploys | moved | tuesdays"), or "" when there are none.
-func ftsWords(content string) string {
+func ftsWords(content string, clauses []decisionClause) string {
 	var words []string
-	for w := range contentWords(content) {
-		if strings.Trim(w, "0123456789.-") != "" && !strings.ContainsAny(w, ".-") {
+	add := func(text string) {
+		for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		}) {
+			if len(words) == 8 {
+				return
+			}
+			if len(w) < 3 || len(w) > 64 || stopWords[w] || strings.Trim(w, "0123456789") == "" || slices.Contains(words, w) {
+				continue
+			}
 			words = append(words, w)
 		}
 	}
-	slices.Sort(words)
-	if len(words) > 8 {
-		words = words[:8]
+	// Reserve terms for the actual subject and value, even when the
+	// surrounding note has many alphabetically earlier words.
+	for _, clause := range clauses {
+		for _, match := range [][]string{clause.dropped, clause.only, clause.change, clause.timeOrPlace} {
+			if match != nil {
+				add(match[1])
+				if len(match) > 2 {
+					add(match[2])
+				}
+			}
+		}
+		for _, slot := range clause.slots {
+			add(slot.subj)
+			add(slot.val)
+		}
 	}
+	add(content[:min(len(content), maxDecisionBytes)])
 	return strings.Join(words, " | ")
 }
 
@@ -222,7 +248,10 @@ func determineTemporalOrder(m *domain.Memory, cand candidateMemory) (newer, olde
 	if timeM.After(timeCand) {
 		return m.ID, cand.ID
 	}
-	return cand.ID, m.ID
+	if timeCand.After(timeM) {
+		return cand.ID, m.ID
+	}
+	return uuid.Nil, uuid.Nil
 }
 
 func memoryTime(eventDate *time.Time, docDate, createdAt time.Time) time.Time {

@@ -1247,7 +1247,7 @@ func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID,
 	if len(walks) == 0 {
 		return &domain.ReasoningResult{
 			Answer: top.Content, Confidence: top.Score, BasedOn: ids, Paths: [][]uuid.UUID{{topID}},
-			Why: "Direct match found in memory; no deep causal paths identified.",
+			Why: "Direct match found in memory; no outgoing graph path found.",
 		}, nil
 	}
 	best := walks[0]
@@ -1264,7 +1264,7 @@ func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID,
 		contents = append(contents, n.Content)
 	}
 	return &domain.ReasoningResult{
-		Answer:     fmt.Sprintf("I've identified a causal link between your memories: %s.", strings.Join(contents, ", which directly led to ")),
+		Answer:     fmt.Sprintf("Related memories along the graph path: %s.", strings.Join(contents, " | ")),
 		Why:        why.String(),
 		BasedOn:    ids,
 		Confidence: best.Confidence,
@@ -1456,7 +1456,7 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 				continue // two projects' facts never update each other
 			}
 			conf := DetectContradiction(cores[i].content, cores[j].content)
-			if conf <= 0.5 {
+			if conf <= 0.5 || cores[i].at.Equal(cores[j].at) {
 				continue
 			}
 			var existingRelation string
