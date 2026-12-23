@@ -1788,6 +1788,8 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
             await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
           }
         }
+      } catch (error) {
+        coordination.debugFailure("conflict-worker", error?.message || String(error));
       } finally {
         if (lockFile) fs.rmSync(lockFile, { force: true });
       }
