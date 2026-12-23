@@ -42,17 +42,20 @@ export function hookUpdatesEnabled(settings) {
     && settings?.auto_update_hooks !== false;
 }
 
-// Compare SemVer precedence, including numeric prerelease identifiers. A new
-// source hash at the same release is a rebuild. Ignore build metadata for order.
-export function shouldReplaceHook(installed, desired) {
-  if (installed === desired || desired === "unknown") return false;
+// Automatic installs and coordinator restarts require higher SemVer precedence.
+// Only explicit installation can refresh an equal version. Build metadata
+// (including the hook digest) never establishes which build is newer.
+export function shouldReplaceHook(installed, desired, { allowEqual = false } = {}) {
+  if (desired === "unknown") return false;
+  if (installed === desired) return allowEqual;
   if (installed === "unknown") return true;
   const parse = (value) => value.split("+")[0].match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/);
   const old = parse(installed), next = parse(desired);
   if (!old || !next) return false;
   for (let i = 1; i <= 3; i++) {
-    if (old[i] !== next[i]) return Number(next[i]) > Number(old[i]);
+    if (old[i] !== next[i]) return BigInt(next[i]) > BigInt(old[i]);
   }
+  if (old[4] === next[4]) return allowEqual;
   if (!old[4] || !next[4]) return !next[4];
   const a = old[4].split("."), b = next[4].split(".");
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -60,7 +63,7 @@ export function shouldReplaceHook(installed, desired) {
     if (!a[i] || !b[i]) return !a[i];
     const numeric = (s) => /^\d+$/.test(s);
     if (numeric(a[i]) !== numeric(b[i])) return numeric(a[i]);
-    return numeric(a[i]) ? Number(b[i]) > Number(a[i]) : b[i] > a[i];
+    return numeric(a[i]) ? BigInt(b[i]) > BigInt(a[i]) : b[i] > a[i];
   }
-  return true;
+  return allowEqual;
 }

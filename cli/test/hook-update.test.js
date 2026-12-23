@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "../test-support/workspace-env.js";
 import { execFile } from "../src/child.js";
-import { autoUpdateHooks, HOOK_FILE, installHookFiles } from "../src/clients.js";
+import { autoUpdateHooks, HOOK_FILE, installHookFiles, installHooks } from "../src/clients.js";
 import { expectedHookVersion, readHookVersion, shouldReplaceHook } from "../src/hook-version.js";
 import { localFile, readLocal, serve } from "../src/local.js";
 
@@ -87,7 +87,10 @@ test("never downgrade or overwrite unreadable metadata, even on explicit install
   assert.equal(shouldReplaceHook("1.10.0", "1.9.9"), false);
   assert.equal(shouldReplaceHook("1.0.0", "1.0.0-rc.2"), false);
   assert.equal(shouldReplaceHook("1.0.0-rc.2", "1.0.0-rc.10"), true);
-  assert.equal(shouldReplaceHook("1.0.0+aaaaaaaaaaaa", "1.0.0+bbbbbbbbbbbb"), true);
+  assert.equal(shouldReplaceHook("1.0.0+aaaaaaaaaaaa", "1.0.0+bbbbbbbbbbbb"), false);
+  assert.equal(shouldReplaceHook("1.0.0-rc.2+repo.1", "1.0.0-rc.2+published.9"), false);
+  assert.equal(shouldReplaceHook("1.0.0-rc.2+repo", "1.0.0+published"), true);
+  assert.equal(shouldReplaceHook("1.0.0-9007199254740992", "1.0.0-9007199254740993"), true);
 });
 
 test("upgrade recovers a stale lock and warns once for a pre-drain coordinator without signalling it", (t) => {
@@ -115,6 +118,25 @@ test("same stamp leaves the runtime and coordinator alone", async (t) => {
     s.checkForUpdate();
     assert.ok(s.server.listening);
     assert.equal(fs.statSync(stamp).mtimeMs, before);
+  } finally { s.close(); }
+});
+
+test("only explicit connect reinstalls another build of the same release, without restarting", async (t) => {
+  const current = expectedHookVersion();
+  const other = current.slice(0, -1) + (current.endsWith("a") ? "b" : "a");
+  const { home } = fixture(t, other);
+  fs.writeFileSync(HOOK_FILE(), "checkout build");
+  const s = await serve({ cloud: null, port: 0, restart: () => assert.fail("same release") });
+  try {
+    assert.equal(autoUpdateHooks(), false);
+    assert.equal(readHookVersion(), other);
+    assert.equal(fs.readFileSync(HOOK_FILE(), "utf8"), "checkout build");
+    // Use the same registration path as memro connect in an isolated project.
+    installHooks({ scope: "project", cwd: home, tool: "claude-code" });
+    assert.equal(readHookVersion(), current);
+    assert.equal(expectedHookVersion(fs.readFileSync(HOOK_FILE())), current);
+    s.checkForUpdate();
+    assert.ok(s.server.listening);
   } finally { s.close(); }
 });
 

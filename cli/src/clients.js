@@ -474,7 +474,7 @@ export function installHookFiles(hooks, { automatic = false } = {}) {
     const current = readHookVersion(hooks);
     // Do not overwrite unreadable metadata that could belong to a newer CLI.
     if (current === "unknown" && fs.existsSync(path.join(hooks, "hook-version.json"))) return false;
-    return (!automatic && current === hook) || shouldReplaceHook(current, hook);
+    return shouldReplaceHook(current, hook, { allowEqual: !automatic });
   };
   if (!needsInstall()) return false;
   fs.mkdirSync(hooks, { recursive: true });
