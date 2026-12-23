@@ -18,7 +18,7 @@ const NODE = "node"; // `memro connect` puts this machine's Node here
 function hook(event) {
   return new Promise((done) => {
     try {
-      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
       let out = "";
       const timer = setTimeout(() => child.kill(), 90_000);
       child.stdout.on("data", (d) => { out += d; });

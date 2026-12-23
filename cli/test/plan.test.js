@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 
 import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, pathsOverlap } from "../src/plan.js";
 

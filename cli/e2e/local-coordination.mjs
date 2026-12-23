@@ -5,14 +5,14 @@
 //   MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
 //
 // Exits non-zero on the first failed check. CI runs it in the end-to-end job.
-import { spawnSync } from "node:child_process";
+import { spawnSync } from "../src/child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { installHookFiles } from "../src/clients.js";
 
 const API = (process.env.MEMRO_E2E_API || "http://localhost:8081").replace(/\/+$/, "");
-const SRC = new URL("../src/", import.meta.url);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-e2e-"));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
@@ -49,16 +49,7 @@ const cloud = async (route, init = {}) => {
 function machine(name, port) {
   const home = path.join(root, name);
   const hooks = path.join(home, ".memro", "hooks");
-  fs.mkdirSync(hooks, { recursive: true });
-  fs.copyFileSync(new URL("hook.js", SRC), path.join(hooks, "memro-hook.mjs"));
-  fs.copyFileSync(new URL("local.js", SRC), path.join(hooks, "memro-local.mjs"));
-  // The installed hook imports these beside itself. Copy the same adapters as
-  // clients.installHooks so the e2e exercises the installed layout, not a
-  // broken single-file approximation that exits before the coordinator runs.
-  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
-    const source = new URL(module, SRC);
-    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(hooks, module));
-  }
+  installHookFiles(hooks);
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_key: apiKey, api_url: API }));
   fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true, port }));
   const repo = path.join(home, "repo");

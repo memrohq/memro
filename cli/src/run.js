@@ -2,7 +2,7 @@
 // runtime in Go (memrod/, ADR 0039): it starts the agent in a worktree and
 // routes its permission prompts to the Memro apps. This file only finds or
 // downloads the memrod binary for this machine and runs it.
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";

@@ -7,6 +7,7 @@ without it.
 | Guarantee | What you can trust | Status | Checked by |
 |---|---|---|---|
 | Claim safety | Two machines can't both acquire the same exclusive resource; an offline machine never grants one (ADR 0047) | Met for cloud claims; one-transaction check pending (marked shortcut) | `TestClaimModes`, server lease tests |
+| Shell claims | Quoted script operators and PowerShell here-string bodies are skipped while outer redirects still claim files | Heuristic for dynamic commands | `shell-claims.test.js` |
 | Integration safety | `main` is never moved to an untested candidate, or to one tested on a different base (ADR 0047 §6) | Met when a test command is configured | `land.test.js` (combined result, gate from main checkout, main moved, retry) |
 | Coordination visibility | Agents hear about relevant changes from other machines and teammates: overlapping changes, plans, and a stale base | Met for line-level overlap; function-level pending | `conflicts.test.js`, `plan.test.js`, `TestTenMembersShareOneProject` |
 | Team isolation | A teammate's memory is shared only as the owner's policy says; profile memories and memories saved before joining never are; removal stops access | Met | `team_spaces_integration_test.go` |
@@ -14,17 +15,42 @@ without it.
 | Agent lifecycle | A crashed daemon doesn't silently duplicate work (ADR 0046) | Not yet | Phase 2 |
 | Recovery | An interrupted task has an observable, recoverable state (ADR 0046) | Not yet | Phase 2 |
 
+## File paths on the board
+
+Hooks started in a subdirectory report untracked files from the entire
+checkout. Git supplies the paths relative to the repository root, so an
+agent in a subdirectory and a peer on another machine use the same names.
+The board receives file paths and line ranges only.
+
 ## Workspace delivery
+
+`memro agents` prefers the newest live status for a session. If a file
+claim arrives before its status, the CLI can show a local lifecycle sample
+up to one minute old, explicitly marked as local. Otherwise it reports
+that no recent status is available. Claims alone cannot identify which
+hooks an agent installed.
 
 Claude Code and Codex share a session inbox. A message waits up to two hours
 for the next prompt, tool hook or stop. Only a verified idle destination can
 receive a wake. A busy or unverified agent stays queued.
+
+If prompt coordination fails or exceeds its budget, the prompt proceeds.
+A failed request cancels the deadline timer immediately. The hook records
+one failure event without the request or error text. Claude Code, Codex
+and Gemini CLI can still receive local rule reminders. The current Cursor,
+OpenCode, Antigravity, VS Code and Windsurf integrations do not display
+these fallback reminders.
 
 Predicted conflicts appear only at the next prompt. They never wake an
 agent or hold a turn open. A new file set or a different peer merits a new
 note. Line-number changes alone do not. Each branch's changes are measured
 from its own merge-base with the landing target. If the target changed
 the same files, the stale branch gets a separate warning once per target tip.
+
+For cross-machine file ranges, an explicit `branch.<name>.memro.base`
+takes precedence. A topic branch tracking the remote default branch uses
+that base before the primary checkout. This keeps unrelated history out of
+the file list when the primary checkout is on an older feature branch.
 
 | Workspace | Idle wake |
 |---|---|
@@ -39,6 +65,12 @@ Without a provider session ID, Memro asks Orca to confirm a live, writable
 terminal running the expected agent in this checkout. Lookup and wake use
 the same Orca environment. A pairing code alone stays private and the
 message remains queued.
+
+Hooks can run under a new shell on each invocation. The coordinator waits
+for two observations of the same parent at least one second apart before
+using its exit as evidence of a crash. An explicit agent PID is usable
+immediately. A permission error leaves the status unchanged. Sessions
+without a stable process rely on lifecycle events and lease expiration.
 
 Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the
