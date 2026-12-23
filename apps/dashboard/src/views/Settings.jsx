@@ -17,7 +17,7 @@ export default function Settings({ apiBaseUrl, health, onSave, theme, onTheme })
 
   return (
     <div className="space-y-6 max-w-3xl">
-      <PageHeader title="Settings" description="Connection settings for this browser." />
+      <PageHeader title="Settings" description="Choose how this browser looks and connects to Memro." />
 
       <Panel title="Appearance" description="Saved in this browser." bodyClass="p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -46,8 +46,8 @@ export default function Settings({ apiBaseUrl, health, onSave, theme, onTheme })
           <Field label="Base URL" hint="Leave as /api on app.memro.co. Point it at your own server when self-hosting.">
             <input className="input font-mono" value={url} onChange={(e) => setUrl(e.target.value)} />
           </Field>
-          {error && <p className="text-[12px] text-danger">{error}</p>}
-          <div className="flex gap-2">
+          {error && <p className="text-[12px] text-danger" role="alert">{error}</p>}
+          <div className="flex flex-wrap items-center gap-2">
             <button className="btn-primary">Save</button>
             <button type="button" className="btn-ghost" onClick={() => { setUrl("/api"); onSave("/api"); }}>Reset to default</button>
           </div>
