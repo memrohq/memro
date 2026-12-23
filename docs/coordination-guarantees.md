@@ -139,6 +139,26 @@ Older senders may omit the field. Compare known values with the expected
 build to identify machines needing a reinstall. The stamp describes the
 last installation and does not detect subsequent manual edits.
 
+When the CLI runs (except disconnect), it checks an existing installation
+against the bundled runtime. Automatic updates and coordinator restarts require
+a strictly higher SemVer version. Build metadata and hook digests do not affect
+precedence, so switching between a checkout and a published CLI at the same
+version leaves the installation running. Explicit `memro connect` can reinstall
+at the same version without restarting the coordinator. An unstamped legacy
+install can upgrade. A newer installed release or an unreadable stamp is left
+alone. The updater takes an exclusive lock, replaces each file by rename and
+writes the stamp last. It downloads nothing and leaves client registration
+and settings alone.
+Set `MEMRO_AUTO_UPDATE=0` or put `"auto_update_hooks": false` in
+`~/.memro/local.json` to disable automatic updates.
+
+The installed local coordinator checks the stamp once a second. It waits for
+open requests, sync batches and conflict scans to finish, saves outstanding
+leases and events, closes the listener and starts the replacement on the same
+port. A failed snapshot delays restart. A coordinator predating this check
+cannot report whether it is idle. The CLI warns on upgrade so the operator
+can restart it once when idle. No automatic update kills a process by PID.
+
 With intent sharing disabled, the lifecycle report retains the platform
 and hook version. It omits tasks, paths, commands and summaries.
 

@@ -848,6 +848,7 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
   return {
     changed,
     scanNow: run,
+    isRunning: () => running,
     stop() { stopped = true; if (pending) timers.clearTimeout(pending); timers.clearInterval(interval); },
   };
 }

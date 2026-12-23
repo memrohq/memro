@@ -17,7 +17,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawn } from "./child.js";
+import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
 import { readState, setConflicts as persistConflicts } from "./status.js";
 
@@ -315,10 +317,22 @@ export function createSyncModeController({ now = () => Date.now() } = {}) {
   return { observe, mode, peerSeenAt: () => lastPeerAt };
 }
 
+// Only the standalone installed coordinator replaces itself. A supervisor
+// embedding serve() owns its own lifecycle.
+export function restartCoordinator(port) {
+  const script = fileURLToPath(new URL("./memro-local.mjs", import.meta.url));
+  const child = spawn(process.execPath, [script], { cwd: path.dirname(script), detached: true, stdio: "ignore",
+    env: { ...process.env, MEMRO_LOCAL_PORT: String(port) } });
+  child.on("error", () => {}); // the next hook can also start the coordinator
+  child.unref();
+  return child;
+}
+
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch,
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch, restart = null,
   onSyncReject = (message) => console.warn("memro local: " + message) } = {}) {
   const settings = readLocal();
+  const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
   const machine = settings.machine_id || crypto.randomUUID();
   let saved = {};
@@ -328,7 +342,13 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const save = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
-    try { fs.writeFileSync(stateFile(), JSON.stringify(c.snapshot()), { mode: 0o600 }); } catch { /* best effort */ }
+    try {
+      const file = stateFile();
+      const tmp = file + ".tmp-" + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(c.snapshot()), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      return true;
+    } catch { return false; }
   };
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
@@ -338,7 +358,14 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   const syncMode = createSyncModeController();
   let lastSync = { status: null, reason: "no cloud sync attempted yet" };
 
+  let openRequests = 0;
+  let pendingRestart = false;
   const server = http.createServer(async (req, res) => {
+    openRequests++;
+    res.once("close", () => {
+      openRequests--;
+      if (pendingRestart) checkForUpdate();
+    });
     const send = (code, body) => {
       res.writeHead(code, { "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8" });
       res.end(body == null ? "" : typeof body === "string" ? body : JSON.stringify(body));
@@ -374,7 +401,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     // A large backlog: a burst of hooks connecting at once must queue, not be refused.
     server.listen({ port, host: "127.0.0.1", backlog: 4096 }, resolve);
   });
-  writeLocal({ port: server.address().port, token, machine_id: machine, pid: process.pid });
+  const boundPort = server.address().port;
+  writeLocal({ port: boundPort, token, machine_id: machine, pid: process.pid, coordinator_hook: runningHook });
   conflictMonitor = startConflictMonitor({
     getClaims: () => c.routes["GET /coordination/active"]({})[1].claims,
     cloud,
@@ -412,7 +440,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let streamController = null;
   const tick = async (force = false) => {
     forcePending ||= force;
-    if (inFlight || !cloud) return;
+    if (closing || inFlight || !cloud) return;
     const now = Date.now();
     const mode = syncMode.mode();
     c.setSyncMode(mode);
@@ -472,7 +500,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     }
     finally {
       inFlight = false;
-      if (forcePending) tick(true);
+      if (pendingRestart) checkForUpdate();
+      if (forcePending && !closing) tick(true);
     }
   };
   const wait = (ms) => new Promise((resolve) => {
@@ -517,14 +546,41 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
       if (!closing && c.syncMode() === "fast") ensureStream();
     });
   }
+  let updateTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
   timer.unref?.();
+  function close(after) {
+    if (closing) return;
+    // Do not retire the only owner of queued events or leases on a failed save.
+    if (!save() && after) return;
+    closing = true;
+    clearInterval(timer);
+    clearInterval(updateTimer);
+    streamController?.abort();
+    conflictMonitor.stop();
+    server.close(after);
+    server.closeIdleConnections?.();
+  }
+  function checkForUpdate() {
+    if (!restart || closing) return;
+    const desired = readHookVersion();
+    pendingRestart = shouldReplaceHook(runningHook, desired);
+    if (!pendingRestart || inFlight || openRequests || conflictMonitor.isRunning()) return;
+    const current = readLocal();
+    if (!current.enabled || !hookUpdatesEnabled(current) || current.pid !== process.pid ||
+        installingHooks(path.join(memroHome(), ".memro", "hooks"))) return;
+    close(() => {
+      const latest = readLocal();
+      if (latest.enabled && hookUpdatesEnabled(latest) && latest.pid === process.pid) restart(boundPort);
+    });
+  }
   if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
+  if (restart) {
+    updateTimer = setInterval(checkForUpdate, 1000);
+    updateTimer.unref?.();
+  }
   tick();
-  return {
-    server, coordinator: c, port: server.address().port, token, machine, tick,
-    close: () => { closing = true; clearInterval(timer); streamController?.abort(); conflictMonitor.stop(); save(); server.close(); },
-  };
+  return { server, coordinator: c, port: boundPort, token, machine, tick, checkForUpdate, close: () => close() };
 }
 
 /** The checkout tag ("<folder>@<host>") on a claim's intent, as the hook writes it. */
@@ -568,7 +624,8 @@ export function cloudConfig(env = process.env) {
 // realpath: see hook.js; without it a symlinked path exited at once and never listened.
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
-  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT }).then((s) => {
+  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT,
+    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null }).then((s) => {
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
   }, () => process.exit(0));
 }

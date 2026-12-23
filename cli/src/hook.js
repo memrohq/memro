@@ -40,7 +40,7 @@ import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
 import { observePR, ownedPRs, prIntent, prNotices } from "./pr-events.js";
-import { readHookVersion } from "./hook-version.js";
+import { installingHooks, readHookVersion } from "./hook-version.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -389,7 +389,14 @@ async function localCoordinator() {
   let t = await reach();
   if (!t) {
     try {
-      spawn(process.execPath, [fileURLToPath(LOCAL_SCRIPT)], { detached: true, stdio: "ignore" }).unref();
+      const script = fileURLToPath(LOCAL_SCRIPT);
+      // Another CLI may still be replacing the installed modules. Let that
+      // install finish before starting the coordinator from its new runtime.
+      if (!installingHooks(path.dirname(script))) {
+        const child = spawn(process.execPath, [script], { detached: true, stdio: "ignore" });
+        child.on("error", () => {});
+        child.unref();
+      }
     } catch { /* fall back to the cloud */ }
     // shortcut: if it doesn't come up quickly this call goes to the cloud, so
     // claims made meanwhile live in two places until both expire.
