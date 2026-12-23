@@ -3,7 +3,6 @@ package api
 import (
 	"log/slog"
 	"net/http"
-	"path"
 	"strings"
 	"time"
 
@@ -40,6 +39,15 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	if len(req.Leases) > maxSyncLeases || len(req.History) > 500 || len(req.Events) > maxSyncEvents {
 		httpError(w, http.StatusBadRequest, "at most 5000 leases, 500 history cards, and 200 events per sync")
 		return
+	}
+	for i := range req.Leases {
+		req.Leases[i].Machine = req.MachineID
+		req.Leases[i].Resource = store.NormalizeResourceForRepo(req.Leases[i].Resource, req.Leases[i].RepoID)
+		req.Leases[i].RepoID = store.NormalizeRepoID(req.Leases[i].RepoID)
+	}
+	for i := range req.History {
+		req.History[i].Resource = store.NormalizeResourceForRepo(req.History[i].Resource, req.History[i].RepoID)
+		req.History[i].RepoID = store.NormalizeRepoID(req.History[i].RepoID)
 	}
 	agent := agentFrom(r)
 	if !s.coordWriteAllowed(w, agent) {
@@ -134,12 +142,5 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func resourcesOverlap(a, b string) bool {
-	a, b = store.NormalizeResource(a), store.NormalizeResource(b)
-	if a == b {
-		return true
-	}
-	if strings.Contains(a, "://") || strings.Contains(b, "://") {
-		return false
-	}
-	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") || path.Clean(a) == path.Clean(b)
+	return store.ResourcesOverlap(a, b)
 }

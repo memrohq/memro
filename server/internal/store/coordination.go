@@ -155,9 +155,10 @@ func repositoryLocation(id string) (host, repoPath string) {
 	return host, repoPath
 }
 
-// NormalizeResourceForRepo removes a known repository prefix from a resource,
-// so owner/repo/path and repo/path spellings resolve to the same repo-relative
-// file name. Typed resources such as agents/ and inbox/ are left untouched.
+// NormalizeResourceForRepo stores file resources as <repo>/<path>. Repository
+// URLs let us remove the owner component; opaque repo hashes cannot, so a
+// resource with an owner/repo/path prefix is canonicalized from its own prefix.
+// Typed resources such as agents/ and inbox/ are left untouched.
 func NormalizeResourceForRepo(resource, repoID string) string {
 	resource = NormalizeResource(resource)
 	if resource == "" || strings.HasPrefix(resource, "agents/") || strings.HasPrefix(resource, "inbox/") || strings.HasPrefix(resource, "plans/") {
@@ -165,16 +166,48 @@ func NormalizeResourceForRepo(resource, repoID string) string {
 	}
 	_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
 	repoPath = strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")
-	if repoPath == "" {
-		return resource
-	}
-	aliases := []string{repoPath, path.Base(repoPath)}
-	for _, alias := range aliases {
-		if len(resource) > len(alias) && strings.EqualFold(resource[:len(alias)], alias) && resource[len(alias)] == '/' {
-			return NormalizeResource(resource[len(alias)+1:])
+	repoName := path.Base(repoPath)
+	if repoPath != "" {
+		if len(resource) > len(repoPath) && strings.EqualFold(resource[:len(repoPath)], repoPath) && resource[len(repoPath)] == '/' {
+			return NormalizeResource(repoName + resource[len(repoPath):])
+		}
+		if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+			return resource
 		}
 	}
+	// Hooks send a repository hash, which cannot reveal the repo name. For
+	// those calls, an owner/repo/path claim carries the repo name in its prefix.
+	// Do not infer this from arbitrary paths: repo/path may itself be nested.
+	if !isRepoHash(repoID) {
+		return resource
+	}
+	parts := strings.Split(resource, "/")
+	if len(parts) >= 4 {
+		return NormalizeResource(strings.Join(parts[1:], "/"))
+	}
 	return resource
+}
+
+func isRepoHash(repoID string) bool {
+	repoID = strings.TrimSpace(repoID)
+	if len(repoID) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(repoID)
+	return err == nil
+}
+
+// ResourcesOverlap reports whether two normalized file resources refer to
+// overlapping paths. URLs and typed resources only match exactly.
+func ResourcesOverlap(a, b string) bool {
+	a, b = NormalizeResource(a), NormalizeResource(b)
+	if a == b {
+		return true
+	}
+	if strings.Contains(a, "://") || strings.Contains(b, "://") || strings.HasPrefix(a, "agents/") || strings.HasPrefix(b, "agents/") {
+		return false
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 // DefaultCoordinationSession is the session used when a caller names none.

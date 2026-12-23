@@ -59,6 +59,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Resource   string          `json:"resource"`
+		RepoID     string          `json:"repo_id"`
 		Intent     string          `json:"intent"`
 		SessionID  string          `json:"session_id"`
 		TTLSeconds int             `json:"ttl_seconds"`
@@ -74,6 +75,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" {
 		httpError(w, http.StatusBadRequest, "resource is required")
 		return
@@ -123,7 +125,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		// presence, and an agent editing it anyway in another checkout leaves an
 		// intent: both advisory, so the claim stands and the caller is told.
 		if !strings.HasPrefix(req.Resource, "agents/") {
-			if others, err := s.store.PresenceOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil {
+			if others, err := s.store.PresenceOverlapping(r.Context(), scopeKey, req.Resource, sessionID, req.RepoID); err == nil {
 				result.Elsewhere = append(result.Elsewhere, others...)
 			}
 			if others, err := s.store.IntentsOverlapping(r.Context(), scopeKey, req.Resource, sessionID); err == nil {
@@ -142,6 +144,7 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Resource   string     `json:"resource"`
+		RepoID     string     `json:"repo_id"`
 		LeaseID    *uuid.UUID `json:"lease_id"`
 		SessionID  string     `json:"session_id"`
 		TTLSeconds int        `json:"ttl_seconds"`
@@ -150,6 +153,7 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -181,6 +185,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Resource  string     `json:"resource"`
+		RepoID    string     `json:"repo_id"`
 		LeaseID   *uuid.UUID `json:"lease_id"`
 		SessionID string     `json:"session_id"`
 		Status    string     `json:"status"` // completed | abandoned
@@ -189,6 +194,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -227,6 +233,7 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Resource    string     `json:"resource"`
+		RepoID      string     `json:"repo_id"`
 		LeaseID     *uuid.UUID `json:"lease_id"`
 		SessionID   string     `json:"session_id"`
 		Summary     string     `json:"summary"`
@@ -236,6 +243,7 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -271,6 +279,7 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
 	var req struct {
 		Resource  string `json:"resource"`
+		RepoID    string `json:"repo_id"`
 		Intent    string `json:"intent"`
 		SessionID string `json:"session_id"`
 	}
@@ -278,6 +287,7 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" {
 		httpError(w, http.StatusBadRequest, "resource is required")
 		return
@@ -414,7 +424,8 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status, "released_at": l.ReleasedAt, "release_status": l.ReleaseStatus})
 	}
 	stuck := s.scanStuck(r.Context(), scope, active, presence, intents)
-	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims, "stuck": stuck})
+	symbolConflicts := store.SymbolConflicts(scope, active, presence, leases)
+	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims, "stuck": stuck, "symbol_conflicts": symbolConflicts})
 }
 
 // POST /coordination/intent
@@ -425,6 +436,7 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Resource   string `json:"resource"`
+		RepoID     string `json:"repo_id"`
 		Intent     string `json:"intent"`
 		SessionID  string `json:"session_id"`
 		TTLSeconds int    `json:"ttl_seconds"`
@@ -433,6 +445,7 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.Resource = store.NormalizeResourceForRepo(req.Resource, req.RepoID)
 	if req.Resource == "" || req.Intent == "" {
 		httpError(w, http.StatusBadRequest, "resource and intent are required")
 		return

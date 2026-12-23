@@ -416,6 +416,92 @@ func TestCoordinationSyncAcrossMachines(t *testing.T) {
 	e.must(400, code, b, "sync without machine_id")
 }
 
+func TestCoordinationResourceCanonicalizationAcrossEntryPoints(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	repoID := store.NormalizeRepoID("https://github.com/memrohq/memro.git")
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-a",
+		"leases": []map[string]any{
+			{"resource": "memro/cli/a.js", "repo_id": repoID, "session": "local-a", "intent": "edit"},
+			{"resource": `memro\\cli\\b.js`, "repo_id": repoID, "session": "local-b", "intent": "edit"},
+			{"resource": "memro/cli/legacy.js", "repo_id": repoID, "session": "local-c", "intent": "edit"},
+		},
+	}), nil)
+	e.must(200, code, body, "sync canonical paths")
+	// Simulate a row written by the old path normalizer; readers still need to
+	// canonicalize it while the next full sync replaces it.
+	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_presence SET resource=$1 WHERE scope_key=$2 AND machine_id=$3 AND session=$4`,
+		"memrohq/memro/cli/legacy.js", store.CoordinationScopeKey(uuid.Nil, nil, a.id), "machine-a", "local-c"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, session string }{
+		{"memrohq/memro/cli/a.js", "cloud-a"},
+		{"memro/cli/b.js", "cloud-b"},
+		{"memrohq/memro/cli/legacy.js", "cloud-c"},
+	} {
+		code, body = e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{
+			"resource": tc.path, "repo_id": repoID, "session_id": tc.session, "intent": "edit",
+		}), nil)
+		e.must(200, code, body, "claim normalized path "+tc.path)
+		var result struct {
+			Granted   bool             `json:"granted"`
+			Elsewhere []store.Presence `json:"elsewhere"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		if !result.Granted || len(result.Elsewhere) == 0 || result.Elsewhere[0].Machine != "machine-a" {
+			t.Fatalf("claim %q should be granted with machine-a conflict, got %s", tc.path, body)
+		}
+	}
+}
+
+func TestCoordinationBoardShowsSymbolConflictsAcrossSessions(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-symbols",
+		"leases": []map[string]any{
+			{
+				"resource": "agents/contract-writer", "session": "contract-writer", "repo_id": "repo-hash",
+				"status": map[string]any{
+					"state": "working", "repo": "memro", "branch": "contract-change",
+					"changed_files":   []map[string]any{{"path": "api/login.ts"}},
+					"changed_symbols": []map[string]any{{"name": "login", "file": "api/login.ts", "contract_changed": true}},
+				},
+			},
+			{
+				"resource": "agents/new-caller", "session": "new-caller", "repo_id": "repo-hash",
+				"status": map[string]any{
+					"state": "working", "repo": "memro", "branch": "new-caller",
+					"changed_files": []map[string]any{{"path": "api/client.ts"}},
+					"used_symbols":  []map[string]any{{"name": "login", "file": "api/login.ts", "new_use": true, "used_in": "api/client.ts"}},
+				},
+			},
+		},
+	}), nil)
+	e.must(200, code, body, "sync symbol status")
+	code, body = e.do(&a, "v2", "GET", "/coordination/board", nil, nil)
+	e.must(200, code, body, "board symbol conflicts")
+	var board struct {
+		SymbolConflicts []store.SymbolConflict `json:"symbol_conflicts"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	if len(board.SymbolConflicts) != 1 || board.SymbolConflicts[0].Symbol != "login" ||
+		board.SymbolConflicts[0].ChangedBy != "contract-writer" || board.SymbolConflicts[0].UsedBy != "new-caller" {
+		t.Fatalf("board should expose the contract/caller conflict across sessions: %+v; body=%s", board.SymbolConflicts, body)
+	}
+}
+
 func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 	e := setup(t)
 	a, other := newAgent(t), newAgent(t)

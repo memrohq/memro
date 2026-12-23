@@ -35,7 +35,16 @@ func TestNormalizeCoordinationIdentityParts(t *testing.T) {
 	}
 	full := NormalizeResourceForRepo("memrohq/memro/server\\internal\\api.go", "https://github.com/memrohq/memro.git")
 	short := NormalizeResourceForRepo("memro/server/internal/api.go", "git@github.com:memrohq/memro.git")
-	if full != "server/internal/api.go" || short != full {
-		t.Fatalf("repo-relative resource aliases differ: full=%q short=%q", full, short)
+	if full != "memro/server/internal/api.go" || short != full {
+		t.Fatalf("canonical resource aliases differ: full=%q short=%q", full, short)
+	}
+	if got := NormalizeResourceForRepo(`memrohq/memro/cli\a.js`, web); got != "memro/cli/a.js" {
+		t.Fatalf("hashed repo resource = %q, want memro/cli/a.js", got)
+	}
+	if got := NormalizeResourceForRepo("repo/nested/path/file.go", ""); got != "repo/nested/path/file.go" {
+		t.Fatalf("unscoped canonical path changed: %q", got)
+	}
+	if got := NormalizeRepoID("https://github.com/memrohq/memro.git"); got != "b702e9bff111d6f58c34bfa4c0023f2906ee00ebdbb9abac37dcec45bec34b3f" {
+		t.Fatalf("repo ID differs from CLI repoIdentity hash: %q", got)
 	}
 }
