@@ -301,6 +301,7 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_url: api, api_key: "test-key" }));
   const base = git(repo, "rev-parse", "main");
   try {
+    const startedAt = Date.now();
     const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
       cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
       scheduleScan({ input, cfg, session, tool, state }) {
@@ -315,6 +316,8 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
         } }), true);
       },
     });
+    const prompt = process.platform === "win32" ? 3000 : 1500;
+    assert.ok(Date.now() - startedAt < prompt, "PostToolUse returns promptly while the detector runs detached");
     assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
     assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");

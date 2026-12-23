@@ -13,7 +13,7 @@ This release includes `memro-cli` 0.1.18.
 
 ### CLI improvements
 
-- **Git safety checks are more precise.** Destructive Git commands are checked after directory changes, and push warnings cover only commits the push will send. [#223](https://github.com/memrohq/memro/pull/223) [#224](https://github.com/memrohq/memro/pull/224)
+- **Git safety checks are more precise.** Shared Git command parsing catches environment-prefixed commands and ignores prose; destructive commands are checked after directory changes, and push warnings cover only commits the push will send. [#223](https://github.com/memrohq/memro/pull/223) [#224](https://github.com/memrohq/memro/pull/224) [#243](https://github.com/memrohq/memro/pull/243)
 - **Idle agents can be reached from Herdr.** Claude Code and Codex sessions in Herdr panes can receive messages and start a new turn. [#234](https://github.com/memrohq/memro/pull/234)
 - **Hooks do less repeated work.** Rules lookups are reused to keep hook responses quick. [#235](https://github.com/memrohq/memro/pull/235)
 - **Conflict notices are more reliable and less repetitive.** Background scans retry a failed delivery, while old or repeated notices are dropped. [#236](https://github.com/memrohq/memro/pull/236) [#237](https://github.com/memrohq/memro/pull/237)
