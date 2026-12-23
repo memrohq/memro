@@ -39,6 +39,16 @@ export function claimMachine(claim) {
     (/^(?:[a-z]:[\\/]|[\\/])/i.test(checkout) && checkout.match(/@([^@]+)$/)?.[1]) || text(claim.machine);
 }
 
+function symbolSummary(status) {
+  const { changed_symbols: changed, used_symbols: used } = status;
+  if (!Array.isArray(changed) || !Array.isArray(used)) return "";
+  const contracts = changed.filter(item => item?.contract_changed === true).length;
+  const dropped = [status.changed_symbols_dropped, status.used_symbols_dropped]
+    .reduce((n, value) => n + (Number.isSafeInteger(value) && value > 0 ? value : 0), 0);
+  return changed.length + " changed (" + contracts + " contract), " + used.length + " used" +
+    (dropped ? " (" + dropped + " omitted)" : "");
+}
+
 function describe(session, { status: claim, files, holdHost }) {
   const status = claim?.status || {};
   const reason = text(claim?.reason);
@@ -58,7 +68,7 @@ function describe(session, { status: claim, files, holdHost }) {
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
     task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
-    changed: unique(changed), files: unique(files), results: status.results || {},
+    changed: unique(changed), files: unique(files), results: status.results || {}, symbols: symbolSummary(status),
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
     reported: !!claim?.resource,
   };
@@ -129,6 +139,7 @@ function renderAgent(a, now) {
   if (a.step && a.step !== a.task) lines.push("Last step  " + a.step);
   if (a.changed.length) lines.push("Changed  " + a.changed.join(", "));
   else if (Number.isInteger(a.results.files_changed) && a.results.files_changed > 0) lines.push("Changed  " + a.results.files_changed);
+  if (a.symbols) lines.push("Symbols  " + a.symbols);
   if (a.files.length) lines.push("Holds  " + a.files.join(", "));
   const last = a.results.last_pr;
   const event = ["opened", "updated", "merged"].includes(last?.action) && prUrl(last.url);
