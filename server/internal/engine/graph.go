@@ -173,7 +173,7 @@ func (e *Engine) ExpandGraph(ctx context.Context, q domain.SearchQuery, tenantID
 		}
 	}
 
-	edges, truncatedEdges, err := e.fetchScopedEdges(timeoutCtx, seedIDs, tenantID, q.AgentID)
+	edges, truncatedEdges, err := e.fetchScopedEdges(timeoutCtx, seedIDs, tenantID, q)
 	if err != nil {
 		metrics.GraphExpansionErrors.Inc()
 		return hybridResults, &domain.GraphDiagnostics{
@@ -393,7 +393,7 @@ func (e *Engine) ExpandGraph(ctx context.Context, q domain.SearchQuery, tenantID
 	return finalResults, diag
 }
 
-func (e *Engine) fetchScopedEdges(ctx context.Context, seeds []uuid.UUID, tenantID uuid.UUID, agentID string) ([]graphEdge, bool, error) {
+func (e *Engine) fetchScopedEdges(ctx context.Context, seeds []uuid.UUID, tenantID uuid.UUID, q domain.SearchQuery) ([]graphEdge, bool, error) {
 	if len(seeds) == 0 {
 		return nil, false, nil
 	}
@@ -409,12 +409,16 @@ func (e *Engine) fetchScopedEdges(ctx context.Context, seeds []uuid.UUID, tenant
 		if len(frontier) == 0 || len(allEdges) >= GraphMaxEdges {
 			break
 		}
+		args := []any{q.AgentID, tenantID, frontier, GraphMaxEdges - len(allEdges)}
+		scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
 		rows, err := e.pool.Query(ctx, `
-			SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
+            SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
 			FROM memory_relations
-			WHERE (source_memory_id = ANY($1) OR target_memory_id = ANY($1))
-			  AND tenant_id = $2 AND created_by = $3
-			LIMIT $4`, frontier, tenantID, agentID, GraphMaxEdges-len(allEdges))
+			WHERE (source_memory_id = ANY($3) OR target_memory_id = ANY($3))
+              AND tenant_id=$2 AND created_by=$1
+              AND EXISTS (SELECT 1 FROM memories m WHERE m.id=source_memory_id AND `+scope+`)
+              AND EXISTS (SELECT 1 FROM memories m WHERE m.id=target_memory_id AND `+scope+`)
+            LIMIT $4`, args...)
 		if err != nil {
 			return nil, false, err
 		}

@@ -170,10 +170,16 @@ func RunGraphMaintenance(ctx context.Context, s *store.Store) {
 			WHERE m.id = r.id AND m.relationship_types IS DISTINCT FROM r.types`); err != nil {
 			slog.Warn("relationship type refresh failed", "err", err)
 		}
-		// Edges lose 0.05 confidence per day of age and are dropped below 0.1.
-		if _, err := s.Pool.Exec(ctx, `DELETE FROM memory_relations WHERE COALESCE(confidence, 1.0) < 0.2
-			OR (COALESCE(confidence, 1.0) - EXTRACT(EPOCH FROM (NOW() - created_at)) / 86400.0 * 0.05) < 0.1`); err != nil {
+		// An update or derivation records history. Age only loose associations.
+		if err := PruneAssociations(ctx, s); err != nil {
 			slog.Warn("relation pruning failed", "err", err)
 		}
 	}
+}
+
+func PruneAssociations(ctx context.Context, s *store.Store) error {
+	_, err := s.Pool.Exec(ctx, `DELETE FROM memory_relations WHERE relation_type='associated' AND
+        (COALESCE(confidence,1.0)<0.2 OR
+        COALESCE(confidence,1.0) - EXTRACT(EPOCH FROM (NOW()-created_at))/86400.0*0.05<0.1)`)
+	return err
 }

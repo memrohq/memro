@@ -50,7 +50,7 @@ func (e *Engine) SetReranker(r Reranker) { e.reranker = r }
 // queryEmbedding returns nil (not an error) when semantic search is
 // unavailable, so callers fall back to keyword search.
 func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
-	if !e.embed.Enabled() {
+	if e.embed == nil || !e.embed.Enabled() {
 		return nil
 	}
 	v, err := e.embed.EmbedQuery(ctx, q)
@@ -68,15 +68,27 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 // Reciprocal Rank Fusion (fuseRRF).
 func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, error) {
 	start := e.now()
+	q = atSearchTime(q, start)
+	reference := start
+	if q.ValidAt != nil {
+		reference = *q.ValidAt
+	}
 	mode := q.Mode
 	if mode == "" {
 		mode = "hybrid"
 	}
-	// shortcut: a teammate's save doesn't clear this agent's cached results, so
-	// team searches skip the cache; key and invalidate by team if they get hot.
-	if cached, ok := e.cache.Get(q, tenantID); ok && q.Team == nil {
-		metrics.SearchCacheHits.Inc()
-		return cached, nil
+	// Read the revision before loading results. An in-flight search can
+	// publish only under its own revision, even if another instance writes.
+	var revision uuid.UUID
+	var cacheable bool
+	if q.Team == nil && q.ValidAt == nil && q.FactStatus == "" && !q.AllTimes {
+		revision, cacheable = e.memoryRevision(ctx, q.AgentID, tenantID)
+		if cacheable {
+			if cached, ok := e.cache.Get(q, tenantID, revision); ok {
+				metrics.SearchCacheHits.Inc()
+				return cached, nil
+			}
+		}
 	}
 	metrics.SearchCacheMisses.Inc()
 
@@ -173,16 +185,21 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		results, graphDiag = e.ExpandGraph(ctx, q, tenantID, results)
 	}
 
-	if len(results) > 1 {
+	if len(results) > 0 {
 		var resultIDs []uuid.UUID
 		for _, r := range results {
 			if id, err := uuid.Parse(r.MemoryID); err == nil {
 				resultIDs = append(resultIDs, id)
 			}
 		}
-		relations, _ := e.relationsTouching(ctx, resultIDs)
+		relations, hasUpdates, relErr := e.activeUpdates(ctx, q, tenantID, resultIDs, reference)
+		if relErr != nil {
+			return nil, relErr
+		}
 		intent := DetectQueryIntent(q.Query)
-		resolveSearchContradictions(results, relations, intent == "aggregation", IsCountingQuery(q.Query))
+		if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
+			cacheable = false
+		}
 		if q.ResolveContradictions {
 			// Intent-aware demotion:
 			// - "historical": user wants past state, do not demote superseded memories
@@ -205,7 +222,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	}
 
 	if q.TemporalWeight > 0 {
-		now := e.now()
+		now := reference
 		for i := range results {
 			t := resultTime(results[i])
 			if !t.IsZero() {
@@ -240,7 +257,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 
 	var ledger *string
 	if q.IncludeLedger && len(results) > 0 {
-		anchor := e.now()
+		anchor := reference
 		if q.AnchorDate != nil && !q.AnchorDate.IsZero() {
 			anchor = *q.AnchorDate
 		}
@@ -251,7 +268,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	}
 	var contexts []domain.SearchContext
 	if q.ContextMode == "session" {
-		contexts, err = e.buildSessionContexts(ctx, q, tenantID, results)
+		contexts, err = e.buildSessionContexts(ctx, q, tenantID, results, reference)
+		for _, c := range contexts {
+			for _, item := range c.Items {
+				if item.ValidUntil != nil || item.InactiveReason == "upcoming" {
+					cacheable = false
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -266,8 +290,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		Ledger:    ledger,
 		Graph:     graphDiag,
 	}
-	if q.Team == nil {
-		e.cache.Set(q, tenantID, resp)
+	// Do not pin a transient embedding outage to the result cache for five minutes.
+	if cacheable && (mode == "keyword" || vec != nil || e.embed == nil || !e.embed.Enabled()) {
+		e.cache.Set(q, tenantID, resp, revision)
 	}
 	return resp, nil
 }
@@ -346,7 +371,7 @@ type contextAccumulator struct {
 // and next memory in the same session. Items are chronological within a
 // session; sessions are newest-first so current values are seen before older
 // states. The ordinary results array remains unchanged for compatibility.
-func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, results []domain.SearchResult) ([]domain.SearchContext, error) {
+func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, results []domain.SearchResult, reference time.Time) ([]domain.SearchContext, error) {
 	ids := make([]uuid.UUID, 0, len(results))
 	matched := make(map[uuid.UUID]domain.SearchResult, len(results))
 	for _, result := range results {
@@ -362,6 +387,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	}
 	ctxArgs := []any{ids, q.AgentID, tenantID, q.ProjectID}
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
+	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
 	rows, err := e.pool.Query(ctx, `
 		WITH hits AS (
 			SELECT id, session_id, created_at FROM memories
@@ -378,7 +404,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
-		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date
+		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,'')
 		FROM memories m JOIN context_ids c ON c.id = m.id
 		WHERE `+ctxOwner+`
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
@@ -394,7 +420,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		var item domain.ContextItem
 		var created time.Time
 		var eventDate, documentDate *time.Time
-		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate); err != nil {
+		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus); err != nil {
 			return nil, err
 		}
 		item.MemoryID = id.String()
@@ -430,11 +456,12 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	for _, acc := range bySession {
 		searchItems := make([]domain.SearchResult, len(acc.context.Items))
 		for i, item := range acc.context.Items {
-			searchItems[i] = domain.SearchResult{MemoryID: item.MemoryID, Content: item.Content,
+			searchItems[i] = domain.SearchResult{Validity: item.Validity, MemoryID: item.MemoryID, Content: item.Content,
 				CreatedAt: item.CreatedAt, EventDate: item.EventDate, DocumentDate: item.DocumentDate}
 		}
-		resolveSearchContradictions(searchItems, nil)
+		resolveAt(reference, searchItems, nil)
 		for i, item := range searchItems {
+			acc.context.Items[i].InactiveReason = item.InactiveReason
 			acc.context.Items[i].IsSuperseded = acc.context.Items[i].IsSuperseded || item.IsSuperseded
 			if item.SupersededBy != nil {
 				acc.context.Items[i].SupersededBy = item.SupersededBy
@@ -764,7 +791,7 @@ func teamOwner(own string, t *domain.TeamScope, args *[]any) string {
 // queryFilter narrows a search to the query's memory type and project: a
 // project sees its own and global memories, never another project's (ADR 0044).
 func queryFilter(q domain.SearchQuery, args *[]any) string {
-	sql := ""
+	sql := validityFilter(q.ValidAt, q.FactStatus, args)
 	if q.MemoryType != "" {
 		*args = append(*args, q.MemoryType)
 		sql += fmt.Sprintf(" AND m.memory_type = $%d", len(*args))
@@ -776,10 +803,53 @@ func queryFilter(q domain.SearchQuery, args *[]any) string {
 	return sql
 }
 
+// WaitForIndex allows the ordinary background worker to finish a recent
+// batch before the search. The optional delays never hold a connection.
+// Recheck the same authorized scope, even if a different server did the work.
+// A persistent backlog still returns partial results and the pending flag.
+func (e *Engine) WaitForIndex(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, budget time.Duration) (bool, error) {
+	started := time.Now()
+	pending, err := e.IndexPending(ctx, q, tenant)
+	if err != nil || !pending || budget <= 0 {
+		return pending, err
+	}
+	for _, offset := range []time.Duration{budget / 2, budget} {
+		if remaining := time.Until(started.Add(offset)); remaining > 0 {
+			select {
+			case <-ctx.Done():
+				return true, ctx.Err()
+			case <-time.After(remaining):
+			}
+		}
+		pending, err = e.IndexPending(ctx, q, tenant)
+		if err != nil || !pending || time.Since(started) >= budget {
+			break
+		}
+	}
+	return pending, err
+}
+
+// IndexPending reports whether a visible memory is awaiting an embedding
+// for the current model. Reuse the backfill condition and the search scope.
+// It is deliberately opt-in because checking a complete index can scan a scope.
+func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID) (bool, error) {
+	if q.Mode == "keyword" || e.embed == nil || !e.embed.Enabled() {
+		return false, nil
+	}
+	q = atSearchTime(q, e.now())
+	args := []any{q.AgentID, tenant, e.embed.Model()}
+	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
+	var pending bool
+	err := e.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM memories m WHERE `+scope+` AND NOT EXISTS (
+			SELECT 1 FROM memory_embeddings v WHERE v.memory_id=m.id AND v.model=$3))`, args...).Scan(&pending)
+	return pending, err
+}
+
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int) ([]uuid.UUID, error) {
-	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit}
+	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
 	sql := `SELECT m.id FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4` + searchableFilter + queryFilter(q, &args) + `
+		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + `
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -862,16 +932,18 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		last_accessed_at = NOW() WHERE id = ANY($1)`, ids); err != nil {
 		slog.Warn("access tracking failed", "err", err)
 	}
+	var model string
 	var qvec any // NULL when there's no query embedding
 	if vec != nil {
 		qvec = pgvector.NewVector(vec)
+		model = e.embed.Model()
 	}
 	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, m.document_date,
-			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, '')
-		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3
+			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,'')
+		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
 		LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
 		LEFT JOIN users u ON u.id = ai.user_id
-		WHERE m.id = ANY($1)`, ids, qvec, len(vec))
+		WHERE m.id = ANY($1)`, ids, qvec, len(vec), model)
 	if err != nil {
 		return nil, err
 	}
@@ -884,7 +956,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus); err != nil {
 			return nil, err
 		}
 		r.MemoryID = id.String()
@@ -966,7 +1038,7 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 			continue
 		}
 		if ni, ok := byID[newer]; ok {
-			tn, to := resultTime(results[ni]), resultTime(results[oi])
+			tn, to := effectiveTime(results[ni]), effectiveTime(results[oi])
 			if !tn.IsZero() && !to.IsZero() && tn.Before(to) {
 				newer, oi = older, ni
 			}
@@ -981,8 +1053,8 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 			// A restatement makes the older copy redundant, except when counting
 			// ("how many tanks do I currently have"), where repeats are separate items.
 			if conf >= 0.7 || (!counting && NearDuplicate(results[i].Content, results[j].Content)) {
-				ti := resultTime(results[i])
-				tj := resultTime(results[j])
+				ti := effectiveTime(results[i])
+				tj := effectiveTime(results[j])
 				if !ti.IsZero() && !tj.IsZero() {
 					if ti.Before(tj) {
 						results[i].IsSuperseded = true
@@ -1002,6 +1074,8 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 // --- Temporal search ---------------------------------------------------------
 
 type TemporalQuery struct {
+	ValidAt         *time.Time
+	FactStatus      string
 	AgentID         string
 	Team            *domain.TeamScope // also what the agent's team shares (ADR 0045)
 	Query           string
@@ -1017,6 +1091,7 @@ type TemporalQuery struct {
 }
 
 type TemporalItem struct {
+	domain.Validity
 	MemoryID        string  `json:"memory_id"`
 	Content         string  `json:"content"`
 	DocumentDate    string  `json:"document_date"`
@@ -1057,6 +1132,7 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 		add("(m.project_id IS NULL OR m.project_id = $%d)", q.ProjectID)
 	}
 
+	where += validityFilter(q.ValidAt, q.FactStatus, &args)
 	var simExpr, join, order string
 	if vec := e.queryEmbedding(ctx, q.Query); vec != nil {
 		// Memories without an embedding yet (just written, or the embedding
@@ -1064,7 +1140,8 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 		args = append(args, pgvector.NewVector(vec), len(vec), q.Query)
 		vi, di, qi := len(args)-2, len(args)-1, len(args)
 		tsq := fmt.Sprintf("plainto_tsquery('english', $%d)", qi)
-		join = fmt.Sprintf(" LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.dims = $%d", di)
+		args = append(args, e.embed.Model())
+		join = fmt.Sprintf(" LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.dims = $%d AND e.model = $%d", di, len(args))
 		where += fmt.Sprintf(" AND (e.memory_id IS NOT NULL OR memro_tsv(m.content) @@ %s)", tsq)
 		simExpr = fmt.Sprintf("COALESCE((1 - (e.embedding <=> $%d))::REAL, ts_rank_cd(memro_tsv(m.content), %s)::REAL)", vi, tsq)
 		order = simExpr + " DESC"
@@ -1077,7 +1154,7 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 	}
 	args = append(args, q.Limit*3)
 	sql := fmt.Sprintf(`SELECT m.id, m.content, COALESCE(m.document_date, m.created_at), m.event_date,
-			COALESCE(m.is_atomic, false), %s
+			COALESCE(m.is_atomic, false),m.valid_from,m.valid_until,COALESCE(m.fact_status,''), %s
 		FROM memories m%s WHERE %s ORDER BY %s LIMIT $%d`, simExpr, join, where, order, len(args))
 
 	rows, err := e.pool.Query(ctx, sql, args...)
@@ -1086,6 +1163,9 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 	}
 	defer rows.Close()
 	now := e.now()
+	if q.ValidAt != nil {
+		now = *q.ValidAt
+	}
 	items := []TemporalItem{}
 	for rows.Next() {
 		var id uuid.UUID
@@ -1093,10 +1173,10 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 		var doc time.Time
 		var ev *time.Time
 		var sim float32
-		if err := rows.Scan(&id, &it.Content, &doc, &ev, &it.IsAtomic, &sim); err != nil {
+		if err := rows.Scan(&id, &it.Content, &doc, &ev, &it.IsAtomic, &it.ValidFrom, &it.ValidUntil, &it.FactStatus, &sim); err != nil {
 			return nil, err
 		}
-		ageDays := float32(int(now.Sub(doc).Hours() / 24))
+		ageDays := max(float32(0), float32(int(now.Sub(doc).Hours()/24)))
 		recency := 1 / (1 + ageDays/30)
 		it.MemoryID = id.String()
 		it.Score = sim*(1-q.TemporalWeight) + recency*q.TemporalWeight
@@ -1271,7 +1351,10 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	rows, err := tx.Query(ctx, `SELECT id, content, COALESCE(project_id, '') FROM (
 			SELECT id, content, created_at, project_id FROM memories m
 			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
-			  AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
+			  AND (fact_status IS NULL OR fact_status='confirmed')
+                  AND valid_from IS NULL AND valid_until IS NULL
+                  AND COALESCE(event_date, document_date, created_at) <= NOW()
+                  AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
 			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
 			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
 			ORDER BY created_at DESC LIMIT $3) recent
@@ -1342,9 +1425,10 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	// Every pair is compared, so cap the facts: the newest maxEvolveFacts.
 	// shortcut: older facts aren't compared with each other; replace with
 	// write-time neighbour checks (evolution roadmap, phase 1).
-	rows, err = tx.Query(ctx, `SELECT id, content, COALESCE(event_date, document_date, created_at) AS at, COALESCE(project_id, '') FROM memories
+	rows, err = tx.Query(ctx, `SELECT id, content, COALESCE(valid_from,event_date, document_date, created_at) AS at, COALESCE(project_id, '') FROM memories
 		WHERE agent_id = $1 AND tenant_id = $2 AND memory_type IN ('profile', 'semantic')
-		  AND COALESCE(confidence, 1.0) > 0.3
+          AND (fact_status IS NULL OR fact_status='confirmed')
+          AND COALESCE(confidence, 1.0) > 0.3
 		ORDER BY at DESC LIMIT $3`, agentID, tenantID, maxEvolveFacts)
 	if err != nil {
 		return nil, err
@@ -1563,6 +1647,15 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 
 // --- Result cache ---------------------------------------------------------------
 
+// memoryRevision is scoped exactly like owner-only search. On a failed
+// lookup bypass the result cache. Shared searches already bypass it.
+func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
+	var rev uuid.UUID
+	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
+		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
+	return rev, err == nil
+}
+
 // ResultCache holds search responses for 5 minutes. Entries for an agent are
 // dropped whenever that agent's memories change.
 type ResultCache struct {
@@ -1575,15 +1668,17 @@ type ResultCache struct {
 // search cache so every write that invalidates an agent's search results
 // (saves, deletes, edges, connector syncs) also drops its graph.
 type cachedGraph struct {
-	graph   *GraphView
-	agent   string
-	expires time.Time
+	revision uuid.UUID
+	graph    *GraphView
+	agent    string
+	expires  time.Time
 }
 
 type cachedResponse struct {
-	resp    *domain.SearchResponse
-	agent   string
-	expires time.Time
+	revision uuid.UUID
+	resp     *domain.SearchResponse
+	agent    string
+	expires  time.Time
 }
 
 const (
@@ -1610,17 +1705,17 @@ func cacheKey(q domain.SearchQuery, tenantID uuid.UUID) string {
 		q.GraphMode, q.GraphRetrievalEnabled, q.AdaptiveDiversity, q.AggregatePerSession, q.MMRDiversity, q.ContextMode, q.MinSimilarity, q.QueryDecomposition, q.ProjectID)
 }
 
-func (c *ResultCache) Get(q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, bool) {
+func (c *ResultCache) Get(q domain.SearchQuery, tenantID uuid.UUID, revision uuid.UUID) (*domain.SearchResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[cacheKey(q, tenantID)]
-	if !ok || time.Now().After(e.expires) {
+	if !ok || e.revision != revision || time.Now().After(e.expires) {
 		return nil, false
 	}
 	return e.resp, true
 }
 
-func (c *ResultCache) Set(q domain.SearchQuery, tenantID uuid.UUID, r *domain.SearchResponse) {
+func (c *ResultCache) Set(q domain.SearchQuery, tenantID uuid.UUID, r *domain.SearchResponse, revision uuid.UUID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -1631,7 +1726,7 @@ func (c *ResultCache) Set(q domain.SearchQuery, tenantID uuid.UUID, r *domain.Se
 			}
 		}
 	}
-	c.entries[cacheKey(q, tenantID)] = cachedResponse{resp: r, agent: q.AgentID, expires: now.Add(resultCacheTTL)}
+	c.entries[cacheKey(q, tenantID)] = cachedResponse{revision: revision, resp: r, agent: q.AgentID, expires: now.Add(resultCacheTTL)}
 }
 
 func (c *ResultCache) InvalidateAgent(agentID string) {
@@ -1654,17 +1749,17 @@ func graphCacheKey(agentID string, tenantID uuid.UUID, limit int) string {
 }
 
 // GetGraph returns a cached memory graph. The caller must not modify it.
-func (c *ResultCache) GetGraph(agentID string, tenantID uuid.UUID, limit int) (*GraphView, bool) {
+func (c *ResultCache) GetGraph(agentID string, tenantID uuid.UUID, limit int, revision uuid.UUID) (*GraphView, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	g, ok := c.graphs[graphCacheKey(agentID, tenantID, limit)]
-	if !ok || time.Now().After(g.expires) {
+	if !ok || g.revision != revision || time.Now().After(g.expires) {
 		return nil, false
 	}
 	return g.graph, true
 }
 
-func (c *ResultCache) SetGraph(agentID string, tenantID uuid.UUID, limit int, g *GraphView) {
+func (c *ResultCache) SetGraph(agentID string, tenantID uuid.UUID, limit int, g *GraphView, revision uuid.UUID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
@@ -1675,5 +1770,5 @@ func (c *ResultCache) SetGraph(agentID string, tenantID uuid.UUID, limit int, g 
 			}
 		}
 	}
-	c.graphs[graphCacheKey(agentID, tenantID, limit)] = cachedGraph{graph: g, agent: agentID, expires: now.Add(resultCacheTTL)}
+	c.graphs[graphCacheKey(agentID, tenantID, limit)] = cachedGraph{revision: revision, graph: g, agent: agentID, expires: now.Add(resultCacheTTL)}
 }

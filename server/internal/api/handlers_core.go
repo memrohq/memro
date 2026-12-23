@@ -73,7 +73,7 @@ func authorType(a Agent) string {
 
 // auditedMemory is what audit rows keep of a memory's state.
 func auditedMemory(m *domain.Memory) map[string]any {
-	return map[string]any{"content": m.Content, "memory_type": m.MemoryType, "visibility": m.Visibility}
+	return map[string]any{"content": m.Content, "memory_type": m.MemoryType, "visibility": m.Visibility, "document_date": m.DocumentDate, "event_date": m.EventDate, "valid_from": m.ValidFrom, "valid_until": m.ValidUntil, "fact_status": m.FactStatus}
 }
 
 // stamp records where a new memory came from, unless the caller set it.
@@ -269,14 +269,14 @@ func (s *Server) deleteAgentData(ctx context.Context, id string) error {
 // --- Memories -----------------------------------------------------------------------
 
 type createMemoryRequest struct {
-	AgentID    string          `json:"agent_id"`
-	Content    string          `json:"content"`
-	MemoryType *string         `json:"memory_type"`
-	Visibility *string         `json:"visibility"`
-	EventDate  *string         `json:"event_date"`
-	SessionID  *string         `json:"session_id"`
-	IsAtomic   *bool           `json:"is_atomic"`
-	Metadata   json.RawMessage `json:"metadata"`
+	AgentID    string  `json:"agent_id"`
+	Content    string  `json:"content"`
+	MemoryType *string `json:"memory_type"`
+	Visibility *string `json:"visibility"`
+	memoryDates
+	SessionID *string         `json:"session_id"`
+	IsAtomic  *bool           `json:"is_atomic"`
+	Metadata  json.RawMessage `json:"metadata"`
 	// ProjectID is the project the memory belongs to (ADR 0044); Scope
 	// "global" saves it for every project instead.
 	ProjectID *string `json:"project_id"`
@@ -366,14 +366,11 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		Confidence: 1, EntityTags: extract.Entities(req.Content), RelationshipTypes: []string{},
 		Metadata: req.Metadata,
 	}
-	if req.EventDate != nil {
-		if t, err := time.Parse(time.RFC3339, *req.EventDate); err == nil {
-			t = t.UTC()
-			m.EventDate = &t
-		}
-	} else {
-		m.EventDate = extract.EventDate(req.Content, now)
+	if err := req.memoryDates.apply(m, nil); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+
 	if req.SessionID != nil {
 		if sid, err := uuid.Parse(*req.SessionID); err == nil {
 			m.SessionID = &sid
@@ -483,16 +480,9 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			Metadata: req.Metadata,
 		}
 
-		if req.EventDate != nil {
-			if t, err := time.Parse(time.RFC3339, *req.EventDate); err == nil {
-				t = t.UTC()
-				m.EventDate = &t
-			} else {
-				httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: invalid event_date format (must be RFC3339): %v", i, err))
-				return
-			}
-		} else {
-			m.EventDate = extract.EventDate(req.Content, now)
+		if err := req.memoryDates.apply(m, nil); err != nil {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
+			return
 		}
 
 		if req.SessionID != nil {
@@ -576,10 +566,9 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// saveMemory enforces the soft cap, stores m, queues it for embedding and
-// fires side effects. It writes the error response and returns false on failure.
-func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) bool {
-	ctx := r.Context()
+// prepareMemory applies the same quota and provenance rules to creates
+// and corrections before either transaction starts.
+func (s *Server) prepareMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory) bool {
 	if !s.allowWrite(w, r, a, 1) {
 		return false
 	}
@@ -590,6 +579,16 @@ func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *
 		m.EntityTags = extract.Entities(m.Content)
 	}
 	stamp(r, a, m)
+	return true
+}
+
+// saveMemory enforces the soft cap, stores m, queues it for embedding and
+// fires side effects. It writes the error response and returns false on failure.
+func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) bool {
+	ctx := r.Context()
+	if !s.prepareMemory(w, r, a, m) {
+		return false
+	}
 	if err := s.store.InsertMemory(ctx, m); err != nil {
 		slog.Error("store memory", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to store memory")
@@ -833,6 +832,7 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		memoryDates
 		Content    string  `json:"content"`
 		Reason     string  `json:"reason"`
 		MemoryType *string `json:"memory_type"`
@@ -878,26 +878,25 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		// The new version replaces the old in place: same project (ADR 0044), team and topics.
 		ProjectID: old.ProjectID, TeamID: old.TeamID, Topics: old.Topics,
 	}
-	// Saved first: if archiving the old version then fails, nothing is lost.
-	if !s.saveMemory(w, r, a, m, "memory.create") {
+	if err := req.memoryDates.apply(m, old); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	row, _, err := s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, req.Reason)
+	if !s.prepareMemory(w, r, a, m) {
+		return
+	}
+	changed, err := s.store.ReplaceMemory(r.Context(), id, m, req.Reason)
 	if err != nil {
-		slog.Error("archive replaced memory", "err", err)
-		httpError(w, http.StatusInternalServerError, "Saved the new version but failed to archive the old one")
+		slog.Error("replace memory", "err", err)
+		httpError(w, http.StatusInternalServerError, "Failed to replace memory")
 		return
 	}
-	if row == nil {
-		// A concurrent update or delete got there first; drop our version so two don't stay live.
-		if _, _, err := s.store.DeleteMemory(r.Context(), m.ID, a.ID, a.TenantID); err != nil {
-			slog.Error("drop losing update", "err", err)
-		}
-		s.engine.Cache().InvalidateAgent(a.ID)
+	if !changed {
 		httpError(w, http.StatusConflict, "Memory was changed by another request; fetch it again")
 		return
 	}
-	s.engine.Cache().InvalidateAgent(a.ID)
+	// Never publish an embedding, hook or usage event for a losing write.
+	s.afterMemoryCreated(r, a, m, "memory.create")
 	newID := m.ID.String()
 	after := auditedMemory(m)
 	after["replaced_by"] = newID

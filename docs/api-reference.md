@@ -59,6 +59,10 @@ passes 80% of it.
 | `content` | string, required | Up to 10,000 characters |
 | `memory_type` | string | `episodic` · `semantic` · `procedural` · `profile` · `auto`. Omitted or `auto`: the server classifies it |
 | `visibility` | string | `private` (default) · `shared` · `public` |
+| `document_date` | RFC 3339 | Source date, also used to interpret relative dates on creation |
+| `valid_from` | RFC 3339 | Inclusive start of the fact's effective interval |
+| `valid_until` | RFC 3339 | Exclusive end. Must be later than the start when both are set |
+| `fact_status` | string | `confirmed`, `planned` or `cancelled`. Plans and cancellations are excluded from effective-time searches |
 | `event_date` | RFC 3339 | When it happened. Omitted: detected from the text if possible |
 | `session_id` | UUID | Groups memories from one conversation |
 | `is_atomic` | bool | A single fact rather than a raw chunk |
@@ -104,6 +108,11 @@ old one's type, visibility, session and event date, archives the old one,
 and records the change and reason in both histories. Returns
 `{"memory": {…}, "replaced": "<old id>"}`; `404` if the agent has no such
 live memory.
+
+The archive and replacement commit together. A concurrent correction to
+the same old ID can succeed only once. Omitted dates and fact status carry
+over from the old record. Send `null` to clear `event_date`, `valid_from`
+or `valid_until`. Use `confirmed` when a plan becomes a fact.
 
 ### 🔒 `POST /memory/restore/{id}`
 
@@ -154,6 +163,10 @@ Body `{"chunk": "…"}` → `{"atomic_memories": ["…"], "chunk_preview": "…"
 | `mode` | `hybrid` | `hybrid` · `semantic` · `keyword` ([how they differ](concepts.md#search)) |
 | `limit` | 10 | Max 50 |
 | `memory_type` | | Filter |
+| `valid_at` | | `now`, an RFC 3339 instant or `all`. Without this parameter, explicit current-state queries can imply `now` |
+| `fact_status` | | Match a stored status. Only `confirmed` is compatible with an effective instant |
+| `index_status` | false | Set to `true` to check for missing embeddings for the current model |
+| `index_wait_ms` | 0 | With `index_status=true`, allow up to 500 ms for background indexing |
 | `max_per_session` | 2 | At most this many results per source session; `0` disables the cap. |
 | `context_mode` | | Set to `session` to return matched turns with adjacent turns and dates, grouped by session. |
 | `min_similarity` | server setting | Optional cosine-similarity floor in the range 0..1; lower-scoring hits are omitted. |
@@ -169,6 +182,17 @@ how many, and how close together), so a natural-language question finds them.
                  "similarity": 0.63, "memory_type": "profile", "created_at": "2026-10-19T08:00:00Z", "asset_url": null } ],
   "mode": "hybrid", "latency_ms": 42, "total": 1 }
 ```
+
+The response includes `supports_validity: true`. Use `valid_at` to search for
+facts effective at an instant. Without an explicit start, the event date,
+document date or creation time supplies the start, in that order.
+Use `valid_at=all` to include inactive records, which can carry
+`inactive_reason` (`planned`, `cancelled`, `expired` or `upcoming`).
+The memory listing's `as_of` instead reconstructs what had been recorded.
+
+With index checks enabled, `index_pending: true` means embeddings were
+still missing at the last check. Search returns the available results.
+The field is omitted when false or when no check was requested.
 
 `score` orders the results: in `hybrid` mode it comes from the ranks in the
 semantic and keyword lists, so the top results score high even when nothing

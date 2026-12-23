@@ -87,8 +87,8 @@ func TestGraphCache(t *testing.T) {
 	c := NewResultCache()
 	t1, t2 := uuid.New(), uuid.New()
 	g := &GraphView{}
-	c.SetGraph("a", t1, 300, g)
-	if got, ok := c.GetGraph("a", t1, 300); !ok || got != g {
+	c.SetGraph("a", t1, 300, g, uuid.Nil)
+	if got, ok := c.GetGraph("a", t1, 300, uuid.Nil); !ok || got != g {
 		t.Fatal("cached graph not returned")
 	}
 	for _, k := range []struct {
@@ -96,20 +96,20 @@ func TestGraphCache(t *testing.T) {
 		tenant uuid.UUID
 		limit  int
 	}{{"b", t1, 300}, {"a", t2, 300}, {"a", t1, 100}} {
-		if _, ok := c.GetGraph(k.agent, k.tenant, k.limit); ok {
+		if _, ok := c.GetGraph(k.agent, k.tenant, k.limit, uuid.Nil); ok {
 			t.Errorf("graph leaked to %+v", k)
 		}
 	}
-	c.SetGraph("b", t1, 300, &GraphView{})
+	c.SetGraph("b", t1, 300, &GraphView{}, uuid.Nil)
 	c.InvalidateAgent("a")
-	if _, ok := c.GetGraph("a", t1, 300); ok {
+	if _, ok := c.GetGraph("a", t1, 300, uuid.Nil); ok {
 		t.Error("InvalidateAgent left the agent's graph")
 	}
-	if _, ok := c.GetGraph("b", t1, 300); !ok {
+	if _, ok := c.GetGraph("b", t1, 300, uuid.Nil); !ok {
 		t.Error("InvalidateAgent dropped another agent's graph")
 	}
 	for i := range graphCacheMax + 10 {
-		c.SetGraph(fmt.Sprint("x", i), t1, 300, &GraphView{})
+		c.SetGraph(fmt.Sprint("x", i), t1, 300, &GraphView{}, uuid.Nil)
 	}
 	if n := len(c.graphs); n > graphCacheMax {
 		t.Errorf("graph cache holds %d, max %d", n, graphCacheMax)
