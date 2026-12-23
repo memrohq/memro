@@ -72,7 +72,7 @@ export function MemoryDrawer({ memory, onClose, onDelete, onCopy }) {
   const src = sourceOf(m);
   const meta = m.metadata && Object.keys(m.metadata).length ? m.metadata : null;
   const Row = ({ label, children }) => (
-    <div className="grid grid-cols-[120px_1fr] gap-3 py-2.5 border-b border-line last:border-0 text-[13px]">
+    <div className="grid grid-cols-[5rem_minmax(0,1fr)] sm:grid-cols-[120px_minmax(0,1fr)] gap-3 py-2.5 border-b border-line last:border-0 text-[13px]">
       <span className="text-muted">{label}</span>
       <span className="min-w-0 break-words">{children}</span>
     </div>
@@ -97,16 +97,16 @@ export function MemoryDrawer({ memory, onClose, onDelete, onCopy }) {
         )
       }
     >
-      <div className="flex flex-wrap items-center gap-2 mb-4">
+      <div className="flex flex-wrap items-center gap-2 mb-4 min-w-0">
         <TypePill type={m.memory_type} />
-        {src.label && <span className="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><Icon name={src.icon} className="!text-[15px]" />{src.label}</span>}
+        {src.label && <span className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted break-words"><Icon name={src.icon} className="!text-[15px] shrink-0" />{src.label}</span>}
       </div>
       {m.asset_url && (
         <a href={m.asset_url} target="_blank" rel="noopener" className="block mb-4 rounded-xl overflow-hidden border border-line bg-panel">
           <img src={m.asset_url} alt="" className="w-full max-h-64 object-contain" />
         </a>
       )}
-      <RichText text={cleanContent(m.content)} />
+      <div className="break-words"><RichText text={cleanContent(m.content)} /></div>
 
       {m.entity_tags?.length > 0 && (
         <div className="mt-5 flex flex-wrap gap-1.5">
@@ -119,8 +119,8 @@ export function MemoryDrawer({ memory, onClose, onDelete, onCopy }) {
       <div className="mt-6">
         <p className="label mb-1">Details</p>
         <Row label="ID">
-          <button className="font-mono text-[12px] hover:text-accent inline-flex items-center gap-1" onClick={() => onCopy(m.id, "Memory ID")}>
-            {m.id} <Icon name="content_copy" className="!text-[13px]" />
+          <button className="font-mono text-[12px] hover:text-accent inline-flex items-start gap-1 text-left break-all" onClick={() => onCopy(m.id, "Memory ID")}>
+            <span>{m.id}</span><Icon name="content_copy" className="!text-[13px] shrink-0" />
           </button>
         </Row>
         <Row label="Created">{formatDate(m.created_at)}</Row>
@@ -128,13 +128,13 @@ export function MemoryDrawer({ memory, onClose, onDelete, onCopy }) {
         <Row label="Visibility"><span className="capitalize">{m.visibility || "private"}</span></Row>
         {m.confidence != null && <Row label="Confidence"><span className="tabular">{Math.round(m.confidence * 100)}%</span></Row>}
         {m.access_count > 0 && <Row label="Recalled"><span className="tabular">{m.access_count} times</span></Row>}
-        {m.session_id && <Row label="Session"><span className="font-mono text-[12px]">{m.session_id}</span></Row>}
+        {m.session_id && <Row label="Session"><span className="font-mono text-[12px] break-all">{m.session_id}</span></Row>}
       </div>
 
       {meta && (
         <div className="mt-6">
           <p className="label mb-2">Metadata</p>
-          <pre className="text-[12px] font-mono bg-panel border border-line rounded-xl p-3.5 overflow-x-auto scroll-thin">{JSON.stringify(meta, null, 2)}</pre>
+          <pre className="text-[12px] font-mono bg-panel border border-line rounded-xl p-3.5 whitespace-pre-wrap break-words">{JSON.stringify(meta, null, 2)}</pre>
         </div>
       )}
     </Drawer>
