@@ -1275,12 +1275,34 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspaceFor }).catch(() => {});
   }
   const warnings = ruleWarnings(input, tool, session);
-  if (command && GIT_WIPES.test(command)) {
-    const why = await othersHere(cfg, input.cwd, session);
+  if (command) for (const invocation of gitCommandSegments(command, input.cwd)) {
+    const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
+    const words = originalWords.slice(gitIndex);
+    const normalizedCommand = words.join(" ");
+    if (!GIT_WIPES.test(normalizedCommand)) continue;
+    const c = words.indexOf("-C");
+    const gitCwd = c >= 0 && words[c + 1] ? path.resolve(segmentCwd, words[c + 1].replace(/^["']|["']$/g, "")) : segmentCwd;
+    const dirty = Boolean(git(gitCwd, "status", "--porcelain").trim());
+    if (!dirty) continue;
+    const operation = words[c >= 0 ? c + 2 : 1] || "";
+    const sameCheckout = await othersHere(cfg, gitCwd, session);
+    let why = sameCheckout;
+    if (operation === "restore") {
+      const top = git(gitCwd, "rev-parse", "--show-toplevel");
+      const paths = words.slice(c >= 0 ? c + 3 : 2).filter((w) => !w.startsWith("-")).map((w) => w.replace(/^["']|["']$/g, ""));
+      const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
+      const here = checkoutOf(gitCwd);
+      const held = claims.filter((claim) => claim.session_id && claim.session_id !== session && normalizedCheckout(whereOf(claim.reason)) === normalizedCheckout(here) &&
+        !claim.resource.startsWith("agents/") && paths.some((file) => {
+          const resource = locate(path.resolve(gitCwd, file), gitCwd).resource;
+          return claim.resource === resource || claim.resource.endsWith(`/${path.relative(top, path.resolve(gitCwd, file)).replace(/\\/g, "/")}`);
+        }));
+      why = held.map((claim) => `${claim.session_id} (editing ${claim.resource})`);
+    }
     if (why.length) {
-      log({ tool, session, outcome: "git-deny", command: command.slice(0, 200) });
+      log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200) });
       return deny(
-        `Memro: \`${command.match(GIT_WIPES)[0]}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. ` +
+        `Memro: \`${gitCommand}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. ` +
         "Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.",
       );
     }
@@ -1329,7 +1351,61 @@ export const MEMRO_MEMORY = /^mcp__memro__(remember|remember_with_context|recall
 
 // Git commands that throw away uncommitted work in the working tree, which in a
 // shared checkout is every agent's work, not only the caller's.
-const GIT_WIPES = /\bgit\s+(?:-C\s+\S+\s+)?(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:\s|$)|\.(?=\s|$|[;&|])|[^-\s;&|]\S*(?=\s*(?:$|[;&|]))))/;
+const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:\s|$)|\.(?=\s|$)|[^-\s]\S*(?=\s*$)))/;
+
+// Split only at shell operators outside quotes, then keep git only when it is
+// the command at the start of a segment. This avoids treating arguments to
+// herdr, sed, etc. as commands that will execute.
+function shellSegments(command = "") {
+  command = command.replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
+  const parts = []; let start = 0, quote = "", escape = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escape) { escape = false; continue; }
+    if (ch === "\\" && quote !== "'") { escape = true; continue; }
+    if (quote) { if (ch === quote) quote = ""; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") {
+      parts.push(command.slice(start, i)); i++; start = i + 1;
+    } else if (ch === ";" || ch === "|" || ch === "\n") { parts.push(command.slice(start, i)); start = i + 1; }
+  }
+  parts.push(command.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function gitCommandSegments(command = "", cwd = process.cwd()) {
+  let dir = cwd || process.cwd();
+  const found = [];
+  for (const part of shellSegments(command)) {
+    const words = part.replace(/^\(+\s*/, "").match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
+    const executable = words.map((word) => word.replace(/^(\()*/, "").replace(/[()]+$/, ""));
+    let i = 0;
+    while (i < executable.length) {
+      const word = executable[i];
+      if (/^[A-Za-z_][\w]*=/.test(word)) { i++; continue; }
+      if (word === "env") { i++; continue; }
+      if (word === "sudo") {
+        i++;
+        while (i < executable.length && executable[i].startsWith("-")) {
+          const flag = executable[i++];
+          if (["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group", "--host", "--prompt", "--chdir"].includes(flag)) i++;
+        }
+        continue;
+      }
+      if (word === "command") { i++; continue; }
+      break;
+    }
+    const executableName = executable[i];
+    if (executableName === "cd" || executableName === "pushd") {
+      const target = words[i + 1]?.replace(/^["']|["']$/g, "");
+      if (target && target !== "-" && !/[$`*?]/.test(target)) dir = path.resolve(dir, target);
+      continue;
+    }
+    const gitIndex = executableName === "git" ? i : -1;
+    if (gitIndex >= 0) found.push({ command: part, cwd: dir, words, gitIndex });
+  }
+  return found;
+}
 
 /** Files a shell command writes or deletes: redirects, tee, sed -i, rm, touch,
  * and what cp, mv and ln write to.
@@ -1671,7 +1747,7 @@ export async function shellWritesAfter(input, cfg, session, tool) {
 async function othersHere(cfg, cwd, session) {
   const here = checkoutOf(cwd);
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const others = claims.filter((c) => c.session_id !== session && whereOf(c.reason) === here);
+  const others = claims.filter((c) => c.session_id !== session && normalizedCheckout(whereOf(c.reason)) === normalizedCheckout(here));
   const who = new Map();
   for (const c of others) {
     const s = who.get(c.session_id) || who.set(c.session_id, []).get(c.session_id);
