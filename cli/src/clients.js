@@ -432,7 +432,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
   "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
-  "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js",
+  "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js",
 ]);
 
 // Name the owner inside the directory so two stale-lock cleaners cannot
