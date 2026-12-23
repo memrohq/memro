@@ -22,6 +22,41 @@ checkout. Git supplies the paths relative to the repository root, so an
 agent in a subdirectory and a peer on another machine use the same names.
 The board receives file paths and line ranges only.
 
+## Shared Git operations
+
+The Git guard adds advice to a shell hook. It keeps any approval request or
+denial from the existing worktree and uncommitted-change checks (ADR 0047).
+The guard never runs the proposed operation.
+
+- Stash positions move between linked worktrees. Before dropping, popping or
+  clearing entries, check `git stash list --format='%gd %H %gs'`. Use
+  `git stash apply <verified-hash>` to keep the entry. The hook records
+  ownership locally by commit ID and a fingerprint of the reflog message.
+  A push needs a matching new entry. Unobserved or ambiguous entries can
+  have an unknown owner.
+- A force push to another session's branch warns unless a lease is requested.
+  Review the remote tip and use `git push --force-with-lease` with an expected
+  commit. The guard considers live board holds and recent successful pushes.
+  It remembers push destinations for a day in the shared clone. With intent
+  sharing enabled, confirmed post-tool pushes can also publish a two-hour
+  intent keyed by the repository and a fingerprint of the destination.
+  Pre-tool-only clients rely on a changed local tracking reflog on a later push.
+- Before a hard reset, whole-tree checkout or restore, or forced clean, check
+  who else uses the checkout. Before removing or pruning a worktree or deleting
+  a branch, inspect `git worktree list --porcelain` and `git branch --merged`
+  and coordinate with the named peer.
+
+Claude Code and Codex receive hook context. Cursor and Gemini CLI receive
+native messages. OpenCode requests a warning toast when available and repeats
+the latest warning at the next prompt. Antigravity has a status-only pre-tool
+adapter, so it receives the latest warning at the next prompt. Queued warnings
+expire after ten minutes. VS Code Copilot and Windsurf have no shell pre-tool
+event in the current integration.
+
+Advice is best effort. Offline machines can miss a peer. Shell aliases,
+dynamic refspecs, concurrent pushes and unavailable reflogs can leave ownership
+uncertain. The fixture suite is `cli/test/git-guard.test.js`.
+
 ## Workspace delivery
 
 `memro agents` prefers the newest live status for a session. If a file
