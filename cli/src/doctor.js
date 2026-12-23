@@ -275,5 +275,21 @@ export async function probeBoard({ api, key, local = {}, fetchImpl = fetch,
   }
   const message = confirmed ? "Status from " + machine + " reached the account board " + route + "."
     : "Could not " + phase + " this machine's status probe " + route + ". Check connectivity and account settings.";
-  return { ok: !!confirmed && !cleanupFailed, message: message + (cleanupFailed ? " Cleanup unconfirmed. The short lease will expire." : "") };
+  let syncNote = "";
+  if (!confirmed && throughLocal) {
+    try {
+      const status = await fetchImpl("http://127.0.0.1:" + local.port + "/coordination/status", {
+        headers: { Authorization: "Bearer " + local.token },
+        signal: AbortSignal.timeout(500),
+      });
+      if (status.ok) {
+        const localStatus = await status.json();
+        const sync = localStatus.last_sync;
+        if (sync?.status != null) {
+          syncNote = ` Last local sync: HTTP ${sync.status}${sync.reason ? " · " + sync.reason : ""}.`;
+        }
+      }
+    } catch { /* Board diagnostics still stand without the local sync detail. */ }
+  }
+  return { ok: !!confirmed && !cleanupFailed, message: message + syncNote + (cleanupFailed ? " Cleanup unconfirmed. The short lease will expire." : "") };
 }
