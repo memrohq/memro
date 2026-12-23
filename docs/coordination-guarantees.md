@@ -14,6 +14,13 @@ without it.
 | Agent lifecycle | A crashed daemon doesn't silently duplicate work (ADR 0046) | Not yet | Phase 2 |
 | Recovery | An interrupted task has an observable, recoverable state (ADR 0046) | Not yet | Phase 2 |
 
+## File paths on the board
+
+Hooks started in a subdirectory report untracked files from the entire
+checkout. Git supplies the paths relative to the repository root, so an
+agent in a subdirectory and a peer on another machine use the same names.
+The board receives file paths and line ranges only.
+
 ## Workspace delivery
 
 Claude Code and Codex share a session inbox. A message waits up to two hours

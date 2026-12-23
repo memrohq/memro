@@ -29,6 +29,35 @@ test("setConflicts merges capped, content-free conflict details into local statu
   }
 });
 
+test("a nested hook reports untracked files across the checkout with repo-relative paths", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro nested "));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_HOOKS_DIR;
+    else process.env.MEMRO_HOOKS_DIR = previous;
+  });
+  const root = path.join(home, "checkout");
+  const dir = path.join(root, "Client Code");
+  fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: root, stdio: "ignore", windowsHide: true });
+  git("init", "-b", "main");
+  git("remote", "add", "origin", "https://example.test/org/repo.git");
+  git("commit", "--allow-empty", "-m", "base");
+  fs.writeFileSync(path.join(root, "common.txt"), "root");
+  fs.writeFileSync(path.join(dir, "common.txt"), "one\r\ntwo");
+  fs.writeFileSync(path.join(dir, "caf\u00e9.txt"), "new");
+  const expected = [
+    { path: "repo/Client Code/caf\u00e9.txt", lines: ["1-1"] },
+    { path: "repo/Client Code/common.txt", lines: ["1-2"] },
+    { path: "repo/common.txt", lines: ["1-1"] },
+  ];
+  const cwd = process.platform === "win32" ? dir.replace(/^[A-Z]:/, (s) => s.toLowerCase()) : dir;
+  assert.deepEqual(changedRanges(cwd), expected);
+  assert.deepEqual(await changedRangesAsync(cwd), expected);
+});
+
 test("changedRanges reports changed paths and line spans without diff contents", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-ranges-"));
   const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });

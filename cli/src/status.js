@@ -110,7 +110,7 @@ export function changedRanges(cwd) {
 
   // Untracked files have no diff yet. Record only their names and line spans.
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
-  for (const rel of git("ls-files", "--others", "--exclude-standard").split(/\r?\n/).filter(Boolean)) {
+  for (const rel of git("-C", top, "ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean)) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
@@ -165,7 +165,7 @@ async function computeChangedRangesAsync(root) {
   if (!mergeBase) return [];
   const [diff, untracked] = await Promise.all([
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
-    git("ls-files", "--others", "--exclude-standard"),
+    git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
   ]);
   const remote = remoteRaw.trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
@@ -189,7 +189,7 @@ async function computeChangedRangesAsync(root) {
   }
   if (current && current.lines.length) out.push(current);
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
-  for (const rel of untracked.split(/\r?\n/).filter(Boolean)) {
+  for (const rel of untracked.split("\0").filter(Boolean)) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
