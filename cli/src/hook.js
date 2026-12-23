@@ -38,6 +38,7 @@ import { changedRangesAsync, readState, setConflicts, shouldRefreshStatus, state
 import { detectWorkspace, sessionMatches, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
+import { observePR, prIntent, prNotices } from "./pr-events.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -545,6 +546,13 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed } : {}),
   };
+  if (previous.last_pr) {
+    status.results.last_pr = previous.last_pr;
+    if (previous.last_pr.id !== previous.status?.results?.last_pr?.id) {
+      status.now = ("PR " + previous.last_pr.action + " " + previous.last_pr.url).slice(0, 140);
+      status.now_at = new Date(now).toISOString();
+    }
+  }
   const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool, machine: os.hostname() };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
@@ -1208,6 +1216,32 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
 
   const event = input.hook_event_name;
 
+  // Only a verified mutation can create a broadcast. The local coordinator
+  // carries the structured status. Broadcast intents use the existing cloud inbox.
+  if (event === "PostToolUse" || ["cursor", "gemini-cli", "opencode", "antigravity"].includes(tool)) {
+    let sharing = true;
+    try { sharing = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).share_intents !== false; }
+    catch (err) { sharing = err.code === "ENOENT"; }
+    if (sharing) {
+      try {
+        const change = observePR(input, tool, session, execFileSync);
+        if (change && firstSighting(session, "pr/" + change.id)) {
+          const current = readState(session);
+          const prs = [...new Set([...(current.prs || []), change.url])].slice(-20);
+          // Invalidate the published snapshot so even a repeated command
+          // awaits a fresh lease with this result on the normal status path.
+          writeState(session, { ...current, prs, last_pr: change, status: null });
+          reports.push(call(cfg, "/coordination/intent", prIntent(change, session), session).catch(() => {
+            try {
+              appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"),
+                JSON.stringify({ t: new Date().toISOString(), tool, session, outcome: "pr-notice-unavailable" }) + "\n");
+            } catch { /* local diagnostics are best effort */ }
+          }));
+        }
+      } catch { /* PR detection must never interfere with a tool */ }
+    }
+  }
+
   if (event === "SessionEnd") {
     // T3 Code ends the process after each turn and resumes the same session on the
     // next, so there the session isn't over: free its files, keep its idle status
@@ -1264,7 +1298,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       const active = await call(cfg, "/coordination/active", undefined, session);
       await reapClosedTerminals(cfg, active?.claims || []);
       const inbox = unread(active?.intents || [], session);
-      return inbox.length ? { inbox: formatMessages(inbox, session) } : null;
+      const text = [inbox.length && formatMessages(inbox, session), prNotices(active?.intents || [], session, firstSighting)].filter(Boolean).join("\n");
+      return text ? { inbox: text } : null;
     }
     // A stop that a message already restarted doesn't check again.
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
@@ -1295,13 +1330,15 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // Count rule reminders without sending the rule text or prompt to the
     // server. This powers the weekly value digest.
     if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
+    const prNote = event === "UserPromptSubmit" && tool !== "cursor" ? prNotices(messages, session, firstSighting) : "";
     const notes = [
+      prNote,
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
       event === "UserPromptSubmit" && behind(input.cwd, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
-    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && inbox.length && { inbox: formatMessages(inbox, session) }),
+    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inbox.length && formatMessages(inbox, session), prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
     const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
       .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
