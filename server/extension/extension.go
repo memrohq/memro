@@ -108,7 +108,7 @@ type PerAgentCap struct{ Max int }
 
 func (c PerAgentCap) AllowMemoryWrite(_ context.Context, _ uuid.UUID, _ string, current, adding int) error {
 	if c.Max > 0 && current+adding > c.Max {
-		return &QuotaError{Message: fmt.Sprintf("Memory soft cap reached (%d/agent). Please prune old memories to continue in Developer Preview.", c.Max)}
+		return &QuotaError{Message: fmt.Sprintf("Memory soft cap reached (%d/agent). Remove an old memory or ask the account owner to raise the limit.", c.Max)}
 	}
 	return nil
 }
