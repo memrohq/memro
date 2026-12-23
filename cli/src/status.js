@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "./child.js";
 import { createHash } from "node:crypto";
 import { memroHome } from "./home.js";
 
@@ -28,6 +28,19 @@ function redact(value = "") {
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted]")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{12,}/gi, "$1[redacted]")
     .replace(/\b(api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]");
+}
+
+// Commands can arrive in bursts. Publish the first concrete step, then
+// sample ordinary activity. Lifecycle changes and new results bypass the timer.
+const ACTIVITY_INTERVAL_MS = 10_000;
+export function shouldRefreshStatus(last, { now, task, prs = [], test }, time = Date.now()) {
+  const elapsed = time - Number(last.at || 0);
+  if (!last.status || last.state !== "working" || elapsed < 0 || elapsed >= ACTIVITY_INTERVAL_MS) return true;
+  if (task && task !== last.task) return true;
+  if (prs.some((url) => !last.prs?.includes(url))) return true;
+  if (test?.command && (test.command !== last.test?.command || test.ok !== last.test?.ok)) return true;
+  if (!now || now === last.now || !/^(Running|Editing) /.test(now)) return false;
+  return !last.now || last.now === "Running " + last.test?.command;
 }
 
 /** Merge a detected conflict pair into the next status lease update. */
@@ -59,8 +72,13 @@ export function primaryBranch(worktrees) {
 
 function targets(branch, configured, worktrees, originHead, upstream) {
   const primary = primaryBranch(worktrees);
-  return [...new Set([configured.trim(), primary !== branch && primary, originHead.trim(),
-    "origin/main", "main", upstream.trim()].filter(Boolean))];
+  // A worktree created from origin's default branch can have an unrelated,
+  // older feature branch in the primary checkout. Trust that tracked base,
+  // but never prefer a feature branch's own published tip.
+  const defaultRef = originHead.trim() || "origin/main";
+  const tracksDefault = upstream.trim() === defaultRef && defaultRef !== "origin/" + branch;
+  return [...new Set([configured.trim(), tracksDefault && defaultRef, primary !== branch && primary,
+    defaultRef, "origin/main", "main", upstream.trim()].filter(Boolean))];
 }
 
 /** Return only repo-relative paths and changed line ranges, never diff content. */
@@ -110,7 +128,7 @@ export function changedRanges(cwd) {
 
   // Untracked files have no diff yet. Record only their names and line spans.
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
-  for (const rel of git("ls-files", "--others", "--exclude-standard").split(/\r?\n/).filter(Boolean)) {
+  for (const rel of git("-C", top, "ls-files", "-z", "--others", "--exclude-standard").split("\0").filter(Boolean)) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
@@ -165,7 +183,7 @@ async function computeChangedRangesAsync(root) {
   if (!mergeBase) return [];
   const [diff, untracked] = await Promise.all([
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
-    git("ls-files", "--others", "--exclude-standard"),
+    git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
   ]);
   const remote = remoteRaw.trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
@@ -189,7 +207,7 @@ async function computeChangedRangesAsync(root) {
   }
   if (current && current.lines.length) out.push(current);
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
-  for (const rel of untracked.split(/\r?\n/).filter(Boolean)) {
+  for (const rel of untracked.split("\0").filter(Boolean)) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;

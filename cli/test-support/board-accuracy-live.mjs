@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 
 const API = process.env.MEMRO_API_URL || "https://api.memro.co";
 const CREDENTIALS = path.join(os.homedir(), ".memro", "credentials.json");

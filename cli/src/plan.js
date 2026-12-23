@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "./child.js";
 import { memroHome } from "./home.js";
 import fs from "node:fs";
 import os from "node:os";
