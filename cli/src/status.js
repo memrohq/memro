@@ -59,8 +59,13 @@ export function primaryBranch(worktrees) {
 
 function targets(branch, configured, worktrees, originHead, upstream) {
   const primary = primaryBranch(worktrees);
-  return [...new Set([configured.trim(), primary !== branch && primary, originHead.trim(),
-    "origin/main", "main", upstream.trim()].filter(Boolean))];
+  // A worktree created from origin's default branch can have an unrelated,
+  // older feature branch in the primary checkout. Trust that tracked base,
+  // but never prefer a feature branch's own published tip.
+  const defaultRef = originHead.trim() || "origin/main";
+  const tracksDefault = upstream.trim() === defaultRef && defaultRef !== "origin/" + branch;
+  return [...new Set([configured.trim(), tracksDefault && defaultRef, primary !== branch && primary,
+    defaultRef, "origin/main", "main", upstream.trim()].filter(Boolean))];
 }
 
 /** Return only repo-relative paths and changed line ranges, never diff content. */
