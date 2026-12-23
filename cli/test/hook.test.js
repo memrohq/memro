@@ -19,7 +19,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -64,6 +64,18 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
   assert.equal(resourceFor(outside), P(outside));
+});
+
+test("async repository names match the sync helper with and without a remote", async () => {
+  const remoteRepo = path.join(TEST_DIR, "async-remote-repo");
+  fs.mkdirSync(remoteRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: remoteRepo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: remoteRepo });
+  assert.equal(await repoOfAsync(remoteRepo), repoOf(remoteRepo));
+
+  const plain = path.join(TEST_DIR, "plain-folder", "nested");
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(await repoOfAsync(plain), repoOf(plain));
 });
 
 test("locate preserves Git's prefix through Windows 8.3 paths and POSIX symlinks", (t) => {
@@ -363,7 +375,7 @@ test("share_intents off publishes only lifecycle fields and a state-only legacy 
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
   const claim = calls.find((c) => c.route === "/coordination/claim").body;
-  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(claim.status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(claim.intent, "working");
   assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
 });
@@ -506,24 +518,23 @@ test("herdr status uses the pane matching this agent_session id", () => {
   assert.equal(herdrPaneForSession("codex:ambiguid", env, ambiguous), "");
 });
 
-test("Codex without HERDR env resolves its pane by foreground cwd and process ancestry", () => {
+test("Codex without HERDR env uses the native session before any process lookup", () => {
   const calls = [];
   const session = "codex:abcdef99";
   const run = (bin, args, options) => {
     calls.push({ bin, args, options });
-    if (bin === "ps") return args[1] === "501" ? "501 502 node\n" : "502 1 Codex\n";
     return JSON.stringify({ result: { agents: [
       { agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR, agent_session: { value: "abcdef99-9999" } },
       { agent: "codex", pane_id: "w1:p3", foreground_cwd: "/other/project" },
       { agent: "claude", pane_id: "w1:p4", foreground_cwd: TEST_DIR },
     ] } });
   };
-  const first = herdrPaneForCodex(session, TEST_DIR, { env: {}, run, pid: 501, now: 1000 });
-  assert.deepEqual(first.workspace, { kind: "herdr", id: "w1:p2", verified: true, source: "codex_ancestry" });
-  assert.deepEqual(calls.map((call) => call.bin), ["ps", "ps", "herdr"]);
-  assert.deepEqual(calls[2].args, ["agent", "list"]);
+  const first = herdrPaneForCodex(session, TEST_DIR, { env: {}, run, parent: 501, now: 1000 });
+  assert.deepEqual(first.workspace, { kind: "herdr", id: "w1:p2", verified: true });
+  assert.deepEqual(calls.map((call) => call.bin), ["herdr"]);
+  assert.deepEqual(calls[0].args, ["agent", "list"]);
   assert.ok(calls.reduce((total, call) => total + call.options.timeout, 0) <= 180);
-  const cached = herdrPaneForCodex(session, TEST_DIR, { env: {}, run: () => assert.fail("cache should avoid subprocesses"), pid: 501, now: 1500, cached: first.cache });
+  const cached = herdrPaneForCodex(session, TEST_DIR, { env: {}, run: () => assert.fail("cache should avoid subprocesses"), parent: 501, now: 1500, cached: first.cache });
   assert.equal(cached.workspace.id, "w1:p2");
 });
 
@@ -533,13 +544,13 @@ test("Codex Herdr fallback fails open on missing ancestry, ambiguity, or Herdr e
     { agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR },
     { agent: "codex", pane_id: "w1:p3", foreground_cwd: TEST_DIR },
   ] } });
-  const ancestry = "501 502 node\n502 1 Codex\n";
+  const ancestry = "502";
   const resolve = (json = list, ps = ancestry) => herdrPaneForCodex(session, TEST_DIR, {
-    env: {}, pid: 501, now: 1000,
-    run: (bin, args) => { if (bin === "ps") return args[1] === "501" ? ps.split("\n")[0] : ps.split("\n")[1] || ""; if (json instanceof Error) throw json; return json; },
+    env: {}, parent: 501, now: 1000,
+    run: (bin, args) => { if (bin === "ps") return ps; if (json instanceof Error) throw json; return json; },
   }).workspace;
   assert.deepEqual(resolve(), { kind: "unknown", id: null, verified: false }, "ambiguous same-folder panes are not trusted");
-  assert.deepEqual(resolve(JSON.stringify({ result: { agents: [{ agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR }] } }), "501 1 node\n"),
+  assert.deepEqual(resolve(JSON.stringify({ result: { agents: [{ agent: "codex", pane_id: "w1:p2", terminal_id: "term", foreground_pid: 502, foreground_cwd: TEST_DIR }] } }), "1"),
     { kind: "unknown", id: null, verified: false }, "the hook must descend from Codex");
   assert.deepEqual(resolve(new Error("herdr unavailable")), { kind: "unknown", id: null, verified: false });
 });
