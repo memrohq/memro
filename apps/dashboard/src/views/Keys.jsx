@@ -64,7 +64,7 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
 
   return (
     <div className="space-y-6 max-w-3xl">
-      <PageHeader title="API keys" description="Keys let your tools, SDKs and MCP clients use this account's memory. npx memro-cli connect creates one for you.">
+      <PageHeader title="API keys" description="Connect your tools and agents to your Memro account. Run npx memro-cli connect to create a key automatically.">
         <button className="btn-primary" onClick={() => setCreateOpen(true)}><Icon name="add" className="!text-[18px]" /> New key</button>
       </PageHeader>
 
@@ -72,8 +72,8 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
         <div className="card p-5 border-ok/40">
           <p className="text-[14px] font-medium">Copy your new key now</p>
           <p className="text-[13px] text-muted mt-1">You won't be able to see it again. Store it like a password.</p>
-          <div className="flex items-center gap-2 mt-3">
-            <code className="font-mono text-[12px] bg-panel border border-line rounded-md px-2 py-1.5 truncate flex-1">{created.key}</code>
+          <div className="flex items-center gap-2 mt-3 min-w-0">
+            <code className="font-mono text-[12px] bg-panel border border-line rounded-md px-2 py-1.5 break-all min-w-0 flex-1">{created.key}</code>
             <button className="btn-secondary h-8 px-2.5" onClick={() => onCopy(created.key, "API key")} aria-label="Copy key">
               <Icon name="content_copy" className="!text-[16px]" />
             </button>
@@ -90,15 +90,15 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
         ) : (
           <ul>
             {keys.map((k) => (
-              <li key={k.id} className="flex items-center gap-4 px-5 py-3.5 border-b border-line last:border-0">
+              <li key={k.id} className="flex items-start gap-3 sm:gap-4 px-4 sm:px-5 py-4 border-b border-line last:border-0">
                 <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-medium truncate">
+                  <p className="text-[13px] font-medium break-words">
                     {k.name}
-                    {k.team_id && <span className="ml-2 text-[11px] font-normal text-muted border border-line rounded px-1.5 py-0.5">{teamName(k.team_id)} team</span>}
+                    {k.team_id && <span className="inline-block ml-2 mt-1 text-[11px] font-normal text-muted border border-line rounded px-1.5 py-0.5">{teamName(k.team_id)} team</span>}
                   </p>
-                  <p className="text-[12px] text-subtle font-mono mt-0.5">{k.prefix}… · created {timeAgo(k.created_at)} · {k.last_used_at ? `used ${timeAgo(k.last_used_at)}` : "never used"}</p>
+                  <p className="text-[11.5px] leading-5 text-subtle font-mono mt-1 break-words">{k.prefix}… · created {timeAgo(k.created_at)} · {k.last_used_at ? `used ${timeAgo(k.last_used_at)}` : "never used"}</p>
                 </div>
-                <button className="btn-ghost text-danger" onClick={() => setRevoking(k)}>Revoke</button>
+                <button className="btn-ghost text-danger shrink-0" onClick={() => setRevoking(k)}>Revoke</button>
               </li>
             ))}
           </ul>
