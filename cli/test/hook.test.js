@@ -1623,6 +1623,15 @@ test("memory: a prompt gets the repo's rules from the file and the account, each
   assert.equal(searches().length, 0, "a prompt runs no memory search");
 });
 
+test("repeated prompts reuse a session's short-lived remote rules cache", async () => {
+  const repo = memoryRepo("shop");
+  serve((route) => route.startsWith("/rules") ? [{ id: "r1", content: "Rule for shop: Keep it simple." }]
+    : route.startsWith("/coordination/active") ? { claims: [], intents: [] } : { granted: true });
+  await handle(promptIn(repo, "First task.", "rules-cache-session"), cfg);
+  await handle(promptIn(repo, "Continue task.", "rules-cache-session"), cfg);
+  assert.equal(calls.filter((c) => c.route.startsWith("/rules?")).length, 1);
+});
+
 test("memory: a server without /rules falls back to a keyword search for the repo's prefix", async () => {
   const repo = memoryRepo("shop");
   serve(() => ({}));
