@@ -19,6 +19,59 @@ const CLOUD_TOOL_SCAN_DEBOUNCE_MS = 60_000;
 const CLOUD_SCAN_LOCK_STALE_MS = 30_000;
 const EDIT_TOOL_NAMES = new Set(["edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "replace", "patch", "strreplace"]);
 
+// Split shell commands only at operators outside quotes. Both the hook's
+// destructive-command guard and the worktree ownership guard use this parser.
+function shellSegments(command = "") {
+  command = String(command).replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
+  const parts = []; let start = 0, quote = "", escape = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escape) { escape = false; continue; }
+    if (ch === "\\" && quote !== "'") { escape = true; continue; }
+    if (quote) { if (ch === quote) quote = ""; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") {
+      parts.push(command.slice(start, i)); i++; start = i + 1;
+    } else if (ch === ";" || ch === "|" || ch === "\n") { parts.push(command.slice(start, i)); start = i + 1; }
+  }
+  parts.push(command.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+/** Git command segments, including shell prefixes and directory changes. */
+export function gitCommandSegments(command = "", cwd = process.cwd()) {
+  let dir = cwd || process.cwd();
+  const found = [];
+  for (const part of shellSegments(command)) {
+    const words = part.replace(/^\(+\s*/, "").match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
+    const executable = words.map((word) => word.replace(/^(\()*/, "").replace(/[()]+$/, ""));
+    let i = 0;
+    while (i < executable.length) {
+      const word = executable[i];
+      if (/^[A-Za-z_][\w]*=/.test(word)) { i++; continue; }
+      if (word === "env") { i++; continue; }
+      if (word === "sudo") {
+        i++;
+        while (i < executable.length && executable[i].startsWith("-")) {
+          const flag = executable[i++];
+          if (["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group", "--host", "--prompt", "--chdir"].includes(flag)) i++;
+        }
+        continue;
+      }
+      if (word === "command") { i++; continue; }
+      break;
+    }
+    const executableName = executable[i];
+    if (executableName === "cd" || executableName === "pushd") {
+      const target = words[i + 1]?.replace(/^["']|["']$/g, "");
+      if (target && target !== "-" && !/[$`*?]/.test(target)) dir = path.resolve(dir, target);
+      continue;
+    }
+    if (executableName && executableName.split(/[\\/]/).at(-1).replace(/\.exe$/i, "").toLowerCase() === "git") found.push({ command: part, cwd: dir, words, gitIndex: i });
+  }
+  return found;
+}
+
 function run(cwd, args, options = {}) {
   const { deadline, timeout = 10_000, ...execOptions } = options;
   const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
@@ -168,19 +221,11 @@ export function shellCommand(input = {}) {
 /** Locate the worktrees targeted by git write commands in a shell command. */
 export function gitWriteTargets(command = "", cwd = process.cwd()) {
   const out = [];
-  let dir = cwd;
-  for (const segment of String(command).split(/&&|\|\||[;|\n]/)) {
-    const words = (segment.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || []).map(unquote);
-    if (!words.length) continue;
-    const first = path.basename(words[0]).replace(/\.exe$/i, "").toLowerCase();
-    if (first === "cd") {
-      const target = words[1] || "";
-      if (target && target !== "-" && !/[$`~*?]/.test(target)) dir = path.resolve(dir, target);
-      continue;
-    }
-    if (first !== "git") continue;
+  for (const invocation of gitCommandSegments(command, cwd)) {
+    const { command: segment, cwd: dir, words: rawWords, gitIndex } = invocation;
+    const words = rawWords.map(unquote);
     let targetDir = dir;
-    let index = 1;
+    let index = gitIndex + 1;
     while (index < words.length && words[index].startsWith("-")) {
       const flag = words[index++];
       if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(flag)) {
@@ -201,11 +246,14 @@ export function gitWriteTargets(command = "", cwd = process.cwd()) {
 
 // Git reports real paths (macOS /var is /private/var), so resolve symlinks before comparing.
 const realDir = (dir) => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
-const canonicalCheckout = (value = "") => {
+export const normalizedCheckout = (value = "") => {
   const text = String(value);
   const at = text.lastIndexOf("@");
   const dir = at > 0 ? text.slice(0, at) : text;
-  return (realDir(dir) + (at > 0 ? text.slice(at) : "")).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "").toLowerCase();
+  const suffix = at > 0 ? text.slice(at).toLowerCase() : "";
+  const normalized = (realDir(dir) + suffix).replace(/\\/g, "/").replace(/\/+(?=@|$)/, "");
+  const windowsPath = /^[a-z]:\//i.test(normalized);
+  return process.platform === "win32" || windowsPath ? normalized.toLowerCase() : normalized;
 };
 
 const ENDED = new Set(["finished", "stopped", "crashed"]);
@@ -234,12 +282,12 @@ export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
-    const here = canonicalCheckout(checkoutTag(root));
+    const here = normalizedCheckout(checkoutTag(root));
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
       if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session)) continue;
-      if (canonicalCheckout(agent.checkout) === here) {
+      if (normalizedCheckout(agent.checkout) === here) {
         return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
       }
     }
@@ -470,7 +518,7 @@ function localCheckout(agent, cwd, deadline) {
   const at = value.lastIndexOf("@");
   if (at < 0 || value.slice(at + 1).toLowerCase() !== os.hostname().toLowerCase()) return "";
   const dir = value.slice(0, at);
-  if (canonicalCheckout(dir) === canonicalCheckout(cwd)) return cwd;
+  if (normalizedCheckout(dir) === normalizedCheckout(cwd)) return cwd;
   // The server repo id is already compared against the caller's claim. Trust
   // the same-machine checkout path and avoid two extra Git startups per pair.
   if (agent.repo_id && fs.existsSync(dir)) return dir;

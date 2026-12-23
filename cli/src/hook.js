@@ -1372,21 +1372,26 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspaceFor }).catch(() => {});
   }
   const warnings = ruleWarnings(input, tool, session);
-  if (command) for (const invocation of gitCommandSegments(command, input.cwd)) {
+  if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
     const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
     const words = originalWords.slice(gitIndex);
-    const normalizedCommand = words.join(" ");
-    if (!GIT_WIPES.test(normalizedCommand)) continue;
+    const gitArgs = words.slice(1);
+    let commandIndex = 0;
+    while (commandIndex < gitArgs.length && gitArgs[commandIndex].startsWith("-")) {
+      const option = gitArgs[commandIndex++];
+      if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(option)) commandIndex++;
+    }
+    if (!GIT_WIPES.test(`git ${gitArgs.slice(commandIndex).join(" ")}`)) continue;
     const c = words.indexOf("-C");
     const gitCwd = c >= 0 && words[c + 1] ? path.resolve(segmentCwd, words[c + 1].replace(/^["']|["']$/g, "")) : segmentCwd;
     const dirty = Boolean(git(gitCwd, "status", "--porcelain").trim());
     if (!dirty) continue;
-    const operation = words[c >= 0 ? c + 2 : 1] || "";
+    const operation = gitArgs[commandIndex] || "";
     const sameCheckout = await othersHere(cfg, gitCwd, session);
     let why = sameCheckout;
     if (operation === "restore") {
       const top = git(gitCwd, "rev-parse", "--show-toplevel");
-      const paths = words.slice(c >= 0 ? c + 3 : 2).filter((w) => !w.startsWith("-")).map((w) => w.replace(/^["']|["']$/g, ""));
+      const paths = gitArgs.slice(commandIndex + 1).filter((w) => !w.startsWith("-")).map((w) => w.replace(/^["']|["']$/g, ""));
       const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
       const here = checkoutOf(gitCwd);
       const held = claims.filter((claim) => claim.session_id && claim.session_id !== session && normalizedCheckout(whereOf(claim.reason)) === normalizedCheckout(here) &&
@@ -1404,7 +1409,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       );
     }
   }
-  if (command && GIT_STAGES.test(command)) {
+  if (command && hasGitStage(command, input.cwd)) {
     const verdict = await commitCheck(cfg, command, input.cwd, session);
     if (verdict?.deny) {
       log({ tool, session, outcome: verdict.outcome || "commit-deny", resource: verdict.resource || "" });
@@ -1449,60 +1454,6 @@ export const MEMRO_MEMORY = /^mcp__memro__(remember|remember_with_context|recall
 // Git commands that throw away uncommitted work in the working tree, which in a
 // shared checkout is every agent's work, not only the caller's.
 const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:\s|$)|\.(?=\s|$)|[^-\s]\S*(?=\s*$)))/;
-
-// Split only at shell operators outside quotes, then keep git only when it is
-// the command at the start of a segment. This avoids treating arguments to
-// herdr, sed, etc. as commands that will execute.
-function shellSegments(command = "") {
-  command = command.replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g, "<<$2$3");
-  const parts = []; let start = 0, quote = "", escape = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (escape) { escape = false; continue; }
-    if (ch === "\\" && quote !== "'") { escape = true; continue; }
-    if (quote) { if (ch === quote) quote = ""; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") {
-      parts.push(command.slice(start, i)); i++; start = i + 1;
-    } else if (ch === ";" || ch === "|" || ch === "\n") { parts.push(command.slice(start, i)); start = i + 1; }
-  }
-  parts.push(command.slice(start));
-  return parts.map((part) => part.trim()).filter(Boolean);
-}
-
-function gitCommandSegments(command = "", cwd = process.cwd()) {
-  let dir = cwd || process.cwd();
-  const found = [];
-  for (const part of shellSegments(command)) {
-    const words = part.replace(/^\(+\s*/, "").match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || [];
-    const executable = words.map((word) => word.replace(/^(\()*/, "").replace(/[()]+$/, ""));
-    let i = 0;
-    while (i < executable.length) {
-      const word = executable[i];
-      if (/^[A-Za-z_][\w]*=/.test(word)) { i++; continue; }
-      if (word === "env") { i++; continue; }
-      if (word === "sudo") {
-        i++;
-        while (i < executable.length && executable[i].startsWith("-")) {
-          const flag = executable[i++];
-          if (["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group", "--host", "--prompt", "--chdir"].includes(flag)) i++;
-        }
-        continue;
-      }
-      if (word === "command") { i++; continue; }
-      break;
-    }
-    const executableName = executable[i];
-    if (executableName === "cd" || executableName === "pushd") {
-      const target = words[i + 1]?.replace(/^["']|["']$/g, "");
-      if (target && target !== "-" && !/[$`*?]/.test(target)) dir = path.resolve(dir, target);
-      continue;
-    }
-    const gitIndex = executableName === "git" ? i : -1;
-    if (gitIndex >= 0) found.push({ command: part, cwd: dir, words, gitIndex });
-  }
-  return found;
-}
 
 /** Files a shell command writes or deletes: redirects, tee, sed -i, rm, touch,
  * and what cp, mv and ln write to.
@@ -1557,6 +1508,20 @@ const UNQUOTED = Object.fromEntries(Object.entries(QUOTED).map(([k, v]) => [v, k
 // this session's commit (anthropics/claude-code#88862: attribution lost, pushed).
 const GIT_STAGES = /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|add|push)\b/;
 
+function gitOperation(invocation) {
+  const words = invocation.words;
+  let index = invocation.gitIndex + 1;
+  while (index < words.length && words[index].startsWith("-")) {
+    const option = words[index++];
+    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(option)) index++;
+  }
+  return (words[index] || "").toLowerCase();
+}
+
+function hasGitStage(command, cwd) {
+  return coordination.gitCommandSegments(command, cwd).some((invocation) => ["add", "commit", "push"].includes(gitOperation(invocation)));
+}
+
 /** The files a `git add` or `git commit` would stage or commit, as absolute paths, and
  * the folder git runs in (`-C <dir>` moves it). Paths, folders and patterns are resolved
  * by git itself, so `git add src/` and `git add *.js` match what git will take.
@@ -1594,19 +1559,7 @@ export function filesStaged(command, cwd) {
   return { files: all ? [...new Set([...staged, ...fromTop("diff", "--name-only")])] : staged, cwd };
 }
 
-// Checkout tags are shared across platforms and may arrive through a Windows
-// short path or a symlink. Resolve the native path before comparing, then
-// normalize separators and case so equivalent Windows paths match.
-export function normalizedCheckout(value = "") {
-  const text = String(value);
-  const at = text.lastIndexOf("@");
-  const dir = at > 0 ? text.slice(0, at) : text;
-  let real = dir;
-  try { real = fs.realpathSync.native(dir); } catch { /* keep the recorded spelling */ }
-  const normalized = real.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
-  const windowsPath = /^[a-z]:\//i.test(normalized);
-  return `${process.platform === "win32" || windowsPath ? normalized.toLowerCase() : normalized}${at > 0 ? text.slice(at).toLowerCase() : ""}`;
-}
+export const normalizedCheckout = coordination.normalizedCheckout;
 
 /** Keep only ledger entries whose file is still changed on disk: a committed or
  * reverted file drops out, and so does one whose edit the user rejected. Run when the
@@ -1628,7 +1581,7 @@ function pruneEdits(session) {
 /** Refusal text when an add or commit would take files another live session in
  * this checkout edited and hasn't committed, or null. */
 async function commitCheck(cfg, command, cwd, session) {
-  const isPush = /\bgit\s+(?:-C\s+\S+\s+)?push\b/.test(command);
+  const isPush = coordination.gitCommandSegments(command, cwd).some((invocation) => gitOperation(invocation) === "push");
   const staged = isPush ? filesPushed(command, cwd) : filesStaged(command, cwd);
   if (!staged.files.length) return null;
   const here = checkoutOf(staged.cwd);
@@ -1683,19 +1636,14 @@ async function commitCheck(cfg, command, cwd, session) {
 
 function filesPushed(command, cwd) {
   let dir = cwd || process.cwd(), words = [], foundPush = false;
-  for (const seg of shellCommandSegments(command)) {
-    const args = (seg.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1"));
-    if (["cd", "pushd"].includes(args[0])) {
-      if (args[1] && args[1] !== "-" && !/[$`*?]/.test(args[1])) dir = path.resolve(dir, args[1]);
-      continue;
-    }
-    if (args[0] !== "git") continue;
-    const push = args.indexOf("push");
+  for (const invocation of coordination.gitCommandSegments(command, cwd || process.cwd())) {
+    const args = invocation.words.map((word) => word.replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/, (_m, double, single) => double ?? single));
+    const push = args.indexOf("push", invocation.gitIndex + 1);
     if (push < 0) continue;
     foundPush = true;
     words = args.slice(push + 1);
-    const c = args.indexOf("-C");
-    cwd = c >= 0 && args[c + 1] ? path.resolve(dir, args[c + 1]) : dir;
+    const c = args.indexOf("-C", invocation.gitIndex + 1);
+    cwd = c >= 0 && args[c + 1] ? path.resolve(invocation.cwd, args[c + 1]) : invocation.cwd;
     break;
   }
   if (!foundPush) return { files: [], cwd: dir };
@@ -1732,21 +1680,6 @@ function filesPushed(command, cwd) {
     for (const file of git(cwd, "diff", "--name-only", `${base}...${source}`).split("\n").filter(Boolean)) committed.add(file);
   }
   return { cwd, files: [...committed].map((f) => path.join(top, f)) };
-}
-
-function shellCommandSegments(command = "") {
-  const parts = []; let start = 0, quote = "", escape = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (escape) { escape = false; continue; }
-    if (ch === "\\" && quote !== "'") { escape = true; continue; }
-    if (quote) { if (ch === quote) quote = ""; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") { parts.push(command.slice(start, i)); i++; start = i + 1; }
-    else if (ch === ";" || ch === "|" || ch === "\n") { parts.push(command.slice(start, i)); start = i + 1; }
-  }
-  parts.push(command.slice(start));
-  return parts.map((x) => x.trim()).filter(Boolean);
 }
 
 function resolutionCommand(command) {
