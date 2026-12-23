@@ -39,10 +39,10 @@ export default function Search({ initialQuery = "", onSearch, onDelete, onCopy }
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Search" description="Recall memories the way your agents do, before they prompt the model." />
+      <PageHeader title="Search" description="Find the memories your agents can recall. Try a question, phrase, or name." />
 
-      <form onSubmit={run} className="card p-2 flex flex-wrap items-center gap-2 focus-within:border-accent focus-within:ring-4 focus-within:ring-accent/10 transition-[border-color,box-shadow]">
-        <div className="relative flex-1 min-w-[220px]">
+      <form onSubmit={run} className="card p-2 sm:p-2.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 focus-within:border-accent focus-within:ring-4 focus-within:ring-accent/10 transition-[border-color,box-shadow]">
+        <div className="relative w-full sm:flex-1 sm:min-w-[220px] min-w-0">
           <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle" />
           <input
             autoFocus
@@ -53,14 +53,18 @@ export default function Search({ initialQuery = "", onSearch, onDelete, onCopy }
             aria-label="Search query"
           />
         </div>
-        <Segmented options={MODES} value={mode} onChange={setMode} />
-        <button className="btn-primary h-10 px-5" disabled={busy || !query.trim()}>
+        <div className="flex items-center justify-between gap-2 w-full sm:w-auto">
+          <div className="min-w-0 max-w-full overflow-x-auto">
+            <Segmented options={MODES} value={mode} onChange={setMode} />
+          </div>
+          <button className="btn-primary h-10 px-4 sm:px-5 shrink-0" disabled={busy || !query.trim()}>
           {busy ? <span className="size-4 rounded-full border-2 border-on-accent/30 border-t-on-accent animate-spin" /> : <Icon name="arrow_forward" className="!text-[18px]" />}
           Search
-        </button>
+          </button>
+        </div>
       </form>
 
-      {error && <div className="card px-4 py-3 text-[13px] text-danger flex items-center gap-2"><Icon name="error" fill /> {error}</div>}
+      {error && <div className="card px-4 py-3 text-[13px] text-danger flex items-start gap-2" role="alert"><Icon name="error" fill className="shrink-0 mt-0.5" /> <span>Search failed: {error}</span></div>}
 
       {result ? (
         <Panel
