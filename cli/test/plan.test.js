@@ -7,7 +7,7 @@ import { execFileSync } from "../src/child.js";
 
 import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, pathsOverlap } from "../src/plan.js";
 
-test("inferred plans use only existing checkout paths and ignore context, punctuation and branch refs", (t) => {
+test("inferred plans use only existing checkout paths and ignore context, punctuation and branch refs", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "plan-inference-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd: root });
@@ -20,12 +20,12 @@ test("inferred plans use only existing checkout paths and ignore context, punctu
     fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
     fs.writeFileSync(path.join(root, name), "");
   }
-  assert.deepEqual(pathsMentionedInPrompt("On codex/desktop-blocked-agents and feature/other, fix mobile/navigation_test.dart. " +
+  assert.deepEqual(await pathsMentionedInPrompt("On codex/desktop-blocked-agents and feature/other, fix mobile/navigation_test.dart. " +
     "See desktop/board.go for context. Skip missing/file.go.", root), ["mobile/navigation_test.dart"]);
-  assert.deepEqual(pathsMentionedInPrompt("Fix navigation_test.dart.", path.join(root, "mobile")), ["mobile/navigation_test.dart"]);
-  assert.deepEqual(pathsMentionedInPrompt("Edit mobile/navigation_test.dart (see desktop/board.go for context).", root),
+  assert.deepEqual(await pathsMentionedInPrompt("Fix navigation_test.dart.", path.join(root, "mobile")), ["mobile/navigation_test.dart"]);
+  assert.deepEqual(await pathsMentionedInPrompt("Edit mobile/navigation_test.dart (see desktop/board.go for context).", root),
     ["mobile/navigation_test.dart"]);
-  assert.deepEqual(pathsMentionedInPrompt("3/5 owner/admin crash/retry .git/worktrees codex/task-review-default-and-verify-limit", root), []);
+  assert.deepEqual(await pathsMentionedInPrompt("3/5 owner/admin crash/retry .git/worktrees codex/task-review-default-and-verify-limit", root), []);
   assert.deepEqual(normalizePlanPaths(["missing/file.go"], root), ["missing/file.go"], "explicit plans still allow new files");
 });
 
