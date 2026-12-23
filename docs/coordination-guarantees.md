@@ -79,6 +79,36 @@ precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
 
+## Changed symbols in committed work
+
+The CLI exposes `changedSymbols(cwd, { base, head })` for a committed
+branch. Pass the landing target as `base` (default `main`) and the branch
+as `head` (default `HEAD`). It compares the merge base with the pinned
+head commit and ignores unstaged, staged and unrelated upstream changes.
+Passing both `mergeBase` and `head` as commit IDs lets a cache hit skip Git.
+This phase provides local extraction only. It does not publish symbols or
+change which operations warn or block.
+
+Each result gives a repository-relative `file`, `name`, `kind`, change
+reasons in `changes` and a `contract_changed` flag. Methods include an
+`owner`. Additions, removals, moves, renames, visibility changes and
+changes to declared parameters, return types or type shapes affect the
+contract. A body-only edit does not. An unambiguous same-file rename
+retains `previous_name`. Ambiguous matches are additions and removals.
+
+The bundled JavaScript/TypeScript, Go and Python parsers compare declaration
+tokens. They do not infer types or resolve imports. Dynamic exports, generated
+members and simultaneous renames and rewrites may be missed. Other languages
+use function names from Git hunk headers where available and report
+`contract_changed: null` because the signature is unknown.
+
+The scan defaults to 1.5 seconds and accepts an earlier absolute `deadline`
+in milliseconds. It examines up to 100 changed files, skips binary and
+oversized source blobs (over 256 KiB) and caps each Git result at 4 MiB.
+An unavailable or timed-out scan returns an empty list. This is advisory
+and cannot establish that a merge is safe. Only symbol metadata is cached
+under `~/.memro/symbols/v1/`, keyed by merge base and head.
+
 ## Active checkout on the board
 
 The most recent reported edit or Git invocation selects the checkout used
