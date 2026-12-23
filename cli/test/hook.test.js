@@ -1005,6 +1005,34 @@ test("push overlap warnings identify the other branch and changed paths", async 
   assert.match(status, /\[memro-branch:feat%2Fcurrent\]/);
   assert.ok(status.includes(`[memro-files:${encodeURIComponent(overlapPath)}]`));
   assert.ok(calls.some((c) => c.route === "/coordination/events" && c.body.events[0].outcome === "push-overlap-warned"));
+  g("tag", "v0.1.11", "origin/main");
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  assert.equal(await handle({ ...bash("git push origin v0.1.11"), cwd: repo }, cfg), null);
+  assert.equal(await handle({ ...bash("git push --tags"), cwd: repo }, cfg), null);
+
+  g("reset", "--hard", "HEAD");
+  g("branch", "rebase-221", "origin/main");
+  g("checkout", "rebase-221");
+  fs.writeFileSync(path.join(repo, "docker.go"), "refspec change\n");
+  g("add", "docker.go"); g("commit", "-q", "-m", "refspec source");
+  g("update-ref", "refs/remotes/origin/codex/x", "origin/main");
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const refspec = await handle({ ...bash("git push origin rebase-221:codex/x"), cwd: repo }, cfg);
+  assert.ok(refspec?.hookSpecificOutput.additionalContext.includes(`touches ${overlapPath}`));
+
+  const release = path.join(TEST_DIR, "push-overlap-release");
+  execFileSync("git", ["clone", "-q", bare, release]);
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  assert.equal(await handle({ ...bash(`cd ${release} && git push origin`), cwd: repo }, cfg), null);
+  const relativeRelease = path.relative(repo, release);
+  assert.equal(await handle({ ...bash(`cd ${relativeRelease} && git push origin`), cwd: repo }, cfg), null);
+  assert.equal(await handle({ ...bash(`pushd ${release} && git push`), cwd: repo }, cfg), null);
+
+  // An uncommitted file is not part of this push and cannot cause an overlap warning.
+  fs.writeFileSync(path.join(repo, "docker.go"), "local only\n");
+  const unrelated = { ...other, resource: resourceFor("notes.md", repo) };
+  serve((route) => route === "/coordination/active" ? { claims: [unrelated] } : { granted: true });
+  assert.equal(await handle({ ...bash("git push"), cwd: repo }, cfg), null);
 });
 
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {

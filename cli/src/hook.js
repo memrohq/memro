@@ -1585,17 +1585,71 @@ async function commitCheck(cfg, command, cwd, session) {
 }
 
 function filesPushed(command, cwd) {
-  const seg = command.split(/&&|\|\||[;\n]/).find((x) => /\bgit\s+(?:-C\s+\S+\s+)?push\b/.test(x)) || "";
-  const words = (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(\")(.*)\1$/, "$2"));
-  const c = words.indexOf("-C");
-  if (c >= 0 && words[c + 1]) cwd = path.resolve(cwd, words[c + 1]);
+  let dir = cwd || process.cwd(), words = [], foundPush = false;
+  for (const seg of shellCommandSegments(command)) {
+    const args = (seg.match(/"(?:[^"\\]|\\.)*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1"));
+    if (["cd", "pushd"].includes(args[0])) {
+      if (args[1] && args[1] !== "-" && !/[$`*?]/.test(args[1])) dir = path.resolve(dir, args[1]);
+      continue;
+    }
+    if (args[0] !== "git") continue;
+    const push = args.indexOf("push");
+    if (push < 0) continue;
+    foundPush = true;
+    words = args.slice(push + 1);
+    const c = args.indexOf("-C");
+    cwd = c >= 0 && args[c + 1] ? path.resolve(dir, args[c + 1]) : dir;
+    break;
+  }
+  if (!foundPush) return { files: [], cwd: dir };
   const top = git(cwd, "rev-parse", "--show-toplevel");
   if (!top) return { files: [], cwd };
+  if (words.some((w) => ["--tags", "--all", "--mirror", "--follow-tags"].includes(w))) return { files: [], cwd };
+  const positional = [];
+  for (let i = 0; i < words.length; i++) {
+    if (["-o", "--push-option", "--repo"].includes(words[i])) { i++; continue; }
+    if (!words[i].startsWith("-")) positional.push(words[i]);
+  }
+  const remotes = git(cwd, "remote").split("\n").filter(Boolean);
+  const remote = positional.length && remotes.includes(positional[0]) ? positional[0] : "";
+  const refspecs = remote ? positional.slice(1) : positional;
   const upstream = git(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}");
-  const base = upstream || defaultBranchRef(cwd);
-  const committed = git(cwd, "diff", "--name-only", `${base}...HEAD`).split("\n").filter(Boolean);
-  const dirty = git(cwd, "status", "--porcelain").split("\n").filter(Boolean).map((x) => x.slice(3).replace(/^.* -> /, ""));
-  return { cwd, files: [...new Set([...committed, ...dirty])].map((f) => path.join(top, f)) };
+  const specs = refspecs.length ? refspecs : [""];
+  const committed = new Set();
+  for (const spec of specs) {
+    if (spec && !spec.includes(":")) {
+      const tagRef = spec.startsWith("refs/tags/") ? spec : `refs/tags/${spec}`;
+      if (git(cwd, "rev-parse", "--verify", tagRef)) continue;
+    }
+    const [sourceRaw, destinationRaw] = spec ? spec.replace(/^\+/, "").split(":", 2) : ["HEAD", ""];
+    if (spec.includes(":") && !sourceRaw) continue;
+    const source = sourceRaw || "HEAD";
+    if (!git(cwd, "rev-parse", "--verify", source)) continue;
+    const destination = destinationRaw || (spec ? sourceRaw : "");
+    let base = upstream || defaultBranchRef(cwd);
+    if (destination) {
+      const remoteName = remote || upstream.split("/")[0] || "origin";
+      const remoteRef = `${remoteName}/${destination.replace(/^refs\/heads\//, "")}`;
+      if (git(cwd, "rev-parse", "--verify", remoteRef)) base = remoteRef;
+    }
+    for (const file of git(cwd, "diff", "--name-only", `${base}...${source}`).split("\n").filter(Boolean)) committed.add(file);
+  }
+  return { cwd, files: [...committed].map((f) => path.join(top, f)) };
+}
+
+function shellCommandSegments(command = "") {
+  const parts = []; let start = 0, quote = "", escape = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escape) { escape = false; continue; }
+    if (ch === "\\" && quote !== "'") { escape = true; continue; }
+    if (quote) { if (ch === quote) quote = ""; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "&" && command[i + 1] === "&" || ch === "|" && command[i + 1] === "|") { parts.push(command.slice(start, i)); i++; start = i + 1; }
+    else if (ch === ";" || ch === "|" || ch === "\n") { parts.push(command.slice(start, i)); start = i + 1; }
+  }
+  parts.push(command.slice(start));
+  return parts.map((x) => x.trim()).filter(Boolean);
 }
 
 function resolutionCommand(command) {
