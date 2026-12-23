@@ -28,7 +28,7 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "./child.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";

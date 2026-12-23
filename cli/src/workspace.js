@@ -2,7 +2,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "./child.js";
 import { readState, writeState } from "./status.js";
 
 const sessionPart = (value = "") => String(value).split(":").at(-1).toLowerCase();
