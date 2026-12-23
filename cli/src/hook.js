@@ -28,7 +28,7 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "./child.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -174,11 +174,19 @@ async function handleInBudget(input, cfg, tool, budgetMs = PROMPT_BUDGET_MS) {
   if (input.hook_event_name !== "UserPromptSubmit" || !cfg) return full;
   let timer;
   const late = new Promise((done) => { timer = setTimeout(() => done(LATE), budgetMs); });
-  const out = await Promise.race([full, late]);
-  clearTimeout(timer);
-  if (out !== LATE) return out;
-  log({ tool, session: sessionOf(input, tool), outcome: "prompt-over-budget" });
-  return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
+  let outcome = "prompt-over-budget";
+  try {
+    const out = await Promise.race([full, late]);
+    if (out !== LATE) return out;
+  } catch {
+    outcome = "prompt-failed";
+  } finally {
+    // A rejected status request must not keep the hook alive until the deadline.
+    clearTimeout(timer);
+  }
+  const session = sessionOf(input, tool);
+  log({ tool, session, outcome }, true);
+  return coordination.onPrompt(input, rulesOnly(input, tool), { session });
 }
 const LATE = Symbol("late");
 
@@ -1394,7 +1402,8 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     const status = git(gitCwd, "status", "--porcelain").split("\n").filter(Boolean);
     if (!status.length || (branchMove && status.every((entry) => entry.startsWith("??")))) continue;
     const sameCheckout = await othersHere(cfg, gitCwd, session);
-    let why = sameCheckout;
+    let holders = sameCheckout;
+    let why = sameCheckout.map((holder) => holder.detail);
     if (operation === "restore") {
       const top = git(gitCwd, "rev-parse", "--show-toplevel");
       const paths = gitArgs.slice(commandIndex + 1).filter((w) => !w.startsWith("-")).map((w) => w.replace(/^["']|["']$/g, ""));
@@ -1405,10 +1414,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
           const resource = locate(path.resolve(gitCwd, file), gitCwd).resource;
           return claim.resource === resource || claim.resource.endsWith(`/${path.relative(top, path.resolve(gitCwd, file)).replace(/\\/g, "/")}`);
         }));
-      why = held.map((claim) => `${claim.session_id} (editing ${claim.resource})`);
+      holders = holderDetails(claims, held.map((claim) => ({ session: claim.session_id, detail: `${claim.session_id} (editing ${claim.resource})` })));
+      why = holders.map((holder) => holder.detail);
     }
     if (why.length) {
-      log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200) });
+      log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200), holders: holders.map(({ session, state }) => ({ session, state })) });
       const reason = branchMove
         ? `Memro: \`${gitCommand}\` would change the branch under other agents in this checkout: ${why.join("; ")}. Keep this checkout on its current branch until they finish, or ask the user.`
         : `Memro: \`${gitCommand}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.`;
@@ -1593,7 +1603,8 @@ async function commitCheck(cfg, command, cwd, session) {
   const here = checkoutOf(staged.cwd);
   const mine = new Set(staged.files.map((f) => locate(f, staged.cwd).resource));
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session);
+  const ended = coordination.endedSessions(claims);
+  const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session && !ended.has(c.session_id));
   if (!isPush && process.env.MEMRO_ALLOW_WIP_COMMIT !== "1") {
     const dir = path.join(memroHome(), ".memro", "hooks");
     const theirs = new Map();
@@ -1636,7 +1647,7 @@ async function commitCheck(cfg, command, cwd, session) {
   });
   const verb = isPush ? "push" : /\bcommit\b/.test(command) ? "commit" : "add";
   const detail = notes.join("; ");
-  if (isPush) log({ tool: "git", session, outcome: "push-overlap-warned", resource: [...mine].join(",").slice(0, 500), holder: [...overlaps.keys()].join(",").slice(0, 500), term: detail.slice(0, 500) });
+  if (isPush) log({ tool: "git", session, outcome: "push-overlap-warned", resource: [...mine].join(",").slice(0, 500), holder: [...overlaps.keys()].join(",").slice(0, 500), holders: holderDetails(liveClaims.filter((c) => overlaps.has(c.session_id))).map(({ session, state }) => ({ session, state })), term: detail.slice(0, 500) });
   return { warn: `Memro: this ${verb} overlaps active work in another checkout: ${detail}. Split the files so each branch owns separate work if rebasing would combine unrelated changes.` };
 }
 
@@ -1844,7 +1855,30 @@ async function othersHere(cfg, cwd, session) {
     const s = who.get(c.session_id) || who.set(c.session_id, []).get(c.session_id);
     s.push(c.resource.startsWith("agents/") ? untagged(c.reason) : `editing ${c.resource}`);
   }
-  return [...who].map(([s, what]) => `${s} (${what.join(", ")})`);
+  return holderDetails(others, [...who].map(([s, what]) => ({ session: s, detail: `${s} (${what.join(", ")})` })));
+}
+
+function holderDetails(claims, holders) {
+  if (!holders) holders = [...new Set(claims.map((claim) => claim.session_id).filter(Boolean))].map((session) => ({ session, detail: session }));
+  const newest = new Map();
+  for (const claim of claims) {
+    const session = claim.session_id;
+    if (!session) continue;
+    const at = Date.parse(claim.heartbeat_at || "") || 0;
+    const agent = String(claim.resource || "").startsWith("agents/");
+    const previous = newest.get(session);
+    if (!previous || (agent && !previous.agent) || (agent === previous.agent && at >= previous.at)) newest.set(session, { claim, at, agent });
+  }
+  return holders.map((holder) => {
+    const claim = newest.get(holder.session)?.claim;
+    let status = claim?.status;
+    if (!status || typeof status !== "object") {
+      const text = claim?.reason || claim?.intent || "";
+      try { status = JSON.parse(text); } catch { status = {}; }
+    }
+    const state = status?.state || String(claim?.reason || claim?.intent || "").match(/^\w+/)?.[0] || "unknown";
+    return { ...holder, state };
+  });
 }
 
 const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).checkout;
@@ -1856,12 +1890,12 @@ const reports = [];
 /** Append one coordination event to ~/.memro/hooks/log.jsonl, for `memro`
  * and the benchmark to count waits and refusals, and report it to Memro so the
  * apps show conflicts from every machine. Never fails the hook. */
-function log(event) {
+function log(event, localOnly = false) {
   try {
     fs.mkdirSync(path.join(memroHome(), ".memro", "hooks"), { recursive: true });
     appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
-  if (!reportTo) return;
+  if (localOnly || !reportTo) return;
   const { session, tool, outcome, resource = "", holder = "", command, term } = event;
   reports.push(call(reportTo, "/coordination/events", { events: [{ session, tool, outcome, resource, holder, detail: command || term || "" }] }, session).catch(() => {}));
 }

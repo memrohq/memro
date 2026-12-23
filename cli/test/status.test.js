@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
 import { changedRanges, changedRangesAsync, readState, setConflicts, stateFile } from "../src/status.js";
 import { isolateGit } from "../test-support/git-env.js";
 

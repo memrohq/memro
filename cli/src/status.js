@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "./child.js";
 import { createHash } from "node:crypto";
 import { memroHome } from "./home.js";
 
