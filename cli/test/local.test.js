@@ -108,6 +108,26 @@ test("the local coordinator marks a dead working agent crashed and retains its c
   assert.equal(c.syncPayload("m1").payload.history[0].status.state, "crashed");
 });
 
+test("private version reports survive active sync, release and crash", () => {
+  for (const state of ["working", "finished", "crashed"]) {
+    let alive = true;
+    const c = createCoordinator({ shareIntents: false, isProcessAlive: () => alive });
+    const agent = { resource: "agents/codex:s", session_id: "codex:s" };
+    const hook = "1.2.3+0123456789ab";
+    call(c, "POST /coordination/claim", { ...agent, process_pid: 321, status: {
+      v: 1, platform: "windows", hook, task: "private", state: state === "crashed" ? "working" : state,
+    } });
+    if (state === "finished") call(c, "POST /coordination/release", agent);
+    if (state === "crashed") alive = false;
+    const { leases, history } = c.syncPayload("m").payload;
+    const [{ status }] = state === "working" ? leases : history;
+    assert.equal(status.state, state);
+    assert.equal(status.platform, "windows");
+    assert.equal(status.hook, hook);
+    assert.equal("task" in status, false);
+  }
+});
+
 test("release and handoff free the file, and the next claimer gets the note", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
@@ -153,7 +173,7 @@ test("with share_intents off, synced agent status contains only lifecycle fields
   call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
     status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
   const status = c.syncPayload("m").payload.leases[0].status;
-  assert.deepEqual(Object.keys(status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(JSON.stringify(status).includes("private"), false);
 });
 

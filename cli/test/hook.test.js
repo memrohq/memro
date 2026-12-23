@@ -19,7 +19,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -64,6 +64,18 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
   assert.equal(resourceFor(outside), P(outside));
+});
+
+test("async repository names match the sync helper with and without a remote", async () => {
+  const remoteRepo = path.join(TEST_DIR, "async-remote-repo");
+  fs.mkdirSync(remoteRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: remoteRepo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: remoteRepo });
+  assert.equal(await repoOfAsync(remoteRepo), repoOf(remoteRepo));
+
+  const plain = path.join(TEST_DIR, "plain-folder", "nested");
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(await repoOfAsync(plain), repoOf(plain));
 });
 
 test("locate preserves Git's prefix through Windows 8.3 paths and POSIX symlinks", (t) => {
@@ -363,7 +375,7 @@ test("share_intents off publishes only lifecycle fields and a state-only legacy 
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
   const claim = calls.find((c) => c.route === "/coordination/claim").body;
-  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(claim.status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(claim.intent, "working");
   assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
 });
