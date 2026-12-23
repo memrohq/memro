@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "../src/child.js";
 import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
