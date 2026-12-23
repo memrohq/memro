@@ -2,33 +2,24 @@ package db_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
-	"github.com/memrohq/memro/server/internal/db"
+	"github.com/memrohq/memro/server/internal/testdb"
 	"github.com/memrohq/memro/server/migrations"
 )
 
 func TestMigration0060TaskApprovalBinding(t *testing.T) {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set")
-	}
+	pool := testdb.Pool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pool, err := db.Open(ctx, url, 1, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
 	// Only temporary tables are visible. Reproduce the pre-upgrade columns
-	// used by the migration without touching tasks in the shared test DB.
+	// used by the migration without touching tasks in the package database.
 	_, err = tx.Exec(ctx, `
 		SET LOCAL search_path = pg_temp;
 		CREATE TEMP TABLE users (id uuid);

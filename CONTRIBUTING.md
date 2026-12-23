@@ -29,8 +29,12 @@ make dev                                      # runs the API on :8081
 make test                                     # unit + integration tests
 ```
 
-Integration tests talk to a real database through
-`MEMRO_TEST_DATABASE_URL`; without it they are skipped.
+Integration tests use `MEMRO_TEST_DATABASE_URL` to create a separate
+Postgres database for each package. Each test process migrates its database
+once and drops it on exit. Use a local test server with pgvector and a role
+that can create databases and install the vector extension. The Compose
+service supplies both. Without the URL, integration tests skip unless
+`MEMRO_REQUIRE_DB_TESTS=1` is set, as in CI.
 
 ### SDKs
 

@@ -2,15 +2,14 @@ package engine_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/memrohq/memro/server/internal/db"
+
 	"github.com/memrohq/memro/server/internal/engine"
-	"github.com/memrohq/memro/server/migrations"
+	"github.com/memrohq/memro/server/internal/testdb"
 )
 
 // Evolve must be safe to run repeatedly: episodes are consolidated once, and
@@ -28,20 +27,9 @@ type evolveFixture struct {
 // newEvolveFixture gives a fresh agent in a fresh tenant on the test database.
 func newEvolveFixture(t *testing.T) evolveFixture {
 	t.Helper()
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set; skipping evolve test")
-	}
+	pool := testdb.Pool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
-	pool, err := db.Open(ctx, url, 5, 1)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	tenantID := uuid.New()
 	if _, err := pool.Exec(ctx, `INSERT INTO tenants (id, name, created_at, updated_at) VALUES ($1, 'Evolve Test Tenant', NOW(), NOW())`, tenantID); err != nil {
 		t.Fatalf("insert tenant: %v", err)

@@ -11,15 +11,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
-	"os"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+
 	"github.com/memrohq/memro/server/config"
-	"github.com/memrohq/memro/server/internal/db"
-	"github.com/memrohq/memro/server/migrations"
+	"github.com/memrohq/memro/server/internal/testdb"
 )
 
 func TestVerifyWebhookTimestamp(t *testing.T) {
@@ -252,20 +251,9 @@ func TestWebhookDeliveryTTLCleanup(t *testing.T) {
 }
 
 func TestPostgresWebhookDeduplicationAndTTL(t *testing.T) {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set")
-	}
+	pool := testdb.Pool(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	pool, err := db.Open(ctx, url, 5, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatal(err)
-	}
 
 	m, err := New(Deps{
 		Pool: pool,
