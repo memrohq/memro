@@ -20,6 +20,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
@@ -992,6 +993,15 @@ test("git restore is blocked only for a dirty file held by an agent in this chec
   assert.equal(await handle(me("git restore src/a.js"), cfg), null);
 });
 
+test("shared git parser catches wrapped writes in another worktree", () => {
+  const repo = path.join(TEST_DIR, "wrapped-git-owner");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+  const claims = [{ resource: "agents/codex:owner", session_id: "codex:owner", reason: JSON.stringify({ checkout: `${repo}@${os.hostname()}`, branch: "main" }) }];
+  assert.equal(gitWriteTargets("env MEMRO_TEST=1 git -C . reset --hard", repo)[0].operation, "reset");
+  assert.equal(ownedWorktreeWrite({ command: "env MEMRO_TEST=1 git reset --hard", cwd: repo, sessionId: "claude:other", claims }).operation, "reset");
+});
+
 test("Windows-shaped checkout paths normalize separators and case", () => {
   assert.equal(normalizedCheckout("C:\\Users\\Freya\\Repo@HOST"), normalizedCheckout("c:/users/freya/repo@host"));
 });
@@ -1039,6 +1049,9 @@ test("push overlap warnings identify the other branch and changed paths", async 
   const out = await handle({ ...bash("git push"), cwd: repo }, cfg);
   assert.ok(out.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
   assert.match(out.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
+  const wrappedPush = await handle({ ...bash("env MEMRO_TEST=1 git push"), cwd: repo }, cfg);
+  assert.ok(wrappedPush.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
   const status = calls.find((c) => c.route === "/coordination/claim").body.intent;
   assert.match(status, /\[memro-branch:feat%2Fcurrent\]/);
   assert.ok(status.includes(`[memro-files:${encodeURIComponent(overlapPath)}]`));
