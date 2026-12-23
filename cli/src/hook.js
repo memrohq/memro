@@ -37,6 +37,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
+import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
 import { observePR, ownedPRs, prIntent, prNotices } from "./pr-events.js";
 import { readHookVersion } from "./hook-version.js";
@@ -212,8 +213,14 @@ const LATE = Symbol("late");
 export async function run(raw, cfg, tool, budgetMs) {
   const adapter = ADAPTERS[tool];
   const input = adapter ? adapter.in(raw) : raw;
+  const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
-  return adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
+  const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
+  if (!input || !cfg) return reply;
+  const session = sessionOf(input, tool);
+  return gitGuard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
+    active: () => call(cfg, "/coordination/active", undefined, session, 300),
+    publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }
 
 /** This window as a lease holder: two windows are two holders. Every window's
