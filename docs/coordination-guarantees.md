@@ -47,6 +47,24 @@ precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
 
+## Status freshness
+
+A prompt replaces the task and clears the previous step. A tool that
+exposes its current plan can also update the task. While a session is
+working, hooks sample ordinary tool activity at ten-second intervals.
+The first concrete step, state changes, new PR links and test outcomes
+can update immediately. The existing Git snapshot can lag by up to
+30 seconds. The local coordinator batches these updates and preserves
+the status when taking over a cloud lease.
+
+Updates require a hook event and connectivity. A long command without
+events does not generate synthetic activity. A tool that supplies no
+post-tool result cannot report a PR URL or a completed test through this
+path. Claude Code and Codex register post-tool hooks. Gemini CLI, Cursor
+and OpenCode currently expose pre-tool activity here. VS Code, Windsurf
+and Antigravity provide a subset of lifecycle or activity events. A PR
+opened outside the reporting session is not discovered by polling GitHub.
+
 ## Stuck agents
 
 The server checks each coordination scope every 15 seconds and when an app

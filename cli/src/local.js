@@ -261,10 +261,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     "POST /coordination/events": addEvents,
   };
   /** Take over a claim this machine made in the cloud while the coordinator was down. */
-  function adopt({ resource, session, intent = "", expires }) {
+  function adopt({ resource, session, intent = "", expires, status, repo_id }) {
     resource = normalize(resource);
     if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
-    add({ id: crypto.randomUUID(), resource, session, intent, created: now(), heartbeat: now(), expires });
+    add({ id: crypto.randomUUID(), resource, session, intent, status, repo_id, created: now(), heartbeat: now(), expires });
     changed(session);
     return true;
   }
@@ -506,7 +506,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
   for (const cl of claims) {
     if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
     const expires = Date.parse(cl.expires_at);
-    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires })) continue;
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id })) continue;
     adopted++;
     await fetchImpl(`${cloud.api}/coordination/release`, {
       method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
