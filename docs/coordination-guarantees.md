@@ -16,6 +16,12 @@ without it.
 
 ## Workspace delivery
 
+`memro agents` prefers the newest live status for a session. If a file
+claim arrives before its status, the CLI can show a local lifecycle sample
+up to one minute old, explicitly marked as local. Otherwise it reports
+that no recent status is available. Claims alone cannot identify which
+hooks an agent installed.
+
 Claude Code and Codex share a session inbox. A message waits up to two hours
 for the next prompt, tool hook or stop. Only a verified idle destination can
 receive a wake. A busy or unverified agent stays queued.
