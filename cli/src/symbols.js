@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "./child.js";
 import { debugFailure } from "./conflicts.js";
 import { memroHome } from "./home.js";
+import { references, usedInTree } from "./symbol-uses.js";
 
 const MAX_FILE = 256 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -16,9 +17,25 @@ const check = deadline => {
   if (Date.now() >= deadline) throw new Error("symbol budget");
 };
 
+// Quotes, brackets and comment markers in a JS regex belong to the literal.
+// After a value the slash may instead be division.
+function regexEnd(source, at, previous) {
+  if (previous && !["=", "=>", "(", "[", "{", ",", ":", ";", "return", "?", "!", "|", "&"].includes(previous)) return;
+  let inClass = false;
+  for (let i = at + 1; i < source.length && source[i] !== "\n"; i++) {
+    if (source[i] === "\\") i++;
+    else if (source[i] === "[") inClass = true;
+    else if (source[i] === "]") inClass = false;
+    else if (source[i] === "/" && !inClass) {
+      while (/[a-z]/i.test(source[i + 1] || "")) i++;
+      return i + 1;
+    }
+  }
+}
+
 // Keep strings opaque, drop comments, and pair brackets once. Signatures can
 // cross lines and contain calls, annotations and nested defaults.
-function tokens(source, python, deadline) {
+function tokens(source, python, deadline, js = false) {
   const v = [], line = [], col = [], end = [], stack = [], docs = [];
   const word = /[\p{L}\p{N}_$]+|=>|->|:=|\S/uy;
   let row = 0, start = 0;
@@ -35,7 +52,9 @@ function tokens(source, python, deadline) {
     const comment = !python && source.startsWith("/*", i);
     const from = i;
     const first = row, column = i - start;
-    if (comment || c === '"' || c === "'" || c === "\x60") {
+    const regex = js && c === "/" && !comment && regexEnd(source, i, v.at(-1));
+    if (regex) i = regex;
+    else if (comment || c === '"' || c === "'" || c === "\x60") {
       const close = comment ? "*/" : python && source.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
       i += close.length;
       while (i < source.length && !source.startsWith(close, i)) {
@@ -82,7 +101,7 @@ const modifiers = new Set(["export", "default", "declare", "async", "abstract", 
   "protected", "private", "static", "readonly", "override", "get", "set"]);
 
 function braces(source, go, deadline) {
-  const { v, end, text, next, statement, docs } = tokens(source, false, deadline);
+  const { v, end, text, next, statement, docs } = tokens(source, false, deadline, !go);
   const rows = [], exports = new Set();
   function scan(from, limit, owner = "", group = "") {
     const fields = [];
@@ -244,10 +263,12 @@ function python(source, deadline) {
 
 // A parser takes one blob and returns declaration records. Its transient
 // comparison fields (body, parameters, result, shape, modifiers) stay local.
+const uses = lang => ({ source, file, patch, deadline }) =>
+  references(tokens(source, lang === "py", deadline, lang === "js"), lang, file, patch, deadline);
 export const symbolParsers = [
-  { matches: file => /\.[cm]?[jt]sx?$/i.test(file), parse: (s, deadline) => braces(s, false, deadline) },
-  { matches: file => /\.go$/i.test(file), parse: (s, deadline) => braces(s, true, deadline) },
-  { matches: file => /\.pyi?$/i.test(file), parse: python },
+  { matches: file => /\.[cm]?[jt]sx?$/i.test(file), parse: (s, deadline) => braces(s, false, deadline), uses: uses("js") },
+  { matches: file => /\.go$/i.test(file), parse: (s, deadline) => braces(s, true, deadline), uses: uses("go") },
+  { matches: file => /\.pyi?$/i.test(file), parse: python, uses: uses("py") },
 ];
 
 const comparisons = [["parameters", "parameters"], ["result", "return_type"], ["shape", "type"], ["modifiers", "modifiers"]];
@@ -370,6 +391,10 @@ async function readBlobs(run, files, parsers) {
     if (!parsers.some(p => p.matches(file))) continue;
     for (const id of [old, head]) if (oid(id) && !/^0+$/.test(id)) ids.add(id);
   }
+  return readObjects(run, ids);
+}
+
+async function readObjects(run, ids) {
   const blobs = new Map();
   if (!ids.size) return blobs;
   const data = await run(["cat-file", "--batch"], [...ids].join("\n") + "\n");
@@ -386,9 +411,39 @@ async function readBlobs(run, files, parsers) {
   return blobs;
 }
 
+async function treeIndex(run, head) {
+  let raw;
+  try { raw = await run(["ls-tree", "-rz", "--full-tree", head]); }
+  catch (err) {
+    if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return new Map();
+    throw err;
+  }
+  const tree = new Map();
+  for (const entry of raw.toString("utf8").split("\0")) {
+    const match = entry.match(/^100\d{3} blob ([a-f0-9]+)\t([\s\S]+)$/);
+    if (match) tree.set(match[2], match[1]);
+  }
+  return tree;
+}
+
+async function definitions(run, files, parsers, deadline) {
+  const blobs = await readBlobs(run, files, parsers);
+  const rows = [];
+  for (const f of files) {
+    check(deadline);
+    const before = blobs.get(f.old), after = blobs.get(f.head);
+    if (before === null || after === null) continue;
+    rows.push(...symbolsInFile({ ...f, before, after, parsers, deadline }));
+  }
+  return rows;
+}
+
 // Supply pinned head and mergeBase IDs from a status probe for a Git-free
 // cache hit. Otherwise resolve the requested branch before calculating its base.
-export async function changedSymbols(cwd, { base = "main", head = "HEAD", mergeBase,
+export const changedSymbols = (cwd, options) => scanSymbols("changed", cwd, options);
+export const usedSymbols = (cwd, options) => scanSymbols("used", cwd, options);
+
+async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
   budgetMs = 1500, deadline = Infinity, parsers = symbolParsers } = {}) {
   deadline = Math.min(deadline, Date.now() + budgetMs);
   const run = (args, input) => git(cwd, deadline, args, input);
@@ -398,24 +453,33 @@ export async function changedSymbols(cwd, { base = "main", head = "HEAD", mergeB
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", "v1", mergeBase + "-" + head + ".json");
+    const cache = path.join(memroHome(), ".memro", "symbols", "v1",
+      (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {
         const saved = JSON.parse(await fs.promises.readFile(cache, "utf8"));
         if (Array.isArray(saved)) return saved;
       } catch { /* absent or interrupted cache write */ }
     }
-    const diff = await run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
-      "--find-renames", "--raw", "--no-abbrev", "-z", "--patch", "--unified=0", mergeBase, head, "--"]);
+    const [diff, tree] = await Promise.all([
+      run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+        "--find-renames", "--raw", "--no-abbrev", "-z", "--patch", "--unified=0", mergeBase, head, "--"]),
+      mode === "used" ? treeIndex(run, head) : null,
+    ]);
     const files = filesInDiff(diff.toString("utf8"));
-    const blobs = await readBlobs(run, files, parsers);
-    const rows = [];
-    for (const f of files) {
-      check(deadline);
-      const before = blobs.get(f.old), after = blobs.get(f.head);
-      if (before === null || after === null) continue;
-      rows.push(...symbolsInFile({ ...f, before, after, parsers, deadline }));
+    // Even when the full tree is too large to index, the diff supplies
+    // the new blob IDs, so name-only references are still available.
+    if (tree && !tree.size) {
+      for (const f of files) if (oid(f.head) && !/^0+$/.test(f.head)) tree.set(f.file, f.head);
     }
+    const read = async paths => {
+      const ids = new Map(Array.from(paths, file => [file, tree.get(file)]));
+      const blobs = await readObjects(run, new Set(ids.values()));
+      return new Map([...ids].map(([file, id]) => [file, blobs.get(id)]));
+    };
+    const rows = mode === "used"
+      ? await usedInTree({ files, tree, read, parsers, deadline })
+      : await definitions(run, files, parsers, deadline);
     check(deadline);
     if (parsers === symbolParsers) {
       const tmp = cache + "." + randomUUID();
@@ -428,7 +492,7 @@ export async function changedSymbols(cwd, { base = "main", head = "HEAD", mergeB
     return rows;
   } catch {
     // Git errors can contain paths or source. Use the existing rate-limited diagnostic.
-    debugFailure("changed-symbols", Date.now() >= deadline ? "budget exhausted" : "scan unavailable");
+    debugFailure(mode + "-symbols", Date.now() >= deadline ? "budget exhausted" : "scan unavailable");
     return [];
   }
 }
