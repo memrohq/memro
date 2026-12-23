@@ -107,6 +107,18 @@ last installation and does not detect subsequent manual edits.
 With intent sharing disabled, the lifecycle report retains the platform
 and hook version. It omits tasks, paths, commands and summaries.
 
+## File holds without a status report
+
+A file lease can remain after a hook stops reporting or synced presence
+expires. For MCP claims that pass through the coordination hook, the hook
+adds a hostname tag to the intent. A failed status write can retry on the
+next MCP claim or heartbeat. Hooks never delay a claim waiting for a retry.
+
+`memro agents` uses the hold's reported machine or checkout host when the
+session has no card. It still says "no recent hook status". A hold alone
+does not count as a reporting agent in `memro machines`. Clients without
+a coordination hook can leave holds with no machine information.
+
 ## Status freshness
 
 A prompt replaces the task and clears the previous step. A tool that
