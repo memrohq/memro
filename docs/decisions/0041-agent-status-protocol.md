@@ -53,6 +53,38 @@ The message stays in the addressed session's inbox. A client needs working
 coordination hooks and a Herdr identity for immediate wake. Clients with
 only MCP access cannot publish a pane automatically.
 
+## Committed symbols (2026-12-24)
+
+Status v1 optionally carries two lists alongside `changed_files`. They use
+the same sharing preference and selected merge base. They describe committed
+work at the sampled HEAD. Staged, unstaged and untracked edits can appear in
+`changed_files` before they appear in either symbol list.
+
+- `changed_symbols` contains `name`, `kind`, `file` and `contract_changed`.
+  The flag is true for a contract change, false for a body-only edit and null
+  when only a Git hunk header identified the symbol.
+- `used_symbols` contains `name` and, when resolved, `file` for the definition.
+  An unresolved reference carries just its name. The caller path is excluded.
+
+Paths are relative to the repository root with forward slashes. The sender
+allows only these fields. It excludes source, signatures, arguments, diffs
+and local checkout paths. Repeated references to one name and definition
+file count once. Definitions are distinct by name, kind and file. A known
+contract change wins when several definitions share that identity.
+
+Each list retains at most 200 distinct entries. `changed_symbols_dropped`
+and `used_symbols_dropped` count additional distinct entries independently.
+With `share_intents: false`, neither the lists nor the counts are sent,
+including coordinator history. Older clients can ignore all four fields.
+
+A hook reads a bounded cache keyed by the merge base and head commit IDs.
+On a miss a working agent schedules a detached local worker. The worker has
+a shared 1.5-second budget for both scans and never renews a status lease.
+The hook sends its status immediately without symbol fields. The next normal
+refresh includes a ready result. Missing fields mean unavailable or private,
+while empty lists mean the scan found no symbols. The board shows the counts
+of reported entries, known contract changes and any omitted entries.
+
 ## Alternatives considered
 
 - Continue parsing the legacy status string: rejected because delimiters and
