@@ -116,6 +116,30 @@ test("branch deletion, removal and stale worktree pruning name the affected peer
   assert.equal(await check("git worktree prune --dry-run", { claims }), null);
 });
 
+test("prune finds a moved worktree claimed through a symlinked parent", async (t) => {
+  const parent = path.join(home, "physical");
+  const alias = path.join(home, "linked parent");
+  fs.mkdirSync(parent);
+  try {
+    fs.symlinkSync(parent, alias, process.platform === "win32" ? "junction" : "dir");
+  } catch (err) {
+    if (["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(err.code)) return t.skip("directory links unavailable");
+    throw err;
+  }
+  const group = path.join(parent, "group");
+  const tree = path.join(group, "topic");
+  fs.mkdirSync(group);
+  git(repo, "worktree", "add", "-q", "-b", "linked-topic", tree);
+  const claimed = path.join(alias, "group", "topic");
+  const checkout = process.platform === "win32" ? claimed.toUpperCase().replaceAll("\\", "/") : claimed;
+  const claims = [peer("codex:linked", checkout, "linked-topic")];
+  fs.renameSync(group, group + "-moved");
+  assert.match(text(await check("git worktree prune", { claims })), /codex:linked.*worktree list/);
+  assert.match(text(await check("git branch -D linked-topic", { claims })), /codex:linked.*branch --merged/);
+  const sibling = peer("codex:sibling", claimed + "-other", "linked-topic");
+  assert.equal(await check("git worktree prune", { claims: [sibling] }), null);
+});
+
 test("ordinary shell activity avoids the board and lookup failures fail open", async () => {
   let calls = 0;
   const active = async () => { calls++; throw Error("offline"); };
