@@ -182,8 +182,31 @@ jobs:
         working-directory: cli
       - run: node --test --test-timeout=90000 --test-concurrency=8
         working-directory: cli
+        env:
+          MEMRO_CONFORMANCE_DIR: ${{ runner.temp }}/memro-conformance
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-support-${{ matrix.os }}
+          path: ${{ runner.temp }}/memro-conformance/*.json
+          if-no-files-found: error
       - run: node bin/memro.js --help
         working-directory: cli
+
+  support:
+    name: Check adapter support documentation
+    needs: cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-support-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/memro-conformance
+      - run: node cli/scripts/support.mjs "$RUNNER_TEMP/memro-conformance" --check ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && '--main' || '' }}
 
   coordination-worktrees:
     name: Coordination v3 (fake worktree agents)
