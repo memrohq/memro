@@ -79,7 +79,7 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
   const leases = new Map(); // resource → lease
   const below = new Map(); // folder → resources held inside it, so overlap checks cost one lookup per level
@@ -144,7 +144,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ...(l.status ? { status: l.status } : {}),
   });
 
-  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
@@ -165,6 +165,16 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const fresh = !l;
     if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "" });
     else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, created: t, heartbeat: t, expires }));
+    // A hook may be a child of a short-lived shell or conflict worker. Only
+    // trust its parent after separate events have observed the same process.
+    if (parent !== undefined && !pid && resource.startsWith("agents/")) {
+      const candidate = Number.isSafeInteger(parent) && parent > 1 ? parent : 0;
+      if (l.parentCandidate !== candidate) {
+        l.parentCandidate = candidate;
+        l.parentSince = t;
+        l.pid = 0;
+      } else if (t - l.parentSince >= 1000) l.pid = candidate;
+    }
     if (fresh || intent) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
@@ -261,10 +271,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     "POST /coordination/events": addEvents,
   };
   /** Take over a claim this machine made in the cloud while the coordinator was down. */
-  function adopt({ resource, session, intent = "", expires }) {
+  function adopt({ resource, session, intent = "", expires, status, repo_id }) {
     resource = normalize(resource);
     if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
-    add({ id: crypto.randomUUID(), resource, session, intent, created: now(), heartbeat: now(), expires });
+    add({ id: crypto.randomUUID(), resource, session, intent, status, repo_id, created: now(), heartbeat: now(), expires });
     changed(session);
     return true;
   }
@@ -506,7 +516,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
   for (const cl of claims) {
     if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
     const expires = Date.parse(cl.expires_at);
-    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires })) continue;
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id })) continue;
     adopted++;
     await fetchImpl(`${cloud.api}/coordination/release`, {
       method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
