@@ -869,6 +869,22 @@ test("checkout of a tracked path keeps the discard warning", async () => {
   assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /would change the branch/);
 });
 
+test("finished agents do not block a shared branch move, live agents still do", async () => {
+  const { repo, tracked, peer, run } = branchMoveRepo("branch-move-ended-agent");
+  fs.writeFileSync(tracked, "uncommitted tracked change\n");
+  const checkout = locate(path.join(repo, "_"), repo).checkout;
+  const finished = { resource: "agents/claude-code:finished", session_id: "claude-code:finished", reason: `finished · old task [${checkout}]` };
+  serve(() => ({ claims: [finished] }));
+  assert.equal(await run("git switch target"), null);
+
+  serve(() => ({ claims: [finished, peer] }));
+  const out = await run("git switch target");
+  assert.equal(out?.hookSpecificOutput.permissionDecision, "deny");
+  const reason = out.hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /claude-code:peer/);
+  assert.doesNotMatch(reason, /claude-code:finished/);
+});
+
 test("destructive git is refused while another agent works in this checkout", async () => {
   const repo = path.join(TEST_DIR, "destructive-git");
   fs.mkdirSync(repo, { recursive: true });

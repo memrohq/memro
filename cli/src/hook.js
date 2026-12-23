@@ -1837,7 +1837,8 @@ export async function shellWritesAfter(input, cfg, session, tool) {
 async function othersHere(cfg, cwd, session) {
   const here = checkoutOf(cwd);
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const others = claims.filter((c) => c.session_id !== session && normalizedCheckout(whereOf(c.reason)) === normalizedCheckout(here));
+  const ended = coordination.endedSessions(claims);
+  const others = claims.filter((c) => c.session_id !== session && !ended.has(c.session_id) && normalizedCheckout(whereOf(c.reason)) === normalizedCheckout(here));
   const who = new Map();
   for (const c of others) {
     const s = who.get(c.session_id) || who.set(c.session_id, []).get(c.session_id);
