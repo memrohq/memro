@@ -209,18 +209,20 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Repo        string                 `json:"repo"`
-		Title       string                 `json:"title"`
-		Brief       string                 `json:"brief"`
-		After       []string               `json:"after"`
-		Base        string                 `json:"base"`
-		Machine     *string                `json:"machine"`
-		Assignee    string                 `json:"assignee"`
-		Reviewer    *string                `json:"reviewer"`
-		Review      string                 `json:"review"`
-		RetryPolicy store.TaskRetryPolicy  `json:"retry_policy"`
-		Requires    store.TaskRequirements `json:"requires"`
-		TestCommand *string                `json:"test_command"`
+		Repo           string                 `json:"repo"`
+		Title          string                 `json:"title"`
+		Brief          string                 `json:"brief"`
+		Paths          []string               `json:"paths"`
+		AllowDuplicate bool                   `json:"allow_duplicate"`
+		After          []string               `json:"after"`
+		Base           string                 `json:"base"`
+		Machine        *string                `json:"machine"`
+		Assignee       string                 `json:"assignee"`
+		Reviewer       *string                `json:"reviewer"`
+		Review         string                 `json:"review"`
+		RetryPolicy    store.TaskRetryPolicy  `json:"retry_policy"`
+		Requires       store.TaskRequirements `json:"requires"`
+		TestCommand    *string                `json:"test_command"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Brief) == "" {
 		httpError(w, 400, "repo, title, and brief are required")
@@ -278,7 +280,20 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	createdBy := taskActor(a, taskSession(r, a))
 	req.Title = safeTaskText(req.Title)
 	req.Brief = safeTaskText(req.Brief)
-	task := store.Task{ScopeKey: scope, TeamID: teamID(a), CreatedBy: createdBy, Repo: strings.TrimSpace(req.Repo), Title: strings.TrimSpace(req.Title), Brief: req.Brief, After: req.After, Base: req.Base, Machine: req.Machine, Assignee: req.Assignee, Reviewer: req.Reviewer, Review: req.Review, RetryPolicy: req.RetryPolicy, Requires: req.Requires, TestCommand: req.TestCommand}
+	req.Repo = safeTaskText(strings.TrimSpace(req.Repo))
+	for i := range req.Paths {
+		req.Paths[i] = safeTaskText(req.Paths[i])
+	}
+	overlaps, err := s.store.TaskOverlaps(r.Context(), scope, req.Repo, req.Title, req.Paths)
+	if err != nil {
+		taskInternalError(w, "Failed to check for overlapping work", err)
+		return
+	}
+	if len(overlaps) > 0 && !req.AllowDuplicate {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "possible duplicate work", "overlaps": overlaps})
+		return
+	}
+	task := store.Task{ScopeKey: scope, TeamID: teamID(a), CreatedBy: createdBy, Repo: req.Repo, Paths: req.Paths, Title: strings.TrimSpace(req.Title), Brief: req.Brief, After: req.After, Base: req.Base, Machine: req.Machine, Assignee: req.Assignee, Reviewer: req.Reviewer, Review: req.Review, RetryPolicy: req.RetryPolicy, Requires: req.Requires, TestCommand: req.TestCommand}
 	t, err := s.store.CreateTask(r.Context(), task)
 	if errors.Is(err, store.ErrTaskDependency) {
 		httpError(w, 400, err.Error())
@@ -298,7 +313,40 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.changed(scope)
+	if req.AllowDuplicate {
+		t.Overlaps = overlaps
+	}
 	writeJSON(w, 201, t)
+}
+
+func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskReadAllowed(w, a) {
+		return
+	}
+	var req struct {
+		Repo  string   `json:"repo"`
+		Title string   `json:"title"`
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" {
+		httpError(w, http.StatusBadRequest, "repo and title are required")
+		return
+	}
+	req.Repo = safeTaskText(strings.TrimSpace(req.Repo))
+	req.Title = safeTaskText(strings.TrimSpace(req.Title))
+	for i := range req.Paths {
+		req.Paths[i] = safeTaskText(req.Paths[i])
+	}
+	overlaps, err := s.store.TaskOverlaps(r.Context(), coordinationScope(a), req.Repo, req.Title, req.Paths)
+	if err != nil {
+		taskInternalError(w, "Failed to check for overlapping work", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"overlaps": overlaps})
 }
 func teamID(a Agent) *uuid.UUID {
 	if a.Team == nil {
@@ -795,20 +843,30 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		After    []string               `json:"after"`
-		Requires store.TaskRequirements `json:"requires"`
+		After    *[]string               `json:"after"`
+		Requires *store.TaskRequirements `json:"requires"`
+		Paths    *[]string               `json:"paths"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || req.After == nil {
-		httpError(w, 400, "after and requires are required")
+	if err = decodeJSON(body(r), &req); err != nil || (req.After == nil && req.Requires == nil && req.Paths == nil) {
+		httpError(w, 400, "after, requires, or paths are required")
 		return
 	}
-	for i := range req.After {
-		req.After[i] = safeTaskText(req.After[i])
+	if req.After != nil {
+		for i := range *req.After {
+			(*req.After)[i] = safeTaskText((*req.After)[i])
+		}
 	}
-	for i := range req.Requires.Repos {
-		req.Requires.Repos[i] = safeTaskText(req.Requires.Repos[i])
+	if req.Requires != nil {
+		for i := range req.Requires.Repos {
+			req.Requires.Repos[i] = safeTaskText(req.Requires.Repos[i])
+		}
 	}
-	t, err := s.store.UpdateTaskDependencies(r.Context(), coordinationScope(a), id, req.After, req.Requires, taskActor(a, taskSession(r, a)))
+	if req.Paths != nil {
+		for i := range *req.Paths {
+			(*req.Paths)[i] = safeTaskText((*req.Paths)[i])
+		}
+	}
+	t, err := s.store.UpdateTaskDependencies(r.Context(), coordinationScope(a), id, req.After, req.Requires, req.Paths, taskActor(a, taskSession(r, a)))
 	var cycle *store.TaskDependencyCycleError
 	if errors.As(err, &cycle) {
 		writeJSON(w, 400, map[string]any{"error": "dependency_cycle", "path": cycle.Path})
