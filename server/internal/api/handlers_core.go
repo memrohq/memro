@@ -390,10 +390,11 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.TeamID = a.teamFor(m)
-	if !s.saveMemory(w, r, a, m, "memory.create") {
+	saved, ok := s.saveMemory(w, r, a, m, "memory.create")
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, m)
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
@@ -584,18 +585,28 @@ func (s *Server) prepareMemory(w http.ResponseWriter, r *http.Request, a Agent, 
 
 // saveMemory enforces the soft cap, stores m, queues it for embedding and
 // fires side effects. It writes the error response and returns false on failure.
-func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) bool {
+func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) (*domain.Memory, bool) {
 	ctx := r.Context()
+	duplicate, err := s.store.FindDuplicateMemory(ctx, m)
+	if err != nil {
+		slog.Error("check duplicate memory", "err", err)
+		httpError(w, http.StatusInternalServerError, "Failed to check for duplicate memories")
+		return nil, false
+	}
+	if duplicate != nil {
+		duplicate.Deduplicated = true
+		return duplicate, true
+	}
 	if !s.prepareMemory(w, r, a, m) {
-		return false
+		return nil, false
 	}
 	if err := s.store.InsertMemory(ctx, m); err != nil {
 		slog.Error("store memory", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to store memory")
-		return false
+		return nil, false
 	}
 	s.afterMemoryCreated(r, a, m, action)
-	return true
+	return m, true
 }
 
 // allowWrite asks the quota policy whether the agent may add n memories and
