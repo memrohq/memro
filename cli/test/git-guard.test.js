@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execFileSync } from "../src/child.js";
+import { execFile, execFileSync } from "../src/child.js";
 import { isolateGit } from "../test-support/git-env.js";
 import { writeState } from "../src/status.js";
 import { gitGuard } from "../src/git-guard.js";
@@ -16,7 +16,12 @@ process.env.MEMRO_HOME = home;
 process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
 fs.mkdirSync(path.join(home, ".memro"));
 fs.writeFileSync(path.join(home, ".memro", "local.json"), '{"enabled":false}');
-const { run } = await import("../src/hook.js");
+const { run: runHook } = await import("../src/hook.js");
+// Adapter assertions cover event translation with real Git. Exercise the
+// production guard cap separately with a controlled clock and Git responses.
+const fixtureBudget = 10_000;
+const run = (event, cfg, tool) => runHook(event, cfg, tool, undefined,
+  (input, reply, opts) => gitGuard(input, reply, { ...opts, budgetMs: fixtureBudget }));
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: 5000 }).trim();
 const repo = path.join(home, "repo");
 const other = path.join(home, "other checkout");
@@ -29,9 +34,10 @@ const peer = (session, dir, branch, state = "working") => ({
 });
 const bob = peer("codex:bob", other, "topic");
 const text = (reply) => reply?.hookSpecificOutput?.additionalContext || "";
-async function check(command, { session = "codex:alice", cwd = repo, claims = [bob], post, reply = null, active, publish, deadline, tool = "codex" } = {}) {
+async function check(command, { session = "codex:alice", cwd = repo, claims = [bob], post, reply = null, active, publish, deadline, tool = "codex",
+  budgetMs = fixtureBudget, runGit = execFile } = {}) {
   const input = { cwd, hook_event_name: post ? "PostToolUse" : "PreToolUse", ...post };
-  return gitGuard(input, reply, { command, session, tool, deadline, publish, wipes: /^git (reset|checkout|restore|clean)\b/,
+  return gitGuard(input, reply, { command, session, tool, deadline, publish, budgetMs, execFile: runGit, wipes: /^git (reset|checkout|restore|clean)\b/,
     gitDirectory: (part) => part.cwd, active: active || (async () => ({ claims })) });
 }
 
@@ -83,6 +89,63 @@ test("force pushes use destination refs, live holds and confirmed successful pus
   await check(push, { session: "codex:bob", post: { exit_code: 0 } });
   assert.match(text(await check(force, { claims: [] })), /codex:bob.*published/);
   assert.equal(await check(force, { session: "codex:bob" }), null);
+});
+
+test("a slow Git startup can spend the shared budget on a confirmed push without extra probes", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const probes = [];
+  const runGit = (_git, args, { timeout }, done) => {
+    probes.push([args[0], timeout]);
+    now += 800;
+    if (timeout < 800) return done({ killed: true });
+    done(null, [path.join(repo, ".git"), repo, "main"].join("\n"));
+  };
+  const options = { runGit, budgetMs: null, active: () => new Promise(() => {}) };
+  await check("git push origin HEAD:slow", { ...options, session: "codex:bob", post: { exit_code: 0 } });
+  const warning = await check("git push --force origin slow", options);
+  assert.match(text(warning), /codex:bob.*slow.*--force-with-lease/);
+  assert.deepEqual(probes.map(([op]) => op), ["rev-parse", "rev-parse"]);
+  assert.ok(probes.every(([, ms]) => ms > 800 && ms <= 1250));
+});
+
+test("a slow reflog gets the remaining budget after the checkout probe", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const timeouts = [];
+  let pushed = false;
+  const runGit = (_git, args, { timeout }, done) => {
+    timeouts.push(timeout);
+    const checkout = args[0] === "rev-parse";
+    const elapsed = checkout ? 300 : 800;
+    now += elapsed;
+    if (timeout < elapsed) return done({ killed: true });
+    const tip = pushed ? "refs/remotes/origin/delayed@{0}\tabcd\tupdate by push" : "";
+    done(null, checkout ? [path.join(repo, ".git"), repo, "main"].join("\n") : tip);
+  };
+  const options = { runGit, budgetMs: null, claims: [] };
+  await check("git push origin delayed", { ...options, session: "cursor:bob", tool: "cursor" });
+  pushed = true;
+  const result = await check("git push --force origin delayed", options);
+  assert.match(text(result), /cursor:bob.*delayed/);
+  assert.equal(timeouts.length, 4);
+  assert.ok(timeouts[0] <= 1250);
+  assert.equal(timeouts[3], timeouts[2] - 300);
+});
+
+test("an exhausted Git budget fails open and logs once without command details", async (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const reply = { permission: "ask" };
+  const runGit = (_git, _args, _opts, done) => done({ killed: true });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await check("git push -f origin sensitive-target", { reply, runGit }), reply);
+  }
+  const log = fs.readFileSync(path.join(home, ".memro", "hooks", "log.jsonl"), "utf8");
+  const failures = log.trim().split("\n").map((s) => JSON.parse(s))
+    .filter((e) => e.operation === "git-guard" && e.detail === "deadline exceeded");
+  assert.equal(failures.length, 1);
+  assert.doesNotMatch(log, /sensitive-target/);
 });
 
 test("shared checkout warnings preserve existing permission gates and ignore other machines", async () => {
@@ -186,6 +249,26 @@ test("a pre-only push needs a changed remote-tracking reflog before it counts", 
   await check(push, attempt);
   git(repo, "update-ref", "--create-reflog", "-m", "update by push", "refs/remotes/origin/preview", "HEAD");
   assert.match(text(await check("git push -f origin preview")), /cursor:owner.*--force-with-lease/);
+});
+
+test("one reflog query covers a multi-ref push, ignoring missing refs and a newer fetch", async () => {
+  const probes = [];
+  const runGit = (file, args, options, done) => {
+    probes.push(args[0]);
+    return execFile(file, args, options, done);
+  };
+  git(repo, "commit", "--allow-empty", "-qm", "new tip");
+  const refs = "origin team/first team/second fetched missing";
+  await check("git push " + refs, { runGit, tool: "cursor", session: "cursor:owner" });
+  for (const name of ["team/first", "team/second", "fetched"]) {
+    git(repo, "update-ref", "--create-reflog", "-m", "update by push", "refs/remotes/origin/" + name, "HEAD");
+  }
+  git(repo, "update-ref", "-m", "fetch origin", "refs/remotes/origin/fetched", "HEAD~1");
+  const result = text(await check("git push -f " + refs, { runGit, claims: [] }));
+  assert.match(result, /cursor:owner.*team\/first/);
+  assert.match(result, /cursor:owner.*team\/second/);
+  assert.doesNotMatch(result, /fetched|missing/);
+  assert.deepEqual(probes, ["rev-parse", "log", "rev-parse", "log"]);
 });
 
 test("push evidence travels by opaque intent only for the same repository with sharing enabled", async () => {
