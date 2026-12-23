@@ -93,6 +93,20 @@ Pre-tool-only clients can report an intended edit even if it later fails.
 VS Code Copilot and Windsurf currently provide lifecycle events only, so
 their cards use the supplied workspace directory.
 
+## Hook version
+
+Each new status v1 report includes `hook`, the installed CLI package version
+followed by `+` and the first 12 lowercase hexadecimal digits of the installed
+hook's SHA-256 digest. Installation normalizes line endings to LF and writes
+`hook-version.json` next to the script. Hooks read this stamp without running
+Git or contacting a service. Missing or invalid metadata yields `unknown`.
+Older senders may omit the field. Compare known values with the expected
+build to identify machines needing a reinstall. The stamp describes the
+last installation and does not detect subsequent manual edits.
+
+With intent sharing disabled, the lifecycle report retains the platform
+and hook version. It omits tasks, paths, commands and summaries.
+
 ## Status freshness
 
 A prompt replaces the task and clears the previous step. A tool that

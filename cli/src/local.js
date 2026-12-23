@@ -78,6 +78,11 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .filter((p) => String(p.resource || "").startsWith("agents/"))
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
+// Keep version and platform visible without publishing tasks or checkout data.
+function lifecycleStatus({ v, state, state_since, tool, machine, platform, hook }) {
+  return { v, state, state_since, tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown" };
+}
+
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
@@ -122,7 +127,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
           summary: l.status.summary || "Agent process exited unexpectedly." };
         history = [...history.filter((item) => item.resource !== l.resource), { resource: l.resource, session: l.session,
           since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
-          intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : { v: status.v, state: status.state, state_since: status.state_since, tool: status.tool, machine: status.machine } }].slice(-500);
+          intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : lifecycleStatus(status) }].slice(-500);
         drop(l.resource);
         changed(l.session);
         continue;
@@ -194,7 +199,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       history = [...history.filter((item) => item.resource !== resource), {
         resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : l.status.state,
-        status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine },
+        status: shareIntents ? l.status : lifecycleStatus(l.status),
       }].slice(-500);
     }
     drop(resource);
@@ -245,9 +250,10 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         resource: l.resource, session: l.session, since: iso(l.created),
         repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
-        ...(l.status ? { status: shareIntents ? l.status : { v: l.status.v, state: l.status.state, state_since: l.status.state_since, tool: l.status.tool, machine: l.status.machine } } : {}),
+        ...(l.status ? { status: shareIntents ? l.status : lifecycleStatus(l.status) } : {}),
       })),
-      history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: h.intent, repo_id: h.repo_id, sync_mode: syncMode, status: h.status })),
+      history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: shareIntents ? h.intent : h.status?.state,
+        repo_id: h.repo_id, sync_mode: syncMode, status: shareIntents || !h.status ? h.status : lifecycleStatus(h.status) })),
       events: sent.slice(0, 200),
     };
     return {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
+import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess } from "./workspace.js";
 
 import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
@@ -1195,51 +1195,54 @@ async function agentStatus(api, key, to) {
 }
 
 function promptHerdr(status, to, run, has) {
-  const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
-  if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
-  const workspace = status.status?.workspace;
-  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== m[2]) {
+  const reason = status?.reason || "";
+  const tag = herdrOf(reason).match(/^herdr (\S+) (\S+)@(.+)$/);
+  const meta = status?.status;
+  const workspace = meta?.workspace;
+  // Older hooks only published a checkout and sometimes an inherited pane.
+  // Require a full sortable-ID hash and a typed live match for these leases.
+  const legacy = !meta?.v && !workspace && !appOf(reason) && /^[\w-]+:[a-f0-9]{12}$/.test(to);
+  const host = tag?.[3] || (legacy && whereOf(reason).match(/@([^@]+)$/)?.[1]);
+  if (!host) return { woke: false, reason: "this agent has no Herdr workspace" };
+  if (!/^idle\b/.test(reason) || (meta?.state && meta.state !== "idle")) return { woke: false, reason: "the agent is not idle" };
+  if ((meta?.machine && meta.machine !== host) || (status.session_id && status.session_id !== to)
+      || (!legacy && (workspace?.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== tag[2]))) {
     return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
   }
   if (!has("herdr")) return { woke: false, reason: "the Herdr CLI is not installed here" };
-  const sessionPrefix = (to.split(":")[1] || "").toLowerCase();
-  if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
-  const promptVerified = (where) => {
-    const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
-    let matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
-    if ((matches.length !== 1 || matches[0]?.pane_id !== workspace.id) && workspace.source === "codex_ancestry") {
-      // A Codex hook can prove its Herdr pane through foreground_cwd and its
-      // process ancestry even when Herdr has no native session ID to list.
-      const checkoutTag = status.status?.checkout || whereOf(status.reason);
-      const split = checkoutTag.lastIndexOf("@");
-      const cwd = split > 0 && checkoutTag.slice(split + 1) === m[3] ? checkoutTag.slice(0, split) : "";
-      const samePath = (a, b) => {
-        if (!a || !b) return false;
-        const real = (value) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
-        return real(a) === real(b);
-      };
-      matches = cwd ? (result?.agents || []).filter((a) => a.pane_id === workspace.id
-        && String(a.agent || "").toLowerCase() === "codex" && samePath(a.foreground_cwd, cwd)) : [];
-    }
-    if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
-    run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
-    return true;
+  if ((to.split(":")[1] || "").length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
+  const lookup = (where) => {
+    const agents = listHerdr(run, where, 15000);
+    const agent = herdrAgent(agents, to) || (workspace && sameHerdrProcess(agents, to, workspace, run, where));
+    if (!agent || (agent.agent_status && agent.agent_status !== "idle")) return null;
+    if (legacy && !agent.agent) return null;
+    if (tag && agent.pane_id !== tag[2]) return null;
+    return agent.pane_id;
   };
+  const refused = { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
   try {
-    if (m[3] === os.hostname()) {
-      return promptVerified(["--session", m[1]])
-        ? { woke: true, reason: "" }
-        : { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    let where = ["--session", tag?.[1] || "default"];
+    if (host !== os.hostname()) {
+      const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 5000,
+      }));
+      const routes = [];
+      for (const machine of machines) {
+        if (machine.enabled === false || !(machine.id || machine.label)) continue;
+        const route = ["--machine", machine.id || machine.label];
+        try {
+          if (lookup(route)) routes.push(route);
+        } catch { /* unavailable profile */ }
+      }
+      if (routes.length !== 1) return refused;
+      where = routes[0];
     }
-    const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
-    for (const machine of machines.filter((x) => x.enabled !== false)) {
-      const where = ["--machine", machine.id || machine.label];
-      try {
-        if (promptVerified(where)) return { woke: true, reason: "" };
-      } catch { /* that machine is offline or has an older herdr: try the next */ }
-    }
-    return { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    // Recheck the selected remote after scanning. Never retry an uncertain
+    // submission on another machine, even if the SSH response was lost.
+    const pane = lookup(where);
+    if (!pane) return refused;
+    run("herdr", [...where, "agent", "prompt", pane, WAKE], { stdio: "ignore", windowsHide: true, timeout: 15000 });
+    return { woke: true, reason: "" };
   } catch {
     return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
   }
