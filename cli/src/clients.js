@@ -437,6 +437,7 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
     const source = new URL(`./${module}`, import.meta.url);
     if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
   }
+  fs.copyFileSync(new URL("./pr-events.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "pr-events.js"));
   fs.copyFileSync(new URL("./status.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "status.js"));
   // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
   fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));

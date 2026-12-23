@@ -734,6 +734,11 @@ async function agents(opts) {
     if (st?.sync_mode) console.log(ui.c.dim("  sync mode: " + st.sync_mode));
     console.log(`${session.padEnd(width)}${st ? `${untagged(st.reason)}  ${ui.c.dim(ago(st.heartbeat_at))}` : ui.c.dim("no status (MCP tools only)")}`);
     for (const f of files) console.log(ui.c.dim(`${"".padEnd(width)}holds ${f}`));
+    const change = st?.status?.results?.last_pr;
+    if (change && ["opened", "updated", "merged"].includes(change.action)
+        && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(change.url)) {
+      console.log(ui.c.dim(`${"".padEnd(width)}PR ${change.action} ${change.url}`));
+    }
   }
   if ([...bySession.values()].some((r) => !r.status && r.files.length)) {
     console.log(ui.c.dim("\nA file held by a window that's gone stays held until its claim expires; free it with `npx memro-cli release <file>`."));

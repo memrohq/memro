@@ -81,3 +81,27 @@ file hold clears when the holder finishes editing.
 
 Covered by the server's `TestStuck*` tests, `cli/test/hook.test.js` and
 memrod's `TestStuckAdviceDoesNotStartATurn`.
+
+## Pull request activity
+
+With intent sharing enabled, a hook that observes a GitHub PR change
+adds the link to `status.results.prs` and records the latest action in
+`results.last_pr`. A fresh action appears as the current step and in
+`memro agents`. One inbox event carries the action, canonical URL and
+revision fingerprint. The event expires after two hours. Each receiving
+session shows a given change once, at a prompt. It does not wake a pane.
+
+Claude Code and Codex use post-tool evidence from GitHub CLI or GitHub
+MCP mutations and Git pushes. A relevant operation can trigger a bounded
+`gh pr view` lookup. Gemini CLI, Cursor, OpenCode and Antigravity can
+compare before and after snapshots when the adapter exposes the command.
+No background GitHub polling is required. Missing GitHub CLI access,
+unsupported commands, long-running operations and offline delivery can
+leave gaps. A push to a branch other than the active one is not reliably
+attributable.
+
+Claude Code, Codex, Gemini CLI, OpenCode and Antigravity can receive a
+notice in prompt context. Current Cursor, VS Code and Windsurf adapters
+cannot inject this prompt notice. VS Code and Windsurf also lack tool
+results here. These clients can still use the agent list. A session that
+does not run another prompt before expiry can miss the notice.
