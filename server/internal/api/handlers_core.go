@@ -594,6 +594,7 @@ func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *
 		return nil, false
 	}
 	if duplicate != nil {
+		duplicate.Deduplicated = true
 		return duplicate, true
 	}
 	if !s.prepareMemory(w, r, a, m) {
