@@ -58,6 +58,7 @@ each decision; don't rewrite old ones — supersede them with a new record.
 | [0051](0051-agent-control-roles.md) | Roles for agent control | 2026-12-23 | Accepted |
 | [0052](0052-access-requests.md) | Ask the owner for access | 2026-12-23 | Accepted |
 | [0053](0053-two-accounts-one-project.md) | Two accounts on one project | 2026-12-23 | Accepted |
+| [0054](0054-integration-agent-and-push-relay.md) | Integration agent, merge queue and push relay | 2026-12-24 | Proposed |
 
 Template:
 
