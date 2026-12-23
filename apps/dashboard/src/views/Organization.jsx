@@ -82,7 +82,7 @@ export default function Organization({ apiBase, auth, onCopy, notify, inviteToke
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <PageHeader title="Organization" description="Manage your team, shared memory, invitations, and usage.">
+      <PageHeader title="Organization" description="Manage your team, shared memory, invitations and usage. Owners and admins can open a member's memories; every view is logged.">
         {orgs?.length > 1 && (
           <select className="input h-9 w-auto" value={orgId || ""} onChange={(e) => setOrgId(e.target.value)} aria-label="Organisation">
             {orgs.map((o) => <option key={o.tenant_id} value={o.tenant_id}>{o.name}</option>)}
