@@ -13,7 +13,7 @@ import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProjec
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
 import { rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, renderAgents, renderMachines } from "./board.js";
+import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
 import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -816,6 +816,12 @@ export function agentRows(claims, local = readState, now = Date.now()) {
     const item = row(session);
     if (!agent) {
       if (!item.files.includes(c.resource)) item.files.push(c.resource);
+      const host = claimMachine(c);
+      const at = Date.parse(c.heartbeat_at || c.created_at) || 0;
+      if (host && (!item.holdHost || at > item.holdAt)) {
+        item.holdHost = host;
+        item.holdAt = at;
+      }
       continue;
     }
     const stamp = Date.parse(c.heartbeat_at || c.created_at) || 0;
@@ -827,6 +833,7 @@ export function agentRows(claims, local = readState, now = Date.now()) {
     if (item.status || !/^[\w-]+:[\w-]+$/.test(session)) continue;
     // This is local evidence, never a claim of successful cloud delivery.
     // Only display lifecycle data, even when the cached task is visible.
+    if (item.holdHost && item.holdHost.toLowerCase() !== os.hostname().toLowerCase()) continue;
     const { at, status } = local(session);
     if (status?.v !== 1 || status.machine !== os.hostname() || !Number.isFinite(at)
         || now < at || now - at > 60_000 || !["idle", "working", "waiting_for_you"].includes(status.state)) continue;

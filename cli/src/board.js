@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import os from "node:os";
-import { TOOLS, redactTask, untagged, whereOf } from "./hook.js";
+import { TOOLS, redactTask, untagged, whereOf, machineOf } from "./hook.js";
 
 const platforms = { win32: "Windows", windows: "Windows", mac: "macOS", darwin: "macOS", macos: "macOS", linux: "Linux" };
 const text = (s) => typeof s === "string" ? redactTask(stripVTControlCharacters(s)
@@ -31,13 +31,20 @@ function age(at, now) {
 }
 
 const legacyStates = /^(working|idle|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
-function describe(session, { status: claim, files }) {
+// Use only host metadata. A hold says nothing about the agent's state.
+export function claimMachine(claim) {
+  const reason = text(claim.reason || claim.intent);
+  const checkout = text(claim.status?.checkout) || whereOf(reason);
+  return text(claim.status?.machine) || text(machineOf(reason)) ||
+    (/^(?:[a-z]:[\\/]|[\\/])/i.test(checkout) && checkout.match(/@([^@]+)$/)?.[1]) || text(claim.machine);
+}
+
+function describe(session, { status: claim, files, holdHost }) {
   const status = claim?.status || {};
   const reason = text(claim?.reason);
   const local = !claim?.resource && reason.endsWith(" (local hook)");
   const label = untagged(reason);
-  const checkout = text(status.checkout) || whereOf(reason);
-  const host = text(status.machine) || checkout.match(/@([^@]+)$/)?.[1] || (local ? os.hostname() : "");
+  const host = (claim && claimMachine(claim)) || holdHost || (local ? os.hostname() : "");
   const state = (text(status.state) || label.match(legacyStates)?.[1] || "unknown").toLowerCase().replaceAll(" ", "_");
   const osName = text(status.platform).toLowerCase();
   const platform = Object.hasOwn(platforms, osName) ? platforms[osName] : "";

@@ -107,12 +107,24 @@ last installation and does not detect subsequent manual edits.
 With intent sharing disabled, the lifecycle report retains the platform
 and hook version. It omits tasks, paths, commands and summaries.
 
+## File holds without a status report
+
+A file lease can remain after a hook stops reporting or synced presence
+expires. For MCP claims that pass through the coordination hook, the hook
+adds a hostname tag to the intent. A failed status write can retry on the
+next MCP claim or heartbeat. Hooks never delay a claim waiting for a retry.
+
+`memro agents` uses the hold's reported machine or checkout host when the
+session has no card. It still says "no recent hook status". A hold alone
+does not count as a reporting agent in `memro machines`. Clients without
+a coordination hook can leave holds with no machine information.
+
 ## Status freshness
 
 A prompt replaces the task and clears the previous step. A tool that
 exposes its current plan can also update the task. While a session is
 working, hooks sample ordinary tool activity at ten-second intervals.
-The first concrete step, state changes, new PR links and test outcomes
+The first concrete step, state changes, PR mutations and test outcomes
 can update immediately. The existing Git snapshot can lag by up to
 30 seconds. The local coordinator batches these updates and preserves
 the status when taking over a cloud lease.
@@ -139,7 +151,8 @@ and a suggested next step for each finding.
 
 | Finding | When it appears |
 |---|---|
-| `wait_cycle` | Each agent in a cycle waits for a file or resource held by another member. |
+| `wait_cycle` | A cycle includes a wait for a live hold. Named sessions on queued or blocked tasks can also wait through `after` dependencies. |
+| `long_wait` | A resource wait has lasted at least one minute within the current two-minute window. A cycle or inactive holder takes precedence. |
 | `task_cycle` | Unfinished tasks depend on each other through `after`. This check runs when the dispatcher tables exist. |
 | `idle_hold` | Another agent waits on a holder that has been idle or waiting for you for 15 minutes. Set `MEMRO_STUCK_HOLD_MINUTES` on the server to change this. |
 | `unanswered` | A question or approval has waited 10 minutes. Set `MEMRO_STUCK_QUESTION_MINUTES` on the server to change this. The board marks it `needs_human` and queues a note in `inbox/user`. |
@@ -150,21 +163,32 @@ A successful retry, release or expiry clears the wait. Advisory holds and
 edits allowed in a different checkout never block. A working holder alone
 never triggers an inactivity warning.
 
-Each involved session gets one inbox note per finding at its next prompt,
-within the usual two-hour delivery window. Repeated scans share a notice ID.
+For cycles, long waits and inactive holders, each entry in `stuck` has
+`needs_human` set and a `waiting_reason` naming the participants. A session
+waiting outside a cycle does not become part of it. The board preserves
+each agent's own status and any outstanding approval.
+
+The long-wait timer starts at the earliest observed refusal in the current
+window against the same live blocker. A retry keeps the wait visible.
+Long waits appear on board reads only. Other findings send each involved
+session one inbox note at its next prompt within the usual two-hour
+delivery window. Repeated scans share a notice ID.
 Advice never starts a turn, holds Stop open, releases a resource, changes a
 task or answers an approval. Use `memro send` to coordinate with the holder.
 For cloud resources the holder can use `memro unclaim` when safe. A local
 file hold clears when the holder finishes editing.
 
-Covered by the server's `TestStuck*` tests, `cli/test/hook.test.js` and
+Covered by the server's `TestStuck*` and `TestDeadlock*` tests, `cli/test/hook.test.js` and
 memrod's `TestStuckAdviceDoesNotStartATurn`.
 
 ## Pull request activity
 
 With intent sharing enabled, a hook that observes a GitHub PR change
-adds the link to `status.results.prs` and records the latest action in
-`results.last_pr`. A fresh action appears as the current step and in
+records the latest action in `results.last_pr`. Only PRs the session opened,
+pushed to or merged enter `status.results.prs`. It retains ten unique links,
+most recent action first. Viewing a PR, pasting a link or editing metadata
+does not add a link. Older unverified lists clear on the next status report.
+A fresh action appears as the current step and in
 `memro agents`. One inbox event carries the action, canonical URL and
 revision fingerprint. The event expires after two hours. Each receiving
 session shows a given change once, at a prompt. It does not wake a pane.

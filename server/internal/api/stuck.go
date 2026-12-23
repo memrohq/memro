@@ -35,7 +35,7 @@ func (s *Server) scanStuck(ctx context.Context, scope string, leases []store.Lea
 	if items == nil {
 		return []store.Stuck{}
 	}
-	return items
+	return boardWaitingReasons(items)
 }
 
 // A silent agent has no hook to run a timer. Scan independently of the

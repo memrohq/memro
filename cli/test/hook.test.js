@@ -1244,11 +1244,37 @@ test("Memro's MCP coordination calls get this window as their holder; other MCP 
   serve(() => assert.fail("no call expected"));
   const mcp = (tool_name, tool_input) => ({ hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: "/w", tool_name, tool_input });
   const out = await handle(mcp("mcp__memro__claim_task", { resource: "memro/cli", intent: "x" }), cfg);
-  assert.deepEqual(out.hookSpecificOutput.updatedInput, { resource: "memro/cli", intent: "x", holder_session: "claude-code:abcdef12" });
+  assert.deepEqual(out.hookSpecificOutput.updatedInput, { resource: "memro/cli", intent: "x [memro-machine:" + os.hostname() + "]", holder_session: "claude-code:abcdef12" });
   assert.equal(out.hookSpecificOutput.permissionDecision, "allow");
   assert.equal((await handle(mcp("mcp__memro__release_task", { resource: "r" }), cfg, "codex")).hookSpecificOutput.updatedInput.holder_session, "codex:abcdef12");
   assert.equal(await handle(mcp("mcp__memro__recall", { query: "q" }), cfg), null);
   assert.equal(await handle(mcp("mcp__other__claim_task", {}), cfg), null);
+});
+
+test("an MCP hold retries a failed status report under the same session and tags only the host", async () => {
+  for (const tool of ["codex", "claude-code"]) {
+    let posts = 0;
+    const session_id = "01923456-789a-7bcd-8123-123456789abc";
+    const base = { session_id, hook_event_name: "PreToolUse", cwd: TEST_DIR };
+    const expected = sessionOf(base, tool);
+    serve((route, body) => {
+      if (body?.status) {
+        assert.equal(body.resource, "agents/" + expected);
+        if (++posts === 1) throw Error("offline");
+      }
+      return { granted: true, claims: [], intents: [] };
+    });
+    await handle({ ...base, tool_name: "Read", tool_input: { file_path: "a" } }, cfg, tool);
+    const claim = { ...base, tool_name: "mcp__memro__claim_task", tool_input: { resource: "repo/a", intent: "work" } };
+    const updated = (await handle(claim, cfg, tool)).hookSpecificOutput.updatedInput;
+    assert.equal(updated.holder_session, expected);
+    assert.equal(updated.intent, "work [memro-machine:" + os.hostname() + "]");
+    assert.equal(whereOf(updated.intent), "");
+    assert.equal(posts, 2);
+    const again = (await handle({ ...claim, tool_input: updated }, cfg, tool)).hookSpecificOutput.updatedInput;
+    assert.deepEqual(again, updated);
+    assert.equal(posts, 2, "successful reports stay coalesced");
+  }
 });
 
 test("the status names the task from the prompt, and keeps it after the turn", async () => {

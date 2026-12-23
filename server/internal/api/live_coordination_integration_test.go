@@ -41,10 +41,15 @@ func TestCoordinationEventsRecordAndList(t *testing.T) {
 	code, b := e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{
 		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "deny", "resource": "shop/./cart.js", "holder": "codex:bb"},
 		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "git-deny", "detail": "git stash"},
+		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "future-client-event", "detail": "must be skipped"},
 	}}), nil)
-	e.must(204, code, b, "post events")
-	code, b = e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{{"outcome": "exploded"}}}), nil)
-	e.must(400, code, b, "unknown outcome")
+	e.must(200, code, b, "post events")
+	var postResult struct {
+		SkippedEvents int `json:"skipped_events"`
+	}
+	if err := json.Unmarshal(b, &postResult); err != nil || postResult.SkippedEvents != 1 {
+		t.Fatalf("post result = %s, err=%v; want one skipped event", b, err)
+	}
 	code, b = e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{}}), nil)
 	e.must(400, code, b, "no events")
 
@@ -143,8 +148,53 @@ func TestOfflineSyncOverlapNotifiesBothSessions(t *testing.T) {
 			}},
 		}), nil)
 	}
-	code, body := syncMachine("machine-a", "session-a", "shop/cart.js", false)
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-a", "changed": true,
+		"leases":  []map[string]any{{"session": "session-a", "resource": "shop/cart.js", "repo_id": "stable-shop-id", "sync_mode": "fast", "intent": "editing cart"}},
+		"history": []map[string]any{{"resource": "agents/finished-session", "session": "finished-session", "since": time.Now().UTC().Add(-time.Minute), "intent": "finished · task done", "status": map[string]any{"v": 1, "state": "finished", "state_since": time.Now().UTC().Add(-time.Minute)}}},
+		"events":  []map[string]any{{"session": "session-a", "outcome": "future-client-event", "detail": "must be skipped"}},
+	}), nil)
 	e.must(200, code, body, "first machine sync")
+	var firstSync struct {
+		SkippedEvents int `json:"skipped_events"`
+	}
+	if err := json.Unmarshal(body, &firstSync); err != nil || firstSync.SkippedEvents != 1 {
+		t.Fatalf("first sync = %s, err=%v; unknown event must not block presence", body, err)
+	}
+	code, body = e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, body, "active after sync with unknown event")
+	var activeAfterFirst map[string]any
+	if err := json.Unmarshal(body, &activeAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+	claims, _ := activeAfterFirst["claims"].([]any)
+	foundMachine := false
+	for _, raw := range claims {
+		claim, _ := raw.(map[string]any)
+		if claim["machine"] == "machine-a" && claim["resource"] == "shop/cart.js" {
+			foundMachine = true
+		}
+	}
+	if !foundMachine {
+		t.Fatalf("sync with an unknown event did not apply leases: %s", body)
+	}
+	code, body = e.do(&a, "v2", "GET", "/coordination/board", nil, nil)
+	e.must(200, code, body, "board after sync with unknown event")
+	var board struct {
+		Leases []store.Lease `json:"leases"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	foundHistory := false
+	for _, lease := range board.Leases {
+		if lease.HolderSession == "finished-session" && lease.ReleasedAt != nil {
+			foundHistory = true
+		}
+	}
+	if !foundHistory {
+		t.Fatalf("sync with an unknown event did not apply history: %s", body)
+	}
 	// Establish a recent heartbeat for B, then tell the server it went offline
 	// before reconnecting with an overlapping local claim.
 	code, body = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"machine_id": "machine-b", "leases": []any{}}), nil)
@@ -152,7 +202,8 @@ func TestOfflineSyncOverlapNotifiesBothSessions(t *testing.T) {
 	code, body = syncMachine("machine-b", "session-b", "shop/cart.js", true)
 	e.must(200, code, body, "reconnecting machine sync")
 	var syncResult struct {
-		Presence []store.Presence `json:"presence"`
+		Presence      []store.Presence `json:"presence"`
+		SkippedEvents int              `json:"skipped_events"`
 	}
 	if err := json.Unmarshal(body, &syncResult); err != nil {
 		t.Fatal(err)
