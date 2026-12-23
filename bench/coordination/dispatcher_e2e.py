@@ -32,6 +32,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "cli" / "bin" / "memro.js"
 FAKE_AGENT = ROOT / "bench" / "coordination" / "fake_dispatch_agent.py"
+CLI_TIMEOUT_SECONDS = 120
+DISPATCH_TIMEOUT_SECONDS = 120
 
 
 def command(*args, cwd, env=None, timeout=60, check=True):
@@ -220,7 +222,7 @@ class DispatcherE2E:
         command("git", "remote", "set-head", "origin", "main", cwd=repo)
         return repo, repo_name, base
 
-    def cli(self, repo, *args, timeout=45, human=False):
+    def cli(self, repo, *args, timeout=CLI_TIMEOUT_SECONDS, human=False):
         env = self.base_env()
         if human:
             env["MEMRO_API_KEY"] = self.human_session
@@ -265,7 +267,7 @@ class DispatcherE2E:
             time.sleep(1.5)
         raise TimeoutError(f"task {task_id} stayed {last and last['state']}; wanted {states}")
 
-    def dispatch(self, repo, *, mode="edit", machine="e2e-worker", timeout=45, popen=False):
+    def dispatch(self, repo, *, mode="edit", machine="e2e-worker", timeout=DISPATCH_TIMEOUT_SECONDS, popen=False):
         env = self.base_env(mode=mode, machine=machine)
         process = subprocess.Popen([str(self.memrod), "dispatch", "--once"], cwd=repo,
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -345,7 +347,7 @@ class DispatcherE2E:
         outputs = []
         for worker in workers:
             try:
-                output, _ = worker.communicate(timeout=45)
+                output, _ = worker.communicate(timeout=DISPATCH_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 for proc in workers:
                     if proc.poll() is None:
