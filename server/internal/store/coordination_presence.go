@@ -28,6 +28,7 @@ type Presence struct {
 
 // ReplacePresence makes rows the whole of what a machine holds now.
 func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence) error {
+	machine = NormalizeMachineID(machine)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -43,8 +44,8 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 	if len(rows) > 0 {
 		sessions, resources, intents, repos, modes, since, statuses := make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]time.Time, len(rows)), make([]string, len(rows))
 		for i, r := range rows {
-			sessions[i], resources[i], intents[i], since[i] = sessionOrDefault(r.Session), NormalizeResource(r.Resource), r.Intent, r.Since
-			repos[i], modes[i] = r.RepoID, r.SyncMode
+			sessions[i], resources[i], intents[i], since[i] = sessionOrDefault(r.Session), NormalizeResourceForRepo(r.Resource, r.RepoID), r.Intent, r.Since
+			repos[i], modes[i] = NormalizeRepoID(r.RepoID), r.SyncMode
 			if json.Valid(r.Status) {
 				statuses[i] = string(r.Status)
 			} else {
@@ -81,7 +82,7 @@ func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string
 		if state != "finished" && state != "stopped" && state != "crashed" {
 			continue
 		}
-		resource := NormalizeResource(row.Resource)
+		resource := NormalizeResourceForRepo(row.Resource, row.RepoID)
 		intent := row.Intent
 		if intent == "" {
 			intent = state
@@ -114,6 +115,7 @@ func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string
 // LastPresenceSync tells sync reconciliation whether this machine was absent
 // long enough for overlapping edits to have happened without shared presence.
 func (s *Store) LastPresenceSync(ctx context.Context, scopeKey, machine string) (time.Time, bool, error) {
+	machine = NormalizeMachineID(machine)
 	var last time.Time
 	var found bool
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_machine_syncs WHERE scope_key=$1 AND machine_id=$2), COALESCE((SELECT updated_at FROM coordination_machine_syncs WHERE scope_key=$1 AND machine_id=$2), NOW())`, scopeKey, machine).Scan(&found, &last)
@@ -126,6 +128,7 @@ func (s *Store) LastPresenceSync(ctx context.Context, scopeKey, machine string) 
 // FreshPresence lists what machines other than `except` hold, from syncs in
 // the last PresenceFresh. except "" lists every machine.
 func (s *Store) FreshPresence(ctx context.Context, scopeKey, except string) ([]Presence, error) {
+	except = NormalizeMachineID(except)
 	rows, err := s.Pool.Query(ctx, `SELECT machine_id, session, resource, intent, repo_id, sync_mode, since, updated_at, status
 		FROM coordination_presence
 		WHERE scope_key = $1 AND machine_id <> $2 AND updated_at > NOW() - $3::interval

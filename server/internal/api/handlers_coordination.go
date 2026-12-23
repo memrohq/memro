@@ -22,20 +22,20 @@ const coordinationSessionsPerKey = 100
 // credential (API key or signing key), else the dashboard.
 func coordinationSession(r *http.Request, agent Agent, fromBody string) string {
 	if fromBody != "" {
-		return fromBody
+		return store.NormalizeCoordinationSession(fromBody)
 	}
 	if h := r.Header.Get("X-Session-Id"); h != "" {
-		return h
+		return store.NormalizeCoordinationSession(h)
 	}
 	switch {
 	case agent.Via == "api_key" && agent.KeyID != nil:
-		return "key:" + agent.KeyID.String()
+		return store.NormalizeCoordinationSession("key:" + agent.KeyID.String())
 	case agent.Via == "signature" && agent.SigningKey != "":
-		return "sig:" + agent.SigningKey
+		return store.NormalizeCoordinationSession("sig:" + agent.SigningKey)
 	case agent.Via == "session":
-		return "dashboard"
+		return store.NormalizeCoordinationSession("dashboard")
 	}
-	return store.DefaultCoordinationSession
+	return store.NormalizeCoordinationSession(store.DefaultCoordinationSession)
 }
 
 // coordinationScope is who sees each other's claims: the agents of a

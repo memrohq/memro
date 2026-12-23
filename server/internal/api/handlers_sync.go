@@ -32,6 +32,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
+	req.MachineID = store.NormalizeMachineID(req.MachineID)
 	if req.MachineID == "" || len(req.MachineID) > 100 {
 		httpError(w, http.StatusBadRequest, "machine_id is required (at most 100 characters)")
 		return
