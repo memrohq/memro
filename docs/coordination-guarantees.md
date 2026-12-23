@@ -144,6 +144,32 @@ An unavailable or timed-out scan returns an empty list. This is advisory
 and cannot establish that a merge is safe. Only symbol metadata is cached
 under `~/.memro/symbols/v1/`, keyed by merge base and head.
 
+## Symbols used by committed changes
+
+`usedSymbols(cwd, { base, head })` examines the added side of each diff
+hunk. It uses the same pinned commits, deadline and limits as
+`changedSymbols`, with a separate cache entry. Staged, unstaged and
+untracked edits are excluded so both analyses describe the same snapshot.
+Imports, parameter names and local bindings on unchanged lines still
+inform resolution. A new import counts even before its first call.
+
+Rows contain the caller's repository-relative `file`, one-based `line`,
+`name`, and `kind` (`import`, `call`, `type`, `field` or `reference`).
+When available, `defined_in` identifies a different file in the same
+commit. For example, a new call to `login(user)` in `api/session.ts`
+can resolve through an existing import to `auth/login.ts`.
+
+JavaScript and TypeScript use relative module paths, including index
+files. Python uses relative and repository-root imports. Go uses the
+nearest committed `go.mod` and indexes unique declarations in the
+referenced packages, up to 100 candidate Go files per scan. Resolution
+uses Git objects and does not load or execute repository code.
+
+This is a syntax-based estimate. Dynamic imports, re-export chains,
+build tags, complex shadowing and inferred receiver types can be missed.
+An unresolved use omits `defined_in`. Name matches alone are advisory.
+The extractor does not publish these rows or enforce a merge decision.
+
 ## Active checkout on the board
 
 The most recent reported edit or Git invocation selects the checkout used
