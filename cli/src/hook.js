@@ -279,6 +279,20 @@ export const herdrPaneForSession = (session, env = process.env, run = execFileSy
   return workspace.kind === "herdr" && workspace.verified ? `herdr ${env.HERDR_SESSION || "default"} ${workspace.id}@${os.hostname()}` : "";
 };
 
+/** Find a Codex pane when Codex did not pass Herdr's environment to its hooks. */
+export const codexHerdrWorkspace = (cwd, env = process.env, run = execFileSync) => {
+  const normalize = (value) => path.resolve(String(value || "")).replace(/[\\/]+$/, "").toLowerCase();
+  try {
+    const output = run("herdr", ["agent", "list"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 200, maxBuffer: 256 * 1024 });
+    const { result = {} } = JSON.parse(output || "{}");
+    const matches = (result.agents || []).filter((agent) => agent.agent === "codex" && agent.pane_id
+      && normalize(agent.foreground_cwd) === normalize(cwd));
+    if (matches.length !== 1) return null;
+    const agent = matches[0];
+    return { kind: "herdr", id: agent.pane_id, verified: true };
+  } catch { return null; }
+};
+
 /** This T3 Code thread, as "t3 <thread>@<host>", or "". T3 sets the id in its agents' environment. */
 export const t3Thread = (env = process.env) => (env.T3CODE_THREAD_ID ? `t3 ${env.T3CODE_THREAD_ID}@${os.hostname()}` : "");
 
@@ -441,7 +455,17 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
+  let workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
+  let herdrLookup = previous.herdr_lookup;
+  if (workspace.kind !== "herdr" && tool === "codex" && process.env.HERDR_ENV !== "1") {
+    const cached = herdrLookup;
+    if (cached?.cwd === statusCwd && now - Number(cached.at || 0) < 5_000) workspace = cached.workspace || workspace;
+    else {
+      const found = codexHerdrWorkspace(cwd, process.env);
+      workspace = found || workspace;
+      herdrLookup = { cwd: statusCwd, at: now, workspace: found };
+    }
+  }
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
@@ -474,7 +498,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,
+    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd, herdr_lookup: herdrLookup,
     prs, test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   return call(cfg, "/coordination/claim", {
     resource: "agents/" + session, session_id: session, repo_id: repoId,

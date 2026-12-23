@@ -1097,7 +1097,11 @@ function promptHerdr(status, to, run, has) {
   if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
   const promptVerified = (where) => {
     const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
-    const matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
+    const checkoutTag = String(status.status?.checkout || "");
+    const checkout = checkoutTag.lastIndexOf("@") > 0 ? checkoutTag.slice(0, checkoutTag.lastIndexOf("@")) : "";
+    const matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to)
+      || (status.status?.tool === "codex" && a.agent === "codex" && a.foreground_cwd && checkout
+        && path.resolve(a.foreground_cwd) === path.resolve(checkout)));
     if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
     run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
     return true;

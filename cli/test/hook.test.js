@@ -19,8 +19,9 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, codexHerdrWorkspace, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
+const { writeState } = await import("../src/status.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 const { encodePlan, planRepoKey } = await import("../src/plan.js");
@@ -503,6 +504,31 @@ test("herdr status uses the pane matching this agent_session id", () => {
     { pane_id: "w1:p4", agent_session: { value: "ambiguid-2" } },
   ] } });
   assert.equal(herdrPaneForSession("codex:ambiguid", env, ambiguous), "");
+});
+
+test("Codex status finds its unique Herdr pane by foreground cwd", async () => {
+  let callsToHerdr = 0;
+  const payload = JSON.stringify({ result: { agents: [
+    { agent: "codex", pane_id: "w1:p4", foreground_cwd: "/w/other" },
+    { agent: "codex", pane_id: "w1:p8", foreground_cwd: "/w/memro" },
+    { agent: "claude-code", pane_id: "w1:p9", foreground_cwd: "/w/memro" },
+  ] } });
+  const herdr = () => { callsToHerdr++; return payload; };
+  const first = codexHerdrWorkspace("/w/memro", {}, herdr);
+  assert.deepEqual(first, { kind: "herdr", id: "w1:p8", verified: true });
+  assert.equal(codexHerdrWorkspace("/w/memro", {}, () => JSON.stringify({ result: { agents: [
+    { agent: "codex", pane_id: "w1:p8", foreground_cwd: "/w/memro" },
+    { agent: "codex", pane_id: "w1:p9", foreground_cwd: "/w/memro" },
+  ] } })), null, "ambiguous worktrees fail open");
+  serve(inbox([]));
+  const input = ev("UserPromptSubmit");
+  const session = sessionOf(input, "codex");
+  writeState(session, { herdr_lookup: { cwd: path.resolve(input.cwd), at: Date.now(), workspace: first } });
+  await handle(input, cfg, "codex");
+  const claim = calls.findLast((c) => c.route === "/coordination/claim" && c.body.resource === "agents/codex:feedbeef");
+  assert.equal(herdrOf(claim.body.intent), `herdr default w1:p8@${os.hostname()}`);
+  assert.deepEqual(claim.body.status.workspace, first);
+  assert.equal(callsToHerdr, 1, "status uses the recent per-session Herdr lookup cache");
 });
 
 test("a message is added to the next prompt once, and wakes a stopping agent", async () => {

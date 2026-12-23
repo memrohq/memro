@@ -87,6 +87,19 @@ test("Herdr wake requires a verified workspace ID and an exact matching session 
   assert.match((await wakeInHerdrResult("http://api", "k", "claude-code:aaa5f032", wrongSession.run, () => true)).reason, /could not verify/);
 });
 
+test("an idle Codex in Herdr is woken by its verified foreground cwd and pane", async () => {
+  const to = "codex:abcdef123456";
+  const cwd = "/Users/freya/work/memro";
+  const reason = `idle · memro — task [/w@${os.hostname()}] [herdr default w1:p8@${os.hostname()}]`;
+  board(to, reason, { tool: "codex", machine: os.hostname(), checkout: `${cwd}@${os.hostname()}`, workspace: { kind: "herdr", id: "w1:p8", verified: true } });
+  const h = herdr({ agents: { default: [
+    { agent: "codex", pane_id: "w1:p3", foreground_cwd: "/Users/freya/work/other" },
+    { agent: "codex", pane_id: "w1:p8", foreground_cwd: cwd },
+  ] } });
+  assert.equal(await wakeInHerdr("http://api", "k", to, h.run, () => true), true);
+  assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--session", "default", "agent", "prompt", "w1:p8"]]);
+});
+
 test("nothing is prompted when the agent is busy, unknown, or herdr is missing", async () => {
   board("claude-code:aaa5f032", "working · memro — x [herdr main w2:p3@winpc]");
   assert.equal(await wakeInHerdr("http://api", "k", "claude-code:aaa5f032", herdr().run, () => true), false);
