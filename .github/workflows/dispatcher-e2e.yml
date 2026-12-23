@@ -1,0 +1,60 @@
+name: Dispatcher E2E
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/dispatcher-e2e.yml
+      - bench/coordination/dispatcher_e2e.py
+      - bench/coordination/fake_dispatch_agent.py
+      - server/internal/store/tasks.go
+      - server/internal/api/handlers_tasks.go
+      - memrod/**
+      - cli/src/tasks.js
+
+permissions:
+  contents: read
+
+jobs:
+  dispatcher-e2e:
+    name: Dispatcher (real API and Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: memro
+          POSTGRES_PASSWORD: memro
+          POSTGRES_DB: memro
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U memro -d memro"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: |
+            server/go.sum
+            memrod/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CLI dependencies
+        working-directory: cli
+        run: npm ci
+      - name: Run dispatcher scenarios
+        env:
+          MEMRO_TEST_DATABASE_URL: postgres://memro:memro@localhost:5432/memro
+        run: python3 bench/coordination/dispatcher_e2e.py --json /tmp/dispatcher-e2e.json
+      - name: Upload dispatcher report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dispatcher-e2e-report
+          path: /tmp/dispatcher-e2e.json
+          if-no-files-found: ignore
