@@ -12,11 +12,15 @@ import { api } from "../lib/api";
 
 const SIZES = [300, 1000, 5000]; // 5,000 is the server's maximum
 
-// Cluster colours: the dataviz reference palette's first three slots, the only
-// ones that stay distinguishable in every pairing (colour-blind and normal
-// vision) when dots sit side by side; every other cluster is neutral. Each
-// coloured cluster is also labelled, so colour is never the only cue.
-const CLUSTER_COLORS = { light: ["#2a78d6", "#eb6834", "#1baf7a"], dark: ["#3987e5", "#d95926", "#199e70"] };
+// Keep each hue legible on its theme's canvas. Names and spatial separation
+// also identify the groups when hues look alike or the palette repeats.
+const CLUSTER_COLORS = {
+  light: ["#2563cf", "#c45210", "#148051", "#7947ca", "#c02b72", "#087f88",
+    "#9f6800", "#187bb5", "#cd3540", "#607e12", "#a638ac", "#92583e"],
+  dark: ["#609bff", "#ff914d", "#35ce8b", "#aa8bff", "#fa78ad", "#32c4c9",
+    "#f6c343", "#59c2ff", "#ff6b63", "#acce54", "#de80ed", "#d6a184"],
+};
+const clusterColor = (palette, i) => palette.clusters[i % palette.clusters.length];
 
 /** Link styles, keyed by link type from GET /memory/graph. */
 const LINK_INFO = {
@@ -101,8 +105,8 @@ const readTokens = () => ({
   link: Object.fromEntries(Object.entries(LINK_INFO).map(([k, v]) => [k, cssVar(v.color)])),
 });
 
-// Keep annotations above the WebGL layers. Only project the cached bounds
-// of the largest islands on camera moves, never walk all nodes per frame.
+// Keep annotations above the WebGL layers. Only project cached island bounds
+// on camera moves, never walk all nodes per frame.
 function drawClusters(renderer, canvas, clusters, palette, focus) {
   const { width, height } = renderer.getDimensions();
   const dpr = window.devicePixelRatio || 1;
@@ -129,11 +133,17 @@ function drawClusters(renderer, canvas, clusters, palette, focus) {
       ctx.fillStyle = halo;
       ctx.fillRect(center.x - radius, center.y - radius, radius * 2, radius * 2);
     }
-    const label = `${short(c.name, width < 520 ? 14 : 26)} · ${c.size.toLocaleString()}`;
-    const w = ctx.measureText(label).width + 26;
-    const x = Math.max(4, Math.min(width - w - 4, center.x - w / 2));
-    const y = Math.max(3, top.y - 32);
-    if (y > height - 24 || placed.some((p) => Math.abs(y - p.y) < 25 && x < p.x + p.w + 3 && p.x < x + w + 3)) continue;
+    const compact = width < 520;
+    const count = c.size.toLocaleString();
+    const name = compact ? short(c.name.replace(/\s+(\S).*$/, " $1."), 12) : short(c.name, 26);
+    const label = `${name} · ${count}`;
+    const w = Math.min(ctx.measureText(label).width + 26, compact ? 96 : 218, width - 12);
+    if (w < 28) continue;
+    const x = Math.max(6, Math.min(width - w - 6, center.x - w / 2));
+    const y = [0, -25, 25, -50, 50].map((dy) => Math.max(6, top.y - (compact ? 27 : 32) + dy))
+      .find((y) => y <= height - 28 && !placed.some((p) =>
+        Math.abs(y - p.y) < 25 && x < p.x + p.w + 2 && p.x < x + w + 2));
+    if (y == null) continue;
     placed.push({ x, y, w });
     ctx.fillStyle = alpha(palette.surface, 0.96);
     ctx.strokeStyle = palette.line;
@@ -143,7 +153,7 @@ function drawClusters(renderer, canvas, clusters, palette, focus) {
     ctx.fillStyle = c.color;
     ctx.beginPath(); ctx.arc(x + 11, y + 11, 3.5, 0, 2 * Math.PI); ctx.fill();
     ctx.fillStyle = palette.ink;
-    ctx.fillText(label, x + 19, y + 11);
+    ctx.fillText(label, x + 19, y + 11, w - 26);
   }
 }
 
@@ -303,11 +313,12 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
     const clusters = layout.groups.flatMap((ids, i) => {
       if (ids.length < 2 || !g.degree(ids[0])) return [];
       const hub = ids.find((id) => g.getNodeAttribute(id, "kind") === "entity");
+      if (!hub && i >= 8) return [];
       const points = ids.map((id) => layout.positions[id]);
       const x = points.reduce((n, p) => n + p.x, 0) / points.length;
       const y = points.reduce((n, p) => n + p.y, 0) / points.length;
       const name = hub ? g.getNodeAttribute(hub, "label").replace(/\b\w/g, (c) => c.toUpperCase()) : `Group ${i + 1}`;
-      return [{ community: i, color: palette.clusters[i] || palette.muted, name, hub, size: ids.length,
+      return [{ community: i, color: clusterColor(palette, i), name, hub, size: ids.length,
         center: { x, y }, top: { x, y: Math.max(...points.map((p) => p.y)) } }];
     });
     g.setAttribute("clusters", clusters);
@@ -323,7 +334,7 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
         ...pos, size: radius * scale, color: entity ? palette.entity : typeColor,
         typeColor: entity ? palette.entity : typeColor,
         calm: entity ? palette.calm.entity : mix(palette.calm.memory, typeColor, 0.38),
-        clusterColor: palette.clusters[pos.community] || palette.muted,
+        clusterColor: clusterColor(palette, pos.community),
         label: entity ? a.label : short(a.content || a.label), zIndex: entity ? 1 : 0,
       });
     });
@@ -575,8 +586,8 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
           {/* Toolbar: search, size, view controls. */}
           <div className="relative z-20 flex flex-wrap items-center gap-2 bg-surface border-b border-line p-2 sm:p-3">
             <div className="relative w-full md:w-64 lg:flex-1 lg:max-w-sm">
-              <Icon name="search" className="!text-[17px] absolute left-2.5 top-2 text-subtle pointer-events-none" />
-              <input ref={searchRef} className="input pl-8" value={query} placeholder="Find a person or memory"
+              <Icon name="search" className="!text-[17px] absolute left-2.5 top-2 text-muted pointer-events-none" />
+              <input ref={searchRef} className="input placeholder:text-muted pl-8" value={query} placeholder="Find a person or memory"
                 aria-label="Search the graph" role="combobox" aria-autocomplete="list" aria-controls="graph-results"
                 aria-expanded={!!query.trim()} aria-activedescendant={matches[active] ? `graph-hit-${active}` : undefined}
                 onChange={(e) => { setSelected(null); setActive(0); setQuery(e.target.value); }}
@@ -633,7 +644,7 @@ export default function Graph({ apiBase, auth, onOpenMemories, path = "/memory/g
               <Icon name="bubble_chart" className="!text-[32px] motion-safe:animate-pulse text-accent" />
               {data ? "Arranging memories…" : "Loading memories…"}
             </div>}
-            <div className="absolute right-2 bottom-2 flex lg:flex-col gap-1">
+            <div className={`absolute bottom-2 lg:flex-col gap-1 ${sel ? "hidden lg:flex right-[21.5rem]" : "flex right-2"}`}>
               <ToolButton icon="add" label="Zoom in" onClick={() => zoom(0.66)} />
               <ToolButton icon="remove" label="Zoom out" onClick={() => zoom(1.5)} />
               <ToolButton icon="center_focus_strong" label="Fit to view" onClick={fit} />

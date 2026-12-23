@@ -36,13 +36,28 @@ self.onmessage = ({ data: { ids, edges, aspect } }) => {
     if (from.community === to.community) grouped.get(from.community).edges.push([s, t]);
   });
   const groups = [...grouped.values()].sort((a, b) => b.ids.length - a.ids.length);
-  pack(groups, 0, 0, aspect, 1);
+  // Equal-sized islands need enough horizontal space for names on phones.
+  // Balanced rows avoid alternating very wide and very narrow cells.
+  const compact = aspect < 1 && groups[0].ids.length <= groups.at(-1).ids.length * 2;
+  if (compact) {
+    const rows = Math.round(Math.sqrt(groups.length / aspect));
+    let i = 0;
+    for (let row = 0; row < rows; row++) {
+      const cols = Math.ceil((groups.length - i) / (rows - row));
+      for (let col = 0; col < cols; col++) {
+        Object.assign(groups[i++], { x: (col + 0.5) * aspect / cols, y: (row + 0.5) / rows,
+          w: aspect / cols, h: 1 / rows });
+      }
+    }
+  } else {
+    pack(groups, 0, 0, aspect, 1);
+  }
   const positions = {};
   for (const [rank, group] of groups.entries()) {
     // Stagger centres within the reserved gutters so neighbouring clusters
     // remain distinct without lining their hubs up on a rigid grid.
     group.x += Math.sin(rank * 3.7) * group.w * 0.045;
-    group.y += Math.cos(rank * 2.5) * group.h * 0.09;
+    group.y += Math.cos(rank * 2.5) * group.h * (compact ? 0.025 : 0.09);
     const local = new Graph({ type: "undirected" });
     group.ids.sort((a, b) => graph.degree(b) - graph.degree(a));
     group.ids.forEach((id, i) => {
@@ -65,10 +80,10 @@ self.onmessage = ({ data: { ids, edges, aspect } }) => {
     local.forEachNode((id, { x, y }) => {
       positions[id] = {
         x: group.x + ((x - (x0 + x1) / 2) / (x1 - x0 || 1)) * group.w * 0.82,
-        y: group.y + ((y - (y0 + y1) / 2) / (y1 - y0 || 1)) * group.h * 0.72,
+        y: group.y + ((y - (y0 + y1) / 2) / (y1 - y0 || 1)) * group.h * (compact ? 0.64 : 0.72),
         community: rank,
       };
     });
   }
-  self.postMessage({ positions, groups: groups.slice(0, 8).map((g) => g.ids) });
+  self.postMessage({ positions, groups: groups.map((g) => g.ids) });
 };
