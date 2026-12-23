@@ -25,7 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -190,8 +189,8 @@ func (p *githubProvider) exchange(ctx context.Context, params url.Values) (*gith
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("github oauth: HTTP %d", resp.StatusCode)
+	if err := apiStatus("GitHub", resp); err != nil {
+		return nil, err
 	}
 	var t githubUserToken
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&t); err != nil {
@@ -273,21 +272,15 @@ func (p *githubProvider) do(ctx context.Context, method, u, token string, body a
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests ||
-		(resp.StatusCode == http.StatusForbidden && (resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")) {
-		after := retryAfter(resp.Header, time.Minute)
-		if resp.Header.Get("Retry-After") == "" {
-			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-				after = max(time.Until(time.Unix(reset, 0))+time.Second, time.Second)
-			}
+	// Callers handle an inaccessible installation or missing repository/item.
+	status := resp.StatusCode
+	if status == http.StatusUnauthorized {
+		return status, resp.Header, errUnauthorized
+	}
+	if err := apiStatus("GitHub", resp); err != nil {
+		if !inaccessible(err) {
+			return status, resp.Header, err
 		}
-		return resp.StatusCode, resp.Header, &rateLimitedError{after: after}
-	}
-	if resp.StatusCode >= 500 {
-		return resp.StatusCode, resp.Header, fmt.Errorf("github %s %s: HTTP %d", method, redactURL(u), resp.StatusCode)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return resp.StatusCode, resp.Header, fmt.Errorf("github %s: %w", redactURL(u), errUnauthorized)
 	}
 	if resp.StatusCode >= 300 {
 		return resp.StatusCode, resp.Header, nil
@@ -417,21 +410,28 @@ func (p *githubProvider) setSources(context.Context, *conn, map[string]bool) err
 // --- Jobs ---------------------------------------------------------------------------
 
 func (p *githubProvider) handle(ctx context.Context, c *conn, j *job) error {
-	var err error
-	switch j.Kind {
-	case jobSources:
-		err = p.refreshSources(ctx, c)
-	case jobSync:
-		err = p.syncRepo(ctx, c, j.Key)
-	case jobItem:
-		err = p.syncItem(ctx, c, j.Key, j.Payload)
-	default:
-		return &permanentError{"unknown github job " + j.Kind}
+	// Installation tokens are ephemeral. A failure on some earlier page
+	// must not consume the single refresh allowed for an expired token.
+	for attempt := 0; ; attempt++ {
+		var err error
+		switch j.Kind {
+		case jobSources:
+			err = p.refreshSources(ctx, c)
+		case jobSync:
+			err = p.syncRepo(ctx, c, j.Key)
+		case jobItem:
+			err = p.syncItem(ctx, c, j.Key, j.Payload)
+		default:
+			return &permanentError{msg: "unknown github job " + j.Kind}
+		}
+		if !errors.Is(err, errUnauthorized) {
+			return err
+		}
+		if j.Kind == jobSources || attempt > 0 {
+			return &revokedError{"GitHub no longer accepts this connection. Reconnect it."}
+		}
+		p.forgetInstallation(c.AccountID)
 	}
-	if errors.Is(err, errUnauthorized) {
-		p.forgetInstallation(c.AccountID) // the next attempt mints a new token
-	}
-	return err
 }
 
 type githubRepo struct {
@@ -566,7 +566,7 @@ func (p *githubProvider) syncRepo(ctx context.Context, c *conn, repoID string) e
 		} else {
 			cur.Since, cur.Page = last, 1
 		}
-		if err := p.m.saveCursor(ctx, c.ID, repoID, mustJSON(cur), false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, repoID, mustJSON(cur), false, len(issues)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, repoID, nil, 0)
@@ -575,7 +575,7 @@ func (p *githubProvider) syncRepo(ctx context.Context, c *conn, repoID string) e
 	if len(issues) > 0 {
 		next = issues[len(issues)-1].UpdatedAt.UTC().Format(time.RFC3339)
 	}
-	return p.m.saveCursor(ctx, c.ID, repoID, mustJSON(githubCursor{Since: next}), true)
+	return p.m.saveCursor(ctx, c.ID, repoID, mustJSON(githubCursor{Since: next}), true, len(issues))
 }
 
 // syncItem fetches one issue or pull request with its comments and stores
@@ -587,7 +587,7 @@ func (p *githubProvider) syncItem(ctx context.Context, c *conn, key string, payl
 		Number int    `json:"number"`
 	}
 	if err := json.Unmarshal(payload, &it); err != nil || it.Repo == "" || it.Number <= 0 {
-		return &permanentError{"bad github item job"}
+		return &permanentError{msg: "bad github item job"}
 	}
 	repoID, _, _ := strings.Cut(key, "#")
 	src, err := p.m.source(ctx, c.ID, repoID)
@@ -609,6 +609,9 @@ func (p *githubProvider) syncItem(ctx context.Context, c *conn, key string, payl
 	case http.StatusNotFound, http.StatusGone:
 		return p.m.removeItem(ctx, c, key)
 	default:
+		if status >= 400 {
+			return providerStatus("GitHub", status, nil)
+		}
 		return fmt.Errorf("github: get issue: HTTP %d", status)
 	}
 	var comments []githubComment
@@ -620,7 +623,10 @@ func (p *githubProvider) syncItem(ctx context.Context, c *conn, key string, payl
 				return err
 			}
 			if status != http.StatusOK {
-				break
+				if status < 400 {
+					return fmt.Errorf("unexpected GitHub comments response: HTTP %d", status)
+				}
+				return providerStatus("GitHub", status, nil)
 			}
 			comments = append(comments, batch...)
 			if len(batch) < 100 {
@@ -631,7 +637,7 @@ func (p *githubProvider) syncItem(ctx context.Context, c *conn, key string, payl
 	header, body, meta := renderGitHubIssue(src.Name, &is, comments)
 	created := is.CreatedAt.UTC()
 	return p.m.storeItem(ctx, c, item{Key: key, SourceID: repoID, Header: header, Body: body, Type: "semantic",
-		EventDate: &created, Meta: meta})
+		EventDate: &created, Version: is.UpdatedAt, Meta: meta})
 }
 
 // --- Webhooks -----------------------------------------------------------------------
@@ -656,16 +662,6 @@ func (m *Manager) GitHubWebhook(ctx context.Context, h http.Header, body []byte)
 		metrics.ConnectorWebhooks.WithLabelValues(ProviderGitHub, "bad_signature").Inc()
 		return http.StatusUnauthorized
 	}
-	if deliveryID := h.Get("X-GitHub-Delivery"); deliveryID != "" {
-		claimed, err := m.ClaimWebhookDelivery(ctx, ProviderGitHub, deliveryID)
-		if err != nil {
-			return http.StatusInternalServerError
-		}
-		if !claimed {
-			metrics.ConnectorWebhooks.WithLabelValues(ProviderGitHub, "duplicate").Inc()
-			return http.StatusOK
-		}
-	}
 	var ev struct {
 		Action       string `json:"action"`
 		Installation struct {
@@ -682,86 +678,63 @@ func (m *Manager) GitHubWebhook(ctx context.Context, h http.Header, body []byte)
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return http.StatusBadRequest
 	}
-	if m.deps.Pool == nil {
-		return http.StatusOK
-	}
 	event := h.Get("X-GitHub-Event")
 	inst := strconv.FormatInt(ev.Installation.ID, 10)
 	result := "ignored"
-	var err error
-	switch event {
-	case "installation":
-		switch ev.Action {
-		case "deleted":
-			result = "uninstalled"
-			m.github.forgetInstallation(inst)
-			err = m.revokeAccount(ctx, ProviderGitHub, inst, "The Memro GitHub App was uninstalled.")
-		case "suspend":
-			result = "suspended"
-			m.github.forgetInstallation(inst)
-			_, err = m.deps.Pool.Exec(ctx, `UPDATE connector_connections SET status = 'paused',
+	claimed, err := m.delivery(ctx, ProviderGitHub, h.Get("X-GitHub-Delivery"), func(tx pgx.Tx) error {
+		var err error
+		queueSources := func() error {
+			_, err := m.applyChange(ctx, tx, ProviderGitHub, webhookChange{account: inst, kind: jobSources, key: jobSources})
+			return err
+		}
+		switch event {
+		case "installation":
+			switch ev.Action {
+			case "deleted":
+				result = "uninstalled"
+				m.github.forgetInstallation(inst)
+				err = revokeAccount(ctx, tx, ProviderGitHub, inst, "The Memro GitHub App was uninstalled.")
+			case "suspend":
+				result = "suspended"
+				m.github.forgetInstallation(inst)
+				_, err = tx.Exec(ctx, `UPDATE connector_connections SET status = 'paused',
 				status_detail = 'The GitHub App installation is suspended.', updated_at = NOW()
 				WHERE provider = 'github' AND account_id = $1 AND status = 'active'`, inst)
-		case "unsuspend":
-			result = "unsuspended"
-			_, err = m.deps.Pool.Exec(ctx, `UPDATE connector_connections SET status = 'active', status_detail = '', updated_at = NOW()
+			case "unsuspend":
+				result = "unsuspended"
+				_, err = tx.Exec(ctx, `UPDATE connector_connections SET status = 'active', status_detail = '', updated_at = NOW()
 				WHERE provider = 'github' AND account_id = $1 AND status = 'paused'`, inst)
-			if err == nil {
-				err = m.queueForInstallation(ctx, inst, jobSources, jobSources, nil, "")
+				if err == nil {
+					err = queueSources()
+				}
 			}
+		case "installation_repositories", "repository":
+			result = "queued"
+			err = queueSources()
+		case "issues", "issue_comment", "pull_request", "pull_request_review":
+			number := 0
+			if ev.Issue != nil {
+				number = ev.Issue.Number
+			} else if ev.PullRequest != nil {
+				number = ev.PullRequest.Number
+			}
+			if ev.Repository == nil || number == 0 {
+				break
+			}
+			repoID := strconv.FormatInt(ev.Repository.ID, 10)
+			result = "queued"
+			_, err = m.applyChange(ctx, tx, ProviderGitHub, webhookChange{account: inst, source: repoID, kind: jobItem, key: repoID + "#" + strconv.Itoa(number), payload: map[string]any{"repo": ev.Repository.FullName, "number": number}, delay: githubItemDelay})
 		}
-	case "installation_repositories", "repository":
-		result = "queued"
-		err = m.queueForInstallation(ctx, inst, jobSources, jobSources, nil, "")
-	case "issues", "issue_comment", "pull_request", "pull_request_review":
-		number := 0
-		if ev.Issue != nil {
-			number = ev.Issue.Number
-		} else if ev.PullRequest != nil {
-			number = ev.PullRequest.Number
-		}
-		if ev.Repository == nil || number == 0 {
-			break
-		}
-		repoID := strconv.FormatInt(ev.Repository.ID, 10)
-		result = "queued"
-		err = m.queueForInstallation(ctx, inst, jobItem, repoID+"#"+strconv.Itoa(number),
-			map[string]any{"repo": ev.Repository.FullName, "number": number}, repoID)
-	}
+		return err
+	})
 	if err != nil {
 		slog.Error("github webhook", "event", event, "err", err)
 		metrics.ConnectorWebhooks.WithLabelValues(ProviderGitHub, "error").Inc()
 		return http.StatusInternalServerError
 	}
+	if !claimed || m.deps.Pool == nil {
+		return http.StatusOK
+	}
 	metrics.ConnectorWebhooks.WithLabelValues(ProviderGitHub, result).Inc()
 	return http.StatusAccepted
-}
-
-// queueForInstallation queues a job for each active connection of an
-// installation, limited to connections that sync repoID when it is set.
-func (m *Manager) queueForInstallation(ctx context.Context, inst, kind, key string, payload any, repoID string) error {
-	q := `SELECT c.id FROM connector_connections c WHERE c.provider = 'github' AND c.account_id = $1 AND c.status = 'active'`
-	args := []any{inst}
-	if repoID != "" {
-		q += ` AND EXISTS (SELECT 1 FROM connector_sources s WHERE s.connection_id = c.id AND s.external_id = $2 AND s.enabled)`
-		args = append(args, repoID)
-	}
-	rows, err := m.deps.Pool.Query(ctx, q, args...)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-	if err != nil {
-		return err
-	}
-	delay := time.Duration(0)
-	if kind == jobItem {
-		delay = githubItemDelay
-	}
-	for _, id := range ids {
-		if err := m.enqueue(ctx, nil, id, kind, key, payload, delay); err != nil {
-			return err
-		}
-	}
-	return nil
 }

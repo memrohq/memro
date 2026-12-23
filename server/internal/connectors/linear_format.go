@@ -171,7 +171,7 @@ func linearItem(issue *linearIssue) item {
 		Header:    header,
 		Body:      body,
 		Type:      domain.Semantic,
-		EventDate: &updated,
-		Meta:      meta,
+		EventDate: &updated, Version: updated,
+		Meta: meta,
 	}
 }

@@ -67,6 +67,7 @@ type SyncResult struct {
 
 // Options configures security boundaries and resource limits for the runtime.
 type Options struct {
+	QueueRetries     bool  // A durable job queue, rather than the HTTP caller, schedules retries.
 	AllowPrivateIPs  bool  // Set to true in unit test fixtures using httptest.Server
 	MaxResponseBytes int64 // Defaults to 10MB
 	MaxPages         int   // Defaults to 50 pages per execution
@@ -524,6 +525,10 @@ func (r *Runtime) do(ctx context.Context, c Call, method, path string, query, he
 		return nil, nil, "", sanitizeError(fmt.Errorf("%s %s: %w", method, redactURL(reqURL), err), secrets...)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		// Do not keep provider-controlled bodies, even when they echo credentials.
+		return nil, resp, reqURL, &HTTPError{Status: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"), Remaining: resp.Header.Get("X-RateLimit-Remaining"), Reset: resp.Header.Get("X-RateLimit-Reset")}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, r.opts.MaxResponseBytes+1))
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("read response body: %w", err)
@@ -531,8 +536,10 @@ func (r *Runtime) do(ctx context.Context, c Call, method, path string, query, he
 	if int64(len(raw)) > r.opts.MaxResponseBytes {
 		return nil, nil, "", ErrBodyTooLarge
 	}
-	if resp.StatusCode >= 400 {
-		return nil, resp, reqURL, sanitizeError(&HTTPError{Status: resp.StatusCode, Body: truncate(string(raw), 300)}, secrets...)
+	if strings.Contains(body, `"query"`) {
+		if code := GraphQLStatus(raw); code != 0 {
+			return nil, resp, reqURL, &HTTPError{Status: code, RetryAfter: resp.Header.Get("Retry-After")}
+		}
 	}
 	var data any
 	if len(bytes.TrimSpace(raw)) > 0 {
@@ -557,20 +564,42 @@ func pageLimit(pg *PaginationSpec) int {
 	return 50
 }
 
+// GraphQLStatus maps errors in a successful HTTP envelope to the same
+// policy as REST. Never accept partial data as a complete page.
+func GraphQLStatus(raw []byte) int {
+	var envelope struct {
+		Errors []struct {
+			Extensions struct {
+				Code string `json:"code"`
+			} `json:"extensions"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return http.StatusBadGateway
+	}
+	for _, e := range envelope.Errors {
+		switch strings.ToUpper(e.Extensions.Code) {
+		case "UNAUTHENTICATED", "AUTHENTICATION_ERROR", "INVALID_TOKEN", "TOKEN_EXPIRED":
+			return http.StatusUnauthorized
+		case "RATELIMITED", "RATE_LIMITED", "RATE_LIMIT_EXCEEDED", "THROTTLED":
+			return http.StatusTooManyRequests
+		case "FORBIDDEN", "PERMISSION_DENIED":
+			return http.StatusForbidden
+		}
+	}
+	if len(envelope.Errors) > 0 {
+		return http.StatusBadGateway
+	}
+	return 0
+}
+
 // HTTPError is an error status from the API.
 type HTTPError struct {
-	Status int
-	Body   string
+	Status                       int
+	RetryAfter, Remaining, Reset string
 }
 
-func (e *HTTPError) Error() string { return fmt.Sprintf("api status %d: %s", e.Status, e.Body) }
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
+func (e *HTTPError) Error() string { return fmt.Sprintf("api status %d", e.Status) }
 
 // redactURL drops the query, which may carry a key (auth type "query").
 func redactURL(raw string) string {
@@ -618,6 +647,9 @@ func (r *Runtime) applyAuth(ctx context.Context, req *http.Request, c Call) erro
 }
 
 func (r *Runtime) executeWithRetry(ctx context.Context, req *http.Request, maxRetries int) (*http.Response, error) {
+	if r.opts.QueueRetries {
+		return r.client.Do(req)
+	}
 	if maxRetries <= 0 {
 		maxRetries = 2
 	}

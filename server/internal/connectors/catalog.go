@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -74,7 +75,7 @@ func (p *catalogProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobSync:
 		return p.sync(ctx, c, j.Key)
 	}
-	return &permanentError{"unknown " + p.man.Metadata.Name + " job " + j.Kind}
+	return &permanentError{msg: "unknown " + p.man.Metadata.Name + " job " + j.Kind}
 }
 
 func (p *catalogProvider) refreshSources(ctx context.Context, c *conn) error {
@@ -164,7 +165,7 @@ func (p *catalogProvider) sync(ctx context.Context, c *conn, sourceID string) er
 		// a later pass of a newest-first source stops at the last checkpoint,
 		// less the manifest's overlap (late writes, items that change later).
 		cutoff := time.Time{}
-		if st.Checkpoint == "" {
+		if st.Checkpoint == "" && p.m.cfg.BackfillDays > 0 {
 			cutoff = p.m.now().AddDate(0, 0, -p.m.cfg.BackfillDays)
 		} else if p.man.Spec.Sync.NewestFirst {
 			if t := dce.ParseDate(st.Checkpoint); t.Year() > 2000 {
@@ -186,27 +187,27 @@ func (p *catalogProvider) sync(ctx context.Context, c *conn, sourceID string) er
 		if p.man.Spec.Sync.NewestFirst && len(res.Items) > 0 && older == len(res.Items) {
 			st.Cursor = "" // newest first and this page is all older: the window is done
 		}
-		if st.Cursor != "" {
-			continue
-		}
-		// This operation's pass is done; move to the next operation, and
-		// after the last one, commit the checkpoint.
-		if st.Op+1 < len(ops) {
+		// Persist each completed page, including operation boundaries. A
+		// failed next page must not force a replay of all five pages.
+		finished := st.Cursor == "" && st.Op+1 == len(ops)
+		if finished {
+			st = syncState{Checkpoint: laterOf(st.Checkpoint, st.High)}
+		} else if st.Cursor == "" {
 			st.Op++
-			continue
 		}
-		st = syncState{Checkpoint: laterOf(st.Checkpoint, st.High)}
-		return p.save(ctx, c, src.ID, st, true)
-	}
-	if err := p.save(ctx, c, src.ID, st, false); err != nil {
-		return err
+		if err := p.save(ctx, c, src.ID, st, finished, len(res.Items)-older); err != nil {
+			return err
+		}
+		if finished {
+			return nil
+		}
 	}
 	return p.m.enqueue(ctx, nil, c.ID, jobSync, src.ID, nil, 0)
 }
 
-func (p *catalogProvider) save(ctx context.Context, c *conn, sourceID string, st syncState, finished bool) error {
+func (p *catalogProvider) save(ctx context.Context, c *conn, sourceID string, st syncState, finished bool, items int) error {
 	b, _ := json.Marshal(st)
-	return p.m.saveCursor(ctx, c.ID, sourceID, string(b), finished)
+	return p.m.saveCursor(ctx, c.ID, sourceID, string(b), finished, items)
 }
 
 func laterOf(a, b string) string {
@@ -252,7 +253,7 @@ func (p *catalogProvider) item(src *Source, it *dce.NormalizedItem) item {
 		typ = domain.Episodic
 	}
 	return item{
-		Key: src.ID + "/" + it.ID, SourceID: src.ID, Header: header, Body: body, Type: typ, EventDate: when,
+		Key: src.ID + "/" + it.ID, SourceID: src.ID, Header: header, Body: body, Type: typ, EventDate: when, Version: it.EventDate,
 		Meta: map[string]any{"source": p.man.Metadata.Name, "external_id": it.ID, "url": it.URL, "title": it.Title},
 	}
 }
@@ -263,12 +264,11 @@ func (p *catalogProvider) item(src *Source, it *dce.NormalizedItem) item {
 func (p *catalogProvider) jobError(err error) error {
 	var he *dce.HTTPError
 	if errors.As(err, &he) {
-		switch he.Status {
-		case 401:
-			return &revokedError{p.man.Metadata.DisplayName + " no longer accepts the token. Reconnect with a new one."}
-		case 429:
-			return &rateLimitedError{after: time.Minute}
-		}
+		h := http.Header{}
+		h.Set("Retry-After", he.RetryAfter)
+		h.Set("X-RateLimit-Remaining", he.Remaining)
+		h.Set("X-RateLimit-Reset", he.Reset)
+		return providerStatus(p.man.Metadata.DisplayName, he.Status, h)
 	}
 	return p.wrap(err)
 }
@@ -287,7 +287,7 @@ func (p *catalogProvider) wrap(err error) error {
 		}
 	}
 	if errors.Is(err, dce.ErrSSRFBlocked) {
-		return &permanentError{err.Error()}
+		return &permanentError{msg: err.Error()}
 	}
 	return err
 }

@@ -83,8 +83,25 @@ func (m *Manager) List(ctx context.Context, agentID string) ([]Connection, error
 			(SELECT COUNT(*) FROM connector_sources s WHERE s.connection_id = c.id AND s.enabled),
 			(SELECT COUNT(*) FROM connector_sources s WHERE s.connection_id = c.id),
 			(SELECT COUNT(*) FROM memories mm WHERE mm.connection_id = c.id),
-			(SELECT COUNT(*) FROM connector_jobs j WHERE j.connection_id = c.id)
-		FROM connector_connections c WHERE c.agent_id = $1 ORDER BY c.created_at`, agentID)
+			(SELECT COUNT(*) FROM connector_jobs j WHERE j.connection_id = c.id),
+			(SELECT COALESCE(SUM(CASE WHEN i.document IS NULL THEN 1 ELSE
+				(SELECT COUNT(*) FROM jsonb_each(i.document->'messages') msg
+					WHERE msg.value->>'deleted' IS DISTINCT FROM 'true')
+				END), 0)::bigint FROM connector_items i WHERE i.connection_id = c.id AND NOT i.deleted),
+			c.items_synced_last_run,
+			CASE WHEN c.last_synced_at IS NOT NULL THEN
+				GREATEST(0, floor(extract(epoch FROM NOW() - c.last_synced_at)))::bigint END,
+			retry.run_at, COALESCE(NULLIF(c.status_detail, ''), retry.detail, '')
+		FROM connector_connections c
+		LEFT JOIN LATERAL (
+			SELECT j.run_at, CASE WHEN j.last_error LIKE 'rate limited;%'
+				THEN 'The provider is limiting requests. Sync will retry automatically.'
+				ELSE 'Sync was interrupted. It will retry automatically.' END AS detail
+			FROM connector_jobs j
+			WHERE j.connection_id = c.id AND j.last_error IS NOT NULL AND c.status = 'active'
+			ORDER BY j.run_at LIMIT 1
+		) retry ON true
+		WHERE c.agent_id = $1 ORDER BY c.created_at`, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +111,7 @@ func (m *Manager) List(ctx context.Context, agentID string) ([]Connection, error
 		var c Connection
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.AgentID, &c.Provider, &c.AccountID, &c.AccountName, &c.ExternalUserID,
 			&c.ExternalUserName, &c.sealed, &c.Status, &c.StatusDetail, &c.CreatedAt, &c.LastSyncedAt,
-			&c.SourcesEnabled, &c.SourcesTotal, &c.Memories, &c.PendingJobs); err != nil {
+			&c.SourcesEnabled, &c.SourcesTotal, &c.Memories, &c.PendingJobs, &c.ItemsSyncedTotal, &c.ItemsSyncedLastRun, &c.SyncLagSeconds, &c.NextRetryAt, &c.LastError); err != nil {
 			return nil, err
 		}
 		if p, ok := m.providers[c.Provider]; ok {
@@ -211,12 +228,12 @@ func (m *Manager) Disconnect(ctx context.Context, agentID string, id uuid.UUID, 
 
 // revokeAccount marks every connection of a provider account revoked, e.g.
 // when the app is uninstalled from a Slack workspace or GitHub account.
-func (m *Manager) revokeAccount(ctx context.Context, provider, accountID, reason string) error {
-	if _, err := m.deps.Pool.Exec(ctx, `UPDATE connector_connections SET status = 'revoked', status_detail = $3, updated_at = NOW()
+func revokeAccount(ctx context.Context, q querier, provider, accountID, reason string) error {
+	if _, err := q.Exec(ctx, `UPDATE connector_connections SET status = 'revoked', status_detail = $3, updated_at = NOW()
 		WHERE provider = $1 AND account_id = $2`, provider, accountID, reason); err != nil {
 		return err
 	}
-	_, err := m.deps.Pool.Exec(ctx, `DELETE FROM connector_jobs WHERE connection_id IN
+	_, err := q.Exec(ctx, `DELETE FROM connector_jobs WHERE connection_id IN
 		(SELECT id FROM connector_connections WHERE provider = $1 AND account_id = $2)`, provider, accountID)
 	return err
 }

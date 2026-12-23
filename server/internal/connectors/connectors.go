@@ -48,20 +48,25 @@ const (
 // Connection is what the API returns about a connection. Credentials are
 // never part of it.
 type Connection struct {
-	ID               uuid.UUID  `json:"id"`
-	Provider         string     `json:"provider"`
-	AccountID        string     `json:"account_id"`
-	AccountName      string     `json:"account_name"`
-	ExternalUserID   string     `json:"external_user_id"`
-	ExternalUserName string     `json:"external_user_name"`
-	Status           string     `json:"status"`
-	StatusDetail     string     `json:"status_detail"`
-	CreatedAt        time.Time  `json:"created_at"`
-	LastSyncedAt     *time.Time `json:"last_synced_at"`
-	SourcesEnabled   int        `json:"sources_enabled"`
-	SourcesTotal     int        `json:"sources_total"`
-	Memories         int        `json:"memories"`
-	PendingJobs      int        `json:"pending_jobs"`
+	ID                 uuid.UUID  `json:"id"`
+	Provider           string     `json:"provider"`
+	AccountID          string     `json:"account_id"`
+	AccountName        string     `json:"account_name"`
+	ExternalUserID     string     `json:"external_user_id"`
+	ExternalUserName   string     `json:"external_user_name"`
+	Status             string     `json:"status"`
+	StatusDetail       string     `json:"status_detail"`
+	CreatedAt          time.Time  `json:"created_at"`
+	LastSyncedAt       *time.Time `json:"last_synced_at"`
+	SourcesEnabled     int        `json:"sources_enabled"`
+	SourcesTotal       int        `json:"sources_total"`
+	Memories           int        `json:"memories"`
+	PendingJobs        int        `json:"pending_jobs"`
+	LastError          string     `json:"last_error"`
+	ItemsSyncedTotal   int64      `json:"items_synced_total"`
+	ItemsSyncedLastRun int64      `json:"items_synced_last_run"`
+	SyncLagSeconds     *int64     `json:"sync_lag_seconds"`
+	NextRetryAt        *time.Time `json:"next_retry_at"`
 	// ManageURL is where the user changes what the provider shares (GitHub
 	// repository access); empty when Memro manages it (Slack channels).
 	ManageURL string `json:"manage_url,omitempty"`
@@ -128,7 +133,10 @@ type (
 	// revokedError: the provider no longer accepts the connection's credentials.
 	revokedError struct{ msg string }
 	// permanentError: retrying cannot help; drop the job.
-	permanentError struct{ msg string }
+	permanentError struct {
+		msg    string
+		status int
+	}
 )
 
 func (e *rateLimitedError) Error() string { return fmt.Sprintf("rate limited; retry in %s", e.after) }
@@ -285,7 +293,7 @@ func New(d Deps) (*Manager, error) {
 			return nil, fmt.Errorf("connector catalog: %w", err)
 		}
 	}
-	rt := dce.NewRuntimeWithOptions(d.CatalogClient, nil, dce.Options{AllowPrivateIPs: d.CatalogClient != nil})
+	rt := dce.NewRuntimeWithOptions(d.CatalogClient, nil, dce.Options{AllowPrivateIPs: d.CatalogClient != nil, QueueRetries: true})
 	for _, man := range catalog {
 		if _, native := m.providers[man.Metadata.Name]; native {
 			return nil, fmt.Errorf("catalog connector %q clashes with a built-in connector", man.Metadata.Name)
@@ -380,7 +388,7 @@ func (m *Manager) open(ctx context.Context, c *Connection) (*conn, error) {
 	cc := &conn{Connection: *c, m: m, creds: map[string]any{}}
 	stale, err := m.sealer.Open(c.sealed, c.ID.String(), &cc.creds)
 	if err != nil {
-		return nil, &permanentError{"cannot decrypt connector credentials: " + err.Error()}
+		return nil, &permanentError{msg: "cannot decrypt connector credentials: " + err.Error()}
 	}
 	if stale {
 		if err := cc.saveCreds(ctx); err != nil {
@@ -417,13 +425,7 @@ func (m *Manager) ClaimWebhookDelivery(ctx context.Context, provider, deliveryID
 		m.deliveries[key] = m.now()
 		return true, nil
 	}
-	tag, err := m.deps.Pool.Exec(ctx, `INSERT INTO connector_webhook_deliveries (provider, delivery_id, received_at)
-		VALUES ($1, $2, NOW())
-		ON CONFLICT (provider, delivery_id) DO NOTHING`, provider, deliveryID)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
+	return claimDelivery(ctx, m.deps.Pool, provider, deliveryID)
 }
 
 // CleanWebhookDeliveries drops delivery records older than the given TTL.

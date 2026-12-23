@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/memrohq/memro/server/internal/connectors/dce"
 	"github.com/memrohq/memro/server/internal/metrics"
 )
 
@@ -89,6 +90,9 @@ func (p *linearProvider) complete(ctx context.Context, q url.Values) (*authorize
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if err := apiStatus("Linear", resp); err != nil {
+		return nil, err
+	}
 
 	var tResp linearTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tResp); err != nil {
@@ -185,14 +189,19 @@ func (p *linearProvider) gqlRequest(ctx context.Context, token, query string, va
 func (p *linearProvider) gqlResult(resp *http.Response, out any) error {
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return &revokedError{"Linear authorization revoked or expired."}
-	}
-	if err := apiStatus("linear", resp); err != nil {
+	if err := apiStatus("Linear", resp); err != nil {
 		return err
 	}
 
-	return json.NewDecoder(resp.Body).Decode(out)
+	var raw json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return err
+	}
+	// A GraphQL error with null data must not be interpreted as deletion.
+	if code := dce.GraphQLStatus(raw); code != 0 {
+		return providerStatus("Linear", code, resp.Header)
+	}
+	return json.Unmarshal(raw, out)
 }
 
 func (p *linearProvider) handle(ctx context.Context, c *conn, j *job) error {
@@ -204,7 +213,7 @@ func (p *linearProvider) handle(ctx context.Context, c *conn, j *job) error {
 	case jobItem:
 		return p.syncIssue(ctx, c, j.Key)
 	default:
-		return &permanentError{"unknown linear job " + j.Kind}
+		return &permanentError{msg: "unknown linear job " + j.Kind}
 	}
 }
 
@@ -314,14 +323,14 @@ func (p *linearProvider) syncTeam(ctx context.Context, c *conn, teamID string) e
 	if pageInfo.HasNextPage && pageInfo.EndCursor != "" {
 		st.Cursor = pageInfo.EndCursor
 		b, _ := json.Marshal(st)
-		if err := p.m.saveCursor(ctx, c.ID, teamID, string(b), false); err != nil {
+		if err := p.m.saveCursor(ctx, c.ID, teamID, string(b), false, len(q.Data.Team.Issues.Nodes)); err != nil {
 			return err
 		}
 		return p.m.enqueue(ctx, nil, c.ID, jobSync, teamID, nil, 0)
 	}
 
 	b, _ := json.Marshal(syncState{Checkpoint: laterOf(st.Checkpoint, st.High)})
-	return p.m.saveCursor(ctx, c.ID, teamID, string(b), true)
+	return p.m.saveCursor(ctx, c.ID, teamID, string(b), true, len(q.Data.Team.Issues.Nodes))
 }
 
 func (p *linearProvider) syncIssue(ctx context.Context, c *conn, issueID string) error {
@@ -360,7 +369,7 @@ func (p *linearProvider) syncIssue(ctx context.Context, c *conn, issueID string)
 	if src, err := p.m.source(ctx, c.ID, q.Data.Issue.Team.ID); err != nil {
 		return err
 	} else if src == nil || !src.Enabled {
-		return p.m.removeItem(ctx, c, "issue:"+issueID)
+		return p.m.removeItemAt(ctx, c, "issue:"+issueID, q.Data.Issue.UpdatedAt)
 	}
 
 	it := linearItem(q.Data.Issue)
@@ -455,44 +464,25 @@ func (m *Manager) LinearWebhook(ctx context.Context, hdr http.Header, body []byt
 		}
 	}
 
-	if p.WebhookID != "" {
-		claimed, err := m.ClaimWebhookDelivery(ctx, ProviderLinear, p.WebhookID)
-		if err != nil {
-			return http.StatusInternalServerError
-		}
-		if !claimed {
-			metrics.ConnectorWebhooks.WithLabelValues(ProviderLinear, "duplicate").Inc()
-			return http.StatusOK
-		}
-	}
-
 	metrics.ConnectorWebhooks.WithLabelValues(ProviderLinear, p.Type).Inc()
-
-	if m.deps.Pool == nil {
+	target := p.Data.ID
+	if p.Type == "Comment" && p.Data.IssueID != "" {
+		target = p.Data.IssueID
+	}
+	if p.OrganizationID == "" || target == "" {
 		return http.StatusOK
 	}
-
-	// Find active connections for this Linear organization
-	conns, err := m.connectionsForAccount(ctx, ProviderLinear, p.OrganizationID, true)
-	if err != nil || len(conns) == 0 {
-		return http.StatusOK // acknowledged
-	}
-
-	targetIssueID := p.Data.ID
-	if p.Type == "Comment" && p.Data.IssueID != "" {
-		targetIssueID = p.Data.IssueID
-	}
-
-	for _, c := range conns {
-		if p.Action == "remove" && p.Type == "Issue" {
-			if cc, err := m.open(ctx, c); err == nil {
-				_ = m.removeItem(ctx, cc, "issue:"+targetIssueID)
-			}
-			continue
+	ch := webhookChange{account: p.OrganizationID, kind: jobItem, key: target, delay: 5 * time.Second}
+	if p.Action == "remove" && p.Type == "Issue" {
+		ch.deleteKey = "issue:" + target
+		if p.WebhookTimestamp > 0 {
+			ch.deletedAt = time.UnixMilli(p.WebhookTimestamp)
 		}
-		// Enqueue jobItem to re-fetch issue and comments with 5s delay to coalesce bursts
-		_ = m.enqueue(ctx, nil, c.ID, jobItem, targetIssueID, nil, 5*time.Second)
 	}
-
-	return http.StatusOK
+	// webhookId identifies a subscription. Distinct events on it must not coalesce.
+	deliveryID := hdr.Get("Linear-Delivery")
+	if deliveryID == "" && (p.WebhookID != "" || p.WebhookTimestamp > 0) {
+		deliveryID = hashOf(string(body))
+	}
+	return m.receiveChange(ctx, ProviderLinear, deliveryID, ch)
 }

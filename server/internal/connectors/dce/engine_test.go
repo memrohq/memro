@@ -253,7 +253,7 @@ spec:
 `)
 	_, err := testRuntime(srv).Page(context.Background(), Call{Manifest: m, Config: map[string]string{"token": "sekrit-value"}}, m.Spec.Operations[0])
 	var he *HTTPError
-	if err == nil || strings.Contains(err.Error(), "sekrit-value") || errors.As(err, &he) {
+	if err == nil || strings.Contains(err.Error(), "sekrit-value") || !errors.As(err, &he) || he.Status != http.StatusUnauthorized {
 		t.Fatalf("err = %v (must be redacted)", err)
 	}
 }

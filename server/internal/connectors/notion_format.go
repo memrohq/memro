@@ -325,7 +325,7 @@ func notionItem(workspaceName string, page *notionPage, blocks []notionBlock, so
 		Header:    header,
 		Body:      body,
 		Type:      domain.Semantic,
-		EventDate: &eventDate,
-		Meta:      meta,
+		EventDate: &eventDate, Version: eventDate,
+		Meta: meta,
 	}
 }

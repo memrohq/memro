@@ -145,8 +145,27 @@ requests get `403`. See the [API reference](api-reference.md#connectors).
 
 ## Setting up the connectors (self-hosting)
 
-Connectors are off until their credentials are set. All of them need an
-encryption key for provider tokens at rest:
+`GET /connectors` lists 50 providers. Without `CONNECTOR_ENCRYPTION_KEY`
+all 50 return `enabled: false`. Setting just that key enables the
+[43 catalog connectors](#token-connectors-the-catalog). Each user supplies
+the token and account fields described in `providers[].fields`. The
+[setup catalog](connectors_setup_catalog.csv) lists the inputs by service.
+
+The seven native providers also need the following server credentials.
+An enabled flag means the server has the configuration to offer the flow.
+It does not check the app registration, scopes, or credentials with the provider.
+
+| Provider | App | Required in addition to the encryption key | Optional for webhook updates |
+|---|---|---|---|
+| Slack | Slack OAuth app | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, `SLACK_SIGNING_SECRET` | Signing secret required |
+| GitHub | GitHub App with user authorization | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY` (RSA PEM), `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_WEBHOOK_SECRET` | Webhook secret required |
+| Linear | OAuth application | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` | `LINEAR_WEBHOOK_SECRET` |
+| Sentry | OAuth integration | `SENTRY_CLIENT_ID`, `SENTRY_CLIENT_SECRET` | `SENTRY_WEBHOOK_SECRET` |
+| Notion | Public OAuth integration | `NOTION_CLIENT_ID`, `NOTION_CLIENT_SECRET` | `NOTION_WEBHOOK_SECRET` |
+| Jira | Atlassian OAuth 2.0 integration | `JIRA_CLIENT_ID`, `JIRA_CLIENT_SECRET` | `JIRA_WEBHOOK_SECRET` |
+| GitLab | OAuth application | `GITLAB_CLIENT_ID`, `GITLAB_CLIENT_SECRET` | `GITLAB_WEBHOOK_SECRET` |
+
+Generate a base64-encoded 32-byte key for encryption at rest.
 
 ```bash
 CONNECTOR_ENCRYPTION_KEY=$(openssl rand -base64 32)
@@ -353,6 +372,18 @@ syncing for that account.
 | `CONNECTOR_WORKERS` | `4` | Parallel connector jobs per server instance |
 
 ## Operating them
+
+The [connection health fields](api-reference.md#connectors) are on the
+existing list response. A provider retry keeps the last completed pass visible.
+Each page advances its cursor and count together. Replaying a partial page
+preserves previously written items and their chunk identities.
+
+The native webhook handlers record delivery IDs and their work in one
+transaction. A failed transaction leaves the delivery eligible for retry.
+Deletes retain a version marker so an older poll cannot restore the item.
+Slack keeps message-level markers even when a whole day becomes empty.
+Ordering depends on provider timestamps. Without an edit timestamp,
+an unversioned item cannot override a versioned deletion.
 
 - Work runs as jobs in the `connector_jobs` table. Every API instance runs
   workers; rows are claimed with `FOR UPDATE SKIP LOCKED`, so several
