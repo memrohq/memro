@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

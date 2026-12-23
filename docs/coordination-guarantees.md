@@ -14,11 +14,25 @@ without it.
 | Agent lifecycle | A crashed daemon doesn't silently duplicate work (ADR 0046) | Not yet | Phase 2 |
 | Recovery | An interrupted task has an observable, recoverable state (ADR 0046) | Not yet | Phase 2 |
 
+## File paths on the board
+
+Hooks started in a subdirectory report untracked files from the entire
+checkout. Git supplies the paths relative to the repository root, so an
+agent in a subdirectory and a peer on another machine use the same names.
+The board receives file paths and line ranges only.
+
 ## Workspace delivery
 
 Claude Code and Codex share a session inbox. A message waits up to two hours
 for the next prompt, tool hook or stop. Only a verified idle destination can
 receive a wake. A busy or unverified agent stays queued.
+
+If prompt coordination fails or exceeds its budget, the prompt proceeds.
+A failed request cancels the deadline timer immediately. The hook records
+one failure event without the request or error text. Claude Code, Codex
+and Gemini CLI can still receive local rule reminders. The current Cursor,
+OpenCode, Antigravity, VS Code and Windsurf integrations do not display
+these fallback reminders.
 
 Predicted conflicts appear only at the next prompt. They never wake an
 agent or hold a turn open. A new file set or a different peer merits a new
