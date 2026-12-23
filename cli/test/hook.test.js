@@ -823,6 +823,42 @@ test("a shell write claims the file like an edit; plain commands make no call", 
   assert.deepEqual(fileClaims().map((c) => c.body.resource), [P("notes.txt", "/w/memro")]);
 });
 
+function branchMoveRepo(name) {
+  const repo = path.join(TEST_DIR, name);
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...args) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...args], { cwd: repo, stdio: "pipe" });
+  g("init", "-q", "-b", "source");
+  const tracked = path.join(repo, "tracked.txt");
+  fs.writeFileSync(tracked, "source branch\n");
+  g("add", "."); g("commit", "-q", "-m", "source");
+  g("branch", "target");
+  const checkout = locate(path.join(repo, "_"), repo).checkout;
+  const peer = { resource: "agents/claude-code:peer", session_id: "claude-code:peer", reason: `working · source [${checkout}]` };
+  return { repo, tracked, peer, run: (command) => handle({ ...bash(command), cwd: repo }, cfg) };
+}
+
+test("plain branch moves ignore untracked nested repositories", async () => {
+  const { repo, peer, run } = branchMoveRepo("switch-with-untracked-nested-repo");
+  const nested = path.join(repo, "verify-main");
+  fs.mkdirSync(nested);
+  execFileSync("git", ["init", "-q"], { cwd: nested });
+  serve(() => ({ claims: [peer] }));
+  assert.equal(await run("git switch target"), null);
+  assert.equal((await run("git checkout --force target"))?.hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("tracked dirt blocking a plain branch move says it would change the shared branch", async () => {
+  const { tracked, peer, run } = branchMoveRepo("checkout-with-tracked-change");
+  fs.writeFileSync(tracked, "uncommitted tracked change\n");
+  serve(() => ({ claims: [peer] }));
+  const out = await run("git checkout target");
+  assert.equal(out?.hookSpecificOutput.permissionDecision, "deny");
+  const reason = out.hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /would change the branch under other agents in this checkout/);
+  assert.match(reason, /claude-code:peer/);
+  assert.doesNotMatch(reason, /throw away uncommitted changes/);
+});
+
 test("destructive git is refused while another agent works in this checkout", async () => {
   const repo = path.join(TEST_DIR, "destructive-git");
   fs.mkdirSync(repo, { recursive: true });
