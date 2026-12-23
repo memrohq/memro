@@ -40,6 +40,12 @@ terminal running the expected agent in this checkout. Lookup and wake use
 the same Orca environment. A pairing code alone stays private and the
 message remains queued.
 
+Hooks can run under a new shell on each invocation. The coordinator waits
+for two observations of the same parent at least one second apart before
+using its exit as evidence of a crash. An explicit agent PID is usable
+immediately. A permission error leaves the status unchanged. Sessions
+without a stable process rely on lifecycle events and lease expiration.
+
 Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the
 redacted reason without answering. Initial project and hook trust prompts

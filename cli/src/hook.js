@@ -558,7 +558,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     prs, test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   return call(cfg, "/coordination/claim", {
     resource: "agents/" + session, session_id: session, repo_id: repoId,
-    intent: label, status: safeStatus, ...(localEnabled ? { process_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+    intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
     ...taskContext(),
   });
 }
