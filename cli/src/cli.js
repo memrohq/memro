@@ -281,7 +281,10 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   if (verb === "check") {
     const lines = overlapLines(data?.overlaps || []);
     out(lines.length ? lines.join("\n") : "No overlapping work found.");
-  } else out(data);
+  } else {
+    const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
+    out(lines.join("\n"));
+  }
   return data;
 }
 
