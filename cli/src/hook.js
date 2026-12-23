@@ -856,6 +856,23 @@ export async function rulesFor(cfg, repo) {
   return mems.filter((m) => m.content.startsWith(rulePrefix(repo))).map((m) => ({ id: m.id, text: m.content.slice(rulePrefix(repo).length) }));
 }
 
+const RULES_CACHE_MS = 15_000;
+async function rulesForSession(cfg, repo, session, fresh = false) {
+  const cacheFile = path.join(memroHome(), ".memro", "hooks", `rules-${String(session).replace(/[^\w-]/g, "_")}.json`);
+  if (!fresh && process.env.MEMRO_DISABLE_RULES_CACHE !== "1") {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (cached.repo === repo && Date.now() - Number(cached.at || 0) < RULES_CACHE_MS && Array.isArray(cached.rules)) return cached.rules;
+    } catch { /* no current cache */ }
+  }
+  const rules = await rulesFor(cfg, repo);
+  try {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify({ repo, at: Date.now(), rules }));
+  } catch { /* a read-only home only loses the performance cache */ }
+  return rules;
+}
+
 /** Whether a repo name appears on its own in prose. */
 const names = (text, word) => new RegExp(`(^|[^\\w.-])${escapeRe(word)}($|[^\\w-])`, "i").test(text);
 
@@ -1150,7 +1167,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const quiet = event === "Notification" || (event === "Stop" && input.stop_hook_active);
     const stated = event === "UserPromptSubmit" && humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
-    const rules = event === "UserPromptSubmit" ? rulesFor(cfg, repo).catch(() => []) : [];
+    const rules = event === "UserPromptSubmit" ? rulesForSession(cfg, repo, session, stated.length > 0).catch(() => []) : [];
     // The inbox is read on its own: an account's whole list can be megabytes and
     // miss the timeout, which silently dropped messages sent from the apps.
     const none = { claims: [], intents: [] };
