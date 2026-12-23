@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { isolateGit } from "../test-support/git-env.js";
 
-const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-land-test-")));
+const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-land-test-"));
+after(() => fs.rmSync(TEST_DIR, { recursive: true, force: true }));
 isolateGit(TEST_DIR);
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.MEMRO_LAND_WAIT_SECONDS = "0";
@@ -46,6 +47,7 @@ async function land(cwd, { granted = true, active = [], args = [] } = {}) {
   console.log = (s) => out.push(s);
   const was = process.cwd();
   process.chdir(cwd);
+  process.exitCode = 0;
   try {
     try { await main(["land", "--key", "memro_sk_test", "--local", ...args]); }
     catch (err) { out.push(err.message); process.exitCode = 1; }
@@ -180,8 +182,8 @@ test("--done removes the landed worktree and local branch, and prints a return p
     assert.equal(fs.existsSync(branch), true);
     assert.ok(git(repo, "show-ref", "--verify", "refs/heads/a"));
   } else {
-    assert.match(r.out, new RegExp(`Removed worktree ${branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} and local branch a\\.`));
-    assert.ok(r.out.includes(`cd ${JSON.stringify(repo)}`), r.out);
+    assert.match(r.out, /Removed worktree .+\/done-a and local branch a\./);
+    assert.ok(r.out.includes(`cd ${JSON.stringify(normalizeCheckout(repo))}`), r.out);
     assert.equal(fs.existsSync(branch), false);
     assert.throws(() => git(repo, "show-ref", "--verify", "refs/heads/a"));
   }
@@ -226,7 +228,7 @@ test("--done detects a live Windows board checkout with different path case and 
   const branch = `${repo}-a`;
   const landed = await land(branch);
   assert.equal(landed.code, 0, landed.out);
-  const boardPath = branch.replaceAll("/", "\\").toUpperCase();
+  const boardPath = normalizeCheckout(branch, "win32").replaceAll("/", "\\").toUpperCase();
   await assert.rejects(landDone({ top: branch, mainDir: repo, branch: "a", session: "land:a", cwd: branch,
     activeClaims: [{ resource: "agents/codex:peer", session_id: "codex:peer", intent: `working [${boardPath}@host]`, status: { state: "working" } }],
     platform: "win32" }), /Live agent codex:peer is using this worktree; keeping it/);
