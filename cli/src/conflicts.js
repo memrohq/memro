@@ -896,16 +896,6 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
       ? { ...claim, status: { ...statusAgent(claim), changed_files: state.changed_files || [] } }
       : claim);
   }
-  const post = async (route, body) => {
-    try {
-      return await fetch(cfg.api + route, {
-        method: "POST",
-        headers: { Authorization: "Bearer " + cfg.apiKey, "Content-Type": "application/json", "X-Session-Id": session },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(1000),
-      });
-    } catch { return null; }
-  };
   const result = await detectConflicts({
     cwd: input.cwd,
     sessionId: session,
@@ -913,11 +903,29 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
     budgetMs,
     setConflicts: persistConflicts,
     async notify({ other, resource = PAIR_RESOURCE, message }) {
-      const response = await post("/coordination/conflict-notice", {
+      const body = {
         resource, other_session: other, message: message.slice(0, 500), tool: "cloud-prompt-conflicts", session_id: session,
-      });
-      if (!response?.ok) return false;
-      try { return (await response.json()).notified === true; } catch { return false; }
+      };
+      let failure = "no response";
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const response = await fetch(cfg.api + "/coordination/conflict-notice", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + cfg.apiKey, "Content-Type": "application/json", "X-Session-Id": session },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(1000),
+          });
+          if (response.ok) {
+            try {
+              if ((await response.json()).notified === true) return true;
+              failure = "server did not confirm notification";
+            } catch (error) { failure = `invalid notification response: ${error.message}`; }
+          } else failure = `HTTP ${response.status}`;
+        } catch (error) { failure = error?.message || String(error); }
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+      }
+      debugFailure("conflict-notice-delivery", `failed after 3 attempts: ${failure}`);
+      return false;
     },
   });
   if ((result.conflicts.length || hadConflicts) && publishStatus) await publishStatus().catch(() => {});
@@ -993,14 +1001,16 @@ export function startCloudConflictScan({ input, cfg, session, tool = "claude-cod
     const child = spawnImpl(process.execPath, [hookScript, "--memro-conflict-worker", path.resolve(input.cwd), session, tool, lockFile], {
       cwd: input.cwd, detached: true, stdio: "ignore", windowsHide: true,
     });
-    child.once("error", () => {
+    child.once("error", (error) => {
+      debugFailure("conflict-worker-spawn", error?.message || String(error));
       fs.rmSync(lockFile, { force: true });
       const current = readState(session);
       if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });
     });
     child.unref();
     return true;
-  } catch {
+  } catch (error) {
+    debugFailure("conflict-worker-spawn", error?.message || String(error));
     fs.rmSync(lockFile, { force: true });
     const current = readState(session);
     if (Number(current.conflict_tool_scan_at || 0) === now) writeState(session, { ...current, conflict_tool_scan_at: 0 });

@@ -56,12 +56,12 @@ function setup(name, { sameLine = true, multiFile = true, uncommittedSession = "
   return { repo, worktrees };
 }
 
-function claim(session, worktree, repoID = "repo-id") {
+function claim(session, worktree, repoID = "repo-id", changedPath = "Dockerfile") {
   const status = {
     branch: worktree.branch,
     checkout: `${worktree.dir.replace(/\\/g, "/")}@${os.hostname()}`,
     repo_id: repoID,
-    changed_files: [{ path: "repo/Dockerfile", lines: ["1-1"] }],
+    changed_files: [{ path: `repo/${changedPath}`, lines: ["1-1"] }],
   };
   return { resource: `agents/${session}`, session_id: session, repo_id: repoID, reason: JSON.stringify(status) };
 }
@@ -250,8 +250,13 @@ test("cloud scan uses a detached worker and one lock per session", () => {
   }
 });
 
-test("detached cloud scan delivers a real conflict to the peer inbox before the other branch commits", async () => {
+test("detached cloud scan delivers a same-function conflict before the peer commits", async () => {
   const { repo, worktrees } = setup("cloud-background-worker", { uncommittedSession: "agent-b", multiFile: false });
+  const source = (value) => `package main\n\nfunc Start() string {\n  return "${value}"\n}\n`;
+  fs.writeFileSync(path.join(worktrees["agent-a"].dir, "src", "service.go"), source("agent-a"));
+  fs.writeFileSync(path.join(worktrees["agent-b"].dir, "src", "service.go"), source("agent-b"));
+  git(worktrees["agent-a"].dir, "add", "src/service.go");
+  git(worktrees["agent-a"].dir, "commit", "-qm", "agent A edits Start");
   const oldHome = process.env.MEMRO_HOME;
   const oldApi = process.env.MEMRO_API_URL;
   const oldKey = process.env.MEMRO_API_KEY;
@@ -259,8 +264,10 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
   process.env.MEMRO_HOME = home;
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
   fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
-  const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
+  const claims = [claim("agent-a", worktrees["agent-a"], "repo-id", "src/service.go"),
+    claim("agent-b", worktrees["agent-b"], "repo-id", "src/service.go")];
   let intents = [];
+  let conflictNoticeAttempts = 0;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -270,6 +277,12 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
       return;
     }
     if (request.url === "/coordination/conflict-notice") {
+      conflictNoticeAttempts++;
+      if (conflictNoticeAttempts === 1) {
+        response.statusCode = 503;
+        response.end(JSON.stringify({ error: "temporary notice delivery failure" }));
+        return;
+      }
       for (const recipient of [body.session_id, body.other_session]) {
         const sender = recipient === body.session_id ? body.other_session : body.session_id;
         intents.push({ id: `notice-${recipient}`, resource: `inbox/${recipient}`, session_id: sender, intent: body.message });
@@ -306,7 +319,7 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     const timeout = Date.now() + (process.platform === "win32" ? 30_000 : 15_000); // Git and Node start slowly on loaded Windows runners
     while (!intents.some((item) => item.resource === "inbox/agent-a" && /real merge conflict/.test(item.intent)) && Date.now() < timeout)
       await new Promise((resolve) => setTimeout(resolve, 50));
-    const delivered = intents.some((item) => item.resource === "inbox/agent-a" && /Dockerfile/.test(item.intent));
+    const delivered = intents.some((item) => item.resource === "inbox/agent-a" && /service\.go/.test(item.intent));
     const hookLog = path.join(home, ".memro", "hooks", "log.jsonl");
     assert.ok(delivered, "the detached merge-tree worker posts the precise peer inbox notice; " + JSON.stringify({
       intents, state: readState("agent-b"), log: fs.existsSync(hookLog) ? fs.readFileSync(hookLog, "utf8").slice(-1500) : null,
@@ -321,13 +334,15 @@ test("detached cloud scan delivers a real conflict to the peer inbox before the 
     const promptReply = await onPrompt({ hook_event_name: "UserPromptSubmit", cwd: worktrees["agent-a"].dir }, null, {
       session: "agent-a", notices: intents.filter((item) => item.resource === "inbox/agent-a"), scheduleScan() {},
     });
-    assert.match(promptReply.hookSpecificOutput.additionalContext, /conflict with agent-b.*Dockerfile/);
+    assert.match(promptReply.hookSpecificOutput.additionalContext, /conflict with agent-b.*service\.go/);
+    assert.equal(conflictNoticeAttempts, 2, "one bounded retry recovers the transient delivery error");
     assert.equal(intents.length, 2, "one server notice already reaches both inboxes");
     const lockFile = path.join(home, ".memro", "hooks", "conflict-scan-agent-b.lock");
     const workerDoneBy = Date.now() + 5_000;
     while (fs.existsSync(lockFile) && Date.now() < workerDoneBy) await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(fs.existsSync(lockFile), false, "the worker releases its session lock when it finishes");
-    git(worktrees["agent-b"].dir, "add", "Dockerfile");
+    assert.match(git(worktrees["agent-b"].dir, "status", "--porcelain"), /src\/service\.go/);
+    git(worktrees["agent-b"].dir, "add", "src/service.go");
     git(worktrees["agent-b"].dir, "commit", "-m", "agent B commits after inbox notice");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
