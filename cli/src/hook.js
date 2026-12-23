@@ -1386,9 +1386,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     const gitCwd = c >= 0 && words[c + 1] ? path.resolve(segmentCwd, words[c + 1].replace(/^["']|["']$/g, "")) : segmentCwd;
     const operation = gitArgs[commandIndex] || "";
     const operationArgs = gitArgs.slice(commandIndex + 1);
-    const branchMove = ["switch", "checkout"].includes(operation)
-      && !(operationArgs[0] === "--" || operationArgs[0] === "." || (operation === "checkout" && operationArgs[0]?.startsWith("-")))
-      && !operationArgs.some((arg) => ["-f", "--force", "--discard-changes", "--merge"].includes(arg));
+    const forcedMove = operationArgs.some((arg) => ["-f", "--force", "--discard-changes", "--merge"].includes(arg));
+    const checkoutRef = operationArgs.find((arg) => !arg.startsWith("-"));
+    const checkoutBranch = operation === "checkout" && !operationArgs.includes("--") && checkoutRef
+      && git(gitCwd, "rev-parse", "--verify", "--quiet", `${checkoutRef}^{commit}`);
+    const branchMove = !forcedMove && (operation === "switch" || checkoutBranch);
     const status = git(gitCwd, "status", "--porcelain").split("\n").filter(Boolean);
     if (!status.length || (branchMove && status.every((entry) => entry.startsWith("??")))) continue;
     const sameCheckout = await othersHere(cfg, gitCwd, session);

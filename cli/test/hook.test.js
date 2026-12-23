@@ -859,6 +859,16 @@ test("tracked dirt blocking a plain branch move says it would change the shared 
   assert.doesNotMatch(reason, /throw away uncommitted changes/);
 });
 
+test("checkout of a tracked path keeps the discard warning", async () => {
+  const { tracked, peer, run } = branchMoveRepo("checkout-tracked-path");
+  fs.writeFileSync(tracked, "uncommitted tracked change\n");
+  serve(() => ({ claims: [peer] }));
+  const out = await run("git checkout tracked.txt");
+  assert.equal(out?.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /would throw away uncommitted changes/);
+  assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /would change the branch/);
+});
+
 test("destructive git is refused while another agent works in this checkout", async () => {
   const repo = path.join(TEST_DIR, "destructive-git");
   fs.mkdirSync(repo, { recursive: true });
