@@ -50,6 +50,7 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	Validity
 	ID                uuid.UUID       `json:"id"`
 	AgentID           string          `json:"agent_id"`
 	TenantID          uuid.UUID       `json:"tenant_id"`
@@ -187,6 +188,11 @@ type SearchQuery struct {
 	AdaptiveDiversity bool
 	// AggregatePerSession is the per-session cap applied when AdaptiveDiversity is active (default 3).
 	AggregatePerSession int
+
+	// ValidAt limits retrieval to facts effective at this instant.
+	ValidAt    *time.Time
+	AllTimes   bool
+	FactStatus string
 }
 
 type ResultGraphInfo struct {
@@ -197,9 +203,11 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
-	MemoryID string  `json:"memory_id"`
-	Content  string  `json:"content"`
-	Score    float32 `json:"score"`
+	Validity
+	InactiveReason string  `json:"inactive_reason,omitempty"`
+	MemoryID       string  `json:"memory_id"`
+	Content        string  `json:"content"`
+	Score          float32 `json:"score"`
 	// Similarity is the cosine similarity between the query and the memory's
 	// embedding, when both exist. Score is rank-based (fused) and suits ordering;
 	// Similarity is the one to threshold on ("only relevant results").
@@ -247,15 +255,17 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
-	MemoryID     string  `json:"memory_id"`
-	Content      string  `json:"content"`
-	MemoryType   string  `json:"memory_type"`
-	CreatedAt    string  `json:"created_at"`
-	EventDate    *string `json:"event_date,omitempty"`
-	DocumentDate *string `json:"document_date,omitempty"`
-	Matched      bool    `json:"matched"`
-	IsSuperseded bool    `json:"is_superseded,omitempty"`
-	SupersededBy *string `json:"superseded_by,omitempty"`
+	Validity
+	InactiveReason string  `json:"inactive_reason,omitempty"`
+	MemoryID       string  `json:"memory_id"`
+	Content        string  `json:"content"`
+	MemoryType     string  `json:"memory_type"`
+	CreatedAt      string  `json:"created_at"`
+	EventDate      *string `json:"event_date,omitempty"`
+	DocumentDate   *string `json:"document_date,omitempty"`
+	Matched        bool    `json:"matched"`
+	IsSuperseded   bool    `json:"is_superseded,omitempty"`
+	SupersededBy   *string `json:"superseded_by,omitempty"`
 }
 
 // --- Memory engine results ----------------------------------------------------

@@ -60,6 +60,7 @@ func (e *Engine) LinkOnSave(ctx context.Context, m *domain.Memory, cfg LinkerCon
 }
 
 type candidateMemory struct {
+	domain.Validity
 	ID           uuid.UUID
 	Content      string
 	CreatedAt    time.Time
@@ -103,13 +104,13 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	const whose = `((agent_id = $1 AND tenant_id = $2)
 			   OR ($8::uuid IS NOT NULL AND $7::text IS NOT NULL AND team_id = $8 AND project_id = $7 AND memory_type <> 'profile'))`
 	rows, err := e.pool.Query(ctx, `
-		SELECT id, content, created_at, document_date, event_date, entity_tags FROM (
-			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
+		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM (
+			(SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM memories
 			 WHERE `+whose+` AND id != $3 AND cardinality($4::text[]) > 0 AND entity_tags && $4
 			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			 ORDER BY created_at DESC LIMIT $5)
 			UNION
-			(SELECT id, content, created_at, document_date, event_date, entity_tags FROM memories
+			(SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status FROM memories
 			 WHERE `+whose+` AND id != $3 AND $6 != ''
 			   AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 			   AND to_tsvector('english', content) @@ to_tsquery('english', $6)
@@ -124,7 +125,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	var candidates []candidateMemory
 	for rows.Next() {
 		var c candidateMemory
-		if err := rows.Scan(&c.ID, &c.Content, &c.CreatedAt, &c.DocumentDate, &c.EventDate, &c.EntityTags); err != nil {
+		if err := rows.Scan(&c.ID, &c.Content, &c.CreatedAt, &c.DocumentDate, &c.EventDate, &c.EntityTags, &c.ValidFrom, &c.ValidUntil, &c.FactStatus); err != nil {
 			return err
 		}
 		candidates = append(candidates, c)
@@ -149,7 +150,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 		if conf < 0.7 && m.MemoryType != domain.Episodic && NearDuplicate(m.Content, cand.Content) {
 			conf, basis = 0.9, "duplicate"
 		}
-		if conf >= 0.7 {
+		if conf >= 0.7 && (m.FactStatus == "" || m.FactStatus == "confirmed") && (cand.FactStatus == "" || cand.FactStatus == "confirmed") {
 			// Updates edge: directed newer -> older
 			newerID, olderID := determineTemporalOrder(m, cand)
 			meta, _ := json.Marshal(map[string]any{
@@ -212,6 +213,12 @@ func (e *Engine) insertEdge(ctx context.Context, tenantID uuid.UUID, src, tgt uu
 func determineTemporalOrder(m *domain.Memory, cand candidateMemory) (newer, older uuid.UUID) {
 	timeM := memoryTime(m.EventDate, m.DocumentDate, m.CreatedAt)
 	timeCand := memoryTime(cand.EventDate, cand.DocumentDate, cand.CreatedAt)
+	if m.ValidFrom != nil {
+		timeM = *m.ValidFrom
+	}
+	if cand.ValidFrom != nil {
+		timeCand = *cand.ValidFrom
+	}
 	if timeM.After(timeCand) {
 		return m.ID, cand.ID
 	}

@@ -455,7 +455,7 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}')`
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, '')`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
@@ -463,7 +463,7 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus)
 	if err != nil {
 		return m, err
 	}
@@ -491,7 +491,16 @@ func collectMemories(rows pgx.Rows, err error) ([]domain.Memory, error) {
 	return out, rows.Err()
 }
 
+type memoryWriter interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
+	return insertMemory(ctx, s.Pool, m)
+}
+
+func memoryValues(m *domain.Memory) []any {
 	var meta any
 	if len(m.Metadata) > 0 && string(m.Metadata) != "null" {
 		meta = []byte(m.Metadata)
@@ -502,13 +511,19 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 	if m.RelationshipTypes == nil {
 		m.RelationshipTypes = []string{}
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24)`,
+	return []any{
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics)
+		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, nullable(m.Source),
+		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus),
+	}
+}
+
+func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
+	_, err := db.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
+			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`, memoryValues(m)...)
 	return err
 }
 
@@ -516,46 +531,17 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 	if len(memories) == 0 {
 		return nil
 	}
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	const insertQuery = `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NULLIF($20,''),NULLIF($21,''),$22,$23,$24)`
-
-	batch := &pgx.Batch{}
-	for _, m := range memories {
-		var meta any
-		if len(m.Metadata) > 0 && string(m.Metadata) != "null" {
-			meta = []byte(m.Metadata)
-		}
-		if m.EntityTags == nil {
-			m.EntityTags = []string{}
-		}
-		if m.RelationshipTypes == nil {
-			m.RelationshipTypes = []string{}
-		}
-		batch.Queue(insertQuery,
-			m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
-			m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
-			m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, m.Source, m.AuthorType, m.ProjectID, m.TeamID, m.Topics)
-	}
-
-	br := tx.SendBatch(ctx, batch)
-	for range memories {
-		if _, err := br.Exec(); err != nil {
-			br.Close()
-			return err
-		}
-	}
-	if err := br.Close(); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	// COPY is one atomic statement. A batch of separate INSERTs would still
+	// lock and rewrite each owner's revision once per memory.
+	_, err := s.Pool.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
+		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
+		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
+		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status",
+	}, pgx.CopyFromSlice(len(memories), func(i int) ([]any, error) {
+		return memoryValues(memories[i]), nil
+	}))
+	return err
 }
 
 func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) {
@@ -892,10 +878,14 @@ func (s *Store) RecordMany(ctx context.Context, recs []AuditRecord) error {
 // leaves every search and listing but can be restored. It returns the archived
 // row and the memory's file, if any.
 func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
+	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, reason)
+}
+
+func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
 	// Delete first: of two concurrent archives (or updates) only one gets the row.
 	var row json.RawMessage
 	var fileID *uuid.UUID
-	err := s.Pool.QueryRow(ctx, `WITH d AS (DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING *)
+	err := db.QueryRow(ctx, `WITH d AS (DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING *)
 		INSERT INTO memory_archive (id, tenant_id, agent_id, memory, archived_by, reason)
 		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $2, NULLIF($4,'') FROM d
 		ON CONFLICT (id) DO UPDATE SET memory = EXCLUDED.memory, archived_at = NOW(), reason = EXCLUDED.reason
@@ -907,6 +897,29 @@ func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, nil, err
 	}
 	return row, fileID, nil
+}
+
+// ReplaceMemory makes the correction and the archive visible together.
+// Only the owner of the live row can win. Rollback restores the old memory,
+// its embedding and its edges if inserting the replacement fails.
+func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memory, reason string) (bool, error) {
+	if id == m.ID {
+		return false, errors.New("replacement needs a new memory id")
+	}
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, reason)
+		if err != nil {
+			return err
+		}
+		if old == nil {
+			return pgx.ErrNoRows
+		}
+		return insertMemory(ctx, tx, m)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // RestoreMemory puts an archived memory back. It returns the restored memory,

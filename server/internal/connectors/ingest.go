@@ -171,6 +171,12 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 			MemoryType: it.Type, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, EventDate: it.EventDate,
 			LastAccessedAt: now, Confidence: 1, EntityTags: tags, RelationshipTypes: []string{},
 			Metadata: metaJSON}
+		created = append(created, mem)
+	}
+	// Keep a single INSERT for the common one-chunk item. Larger items
+	// use one COPY so each item has only one insert transition table.
+	if len(created) == 1 {
+		mem := created[0]
 		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 				created_at, document_date, event_date, is_atomic, entity_tags, relationship_types, access_count,
 				confidence, last_accessed_at, metadata, connection_id, source_item)
@@ -180,7 +186,20 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 			mem.LastAccessedAt, metaJSON, c.ID, it.Key); err != nil {
 			return err
 		}
-		created = append(created, mem)
+	} else if len(created) > 1 {
+		_, err := tx.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+			"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
+			"document_date", "event_date", "is_atomic", "entity_tags", "relationship_types", "access_count",
+			"confidence", "last_accessed_at", "metadata", "connection_id", "source_item",
+		}, pgx.CopyFromSlice(len(created), func(i int) ([]any, error) {
+			mem := &created[i]
+			return []any{mem.ID, mem.AgentID, mem.TenantID, mem.Content, string(mem.MemoryType), string(mem.Visibility),
+				mem.CreatedAt, mem.DocumentDate, mem.EventDate, mem.IsAtomic, mem.EntityTags, mem.RelationshipTypes,
+				mem.AccessCount, mem.Confidence, mem.LastAccessedAt, metaJSON, c.ID, it.Key}, nil
+		}))
+		if err != nil {
+			return err
+		}
 	}
 	// Chunks whose text did not change keep their memory; bring their
 	// metadata (state, counts) up to date.

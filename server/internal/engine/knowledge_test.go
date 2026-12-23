@@ -157,12 +157,12 @@ func TestBFSWalksPreservesConvergingPaths(t *testing.T) {
 func TestResultCacheInvalidation(t *testing.T) {
 	c := NewResultCache()
 	q := domain.SearchQuery{AgentID: "agent", Query: "x", Limit: 5}
-	c.Set(q, uuid.Nil, &domain.SearchResponse{Total: 1})
-	if _, ok := c.Get(q, uuid.Nil); !ok {
+	c.Set(q, uuid.Nil, &domain.SearchResponse{Total: 1}, uuid.Nil)
+	if _, ok := c.Get(q, uuid.Nil, uuid.Nil); !ok {
 		t.Fatal("expected hit")
 	}
 	c.InvalidateAgent("agent")
-	if _, ok := c.Get(q, uuid.Nil); ok {
+	if _, ok := c.Get(q, uuid.Nil, uuid.Nil); ok {
 		t.Fatal("expected miss after invalidation")
 	}
 }

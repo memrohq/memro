@@ -73,7 +73,8 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		limit = GraphViewDefaultLimit
 	}
 	limit = min(limit, GraphViewMaxLimit)
-	if g, ok := e.cache.GetGraph(agentID, tenantID, limit); ok {
+	revision, cacheable := e.memoryRevision(ctx, agentID, tenantID)
+	if g, ok := e.cache.GetGraph(agentID, tenantID, limit, revision); cacheable && ok {
 		metrics.GraphViewCacheHits.Inc()
 		return g, nil
 	}
@@ -131,7 +132,9 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 	}
 	g := buildGraphView(mems, rels)
 	g.Truncated = truncated
-	e.cache.SetGraph(agentID, tenantID, limit, g)
+	if cacheable {
+		e.cache.SetGraph(agentID, tenantID, limit, g, revision)
+	}
 	return g, nil
 }
 

@@ -132,7 +132,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	if agentID == a.ID {
 		team = a.readTeam()
 	}
-	resp, err := s.engine.Search(r.Context(), domain.SearchQuery{
+	search := domain.SearchQuery{
 		AgentID: agentID, Query: query, Limit: intParam(r, "limit", 10, 50), ProjectID: project, Team: team,
 		MemoryType: q.Get("memory_type"), Mode: mode, PerSession: maxPerSession, MMRDiversity: s.cfg.SearchMMREnabled,
 		ContextMode: contextMode, MinSimilarity: minSimilarity, QueryDecomposition: s.cfg.SearchDecompose,
@@ -140,7 +140,24 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		AnchorDate: anchorDate, TemporalWeight: temporalWeight,
 		GraphMode: graphMode, GraphRetrievalEnabled: s.cfg.GraphRetrieval,
 		AdaptiveDiversity: adaptiveDiversity, AggregatePerSession: s.cfg.SearchAggregatePerSession,
-	}, a.TenantID)
+	}
+	if err := readValidity(r, &search, start); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Check before searching so embeddings that finish during the query
+	// can at worst leave a conservative "pending" indication.
+	var pending bool
+	if q.Get("index_status") == "true" {
+		budget := time.Duration(intParam(r, "index_wait_ms", 0, 500)) * time.Millisecond
+		pending, err = s.engine.WaitForIndex(r.Context(), search, a.TenantID, budget)
+		if err != nil {
+			slog.Error("index status", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to check search index")
+			return
+		}
+	}
+	resp, err := s.engine.Search(r.Context(), search, a.TenantID)
 	if err != nil {
 		slog.Error("search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Search operation failed")
@@ -162,7 +179,11 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.AddMemoryRecalls(r.Context(), coordinationScope(a), a.ID, recalled, time.Now()); err != nil {
 		slog.Warn("record memory recalls", "err", err)
 	}
-	out := *resp
+	out := struct {
+		domain.SearchResponse
+		IndexPending     bool `json:"index_pending,omitempty"`
+		SupportsValidity bool `json:"supports_validity"`
+	}{*resp, pending, true}
 	out.LatencyMS = time.Since(start).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
 }
@@ -195,7 +216,13 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var filter domain.SearchQuery
+	if err := readValidity(r, &filter, time.Now()); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	tq := engine.TemporalQuery{
+		ValidAt: filter.ValidAt, FactStatus: filter.FactStatus,
 		AgentID: agentID, Query: q.Get("query"), ProjectID: project,
 		AfterDate: parseTime(q.Get("after_date")), BeforeDate: parseTime(q.Get("before_date")),
 		AfterEventDate: parseTime(q.Get("after_event_date")), BeforeEventDate: parseTime(q.Get("before_event_date")),

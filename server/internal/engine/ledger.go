@@ -187,6 +187,9 @@ func RenderLedgerFromResults(anchor time.Time, results []domain.SearchResult) st
 		}
 		if !t.IsZero() {
 			summary := r.Content
+			if r.InactiveReason != "" {
+				summary = "[" + strings.ToUpper(r.InactiveReason) + "] " + summary
+			}
 			if r.IsSuperseded {
 				summary = "[SUPERSEDED] " + summary
 			}
