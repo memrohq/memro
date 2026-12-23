@@ -166,31 +166,45 @@ export const ADAPTERS = {
   },
 };
 
-// A prompt hook that runs past the tool's limit (Claude Code: 10 s) is killed and
-// all its output dropped, rules included. On a busy machine or a slow network,
-// answer within this budget with what needs no network: the repo's rules file.
-const PROMPT_BUDGET_MS = Number(process.env.MEMRO_HOOK_PROMPT_BUDGET_MS) || 6000;
+// Hooks are launched as short lived processes. Bound every event below the
+// common 10 second hook deadline; SessionEnd is configured to 3 seconds for
+// Codex. Network helpers have their own shorter aborts, and this outer guard
+// protects against a stalled coordinator or an adapter path that forgets one.
+const PROMPT_BUDGET_MS = Number(process.env.MEMRO_HOOK_PROMPT_BUDGET_MS) || 10_000;
+const EVENT_BUDGET_MS = Number(process.env.MEMRO_HOOK_EVENT_BUDGET_MS) || 10_000;
+const TOOL_EVENT_BUDGET_MS = Number(process.env.MEMRO_HOOK_TOOL_EVENT_BUDGET_MS) || 90_000;
+const SESSION_END_BUDGET_MS = Number(process.env.MEMRO_HOOK_SESSION_END_BUDGET_MS) || 3000;
 
 /** handle(), but a prompt that isn't answered within the budget falls back to
  * the local rules (the reply a session without an account gets). */
-async function handleInBudget(input, cfg, tool, budgetMs = PROMPT_BUDGET_MS) {
-  const full = handle(input, cfg, tool);
-  if (input.hook_event_name !== "UserPromptSubmit" || !cfg) return full;
+async function handleInBudget(input, cfg, tool, budgetMs) {
+  budgetMs ??= input.hook_event_name === "UserPromptSubmit" ? PROMPT_BUDGET_MS
+    : input.hook_event_name === "SessionEnd" ? SESSION_END_BUDGET_MS
+      : ["PreToolUse", "PostToolUse"].includes(input.hook_event_name) ? TOOL_EVENT_BUDGET_MS : EVENT_BUDGET_MS;
   let timer;
-  const late = new Promise((done) => { timer = setTimeout(() => done(LATE), budgetMs); });
-  let outcome = "prompt-over-budget";
+  const late = new Promise((done) => { timer = setTimeout(() => done(LATE), Math.max(1, Math.floor(budgetMs * 0.8))); });
+  // Start after arming the deadline. Several legacy sync probes can block the
+  // event loop briefly; their configured child-process timeouts remain the cap.
+  const full = Promise.resolve().then(() => handle(input, cfg, tool));
+  let outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-over-budget" : `${input.hook_event_name || "hook"}-over-budget`;
   try {
     const out = await Promise.race([full, late]);
     if (out !== LATE) return out;
   } catch {
-    outcome = "prompt-failed";
+    outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-failed" : `${input.hook_event_name || "hook"}-failed`;
   } finally {
-    // A rejected status request must not keep the hook alive until the deadline.
     clearTimeout(timer);
+  }
+  if (input.hook_event_name !== "UserPromptSubmit" || !cfg) {
+    log({ tool, session: sessionOf(input, tool), outcome }, true);
+    return null;
   }
   const session = sessionOf(input, tool);
   log({ tool, session, outcome }, true);
-  return coordination.onPrompt(input, rulesOnly(input, tool), { session });
+  // Do not re-enter the coordination facade after the deadline: it can start
+  // another Git or local coordinator probe. The local rules response is safe
+  // to build without network work.
+  return rulesOnly(input, tool);
 }
 const LATE = Symbol("late");
 
@@ -220,8 +234,36 @@ const git = (cwd, ...args) => {
 };
 const gitAsync = (cwd, ...args) => new Promise((resolve) => execFile("git", args, {
   cwd: cwd || process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-  timeout: 1000, windowsHide: true,
+  timeout: 1000, killSignal: "SIGTERM", windowsHide: true,
 }, (_error, stdout) => resolve(String(stdout || "").trim())));
+export const repoOfAsync = async (cwd = process.cwd()) => {
+  let top = path.resolve(cwd || process.cwd());
+  while (path.dirname(top) !== top && !fs.existsSync(path.join(top, ".git"))) top = path.dirname(top);
+  let gitDir = path.join(top, ".git");
+  try {
+    if (fs.statSync(gitDir).isFile()) {
+      const pointer = fs.readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1];
+      if (pointer) {
+        gitDir = path.resolve(top, pointer);
+        const commonDir = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+        if (commonDir) gitDir = path.resolve(gitDir, commonDir);
+      }
+    }
+    const config = fs.readFileSync(path.join(gitDir, "config"), "utf8");
+    const origin = config.match(/^\s*\[remote "origin"\]([^[]*)/m)?.[1] || "";
+    const remote = origin.match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim() || "";
+    if (remote) return remote.replace(/\.git$/, "").split(/[/:]/).pop();
+  } catch { /* no repo remote: preserve the sync repoOf fallback */ }
+  return posix(path.resolve(cwd || process.cwd()));
+};
+const checkoutOfAsync = async (cwd = process.cwd()) => {
+  let existing = path.resolve(cwd || process.cwd());
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  let top = existing;
+  while (path.dirname(top) !== top && !fs.existsSync(path.join(top, ".git"))) top = path.dirname(top);
+  if (!fs.existsSync(path.join(top, ".git"))) top = existing;
+  return posix(top) + `@${os.hostname()}`;
+};
 
 // Repository identity is stable while hook events stream through one process.
 // Keep locate() from repeating Git probes for the same checkout on each event.
@@ -505,23 +547,28 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   // Branch, commit and changed-file data can lag by up to 30s (the board
   // accuracy limit); `now` and tool state still update within ten seconds.
   const gitFresh = sameRoot && !details.switched && now - Number(previous.git_status_at || 0) < 30_000;
-  const branch = String(gitFresh ? previous.branch || "" : await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD")).slice(0, 120);
-  const head = gitFresh ? previous.head_commit || "" : await gitAsync(cwd, "rev-parse", "HEAD");
-  const startCommit = (sameRoot && previous.start_commit) || head;
-  const baseCommit = (sameRoot && previous.base_commit) || head;
-  const commits = gitFresh ? Number(previous.commit_count || 0)
-    : startCommit && head ? Number(await gitAsync(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
-  const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || repoOf(cwd);
-  const checkout = sameRoot ? previous.checkout || "" : checkoutOf(cwd);
-  const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : repoIdentity(cwd)) : "";
-  let changed = previous.changed_files || [];
-  let changedAt = Number(previous.changed_files_at || 0);
+  const changedStale = !sameRoot || now - Number(previous.changed_files_at || 0) >= 30_000;
+  const fastEvent = details.fastEvent === true;
   // A hook process starts for every event. Persist the last content-free diff
   // snapshot per session, and share a short-lived local Git snapshot across
   // sessions in this checkout.
-  if (previous.changed_files_cwd !== statusCwd || now - changedAt >= 30_000) {
-    changed = await changedRangesAsync(cwd); changedAt = now;
-  }
+  const [branchResult, headResult, commitResult, changedResult] = await Promise.all([
+    gitFresh ? previous.branch || "" : gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
+    gitFresh ? previous.head_commit || "" : gitAsync(cwd, "rev-parse", "HEAD"),
+    gitFresh ? Number(previous.commit_count || 0) : sameRoot && previous.start_commit
+      ? gitAsync(cwd, "rev-list", "--count", `${previous.start_commit}..HEAD`).then(Number) : 0,
+    changedStale ? changedRangesAsync(cwd) : previous.changed_files || [],
+  ]);
+  const branch = String(branchResult).slice(0, 120);
+  const head = headResult;
+  const startCommit = (sameRoot && previous.start_commit) || head;
+  const baseCommit = (sameRoot && previous.base_commit) || head;
+  const commits = Number(commitResult || 0);
+  const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || await repoOfAsync(cwd);
+  const checkout = sameRoot ? previous.checkout || "" : fastEvent ? await checkoutOfAsync(cwd) : checkoutOf(cwd);
+  const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
+  const changed = changedResult;
+  const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
   let workspace = details.workspaceFor?.(session, paneCwd) || detectWorkspace(session, process.env, execFileSync, paneCwd);
@@ -854,7 +901,14 @@ export const rulePrefix = (repo) => `Rule for ${repo}: `;
 // The repo's rules live in the repo, in .memro/rules.md (ADR 0037): the user
 // sees each saved rule in git diff, fixes it by editing a line, and every
 // clone and teammate gets it through git, with or without a Memro account.
-export const rulesFile = (cwd) => path.join(git(cwd, "rev-parse", "--show-toplevel") || cwd, ".memro", "rules.md");
+export const rulesFile = (cwd) => {
+  let dir = path.resolve(cwd || process.cwd());
+  while (path.dirname(dir) !== dir) {
+    if (fs.existsSync(path.join(dir, ".git"))) return path.join(dir, ".memro", "rules.md");
+    dir = path.dirname(dir);
+  }
+  return path.join(cwd || process.cwd(), ".memro", "rules.md");
+};
 export const RULES_HEADER = `# Rules for AI agents in this repo
 
 Saved by Memro's hooks from what you told an agent ("never…", "always…"), and
@@ -1196,6 +1250,16 @@ export function behind(cwd, session) {
     "Tell the user before building on it; pull only if they agree (other agents may share this checkout).";
 }
 
+async function behindAsync(cwd, session) {
+  const counts = (await gitAsync(cwd, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")).split(/\s+/).map(Number);
+  const count = counts[1];
+  if (!(count >= BEHIND)) return null;
+  const upstream = await gitAsync(cwd, "rev-parse", "--abbrev-ref", "@{upstream}");
+  if (!upstream || !firstSighting(session, `behind ${upstream}`)) return null;
+  return `Memro: this checkout is ${count} commits behind ${upstream} (as of the last fetch), so code merged since may be missing here. ` +
+    "Tell the user before building on it; pull only if they agree (other agents may share this checkout).";
+}
+
 // Handoff notes this window has already been shown, as "<resource> <note>".
 const notesFile = (session) => path.join(memroHome(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
 function firstSighting(session, key) {
@@ -1252,7 +1316,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const currentTask = readTask(session);
     const summary = lastMessageOf(input, tool);
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
-      repoOf(input.cwd), currentTask, input.cwd, tool, { summary }).catch(() => {});
+      await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true }).catch(() => {});
     await releaseFiles(cfg, session, { all: true });
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
@@ -1275,7 +1339,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const cachedStatus = readState(session);
     const repoFresh = cachedStatus.git_status_cwd === statusCwd
       && Date.now() - Number(cachedStatus.git_status_at || 0) < 30_000;
-    const repo = repoFresh ? cachedStatus.repo : repoOf(input.cwd);
+    const repo = repoFresh ? cachedStatus.repo : (cachedStatus.repo || await repoOfAsync(input.cwd));
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
     const typed = event === "UserPromptSubmit" && !input.is_wake
@@ -1290,6 +1354,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
+      fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
       workspaceFor,
     });
     // An approval hook is observational. Never decide a request or consume
@@ -1308,6 +1373,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const stated = event === "UserPromptSubmit" && humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout: the rule is still in this prompt */ }
     const rules = event === "UserPromptSubmit" ? rulesForSession(cfg, repo, session, stated.length > 0).catch(() => []) : [];
+    const behindWork = event === "UserPromptSubmit" ? behindAsync(input.cwd, session) : Promise.resolve(null);
+    const staleBaseWork = event === "UserPromptSubmit" ? coordination.staleBaseNotice(input.cwd || process.cwd(), session) : Promise.resolve("");
     // The inbox is read on its own: an account's whole list can be megabytes and
     // miss the timeout, which silently dropped messages sent from the apps.
     const none = { claims: [], intents: [] };
@@ -1333,18 +1400,19 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // server. This powers the weekly value digest.
     if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
     const prNote = event === "UserPromptSubmit" && tool !== "cursor" ? prNotices(messages, session, firstSighting) : "";
+    const [behindNote, staleBaseText] = await Promise.all([behindWork, staleBaseWork]);
     const notes = [
       prNote,
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
-      event === "UserPromptSubmit" && behind(input.cwd, session),
+      behindNote,
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
     const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inbox.length && formatMessages(inbox, session), prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
     const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
       .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices });
+    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText });
   }
 
   if (event !== "PreToolUse" && event !== "PostToolUse") return null;

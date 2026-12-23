@@ -111,7 +111,7 @@ function runAsync(cwd, args, { deadline, timeout = 10_000, ...options } = {}) {
   const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
   if (remaining <= 0) return Promise.reject(Object.assign(new Error("conflict scan budget exhausted"), { code: "MEMRO_SCAN_BUDGET" }));
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
+    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), killSignal: "SIGTERM", maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
       if (error) {
         error.gitOperation = args.slice(0, 3).join(" ");
         reject(error);
@@ -542,25 +542,30 @@ function targetBranch(cwd, deadline) {
  * lands on moved since this branch split off, and changed files this branch
  * changes too. Said once per new tip of that branch; "" otherwise. Git merging
  * cleanly later wouldn't mean the two changes still fit together. */
-export function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
+export async function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
   const deadline = Date.now() + budgetMs;
   try {
-    const top = gitTop(cwd, deadline);
+    const top = await runAsync(cwd, ["rev-parse", "--show-toplevel"], { deadline });
     if (!top) return "";
-    const branch = branchAt(top, deadline);
-    const target = configuredBase(top, branch, deadline) || targetBranch(top, deadline);
+    const branch = await runAsync(top, ["symbolic-ref", "--quiet", "--short", "HEAD"], { deadline }).catch(() => "");
+    const target = (branch && await runAsync(top, ["config", "--get", `branch.${branch}.memro.base`], { deadline }).catch(() => ""))
+      || primaryBranch(await runAsync(top, ["worktree", "list", "--porcelain"], { deadline }).catch(() => ""));
     if (!target || target === branch) return "";
-    const tip = run(top, ["rev-parse", target], { deadline });
+    const tip = await runAsync(top, ["rev-parse", target], { deadline });
     const state = readState(session);
     if (state.stale_base_tip === tip) return "";
-    const base = run(top, ["merge-base", "HEAD", target], { deadline });
+    const base = await runAsync(top, ["merge-base", "HEAD", target], { deadline });
     if (base === tip) return "";
-    const theirs = run(top, ["diff", "--name-only", base, target], { deadline }).split("\n").filter(Boolean);
-    const mine = new Set(run(top, ["diff", "--name-only", base], { deadline }).split("\n").filter(Boolean));
+    const [theirsText, mineText] = await Promise.all([
+      runAsync(top, ["diff", "--name-only", base, target], { deadline }),
+      runAsync(top, ["diff", "--name-only", base], { deadline }),
+    ]);
+    const theirs = theirsText.split("\n").filter(Boolean);
+    const mine = new Set(mineText.split("\n").filter(Boolean));
     const both = theirs.filter((f) => mine.has(f));
     if (!both.length) return "";
     writeState(session, { ...readState(session), stale_base_tip: tip });
-    const commits = run(top, ["rev-list", "--count", `${base}..${target}`], { deadline });
+    const commits = await runAsync(top, ["rev-list", "--count", `${base}..${target}`], { deadline });
     const shown = both.slice(0, 5).join(", ") + (both.length > 5 ? ` and ${both.length - 5} more` : "");
     return `Memro: ${target} moved ${commits} commit${commits === "1" ? "" : "s"} since this branch split off and changed files you're changing too: ${shown}. ` +
       `Rebase now (\`git rebase ${target}\`) and rerun the tests, rather than finding out at landing.`;
@@ -1084,7 +1089,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -1092,11 +1097,11 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = [conflictAdvice(session, notices), staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
+  const advice = [conflictAdvice(session, notices), staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
   const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
   const cwd = input.cwd || process.cwd();
-  const paths = pathsMentionedInPrompt(task, input.cwd);
+  const paths = await pathsMentionedInPrompt(task, input.cwd);
   const repoID = planRepoKey("", cwd);
   // The task names files: publish them as this agent's plan (inferred) so others
   // see it before anyone edits, instead of asking the agent to run a command.
@@ -1154,8 +1159,13 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
  * Returns whether it was recorded. Never slows the prompt by more than ~0.5 s. */
 export async function publishInferredPlan({ cfg, session, repoID, paths, cwd }) {
   const key = crypto.createHash("sha256").update(`${repoID}\0${session}`).digest("hex").slice(0, 24);
+  const [branch, top] = await Promise.all([
+    runAsync(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 500 }).catch(() => ""),
+    runAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: 500 }).catch(() => ""),
+  ]);
+  const checkout = top ? `${top.replace(/\\/g, "/")}@${os.hostname()}` : "";
   const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session, ttl_seconds: 7200,
-    intent: encodePlan({ paths, branch: branchAt(cwd), checkout: checkoutTag(cwd), inferred: true }) });
+    intent: encodePlan({ paths, branch, checkout, inferred: true }) });
   const local = localSettings();
   const targets = [
     local.enabled && local.port && local.token ? [`http://127.0.0.1:${local.port}`, local.token] : null,
