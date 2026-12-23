@@ -1,6 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "./child.js";
 
 const stopped = new Set(["finished", "stopped", "crashed"]);
 

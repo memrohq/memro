@@ -28,13 +28,13 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "./child.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
+import { changedRangesAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
 import { detectWorkspace, sessionMatches, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
@@ -174,11 +174,19 @@ async function handleInBudget(input, cfg, tool, budgetMs = PROMPT_BUDGET_MS) {
   if (input.hook_event_name !== "UserPromptSubmit" || !cfg) return full;
   let timer;
   const late = new Promise((done) => { timer = setTimeout(() => done(LATE), budgetMs); });
-  const out = await Promise.race([full, late]);
-  clearTimeout(timer);
-  if (out !== LATE) return out;
-  log({ tool, session: sessionOf(input, tool), outcome: "prompt-over-budget" });
-  return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
+  let outcome = "prompt-over-budget";
+  try {
+    const out = await Promise.race([full, late]);
+    if (out !== LATE) return out;
+  } catch {
+    outcome = "prompt-failed";
+  } finally {
+    // A rejected status request must not keep the hook alive until the deadline.
+    clearTimeout(timer);
+  }
+  const session = sessionOf(input, tool);
+  log({ tool, session, outcome }, true);
+  return coordination.onPrompt(input, rulesOnly(input, tool), { session });
 }
 const LATE = Symbol("late");
 
@@ -473,11 +481,6 @@ function writeTask(session, task) {
   } catch { /* the status just won't name the task */ }
 }
 
-// The last status this window reported and when, so a tool call can tell
-// whether the board still says it is working.
-// Well inside STATUS_TTL, so a long run without prompts never drops off the board.
-const STATUS_REFRESH_MS = 30 * 60 * 1000;
-
 /** Report this window's status as a lease on agents/<session>. */
 async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
   const now = Date.now();
@@ -527,8 +530,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
     tool, machine: os.hostname(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
-    now: String(details.now || previous.now || "").slice(0, 140),
-    now_at: details.now ? new Date(now).toISOString() : (previous.now_at || ""),
+    now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
+    now_at: details.now ? new Date(now).toISOString() : (details.newPrompt ? "" : previous.now_at || ""),
     results: { commits, files_changed: changed.length, prs, tests },
     conflicts: previous.conflicts || [],
     summary: String(details.summary || previous.summary || "").slice(0, 400),
@@ -607,7 +610,7 @@ function activityStep(input, tool) {
   const line = (text) => redactTask(text.replace(/\s+/g, " ").trim()).slice(0, 140);
   const files = TOOLS[tool]?.files?.(input) || [];
   if (files[0]) return line(`Editing ${posix(String(files[0]))}`);
-  const command = t.command ?? t.cmd;
+  const command = commandOf(input);
   if (typeof command === "string" && command.trim()) return line(`Running ${command}`);
   const file = t.file_path || t.notebook_path || t.target_file || t.path;
   if (/^(Read|read_file|view)$/i.test(name) && file) return line(`Reading ${posix(String(file))}`);
@@ -622,17 +625,27 @@ function activityStep(input, tool) {
   return name ? line(`Using ${name}`) : "";
 }
 
-const isTestCommand = (command = "") => /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:go test|pytest|python(?:3)?\s+-m\s+pytest|cargo test|dart test|flutter test|jest|vitest|playwright test|mvn test|gradle test)\b/i.test(command);
+function commandOf(input) {
+  const args = asObject(input.tool_input) || {};
+  return coordination.shellCommand({ tool_name: input.tool_name,
+    tool_input: args.cmd && !args.command ? { ...args, command: args.cmd } : args });
+}
+
+const isTestCommand = (command = "") => /\bnode(?:\.exe)?["']?\s+--test\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:go test|pytest|python(?:3)?\s+-m\s+pytest|cargo test|dart test|flutter test|jest|vitest|playwright test|mvn test|gradle test)\b/i.test(command);
 
 function testStatus(input, previous) {
-  const command = String(input.tool_input?.command || "").replace(/\s+/g, " ").trim();
+  const command = commandOf(input).replace(/\s+/g, " ").trim();
   const isTest = isTestCommand(command);
   const old = previous.test || { command: "", ok: null, at: "" };
   if (!isTest) return old;
-  const response = input.tool_response;
-  const failed = input.is_error === true || input.error != null || input.exit_code != null && Number(input.exit_code) !== 0
-    || response && typeof response === "object" && (response.is_error === true || response.exit_code != null && Number(response.exit_code) !== 0);
-  const passed = input.hook_event_name === "PostToolUse" ? !failed : null;
+  const response = input.tool_response ?? input.tool_result ?? input.output;
+  const result = asObject(response) || {};
+  const code = input.exit_code ?? input.exitCode ?? result.exit_code ?? result.exitCode
+    ?? (typeof response === "string" ? response.match(/^Process exited with code (-?\d+)/m)?.[1] : undefined);
+  const failed = input.is_error === true || input.error != null || result.is_error === true
+    || result.success === false || (code != null && Number(code) !== 0);
+  const pending = result.session_id != null && code == null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 
@@ -1221,7 +1234,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const repo = repoFresh ? cachedStatus.repo : repoOf(input.cwd);
     // The task is the prompt's first typed line; later states keep showing it.
     // A prompt that is only a notice (a background task finishing) keeps the last task.
-    const typed = event === "UserPromptSubmit" ? taskOf(String(input.prompt || "").replace(NOT_TYPED, "\n")) : "";
+    const typed = event === "UserPromptSubmit" && !input.is_wake
+      ? taskOf(first(input.prompt, input.user_prompt).replace(NOT_TYPED, "\n")) : "";
     if (typed) writeTask(session, typed);
     const task = readTask(session);
     const said = event === "UserPromptSubmit" && humanPrompt(input) ? [{ kind: "prompt", text: String(input.prompt || "").replace(NOT_TYPED, "\n").trim() }]
@@ -1229,6 +1243,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       : [];
     const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
+      newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       workspaceFor,
@@ -1305,23 +1320,35 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   } };
 }
 
+async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
+  const last = readState(session);
+  const previousTask = readTask(session);
+  const task = exposedTaskOf(input) || previousTask || last.task || "";
+  if (task && task !== previousTask) writeTask(session, task);
+  const test = testStatus(input, last);
+  const prs = input.hook_event_name === "PostToolUse"
+    ? urlsFrom(input.tool_response ?? input.tool_result ?? input.output) : [];
+  if (!shouldRefreshStatus(last, { now, task, prs, test })) {
+    // Publish branch and file metadata before commit/push overlap checks,
+    // even during a burst. Avoid a second claim when already refreshing.
+    if (input.hook_event_name !== "PreToolUse" || !coordination.gitCommandSegments(commandOf(input), input.cwd)
+      .some((invocation) => ["commit", "push"].includes(gitOperation(invocation)))) return;
+  }
+
+  // A hook is a short-lived process. Finish the bounded claim before returning,
+  // including when a test or PR completes after the first working claim.
+  try {
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { now, prs, test, workspaceFor });
+  } catch {
+    log({ tool, session, outcome: "status-unavailable" }, true);
+  }
+}
+
 async function handleTool(input, cfg, session, tool, workspaceFor) {
   const event = input.hook_event_name;
   if (event === "PostToolUse") {
-    const last = readState(session);
     const now = activityStep(input, tool);
-    const prs = urlsFrom(input.tool_response);
-    const test = testStatus(input, last);
-    // Reads and searches now reach this hook too; only an edit or command moves
-    // the status at once, so a fast agent stays inside the per-session rate limit.
-    const moved = now && now !== last.now && /^(Editing|Running) /.test(now);
-    if (moved || prs.length || test !== last.test || !last.status || last.state !== "working"
-        || Date.now() - Number(last.at || 0) >= 10_000) {
-      const status = postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, prs, test, workspaceFor }).catch(() => {});
-      // A launch with an argv prompt may skip UserPromptSubmit entirely.
-      // Publish the first working claim before this hook process exits.
-      if (!last.status || last.state !== "working") await status;
-    }
+    await refreshToolStatus(input, cfg, session, tool, now, workspaceFor);
     // What the agent tells the user between tool calls (the lines a terminal
     // shows), then this tool call as a step. Every call is shared: PreToolUse
     // already stored this step as `now`, so comparing with it dropped them.
@@ -1337,16 +1364,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   // their own after a Stop, so their last status says idle while they run tools.
   // A tool call means it is working; say so, and keep the status from expiring.
   // A window from before this hook has a task file but no state file yet.
-  const last = readState(session);
-  const exposedTask = exposedTaskOf(input);
-  const previousTask = readTask(session);
-  const taskChanged = Boolean(exposedTask && exposedTask !== previousTask);
-  if (taskChanged) writeTask(session, exposedTask);
-  const now = activityStep(input, tool);
-  const test = testStatus(input, last);
-  if ((now && now !== last.now) || taskChanged || !last.status || last.state !== "working" || Date.now() - last.at >= 10_000) {
-    await postStatus(cfg, session, "working", null, readTask(session), input.cwd, tool, { now, test, workspaceFor }).catch(() => {});
-  }
+  await refreshToolStatus(input, cfg, session, tool, activityStep(input, tool), workspaceFor);
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
   if (input.status_only) return null;
   if (MEMRO_MEMORY.test(input.tool_name || "")) {
@@ -1365,12 +1383,6 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   }
   const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
-  const gitCommitOrPush = command && /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push)\b/.test(command);
-  if (gitCommitOrPush) {
-    const task = readTask(session) || taskOf(input.plan || input.last_step || "");
-    if (task && !readTask(session)) writeTask(session, task);
-    await postStatus(cfg, session, "working", repoOf(input.cwd), task, input.cwd, tool, { workspaceFor }).catch(() => {});
-  }
   const warnings = ruleWarnings(input, tool, session);
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
     const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
@@ -1394,7 +1406,8 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     const status = git(gitCwd, "status", "--porcelain").split("\n").filter(Boolean);
     if (!status.length || (branchMove && status.every((entry) => entry.startsWith("??")))) continue;
     const sameCheckout = await othersHere(cfg, gitCwd, session);
-    let why = sameCheckout;
+    let holders = sameCheckout;
+    let why = sameCheckout.map((holder) => holder.detail);
     if (operation === "restore") {
       const top = git(gitCwd, "rev-parse", "--show-toplevel");
       const paths = gitArgs.slice(commandIndex + 1).filter((w) => !w.startsWith("-")).map((w) => w.replace(/^["']|["']$/g, ""));
@@ -1405,10 +1418,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
           const resource = locate(path.resolve(gitCwd, file), gitCwd).resource;
           return claim.resource === resource || claim.resource.endsWith(`/${path.relative(top, path.resolve(gitCwd, file)).replace(/\\/g, "/")}`);
         }));
-      why = held.map((claim) => `${claim.session_id} (editing ${claim.resource})`);
+      holders = holderDetails(claims, held.map((claim) => ({ session: claim.session_id, detail: `${claim.session_id} (editing ${claim.resource})` })));
+      why = holders.map((holder) => holder.detail);
     }
     if (why.length) {
-      log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200) });
+      log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200), holders: holders.map(({ session, state }) => ({ session, state })) });
       const reason = branchMove
         ? `Memro: \`${gitCommand}\` would change the branch under other agents in this checkout: ${why.join("; ")}. Keep this checkout on its current branch until they finish, or ask the user.`
         : `Memro: \`${gitCommand}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.`;
@@ -1593,7 +1607,8 @@ async function commitCheck(cfg, command, cwd, session) {
   const here = checkoutOf(staged.cwd);
   const mine = new Set(staged.files.map((f) => locate(f, staged.cwd).resource));
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session);
+  const ended = coordination.endedSessions(claims);
+  const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session && !ended.has(c.session_id));
   if (!isPush && process.env.MEMRO_ALLOW_WIP_COMMIT !== "1") {
     const dir = path.join(memroHome(), ".memro", "hooks");
     const theirs = new Map();
@@ -1636,7 +1651,7 @@ async function commitCheck(cfg, command, cwd, session) {
   });
   const verb = isPush ? "push" : /\bcommit\b/.test(command) ? "commit" : "add";
   const detail = notes.join("; ");
-  if (isPush) log({ tool: "git", session, outcome: "push-overlap-warned", resource: [...mine].join(",").slice(0, 500), holder: [...overlaps.keys()].join(",").slice(0, 500), term: detail.slice(0, 500) });
+  if (isPush) log({ tool: "git", session, outcome: "push-overlap-warned", resource: [...mine].join(",").slice(0, 500), holder: [...overlaps.keys()].join(",").slice(0, 500), holders: holderDetails(liveClaims.filter((c) => overlaps.has(c.session_id))).map(({ session, state }) => ({ session, state })), term: detail.slice(0, 500) });
   return { warn: `Memro: this ${verb} overlaps active work in another checkout: ${detail}. Split the files so each branch owns separate work if rebasing would combine unrelated changes.` };
 }
 
@@ -1844,7 +1859,30 @@ async function othersHere(cfg, cwd, session) {
     const s = who.get(c.session_id) || who.set(c.session_id, []).get(c.session_id);
     s.push(c.resource.startsWith("agents/") ? untagged(c.reason) : `editing ${c.resource}`);
   }
-  return [...who].map(([s, what]) => `${s} (${what.join(", ")})`);
+  return holderDetails(others, [...who].map(([s, what]) => ({ session: s, detail: `${s} (${what.join(", ")})` })));
+}
+
+function holderDetails(claims, holders) {
+  if (!holders) holders = [...new Set(claims.map((claim) => claim.session_id).filter(Boolean))].map((session) => ({ session, detail: session }));
+  const newest = new Map();
+  for (const claim of claims) {
+    const session = claim.session_id;
+    if (!session) continue;
+    const at = Date.parse(claim.heartbeat_at || "") || 0;
+    const agent = String(claim.resource || "").startsWith("agents/");
+    const previous = newest.get(session);
+    if (!previous || (agent && !previous.agent) || (agent === previous.agent && at >= previous.at)) newest.set(session, { claim, at, agent });
+  }
+  return holders.map((holder) => {
+    const claim = newest.get(holder.session)?.claim;
+    let status = claim?.status;
+    if (!status || typeof status !== "object") {
+      const text = claim?.reason || claim?.intent || "";
+      try { status = JSON.parse(text); } catch { status = {}; }
+    }
+    const state = status?.state || String(claim?.reason || claim?.intent || "").match(/^\w+/)?.[0] || "unknown";
+    return { ...holder, state };
+  });
 }
 
 const checkoutOf = (cwd = process.cwd()) => locate(path.join(cwd, "_"), cwd).checkout;
@@ -1856,12 +1894,12 @@ const reports = [];
 /** Append one coordination event to ~/.memro/hooks/log.jsonl, for `memro`
  * and the benchmark to count waits and refusals, and report it to Memro so the
  * apps show conflicts from every machine. Never fails the hook. */
-function log(event) {
+function log(event, localOnly = false) {
   try {
     fs.mkdirSync(path.join(memroHome(), ".memro", "hooks"), { recursive: true });
     appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"), JSON.stringify({ t: new Date().toISOString(), ...event }) + "\n");
   } catch { /* logging is best effort */ }
-  if (!reportTo) return;
+  if (localOnly || !reportTo) return;
   const { session, tool, outcome, resource = "", holder = "", command, term } = event;
   reports.push(call(reportTo, "/coordination/events", { events: [{ session, tool, outcome, resource, holder, detail: command || term || "" }] }, session).catch(() => {}));
 }

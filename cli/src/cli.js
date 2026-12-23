@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

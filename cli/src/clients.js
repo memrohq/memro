@@ -2,7 +2,7 @@
 // the client keeps its MCP config, how to tell it is installed, and how to add
 // or remove the Memro server in that file's format.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -433,7 +433,7 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   const t = HOOK_TARGETS[tool];
   fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
   fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
-  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js"]) {
+  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js"]) {
     const source = new URL(`./${module}`, import.meta.url);
     if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
   }

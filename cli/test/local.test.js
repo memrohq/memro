@@ -273,9 +273,11 @@ test("claims survive a restart of the coordinator", async () => {
 test("on start, this machine's claims made through the cloud are taken over and released there", async () => {
   const later = new Date(Date.now() + 60_000).toISOString();
   const released = [];
+  const status = { v: 1, state: "working", task: "Check the board", results: { prs: ["https://github.com/test/repo/pull/1"] } };
   const cloud = async (url, init = {}) => {
     if (url.endsWith("/coordination/active")) {
       return { ok: true, json: async () => ({ claims: [
+        { resource: "agents/codex:win", session_id: "codex:win", reason: "working [C:/work@this-host]", status, repo_id: "repo1", expires_at: later },
         { resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
         { resource: "r/theirs.js", session_id: "codex:bb", reason: "editing [/w@other-host]", expires_at: later },
         { resource: "r/synced.js", session_id: "x", reason: "editing [/w@this-host]", expires_at: later, machine: "m9" },
@@ -285,8 +287,11 @@ test("on start, this machine's claims made through the cloud are taken over and 
     return { ok: true, json: async () => ({}) };
   };
   const c = createCoordinator();
-  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 1);
-  assert.deepEqual(released, ["r/mine.js"]);
+  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 2);
+  assert.deepEqual(released, ["agents/codex:win", "r/mine.js"]);
+  const agent = c.syncPayload("this-host").payload.leases.find((p) => p.session === "codex:win");
+  assert.deepEqual(agent.status, status);
+  assert.equal(agent.repo_id, "repo1");
   const [, other] = c.routes["POST /coordination/claim"]({ resource: "r/mine.js", session_id: "codex:zz" });
   assert.equal(other.granted, false, "the adopted claim now blocks locally");
   // A claim already held locally isn't overwritten by a cloud copy.
@@ -298,7 +303,7 @@ test("the coordinator starts when run through a symlinked path", { skip: process
   const link = path.join(HOME, "linked-local.mjs");
   fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
   const port = 47000 + Math.floor(Math.random() * 900);
-  const { spawn } = await import("node:child_process");
+  const { spawn } = await import("../src/child.js");
   const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
   try {
     let ok = false;
