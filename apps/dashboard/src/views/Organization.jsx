@@ -82,7 +82,7 @@ export default function Organization({ apiBase, auth, onCopy, notify, inviteToke
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <PageHeader title="Organization" description="People who manage your company's Memro account, its server keys, and what each of your users costs. Owners and admins can open a user's memories, and every view is logged; other members see usage only.">
+      <PageHeader title="Organization" description="Manage your team, shared memory, invitations and usage. Owners and admins can open a member's memories; every view is logged.">
         {orgs?.length > 1 && (
           <select className="input h-9 w-auto" value={orgId || ""} onChange={(e) => setOrgId(e.target.value)} aria-label="Organisation">
             {orgs.map((o) => <option key={o.tenant_id} value={o.tenant_id}>{o.name}</option>)}
@@ -167,7 +167,7 @@ function Usage({ apiBase, auth, org, notify, canRead }) {
       title="Usage per user"
       description={data ? `${num(data.active_members)} active users · ${num(data.totals?.queries)} searches · estimated model cost ${usd(data.cost_usd)}${limit?.text ? ` · ${limit.text}` : ""}` : "Loading…"}
       action={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <input type="month" className="input h-8 w-auto" value={month} max={thisMonth()} onChange={(e) => e.target.value && setMonth(e.target.value)} aria-label="Month" />
           <button className="btn-secondary h-8 px-2.5" onClick={exportCsv} disabled={!data?.members?.length}><Icon name="download" className="!text-[16px]" /> CSV</button>
         </div>
@@ -300,8 +300,8 @@ function Members({ apiBase, auth, org, manage, notify, onCopy, onLeft }) {
       ) : (
         <ul>
           {members.map((m) => (
-            <li key={m.user_id} className="flex items-center gap-3 px-5 py-3 border-b border-line last:border-0">
-              <div className="min-w-0 flex-1">
+            <li key={m.user_id} className="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-3 border-b border-line last:border-0">
+              <div className="w-full min-w-0 sm:w-auto sm:flex-1">
                 <p className="text-[13px] font-medium truncate">{m.email}{m.user_id === me && <span className="text-subtle font-normal"> (you)</span>}</p>
                 <p className="text-[12px] text-subtle mt-0.5">joined {timeAgo(m.created_at)}</p>
               </div>
