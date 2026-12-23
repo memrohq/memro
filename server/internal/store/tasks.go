@@ -124,6 +124,7 @@ type CoordinationWorker struct {
 type Task struct {
 	ID             string           `json:"id"`
 	Repo           string           `json:"repo"`
+	Paths          []string         `json:"paths"`
 	Title          string           `json:"title"`
 	Brief          string           `json:"brief"`
 	State          string           `json:"state"`
@@ -146,6 +147,7 @@ type Task struct {
 	ScopeKey       string           `json:"-"`
 	TeamID         *uuid.UUID       `json:"-"`
 	CurrentAttempt string           `json:"-"`
+	Overlaps       []TaskOverlap    `json:"overlaps,omitempty"`
 }
 type TaskEvent struct {
 	ID        string    `json:"id"`
@@ -199,18 +201,21 @@ func legalTaskTransition(from, to string) bool {
 	return false
 }
 
-const taskColumns = `id,scope_key,team_id,repo,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at`
+const taskColumns = `id,scope_key,team_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at`
 
 func scanTask(row pgx.Row) (*Task, string, error) {
 	t := new(Task)
 	var deps, policy, requires, question, result, creator []byte
 	var attemptID *string
-	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt)
+	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Paths, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return nil, "", err
 	}
 	if err = json.Unmarshal(deps, &t.After); err != nil {
 		return nil, "", err
+	}
+	if t.Paths == nil {
+		t.Paths = []string{}
 	}
 	if t.After == nil {
 		t.After = []string{}
@@ -335,8 +340,9 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (*Task, error) {
 	result, _ := json.Marshal(t.Result)
 	creator := actorJSON(t.CreatedBy)
 	ownerID := t.ScopeKey
-	_, err = tx.Exec(ctx, `INSERT INTO coordination_tasks(id,scope_key,team_id,owner_id,repo,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`, t.ID, t.ScopeKey, t.TeamID, ownerID, t.Repo, t.Title, t.Brief, state, deps, t.Base, t.Assignee, t.Machine, t.Review, t.Reviewer, policy, requires, t.TestCommand, question, result, t.BlockedReason, creator)
+	t.Paths = NormalizeTaskPaths(t.Repo, t.Paths)
+	_, err = tx.Exec(ctx, `INSERT INTO coordination_tasks(id,scope_key,team_id,owner_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`, t.ID, t.ScopeKey, t.TeamID, ownerID, t.Repo, t.Paths, t.Title, t.Brief, state, deps, t.Base, t.Assignee, t.Machine, t.Review, t.Reviewer, policy, requires, t.TestCommand, question, result, t.BlockedReason, creator)
 	if err != nil {
 		return nil, err
 	}
@@ -448,7 +454,7 @@ func (s *Store) TaskGraph(ctx context.Context, scope, repo string) ([]TaskGraphN
 	return nodes, edges, rows.Err()
 }
 
-func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, after []string, requires TaskRequirements, actor TaskActor) (*Task, error) {
+func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, after *[]string, requires *TaskRequirements, paths *[]string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -467,11 +473,23 @@ func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, af
 	if t.State != "queued" && t.State != "ready" {
 		return nil, ErrTaskTransition
 	}
-	if requires.Tool == nil && strings.HasPrefix(t.Assignee, "any:") {
-		tool := strings.TrimPrefix(t.Assignee, "any:")
-		requires.Tool = &tool
+	depsValue := t.After
+	if after != nil {
+		depsValue = *after
 	}
-	if path, e := dependencyCycleTx(ctx, tx, scope, id, after); e != nil {
+	requiresValue := t.Requires
+	if requires != nil {
+		requiresValue = *requires
+	}
+	pathsValue := t.Paths
+	if paths != nil {
+		pathsValue = NormalizeTaskPaths(t.Repo, *paths)
+	}
+	if requiresValue.Tool == nil && strings.HasPrefix(t.Assignee, "any:") {
+		tool := strings.TrimPrefix(t.Assignee, "any:")
+		requiresValue.Tool = &tool
+	}
+	if path, e := dependencyCycleTx(ctx, tx, scope, id, depsValue); e != nil {
 		return nil, e
 	} else if len(path) > 0 {
 		return nil, &TaskDependencyCycleError{Path: path}
@@ -479,7 +497,7 @@ func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, af
 	state := "ready"
 	var blocked *string
 	var base string
-	for _, dep := range after {
+	for _, dep := range depsValue {
 		if strings.HasPrefix(dep, "pr:") {
 			state = "queued"
 			continue
@@ -504,14 +522,14 @@ func (s *Store) UpdateTaskDependencies(ctx context.Context, scope, id string, af
 			base = res.Commit
 		}
 	}
-	deps, _ := json.Marshal(after)
-	req, _ := json.Marshal(requires)
+	deps, _ := json.Marshal(depsValue)
+	req, _ := json.Marshal(requiresValue)
 	from := t.State
-	_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET after_tasks=$3,requires=$4,state=$5,base=CASE WHEN $5='ready' AND $6<>'' THEN $6 ELSE base END,blocked_reason=$7,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, deps, req, state, base, blocked)
+	_, err = tx.Exec(ctx, `UPDATE coordination_tasks SET after_tasks=$3,requires=$4,paths=$5,state=$6,base=CASE WHEN $6='ready' AND $7<>'' THEN $7 ELSE base END,blocked_reason=$8,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, deps, req, pathsValue, state, base, blocked)
 	if err != nil {
 		return nil, err
 	}
-	if err = s.appendTaskEvent(ctx, tx, id, scope, "state_changed", nil, actor, &from, &state, "dependencies or capability requirements updated"); err != nil {
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "state_changed", nil, actor, &from, &state, "dependencies, requirements, or paths updated"); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

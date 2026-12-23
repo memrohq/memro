@@ -79,6 +79,20 @@ precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
 
+## Active checkout on the board
+
+The most recent reported edit or Git invocation selects the checkout used
+for branch, repository and changed files. A prompt, read or stop keeps it.
+The status field `other_checkouts` lists up to eight other touched roots
+as path@machine tags in recency order. The pane's directory still identifies
+the terminal. With intent sharing disabled neither list nor checkout is sent.
+
+The hook uses tool directories, edit paths and literal Git directories
+including chained `-C` options. It cannot infer paths hidden in scripts.
+Pre-tool-only clients can report an intended edit even if it later fails.
+VS Code Copilot and Windsurf currently provide lifecycle events only, so
+their cards use the supplied workspace directory.
+
 ## Status freshness
 
 A prompt replaces the task and clears the previous step. A tool that

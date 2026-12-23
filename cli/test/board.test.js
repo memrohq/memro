@@ -1,0 +1,199 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import { agentRows, main } from "../src/cli.js";
+import { boardVersion, renderAgents, renderMachines } from "../src/board.js";
+import { probeBoard } from "../src/doctor.js";
+
+const now = Date.parse("2026-12-23T12:00:00Z");
+const current = "0.1.18+123456789abc";
+const lease = (id, status = {}, ms = 1000) => ({
+  resource: "agents/" + id, session_id: id, heartbeat_at: new Date(now - ms).toISOString(),
+  status: { v: 1, machine: "box", platform: "windows", hook: current, state: "working", ...status },
+});
+
+test("machines uses newest live rows, folds host casing, and counts each state once", () => {
+  const live = lease("codex:s");
+  const old = lease("codex:s", { state: "crashed" }, 60000);
+  const gone = { ...old, released_at: live.heartbeat_at, heartbeat_at: new Date(now).toISOString() };
+  const rows = agentRows([live, old, gone, lease("cursor:a", { machine: "BOX", state: "waiting_for_you" }, 2000),
+    lease("opencode:b", {}, 4000), lease("gemini-cli:c", { machine: "mac", platform: "mac", state: "idle" }, 3600000)]);
+  const view = renderMachines(rows, now, current);
+  assert.match(view, /box · Windows · last seen 1s ago · 2 working, 1 waiting for you/);
+  assert.match(view, /mac · macOS · last seen 1h ago · 1 idle/);
+  assert.doesNotMatch(view, /offline|crashed|connect there/);
+  assert.match(view, /0\.1\.18\+123456789abc/);
+});
+
+test("hook versions distinguish missing data, different builds, outdated and newer releases", async () => {
+  assert.match(await boardVersion(), /^\d+\.\d+\.\d+(\+[0-9a-f]{12})?$/);
+  const view = (hook) => renderMachines(agentRows([lease("codex:s", { hook })]), now, current);
+  for (const hook of [undefined, "unknown", "not a build"]) {
+    assert.match(view(hook), /unverified · run npx memro-cli connect there/);
+    assert.doesNotMatch(view(hook), /out of date/);
+  }
+  assert.match(view("0.1.9+123456789abc"), /out of date · run npx memro-cli connect there/);
+  assert.match(view("0.1.18+eeeeeeeeeeee"), /different build · run npx memro-cli connect there/);
+  assert.doesNotMatch(view("0.1.100+123456789abc"), /connect there/);
+});
+
+const tools = ["claude-code", "codex", "gemini-cli", "opencode", "cursor", "vscode", "antigravity", "windsurf"];
+for (const tool of tools) {
+  test(tool + " status displays branch, work, holds and results on all platforms", () => {
+    for (const [platform, name, root] of [
+      ["windows", "Windows", "D:\\Work\\Repo"], ["mac", "macOS", "/Users/dev/Repo"], ["linux", "Linux", "/home/dev/Repo"],
+    ]) {
+      const session = tool + ":busy";
+      const url = "https://github.com/example/repo/pull/22";
+      const claim = lease(session, { platform, tool, task: "Review imports", branch: "fix/imports", repo: "repo",
+        checkout: root + "@box", state: "waiting_for_you", waiting_reason: "approval", now: "Running tests",
+        changed_files: [{ path: root + "/src/a.js" }], results: { prs: [url, "https://invalid.invalid/path"],
+          last_pr: { action: "opened", url }, tests: { command: "node --test", ok: false } } });
+      const file = { resource: "repo/file", session_id: session };
+      const out = renderAgents(agentRows([claim, file, file]), now);
+      for (const value of [session, name, "waiting for you", "Waiting  approval", "1s ago", "Review imports", "fix/imports",
+        root + "/src/a.js", "Holds  repo/file", "PR opened " + url, "Tests failed", "node --test", "Running tests"]) {
+        assert.ok(out.includes(value), value);
+      }
+      assert.equal(out.split(url).length, 2);
+      assert.doesNotMatch(out, /invalid\.invalid/);
+    }
+  });
+}
+
+test("agents omits zero changed files and keeps a positive count when paths are unavailable", () => {
+  const view = (files_changed) => renderAgents(agentRows([lease("codex:s", { results: { files_changed } })]), now);
+  assert.doesNotMatch(view(0), /Changed/);
+  assert.match(view(3), /Changed  3/);
+});
+
+test("Tests and Last step stop at the first line before whitespace is normalized", () => {
+  const status = { now: "Running npm test\nsecond step", results: { tests: { ok: true, command: "@'\r\nscript body\r\n'@" } } };
+  const view = renderAgents(agentRows([lease("codex:s", status)]), now);
+  assert.match(view, /Last step  Running npm test$/m);
+  assert.match(view, /Tests passed · @'$/m);
+  assert.doesNotMatch(view, /second step|script body/);
+});
+
+test("Tests and Last step hide PowerShell here-string bodies flattened by older hooks", () => {
+  const status = { now: "Running @' script body", results: { tests: { command: '@" script body' } } };
+  const view = renderAgents(agentRows([lease("codex:s", status)]), now);
+  assert.match(view, /Last step  Running @'…/);
+  assert.match(view, /Tests result unknown · @"…/);
+  assert.doesNotMatch(view, /script body/);
+});
+
+test("Tests and Last step keep 80 characters including the ellipsis only when truncated", () => {
+  const prefix = "x".repeat(78) + "🚀";
+  for (const [value, expected] of [[prefix + "!", prefix + "!"], [prefix + "!!", prefix + "…"]]) {
+    const status = { now: value, results: { tests: { ok: false, command: value } } };
+    const view = renderAgents(agentRows([lease("codex:s", status)]), now);
+    assert.ok(view.endsWith("Last step  " + expected + "\n    Tests failed · " + expected));
+  }
+});
+
+test("legacy tags retain checkout host, branches and escaped files without printing control sequences", () => {
+  const legacy = { resource: "agents/codex:old", intent: "working · repo — Test \x1b[31m\noutput [C:\\Repo@WORKSTATION] [memro-branch:fix%2Froutes] [memro-files:repo%2Fa%20b,repo%2Fc]" };
+  const rows = agentRows([legacy]);
+  const view = renderAgents(rows, now);
+  assert.match(view, /WORKSTATION/);
+  assert.match(view, /Test .*output/);
+  assert.match(view, /fix\/routes/);
+  assert.match(view, /repo\/a b, repo\/c/);
+  assert.doesNotMatch(view, /\x1b|NaN/);
+});
+
+test("file-only evidence stays distinct from board status and never exposes cached work", () => {
+  const row = { resource: "repo/file", session_id: "codex:a" };
+  const rows = agentRows([row], () => ({ at: now, status: { v: 1, state: "working", machine: os.hostname(), task: "private" } }), now);
+  assert.match(renderAgents(rows, now), /working \(local hook\)/);
+  assert.doesNotMatch(renderAgents(rows, now), /private/);
+  assert.match(renderMachines(rows, now, current), /^No machine/);
+  assert.match(renderAgents(agentRows([row], () => ({})), now), /no recent hook status/);
+});
+
+test("commands query one account snapshot and omit plans, probes and expired rows", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-board-"));
+  const previous = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(new URL(url).pathname, "/coordination/active");
+    return Response.json({ claims: [lease("codex:live"), lease("doctor:probe"), { resource: "plans/x", session_id: "plan:temp" },
+      { ...lease("codex:expired"), expires_at: "2000-01-01T00:00:00Z" }] });
+  });
+  const output = [];
+  t.mock.method(console, "log", (line) => output.push(line));
+  for (const command of ["agents", "machines"]) await main([command, "--local", "--key", "fixture"]);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.match(output[0], /codex:live/);
+  assert.match(output[1], /1 working/);
+  assert.doesNotMatch(output.join(" "), /expired|doctor:|plan:temp/);
+});
+
+const account = { api: "https://board.invalid", key: "account" };
+test("doctor posts a unique short lease, reads it from the account and releases through the writer", async () => {
+  for (const enabled of [false, true]) {
+    const calls = [], local = { enabled, port: 45123, token: "local" };
+    let posted, reads = 0;
+    const result = await probeBoard({ ...account, local, pause: async () => {}, fetchImpl: async (url, init) => {
+      const target = new URL(url);
+      calls.push({ target, init });
+      if (target.pathname.endsWith("/claim")) {
+        posted = JSON.parse(init.body);
+        return Response.json({ granted: true });
+      }
+      if (target.pathname.endsWith("/release")) return Response.json({ released: true });
+      return Response.json({ claims: enabled && ++reads === 1 ? [] : [posted] });
+    } });
+    assert.equal(result.ok, true);
+    assert.match(posted.session_id, /^doctor:[\da-f-]{36}$/);
+    assert.equal(posted.resource, "agents/" + posted.session_id);
+    assert.equal(posted.ttl_seconds, 30);
+    assert.equal(posted.status.machine, os.hostname());
+    assert.equal(calls.length, enabled ? 4 : 3);
+    for (const { target, init } of calls) {
+      const localWrite = enabled && init.method === "POST";
+      assert.equal(target.origin, localWrite ? "http://127.0.0.1:45123" : account.api);
+      assert.equal(init.headers.Authorization, "Bearer " + (localWrite ? local.token : account.key));
+      assert.equal(init.redirect, "error");
+      assert.ok(init.signal instanceof AbortSignal);
+      if (init.method === "GET") assert.equal(target.searchParams.get("resource"), posted.resource);
+    }
+    assert.equal(calls.at(-1).target.pathname, "/coordination/release");
+    assert.equal(JSON.parse(calls.at(-1).init.body).session_id, posted.session_id);
+  }
+});
+
+test("doctor does not mistake unrelated, rejected, stale or failed probes for delivery", async () => {
+  for (const mode of ["wrong-host", "wrong-session", "released", "denied", "timeout", "offline", "cleanup"]) {
+    let probe, releases = 0;
+    const result = await probeBoard({ ...account, fetchImpl: async (url, init) => {
+      if (url.endsWith("/claim")) {
+        probe = JSON.parse(init.body);
+        if (mode === "timeout") throw Error("untrusted error text");
+        return Response.json({ granted: mode !== "denied" });
+      }
+      if (url.endsWith("/release")) {
+        releases++;
+        return new Response(null, { status: mode === "cleanup" ? 503 : 204 });
+      }
+      if (mode === "offline") throw Error("untrusted error text");
+      if (mode === "wrong-host") probe.status.machine = "other.invalid";
+      if (mode === "wrong-session") probe.session_id = "codex:other";
+      if (mode === "released") probe.released_at = new Date().toISOString();
+      return Response.json({ claims: [probe] });
+    } });
+    assert.equal(result.ok, false, mode);
+    assert.doesNotMatch(result.message, /untrusted error text/);
+    assert.equal(releases, mode === "denied" ? 0 : 1, mode);
+    if (mode === "cleanup") assert.match(result.message, /Cleanup unconfirmed/);
+  }
+  assert.equal((await probeBoard({})).skipped, true);
+});

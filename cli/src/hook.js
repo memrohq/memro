@@ -88,7 +88,8 @@ for (const [id, name] of [["gemini-cli", "Gemini CLI"], ["cursor", "Cursor"], ["
 
 const first = (...v) => v.find((x) => typeof x === "string" && x) || "";
 const asObject = (v) => { if (typeof v !== "string") return v || {}; try { return JSON.parse(v); } catch { return {}; } };
-const editInput = (args) => ({ file_path: first(args.file_path, args.filePath, args.path, args.target_file) });
+const toolDir = (args) => first(args.workdir, args.cwd, args.directory);
+const editInput = (args) => ({ ...(toolDir(args) && { workdir: toolDir(args) }), file_path: first(args.file_path, args.filePath, args.path, args.target_file) });
 
 /** Per tool: `in` turns its hook input into Claude Code's (null to ignore the
  * event), `out` turns the reply back into its format (null when it has no way
@@ -100,7 +101,7 @@ export const ADAPTERS = {
       if (!event) return null;
       const args = asObject(raw.tool_input);
       const tool = raw.tool_name === "run_shell_command" ? "Bash" : ["write_file", "replace"].includes(raw.tool_name) ? "Edit" : raw.tool_name;
-      return { ...raw, hook_event_name: event, tool_name: tool, tool_input: tool === "Bash" ? { command: args.command } : tool === "Edit" ? editInput(args) : args };
+      return { ...raw, hook_event_name: event, tool_name: tool, tool_input: tool === "Bash" ? { command: args.command, workdir: toolDir(args) } : tool === "Edit" ? editInput(args) : args };
     },
     out(event, r) {
       if (!r) return null;
@@ -117,7 +118,8 @@ export const ADAPTERS = {
       const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", Stop: "Stop" }[raw.hookEventName];
       if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
       return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
-        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name, tool_input: raw.toolCall?.args, status_only: true };
+        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name,
+        tool_input: asObject(raw.toolCall?.args ?? raw.toolCall?.arguments ?? raw.toolCall?.input), status_only: true };
     },
     out(event, reply) {
       if (event === "Stop" || event === "PreToolUse") return { decision: "allow" };
@@ -140,7 +142,7 @@ export const ADAPTERS = {
   },
   cursor: {
     in(raw) {
-      const base = { session_id: raw.conversation_id || raw.session_id, cwd: first(raw.cwd, raw.workspace_roots?.[0]) };
+      const base = { workdir: raw.workdir, session_id: raw.conversation_id || raw.session_id, cwd: first(raw.cwd, raw.workspace_roots?.[0]) };
       switch (raw.hook_event_name) {
         case "beforeShellExecution": return { ...base, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: raw.command } };
         // Shell runs through beforeShellExecution; preToolUse is used for file writes.
@@ -494,19 +496,23 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents = prefs.share_intents !== false;
     localEnabled = prefs.enabled !== false;
   } catch { /* defaults on */ }
+  const paneCwd = cwd;
+  const roots = (details.roots || previous.active_roots || []).filter((root) => fs.existsSync(path.join(root, ".git")));
+  if (roots.length) cwd = roots[0];
   const statusCwd = path.resolve(cwd || process.cwd());
+  const sameRoot = previous.git_status_cwd === statusCwd;
   // Branch, commit and changed-file data can lag by up to 30s (the board
   // accuracy limit); `now` and tool state still update within ten seconds.
-  const gitFresh = previous.git_status_cwd === statusCwd && now - Number(previous.git_status_at || 0) < 30_000;
+  const gitFresh = sameRoot && !details.switched && now - Number(previous.git_status_at || 0) < 30_000;
   const branch = String(gitFresh ? previous.branch || "" : await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD")).slice(0, 120);
   const head = gitFresh ? previous.head_commit || "" : await gitAsync(cwd, "rev-parse", "HEAD");
-  const startCommit = previous.start_commit || head;
-  const baseCommit = previous.base_commit || head;
+  const startCommit = (sameRoot && previous.start_commit) || head;
+  const baseCommit = (sameRoot && previous.base_commit) || head;
   const commits = gitFresh ? Number(previous.commit_count || 0)
     : startCommit && head ? Number(await gitAsync(cwd, "rev-list", "--count", startCommit + "..HEAD") || 0) : 0;
-  const repoName = repo || previous.repo || repoOf(cwd);
-  const checkout = previous.git_status_cwd === statusCwd ? previous.checkout || "" : checkoutOf(cwd);
-  const repoId = shareIntents ? (previous.git_status_cwd === statusCwd ? previous.repo_id || "" : repoIdentity(cwd)) : "";
+  const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || repoOf(cwd);
+  const checkout = sameRoot ? previous.checkout || "" : checkoutOf(cwd);
+  const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : repoIdentity(cwd)) : "";
   let changed = previous.changed_files || [];
   let changedAt = Number(previous.changed_files_at || 0);
   // A hook process starts for every event. Persist the last content-free diff
@@ -517,16 +523,17 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  let workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
+  let workspace = details.workspaceFor?.(session, paneCwd) || detectWorkspace(session, process.env, execFileSync, paneCwd);
   let herdrFallback = previous.herdr_fallback || null;
   const verifiedWorkspace = workspace.verified && ["herdr", "t3", "orca"].includes(workspace.kind);
   if (!details.workspaceFor && tool === "codex" && !verifiedWorkspace) {
-    const resolved = herdrPaneForCodex(session, cwd, { cached: herdrFallback });
+    const resolved = herdrPaneForCodex(session, paneCwd, { cached: herdrFallback });
     if (resolved.workspace.verified) workspace = resolved.workspace;
     herdrFallback = resolved.cache;
   }
+  const conflicts = sameRoot ? previous.conflicts || [] : [];
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
-    : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
+    : (state === "working" && conflicts.length ? "conflict" : null);
   const status = {
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
     tool, machine: os.hostname(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
@@ -534,7 +541,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
     now_at: details.now ? new Date(now).toISOString() : (details.newPrompt ? "" : previous.now_at || ""),
     results: { commits, files_changed: changed.length, prs, tests },
-    conflicts: previous.conflicts || [],
+    conflicts,
+    other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed } : {}),
   };
@@ -562,7 +570,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
-    herdr_fallback: herdrFallback,
+    active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
     changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,
@@ -1357,6 +1365,56 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   } };
 }
 
+// Follow the agent's edits and Git calls without changing the working
+// directory used for permissions, claims, rules or terminal identification.
+function checkoutRoot(dir) {
+  for (let here = path.resolve(dir); ; here = path.dirname(here)) {
+    if (fs.existsSync(path.join(here, ".git"))) {
+      try { return fs.realpathSync.native(here); } catch { return here; }
+    }
+    if (path.dirname(here) === here) return "";
+  }
+}
+
+function gitDirectory({ cwd, words, gitIndex }) {
+  for (let i = gitIndex + 1; i < words.length && words[i].startsWith("-"); i++) {
+    const flag = words[i];
+    if (["-c", "--git-dir", "--namespace", "--config-env"].includes(flag)) { i++; continue; }
+    if (flag.startsWith("-C") || flag === "--work-tree" || flag.startsWith("--work-tree=")) {
+      const value = flag === "-C" || flag === "--work-tree" ? words[++i] : flag.replace(/^(-C|--work-tree=)/, "");
+      if (value) cwd = path.resolve(cwd, value.replace(/^["']|["']$/g, ""));
+    }
+  }
+  return cwd;
+}
+
+export function toolCheckouts(input, tool, last = {}) {
+  const args = asObject(input.tool_input) || {};
+  const dir = path.resolve(input.cwd || process.cwd(), first(toolDir(args), input.workdir));
+  const command = commandOf(input);
+  const invocations = coordination.gitCommandSegments(command, dir);
+  const files = TOOLS[tool].files({ ...input, tool_input: args });
+  if (!files.length && /^(Edit|Write|MultiEdit|NotebookEdit|write_to_file|replace_file_content)$/i.test(input.tool_name)) {
+    files.push(first(editInput(args).file_path, args.TargetFile, args.notebook_path));
+  }
+  if (input.tool_name === "apply_patch" && !files.length) files.push(...patchFiles(first(args.patch, args.input, input.tool_input)));
+  if (command && !invocations.length) files.push(...shellFiles(command));
+  const dirs = files.filter((f) => typeof f === "string" && f).map((f) => path.dirname(path.resolve(dir, f)));
+  dirs.push(...invocations.map(gitDirectory));
+  if (!dirs.length) return null;
+
+  // Newest first. Resolve aliases before comparing drive casing and slashes.
+  const roots = new Map();
+  const add = (root) => {
+    const key = normalizedCheckout(root);
+    if (root && !roots.has(key)) roots.set(key, root);
+  };
+  for (const candidate of dirs.reverse().slice(0, 64)) add(checkoutRoot(candidate));
+  if (!roots.size) return null;
+  for (const root of last.active_roots || []) add(root);
+  return [...roots.values()].slice(0, 9);
+}
+
 async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const last = readState(session);
   const previousTask = readTask(session);
@@ -1365,7 +1423,11 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const test = testStatus(input, last);
   const prs = input.hook_event_name === "PostToolUse"
     ? urlsFrom(input.tool_response ?? input.tool_result ?? input.output) : [];
-  if (!shouldRefreshStatus(last, { now, task, prs, test })) {
+  const roots = toolCheckouts(input, tool, last);
+  const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
+  const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
+    .some((invocation) => ["switch", "checkout"].includes(gitOperation(invocation)));
+  if (!moved && !switched && !shouldRefreshStatus(last, { now, task, prs, test })) {
     // Publish branch and file metadata before commit/push overlap checks,
     // even during a burst. Avoid a second claim when already refreshing.
     if (input.hook_event_name !== "PreToolUse" || !coordination.gitCommandSegments(commandOf(input), input.cwd)
@@ -1375,7 +1437,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   // A hook is a short-lived process. Finish the bounded claim before returning,
   // including when a test or PR completes after the first working claim.
   try {
-    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { now, prs, test, workspaceFor });
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { now, prs, test, workspaceFor, roots, switched });
   } catch {
     log({ tool, session, outcome: "status-unavailable" }, true);
   }
