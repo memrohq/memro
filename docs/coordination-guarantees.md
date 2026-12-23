@@ -7,6 +7,7 @@ without it.
 | Guarantee | What you can trust | Status | Checked by |
 |---|---|---|---|
 | Claim safety | Two machines can't both acquire the same exclusive resource; an offline machine never grants one (ADR 0047) | Met for cloud claims; one-transaction check pending (marked shortcut) | `TestClaimModes`, server lease tests |
+| Shell claims | Quoted script operators and PowerShell here-string bodies are skipped while outer redirects still claim files | Heuristic for dynamic commands | `shell-claims.test.js` |
 | Integration safety | `main` is never moved to an untested candidate, or to one tested on a different base (ADR 0047 §6) | Met when a test command is configured | `land.test.js` (combined result, gate from main checkout, main moved, retry) |
 | Coordination visibility | Agents hear about relevant changes from other machines and teammates: overlapping changes, plans, and a stale base | Met for line-level overlap; function-level pending | `conflicts.test.js`, `plan.test.js`, `TestTenMembersShareOneProject` |
 | Team isolation | A teammate's memory is shared only as the owner's policy says; profile memories and memories saved before joining never are; removal stops access | Met | `team_spaces_integration_test.go` |
@@ -22,6 +23,12 @@ agent in a subdirectory and a peer on another machine use the same names.
 The board receives file paths and line ranges only.
 
 ## Workspace delivery
+
+`memro agents` prefers the newest live status for a session. If a file
+claim arrives before its status, the CLI can show a local lifecycle sample
+up to one minute old, explicitly marked as local. Otherwise it reports
+that no recent status is available. Claims alone cannot identify which
+hooks an agent installed.
 
 Claude Code and Codex share a session inbox. A message waits up to two hours
 for the next prompt, tool hook or stop. Only a verified idle destination can
@@ -59,12 +66,32 @@ terminal running the expected agent in this checkout. Lookup and wake use
 the same Orca environment. A pairing code alone stays private and the
 message remains queued.
 
+Hooks can run under a new shell on each invocation. The coordinator waits
+for two observations of the same parent at least one second apart before
+using its exit as evidence of a crash. An explicit agent PID is usable
+immediately. A permission error leaves the status unchanged. Sessions
+without a stable process rely on lifecycle events and lease expiration.
+
 Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the
 redacted reason without answering. Initial project and hook trust prompts
 precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
+
+## Active checkout on the board
+
+The most recent reported edit or Git invocation selects the checkout used
+for branch, repository and changed files. A prompt, read or stop keeps it.
+The status field `other_checkouts` lists up to eight other touched roots
+as path@machine tags in recency order. The pane's directory still identifies
+the terminal. With intent sharing disabled neither list nor checkout is sent.
+
+The hook uses tool directories, edit paths and literal Git directories
+including chained `-C` options. It cannot infer paths hidden in scripts.
+Pre-tool-only clients can report an intended edit even if it later fails.
+VS Code Copilot and Windsurf currently provide lifecycle events only, so
+their cards use the supplied workspace directory.
 
 ## Status freshness
 

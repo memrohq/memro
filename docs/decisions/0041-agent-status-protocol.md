@@ -42,3 +42,22 @@ Older clients continue to read `reason`; new clients use `status`. Server
 migrations add JSONB status and deduplicated lifecycle notices. Local history is
 bounded to seven days. A workspace without verified session identity supports
 status and inbox delivery but does not expose wake actions.
+
+### Account views and diagnostics
+
+The CLI derives `machines` and `agents` from the account's active leases and
+synced presence in one request. Both views use the same session reconciliation.
+Only agent leases count toward machine totals. The latest heartbeat is a board
+observation, which may come from a coordinator. Age alone does not establish
+a crash or outage. Local fallback states are labeled and stay out of totals.
+
+The CLI compares reported `status.hook` builds with the packaged version and,
+when available, its expected hash. An older release is out of date. A different
+hash at the same release indicates a different build without implying which
+one is newer. Missing metadata is unverified. There is no durable inventory
+of signed-in devices. Once the last lease disappears, so does the host.
+
+Doctor creates a unique 30-second `agents/doctor:<uuid>` lease through the
+configured write path, verifies the same session, host and lifecycle fields
+from the account API, and releases it even on a failed read. Both CLI views
+exclude probes. The check carries no task text, user files or command output.

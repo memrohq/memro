@@ -1,0 +1,145 @@
+// Read-only views of reconciled agentRows. No process probes, Git calls or
+// age-based state transitions: a quiet terminal can still be alive.
+import fs from "node:fs";
+import { stripVTControlCharacters } from "node:util";
+import os from "node:os";
+import { TOOLS, redactTask, untagged, whereOf } from "./hook.js";
+
+const platforms = { win32: "Windows", windows: "Windows", mac: "macOS", darwin: "macOS", macos: "macOS", linux: "Linux" };
+const text = (s) => typeof s === "string" ? redactTask(stripVTControlCharacters(s)
+  .replace(/\bmemro_sk_[\w-]+/gi, "[redacted]")
+  .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
+  .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")).trim() : "";
+function commandPreview(value) {
+  if (typeof value !== "string") return "";
+  // Split before text() normalizes controls. Older hooks already flattened
+  // line breaks, so stop at a PowerShell here-string opener in those reports.
+  const line = text(value.split(/[\r\n\u2028\u2029]/, 1)[0]).replace(/(^|[\s=])(@['"])\s+.+$/, "$1$2…");
+  const chars = Array.from(line);
+  return chars.length > 80 ? chars.slice(0, 79).join("") + "…" : line;
+}
+
+const decode = (s) => { try { return decodeURIComponent(s); } catch { return ""; } };
+const list = (value) => Array.isArray(value) ? value : [];
+const unique = (values) => [...new Set(values.map(text).filter(Boolean))];
+const date = (time) => Date.parse(time) || 0;
+function age(at, now) {
+  if (!at) return "unknown age";
+  const s = Math.max(0, Math.floor((now - at) / 1000));
+  return (s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" :
+    s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d") + " ago";
+}
+
+const legacyStates = /^(working|idle|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
+function describe(session, { status: claim, files }) {
+  const status = claim?.status || {};
+  const reason = text(claim?.reason);
+  const local = !claim?.resource && reason.endsWith(" (local hook)");
+  const label = untagged(reason);
+  const checkout = text(status.checkout) || whereOf(reason);
+  const host = text(status.machine) || checkout.match(/@([^@]+)$/)?.[1] || (local ? os.hostname() : "");
+  const state = (text(status.state) || label.match(legacyStates)?.[1] || "unknown").toLowerCase().replaceAll(" ", "_");
+  const osName = text(status.platform).toLowerCase();
+  const platform = Object.hasOwn(platforms, osName) ? platforms[osName] : "";
+  const tags = reason.slice(label.length);
+  const legacyFiles = (tags.match(/\[memro-files:([^\]]*)\]/)?.[1] || "").split(",").map(decode);
+  const changed = Array.isArray(status.changed_files)
+    ? status.changed_files.map((f) => typeof f === "string" ? f : f?.path) : legacyFiles;
+  const oldTask = label.split(" — ").slice(1).join(" — ");
+  return {
+    session: text(session), tool: text(status.tool) || text(session.split(":")[0]), state, local,
+    host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
+    task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
+    branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
+    changed: unique(changed), files: unique(files), results: status.results || {},
+    waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
+    reported: !!claim?.resource,
+  };
+}
+
+function groups(rows, machines) {
+  const hosts = new Map();
+  for (const [session, item] of rows) {
+    const agent = describe(session, item);
+    if (machines && !agent.reported) continue;
+    const key = agent.host.toLowerCase();
+    if (!hosts.has(key)) hosts.set(key, []);
+    hosts.get(key).push(agent);
+  }
+  return [...hosts.values()]
+    .map((agents) => agents.sort((a, b) => b.at - a.at || a.session.localeCompare(b.session)))
+    .sort((a, b) => b[0].at - a[0].at || a[0].host.localeCompare(b[0].host));
+}
+
+const build = /^(\d+\.\d+\.\d+)\+([0-9a-f]{12})$/;
+
+// Until every version of connect stamps its hooks, some reporting clients
+// have no build metadata. Don't infer a particular old release from silence.
+export async function boardVersion() {
+  if (fs.existsSync(new URL("./hook-version.js", import.meta.url))) {
+    const { expectedHookVersion } = await import("./hook-version.js");
+    const expected = expectedHookVersion();
+    if (build.test(expected)) return expected;
+  }
+  return JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+}
+
+function hookInfo(hooks, expected) {
+  const reported = unique(hooks.filter((h) => build.test(h)));
+  const missing = hooks.some((h) => !build.test(h));
+  const current = expected.split("+")[0];
+  const older = reported.some((h) => h.split("+")[0].localeCompare(current, "en", { numeric: true }) < 0);
+  const different = build.test(expected) && reported.some((h) => h.startsWith(current + "+") && h !== expected);
+  if (missing) reported.push("unverified");
+  const warning = older ? "out of date" : different ? "different build" : "";
+  const advice = warning || missing ? " · run npx memro-cli connect there" : "";
+  return ["hook " + reported.join(", "), warning].filter(Boolean).join(" · ") + advice;
+}
+
+function heading(agents, now) {
+  const name = agents[0].host || "Machine not reported";
+  const platform = agents.find((a) => a.platform)?.platform || "OS not reported";
+  return agents[0].at ? `${name} · ${platform} · last seen ${age(agents[0].at, now)}` : name;
+}
+
+export function renderMachines(rows, now, expected) {
+  return groups(rows, true).map((agents) => {
+    const counts = new Map();
+    for (const { state } of agents) counts.set(state, (counts.get(state) || 0) + 1);
+    const totals = [...counts].map(([state, n]) => n + " " + state.replaceAll("_", " ")).join(", ");
+    return heading(agents, now) + " · " + totals + "\n  " + hookInfo(agents.map((a) => a.hook), expected);
+  }).join("\n\n") || "No machine has an active agent status on this account.";
+}
+
+const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
+function renderAgent(a, now) {
+  const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
+  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, state + (a.local ? " (local hook)" : ""), a.at && age(a.at, now),
+    a.sync && "sync " + a.sync].filter(Boolean).join(" · ")];
+  if (a.task) lines.push("Task  " + a.task);
+  if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));
+  if (a.waiting) lines.push("Waiting  " + a.waiting);
+  if (a.step && a.step !== a.task) lines.push("Last step  " + a.step);
+  if (a.changed.length) lines.push("Changed  " + a.changed.join(", "));
+  else if (Number.isInteger(a.results.files_changed) && a.results.files_changed > 0) lines.push("Changed  " + a.results.files_changed);
+  if (a.files.length) lines.push("Holds  " + a.files.join(", "));
+  const last = a.results.last_pr;
+  const event = ["opened", "updated", "merged"].includes(last?.action) && prUrl(last.url);
+  const prs = unique(list(a.results.prs).filter(prUrl)).filter((url) => !event || url !== last.url);
+  if (prs.length) lines.push("PRs  " + prs.join(", "));
+  if (event) lines.push("PR " + last.action + " " + last.url);
+  const tests = a.results.tests;
+  const command = commandPreview(tests?.command);
+  if (command || typeof tests?.ok === "boolean") {
+    lines.push(["Tests " + (tests.ok === true ? "passed" : tests.ok === false ? "failed" : "result unknown"),
+      command, date(tests.at) && age(date(tests.at), now)].filter(Boolean).join(" · "));
+  }
+  return "  " + lines.join("\n    ");
+}
+
+export function renderAgents(rows, now = Date.now()) {
+  const result = groups(rows, false).map((agents) => [heading(agents, now),
+    ...agents.map((agent) => renderAgent(agent, now))].join("\n")).join("\n\n") || "No agents are active right now.";
+  return [...rows.values()].some((item) => !item.status && item.files.length)
+    ? result + "\n\nFile claims remain until released or expired. Use `memro release <file>` to free a stale claim." : result;
+}

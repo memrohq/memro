@@ -111,11 +111,26 @@ npx memro-cli connect --project
    the agent's next prompt or when its current turn ends. An idle agent may need
    a new prompt before its terminal can receive a queued message.
    ```bash
-   npx memro-cli agents                      # who is doing what, and the files each holds
+   npx memro-cli machines                    # reporting hosts and hook versions
+   npx memro-cli agents                      # work and results grouped by host
    npx memro-cli send claude-code:1a2b3c4d "please release memro/cli"
    npx memro-cli run claude "fix the login bug"   # a new worktree; its permission prompts go to your phone
    npx memro-cli land                        # in a worktree: land this branch on main, one agent at a time
    ```
+
+   Sign in to the same account on each machine. `machines` shows the hostname,
+   OS, most recent board heartbeat, hook build and counts by reported state.
+   A machine appears while at least one agent has a current status lease.
+   A computer with only a saved login has no lease to list. A missing hook
+   version is marked unverified. For an older or different build, run
+   `npx memro-cli connect` on that host and review any required hook approvals.
+
+   `agents` groups the last reported task, branch, changed paths, held files,
+   PRs, tests and waiting reason by host. Only fields the tool shares appear.
+   A heartbeat can reflect coordinator sync while the agent is quiet. The
+   CLI never infers an outage or crash from age. A recent local hook can
+   supply a labeled state for a file claim missing its board status. This
+   local evidence does not count towards the machine list.
 
    A message is added to the agent's next prompt, or wakes it when the session
    is idle and its workspace adapter verifies the session. Herdr, T3 Code and
@@ -246,6 +261,13 @@ npx memro-cli disconnect [--project] [--client ...]
 ```
 
 ### Checking a setup
+
+With an account key, doctor posts a temporary, content-free agent status
+and checks that the same session and hostname appear on the account board.
+It uses the configured local coordinator when available, otherwise it posts
+directly. It releases the probe after the check. If cleanup fails, the lease
+expires after 30 seconds. A successful check verifies the reporting path.
+Individual tools may still need setup or approval.
 
 `npx memro-cli doctor` checks every tool that has Memro, from the folder you
 run it in:
