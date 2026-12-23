@@ -26,7 +26,7 @@ const plural = (unit, n) => (n === 1 ? unit : unit.endsWith("y") ? `${unit.slice
 const STATUS = {
   active: ["Active", "check_circle", "text-ink bg-ok/10 [&>span]:text-ok"],
   syncing: ["Syncing", "sync", "text-accent bg-accent-soft"],
-  sources: ["Choose sources", "checklist", "text-accent bg-accent-soft"],
+  sources: ["Needs sources", "checklist", "text-accent bg-accent-soft"],
   paused: ["Paused", "pause_circle", "text-muted bg-panel"],
   error: ["Needs attention", "error", "text-ink bg-danger/10 [&>span]:text-danger"],
   revoked: ["Disconnected", "link_off", "text-ink bg-danger/10 [&>span]:text-danger"],
@@ -72,9 +72,12 @@ function ConnectionCard({ conn: c, provider: p, busy, onConnect, onSync, onSourc
     ? `${c.items_synced_total.toLocaleString()} ${plural("item", c.items_synced_total)}`
     : `${(c.memories ?? 0).toLocaleString()} ${plural("memory", c.memories)}`;
   const lag = c.sync_lag_seconds;
-  const last = c.last_synced_at ? timeAgo(c.last_synced_at) : lag != null ? timeAgo(Date.now() - lag * 1000) : "Never";
+  const completed = c.last_synced_at || (lag != null ? Date.now() - lag * 1000 : null);
+  const last = completed ? timeAgo(completed) : syncing ? "In progress" : "Never";
+  const lastRun = !completed || c.items_synced_last_run == null ? "—"
+    : c.items_synced_last_run === 0 ? "No changes" : c.items_synced_last_run.toLocaleString();
   const message = setup ? `Select the ${units} you want to sync.`
-    : syncing ? (!c.sources_total ? "Finding available sources…" : `${c.last_synced_at ? "Syncing" : "First sync"} · ${progress} so far`)
+    : syncing ? (!c.sources_total ? "Finding available sources…" : `${completed ? "Syncing" : "First sync"} · ${progress} so far`)
     : friendlyError(c.status_detail || c.last_error, state === "error" ? "Sync stopped. Retry to continue." : state === "revoked" ? "Reconnect to restore access." : "");
   const manage = c.manage_url && state !== "revoked";
   const canPick = local && c.sources_total > 0 && state !== "revoked";
@@ -105,7 +108,7 @@ function ConnectionCard({ conn: c, provider: p, busy, onConnect, onSync, onSourc
       </div>
       <dl className="grid grid-cols-3 gap-2 border-y border-line py-3 tabular">
         {[[c.items_synced_total != null ? "Items synced" : "Memories", (c.items_synced_total ?? c.memories ?? 0).toLocaleString()],
-          ["Last run", c.items_synced_last_run?.toLocaleString() ?? "—"], ["Last sync", last]].map(([key, value]) => (
+          ["Last run", lastRun], ["Last sync", last]].map(([key, value]) => (
           <div key={key} className="min-w-0 break-words" title={key === "Last sync" ? [c.last_synced_at && formatDate(c.last_synced_at), lag != null && `${lag.toLocaleString()} seconds behind`].filter(Boolean).join(" · ") : undefined}>
             <dt className="text-xs text-muted">{key}</dt>
             <dd className="text-[14px] font-medium mt-1">{value}</dd>
@@ -346,15 +349,15 @@ export default function Integrations({ apiBase, auth, notify, onOpenMemories }) 
                   }`}
                 >
                   <span>{cat.label}</span>
-                  <span className={`text-[11px] px-1.5 rounded-full ${active ? "bg-on-accent/15 text-on-accent" : "bg-surface text-subtle"}`}>{count}</span>
+                  <span className={`text-[11px] px-1.5 rounded-full ${active ? "bg-on-accent/15 text-on-accent" : "bg-surface text-muted"}`}>{count}</span>
                 </button>
               );
             })}
           </div>
           <div className="relative xl:w-60 shrink-0">
-            <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle !text-[18px]" />
+            <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-muted !text-[18px]" />
             <input
-              className="input pl-9 text-[13px] h-9"
+              className="input placeholder:text-muted pl-9 text-[13px] h-9"
               placeholder="Search connectors…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -362,7 +365,7 @@ export default function Integrations({ apiBase, auth, notify, onOpenMemories }) 
             />
             {search && (
               <button onClick={() => setSearch("")} aria-label="Clear search"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-subtle hover:text-ink p-0.5">
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink p-0.5">
                 <Icon name="close" className="!text-[14px]" />
               </button>
             )}
@@ -387,7 +390,7 @@ export default function Integrations({ apiBase, auth, notify, onOpenMemories }) 
                     <BrandLogo id={p.id} name={p.name} />
                     <div className="min-w-0 flex-1">
                       <h3 className="text-[14.5px] font-semibold truncate">{p.name}</h3>
-                      <p className="text-[12px] text-subtle flex items-center gap-1.5">
+                      <p className="text-[12px] text-muted flex items-center gap-1.5">
                         <span className={`size-1.5 rounded-full ${n ? "bg-ok" : p.enabled ? "bg-accent" : "bg-line"}`} />
                         {n ? `${n} connected` : p.enabled ? (p.kind === "oauth" ? "Sign in" : "API token") : "Not set up on this server"}
                       </p>
@@ -460,7 +463,7 @@ function Guide({ open, onToggle }) {
         <span className="flex items-center gap-2 text-[13.5px] font-semibold">
           <Icon name="help" className="!text-[18px] text-accent" /> How it works, for you and your agents
         </span>
-        <Icon name={open ? "expand_less" : "expand_more"} className="!text-[20px] text-subtle" />
+        <Icon name={open ? "expand_less" : "expand_more"} className="!text-[20px] text-muted" />
       </button>
       {open && (
         <div className="border-t border-line">
@@ -470,7 +473,7 @@ function Guide({ open, onToggle }) {
           </div>
           <details><summary className="px-5 pb-3 text-xs text-muted cursor-pointer">Using synced memories with agents</summary>
           <div className="p-5 space-y-3 bg-surface/30" data-audience="ai-agents">
-            <p className="text-[12px] font-semibold uppercase tracking-wide text-subtle">For AI agents</p>
+            <p className="text-[12px] font-semibold uppercase tracking-wide text-muted">For AI agents</p>
             <ul className="space-y-2.5 text-[13px] text-muted list-disc pl-4 marker:text-subtle">
               <li>Only the signed-in person can connect a tool here. Connecting hands an account&apos;s data to an agent, so API keys and agent signatures cannot do it. Ask your user to connect what you need on this page.</li>
               <li>After that, search memory as usual (MCP <code className="text-[12px]">recall</code>, the SDKs or <code className="text-[12px]">GET /search</code>). Synced memories start with their source, e.g. <code className="text-[12px]">[GitHub acme/api#42]</code>, and carry <code className="text-[12px]">metadata.source</code>.</li>
@@ -485,7 +488,7 @@ function Guide({ open, onToggle }) {
 }
 
 const Step = ({ n }) => (
-  <span className="size-5 rounded-full bg-accent/15 text-accent text-[11px] font-semibold flex items-center justify-center shrink-0 mt-px">{n}</span>
+  <span className="size-5 rounded-full bg-accent-soft text-accent text-[11px] font-semibold flex items-center justify-center shrink-0 mt-px">{n}</span>
 );
 
 function TokenModal({ apiBase, auth, notify, provider, onClose, onDone }) {
@@ -547,12 +550,12 @@ function TokenModal({ apiBase, auth, notify, provider, onClose, onDone }) {
             <div className="flex items-center justify-between">
               <label htmlFor={`field-${f.name}`} className="text-[12px] font-medium text-ink">
                 {f.label}
-                {f.optional && <span className="text-subtle font-normal"> (optional)</span>}
+                {f.optional && <span className="text-muted font-normal"> (optional)</span>}
               </label>
               {f.secret && (
                 <button
                   type="button"
-                  className="text-[11.5px] text-subtle hover:text-ink cursor-pointer"
+                  className="text-[11.5px] text-muted hover:text-ink cursor-pointer"
                   onClick={() => setShown({ ...shown, [f.name]: !shown[f.name] })}
                 >
                   {shown[f.name] ? "Hide" : "Show"}
@@ -562,7 +565,7 @@ function TokenModal({ apiBase, auth, notify, provider, onClose, onDone }) {
             <input
               id={`field-${f.name}`}
               type={f.secret && !shown[f.name] ? "password" : "text"}
-              className={`input text-[13px] ${f.secret ? "font-mono" : ""}`}
+              className={`input placeholder:text-muted text-[13px] ${f.secret ? "font-mono" : ""}`}
               placeholder={f.placeholder || (f.secret ? "Paste it here…" : "")}
               value={values[f.name] || ""}
               onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
@@ -570,7 +573,7 @@ function TokenModal({ apiBase, auth, notify, provider, onClose, onDone }) {
               required={!f.optional}
               spellCheck={false}
             />
-            {f.help && <p className="text-[11.5px] text-subtle">{f.help}</p>}
+            {f.help && <p className="text-[11.5px] text-muted">{f.help}</p>}
           </div>
         ))}
 
@@ -653,14 +656,14 @@ function ChannelPicker({ apiBase, auth, notify, conn, onClose, onSaved }) {
         {conn?.provider === "slack" && " To add a private channel, invite the Memro app to it in Slack, then reopen this list."}
       </p>
       <div className="relative mt-4">
-        <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-subtle !text-[18px]" />
-        <input className="input pl-9" placeholder={`Filter ${units}`} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label={`Filter ${units}`} />
+        <Icon name="search" className="absolute left-3 top-1/2 -translate-y-1/2 text-muted !text-[18px]" />
+        <input className="input placeholder:text-muted pl-9" placeholder={`Filter ${units}`} value={filter} onChange={(e) => setFilter(e.target.value)} aria-label={`Filter ${units}`} />
       </div>
       <ul className="mt-3 -mx-2">
         {sources === null ? (
           <li className="p-2 space-y-2"><Skeleton className="h-4 w-1/2" /><Skeleton className="h-4 w-1/3" /></li>
         ) : shown.length === 0 ? (
-          <li className="px-2 py-6 text-[13px] text-subtle text-center">
+          <li className="px-2 py-6 text-[13px] text-muted text-center">
             {sources.length ? `No ${units} match.` : `No ${units} yet. If you just connected, give it a moment and reopen this list.`}
           </li>
         ) : (
@@ -673,10 +676,10 @@ function ChannelPicker({ apiBase, auth, notify, conn, onClose, onSaved }) {
                   checked={!!chosen[s.id]}
                   onChange={(e) => setChosen((c) => ({ ...c, [s.id]: e.target.checked }))}
                 />
-                <Icon name={s.private ? "lock" : "tag"} className="!text-[16px] text-subtle" />
+                <Icon name={s.private ? "lock" : "tag"} className="!text-[16px] text-muted" />
                 <span className="text-[13.5px] flex-1 truncate">{s.name}</span>
                 {s.enabled && (
-                  <span className="text-[11.5px] text-subtle">{s.last_synced_at ? `synced ${timeAgo(s.last_synced_at)}` : "first sync…"}</span>
+                  <span className="text-[11.5px] text-muted">{s.last_synced_at ? `synced ${timeAgo(s.last_synced_at)}` : "first sync…"}</span>
                 )}
               </label>
             </li>
@@ -718,7 +721,7 @@ function DisconnectModal({ apiBase, auth, notify, conn, onClose, onDone }) {
           <input type="checkbox" className="size-4 mt-0.5 accent-[var(--color-danger)]" checked={purge} onChange={(e) => setPurge(e.target.checked)} />
           <span className="text-[13px]">
             Also delete the {conn.memories.toLocaleString()} {conn.memories === 1 ? "memory" : "memories"} it created
-            <span className="block text-[12px] text-subtle mt-0.5">Otherwise they stay in your memory and can be deleted individually.</span>
+            <span className="block text-[12px] text-muted mt-0.5">Otherwise they stay in your memory and can be deleted individually.</span>
           </span>
         </label>
       )}
