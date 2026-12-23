@@ -1384,9 +1384,15 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     if (!GIT_WIPES.test(`git ${gitArgs.slice(commandIndex).join(" ")}`)) continue;
     const c = words.indexOf("-C");
     const gitCwd = c >= 0 && words[c + 1] ? path.resolve(segmentCwd, words[c + 1].replace(/^["']|["']$/g, "")) : segmentCwd;
-    const dirty = Boolean(git(gitCwd, "status", "--porcelain").trim());
-    if (!dirty) continue;
     const operation = gitArgs[commandIndex] || "";
+    const operationArgs = gitArgs.slice(commandIndex + 1);
+    const forcedMove = operationArgs.some((arg) => ["-f", "--force", "--discard-changes", "--merge"].includes(arg));
+    const checkoutRef = operationArgs.find((arg) => !arg.startsWith("-"));
+    const checkoutBranch = operation === "checkout" && !operationArgs.includes("--") && checkoutRef
+      && git(gitCwd, "rev-parse", "--verify", "--quiet", `${checkoutRef}^{commit}`);
+    const branchMove = !forcedMove && (operation === "switch" || checkoutBranch);
+    const status = git(gitCwd, "status", "--porcelain").split("\n").filter(Boolean);
+    if (!status.length || (branchMove && status.every((entry) => entry.startsWith("??")))) continue;
     const sameCheckout = await othersHere(cfg, gitCwd, session);
     let why = sameCheckout;
     if (operation === "restore") {
@@ -1403,10 +1409,10 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     }
     if (why.length) {
       log({ tool, session, outcome: "git-deny", command: gitCommand.slice(0, 200) });
-      return deny(
-        `Memro: \`${gitCommand}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. ` +
-        "Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.",
-      );
+      const reason = branchMove
+        ? `Memro: \`${gitCommand}\` would change the branch under other agents in this checkout: ${why.join("; ")}. Keep this checkout on its current branch until they finish, or ask the user.`
+        : `Memro: \`${gitCommand}\` would throw away uncommitted changes in this checkout, and other agents work here: ${why.join("; ")}. Commit or revert only your own files by path instead (git add <your files> && git commit), or ask the user.`;
+      return deny(reason);
     }
   }
   if (command && hasGitStage(command, input.cwd)) {
@@ -1453,7 +1459,7 @@ export const MEMRO_MEMORY = /^mcp__memro__(remember|remember_with_context|recall
 
 // Git commands that throw away uncommitted work in the working tree, which in a
 // shared checkout is every agent's work, not only the caller's.
-const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:\s|$)|\.(?=\s|$)|[^-\s]\S*(?=\s*$)))/;
+const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|reset\s+--hard|clean\s+-\w*f|restore\b|switch\b|checkout\s+(?:-f\b|--(?:force|discard-changes|merge)\b|--(?:\s|$)|\.(?=\s|$)|[^-\s]\S*(?=\s*$)))/;
 
 /** Files a shell command writes or deletes: redirects, tee, sed -i, rm, touch,
  * and what cp, mv and ln write to.
@@ -1831,7 +1837,8 @@ export async function shellWritesAfter(input, cfg, session, tool) {
 async function othersHere(cfg, cwd, session) {
   const here = checkoutOf(cwd);
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const others = claims.filter((c) => c.session_id !== session && normalizedCheckout(whereOf(c.reason)) === normalizedCheckout(here));
+  const ended = coordination.endedSessions(claims);
+  const others = claims.filter((c) => c.session_id !== session && !ended.has(c.session_id) && normalizedCheckout(whereOf(c.reason)) === normalizedCheckout(here));
   const who = new Map();
   for (const c of others) {
     const s = who.get(c.session_id) || who.set(c.session_id, []).get(c.session_id);
