@@ -16,6 +16,8 @@ const NODE = "node"; // `memro connect` puts this machine's Node here
 
 /** Run the hook with a Claude Code-shaped event; its reply, or null on any failure. */
 function hook(event) {
+  // Stamp the event before process startup can reorder two callbacks.
+  event.memro_event_at_ms = Date.now();
   return new Promise((done) => {
     try {
       const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });

@@ -35,7 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { symbolStatus } from "./symbol-status.js";
-import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
+import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
@@ -235,8 +235,12 @@ const LATE = Symbol("late");
 
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
 export async function run(raw, cfg, tool, budgetMs) {
+  const received = Date.now();
   const adapter = ADAPTERS[tool];
-  const input = adapter ? adapter.in(raw) : raw;
+  const mapped = adapter ? adapter.in(raw) : raw;
+  const stamp = raw?.memro_event_at_ms;
+  const input = mapped && { ...mapped, memro_event_at_ms:
+    Number.isSafeInteger(stamp) && stamp > 0 && stamp <= received ? stamp : received };
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
@@ -500,6 +504,8 @@ function writeTask(session, task) {
 async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
   const now = Date.now();
   const previous = readState(session);
+  const event_at_ms = details.eventAt ?? now;
+  if (staleStatus(previous, { event_at_ms, state })) return;
   const stateSince = previous.state === state && previous.state_since ? previous.state_since : new Date(now).toISOString();
   let shareIntents = true;
   let localEnabled = true;
@@ -575,7 +581,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
   const status = {
-    v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
+    v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
@@ -593,7 +599,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       status.now_at = new Date(now).toISOString();
     }
   }
-  const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool,
+  const safeStatus = shareIntents ? status : { v: 1, state, event_at_ms, state_since: stateSince, tool,
     machine: status.machine, platform: status.platform, hook: status.hook };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
@@ -610,6 +616,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repoName + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
+  // A newer stop may have finished while Git or workspace probes were running.
+  if (staleStatus(readState(session), status)) return;
   writeState(session, { ...previous, ...status, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
@@ -627,7 +635,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   } catch (error) {
     // A locally cached card does not prove the coordinator received it.
     const current = readState(session);
-    if (current.at === now) writeState(session, { ...current, status_failed: true });
+    if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: true });
     throw error;
   }
 }
@@ -1280,6 +1288,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   const session = sessionOf(input, tool);
 
   const event = input.hook_event_name;
+  const eventAt = input.memro_event_at_ms ?? Date.now();
+  if (input.memro_event_at_ms == null) input = { ...input, memro_event_at_ms: eventAt };
 
   // Only a verified mutation can create a broadcast. The local coordinator
   // carries the structured status. Broadcast intents use the existing cloud inbox.
@@ -1316,7 +1326,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const currentTask = readTask(session);
     const summary = lastMessageOf(input, tool);
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
-      await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true }).catch(() => {});
+      await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
     await releaseFiles(cfg, session, { all: true });
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
@@ -1351,7 +1361,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       : [];
     const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
-      newPrompt: Boolean(typed),
+      eventAt, newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
@@ -1487,6 +1497,8 @@ export function toolCheckouts(input, tool, last = {}) {
 
 async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const last = readState(session);
+  const eventAt = input.memro_event_at_ms;
+  if (staleStatus(last, { event_at_ms: eventAt, state: "working" })) return;
   const previousTask = readTask(session);
   const task = exposedTaskOf(input) || previousTask || last.task || "";
   if (task && task !== previousTask) writeTask(session, task);
@@ -1507,7 +1519,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   // A hook is a short-lived process. Finish the bounded claim before returning,
   // including when a test or PR completes after the first working claim.
   try {
-    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { now, test, workspaceFor, roots, switched });
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched });
   } catch {
     log({ tool, session, outcome: "status-unavailable" }, true);
   }
@@ -2170,8 +2182,11 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
         if (cfg) {
           await coordination.runCloudConflictWorker({ cwd, session, cfg });
           // A detached scan may finish after an approval, stop or session end.
-          if (readState(session).state === "working") {
-            await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+          const current = readState(session);
+          if (current.state === "working") {
+            // A detached refresh belongs to the original work, not a new turn.
+            await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool,
+              { eventAt: current.event_at_ms }).catch(() => {});
           }
         }
       } catch (error) {
@@ -2180,7 +2195,11 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
         if (lockFile) fs.rmSync(lockFile, { force: true });
       }
     } else {
-      const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
+      const raw = JSON.parse(text);
+      // For native adapters the hook process is our earliest clock. Reading
+      // stdin or loading modules may take longer for one event than the next.
+      raw.memro_event_at_ms ??= Math.trunc(performance.timeOrigin);
+      const out = await run(raw, loadConfig(), process.argv[2] || "claude-code");
       if (out) stdout.write(JSON.stringify(out) + "\n");
     }
   } catch {

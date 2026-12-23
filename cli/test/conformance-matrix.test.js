@@ -255,6 +255,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       assert.ok(found, `${adapter.id} publishes an agent status lease`);
       const status = found.body.status;
       assert.equal(status.v, 1);
+      assert.ok(Number.isSafeInteger(status.event_at_ms), "status carries the event time");
       for (const key of ["state", "state_since", "tool", "machine", "platform", "repo", "branch", "checkout", "workspace", "task", "now", "now_at", "results", "conflicts", "changed_files"]) {
         assert.ok(Object.hasOwn(status, key), `${adapter.id} status v1 has ${key}`);
       }
@@ -354,7 +355,23 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     }
 
     await send(adapter.stop(session, cwd));
-    statusClaim("idle");
+    const idle = statusClaim("idle");
+    // Deliver an earlier callback after idle. Exercise the installed OpenCode
+    // plugin clock before spawn, and the native event mappings for other tools.
+    if (plugin) {
+      const saved = process.env;
+      const clock = t.mock.method(Date, "now", () => promptStatus.event_at_ms);
+      try {
+        process.env = env;
+        await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: "npm test" } },
+          { output: "passed", metadata: { exit: 0 } });
+      } finally { process.env = saved; clock.mock.restore(); }
+    } else {
+      const late = !adapter.pre ? adapter.prompt(session, cwd)
+        : shell(id, session, cwd, "npm test", id === "cursor" ? undefined : "passed");
+      await send({ ...late, memro_event_at_ms: promptStatus.event_at_ms });
+    }
+    assert.equal(statusClaim("idle"), idle, "late event cannot replace the idle claim");
     result.wake = await wake(api, claims.get("agents/" + to), session, cwd);
     assert.ok(result.wake, "wake targets the verified idle session");
     if (adapter.end) {
