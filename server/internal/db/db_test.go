@@ -2,37 +2,24 @@ package db_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/memrohq/memro/server/internal/db"
+
+	"github.com/memrohq/memro/server/internal/testdb"
 	"github.com/memrohq/memro/server/migrations"
 )
 
 func TestMigration0031RelationTypesAndUniqueness(t *testing.T) {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set; skipping database migration test")
-	}
+	pool := testdb.Pool(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool, err := db.Open(ctx, url, 5, 1)
-	if err != nil {
-		t.Fatalf("failed to open database: %v", err)
-	}
-	defer pool.Close()
-
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatalf("failed to apply migrations: %v", err)
-	}
-
 	// Create test tenant, agent and memories
 	tenantID := uuid.New()
-	_, err = pool.Exec(ctx, `INSERT INTO tenants (id, name, created_at, updated_at) VALUES ($1, 'Graph Test Tenant', NOW(), NOW())`, tenantID)
+	_, err := pool.Exec(ctx, `INSERT INTO tenants (id, name, created_at, updated_at) VALUES ($1, 'Graph Test Tenant', NOW(), NOW())`, tenantID)
 	if err != nil {
 		t.Fatalf("insert tenant: %v", err)
 	}
@@ -95,23 +82,11 @@ func TestMigration0031RelationTypesAndUniqueness(t *testing.T) {
 }
 
 func TestMigration0032RepointsBackwardsUpdatesEdges(t *testing.T) {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set; skipping database migration test")
-	}
+	pool := testdb.Pool(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool, err := db.Open(ctx, url, 5, 1)
-	if err != nil {
-		t.Fatalf("failed to open database: %v", err)
-	}
-	defer pool.Close()
-
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatalf("failed to apply migrations: %v", err)
-	}
 	repoint, err := migrations.FS.ReadFile("0032_repoint_backwards_updates_edges.sql")
 	if err != nil {
 		t.Fatalf("read migration: %v", err)

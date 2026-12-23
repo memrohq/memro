@@ -11,21 +11,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/memrohq/memro/server/internal/connectors/dce"
-
 	"github.com/google/uuid"
 
 	"github.com/memrohq/memro/server/config"
 	"github.com/memrohq/memro/server/extension"
-	"github.com/memrohq/memro/server/internal/db"
+	"github.com/memrohq/memro/server/internal/connectors/dce"
 	"github.com/memrohq/memro/server/internal/store"
-	"github.com/memrohq/memro/server/migrations"
+	"github.com/memrohq/memro/server/internal/testdb"
 )
 
 // Route even hard-coded OAuth endpoints and manifest hosts to the fake.
@@ -53,18 +50,7 @@ func check(t *testing.T, err error) {
 
 func failureManager(t *testing.T, h http.Handler) *Manager {
 	t.Helper()
-	dsn := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if dsn == "" {
-		if os.Getenv("MEMRO_REQUIRE_DB_TESTS") != "" {
-			t.Fatal("test database required")
-		}
-		t.Skip("MEMRO_TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	pool, err := db.Open(ctx, dsn, 5, 1)
-	check(t, err)
-	t.Cleanup(pool.Close)
-	check(t, db.Migrate(ctx, pool, migrations.FS))
+	pool := testdb.Pool(t)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	u, err := url.Parse(srv.URL)

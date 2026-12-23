@@ -48,7 +48,7 @@ func Open(ctx context.Context, url string, maxConns, minConns int32) (*pgxpool.P
 // each in its own transaction. Databases previously migrated by the Rust
 // backend (sqlx) are detected and their applied versions are carried over.
 // migrateLockKey is the advisory lock that serialises Migrate across processes
-// (server instances starting together, test packages sharing a database).
+// (for example, server instances starting together on the same database).
 const migrateLockKey = 0x6d656d726f // "memro"
 
 func Migrate(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {

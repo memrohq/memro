@@ -31,11 +31,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/memrohq/memro/server/config"
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/api"
 	"github.com/memrohq/memro/server/internal/auth"
-	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/email"
 	"github.com/memrohq/memro/server/internal/embed"
@@ -44,8 +45,7 @@ import (
 	"github.com/memrohq/memro/server/internal/indexer"
 	"github.com/memrohq/memro/server/internal/metrics"
 	"github.com/memrohq/memro/server/internal/store"
-	"github.com/memrohq/memro/server/migrations"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/memrohq/memro/server/internal/testdb"
 )
 
 // fakeEmbeddings returns bag-of-words vectors, so texts sharing words are
@@ -103,23 +103,8 @@ func newAgent(t *testing.T) agent {
 }
 
 func setup(t *testing.T, customize ...func(*api.Deps)) *env {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		if os.Getenv("MEMRO_REQUIRE_DB_TESTS") != "" {
-			t.Fatal("MEMRO_REQUIRE_DB_TESTS is set but MEMRO_TEST_DATABASE_URL is empty")
-		}
-		t.Skip("MEMRO_TEST_DATABASE_URL not set")
-	}
+	pool := testdb.Pool(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	pool, err := db.Open(ctx, url, 10, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatal(err)
-	}
 	fake := fakeEmbeddings()
 	t.Cleanup(fake.Close)
 
@@ -136,7 +121,16 @@ func setup(t *testing.T, customize ...func(*api.Deps)) *env {
 	cfg.BaseURL = "http://example.test"
 	eng := engine.New(pool, prov, ix)
 	ix.OnIndexed = eng.Cache().InvalidateAgent // before Run: the indexer goroutine reads it
-	go ix.Run(ctx)
+	// Join the per-test indexer before the next fixture borrows the pool.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ix.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	deps := api.Deps{Config: cfg, Store: st, Engine: eng, Embed: prov,
 		Indexer: ix, Files: files, Email: email.New("", 0, "", "", "")}
 	for _, c := range customize {
@@ -665,7 +659,7 @@ type fixedCodes map[string]string
 func (f fixedCodes) FixedCode(email string) (string, bool) { c, ok := f[email]; return c, ok }
 
 func TestAnExtensionsFixedSignInCode(t *testing.T) {
-	// The database is shared across test runs. Only the code is fixed. The
+	// Tests within this package share a database. Only the code is fixed. The
 	// first verification must start with an address that has no identity.
 	email := "appreview-" + uuid.NewString() + "@memro.test"
 	const fixed = "k7Q2-vX9p-Lm4R"

@@ -2,35 +2,23 @@ package engine_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/memrohq/memro/server/internal/db"
+
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/engine"
-	"github.com/memrohq/memro/server/migrations"
+	"github.com/memrohq/memro/server/internal/testdb"
 )
 
 // Long-term memory: a rule saved months ago is still found. Search had a
 // 90-day cutoff that hid every older memory (ADR 0036, P0).
 func TestSearchFindsMemoriesOfAnyAge(t *testing.T) {
-	url := os.Getenv("MEMRO_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MEMRO_TEST_DATABASE_URL not set; skipping search age test")
-	}
+	pool := testdb.Pool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	pool, err := db.Open(ctx, url, 5, 1)
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	defer pool.Close()
-	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	eng := engine.New(pool, embed.New("openai", "", "", "", "", 0), dummyIndexer{}) // no API key: keyword search
 
 	tenantID := uuid.New()

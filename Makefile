@@ -23,10 +23,9 @@ dev: setup
 	docker compose up -d db
 	cd server && DATABASE_URL=postgres://memro:memro@localhost:55432/memro go run ./cmd/memro-api
 
-# Run backend tests (integration tests need the db service running; -p 1
-# because the packages share one database)
+# Integration tests create and drop a database per package on the db service.
 test:
-	cd server && MEMRO_TEST_DATABASE_URL=postgres://memro:memro@localhost:55432/memro go test -race -p 1 ./...
+	cd server && MEMRO_TEST_DATABASE_URL=postgres://memro:memro@localhost:55432/memro go test -race ./...
 
 # Run only the frontend components
 frontend: setup
