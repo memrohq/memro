@@ -857,6 +857,9 @@ test("tracked dirt blocking a plain branch move says it would change the shared 
   assert.match(reason, /would change the branch under other agents in this checkout/);
   assert.match(reason, /claude-code:peer/);
   assert.doesNotMatch(reason, /throw away uncommitted changes/);
+  const logFile = path.join(HOME, ".memro", "hooks", "log.jsonl");
+  const logged = JSON.parse(fs.readFileSync(logFile, "utf8").trim().split("\n").at(-1));
+  assert.deepEqual(logged.holders, [{ session: "claude-code:peer", state: "working" }]);
 });
 
 test("checkout of a tracked path keeps the discard warning", async () => {
@@ -1146,6 +1149,45 @@ test("push overlap warnings identify the other branch and changed paths", async 
   const unrelated = { ...other, resource: resourceFor("notes.md", repo) };
   serve((route) => route === "/coordination/active" ? { claims: [unrelated] } : { granted: true });
   assert.equal(await handle({ ...bash("git push"), cwd: repo }, cfg), null);
+});
+
+test("push overlap ignores ended agents and logs live holder state", async () => {
+  const repo = path.join(TEST_DIR, "push-overlap-ended-agent");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  const bare = path.join(TEST_DIR, "push-overlap-ended-agent-origin.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  g("init", "-q", "-b", "main");
+  g("remote", "add", "origin", "git@github.com:memrohq/memro.git");
+  fs.writeFileSync(path.join(repo, "a.txt"), "base\n");
+  g("add", "."); g("commit", "-q", "-m", "base");
+  g("remote", "set-url", "origin", bare); g("push", "-q", "-u", "origin", "main");
+  g("checkout", "-q", "-b", "feature");
+  fs.writeFileSync(path.join(repo, "a.txt"), "pushed change\n");
+  g("add", "a.txt"); g("commit", "-q", "-m", "change a.txt");
+  g("branch", "--set-upstream-to=origin/main", "feature");
+  g("remote", "set-url", "origin", "git@github.com:memrohq/memro.git");
+
+  const resource = resourceFor("a.txt", repo);
+  assert.equal(resource, "memro/a.txt");
+  const otherCheckout = rootOf(path.join(TEST_DIR, "push-overlap-ended-agent-other"));
+  const claim = (state) => ({
+    resource: "agents/codex:other123",
+    session_id: "codex:other123",
+    status: { state, checkout: otherCheckout, branch: "feature/other", changed_files: [resource] },
+    reason: `${state} · memro [${otherCheckout}] [memro-branch:feature%2Fother] [memro-files:${encodeURIComponent(resource)}]`,
+  });
+  const push = { ...bash("git push"), cwd: repo };
+  serve((route) => route === "/coordination/active" ? { claims: [claim("finished")] } : { granted: true });
+  const finished = await handle(push, cfg);
+  assert.equal(finished?.hookSpecificOutput?.additionalContext, undefined);
+
+  serve((route) => route === "/coordination/active" ? { claims: [claim("working")] } : { granted: true });
+  const live = await handle(push, cfg);
+  assert.match(live?.hookSpecificOutput?.additionalContext || "", /codex:other123.*touches memro\/a\.txt/);
+  const logFile = path.join(HOME, ".memro", "hooks", "log.jsonl");
+  const logged = fs.readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(logged.at(-1).holders, [{ session: "codex:other123", state: "working" }]);
 });
 
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
