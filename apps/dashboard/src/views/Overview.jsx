@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Panel, Icon, PageHeader, Skeleton, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
+import { Panel, Icon, PageHeader, Skeleton, Empty, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
 import { MemoryList } from "./Memories";
 
 const DAYS = 30;
@@ -215,10 +215,14 @@ export default function Overview({ email, stats, usage, memories, loaded, onOpen
 
       <div className="grid gap-4 grid-cols-1 xl:grid-cols-3">
         <Panel title="Memory activity" description="New memories per day" className="xl:col-span-2">
-          {loading ? <Skeleton className="h-[220px] w-full" /> : <ActivityChart memories={memories} />}
+          {loading ? <Skeleton className="h-[220px] w-full" /> : memories.length === 0 ? (
+            <Empty icon="bar_chart" title="No memory activity yet">Your activity will appear here after your first memory is saved.</Empty>
+          ) : <ActivityChart memories={memories} />}
         </Panel>
         <Panel title="By type" description="How your memories are classified">
-          {loading ? <Skeleton className="h-[220px] w-full" /> : <TypeBreakdown distribution={stats?.memory_types_distribution} total={total} />}
+          {loading ? <Skeleton className="h-[220px] w-full" /> : total === 0 ? (
+            <Empty icon="category" title="Nothing to break down yet">Memory types appear after your agents save a memory.</Empty>
+          ) : <TypeBreakdown distribution={stats?.memory_types_distribution} total={total} />}
         </Panel>
       </div>
 
