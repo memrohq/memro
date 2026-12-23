@@ -26,6 +26,11 @@ note. Line-number changes alone do not. Each branch's changes are measured
 from its own merge-base with the landing target. If the target changed
 the same files, the stale branch gets a separate warning once per target tip.
 
+For cross-machine file ranges, an explicit `branch.<name>.memro.base`
+takes precedence. A topic branch tracking the remote default branch uses
+that base before the primary checkout. This keeps unrelated history out of
+the file list when the primary checkout is on an older feature branch.
+
 | Workspace | Idle wake |
 |---|---|
 | herdr | Verified session and pane, locally or via a saved machine |
