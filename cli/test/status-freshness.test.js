@@ -66,6 +66,11 @@ for (const [tool, tool_name, field, command] of [
     const post = (cmd, result = {}) => event(tool, {
       ...standard, hook_event_name: "PostToolUse", tool_name, tool_input: { [field]: cmd }, ...result,
     });
+    const seen = "https://github.com/example/other/pull/117";
+    writeState(session, { prs: [seen], results: { prs: [seen] } });
+    await post("gh pr view 117", { tool_result: { stdout: seen } });
+    assert.deepEqual(claims.at(-1).results.prs, []);
+    await post("echo pasted", { output: "See also https://github.com/example/pasted/pull/9" });
     for (let n = 0; n < 8; n++) await post("echo " + n);
     assert.equal(claims.length, 1);
     const last = readState(session);
@@ -73,6 +78,7 @@ for (const [tool, tool_name, field, command] of [
     await post("echo latest");
     assert.equal(claims.length, 2);
     assert.equal(claims.at(-1).now, "Running echo latest");
+    assert.deepEqual(claims.at(-1).results.prs, []);
     await post(command, { tool_result: { exitCode: 1 } });
     assert.equal(claims.at(-1).results.tests.ok, false);
     await post(command, { tool_response: { exit_code: 0 } });
@@ -86,6 +92,7 @@ for (const [tool, tool_name, field, command] of [
     assert.deepEqual(claims.at(-1).results.prs, [url]);
     await post("gh pr create", { output: url });
     assert.equal(claims.length, 7);
+    assert.deepEqual(claims.at(-1).results.prs, [url]);
     await post("echo task", { plan: [{ step: "Verify results", status: "in_progress" }] });
     assert.equal(claims.at(-1).task, "Verify results");
     await event(tool, { ...standard, prompt: "Next task" });

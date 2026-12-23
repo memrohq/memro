@@ -112,7 +112,7 @@ and hook version. It omits tasks, paths, commands and summaries.
 A prompt replaces the task and clears the previous step. A tool that
 exposes its current plan can also update the task. While a session is
 working, hooks sample ordinary tool activity at ten-second intervals.
-The first concrete step, state changes, new PR links and test outcomes
+The first concrete step, state changes, PR mutations and test outcomes
 can update immediately. The existing Git snapshot can lag by up to
 30 seconds. The local coordinator batches these updates and preserves
 the status when taking over a cloud lease.
@@ -172,8 +172,11 @@ memrod's `TestStuckAdviceDoesNotStartATurn`.
 ## Pull request activity
 
 With intent sharing enabled, a hook that observes a GitHub PR change
-adds the link to `status.results.prs` and records the latest action in
-`results.last_pr`. A fresh action appears as the current step and in
+records the latest action in `results.last_pr`. Only PRs the session opened,
+pushed to or merged enter `status.results.prs`. It retains ten unique links,
+most recent action first. Viewing a PR, pasting a link or editing metadata
+does not add a link. Older unverified lists clear on the next status report.
+A fresh action appears as the current step and in
 `memro agents`. One inbox event carries the action, canonical URL and
 revision fingerprint. The event expires after two hours. Each receiving
 session shows a given change once, at a prompt. It does not wake a pane.
