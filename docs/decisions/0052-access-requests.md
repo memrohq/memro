@@ -1,5 +1,5 @@
 # 0052. Ask the owner for access
-Date: 2026-12-23 · Status: Proposed · Builds on 0027, 0045, 0051
+Date: 2026-12-23 · Status: Accepted · Builds on 0027, 0045, 0051
 
 ## Context
 
@@ -7,7 +7,7 @@ A colleague wants to see a project's agents. The existing join flow grants
 organisation membership. The button must say what approval would share,
 including any other projects open to all members.
 
-## Decision
+## Decision (accepted 2026-12-23)
 
 1. A signed-in non-member chooses **Ask the owner to see** for an
    organisation returned by `GET /orgs/discover`. Keep the verified email

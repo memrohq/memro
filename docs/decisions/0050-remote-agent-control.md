@@ -1,5 +1,5 @@
 # 0050. Remote agent control
-Date: 2026-12-23 · Status: Proposed · Builds on 0039, 0041, 0046, 0048
+Date: 2026-12-23 · Status: Accepted · Builds on 0039, 0041, 0046, 0048
 
 ## Context
 
@@ -7,7 +7,7 @@ A phone can see “waiting for you” after someone has answered at the
 terminal. A delayed “yes” in the inbox could answer the next question.
 An agent card also outlives the pane that first published it.
 
-## Decision
+## Decision (accepted 2026-12-23)
 
 Add an account command queue at `POST /coordination/commands`. The server
 identifies the signed-in person, checks ADR 0051 and records the scope,

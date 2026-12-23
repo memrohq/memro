@@ -1,5 +1,5 @@
 # 0051. Roles for agent control
-Date: 2026-12-23 · Status: Proposed · Builds on 0045, 0050
+Date: 2026-12-23 · Status: Accepted · Builds on 0045, 0050
 
 ## Context
 
@@ -9,7 +9,7 @@ Today `permissions.go` grants `coord.view` to viewers and `coord.claim`
 and `coord.task` to members. A claim or task assignment gives no evidence
 that a person may answer another developer's permission prompt.
 
-## Decision
+## Decision (accepted 2026-12-23)
 
 Extend the permission table in `server/internal/api/permissions.go` with
 separate prompt, decision and stop permissions. Resolve the person behind
@@ -25,16 +25,16 @@ even when a different person owns the organisation.
 | Billing | No | No | No | No |
 
 All columns are limited to the selected team and authorised project
-(ADR 0053). A proposed project role can narrow the organisation role.
+(ADR 0053). A project role can narrow the organisation role.
 Use the intersection of permissions. Restricted projects require an
 explicit grant. A project grant cannot promote a viewer. Personal agents
 remain under their person's control, outside the team table.
 
-A run is managed only if its starter opts into team control at launch.
-Operators may prompt or stop it only within that project.
-To answer a teammate's approval request, an admin or owner also needs
-the run owner's explicit delegation for that run. Revocation invalidates
-pending commands before execution.
+Team operators may prompt or stop a teammate's run only if its starter
+opted into team control at launch. This makes the run managed within
+that project. An operator may approve or deny a teammate's request
+only if the run owner also named them as a delegate for that specific run.
+Revocation invalidates pending commands before execution.
 
 ## Alternatives considered
 

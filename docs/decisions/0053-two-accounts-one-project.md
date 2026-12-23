@@ -1,5 +1,5 @@
 # 0053. Two accounts on one project
-Date: 2026-12-23 · Status: Proposed · Builds on 0038, 0041, 0045, 0047, 0051
+Date: 2026-12-23 · Status: Accepted · Builds on 0038, 0041, 0045, 0047, 0051
 
 ## Context
 
@@ -9,7 +9,7 @@ one claims `memrohq/memro/cli/src/hook.js` and the other claims
 `memro/cli/src/hook.js`. Matching on the last repo component alone would
 also join unrelated forks.
 
-## Decision
+## Decision (accepted 2026-12-23)
 
 Each person connects with their own team key. Within the team, partition
 coordination by an authorised project ID. Bind the project to a canonical
@@ -18,18 +18,21 @@ that binding and membership on reads, writes, sync and subscriptions.
 A client-supplied slug or `repo_id` alone grants nothing.
 
 Keep personal keys, other organisations and tenant end users isolated.
-New projects start private. An owner or admin must enable coordination
-for the project. Disable unfiltered team reads for migrated projects.
+Projects start private. When an owner or admin enables sharing, the team
+sees lifecycle status and the repo-relative paths needed for overlap
+detection. Task text, commands and local paths stay private unless the
+owner opts in to sharing them.
+
+Disable unfiltered team reads for migrated projects.
 Exclude legacy rows until a fresh report establishes their scope.
 On removal, end subscriptions and let leases expire. Never replay queued
 team writes into personal scope.
 
 - **Status.** Show member, agent, state and freshness by default. Key a
   session by person, agent, machine and run within the project. Filter
-  history and live updates alike. Task text, local paths, commands,
-  transcripts and inbox contents stay private. Share branch, changed
-  ranges and PRs only with consent. With `share_intents: false`, send
-  only lifecycle status.
+  history and live updates alike. Transcripts and inbox contents stay
+  private. Share branch, changed ranges and PRs only with consent. With
+  `share_intents: false`, limit status reports to lifecycle fields.
 - **Claims and plans.** Share the holder, mode, expiry and repo-relative
   paths needed for overlaps. Explain this before enabling sharing.
   Keep intent text local by default. Plans remain advisory. A local
