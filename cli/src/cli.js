@@ -18,8 +18,8 @@ import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
-import { landTestCommand } from "./landtest.js";
-import { landDone } from "./landdone.js";
+import { landTestCommand, runLandChecks } from "./landtest.js";
+import { landDone, landCheckContext } from "./landdone.js";
 import { taskCommand } from "./tasks.js";
 
 const ENVIRONMENTS = {
@@ -100,8 +100,8 @@ Usage
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you; use --base
                              <branch> for a stacked PR base, and --test "<cmd>"
-                             (or .memro/land-test) to land only if the tests
-                             pass on the combined result; --done also removes
+                             (or .memro/land-test) for tests after project checks
+                             on the combined result. --done also removes
                              the clean landed worktree and its local branch
 
 Options
@@ -1075,8 +1075,6 @@ async function land(opts) {
   // main moved during the tests (a direct commit), try again on the new main
   // (ADR 0047 §6), a few times, before giving up.
   const attempts = Number(process.env.MEMRO_LAND_ATTEMPTS ?? 3);
-  const landTest = landTestCommand(mainDir, opts.test);
-  const testCmd = landTest?.command;
   let changedFiles = [];
   for (let attempt = 1; ; attempt++) {
     const base = git("merge-base", branch, target);
@@ -1107,8 +1105,18 @@ async function land(opts) {
       return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
         "run the tests, then run `land` again.");
     }
-    // Git merging cleanly doesn't mean the changes work together: run the tests
-    // on the rebased branch, which is exactly what main will become.
+    // Read the gate from main again on each retry. Run it on the rebased tree.
+    const failure = runLandChecks(mainDir, top);
+    if (failure) {
+      process.exitCode = 1;
+      await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+      console.log(`Check ${failure.command} failed on ${branch} combined with ${target} (${failure.reason}).`);
+      if (failure.output) console.log(failure.output);
+      console.log(landCheckContext({ top, target, base, output: failure.output, handoff: r.handoff_summary }));
+      return console.log("Nothing landed. Fix the rebased branch, commit and run `land` again.");
+    }
+    const landTest = landTestCommand(mainDir, opts.test);
+    const testCmd = landTest?.command;
     if (testCmd) {
       console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
       console.log(`memro land: testing with ${testCmd} (from ${landTest.source})`);
