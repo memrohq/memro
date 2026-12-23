@@ -289,7 +289,7 @@ test("stuck notes wait through tools and Stop, then reach the next prompt once",
   assert.doesNotMatch(await prompt(), /waits for db/);
 });
 
-test("predictions wait through tools and Stop, then appear once per peer and file set at a prompt", async () => {
+test("predictions wait through tools and Stop, then repeat only when the peer's ranges change", async () => {
   const prediction = (id, range, sender = "codex:peer") => ({ id, session_id: sender,
     intent: `Memro predicts a real merge conflict with codex:peer (feature) in repo/board.go:${range}. Work on another task first.` });
   serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts")]));
@@ -303,7 +303,7 @@ test("predictions wait through tools and Stop, then appear once per peer and fil
   assert.match(first, /conflict with codex:peer.*board\.go/);
   assert.equal(first.match(/board\.go/g).length, 1);
   serve(inbox([prediction("c", "4-7,10-12")]));
-  assert.doesNotMatch(await prompt(), /board\.go/);
+  assert.match(await prompt(), /board\.go:4-7,10-12/, "changed line ranges are a new warning");
   serve(inbox([prediction("d", "2-3", "codex:another"), { id: "real", session_id: "user", intent: "please review" }]));
   const stop = await handle(ev("Stop"), cfg);
   assert.equal(stop.decision, "block");

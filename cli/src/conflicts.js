@@ -525,10 +525,11 @@ function pairFileStatus(repo, files) {
   return formatPaths(files, repo);
 }
 
-// Ranges and function headers drift during editing. Only a different set
-// of paths makes this a new prediction for the same peer.
-function fileSet(files) {
-  return JSON.stringify([...new Set(files.map((f) => f.path))].sort());
+// Keep a canonical identity for the exact paths and conflicting line ranges.
+function conflictSignature(files) {
+  return JSON.stringify(files.map((file) => [file.path,
+    [...new Set(Array.isArray(file.lines) ? file.lines : [file.lines])].sort()])
+    .sort(([a], [b]) => a.localeCompare(b)));
 }
 
 function makeConflict({ withSession, branch, checkout, files, now, previous }) {
@@ -666,7 +667,13 @@ export async function detectConflicts({
     let files;
     try {
       const otherRoot = localCheckout(other, root, deadline);
-      if (otherRoot && changedPathsDisjoint(own.changed_files, other.changed_files)) files = [];
+      const checkoutAt = other.checkout.lastIndexOf("@");
+      const checkoutHost = checkoutAt < 0 ? "" : other.checkout.slice(checkoutAt + 1);
+      const checkoutPath = checkoutAt < 0 ? "" : other.checkout.slice(0, checkoutAt);
+      if (!otherRoot && checkoutAt > 0 && checkoutHost.toLowerCase() === os.hostname().toLowerCase()
+          && !fs.existsSync(checkoutPath)) {
+        files = [];
+      } else if (otherRoot && changedPathsDisjoint(own.changed_files, other.changed_files)) files = [];
       else if (otherRoot) {
         const ownRoot = localCheckout(own, root, deadline);
         files = await predictPair({ cwd: root, first: own, second: other, repo, deadline, root, firstRoot: ownRoot, secondRoot: otherRoot });
@@ -682,16 +689,16 @@ export async function detectConflicts({
       continue;
     }
     if (files.length) {
-      const paths = fileSet(files);
-      const prior = previous.find((item) => item.with === other.session && fileSet(item.files) === paths);
+      const signature = conflictSignature(files);
+      const prior = previous.find((item) => item.with === other.session && conflictSignature(item.files) === signature);
       const conflict = makeConflict({ withSession: other.session, branch: other.branch || branchFor(other, root, deadline),
         checkout: other.checkout, files, now, previous: prior });
       conflicts.push(conflict);
       if (!firstMessage) firstMessage = conflictMessage({ other: other.session, branch: conflict.with_branch, files });
       if (!prior) {
         // /conflict-notice already delivers to BOTH sessions and rate-limits
-        // by unordered pair + resource. A changed file set gets a new key.
-        const resource = `${PAIR_RESOURCE}/${crypto.createHash("sha256").update(paths).digest("hex").slice(0, 24)}`;
+        // by unordered pair + resource. Changed paths or line ranges get a new key.
+        const resource = `${PAIR_RESOURCE}/${crypto.createHash("sha256").update(signature).digest("hex").slice(0, 24)}`;
         const message = conflictMessage({ files: files.map(({ path, lines }) => ({ path, lines })) });
         notifications.push(() => notify({ other: other.session, resource, message, files, branch: conflict.with_branch }));
       }
@@ -950,7 +957,7 @@ function conflictAdvice(session, notices) {
   for (const item of state.conflicts || []) {
     if (item.with.startsWith("target:")) continue;
     const details = item.files.map((file) => `${file.path}:${file.lines}`).join(", ");
-    pending.set(item.with, { paths: fileSet(item.files), details, branch: item.with_branch });
+    pending.set(item.with, { signature: conflictSignature(item.files), details, branch: item.with_branch });
   }
   for (const message of notices) {
     const match = PREDICTION.exec(message.intent);
@@ -958,14 +965,17 @@ function conflictAdvice(session, notices) {
     const peer = message.session_id === "memro-conflicts" ? match[1] : message.session_id;
     if (!peer || peer === session || pending.has(peer)) continue;
     const details = match[2];
-    const files = details.split(/, (?=[^,]+:\d)/).map((part) => ({ path: part.replace(/:\d.*$/, "") }));
-    pending.set(peer, { paths: fileSet(files), details });
+    const files = details.split(/, (?=[^,]+:\d)/).flatMap((part) => {
+      const parsed = part.match(/^(.*?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)/);
+      return parsed ? [{ path: parsed[1], lines: parsed[2].split(",") }] : [];
+    });
+    pending.set(peer, { signature: conflictSignature(files), details });
   }
   const seen = new Map(state.conflict_advice_seen || []);
   const notes = [];
-  for (const [peer, { paths, details, branch }] of pending) {
-    if (seen.get(peer) === paths) continue;
-    seen.set(peer, paths);
+  for (const [peer, { signature, details, branch }] of pending) {
+    if (seen.get(peer) === signature) continue;
+    seen.set(peer, signature);
     notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
   }
   if (notes.length) writeState(session, { ...state, conflict_advice_seen: [...seen].slice(-200) });
