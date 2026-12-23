@@ -143,23 +143,38 @@ const changedRangesInFlight = new Map();
  * waiting on each independent Git probe on Windows and shares one local-only
  * content-free snapshot across windows in the same checkout. */
 export async function changedRangesAsync(cwd) {
+  return (await changedSnapshotAsync(cwd)).files;
+}
+
+// Preserve the selected merge base for background analyses. The hook starts
+// its HEAD probe in parallel with the file probes, so this adds no Git calls.
+export async function changedSnapshotAsync(cwd, head = "HEAD", force = false) {
   const root = path.resolve(cwd || process.cwd());
   const cacheSession = `git-cache:${createHash("sha256").update(root).digest("hex").slice(0, 24)}`;
   const cached = readState(cacheSession);
-  if (cached.git_cache_cwd === root && Date.now() - Number(cached.git_cache_at || 0) < 30_000) return cached.git_cache_files || [];
-  if (changedRangesInFlight.has(root)) return changedRangesInFlight.get(root);
-  const task = computeChangedRangesAsync(root).then((files) => {
-    writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files });
-    return files;
-  }).finally(() => changedRangesInFlight.delete(root));
+  if (!force && cached.git_cache_cwd === root && Date.now() - Number(cached.git_cache_at || 0) < 30_000 &&
+      cached.git_cache_head === await head) {
+    return { files: cached.git_cache_files || [], mergeBase: cached.git_cache_base || "" };
+  }
+  if (!force && changedRangesInFlight.has(root)) {
+    const running = await changedRangesInFlight.get(root);
+    if (running.head === await head) return running;
+  }
+  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase }) => {
+    const revision = await head;
+    writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files,
+      git_cache_base: mergeBase, git_cache_head: revision });
+    return { files, mergeBase, head: revision };
+  }).finally(() => { if (changedRangesInFlight.get(root) === task) changedRangesInFlight.delete(root); });
   changedRangesInFlight.set(root, task);
   return task;
 }
 
-async function computeChangedRangesAsync(root) {
+async function computeChangedRangesAsync(root, head) {
+  const empty = { files: [], mergeBase: "" };
   let dir = root;
   while (path.dirname(dir) !== dir && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
-  if (!fs.existsSync(path.join(dir, ".git"))) return [];
+  if (!fs.existsSync(path.join(dir, ".git"))) return empty;
   const git = (...args) => new Promise((resolve) => execFile("git", args, {
     cwd: root, encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
@@ -168,7 +183,7 @@ async function computeChangedRangesAsync(root) {
     git("rev-parse", "--show-toplevel"), git("branch", "--show-current"), git("remote", "get-url", "origin"),
   ]);
   const top = topRaw.trim();
-  if (!top) return [];
+  if (!top) return empty;
   const branch = branchRaw.trim();
   const [configuredRaw, upstreamRaw, originHeadRaw, worktrees] = await Promise.all([
     branch ? git("config", `branch.${branch}.memro.base`) : "",
@@ -177,9 +192,10 @@ async function computeChangedRangesAsync(root) {
     git("worktree", "list", "--porcelain"),
   ]);
   const candidates = targets(branch, configuredRaw, worktrees, originHeadRaw, upstreamRaw);
-  const bases = await Promise.all(candidates.map((base) => git("merge-base", base, "HEAD")));
+  const revision = await head || "HEAD";
+  const bases = await Promise.all(candidates.map((base) => git("merge-base", base, revision)));
   const mergeBase = bases.map((b) => b.trim()).find(Boolean);
-  if (!mergeBase) return [];
+  if (!mergeBase) return empty;
   const [diff, untracked] = await Promise.all([
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
     git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
@@ -214,5 +230,5 @@ async function computeChangedRangesAsync(root) {
     try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
-  return out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) }));
+  return { mergeBase, files: out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) })) };
 }

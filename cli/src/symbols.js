@@ -444,7 +444,7 @@ export const changedSymbols = (cwd, options) => scanSymbols("changed", cwd, opti
 export const usedSymbols = (cwd, options) => scanSymbols("used", cwd, options);
 
 async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
-  budgetMs = 1500, deadline = Infinity, parsers = symbolParsers } = {}) {
+  budgetMs = 1500, deadline = Infinity, parsers = symbolParsers, onFailure } = {}) {
   deadline = Math.min(deadline, Date.now() + budgetMs);
   const run = (args, input) => git(cwd, deadline, args, input);
   try {
@@ -493,6 +493,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
   } catch {
     // Git errors can contain paths or source. Use the existing rate-limited diagnostic.
     debugFailure(mode + "-symbols", Date.now() >= deadline ? "budget exhausted" : "scan unavailable");
+    onFailure?.();
     return [];
   }
 }
