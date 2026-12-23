@@ -428,19 +428,27 @@ export const HOOK_TARGETS = {
 export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "claude-code") =>
   (HOOK_TARGETS[tool].plugin || HOOK_TARGETS[tool].file)(scope, cwd);
 
+// Sibling modules shared by the hook and its on-demand local coordinator.
+export const HOOK_MODULES = Object.freeze([
+  "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
+  // Include these helpers as their features land independently.
+  ...["pr-events.js", "hook-version.js"].filter((name) => fs.existsSync(new URL(name, import.meta.url))),
+]);
+
+/** Install the runtime without registering a tool or touching its settings. */
+export function installHookFiles(hooks) {
+  fs.mkdirSync(hooks, { recursive: true });
+  for (const name of HOOK_MODULES) {
+    fs.copyFileSync(new URL(name, import.meta.url), path.join(hooks, name));
+  }
+  fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(hooks, "memro-local.mjs"));
+  fs.copyFileSync(new URL("./hook.js", import.meta.url), path.join(hooks, "memro-hook.mjs"));
+}
+
 /** Copy the hook to ~/.memro/hooks/ and register it for the tool's coordination events. */
 export function installHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
   const t = HOOK_TARGETS[tool];
-  fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
-  fs.copyFileSync(new URL("./hook.js", import.meta.url), HOOK_FILE());
-  for (const module of ["status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js"]) {
-    const source = new URL(`./${module}`, import.meta.url);
-    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(path.dirname(HOOK_FILE()), module));
-  }
-  fs.copyFileSync(new URL("./pr-events.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "pr-events.js"));
-  fs.copyFileSync(new URL("./status.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "status.js"));
-  // The local coordinator the hook starts on demand once `memro local on` (ADR 0038).
-  fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
+  installHookFiles(path.dirname(HOOK_FILE()));
   const target = hookSettingsFile(scope, cwd, tool);
   if (t.plugin) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
