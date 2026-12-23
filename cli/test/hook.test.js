@@ -1329,6 +1329,82 @@ test("lastAssistantText reads the final assistant message from a transcript", ()
 
 const { toolEvent } = (await import("../src/opencode-plugin.js")).MemroPlugin;
 const pluginExports = Object.keys(await import("../src/opencode-plugin.js"));
+test("active checkout follows tool directories, writes and git across adapters", async () => {
+  const { ADAPTERS, toolCheckouts } = await import("../src/hook.js");
+  const base = fs.mkdtempSync(path.join(TEST_DIR, "adapter roots "));
+  const target = path.join(base, "other");
+  fs.mkdirSync(path.join(base, ".git"));
+  fs.mkdirSync(path.join(target, ".git"), { recursive: true });
+  const file = path.join(target, "new", "file.js");
+  const tag = (dir) => normalizedCheckout(dir);
+  const pre = { hook_event_name: "PreToolUse", session_id: "sample" };
+  const cases = [
+    ["codex", { ...pre, tool_name: "exec_command", tool_input: { cmd: "git status", workdir: target } }],
+    ["codex", { ...pre, tool_name: "apply_patch", tool_input: { command: "*** Update File: " + file } }],
+    ["codex", { ...pre, tool_name: "Write", tool_input: { file_path: file } }],
+    ["claude-code", { ...pre, cwd: target, tool_name: "Edit", tool_input: { file_path: "file.js" } }],
+    ["claude-code", { ...pre, tool_name: "PowerShell", tool_input: { command: 'git.exe -c core.autocrlf=false -C "' + base + '" -C other status' } }],
+    ["opencode", { ...pre, ...toolEvent("bash", { command: "git diff", workdir: target }) }],
+    ["gemini-cli", { hook_event_name: "BeforeTool", tool_name: "run_shell_command", tool_input: { command: "git status", directory: "other" } }],
+    ["cursor", { hook_event_name: "preToolUse", tool_name: "Write", tool_input: { filePath: file } }],
+    ["antigravity", { hookEventName: "PreToolUse", conversationId: "sample", toolCall: { name: "write_to_file", args: { TargetFile: file } } }],
+  ];
+  for (const [tool, event] of cases) {
+    const raw = { cwd: base, ...event };
+    const input = ADAPTERS[tool]?.in(raw) || raw;
+    assert.deepEqual(toolCheckouts(input, tool)?.map(tag), [tag(target)], tool + " " + input.tool_name);
+  }
+  const shell = (command) => toolCheckouts({ cwd: base, tool_name: "Bash", tool_input: { command } }, "claude-code");
+  assert.deepEqual(shell("git diff && cd other && git status").map(tag), [tag(target), tag(base)]);
+  assert.equal(shell("echo 'git -C other status'"), null);
+  assert.equal(toolCheckouts({ cwd: target, tool_name: "Read", tool_input: { file_path: file } }, "codex"), null);
+  assert.equal(tag("C:\\Work\\Repo"), tag("c:/work/repo"));
+  for (const [tool, input] of [
+    ["vscode", { session_id: "sample", hook_event_name: "UserPromptSubmit", cwd: target }],
+    ["windsurf", { trajectory_id: "sample", agent_action_name: "pre_user_prompt", tool_info: { cwd: target } }],
+  ]) {
+    const event = ADAPTERS[tool].in(input);
+    assert.equal(event.cwd, target);
+    assert.equal(toolCheckouts(event, tool), null);
+  }
+});
+
+test("active checkout switches immediately and stays through reads, prompts and stops", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "real checkout "));
+  const root = path.join(cwd, "main");
+  const wt = path.join(cwd, "linked tree");
+  fs.mkdirSync(root);
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  git("worktree", "add", "-qb", "topic", wt);
+  fs.writeFileSync(path.join(wt, "only-here.js"), "hello");
+  serve(inbox([]));
+  const send = async (event) => {
+    await run({ cwd: root, session_id: "tracking", status_only: true, ...event }, cfg, "codex");
+    return calls.filter((c) => c.body?.status).at(-1).body.status;
+  };
+  const command = (cmd, workdir) => send({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { cmd, workdir } });
+  assert.equal((await command("git status", root)).branch, "main");
+  const current = await command("git diff", wt);
+  assert.equal(current.branch, "topic");
+  assert.ok(current.changed_files.some((f) => f.path.endsWith("only-here.js")));
+  const tag = (dir) => normalizedCheckout(dir + "@" + os.hostname());
+  assert.equal(normalizedCheckout(current.checkout), tag(wt));
+  assert.deepEqual(current.other_checkouts.map(normalizedCheckout), [tag(root)]);
+  await send({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: path.join(root, "file") } });
+  assert.equal((await send({ hook_event_name: "UserPromptSubmit", prompt: "Continue" })).branch, "topic");
+  assert.equal((await send({ hook_event_name: "Stop" })).branch, "topic");
+  const back = await command('git -C "' + root + '" status', wt);
+  assert.equal(back.branch, "main");
+  assert.deepEqual(back.other_checkouts.map(normalizedCheckout), [tag(wt)]);
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), '{"enabled":false,"share_intents":false}');
+  const hidden = await command("git status", wt);
+  assert.equal("other_checkouts" in hidden, false);
+  assert.equal("checkout" in hidden, false);
+});
+
 const heldHere = () => serve(() => ({ granted: false, holder_session: "codex:9", intent: `x [${rootOf("/w")}]` }));
 
 test("Gemini CLI: write_file and shell are claimed, a refusal is a deny decision, AfterAgent wakes with a new prompt", async () => {
