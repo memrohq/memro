@@ -333,6 +333,23 @@ def test_session_from_user_agent():
         assert srv._session_from_user_agent(generic) is None
 
 
+def test_mcp_connection_session_is_stable_and_window_scoped():
+    first = srv._coordination_session_id("codex", "mcp-session-one")
+    assert first == srv._coordination_session_id("codex", "mcp-session-one")
+    suffix = first.split(":", 1)[1]
+    assert first.startswith("codex:") and len(suffix) == 12 and set(suffix) <= set("0123456789abcdef")
+    assert srv._coordination_session_id("ua:claude-code", "mcp-session-one").startswith("claude-code:")
+    assert first != srv._coordination_session_id("codex", "mcp-session-two")
+    assert first != srv._coordination_session_id("claude-code", "mcp-session-one")
+
+    peer_a = ("192.0.2.1", 43121)
+    peer_b = ("192.0.2.1", 43122)
+    connection_a = srv._random_connection_session({"client": peer_a})
+    assert connection_a == srv._random_connection_session({"client": peer_a})
+    assert connection_a != srv._random_connection_session({"client": peer_b})
+    assert connection_a != peer_a[0] + ":" + str(peer_a[1])
+
+
 def test_hooks_set_the_window_as_holder():
     """The Memro hooks pass holder_session so a window's MCP claims and its
     hook claims are one holder; without it the connection's session is used."""

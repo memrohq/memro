@@ -16,16 +16,6 @@ import (
 // per-session rate, or 1000 at a tenth of it.
 const coordinationSessionsPerKey = 100
 
-var bareToolSessions = map[string]struct{}{
-	"claude-code": {}, "codex": {}, "gemini-cli": {}, "cursor": {}, "opencode": {},
-	"antigravity": {}, "vscode": {}, "windsurf": {},
-}
-
-func invalidBareToolSession(session string) bool {
-	_, ok := bareToolSessions[session]
-	return ok
-}
-
 func (s *Server) scopedResource(r *http.Request, scopeKey, resource string) (string, error) {
 	if strings.TrimSpace(resource) == "" {
 		return resource, nil
@@ -108,10 +98,6 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := coordinationSession(r, agent, req.SessionID)
-	if invalidBareToolSession(sessionID) {
-		httpError(w, http.StatusBadRequest, "session_id must include a session identifier after the tool name (for example, codex:<id>)")
-		return
-	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)
@@ -516,10 +502,6 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := coordinationSession(r, agent, req.SessionID)
-	if invalidBareToolSession(sessionID) {
-		httpError(w, http.StatusBadRequest, "session_id must include a session identifier after the tool name (for example, codex:<id>)")
-		return
-	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	scopeKey := coordinationScope(agent)

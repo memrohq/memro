@@ -2,12 +2,11 @@ package api_test
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 )
 
-func TestCoordinationScopedResourceAndSessionValidation(t *testing.T) {
+func TestCoordinationScopedResourceAndSessionAcceptance(t *testing.T) {
 	e := setup(t)
 	team, owner := e.newTeam()
 
@@ -17,17 +16,13 @@ func TestCoordinationScopedResourceAndSessionValidation(t *testing.T) {
 	e.must(201, status, body, "create task to establish scoped repo name")
 
 	status, body = taskCall(e, owner.key, "codex", "POST", "/coordination/claim", map[string]any{
-		"resource": "memro/server/bare.go",
+		"resource": "memro/server/bare.go", "intent": "legacy client claim",
 	})
-	if status != 400 || !strings.Contains(string(body), "session_id must include a session identifier") {
-		t.Fatalf("bare codex claim = %d %s; want 400 with a session_id message", status, body)
-	}
+	e.must(200, status, body, "accept bare codex claim")
 	status, body = taskCall(e, owner.key, "claude-code", "POST", "/coordination/intent", map[string]any{
 		"resource": "plans/memro/test", "intent": "test plan",
 	})
-	if status != 400 || !strings.Contains(string(body), "session_id must include a session identifier") {
-		t.Fatalf("bare claude-code intent = %d %s; want 400 with a session_id message", status, body)
-	}
+	e.must(200, status, body, "accept bare claude-code intent")
 
 	for _, session := range []string{"plan:feedbeef", "user"} {
 		status, body = taskCall(e, owner.key, session, "POST", "/coordination/intent", map[string]any{

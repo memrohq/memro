@@ -85,7 +85,7 @@ server = Server("memro-memory", version=SERVER_VERSION, instructions=INSTRUCTION
 sse = SseServerTransport("/messages/")
 
 # Context variables for request-scoped state
-current_session_id: ContextVar[str] = ContextVar("session_id", default="default")
+current_session_id: ContextVar[str] = ContextVar("session_id", default=f"mcp:{uuid.uuid4().hex[:12]}")
 
 # Every window of a tool shares the connection's session (?session_id=claude-code),
 # so the Memro hooks fill in the window's own holder, the one they claim files
@@ -128,6 +128,10 @@ _api_key_lock = threading.Lock()
 API_KEY_CACHE_SIZE = int(os.getenv("MCP_KEY_CACHE_SIZE", "10000"))
 API_KEY_CACHE_TTL = float(os.getenv("MCP_KEY_CACHE_TTL", "300"))
 API_KEY_PREFIX = "memro_sk_"
+_connection_sessions: "OrderedDict[tuple, tuple]" = OrderedDict()
+_connection_sessions_lock = threading.Lock()
+CONNECTION_SESSION_CACHE_SIZE = 10000
+CONNECTION_SESSION_TTL = 3600
 # Read the caller's address from X-Real-IP only behind a proxy that sets it;
 # otherwise anyone could pick the address the API rate-limits them by.
 TRUST_PROXY_HEADERS = os.getenv("MCP_TRUST_PROXY_HEADERS", "").lower() in ("1", "true")
@@ -788,18 +792,20 @@ class AuthMiddleware:
         query_string = scope.get("query_string", b"").decode()
         params = parse_qs(query_string)
         
-        # The coordination session: an explicit ?session_id=, else the MCP
-        # transport's per-connection Mcp-Session-Id, so each connected tool
-        # (Claude Code, Cursor, ...) is its own holder even on one account.
-        session_id = params.get("session_id", [None])[0]
-        if not session_id:
-            sid = dict(scope.get("headers") or []).get(b"mcp-session-id", b"").decode().strip()
-            session_id = f"mcp:{sid}" if sid else None
-        if not session_id:
-            # Stateless transport and no ?session_id= (tools connected before
-            # `memro connect` added it): tell tools apart by User-Agent.
-            session_id = _session_from_user_agent(
-                dict(scope.get("headers") or []).get(b"user-agent", b"").decode(errors="replace"))
+        # The URL identifies the tool; the transport session identifies this
+        # window. Hash the MCP session id so the stable holder is short and
+        # doesn't expose the transport's identifier to the API.
+        headers = dict(scope.get("headers") or [])
+        tool_id = params.get("session_id", [None])[0]
+        if not tool_id:
+            tool_id = _session_from_user_agent(
+                headers.get(b"user-agent", b"").decode(errors="replace"))
+        if not tool_id:
+            tool_id = "mcp"
+        connection_id = headers.get(b"mcp-session-id", b"").decode(errors="replace").strip()
+        if not connection_id:
+            connection_id = _random_connection_session(scope)
+        session_id = _coordination_session_id(tool_id, connection_id)
         agent_id = token = None
         # Only the legacy SSE transport takes credentials in the URL, where
         # they end up in proxy logs; everything else needs the header.
@@ -812,7 +818,6 @@ class AuthMiddleware:
                 token = value.strip() or None
 
         # The edge proxy sets X-Real-IP to the caller's address.
-        headers = dict(scope.get("headers") or [])
         forwarded = headers.get(b"x-real-ip", b"").decode().strip() if TRUST_PROXY_HEADERS else ""
         client_ip = forwarded or (scope.get("client") or [None])[0]
         t_ip = current_client_ip.set(client_ip)
@@ -837,6 +842,38 @@ def _session_from_user_agent(ua: str):
     if not product or product in _GENERIC_AGENTS:
         return None
     return f"ua:{product}"
+
+
+def _coordination_session_id(tool_id: str, connection_id: str) -> str:
+    tool = str(tool_id).lower()
+    if tool.startswith("ua:"):
+        tool = tool[3:]
+    tool = re.sub(r"[^a-z0-9._-]", "", tool.split(":", 1)[0])[:40] or "mcp"
+    suffix = hashlib.sha256(connection_id.encode("utf-8")).hexdigest()[:12]
+    return f"{tool}:{suffix}"
+
+
+def _random_connection_session(scope: dict) -> str:
+    """Return one stable random id for requests on the same TCP connection."""
+    peer = scope.get("client")
+    if not peer:
+        return uuid.uuid4().hex
+    key = tuple(peer[:2])
+    now = time.monotonic()
+    with _connection_sessions_lock:
+        expired = [item for item, (_, created) in _connection_sessions.items()
+                   if now - created > CONNECTION_SESSION_TTL]
+        for item in expired:
+            _connection_sessions.pop(item, None)
+        value = _connection_sessions.get(key)
+        if value is not None:
+            _connection_sessions.move_to_end(key)
+            return value[0]
+        connection_id = uuid.uuid4().hex
+        _connection_sessions[key] = (connection_id, now)
+        while len(_connection_sessions) > CONNECTION_SESSION_CACHE_SIZE:
+            _connection_sessions.popitem(last=False)
+        return connection_id
 
 
 # --- ASGI SSE Handler ---
