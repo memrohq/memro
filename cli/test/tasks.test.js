@@ -3,8 +3,104 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "../src/child.js";
+import { main, taskListText, taskOverlapCommand } from "../src/cli.js";
+import { repoIdentity } from "../src/hook.js";
 import { taskCommand } from "../src/tasks.js";
+
+test("task new defaults the repo identity, normalizes paths, and posts a new task", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "memro-task-overlap-new-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/memrohq/memro.git"], { cwd: dir });
+  let request;
+  const output = [];
+  await taskOverlapCommand(["new", "Board freshness", "--brief", "Keep the board current", "--paths", "./cli\\src\\status.js,cli/src2,server/", "--assignee", "codex-win"], {
+    api: "https://memro.test", key: "fake", cwd: dir,
+    fetchImpl: async (url, init) => {
+      request = { url, init, body: JSON.parse(init.body) };
+      return new Response(JSON.stringify({ id: "task-1", state: "queued" }), { status: 201 });
+    },
+    out: (value) => output.push(value),
+  });
+  assert.equal(request.url, "https://memro.test/coordination/tasks");
+  assert.equal(request.body.repo, repoIdentity(dir));
+  assert.equal(request.body.title, "Board freshness");
+  assert.equal(request.body.brief, "Keep the board current");
+  assert.deepEqual(request.body.paths, ["cli/src/status.js", "cli/src2", "server"]);
+  assert.equal(request.body.assignee, "codex-win");
+  assert.equal("allow_duplicate" in request.body, false);
+  assert.deepEqual(output, ["Created task task-1: Board freshness"]);
+});
+
+test("task check posts to overlaps and prints each overlap in plain English", async () => {
+  let request;
+  const output = [];
+  const overlap = { kind: "agent", id: "codex-win", title: "Board freshness", machine: "Windows", branch: "fix/board", reason: "paths", shared_paths: ["cli/src/status.js"] };
+  await taskOverlapCommand(["check", "Board freshness", "--repo", "memro", "--paths", "./memro/cli/src/status.js"], {
+    api: "https://memro.test", key: "fake",
+    fetchImpl: async (url, init) => {
+      request = { url, init, body: JSON.parse(init.body) };
+      return new Response(JSON.stringify({ overlaps: [overlap] }), { status: 200 });
+    },
+    out: (value) => output.push(value),
+  });
+  assert.equal(request.url, "https://memro.test/coordination/tasks/overlaps");
+  assert.deepEqual(request.body, { repo: "memro", title: "Board freshness", paths: ["cli/src/status.js"] });
+  assert.deepEqual(output, ["codex-win on Windows (branch fix/board) is already doing 'Board freshness' — shares cli/src/status.js"]);
+});
+
+test("task check with no overlaps exits successfully and says so", async () => {
+  const output = [];
+  const result = await taskOverlapCommand(["check", "A separate task", "--repo", "memro", "--paths", "cli/src/status.js"], {
+    api: "https://memro.test", key: "fake",
+    fetchImpl: async () => new Response(JSON.stringify({ overlaps: [] }), { status: 200 }),
+    out: (value) => output.push(value),
+  });
+  assert.deepEqual(result.overlaps, []);
+  assert.deepEqual(output, ["No overlapping work found."]);
+});
+
+test("task new reports 409 overlaps and tells the user how to override", async () => {
+  const output = [];
+  const overlap = { kind: "task", id: "task-7", title: "Board freshness", machine: null, branch: null, reason: "title", shared_paths: [] };
+  await assert.rejects(taskOverlapCommand(["new", "Board freshness", "--brief", "Refresh the board", "--paths", "cli/src/status.js", "--repo", "memro"], {
+    api: "https://memro.test", key: "fake",
+    fetchImpl: async () => new Response(JSON.stringify({ error: "possible duplicate work", overlaps: [overlap] }), { status: 409 }),
+    out: (value) => output.push(value),
+  }), /rerun with --anyway if this is really separate work/i);
+  assert.deepEqual(output, ["task-7 is already doing 'Board freshness' — similar title"]);
+});
+
+test("task new --anyway sends allow_duplicate true", async () => {
+  let body;
+  const output = [];
+  const overlap = { kind: "agent", id: "codex-win", title: "Board freshness", machine: "Windows", branch: "fix/board", reason: "paths", shared_paths: ["cli/src/status.js"] };
+  await taskOverlapCommand(["new", "Separate board cleanup", "--brief", "Different goal", "--paths", "cli/src/status.js", "--repo", "memro", "--anyway"], {
+    api: "https://memro.test", key: "fake",
+    fetchImpl: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ id: "task-8", title: "Separate board cleanup", overlaps: [overlap] }), { status: 201 });
+    },
+    out: (value) => output.push(value),
+  });
+  assert.equal(body.allow_duplicate, true);
+  assert.deepEqual(output, ["Created task task-8: Separate board cleanup\ncodex-win on Windows (branch fix/board) is already doing 'Board freshness' — shares cli/src/status.js"]);
+});
+
+test("task list text shows every task's paths, assignee and machine", () => {
+  assert.equal(taskListText({ tasks: [{ id: "task-1", title: "Board freshness", paths: ["cli/src/status.js"], assignee: "codex-win", machine: "Windows" }] }),
+    "Board freshness (task-1)\n  Paths: cli/src/status.js\n  Assignee: codex-win\n  Machine: Windows");
+});
+
+test("help lists task new and check", async () => {
+  const lines = [];
+  const log = console.log;
+  console.log = (value) => lines.push(value);
+  try { await main(["--help"]); } finally { console.log = log; }
+  assert.match(lines.join("\n"), /task new .*--paths/);
+  assert.match(lines.join("\n"), /task check .*--paths/);
+});
 
 test("task add sends machine, reviewer, dependencies and a file brief", async (t) => {
   const requests = [];

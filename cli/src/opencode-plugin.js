@@ -18,7 +18,7 @@ const NODE = "node"; // `memro connect` puts this machine's Node here
 function hook(event) {
   return new Promise((done) => {
     try {
-      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
       let out = "";
       const timer = setTimeout(() => child.kill(), 90_000);
       child.stdout.on("data", (d) => { out += d; });
@@ -40,7 +40,7 @@ function hook(event) {
 
 /** OpenCode's tool call as the hook sees it, or null for tools it ignores. */
 function toolEvent(tool, args = {}) {
-  if (tool === "bash") return { tool_name: "Bash", tool_input: { command: args.command } };
+  if (tool === "bash") return { tool_name: "Bash", tool_input: { command: args.command, ...(args.workdir && { workdir: args.workdir }) } };
   if (tool === "patch" || tool === "apply_patch") return { tool_name: "apply_patch", tool_input: { command: args.patchText || args.patch || "" } };
   if (["edit", "write", "multiedit"].includes(tool)) return { tool_name: "Edit", tool_input: { file_path: args.filePath || args.file_path || args.path } };
   return null;

@@ -1,6 +1,6 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "../src/child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -857,6 +857,9 @@ test("tracked dirt blocking a plain branch move says it would change the shared 
   assert.match(reason, /would change the branch under other agents in this checkout/);
   assert.match(reason, /claude-code:peer/);
   assert.doesNotMatch(reason, /throw away uncommitted changes/);
+  const logFile = path.join(HOME, ".memro", "hooks", "log.jsonl");
+  const logged = JSON.parse(fs.readFileSync(logFile, "utf8").trim().split("\n").at(-1));
+  assert.deepEqual(logged.holders, [{ session: "claude-code:peer", state: "working" }]);
 });
 
 test("checkout of a tracked path keeps the discard warning", async () => {
@@ -1148,6 +1151,45 @@ test("push overlap warnings identify the other branch and changed paths", async 
   assert.equal(await handle({ ...bash("git push"), cwd: repo }, cfg), null);
 });
 
+test("push overlap ignores ended agents and logs live holder state", async () => {
+  const repo = path.join(TEST_DIR, "push-overlap-ended-agent");
+  fs.mkdirSync(repo, { recursive: true });
+  const g = (...a) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" });
+  const bare = path.join(TEST_DIR, "push-overlap-ended-agent-origin.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  g("init", "-q", "-b", "main");
+  g("remote", "add", "origin", "git@github.com:memrohq/memro.git");
+  fs.writeFileSync(path.join(repo, "a.txt"), "base\n");
+  g("add", "."); g("commit", "-q", "-m", "base");
+  g("remote", "set-url", "origin", bare); g("push", "-q", "-u", "origin", "main");
+  g("checkout", "-q", "-b", "feature");
+  fs.writeFileSync(path.join(repo, "a.txt"), "pushed change\n");
+  g("add", "a.txt"); g("commit", "-q", "-m", "change a.txt");
+  g("branch", "--set-upstream-to=origin/main", "feature");
+  g("remote", "set-url", "origin", "git@github.com:memrohq/memro.git");
+
+  const resource = resourceFor("a.txt", repo);
+  assert.equal(resource, "memro/a.txt");
+  const otherCheckout = rootOf(path.join(TEST_DIR, "push-overlap-ended-agent-other"));
+  const claim = (state) => ({
+    resource: "agents/codex:other123",
+    session_id: "codex:other123",
+    status: { state, checkout: otherCheckout, branch: "feature/other", changed_files: [resource] },
+    reason: `${state} · memro [${otherCheckout}] [memro-branch:feature%2Fother] [memro-files:${encodeURIComponent(resource)}]`,
+  });
+  const push = { ...bash("git push"), cwd: repo };
+  serve((route) => route === "/coordination/active" ? { claims: [claim("finished")] } : { granted: true });
+  const finished = await handle(push, cfg);
+  assert.equal(finished?.hookSpecificOutput?.additionalContext, undefined);
+
+  serve((route) => route === "/coordination/active" ? { claims: [claim("working")] } : { granted: true });
+  const live = await handle(push, cfg);
+  assert.match(live?.hookSpecificOutput?.additionalContext || "", /codex:other123.*touches memro\/a\.txt/);
+  const logFile = path.join(HOME, ".memro", "hooks", "log.jsonl");
+  const logged = fs.readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(logged.at(-1).holders, [{ session: "codex:other123", state: "working" }]);
+});
+
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
   const repo = path.join(TEST_DIR, "rejected-edit");
   fs.mkdirSync(repo, { recursive: true });
@@ -1287,6 +1329,82 @@ test("lastAssistantText reads the final assistant message from a transcript", ()
 
 const { toolEvent } = (await import("../src/opencode-plugin.js")).MemroPlugin;
 const pluginExports = Object.keys(await import("../src/opencode-plugin.js"));
+test("active checkout follows tool directories, writes and git across adapters", async () => {
+  const { ADAPTERS, toolCheckouts } = await import("../src/hook.js");
+  const base = fs.mkdtempSync(path.join(TEST_DIR, "adapter roots "));
+  const target = path.join(base, "other");
+  fs.mkdirSync(path.join(base, ".git"));
+  fs.mkdirSync(path.join(target, ".git"), { recursive: true });
+  const file = path.join(target, "new", "file.js");
+  const tag = (dir) => normalizedCheckout(dir);
+  const pre = { hook_event_name: "PreToolUse", session_id: "sample" };
+  const cases = [
+    ["codex", { ...pre, tool_name: "exec_command", tool_input: { cmd: "git status", workdir: target } }],
+    ["codex", { ...pre, tool_name: "apply_patch", tool_input: { command: "*** Update File: " + file } }],
+    ["codex", { ...pre, tool_name: "Write", tool_input: { file_path: file } }],
+    ["claude-code", { ...pre, cwd: target, tool_name: "Edit", tool_input: { file_path: "file.js" } }],
+    ["claude-code", { ...pre, tool_name: "PowerShell", tool_input: { command: 'git.exe -c core.autocrlf=false -C "' + base + '" -C other status' } }],
+    ["opencode", { ...pre, ...toolEvent("bash", { command: "git diff", workdir: target }) }],
+    ["gemini-cli", { hook_event_name: "BeforeTool", tool_name: "run_shell_command", tool_input: { command: "git status", directory: "other" } }],
+    ["cursor", { hook_event_name: "preToolUse", tool_name: "Write", tool_input: { filePath: file } }],
+    ["antigravity", { hookEventName: "PreToolUse", conversationId: "sample", toolCall: { name: "write_to_file", args: { TargetFile: file } } }],
+  ];
+  for (const [tool, event] of cases) {
+    const raw = { cwd: base, ...event };
+    const input = ADAPTERS[tool]?.in(raw) || raw;
+    assert.deepEqual(toolCheckouts(input, tool)?.map(tag), [tag(target)], tool + " " + input.tool_name);
+  }
+  const shell = (command) => toolCheckouts({ cwd: base, tool_name: "Bash", tool_input: { command } }, "claude-code");
+  assert.deepEqual(shell("git diff && cd other && git status").map(tag), [tag(target), tag(base)]);
+  assert.equal(shell("echo 'git -C other status'"), null);
+  assert.equal(toolCheckouts({ cwd: target, tool_name: "Read", tool_input: { file_path: file } }, "codex"), null);
+  assert.equal(tag("C:\\Work\\Repo"), tag("c:/work/repo"));
+  for (const [tool, input] of [
+    ["vscode", { session_id: "sample", hook_event_name: "UserPromptSubmit", cwd: target }],
+    ["windsurf", { trajectory_id: "sample", agent_action_name: "pre_user_prompt", tool_info: { cwd: target } }],
+  ]) {
+    const event = ADAPTERS[tool].in(input);
+    assert.equal(event.cwd, target);
+    assert.equal(toolCheckouts(event, tool), null);
+  }
+});
+
+test("active checkout switches immediately and stays through reads, prompts and stops", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "real checkout "));
+  const root = path.join(cwd, "main");
+  const wt = path.join(cwd, "linked tree");
+  fs.mkdirSync(root);
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  git("worktree", "add", "-qb", "topic", wt);
+  fs.writeFileSync(path.join(wt, "only-here.js"), "hello");
+  serve(inbox([]));
+  const send = async (event) => {
+    await run({ cwd: root, session_id: "tracking", status_only: true, ...event }, cfg, "codex");
+    return calls.filter((c) => c.body?.status).at(-1).body.status;
+  };
+  const command = (cmd, workdir) => send({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { cmd, workdir } });
+  assert.equal((await command("git status", root)).branch, "main");
+  const current = await command("git diff", wt);
+  assert.equal(current.branch, "topic");
+  assert.ok(current.changed_files.some((f) => f.path.endsWith("only-here.js")));
+  const tag = (dir) => normalizedCheckout(dir + "@" + os.hostname());
+  assert.equal(normalizedCheckout(current.checkout), tag(wt));
+  assert.deepEqual(current.other_checkouts.map(normalizedCheckout), [tag(root)]);
+  await send({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: path.join(root, "file") } });
+  assert.equal((await send({ hook_event_name: "UserPromptSubmit", prompt: "Continue" })).branch, "topic");
+  assert.equal((await send({ hook_event_name: "Stop" })).branch, "topic");
+  const back = await command('git -C "' + root + '" status', wt);
+  assert.equal(back.branch, "main");
+  assert.deepEqual(back.other_checkouts.map(normalizedCheckout), [tag(wt)]);
+  fs.writeFileSync(path.join(HOME, ".memro", "local.json"), '{"enabled":false,"share_intents":false}');
+  const hidden = await command("git status", wt);
+  assert.equal("other_checkouts" in hidden, false);
+  assert.equal("checkout" in hidden, false);
+});
+
 const heldHere = () => serve(() => ({ granted: false, holder_session: "codex:9", intent: `x [${rootOf("/w")}]` }));
 
 test("Gemini CLI: write_file and shell are claimed, a refusal is a deny decision, AfterAgent wakes with a new prompt", async () => {

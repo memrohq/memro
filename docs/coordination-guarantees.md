@@ -7,12 +7,20 @@ without it.
 | Guarantee | What you can trust | Status | Checked by |
 |---|---|---|---|
 | Claim safety | Two machines can't both acquire the same exclusive resource; an offline machine never grants one (ADR 0047) | Met for cloud claims; one-transaction check pending (marked shortcut) | `TestClaimModes`, server lease tests |
+| Shell claims | Quoted script operators and PowerShell here-string bodies are skipped while outer redirects still claim files | Heuristic for dynamic commands | `shell-claims.test.js` |
 | Integration safety | `main` is never moved to an untested candidate, or to one tested on a different base (ADR 0047 §6) | Met when a test command is configured | `land.test.js` (combined result, gate from main checkout, main moved, retry) |
 | Coordination visibility | Agents hear about relevant changes from other machines and teammates: overlapping changes, plans, and a stale base | Met for line-level overlap; function-level pending | `conflicts.test.js`, `plan.test.js`, `TestTenMembersShareOneProject` |
 | Team isolation | A teammate's memory is shared only as the owner's policy says; profile memories and memories saved before joining never are; removal stops access | Met | `team_spaces_integration_test.go` |
 | Resource safety | Agent output and logs stay bounded, starts wait for capacity and resources, and stopping an agent cleans up its process group (ADR 0046 Phase 1) | Implemented for memrod launches | `home.test.js`, `TestPhase1SharedCap`, `TestPhase1ResourceAdmission`, `TestPhase1SustainedOutput`, `TestPhase1ActivityBackpressure`, `TestPhase1StopKillsGrandchild`, `TestPhase1LogRotation` |
 | Agent lifecycle | A crashed daemon doesn't silently duplicate work (ADR 0046) | Not yet | Phase 2 |
 | Recovery | An interrupted task has an observable, recoverable state (ADR 0046) | Not yet | Phase 2 |
+
+## File paths on the board
+
+Hooks started in a subdirectory report untracked files from the entire
+checkout. Git supplies the paths relative to the repository root, so an
+agent in a subdirectory and a peer on another machine use the same names.
+The board receives file paths and line ranges only.
 
 ## Workspace delivery
 
@@ -26,11 +34,23 @@ Claude Code and Codex share a session inbox. A message waits up to two hours
 for the next prompt, tool hook or stop. Only a verified idle destination can
 receive a wake. A busy or unverified agent stays queued.
 
+If prompt coordination fails or exceeds its budget, the prompt proceeds.
+A failed request cancels the deadline timer immediately. The hook records
+one failure event without the request or error text. Claude Code, Codex
+and Gemini CLI can still receive local rule reminders. The current Cursor,
+OpenCode, Antigravity, VS Code and Windsurf integrations do not display
+these fallback reminders.
+
 Predicted conflicts appear only at the next prompt. They never wake an
 agent or hold a turn open. A new file set or a different peer merits a new
 note. Line-number changes alone do not. Each branch's changes are measured
 from its own merge-base with the landing target. If the target changed
 the same files, the stale branch gets a separate warning once per target tip.
+
+For cross-machine file ranges, an explicit `branch.<name>.memro.base`
+takes precedence. A topic branch tracking the remote default branch uses
+that base before the primary checkout. This keeps unrelated history out of
+the file list when the primary checkout is on an older feature branch.
 
 | Workspace | Idle wake |
 |---|---|
@@ -46,12 +66,50 @@ terminal running the expected agent in this checkout. Lookup and wake use
 the same Orca environment. A pairing code alone stays private and the
 message remains queued.
 
+Hooks can run under a new shell on each invocation. The coordinator waits
+for two observations of the same parent at least one second apart before
+using its exit as evidence of a crash. An explicit agent PID is usable
+immediately. A permission error leaves the status unchanged. Sessions
+without a stable process rely on lifecycle events and lease expiration.
+
 Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the
 redacted reason without answering. Initial project and hook trust prompts
 precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
+
+## Active checkout on the board
+
+The most recent reported edit or Git invocation selects the checkout used
+for branch, repository and changed files. A prompt, read or stop keeps it.
+The status field `other_checkouts` lists up to eight other touched roots
+as path@machine tags in recency order. The pane's directory still identifies
+the terminal. With intent sharing disabled neither list nor checkout is sent.
+
+The hook uses tool directories, edit paths and literal Git directories
+including chained `-C` options. It cannot infer paths hidden in scripts.
+Pre-tool-only clients can report an intended edit even if it later fails.
+VS Code Copilot and Windsurf currently provide lifecycle events only, so
+their cards use the supplied workspace directory.
+
+## Status freshness
+
+A prompt replaces the task and clears the previous step. A tool that
+exposes its current plan can also update the task. While a session is
+working, hooks sample ordinary tool activity at ten-second intervals.
+The first concrete step, state changes, new PR links and test outcomes
+can update immediately. The existing Git snapshot can lag by up to
+30 seconds. The local coordinator batches these updates and preserves
+the status when taking over a cloud lease.
+
+Updates require a hook event and connectivity. A long command without
+events does not generate synthetic activity. A tool that supplies no
+post-tool result cannot report a PR URL or a completed test through this
+path. Claude Code and Codex register post-tool hooks. Gemini CLI, Cursor
+and OpenCode currently expose pre-tool activity here. VS Code, Windsurf
+and Antigravity provide a subset of lifecycle or activity events. A PR
+opened outside the reporting session is not discovered by polling GitHub.
 
 ## Stuck agents
 

@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -86,6 +86,8 @@ Usage
                              [--reviewer <session>] [--machine <hostname|workspace:id>]
                              [--test <command>] [--requires-tool codex|claude]
                              [--requires-repo <repo>] [--requires-can-commit]
+  npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--anyway]
+  npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
@@ -200,6 +202,93 @@ export function parseArgs(argv) {
   opts.scope = projectFlag ? "project" : (scopeFlagValue || "user");
   opts.api = checkURL((opts.api || process.env.MEMRO_API_URL || ENVIRONMENTS.prod).replace(/\/+$/, ""), "API");
   return opts;
+}
+
+function normalizeTaskPaths(value, repo) {
+  return [...new Set(String(value || "").split(",").map((entry) => {
+    let normalized = entry.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+    normalized = normalized.replace(/\/+/g, "/");
+    if (repo && normalized.startsWith(`${repo}/`)) normalized = normalized.slice(repo.length + 1);
+    return normalized;
+  }).filter(Boolean))];
+}
+
+function overlapLines(overlaps = []) {
+  return overlaps.map((item) => {
+    const actor = item.id || (item.kind === "task" ? "Another task" : "Another agent");
+    const machine = item.machine ? ` on ${item.machine}` : "";
+    const branch = item.branch ? ` (branch ${item.branch})` : "";
+    const title = item.title ? `'${item.title}'` : "other work";
+    const shares = item.shared_paths?.length ? ` — shares ${item.shared_paths.join(", ")}` : " — similar title";
+    return `${actor}${machine}${branch} is already doing ${title}${shares}`;
+  });
+}
+
+export function taskListText(result) {
+  const tasks = Array.isArray(result) ? result : result?.tasks || result?.items;
+  if (!Array.isArray(tasks)) return null;
+  if (!tasks.length) return "No tasks found.";
+  return tasks.map((task) => [
+    `${task.title || "Untitled task"}${task.id ? ` (${task.id})` : ""}`,
+    `  Paths: ${task.paths?.length ? task.paths.join(", ") : "none"}`,
+    `  Assignee: ${task.assignee || "unassigned"}`,
+    `  Machine: ${task.machine || "unassigned"}`,
+  ].join("\n")).join("\n");
+}
+
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log } = {}) {
+  const [verb, ...args] = argv;
+  if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
+  if (!api || !key) throw new Error("Task commands need a connected Memro account.");
+  const title = args.shift();
+  if (!title || title.startsWith("--")) throw new Error(`Usage: memro task ${verb} "<title>" --paths a,b`);
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i];
+    if (name === "--anyway" && verb === "new") {
+      options.allow_duplicate = true;
+      continue;
+    }
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee"] : ["--paths", "--repo", "--brief"];
+    if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
+    const value = args[++i];
+    if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
+    if (name === "--paths") options.paths = value;
+    else if (name === "--repo") options.repo = value;
+    else if (name === "--brief") options.brief = value;
+    else if (name === "--assignee") options.assignee = value;
+  }
+  options.repo ||= repoIdentity(cwd);
+  if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
+  options.paths = normalizeTaskPaths(options.paths, options.repo);
+  if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
+  if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
+  const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
+  if (verb === "new" && options.assignee) body.assignee = options.assignee;
+  if (verb === "new" && options.allow_duplicate) body.allow_duplicate = true;
+  const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
+  const response = await fetchImpl(`${api}${route}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const raw = await response.text();
+  let data;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = { message: raw }; }
+  if (verb === "new" && response.status === 409 && data?.error === "possible duplicate work") {
+    const lines = overlapLines(data.overlaps || []);
+    if (lines.length) out(lines.join("\n"));
+    throw new Error("Possible duplicate work. Rerun with --anyway if this is really separate work.");
+  }
+  if (!response.ok) throw new Error(data?.message || data?.error || `Memro API returned ${response.status}`);
+  if (verb === "check") {
+    const lines = overlapLines(data?.overlaps || []);
+    out(lines.length ? lines.join("\n") : "No overlapping work found.");
+  } else {
+    const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
+    out(lines.join("\n"));
+  }
+  return data;
 }
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -1361,7 +1450,15 @@ export async function main(argv) {
     case "run": return run(opts, { dim: ui.c.dim });
     case "task": {
       const { api, key } = account(opts);
-      return taskCommand(opts.args, { api, key, out: (value) => console.log(JSON.stringify(value, null, 2)) });
+      if (["new", "check"].includes(opts.args[0])) {
+        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), out: (value) => {
+          console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+        } });
+      }
+      return taskCommand(opts.args, { api, key, out: (value) => {
+        const formatted = opts.args[0] === "list" ? taskListText(value) : null;
+        console.log(formatted || JSON.stringify(value, null, 2));
+      } });
     }
     case null:
     case "help": console.log(HELP); return;
