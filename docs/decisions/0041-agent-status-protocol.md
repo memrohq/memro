@@ -27,6 +27,32 @@ Workspace identity is adapter-neutral: `herdr`, `orca`, `t3`, `terminal`,
 a verified session match; without one, the message stays in the inbox for the
 next prompt or stop event.
 
+### Herdr discovery and wake
+
+On Windows, macOS and Linux the hook can query Herdr even when the agent
+filters out `HERDR_*`. It matches one native session using the same short ID
+as the inbox, including hashed Codex and OpenCode IDs. The lookup has a
+180 ms budget. A failed lookup leaves the inbox usable. An older lease with
+only a checkout can be resolved at send time for a 12-digit hash if the
+live agent type and session agree.
+
+For Codex without a native ID, the hook needs a unique terminal, matching
+directory and a foreground PID that launched the hook. POSIX shell wrappers
+can be checked with a bounded parent lookup. Windows supports a direct
+parent. An unrecognized wrapper, missing process data or multiple candidates
+leaves the message queued. Directory and inherited pane alone cannot prove
+identity. Before prompting, the sender rechecks the native identity or the
+recorded terminal, PID and directory. A conflicting native ID always wins
+over process evidence and prevents the wake.
+
+Remote wake needs an enabled Herdr machine profile and one matching route.
+The sender rechecks the selected machine and never retries a failed prompt
+on a second machine. Herdr lists and prompts in separate operations, so a
+pane can still close between them. Only a generic wake goes to the terminal.
+The message stays in the addressed session's inbox. A client needs working
+coordination hooks and a Herdr identity for immediate wake. Clients with
+only MCP access cannot publish a pane automatically.
+
 ## Alternatives considered
 
 - Continue parsing the legacy status string: rejected because delimiters and

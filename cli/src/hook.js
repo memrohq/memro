@@ -35,7 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
-import { detectWorkspace, sessionMatches, shortSessionId, workspaceTag } from "./workspace.js";
+import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
 import { observePR, prIntent, prNotices } from "./pr-events.js";
@@ -281,77 +281,7 @@ export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herd
 export const appOf = (intent) => tagsOf(intent).find((t) => /^(t3|orca) /.test(t)) || "";
 export const untagged = (intent = "") => intent.replace(/( \[[^\]]+\])+$/, "");
 
-const HERDR_LOOKUP_TTL_MS = 10_000;
-const HERDR_LOOKUP_FAILURE_TTL_MS = 1_000;
-const UNKNOWN_WORKSPACE = Object.freeze({ kind: "unknown", id: null, verified: false });
-const samePath = (a, b) => {
-  if (!a || !b) return false;
-  const real = (value) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
-  return real(a) === real(b);
-};
-
-function codexInProcessAncestry(pid, run, deadline) {
-  const ancestors = [];
-  const seen = new Set();
-  for (let current = Number(pid), depth = 0; current > 1 && depth < 8 && !seen.has(current); depth++) {
-    seen.add(current);
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) break;
-    let raw;
-    try {
-      raw = run("ps", ["-p", String(current), "-o", "pid=,ppid=,comm="], {
-        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: Math.max(1, Math.min(30, remaining)), maxBuffer: 4096,
-      });
-    } catch { break; }
-    const match = String(raw || "").trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!match) break;
-    const row = { pid: Number(match[1]), ppid: Number(match[2]), command: match[3].trim() };
-    if (row.pid !== current) break;
-    ancestors.push(row);
-    if (row.ppid === current) break;
-    current = row.ppid;
-  }
-  return ancestors;
-}
-
-/** Resolve a Codex pane when Codex did not pass Herdr's environment to hooks.
- * Return a cache record too: every hook event runs in a new Node process. */
-export function herdrPaneForCodex(session, cwd, {
-  env = process.env, run = execFileSync, pid = process.pid, now = Date.now(), cached = null,
-} = {}) {
-  const cwdKey = path.resolve(cwd || process.cwd());
-  const cacheKey = `${session}\n${cwdKey}`;
-  if (cached?.key === cacheKey && Number(cached.until) > now && cached.workspace) {
-    return { workspace: cached.workspace, cache: cached };
-  }
-  const fail = () => {
-    const cache = { key: cacheKey, workspace: UNKNOWN_WORKSPACE, until: now + HERDR_LOOKUP_FAILURE_TTL_MS };
-    return { workspace: cache.workspace, cache };
-  };
-  try {
-    const ancestry = codexInProcessAncestry(pid, run, performance.now() + 100);
-    if (!ancestry.some((row) => /^(?:codex|codex-cli|codex-app)$/i.test(path.basename(row.command)))) return fail();
-
-    const args = ["agent", "list"];
-    if (env.HERDR_SESSION) args.unshift("--session", env.HERDR_SESSION);
-    const raw = run("herdr", args, {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 80, maxBuffer: 256 * 1024,
-    });
-    const parsed = JSON.parse(raw || "{}");
-    const agents = parsed?.result?.agents || parsed?.agents || [];
-    const matches = agents.filter((agent) => {
-      const kind = String(agent?.agent || agent?.kind || agent?.agent_kind || "").toLowerCase();
-      if (kind !== "codex" || !agent.pane_id || !samePath(agent.foreground_cwd, cwdKey)) return false;
-      const knownSession = agent.agent_session?.value;
-      if (knownSession && !sessionMatches(knownSession, session)) return false;
-      const agentPid = Number(agent.foreground_pid || agent.agent_pid || agent.pid || 0);
-      return !agentPid || ancestry.some((row) => row.pid === agentPid);
-    });
-    if (matches.length !== 1) return fail();
-    const workspace = { kind: "herdr", id: matches[0].pane_id, verified: true, source: "codex_ancestry" };
-    return { workspace, cache: { key: cacheKey, workspace, until: now + HERDR_LOOKUP_TTL_MS } };
-  } catch { return fail(); }
-}
+export { discoverHerdr as herdrPaneForCodex } from "./workspace.js";
 
 /** This pane inside herdr, as "herdr <session> <pane>@<host>", or "". */
 export const herdrPane = (env = process.env) =>
@@ -523,13 +453,26 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  let workspace = details.workspaceFor?.(session, paneCwd) || detectWorkspace(session, process.env, execFileSync, paneCwd);
   let herdrFallback = previous.herdr_fallback || null;
-  const verifiedWorkspace = workspace.verified && ["herdr", "t3", "orca"].includes(workspace.kind);
-  if (!details.workspaceFor && tool === "codex" && !verifiedWorkspace) {
-    const resolved = herdrPaneForCodex(session, paneCwd, { cached: herdrFallback });
-    if (resolved.workspace.verified) workspace = resolved.workspace;
-    herdrFallback = resolved.cache;
+  let workspace = details.workspaceFor?.(session, paneCwd);
+  if (!workspace) {
+    // Let the other adapters verify their own environment first. Resolve
+    // Herdr once, using the disk cache across short-lived hook processes.
+    if (process.env.HERDR_ENV !== "1") workspace = detectWorkspace(session, process.env, execFileSync, paneCwd);
+    if (!workspace?.verified) {
+      const resolved = discoverHerdr(session, paneCwd, {
+        cached: herdrFallback,
+        onUnavailable() {
+          try {
+            appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"),
+              JSON.stringify({ t: new Date().toISOString(), tool, outcome: "herdr-unavailable" }) + "\n");
+          } catch { /* local diagnostics are best effort */ }
+        },
+      });
+      herdrFallback = resolved.cache;
+      if (resolved.workspace.verified) workspace = resolved.workspace;
+      else workspace ??= { kind: "herdr", id: process.env.HERDR_PANE_ID || null, verified: false };
+    }
   }
   const conflicts = sameRoot ? previous.conflicts || [] : [];
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
@@ -1101,13 +1044,16 @@ async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
 
 /** End only a locally published session whose verified adapter positively says
  * its terminal is gone. Any adapter error leaves the lease alone. */
-async function reapClosedTerminals(cfg, claims) {
+async function reapClosedTerminals(cfg, claims, currentSession) {
   const machine = os.hostname();
   const newest = new Map();
   for (const claim of claims || []) {
     if (!String(claim.resource || "").startsWith("agents/")) continue;
     const status = claim.status || {};
     const session = claim.session_id || "";
+    // This hook proves its own session is still active, even if the board
+    // returned an older pane binding while the new status was in flight.
+    if (session === currentSession) continue;
     if (!session || status.machine !== machine || status.state === "finished" || status.state === "stopped" || status.state === "crashed") continue;
     if (!status.workspace?.verified || !["herdr", "orca"].includes(status.workspace.kind) || !status.workspace.id) continue;
     const previous = newest.get(session);
@@ -1296,7 +1242,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       await Promise.all([status, shared]);
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
-      await reapClosedTerminals(cfg, active?.claims || []);
+      await reapClosedTerminals(cfg, active?.claims || [], session);
       const inbox = unread(active?.intents || [], session);
       const text = [inbox.length && formatMessages(inbox, session), prNotices(active?.intents || [], session, firstSighting)].filter(Boolean).join("\n");
       return text ? { inbox: text } : null;
@@ -1311,7 +1257,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const none = { claims: [], intents: [] };
     const [, active, older, mine] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
       quiet ? [] : fetchInbox(cfg, session), shared]);
-    if (!quiet) await reapClosedTerminals(cfg, active?.claims || []);
+    if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
     // A prediction is an FYI. Leave it unread until a prompt, even if a
     // regular message in the same batch restarts the turn at Stop.
     const messages = unique([...mine, ...(active?.intents || [])]);
