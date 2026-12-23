@@ -4,6 +4,8 @@
 // itself; it can't see what a running tool actually loaded.
 
 import fs from "node:fs";
+import os from "node:os";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import { SERVER_NAME, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
@@ -225,4 +227,53 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     rows.push(row);
   }
   return rows;
+}
+
+// Exercise the configured write path, then read the account board directly.
+// A local 200 alone doesn't establish that another machine can see status.
+export async function probeBoard({ api, key, local = {}, fetchImpl = fetch,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  if (!key) return { skipped: true, message: "No account key to check. Run npx memro-cli connect." };
+  const session = "doctor:" + randomUUID();
+  const resource = "agents/" + session;
+  const machine = os.hostname();
+  const throughLocal = local.enabled !== false && Number.isInteger(local.port) && local.port > 0 && local.port <= 65535 && !!local.token;
+  const writeApi = throughLocal ? "http://127.0.0.1:" + local.port : api;
+  const route = throughLocal ? "via local coordinator" : "direct to account";
+  const send = async (path, body) => {
+    const response = await fetchImpl((body ? writeApi : api) + "/coordination/" + path, {
+      method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(2500),
+      headers: { Authorization: "Bearer " + (body && throughLocal ? local.token : key),
+        "X-Session-Id": session, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!response.ok) throw Error("probe failed");
+    return path === "release" ? null : response.json();
+  };
+  const lease = { resource, session_id: session };
+  let phase = "post", release = true, confirmed = false, cleanupFailed = false;
+  try {
+    const response = await send("claim", { ...lease, hook_probe: true, ttl_seconds: 30, intent: "idle",
+      status: { v: 1, tool: "doctor", state: "idle", machine, state_since: new Date().toISOString() } });
+    release = response.granted === true;
+    if (release) {
+      phase = "read back";
+      for (const delay of throughLocal ? [0, 750, 1750, 2000] : [0]) {
+        if (delay) await pause(delay);
+        const result = await send("active?resource=" + encodeURIComponent(resource));
+        confirmed = result.claims?.some((c) => c.resource === resource && c.session_id === session &&
+          c.status?.machine === machine && c.status?.tool === "doctor" && c.status?.state === "idle" && !c.released_at);
+        if (confirmed) break;
+      }
+    }
+  } catch { /* Don't print URLs, credentials or server-provided error text. */ }
+  finally {
+    if (release) {
+      try { await send("release", { ...lease, status: "completed" }); }
+      catch { cleanupFailed = true; }
+    }
+  }
+  const message = confirmed ? "Status from " + machine + " reached the account board " + route + "."
+    : "Could not " + phase + " this machine's status probe " + route + ". Check connectivity and account settings.";
+  return { ok: !!confirmed && !cleanupFailed, message: message + (cleanupFailed ? " Cleanup unconfirmed. The short lease will expire." : "") };
 }
