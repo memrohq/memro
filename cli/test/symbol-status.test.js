@@ -1,0 +1,181 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import "../test-support/workspace-env.js";
+import { isolateGit } from "../test-support/git-env.js";
+import { execFileSync } from "../src/child.js";
+import { installHookFiles } from "../src/clients.js";
+import { projectSymbols, symbolStatus } from "../src/symbol-status.js";
+import { renderAgents } from "../src/board.js";
+import { createCoordinator } from "../src/local.js";
+
+function fixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro status symbols "));
+  const previous = process.env;
+  const hooks = path.join(home, ".memro", "hooks");
+  process.env = { ...previous, MEMRO_HOME: home, MEMRO_HOOKS_DIR: hooks, MEMRO_DISABLE_CONFLICT_SCAN: "1" };
+  delete process.env.MEMRO_API_KEY;
+  delete process.env.MEMRO_API_URL;
+  t.after(() => {
+    process.env = previous;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  isolateGit(home);
+  fs.mkdirSync(hooks, { recursive: true });
+  const prefs = path.join(home, ".memro", "local.json");
+  fs.writeFileSync(prefs, '{"enabled":false}');
+  return { home, hooks, prefs };
+}
+
+test("projection keeps only names, kinds, contract flags and relative definition paths", () => {
+  const fn = { name: "login", file: "auth\\login.ts", kind: "function", contract_changed: false,
+    body: "never copy source", previous_name: "old", owner: "Class", parameters: "private arguments" };
+  const use = { name: "login", file: "caller.ts", defined_in: "auth/login.ts", line: 200, spec: "secret comment" };
+  const result = projectSymbols([fn, { ...fn, contract_changed: true }, { ...fn, name: "bad()" },
+    ...["C:\\user\\x", "c:/user/x", "\\\\host\\share", "/tmp/file", "../escape", "a/../b", "folder\ncode"]
+      .map(file => ({ ...fn, file }))], [use, use, { name: "other", file: "caller.ts" },
+      { name: "fallback", defined_in: "C:/work/file" }, { name: "bad()" }]);
+  assert.deepEqual(result, {
+    changed_symbols: [{ name: "login", kind: "function", file: "auth/login.ts", contract_changed: true }],
+    used_symbols: [{ name: "login", file: "auth/login.ts" }, { name: "other" }, { name: "fallback" }],
+    changed_symbols_dropped: 0, used_symbols_dropped: 0,
+  });
+});
+
+test("independent caps count unique symbols dropped, including uses repeated on many lines", () => {
+  const changed = Array.from({ length: 207 }, (_, i) =>
+    ({ name: "item" + i, kind: "method", file: "src/api.go", contract_changed: i === 1 }));
+  const used = Array.from({ length: 211 }, (_, i) => ({ name: "ref" + i, defined_in: "helpers.py" }));
+  const result = projectSymbols(changed.concat(changed), used.concat(used));
+  assert.equal(result.changed_symbols.length, 200);
+  assert.equal(result.used_symbols.length, 200);
+  assert.equal(result.changed_symbols_dropped, 7);
+  assert.equal(result.used_symbols_dropped, 11);
+  const board = status => renderAgents(new Map([["agent:one", { files: [], status: { resource: "agents/agent:one", status } }]]), Date.now());
+  assert.match(board(result), /200 changed \(1 contract\), 200 used \(18 omitted\)/);
+  assert.match(board(projectSymbols(changed.slice(0, 3), used.slice(0, 12))), /3 changed \(1 contract\), 12 used/);
+  assert.doesNotMatch(board({ v: 1 }), /Symbols/);
+});
+
+test("a stalled worker never holds a hook open, coalesces concurrent misses and respects sharing", t => {
+  const { home } = fixture(t);
+  let starts = 0;
+  const start = () => { starts++; return new Promise(() => {}); };
+  const opts = { cwd: home, mergeBase: "a".repeat(40), head: "b".repeat(40), shared: true, start };
+  assert.deepEqual(symbolStatus({ ...opts, shared: false }), {});
+  assert.equal(starts, 0);
+  const at = performance.now();
+  assert.deepEqual(symbolStatus(opts), {});
+  assert.deepEqual(symbolStatus(opts), {});
+  assert.ok(performance.now() - at < 250);
+  assert.equal(starts, 1);
+  const dir = path.join(home, ".memro", "symbols", "status-v1");
+  const lock = path.join(dir, fs.readdirSync(dir)[0]);
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, past, past);
+  symbolStatus(opts);
+  assert.equal(starts, 2);
+  assert.deepEqual(symbolStatus({ ...opts, head: opts.mergeBase }), projectSymbols([], []));
+  assert.equal(starts, 2);
+});
+
+test("local coordinator preserves v1 symbols on active and historical sync and strips them in private mode", () => {
+  const fields = projectSymbols([{ name: "run", kind: "function", file: "run.js", contract_changed: true }],
+    [{ name: "work", defined_in: "lib.js" }]);
+  for (const shareIntents of [true, false]) {
+    const c = createCoordinator({ shareIntents });
+    const claim = { resource: "agents/codex:one", session_id: "codex:one", status: { v: 1, state: "working", ...fields } };
+    c.routes["POST /coordination/claim"](claim);
+    const active = c.syncPayload("machine").payload.leases[0].status;
+    c.routes["POST /coordination/claim"]({ ...claim, status: { ...claim.status, state: "finished" } });
+    c.routes["POST /coordination/release"]({ ...claim, status: "completed" });
+    const history = c.syncPayload("machine").payload.history[0].status;
+    for (const item of [active, history]) {
+      assert.equal(item.v, 1);
+      for (const key of Object.keys(fields)) assert.deepEqual(item[key], shareIntents ? fields[key] : undefined);
+    }
+  }
+});
+
+const standard = { hook_event_name: "UserPromptSubmit", session_id: "sample01", prompt: "Check it" };
+const events = {
+  "claude-code": standard,
+  codex: standard,
+  opencode: { ...standard, session_id: "ses_abcdefghijklmnop" },
+  "gemini-cli": { ...standard, hook_event_name: "BeforeAgent" },
+  cursor: { hook_event_name: "beforeSubmitPrompt", conversation_id: "sample01", prompt: "Check it" },
+  antigravity: { hookEventName: "PreInvocation", conversationId: "sample01", lastUserInput: "Check it" },
+  vscode: standard,
+  windsurf: { agent_action_name: "pre_user_prompt", trajectory_id: "sample01", tool_info: { user_prompt: "Check it" } },
+};
+
+test("installed worker follows the tracked base, then all eight adapters publish the pinned result", async t => {
+  const { home, hooks, prefs } = fixture(t);
+  fs.writeFileSync(path.join(home, "package.json"), '{"type":"module"}');
+  installHookFiles(hooks);
+  const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
+  const cwd = path.join(home, "repo");
+  fs.mkdirSync(cwd);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env }, timeout: 5000 }).trim();
+  const commit = name => { git("add", "-A"); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
+  git("init", "-q", "-b", "main");
+  git("commit", "-qm", "initial", "--allow-empty");
+  git("switch", "-qc", "parent");
+  fs.writeFileSync(path.join(cwd, "auth.ts"), "export function login() { return true; }\n");
+  const mergeBase = commit("parent");
+  git("switch", "-qc", "feature");
+  git("config", "branch.feature.memro.base", "parent");
+  fs.writeFileSync(path.join(cwd, "caller.ts"), 'import { login } from "./auth";\nexport function session() { return login(); }\n');
+  const head = commit("caller");
+  const claims = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/coordination/claim")) {
+      const data = JSON.parse(options.body);
+      if (data.status) claims.push(data.status);
+    }
+    return { ok: true, json: async () => ({ granted: true, claims: [], intents: [] }) };
+  });
+  async function prompt(tool) {
+    const count = claims.length;
+    await installed.run({ cwd, ...events[tool] }, { api: "https://example.invalid" }, tool);
+    await installed.flushReports();
+    assert.ok(claims.length > count, tool);
+    return claims.at(-1);
+  }
+  const cold = await prompt("codex");
+  assert.ok(cold.changed_files.some(row => row.path.endsWith("caller.ts")));
+  assert.equal(cold.changed_symbols, undefined);
+  const opts = { cwd, mergeBase, head, shared: true, start: null };
+  for (let i = 0; i < 120 && !symbolStatus(opts).changed_symbols; i++) await sleep(40);
+  const warm = symbolStatus(opts);
+  assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
+  assert.deepEqual(symbolStatus({ ...opts, head: "f".repeat(40) }), {});
+  for (const tool of Object.keys(events)) {
+    const status = await prompt(tool);
+    assert.equal(status.v, 1);
+    for (const key of Object.keys(warm)) assert.deepEqual(status[key], warm[key], tool + " " + key);
+  }
+  // A commit during the 30-second file-cache window must not reuse old symbols.
+  fs.writeFileSync(path.join(cwd, "caller.ts"), "export function replacement() { return 1; }\n");
+  const nextHead = commit("replace caller");
+  const prior = claims.length;
+  await installed.run({ cwd, session_id: "sample01", hook_event_name: "PostToolUse", tool_name: "exec_command",
+    tool_input: { cmd: "git commit -m replacement" }, exit_code: 0 }, { api: "https://example.invalid" }, "codex");
+  await installed.flushReports();
+  assert.ok(claims.length > prior);
+  assert.equal(claims.at(-1).changed_symbols, undefined);
+  const next = { ...opts, head: nextHead };
+  for (let i = 0; i < 120 && !symbolStatus(next).changed_symbols; i++) await sleep(40);
+  assert.equal((await prompt("codex")).changed_symbols[0].name, "replacement");
+  fs.writeFileSync(prefs, '{"enabled":false,"share_intents":false}');
+  const priv = await prompt("codex");
+  assert.equal(priv.changed_files, undefined);
+  for (const key of Object.keys(warm)) assert.equal(priv[key], undefined);
+  fs.writeFileSync(prefs, "{");
+  assert.equal((await prompt("codex")).changed_symbols, undefined);
+});

@@ -34,7 +34,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { changedRangesAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
+import { symbolStatus } from "./symbol-status.js";
+import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
@@ -506,7 +507,11 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     const prefs = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8"));
     shareIntents = prefs.share_intents !== false;
     localEnabled = prefs.enabled !== false;
-  } catch { /* defaults on */ }
+  } catch (err) {
+    // A missing settings file uses the default. An unreadable file can
+    // contain an opt-out, so withhold activity until it is readable again.
+    shareIntents = err.code === "ENOENT";
+  }
   const paneCwd = cwd;
   const roots = (details.roots || previous.active_roots || []).filter((root) => fs.existsSync(path.join(root, ".git")));
   if (roots.length) cwd = roots[0];
@@ -515,17 +520,19 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   // Branch, commit and changed-file data can lag by up to 30s (the board
   // accuracy limit); `now` and tool state still update within ten seconds.
   const gitFresh = sameRoot && !details.switched && now - Number(previous.git_status_at || 0) < 30_000;
-  const changedStale = !sameRoot || now - Number(previous.changed_files_at || 0) >= 30_000;
+  const changedStale = !gitFresh || now - Number(previous.changed_files_at || 0) >= 30_000;
   const fastEvent = details.fastEvent === true;
   // A hook process starts for every event. Persist the last content-free diff
   // snapshot per session, and share a short-lived local Git snapshot across
   // sessions in this checkout.
-  const [branchResult, headResult, commitResult, changedResult] = await Promise.all([
+  const headProbe = gitFresh ? previous.head_commit || "" : gitAsync(cwd, "rev-parse", "HEAD");
+  const [branchResult, headResult, commitResult, snapshot] = await Promise.all([
     gitFresh ? previous.branch || "" : gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
-    gitFresh ? previous.head_commit || "" : gitAsync(cwd, "rev-parse", "HEAD"),
+    headProbe,
     gitFresh ? Number(previous.commit_count || 0) : sameRoot && previous.start_commit
       ? gitAsync(cwd, "rev-list", "--count", `${previous.start_commit}..HEAD`).then(Number) : 0,
-    changedStale ? changedRangesAsync(cwd) : previous.changed_files || [],
+    changedStale ? changedSnapshotAsync(cwd, headProbe, details.switched)
+      : { files: previous.changed_files || [], mergeBase: previous.symbol_merge_base },
   ]);
   const branch = String(branchResult).slice(0, 120);
   const head = headResult;
@@ -535,7 +542,9 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || await repoOfAsync(cwd);
   const checkout = sameRoot ? previous.checkout || "" : fastEvent ? await checkoutOfAsync(cwd) : checkoutOf(cwd);
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
-  const changed = changedResult;
+  const changed = snapshot.files;
+  const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
+    start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   // Old prs caches mixed arbitrary tool output with real mutations.
@@ -575,7 +584,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     conflicts,
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
-    ...(shareIntents ? { changed_files: changed } : {}),
+    ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
   };
   if (previous.last_pr) {
     status.results.last_pr = previous.last_pr;
@@ -605,7 +614,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,
+    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
     test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
@@ -1485,7 +1494,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const roots = toolCheckouts(input, tool, last);
   const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
   const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
-    .some((invocation) => ["switch", "checkout"].includes(gitOperation(invocation)));
+    .some((invocation) => ["switch", "checkout", "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "pull"].includes(gitOperation(invocation)));
   const retry = last.status_failed && input.hook_event_name === "PreToolUse"
     && /^mcp__memro__(claim_task|heartbeat_task)$/.test(input.tool_name);
   if (!retry && !moved && !switched && !shouldRefreshStatus(last, { now, task, test })) {
