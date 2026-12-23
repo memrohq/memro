@@ -72,14 +72,11 @@ npx memro-cli connect --project
    permission prompt: unanswered, as in a headless run, it was lost. A tool you
    already allow, deny or set to ask is left as you set it, and `disconnect`
    removes only these two entries.
-4. **Claim each file before it is edited** (Claude Code, Codex, Cursor, Gemini
-   CLI, OpenCode). A hook in `~/.claude/settings.json` (or
-   `./.claude/settings.local.json` for a project), `~/.codex/hooks.json`,
-   `~/.cursor/hooks.json`, `~/.gemini/settings.json` or an OpenCode plugin
-   claims the file in Memro before every edit (Codex: every file in an
-   `apply_patch`), so two agents never edit
-   one file at once: an edit to a file another session is changing in the same
-   folder is refused, naming who holds it. In another worktree or clone the edit
+4. **Claim files before recognized edits.** Claude Code, Codex, Cursor,
+   Gemini CLI, OpenCode, Antigravity and VS Code Copilot claim reported
+   files. Codex reports paths in `apply_patch` headers. If another session
+   is changing that file in the same folder, the hook refuses the edit
+   and names the holder. In another worktree or clone the edit
    goes ahead with a warning to expect a merge conflict. Each Claude Code window
    is its own holder, a file is named `<repo>/<path>` so every worktree of a repo
    agrees, and files are held only while the agent works: they are released when
@@ -96,9 +93,9 @@ npx memro-cli connect --project
    missing or disabled reporting hooks. Codex requires trust for new or changed
    hooks in `/hooks`.
 
-   Claude Code, Codex, Cursor, Gemini CLI and OpenCode report activity and
-   coordinate file edits. Antigravity (App, IDE and CLI), VS Code with the
-   Copilot harness, and Windsurf Cascade report activity. An MCP connection by
+   Windsurf Cascade reports lifecycle activity. See the
+   [support tables](../docs/support.md) for adapter limits. Reconnect
+   existing installations to register new events. An MCP connection by
    itself provides memory. Live agent status requires lifecycle events from the
    coding tool. Clients without a Memro reporting adapter remain available for
    memory.

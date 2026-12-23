@@ -40,7 +40,7 @@ import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
-import { observePR, ownedPRs, prIntent, prNotices } from "./pr-events.js";
+import { observePR, ownedPRs, prIntent, prNotices, usesPRSnapshots } from "./pr-events.js";
 import { installingHooks, readHookVersion } from "./hook-version.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -100,11 +100,19 @@ const editInput = (args) => ({ ...(toolDir(args) && { workdir: toolDir(args) }),
 export const ADAPTERS = {
   "gemini-cli": {
     in(raw) {
-      const event = { SessionStart: "SessionStart", BeforeTool: "PreToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
+      const event = { SessionStart: "SessionStart", BeforeTool: "PreToolUse", AfterTool: "PostToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
       if (!event) return null;
       const args = asObject(raw.tool_input);
       const tool = raw.tool_name === "run_shell_command" ? "Bash" : ["write_file", "replace"].includes(raw.tool_name) ? "Edit" : raw.tool_name;
-      return { ...raw, hook_event_name: event, tool_name: tool, tool_input: tool === "Bash" ? { command: args.command, workdir: toolDir(args) } : tool === "Edit" ? editInput(args) : args };
+      // Gemini has no structured exit code. A missing or unfamiliar footer
+      // cannot establish success, even if the command produced output.
+      const response = raw.tool_response;
+      const exit = [response?.llmContent, response?.returnDisplay].filter(v => typeof v === "string")
+        .map(text => text.match(/^Exit Code:[ \t]*(-?\d+)[ \t]*$/im)?.[1]).find(v => v != null);
+      const failed = !!(raw.is_error || response?.error);
+      return { ...raw, hook_event_name: event, tool_name: tool, is_error: failed,
+        exit_code: exit, result_unknown: event === "PostToolUse" && exit == null && !failed,
+        tool_input: tool === "Bash" ? { command: args.command, workdir: toolDir(args) } : tool === "Edit" ? editInput(args) : args };
     },
     out(event, r) {
       if (!r) return null;
@@ -118,21 +126,36 @@ export const ADAPTERS = {
   },
   antigravity: {
     in(raw) {
-      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", Stop: "Stop" }[raw.hookEventName];
+      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", PostToolUse: "PostToolUse", Stop: "Stop" }[raw.hookEventName];
       if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
+      const args = asObject(raw.toolCall?.args ?? raw.toolCall?.arguments ?? raw.toolCall?.input);
+      const name = raw.toolCall?.name;
+      const edit = ["write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name);
+      const shell = name === "run_command";
+      const input = edit ? editInput({ ...args, file_path: first(args.TargetFile, args.file_path) })
+        : shell ? { command: args.CommandLine, workdir: args.Cwd } : args;
       return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
-        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name,
-        tool_input: asObject(raw.toolCall?.args ?? raw.toolCall?.arguments ?? raw.toolCall?.input), status_only: true };
+        prompt: first(raw.lastUserInput), tool_name: edit ? "Edit" : shell ? "Bash" : name,
+        tool_input: input, tool_response: raw.result, is_error: !!raw.error,
+        result_unknown: event === "PostToolUse" && raw.result == null && !raw.error,
+        status_only: !name || (edit && !input.file_path) };
     },
     out(event, reply) {
+      const h = reply?.hookSpecificOutput;
+      if (event === "PreToolUse" && h?.permissionDecision === "deny") return { decision: "deny", reason: h.permissionDecisionReason };
       if (event === "Stop" || event === "PreToolUse") return { decision: "allow" };
+      if (event === "PostToolUse") return {};
       if (reply?.inbox) return { injectSteps: [{ systemMessage: { systemMessage: reply.inbox } }] };
       return null;
     },
   },
   vscode: {
     in(raw) {
-      return raw.session_id && !raw.parent_agent_id ? { ...raw, status_only: true } : null;
+      if (!raw.session_id || raw.parent_agent_id) return null;
+      const args = asObject(raw.tool_input);
+      const edit = ["Write", "Edit"].includes(raw.tool_name);
+      return { ...raw, tool_input: edit ? editInput(args) : args,
+        status_only: raw.hook_event_name === "Stop" };
     },
   },
   windsurf: {
@@ -688,7 +711,7 @@ function testStatus(input, previous) {
   const failed = input.is_error === true || input.error != null || result.is_error === true
     || result.success === false || (code != null && Number(code) !== 0);
   const pending = result.session_id != null && code == null;
-  const passed = input.hook_event_name === "PostToolUse" && !pending ? !failed : null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 
@@ -1260,7 +1283,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
 
   // Only a verified mutation can create a broadcast. The local coordinator
   // carries the structured status. Broadcast intents use the existing cloud inbox.
-  if (event === "PostToolUse" || ["cursor", "gemini-cli", "opencode", "antigravity"].includes(tool)) {
+  if (event === "PostToolUse" || usesPRSnapshots(tool)) {
     let sharing = true;
     try { sharing = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).share_intents !== false; }
     catch (err) { sharing = err.code === "ENOENT"; }

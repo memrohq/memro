@@ -148,6 +148,7 @@ async function trackPush(ctx, target, state) {
   target.key = key;
   const pushes = state.pushes ||= {};
   if (post) {
+    if (state.tracking) delete state.tracking[key];
     const output = input.tool_response ?? input.tool_result ?? input.output ?? "";
     if (target.deleting || !succeeded(input) || /everything.up.to.date/i.test(JSON.stringify(output))) return;
     pushes[key] = { session, at: Date.now() };
@@ -221,7 +222,7 @@ async function inspect(input, opts) {
   });
   for (const operation of commands(input, opts)) {
     const { cwd, op, args } = operation;
-    if (post && !["stash", "push"].includes(op)) continue;
+    if (post && (input.result_unknown || !["stash", "push"].includes(op))) continue;
     if (Date.now() >= deadline) break;
     const git = (...args) => probe(cwd, deadline, ...args);
     const [common, top, branch] = (await git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--abbrev-ref", "HEAD")).split("\n");
