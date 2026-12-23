@@ -70,6 +70,31 @@ test("finished agent cards survive local release, sync to cloud history, and exp
   assert.equal(createCoordinator({ now: () => now, initial: saved }).snapshot().history.length, 0);
 });
 
+test("a hook shell exiting is not proof of an agent crash", () => {
+  let now = 100;
+  const c = createCoordinator({ now: () => now, isProcessAlive: () => false });
+  const report = (pid) => call(c, "POST /coordination/claim", {
+    resource: "agents/codex:win", session_id: "codex:win", hook_parent_pid: pid,
+    status: { v: 1, state: "working" },
+  });
+  const state = () => call(c, "GET /coordination/active")[1].claims[0].status.state;
+  for (const pid of [100, 201, 305]) {
+    report(pid);
+    now += 4000;
+    assert.equal(state(), "working");
+  }
+  report(305);
+  assert.equal(state(), "crashed");
+});
+
+test("a permission error checking a process is inconclusive", (t) => {
+  t.mock.method(process, "kill", () => { throw Object.assign(Error("denied"), { code: "EPERM" }); });
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "agents/claude-code:a", session_id: "claude-code:a",
+    process_pid: 123, status: { v: 1, state: "working" } });
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].status.state, "working");
+});
+
 test("the local coordinator marks a dead working agent crashed and retains its card", () => {
   let alive = true;
   let now = Date.parse("2026-12-07T10:00:00Z");
