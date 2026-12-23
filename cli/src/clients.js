@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { expectedHookVersion, hookSource } from "./hook-version.js";
+import { expectedHookVersion, hookSource, hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 
 export const SERVER_NAME = "memro";
 export const MCP_REMOTE_VERSION = "0.15.1";
@@ -432,20 +432,83 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
   "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
-  "pr-events.js", "hook-version.js",
+  "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js",
 ]);
 
-/** Install the runtime without registering a tool or touching its settings. */
-export function installHookFiles(hooks) {
-  fs.mkdirSync(hooks, { recursive: true });
-  for (const name of HOOK_MODULES) {
-    fs.copyFileSync(new URL(name, import.meta.url), path.join(hooks, name));
+// Name the owner inside the directory so two stale-lock cleaners cannot
+// unlink a successor's lock. A live or unverifiable owner always wins.
+function acquireInstallLock(hooks) {
+  const lock = path.join(hooks, ".install.lock");
+  const owner = path.join(lock, String(process.pid));
+  try {
+    fs.mkdirSync(lock, { mode: 0o700 });
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    try {
+      const [name] = fs.readdirSync(lock);
+      if (installingHooks(hooks)) return null;
+      if (name) fs.unlinkSync(path.join(lock, name));
+      fs.rmdirSync(lock);
+      fs.mkdirSync(lock, { mode: 0o700 });
+    } catch { return null; } // another installer won
   }
-  fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(hooks, "memro-local.mjs"));
+  try {
+    fs.writeFileSync(owner, "", { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    fs.rmdirSync(lock);
+    throw err;
+  }
+  return () => {
+    fs.unlinkSync(owner);
+    fs.rmdirSync(lock);
+  };
+}
+
+/** Install only the shared runtime. The stamp is the commit point. */
+export function installHookFiles(hooks, { automatic = false } = {}) {
+  const entry = path.join(hooks, "memro-hook.mjs");
+  if (automatic && !fs.existsSync(entry)) return false;
   const source = hookSource();
   const hook = expectedHookVersion(source);
-  writeFileSafely(path.join(hooks, "memro-hook.mjs"), source);
-  writeJSON(path.join(hooks, "hook-version.json"), { hook });
+  const needsInstall = () => {
+    const current = readHookVersion(hooks);
+    // Do not overwrite unreadable metadata that could belong to a newer CLI.
+    if (current === "unknown" && fs.existsSync(path.join(hooks, "hook-version.json"))) return false;
+    return shouldReplaceHook(current, hook, { allowEqual: !automatic });
+  };
+  if (!needsInstall()) return false;
+  fs.mkdirSync(hooks, { recursive: true });
+  const unlock = acquireInstallLock(hooks);
+  if (!unlock) return false;
+  try {
+    if (!needsInstall()) return false;
+    const files = HOOK_MODULES.map((name) => [name, fs.readFileSync(new URL(name, import.meta.url))]);
+    files.push(["memro-local.mjs", fs.readFileSync(new URL("./local.js", import.meta.url))]);
+    for (const [name, data] of files) writeFileSafely(path.join(hooks, name), data);
+    writeFileSafely(entry, source);
+    writeJSON(path.join(hooks, "hook-version.json"), { hook });
+    return true;
+  } finally {
+    unlock();
+  }
+}
+
+/** A CLI invocation is the trusted source of an upgrade. No client discovery,
+ * registration, package downloads or imports from the working directory. */
+export function autoUpdateHooks() {
+  try {
+    const settings = readJSON(path.join(home(), ".memro", "local.json"));
+    if (!hookUpdatesEnabled(settings)) return false;
+    const updated = installHookFiles(path.dirname(HOOK_FILE()), { automatic: true });
+    if (updated && settings.enabled && settings.pid && !settings.coordinator_hook) {
+      console.warn("Memro updated its hooks. The previous coordinator may predate safe restarts. Restart it once when idle.");
+    }
+    return updated;
+  } catch {
+    // Never log local settings or filesystem error details.
+    console.warn("Memro could not update the installed hooks. Will retry on the next CLI run.");
+    return false;
+  }
 }
 
 /** Copy the hook to ~/.memro/hooks/ and register it for the tool's coordination events. */

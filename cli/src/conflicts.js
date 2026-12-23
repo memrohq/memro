@@ -244,8 +244,23 @@ export function gitWriteTargets(command = "", cwd = process.cwd()) {
   return out;
 }
 
-// Git reports real paths (macOS /var is /private/var), so resolve symlinks before comparing.
-const realDir = (dir) => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
+// Git records physical paths (on macOS /var is /private/var). A moved
+// worktree can be missing several components. Resolve its nearest surviving
+// ancestor and keep the missing tail so sibling checkouts remain distinct.
+function realDir(dir) {
+  let current = dir;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return current === dir ? real : path.join(real, path.relative(current, dir));
+    } catch (err) {
+      if (!path.isAbsolute(dir) || (err.code !== "ENOENT" && err.code !== "ENOTDIR")) return dir;
+      const parent = path.dirname(current);
+      if (parent === current) return dir;
+      current = parent;
+    }
+  }
+}
 export const normalizedCheckout = (value = "") => {
   const text = String(value);
   const at = text.lastIndexOf("@");
@@ -833,6 +848,7 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
   return {
     changed,
     scanNow: run,
+    isRunning: () => running,
     stop() { stopped = true; if (pending) timers.clearTimeout(pending); timers.clearInterval(interval); },
   };
 }

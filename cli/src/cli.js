@@ -5,7 +5,7 @@ import path from "node:path";
 import { memroHome } from "./home.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess } from "./workspace.js";
 
-import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, readLocal } from "./local.js";
 import { installedMemrod, run } from "./run.js";
@@ -1407,8 +1407,8 @@ async function local(opts) {
     fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: action === "on" }, null, 2) + "\n", { mode: 0o600 });
     if (action === "on") {
       // Tools connected before this version have the hook but not the coordinator.
-      fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
-      fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
+      const hooks = path.dirname(HOOK_FILE());
+      if (!fs.existsSync(path.join(hooks, "memro-local.mjs"))) installHookFiles(hooks);
       ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
       ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
     } else {
@@ -1451,6 +1451,7 @@ async function local(opts) {
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command !== "disconnect") autoUpdateHooks();
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);

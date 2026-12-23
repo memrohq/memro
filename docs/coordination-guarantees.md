@@ -22,6 +22,41 @@ checkout. Git supplies the paths relative to the repository root, so an
 agent in a subdirectory and a peer on another machine use the same names.
 The board receives file paths and line ranges only.
 
+## Shared Git operations
+
+The Git guard adds advice to a shell hook. It keeps any approval request or
+denial from the existing worktree and uncommitted-change checks (ADR 0047).
+The guard never runs the proposed operation.
+
+- Stash positions move between linked worktrees. Before dropping, popping or
+  clearing entries, check `git stash list --format='%gd %H %gs'`. Use
+  `git stash apply <verified-hash>` to keep the entry. The hook records
+  ownership locally by commit ID and a fingerprint of the reflog message.
+  A push needs a matching new entry. Unobserved or ambiguous entries can
+  have an unknown owner.
+- A force push to another session's branch warns unless a lease is requested.
+  Review the remote tip and use `git push --force-with-lease` with an expected
+  commit. The guard considers live board holds and recent successful pushes.
+  It remembers push destinations for a day in the shared clone. With intent
+  sharing enabled, confirmed post-tool pushes can also publish a two-hour
+  intent keyed by the repository and a fingerprint of the destination.
+  Pre-tool-only clients rely on a changed local tracking reflog on a later push.
+- Before a hard reset, whole-tree checkout or restore, or forced clean, check
+  who else uses the checkout. Before removing or pruning a worktree or deleting
+  a branch, inspect `git worktree list --porcelain` and `git branch --merged`
+  and coordinate with the named peer.
+
+Claude Code and Codex receive hook context. Cursor and Gemini CLI receive
+native messages. OpenCode requests a warning toast when available and repeats
+the latest warning at the next prompt. Antigravity has a status-only pre-tool
+adapter, so it receives the latest warning at the next prompt. Queued warnings
+expire after ten minutes. VS Code Copilot and Windsurf have no shell pre-tool
+event in the current integration.
+
+Advice is best effort. Offline machines can miss a peer. Shell aliases,
+dynamic refspecs, concurrent pushes and unavailable reflogs can leave ownership
+uncertain. The fixture suite is `cli/test/git-guard.test.js`.
+
 ## Workspace delivery
 
 `memro agents` prefers the newest live status for a session. If a file
@@ -79,6 +114,62 @@ precede trusted hook execution and cannot be observed this way. Reconnect
 with `npx memro-cli connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
 
+## Changed symbols in committed work
+
+The CLI exposes `changedSymbols(cwd, { base, head })` for a committed
+branch. Pass the landing target as `base` (default `main`) and the branch
+as `head` (default `HEAD`). It compares the merge base with the pinned
+head commit and ignores unstaged, staged and unrelated upstream changes.
+Passing both `mergeBase` and `head` as commit IDs lets a cache hit skip Git.
+This phase provides local extraction only. It does not publish symbols or
+change which operations warn or block.
+
+Each result gives a repository-relative `file`, `name`, `kind`, change
+reasons in `changes` and a `contract_changed` flag. Methods include an
+`owner`. Additions, removals, moves, renames, visibility changes and
+changes to declared parameters, return types or type shapes affect the
+contract. A body-only edit does not. An unambiguous same-file rename
+retains `previous_name`. Ambiguous matches are additions and removals.
+
+The bundled JavaScript/TypeScript, Go and Python parsers compare declaration
+tokens. They do not infer types or resolve imports. Dynamic exports, generated
+members and simultaneous renames and rewrites may be missed. Other languages
+use function names from Git hunk headers where available and report
+`contract_changed: null` because the signature is unknown.
+
+The scan defaults to 1.5 seconds and accepts an earlier absolute `deadline`
+in milliseconds. It examines up to 100 changed files, skips binary and
+oversized source blobs (over 256 KiB) and caps each Git result at 4 MiB.
+An unavailable or timed-out scan returns an empty list. This is advisory
+and cannot establish that a merge is safe. Only symbol metadata is cached
+under `~/.memro/symbols/v1/`, keyed by merge base and head.
+
+## Symbols used by committed changes
+
+`usedSymbols(cwd, { base, head })` examines the added side of each diff
+hunk. It uses the same pinned commits, deadline and limits as
+`changedSymbols`, with a separate cache entry. Staged, unstaged and
+untracked edits are excluded so both analyses describe the same snapshot.
+Imports, parameter names and local bindings on unchanged lines still
+inform resolution. A new import counts even before its first call.
+
+Rows contain the caller's repository-relative `file`, one-based `line`,
+`name`, and `kind` (`import`, `call`, `type`, `field` or `reference`).
+When available, `defined_in` identifies a different file in the same
+commit. For example, a new call to `login(user)` in `api/session.ts`
+can resolve through an existing import to `auth/login.ts`.
+
+JavaScript and TypeScript use relative module paths, including index
+files. Python uses relative and repository-root imports. Go uses the
+nearest committed `go.mod` and indexes unique declarations in the
+referenced packages, up to 100 candidate Go files per scan. Resolution
+uses Git objects and does not load or execute repository code.
+
+This is a syntax-based estimate. Dynamic imports, re-export chains,
+build tags, complex shadowing and inferred receiver types can be missed.
+An unresolved use omits `defined_in`. Name matches alone are advisory.
+The extractor does not publish these rows or enforce a merge decision.
+
 ## Active checkout on the board
 
 The most recent reported edit or Git invocation selects the checkout used
@@ -103,6 +194,26 @@ Git or contacting a service. Missing or invalid metadata yields `unknown`.
 Older senders may omit the field. Compare known values with the expected
 build to identify machines needing a reinstall. The stamp describes the
 last installation and does not detect subsequent manual edits.
+
+When the CLI runs (except disconnect), it checks an existing installation
+against the bundled runtime. Automatic updates and coordinator restarts require
+a strictly higher SemVer version. Build metadata and hook digests do not affect
+precedence, so switching between a checkout and a published CLI at the same
+version leaves the installation running. Explicit `memro connect` can reinstall
+at the same version without restarting the coordinator. An unstamped legacy
+install can upgrade. A newer installed release or an unreadable stamp is left
+alone. The updater takes an exclusive lock, replaces each file by rename and
+writes the stamp last. It downloads nothing and leaves client registration
+and settings alone.
+Set `MEMRO_AUTO_UPDATE=0` or put `"auto_update_hooks": false` in
+`~/.memro/local.json` to disable automatic updates.
+
+The installed local coordinator checks the stamp once a second. It waits for
+open requests, sync batches and conflict scans to finish, saves outstanding
+leases and events, closes the listener and starts the replacement on the same
+port. A failed snapshot delays restart. A coordinator predating this check
+cannot report whether it is idle. The CLI warns on upgrade so the operator
+can restart it once when idle. No automatic update kills a process by PID.
 
 With intent sharing disabled, the lifecycle report retains the platform
 and hook version. It omits tasks, paths, commands and summaries.
