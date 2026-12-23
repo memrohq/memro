@@ -35,7 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { changedRangesAsync, readState, setConflicts, stateFile, writeState } from "./status.js";
-import { detectWorkspace, shortSessionId, workspaceTag } from "./workspace.js";
+import { detectWorkspace, sessionMatches, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
 
@@ -270,6 +270,78 @@ export const herdrOf = (intent) => tagsOf(intent).find((t) => t.startsWith("herd
 export const appOf = (intent) => tagsOf(intent).find((t) => /^(t3|orca) /.test(t)) || "";
 export const untagged = (intent = "") => intent.replace(/( \[[^\]]+\])+$/, "");
 
+const HERDR_LOOKUP_TTL_MS = 10_000;
+const HERDR_LOOKUP_FAILURE_TTL_MS = 1_000;
+const UNKNOWN_WORKSPACE = Object.freeze({ kind: "unknown", id: null, verified: false });
+const samePath = (a, b) => {
+  if (!a || !b) return false;
+  const real = (value) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
+  return real(a) === real(b);
+};
+
+function codexInProcessAncestry(pid, run, deadline) {
+  const ancestors = [];
+  const seen = new Set();
+  for (let current = Number(pid), depth = 0; current > 1 && depth < 8 && !seen.has(current); depth++) {
+    seen.add(current);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    let raw;
+    try {
+      raw = run("ps", ["-p", String(current), "-o", "pid=,ppid=,comm="], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: Math.max(1, Math.min(30, remaining)), maxBuffer: 4096,
+      });
+    } catch { break; }
+    const match = String(raw || "").trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!match) break;
+    const row = { pid: Number(match[1]), ppid: Number(match[2]), command: match[3].trim() };
+    if (row.pid !== current) break;
+    ancestors.push(row);
+    if (row.ppid === current) break;
+    current = row.ppid;
+  }
+  return ancestors;
+}
+
+/** Resolve a Codex pane when Codex did not pass Herdr's environment to hooks.
+ * Return a cache record too: every hook event runs in a new Node process. */
+export function herdrPaneForCodex(session, cwd, {
+  env = process.env, run = execFileSync, pid = process.pid, now = Date.now(), cached = null,
+} = {}) {
+  const cwdKey = path.resolve(cwd || process.cwd());
+  const cacheKey = `${session}\n${cwdKey}`;
+  if (cached?.key === cacheKey && Number(cached.until) > now && cached.workspace) {
+    return { workspace: cached.workspace, cache: cached };
+  }
+  const fail = () => {
+    const cache = { key: cacheKey, workspace: UNKNOWN_WORKSPACE, until: now + HERDR_LOOKUP_FAILURE_TTL_MS };
+    return { workspace: cache.workspace, cache };
+  };
+  try {
+    const ancestry = codexInProcessAncestry(pid, run, performance.now() + 100);
+    if (!ancestry.some((row) => /^(?:codex|codex-cli|codex-app)$/i.test(path.basename(row.command)))) return fail();
+
+    const args = ["agent", "list"];
+    if (env.HERDR_SESSION) args.unshift("--session", env.HERDR_SESSION);
+    const raw = run("herdr", args, {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 80, maxBuffer: 256 * 1024,
+    });
+    const parsed = JSON.parse(raw || "{}");
+    const agents = parsed?.result?.agents || parsed?.agents || [];
+    const matches = agents.filter((agent) => {
+      const kind = String(agent?.agent || agent?.kind || agent?.agent_kind || "").toLowerCase();
+      if (kind !== "codex" || !agent.pane_id || !samePath(agent.foreground_cwd, cwdKey)) return false;
+      const knownSession = agent.agent_session?.value;
+      if (knownSession && !sessionMatches(knownSession, session)) return false;
+      const agentPid = Number(agent.foreground_pid || agent.agent_pid || agent.pid || 0);
+      return !agentPid || ancestry.some((row) => row.pid === agentPid);
+    });
+    if (matches.length !== 1) return fail();
+    const workspace = { kind: "herdr", id: matches[0].pane_id, verified: true, source: "codex_ancestry" };
+    return { workspace, cache: { key: cacheKey, workspace, until: now + HERDR_LOOKUP_TTL_MS } };
+  } catch { return fail(); }
+}
+
 /** This pane inside herdr, as "herdr <session> <pane>@<host>", or "". */
 export const herdrPane = (env = process.env) =>
   (env.HERDR_ENV === "1" && env.HERDR_PANE_ID ? `herdr ${env.HERDR_SESSION || "default"} ${env.HERDR_PANE_ID}@${os.hostname()}` : "");
@@ -441,7 +513,14 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   }
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const prs = [...new Set([...(previous.prs || []), ...(details.prs || [])])].slice(-20);
-  const workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
+  let workspace = details.workspaceFor?.(session, cwd) || detectWorkspace(session, process.env, execFileSync, cwd);
+  let herdrFallback = previous.herdr_fallback || null;
+  const verifiedWorkspace = workspace.verified && ["herdr", "t3", "orca"].includes(workspace.kind);
+  if (!details.workspaceFor && tool === "codex" && !verifiedWorkspace) {
+    const resolved = herdrPaneForCodex(session, cwd, { cached: herdrFallback });
+    if (resolved.workspace.verified) workspace = resolved.workspace;
+    herdrFallback = resolved.cache;
+  }
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && (previous.conflicts || []).length ? "conflict" : null);
   const status = {
@@ -472,6 +551,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   writeState(session, { ...previous, ...status, status: safeStatus, at: now, state_since: stateSince,
+    herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
     changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd,

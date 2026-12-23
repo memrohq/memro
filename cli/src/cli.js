@@ -1097,7 +1097,21 @@ function promptHerdr(status, to, run, has) {
   if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
   const promptVerified = (where) => {
     const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
-    const matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
+    let matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
+    if ((matches.length !== 1 || matches[0]?.pane_id !== workspace.id) && workspace.source === "codex_ancestry") {
+      // A Codex hook can prove its Herdr pane through foreground_cwd and its
+      // process ancestry even when Herdr has no native session ID to list.
+      const checkoutTag = status.status?.checkout || whereOf(status.reason);
+      const split = checkoutTag.lastIndexOf("@");
+      const cwd = split > 0 && checkoutTag.slice(split + 1) === m[3] ? checkoutTag.slice(0, split) : "";
+      const samePath = (a, b) => {
+        if (!a || !b) return false;
+        const real = (value) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
+        return real(a) === real(b);
+      };
+      matches = cwd ? (result?.agents || []).filter((a) => a.pane_id === workspace.id
+        && String(a.agent || "").toLowerCase() === "codex" && samePath(a.foreground_cwd, cwd)) : [];
+    }
     if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
     run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
     return true;

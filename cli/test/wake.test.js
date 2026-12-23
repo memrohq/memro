@@ -7,7 +7,8 @@ import "../test-support/workspace-env.js";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
 process.env.USERPROFILE = process.env.HOME;
-const { wakeInHerdr, wakeInHerdrResult, wakeInApp } = await import("../src/cli.js");
+const { send, wakeInHerdr, wakeInHerdrResult, wakeInApp } = await import("../src/cli.js");
+const { herdrPaneForCodex } = await import("../src/hook.js");
 
 /** A Memro API whose board has `to`'s status as `reason`. */
 const board = (to, reason, structured) => {
@@ -39,6 +40,35 @@ test("an idle agent in a herdr pane on this machine is prompted in its session",
   assert.deepEqual(h.prompts().map((a) => a.slice(0, 5)), [["--session", "main", "agent", "prompt", "w1:p2"]]);
   assert.match(h.prompts()[0].at(-1), /Keep working on your current task/);
   assert.doesNotMatch(h.prompts()[0].at(-1), /then stop|abandon/i);
+});
+
+test("Codex without inherited HERDR env is discovered and woken by memro send", async () => {
+  const to = "codex:aaa5f032";
+  const cwd = path.resolve("/w/memro");
+  const detectHerdr = (bin, args) => bin === "ps"
+    ? (args[1] === "501" ? "501 502 node\n" : "502 1 Codex\n")
+    : JSON.stringify({ result: { agents: [
+      { agent: "codex", pane_id: "w1:p7", foreground_cwd: cwd },
+    ] } });
+  const detected = herdrPaneForCodex(to, cwd, { env: {}, pid: 501, run: detectHerdr });
+  assert.deepEqual(detected.workspace, { kind: "herdr", id: "w1:p7", verified: true, source: "codex_ancestry" });
+  const reason = `idle · memro — x [${cwd}@${os.hostname()}] [herdr default w1:p7@${os.hostname()}]`;
+  board(to, reason, { machine: os.hostname(), workspace: detected.workspace });
+  const h = herdr({ agents: {
+    local: [{ agent: "codex", pane_id: "w1:p7", foreground_cwd: cwd }],
+    default: [{ agent: "codex", pane_id: "w1:p7", foreground_cwd: cwd }],
+  } });
+  const logs = [];
+  await send({ api: "http://api", key: "k", args: [to, "resume the task"] }, { run: h.run, has: () => true, log: (line) => logs.push(line) });
+  assert.deepEqual(logs, [`Sent to ${to}, and woke it in its verified herdr workspace.`]);
+  assert.deepEqual(h.prompts().map((args) => args.slice(0, 5)), [["--session", "default", "agent", "prompt", "w1:p7"]]);
+
+  board(to, reason, { machine: os.hostname(), workspace: detected.workspace });
+  const moved = herdr({ agents: { default: [{ agent: "codex", pane_id: "w1:p7", foreground_cwd: "/other/project" }] } });
+  const notWoken = [];
+  await send({ api: "http://api", key: "k", args: [to, "resume the task"] }, { run: moved.run, has: () => true, log: (line) => notWoken.push(line) });
+  assert.equal(moved.prompts().length, 0, "the fallback must not wake a pane after its foreground checkout changes");
+  assert.match(notWoken[0], /^Queued:/);
 });
 
 test("on another machine it is found by its session id among herdr's saved machines", async () => {
