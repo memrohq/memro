@@ -363,7 +363,7 @@ test("share_intents off publishes only lifecycle fields and a state-only legacy 
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
   const claim = calls.find((c) => c.route === "/coordination/claim").body;
-  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(claim.status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(claim.intent, "working");
   assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
 });

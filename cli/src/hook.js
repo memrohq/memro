@@ -39,6 +39,7 @@ import { detectWorkspace, sessionMatches, shortSessionId, workspaceTag } from ".
 import * as coordination from "./conflicts.js";
 import { appendLog, memroHome } from "./home.js";
 import { observePR, prIntent, prNotices } from "./pr-events.js";
+import { readHookVersion } from "./hook-version.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TIMEOUT_MS = 800;
@@ -536,7 +537,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     : (state === "working" && conflicts.length ? "conflict" : null);
   const status = {
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
-    tool, machine: os.hostname(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
+    tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
     now_at: details.now ? new Date(now).toISOString() : (details.newPrompt ? "" : previous.now_at || ""),
@@ -553,7 +554,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       status.now_at = new Date(now).toISOString();
     }
   }
-  const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool, machine: os.hostname() };
+  const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool,
+    machine: status.machine, platform: status.platform, hook: status.hook };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
   // the selected merge-base, so reuse it for the legacy tag instead of doing
