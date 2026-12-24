@@ -9,22 +9,28 @@ import (
 // Team permissions (ADR 0045 §8). Handlers ask for a permission, never a role,
 // and this table is the only place a role turns into what it may do.
 const (
-	permMemoryRead    = "memory.read"
-	permMemoryWrite   = "memory.write"
-	permMemoryEditOwn = "memory.edit_own"
-	permMemoryEditAny = "memory.edit_any"
-	permCoordClaim    = "coord.claim"
-	permCoordView     = "coord.view"
-	permCoordTask     = "coord.task"
-	permPolicyManage  = "policy.manage"
-	permMembersManage = "members.manage"
-	permBillingView   = "billing.view"
+	permMemoryRead             = "memory.read"
+	permMemoryWrite            = "memory.write"
+	permMemoryEditOwn          = "memory.edit_own"
+	permMemoryEditAny          = "memory.edit_any"
+	permCoordClaim             = "coord.claim"
+	permCoordView              = "coord.view"
+	permCoordTask              = "coord.task"
+	permCoordPromptOwn         = "coord.prompt.own"
+	permCoordPromptManaged     = "coord.prompt.managed"
+	permCoordDecisionOwn       = "coord.decision.own"
+	permCoordDecisionDelegated = "coord.decision.delegated"
+	permCoordStopOwn           = "coord.stop.own"
+	permCoordStopManaged       = "coord.stop.managed"
+	permPolicyManage           = "policy.manage"
+	permMembersManage          = "members.manage"
+	permBillingView            = "billing.view"
 )
 
 var rolePermissions = map[string][]string{
-	"owner":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permPolicyManage, permMembersManage, permBillingView},
-	"admin":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permPolicyManage, permMembersManage, permBillingView},
-	"member":  {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permCoordClaim, permCoordView, permCoordTask},
+	"owner":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permCoordPromptOwn, permCoordPromptManaged, permCoordDecisionOwn, permCoordDecisionDelegated, permCoordStopOwn, permCoordStopManaged, permPolicyManage, permMembersManage, permBillingView},
+	"admin":   {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permMemoryEditAny, permCoordClaim, permCoordView, permCoordTask, permCoordPromptOwn, permCoordPromptManaged, permCoordDecisionOwn, permCoordDecisionDelegated, permCoordStopOwn, permCoordStopManaged, permPolicyManage, permMembersManage, permBillingView},
+	"member":  {permMemoryRead, permMemoryWrite, permMemoryEditOwn, permCoordClaim, permCoordView, permCoordTask, permCoordPromptOwn, permCoordDecisionOwn, permCoordStopOwn},
 	"viewer":  {permMemoryRead, permCoordView},
 	"billing": {permBillingView},
 }
