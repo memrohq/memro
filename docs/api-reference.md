@@ -673,6 +673,26 @@ Declare a soft, non-blocking intention for a resource without acquiring a lease.
 ```
 → `{"logged": true}`
 
+### 🔒 Project path ownership
+
+`GET /coordination/projects/{repo_id}/ownership` lists explicit path owners for
+a registered project. Add `?resource=<canonical-repo/path>` to resolve the
+most-specific matching path prefix:
+
+```json
+{"resource":"memro/cli/private/a.go","owner":{"path_prefix":"cli/private","owner_user_id":"...","updated_at":"..."}}
+```
+
+Team owners and admins set or remove a prefix with `PUT` or `DELETE` on the
+same route. `PUT` takes `{"resource":"memro/cli","owner_user_id":"<team user UUID>"}`;
+`DELETE` takes `{"resource":"memro/cli"}`. The owner must belong to the team
+and have access to the project. A deeper prefix takes precedence over its
+parent. Project members can read the map; other team members cannot.
+
+This first ownership slice is an explicit registry. CODEOWNERS import, owner
+notifications and review routing, person handoff, and availability-aware
+routing remain follow-up work.
+
 ### 🔒 `POST /coordination/tasks`
 
 Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `after` holds task IDs or `pr:<repo>#<n>` references. Tasks with unfinished dependencies start `queued`; failed/cancelled dependencies block them.
