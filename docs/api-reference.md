@@ -733,6 +733,23 @@ refreshes the worker lease.
 
 Lists currently leased workers in the caller's team or owner scope.
 
+### 🔒 `POST /coordination/workers/budget`
+
+Reports a worker's remaining quota and most recently completed task's cost and
+duration. A report at or below 15% quota drains the worker: new claims are
+disabled and its queued or ready tasks return to `any:<tool>` for another
+matching worker. Replayed task history reports are deduplicated by worker and
+task ID.
+
+```json
+{"worker_id":"wkr_1","machine":"subal-mbp","session":"codex:dispatch-17","tool":"codex","slots_free":2,"remaining_quota_percent":12,"last_task_id":"tsk_123","last_task_type":"bugfix","last_task_cost_usd":0.18,"last_task_duration_ms":42000,"last_task_outcome":"success"}
+```
+
+### 🔒 `GET /coordination/workers/budget`
+
+Returns the latest budget and drain state for workers in the caller's team or
+owner scope.
+
 Hosted workspace workers use a short-lived, workspace/task scoped
 `coordination:workspace-dispatch` token. It permits claim, heartbeat, question,
 result, and verification writes for that task. It never authorizes answers,

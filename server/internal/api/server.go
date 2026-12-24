@@ -330,6 +330,8 @@ func (s *Server) Handler() http.Handler {
 	public("GET /coordination/tasks/{id}/attempts/{attempt_id}/bundle", s.coordinationTaskBundle)
 	protected("POST /coordination/workers", s.coordinationWorkerRegister)
 	protected("GET /coordination/workers", s.coordinationWorkersList)
+	protected("POST /coordination/workers/budget", s.coordinationWorkerBudget)
+	protected("GET /coordination/workers/budget", s.coordinationWorkerBudgets)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 
