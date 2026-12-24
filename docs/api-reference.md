@@ -733,6 +733,32 @@ refreshes the worker lease.
 
 Lists currently leased workers in the caller's team or owner scope.
 
+### 🔒 `PUT /coordination/spend/limits`
+
+Sets a hard spend cap by organisation, person, or project, with a warning
+threshold. `period` is `day`, `project`, or `run`; personal limits default to
+the signed-in user. Organisation and project limits in a team require policy
+management permission.
+
+```json
+{"kind":"org","period":"day","cap_usd":25,"warning_percent":80}
+```
+
+### 🔒 `POST /coordination/spend/check` and `POST /coordination/spend/report`
+
+Check a run's estimate before it starts, then report incremental cost with a
+unique `event_id`. The API returns HTTP 402 when a hard cap blocks more work;
+replayed report IDs do not add spend twice.
+
+```json
+{"event_id":"usage-17","run_id":"run-17","project":"atlas","task_id":"tsk_123","amount_usd":0.18}
+```
+
+### 🔒 `GET /coordination/spend/today`
+
+Returns today's spend totals by agent, person, project, and task in the caller's
+team or owner scope.
+
 ### 🔒 `POST /coordination/workers/budget`
 
 Reports a worker's remaining quota and most recently completed task's cost and
