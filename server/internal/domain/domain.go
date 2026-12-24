@@ -75,6 +75,8 @@ type Memory struct {
 	// "system"); empty for memories stored before ADR 0032.
 	Source     string `json:"source,omitempty"`
 	AuthorType string `json:"author_type,omitempty"`
+	Author     string `json:"author"`
+	Scope      string `json:"scope"`
 	// The project the memory belongs to (ADR 0044); nil is global, found in
 	// every project.
 	ProjectID *string `json:"project_id,omitempty"`
@@ -222,8 +224,9 @@ type SearchResult struct {
 	SessionID    *string  `json:"session_id,omitempty"`
 	AssetURL     *string  `json:"asset_url"`
 	IsSuperseded bool     `json:"is_superseded,omitempty"`
-	// Author is the email of the person whose agent saved a team memory.
-	Author       string           `json:"author,omitempty"`
+	// Author identifies the person or agent that saved the memory.
+	Author       string           `json:"author"`
+	Scope        string           `json:"scope"`
 	SupersededBy *string          `json:"superseded_by,omitempty"`
 	Graph        *ResultGraphInfo `json:"graph,omitempty"`
 }
@@ -263,12 +266,25 @@ type ContextItem struct {
 	MemoryID       string  `json:"memory_id"`
 	Content        string  `json:"content"`
 	MemoryType     string  `json:"memory_type"`
+	Author         string  `json:"author"`
+	Scope          string  `json:"scope"`
 	CreatedAt      string  `json:"created_at"`
 	EventDate      *string `json:"event_date,omitempty"`
 	DocumentDate   *string `json:"document_date,omitempty"`
 	Matched        bool    `json:"matched"`
 	IsSuperseded   bool    `json:"is_superseded,omitempty"`
 	SupersededBy   *string `json:"superseded_by,omitempty"`
+}
+
+// MemoryScope names the boundary from which a memory was recalled.
+func MemoryScope(teamID *uuid.UUID, projectID *string) string {
+	if teamID == nil {
+		return "personal"
+	}
+	if projectID == nil || *projectID == "" {
+		return "team:global"
+	}
+	return "team:" + *projectID
 }
 
 // --- Memory engine results ----------------------------------------------------

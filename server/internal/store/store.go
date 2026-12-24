@@ -451,24 +451,29 @@ func (s *Store) DeviceCodeStatus(ctx context.Context, deviceHash string) (*Devic
 
 // --- Memories -----------------------------------------------------------------
 
-const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility, created_at, file_id, asset_url,
-	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
-	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
-	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, '')`
+const memoryColumns = `m.id, m.agent_id, m.tenant_id, m.content, m.memory_type, m.visibility, m.created_at, m.file_id, m.asset_url,
+	COALESCE(m.document_date, m.created_at), m.event_date, m.session_id, COALESCE(m.is_atomic, false),
+	COALESCE(m.entity_tags, '{}'), COALESCE(m.relationship_types, '{}'), COALESCE(m.access_count, 0),
+	COALESCE(m.confidence, 1.0), COALESCE(m.last_accessed_at, m.created_at), m.metadata, COALESCE(m.source, ''),
+	COALESCE(m.author_type, ''), m.project_id, m.team_id, COALESCE(m.topics, '{}'), m.valid_from, m.valid_until, COALESCE(m.fact_status, ''),
+	COALESCE((SELECT u.email FROM agent_identities ai JOIN users u ON u.id=ai.user_id WHERE ai.id=m.agent_id AND ai.tenant_id=m.tenant_id LIMIT 1),m.agent_id),
+	CASE WHEN m.team_id IS NULL THEN 'personal' WHEN m.project_id IS NULL THEN 'team:global' ELSE 'team:'||m.project_id END`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
 	var memType, vis string
 	var meta []byte
+	var projectID *string
+	var teamID *uuid.UUID
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &projectID, &teamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.Author, &m.Scope)
 	if err != nil {
 		return m, err
 	}
 	m.MemoryType = domain.MemoryType(memType)
 	m.Visibility = domain.Visibility(vis)
+	m.ProjectID, m.TeamID = projectID, teamID
 	if len(meta) > 0 {
 		m.Metadata = json.RawMessage(meta)
 	}
@@ -552,34 +557,34 @@ func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) 
 
 func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
 	args := []any{agentID, tenantID}
-	owner := "(agent_id = $1 AND tenant_id = $2)"
+	owner := "(m.agent_id = $1 AND m.tenant_id = $2)"
 	if len(team) > 0 && team[0] != nil { // and what the agent's team shares (ADR 0045)
-		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
+		owner = "(" + owner + " OR (" + team[0].SharedSQL("m.", &args) + "))"
 	}
-	q := `SELECT ` + memoryColumns + ` FROM memories WHERE ` + owner
+	q := `SELECT ` + memoryColumns + ` FROM memories m WHERE ` + owner
 	if memType != "" {
 		args = append(args, memType)
-		q += fmt.Sprintf(" AND memory_type = $%d", len(args))
+		q += fmt.Sprintf(" AND m.memory_type = $%d", len(args))
 	}
 	if visibility != "" {
 		args = append(args, visibility)
-		q += fmt.Sprintf(" AND visibility = $%d", len(args))
+		q += fmt.Sprintf(" AND m.visibility = $%d", len(args))
 	}
 	if project != "" { // this project's and global memories (ADR 0044)
 		args = append(args, project)
-		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
+		q += fmt.Sprintf(" AND (m.project_id IS NULL OR m.project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
-	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
+	q += fmt.Sprintf(" ORDER BY m.created_at DESC LIMIT $%d", len(args))
 	return collectMemories(s.Pool.Query(ctx, q, args...))
 }
 
 // ListRules returns the rules the memory hooks saved for a repo (metadata
 // source "memro-hook", repo <repo>), newest first, up to limit.
 func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int) ([]domain.Memory, error) {
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
-		WHERE agent_id = $1 AND tenant_id = $2 AND metadata->>'source' = 'memro-hook' AND metadata->>'repo' = $3
-		ORDER BY created_at DESC LIMIT $4`, agentID, tenantID, repo, limit))
+	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories m
+		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND m.metadata->>'source' = 'memro-hook' AND m.metadata->>'repo' = $3
+		ORDER BY m.created_at DESC LIMIT $4`, agentID, tenantID, repo, limit))
 }
 
 // ListMemoriesAsOf returns what the agent knew at asOf: memories created by
@@ -596,29 +601,29 @@ func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID u
 	args := []any{agentID, tenantID, asOf}
 	if memType != "" {
 		args = append(args, memType)
-		q += fmt.Sprintf(" AND memory_type = $%d", len(args))
+		q += fmt.Sprintf(" AND m.memory_type = $%d", len(args))
 	}
 	if visibility != "" {
 		args = append(args, visibility)
-		q += fmt.Sprintf(" AND visibility = $%d", len(args))
+		q += fmt.Sprintf(" AND m.visibility = $%d", len(args))
 	}
 	if project != "" { // this project's and global memories (ADR 0044)
 		args = append(args, project)
-		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
+		q += fmt.Sprintf(" AND (m.project_id IS NULL OR m.project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
-	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
+	q += fmt.Sprintf(" ORDER BY m.created_at DESC LIMIT $%d", len(args))
 	return collectMemories(s.Pool.Query(ctx, q, args...))
 }
 
 func (s *Store) AllMemories(ctx context.Context, agentID string, tenantID uuid.UUID) ([]domain.Memory, error) {
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
-		WHERE agent_id = $1 AND tenant_id = $2 ORDER BY created_at DESC`, agentID, tenantID))
+	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories m
+		WHERE m.agent_id = $1 AND m.tenant_id = $2 ORDER BY m.created_at DESC`, agentID, tenantID))
 }
 
 func (s *Store) GetMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (*domain.Memory, error) {
-	m, err := scanMemory(s.Pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories
-		WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`, id, agentID, tenantID))
+	m, err := scanMemory(s.Pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories m
+		WHERE m.id = $1 AND m.agent_id = $2 AND m.tenant_id = $3`, id, agentID, tenantID))
 	return nilIfNoRows(&m, err)
 }
 
