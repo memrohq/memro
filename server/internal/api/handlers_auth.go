@@ -127,14 +127,16 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, "OTP expired")
 		return
 	}
-	// The attempt is counted before the code is compared, atomically, so
-	// parallel guesses share the same small budget.
-	allowed, err := s.store.ReserveOTPAttempt(ctx, user.ID, maxOTPAttempts)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Database error")
+	// The IP limiter constrains one requester, while ReserveOTPAttempt remains
+	// the hard cap for this specific code across all requester addresses.
+	if !s.verifyLimiter.Allow(s.clientIP(r)) {
+		httpError(w, http.StatusTooManyRequests, "Too many attempts. Request a new code.")
 		return
 	}
-	if !allowed {
+	if ok, err := s.store.ReserveOTPAttempt(ctx, user.ID, maxOTPAttempts); err != nil {
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	} else if !ok {
 		httpError(w, http.StatusTooManyRequests, "Too many attempts. Request a new code.")
 		return
 	}
