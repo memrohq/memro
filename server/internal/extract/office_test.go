@@ -109,6 +109,43 @@ func TestDocxZipBombIsBounded(t *testing.T) {
 	}
 }
 
+func TestPptxTotalDecompressedBytesAreBounded(t *testing.T) {
+	old := maxXMLDocumentBytes
+	maxXMLDocumentBytes = 150
+	defer func() { maxXMLDocumentBytes = old }()
+
+	a := `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`
+	slide := `<p:sld ` + a + `><a:p><a:r><a:t>` + strings.Repeat("x", 30) + `</a:t></a:r></a:p></p:sld>`
+	if len(slide) >= maxXMLDocumentBytes {
+		t.Fatalf("test slide part is %d bytes, must be below document cap", len(slide))
+	}
+	deck := zipOf(t, map[string]string{
+		"ppt/slides/slide1.xml": slide,
+		"ppt/slides/slide2.xml": slide,
+	})
+	if _, err := PptxText(deck); err == nil {
+		t.Fatal("presentation with parts exceeding the total decompressed budget was accepted")
+	}
+}
+
+func TestXlsxTotalDecompressedBytesAreBounded(t *testing.T) {
+	old := maxXMLDocumentBytes
+	maxXMLDocumentBytes = 150
+	defer func() { maxXMLDocumentBytes = old }()
+
+	sheet := `<worksheet><sheetData><row><c><v>` + strings.Repeat("7", 30) + `</v></c></row></sheetData></worksheet>`
+	if len(sheet) >= maxXMLDocumentBytes {
+		t.Fatalf("test sheet part is %d bytes, must be below document cap", len(sheet))
+	}
+	book := zipOf(t, map[string]string{
+		"xl/worksheets/sheet1.xml": sheet,
+		"xl/worksheets/sheet2.xml": sheet,
+	})
+	if _, err := XlsxText(book); err == nil {
+		t.Fatal("workbook with parts exceeding the total decompressed budget was accepted")
+	}
+}
+
 func TestDetectType(t *testing.T) {
 	cases := map[string][]byte{
 		"pdf":     []byte("%PDF-1.7 ..."),

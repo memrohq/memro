@@ -267,6 +267,15 @@ func TestDetectContradictionChangesAndTraps(t *testing.T) {
 	}
 }
 
+func TestChangeReplacesWithUnicodeSubject(t *testing.T) {
+	// Lowercasing U+023A expands from two UTF-8 bytes to three. Match offsets
+	// computed from cleaned text must never be used to slice the original bytes.
+	subject := strings.Repeat("Ⱥ", 20)
+	if !changeReplaces(subject+" moved to Rome", subject+" is in Paris") {
+		t.Fatal("Unicode subject location change was not recognized")
+	}
+}
+
 func TestNearDuplicate(t *testing.T) {
 	same := [][2]string{
 		{"The API server is written in Go.", "The API server is written in Go."},
