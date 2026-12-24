@@ -28,7 +28,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		History     []store.Presence          `json:"history"`
 		Events      []store.CoordinationEvent `json:"events"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -136,7 +136,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
 }
 
 func resourcesOverlap(a, b string) bool {

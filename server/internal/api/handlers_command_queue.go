@@ -76,7 +76,7 @@ func (s *Server) coordinationCommandCreate(w http.ResponseWriter, r *http.Reques
 		ActionDigest string          `json:"action_digest"`
 		ExpiresAt    json.RawMessage `json:"expires_at"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -175,7 +175,7 @@ func (s *Server) coordinationCommandCreate(w http.ResponseWriter, r *http.Reques
 			"run_id": req.RunID, "agent_id": req.AgentID, "session_id": req.SessionID, "generation": req.Generation, "status": queued.Status}, "")
 		s.changed(scope)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"command_id": req.CommandID, "status": queued.Status, "expires_at": queued.ExpiresAt})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"command_id": req.CommandID, "status": queued.Status, "expires_at": queued.ExpiresAt})
 }
 
 // GET /coordination/commands?machine_id=<id>. A dedicated machine API key is
@@ -222,7 +222,7 @@ func (s *Server) coordinationCommandPoll(w http.ResponseWriter, r *http.Request)
 	out := make([]map[string]any, 0, len(commands))
 	for _, command := range commands {
 		var payload remoteCommandPayload
-		if err := json.Unmarshal(command.Payload, &payload); err != nil {
+		if err := decodeRedactedJSON(command.Payload, &payload); err != nil {
 			continue
 		}
 		allowed, reason := s.remoteCommandStillAuthorized(r, a, scope, machineID, payload)
@@ -250,7 +250,7 @@ func (s *Server) coordinationCommandPoll(w http.ResponseWriter, r *http.Request)
 			s.changed(scope)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"commands": out})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"commands": out})
 }
 
 // POST /coordination/commands/receipt. The command's machine is resolved from
@@ -270,7 +270,7 @@ func (s *Server) coordinationCommandReceipt(w http.ResponseWriter, r *http.Reque
 		Status    string `json:"status"`
 		Reason    string `json:"reason"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -292,7 +292,7 @@ func (s *Server) coordinationCommandReceipt(w http.ResponseWriter, r *http.Reque
 		s.auditCommandTransition(r, a, *transition)
 		s.changed(coordinationScope(a))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"command_id": transition.CommandID, "status": transition.Status, "reason": transition.Reason})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"command_id": transition.CommandID, "status": transition.Status, "reason": transition.Reason})
 }
 
 func (s *Server) auditCommandTransition(r *http.Request, a Agent, transition store.CommandTransition) {
