@@ -636,7 +636,17 @@ func (s *Server) allowWrite(w http.ResponseWriter, r *http.Request, a Agent, n i
 		httpError(w, http.StatusForbidden, fmt.Sprintf("Unclaimed agents can store up to %d memories. Ask your person to claim this agent to lift the limit.", max)+s.unclaimedCapHint(a))
 		return false
 	}
-	if err := s.quota.AllowMemoryWrite(r.Context(), a.TenantID, a.ID, current, n); err != nil {
+	quotaCurrent := current
+	if limit, ok := s.memoryCapOverride(r, a); ok {
+		if limit > 0 && current+n > limit {
+			httpError(w, http.StatusForbidden, fmt.Sprintf("Memory cap reached (%d/agent). Remove an old memory or ask the account owner to raise the limit.", limit))
+			return false
+		}
+		// The override replaces only the count cap; the policy's other limits
+		// (for example a plan's storage) still apply.
+		quotaCurrent = 0
+	}
+	if err := s.quota.AllowMemoryWrite(r.Context(), a.TenantID, a.ID, quotaCurrent, n); err != nil {
 		if errors.Is(err, extension.ErrQuotaExceeded) {
 			httpError(w, http.StatusForbidden, err.Error())
 		} else {

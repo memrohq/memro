@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -150,6 +151,23 @@ func (s *Store) RevokeUserKeys(ctx context.Context, userID uuid.UUID) (int64, er
 	tag, err := s.Pool.Exec(ctx, `UPDATE api_keys SET revoked_at = NOW() WHERE revoked_at IS NULL
 		AND agent_id IN (SELECT id FROM agent_identities WHERE user_id = $1)`, userID)
 	return tag.RowsAffected(), err
+}
+
+// UserMemoryCap is the per-agent memory cap a platform admin set for this
+// person's agents, or nil for the server default (0 is unlimited).
+func (s *Store) UserMemoryCap(ctx context.Context, userID uuid.UUID) (*int, error) {
+	var limit *int
+	err := s.Pool.QueryRow(ctx, `SELECT memory_cap FROM users WHERE id = $1`, userID).Scan(&limit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return limit, err
+}
+
+// SetUserMemoryCap sets or, with nil, clears a person's memory cap.
+func (s *Store) SetUserMemoryCap(ctx context.Context, userID uuid.UUID, limit *int) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE users SET memory_cap = $2 WHERE id = $1`, userID, limit)
+	return err
 }
 
 // RevokeTenantKeys revokes every key in an organisation: server keys and its
