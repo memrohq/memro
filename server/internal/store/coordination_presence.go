@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/metrics"
 )
 
 // PresenceFresh is how long a machine's last sync counts; its coordinator
@@ -64,7 +65,11 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	metrics.CoordinationMachineSyncs.Inc()
+	return nil
 }
 
 // RecordAgentHistory keeps local-coordinator terminal cards after their live presence is removed.

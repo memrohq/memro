@@ -92,7 +92,7 @@ func (s *Server) changed(scopeKey string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.store.NotifyCoordination(ctx, scopeKey); err != nil {
+		if _, err := s.store.PublishCoordinationPush(ctx, scopeKey); err != nil {
 			slog.Warn("coordination notify", "err", err)
 		}
 	}()

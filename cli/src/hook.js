@@ -211,7 +211,7 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
 const LATE = Symbol("late");
 
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
-export async function run(raw, cfg, tool, budgetMs) {
+export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const adapter = ADAPTERS[tool];
   const input = adapter ? adapter.in(raw) : raw;
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
@@ -219,7 +219,7 @@ export async function run(raw, cfg, tool, budgetMs) {
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
   if (!input || !cfg) return reply;
   const session = sessionOf(input, tool);
-  return gitGuard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
+  return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
     active: () => call(cfg, "/coordination/active", undefined, session, 300),
     publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }

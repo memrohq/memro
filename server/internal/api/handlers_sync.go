@@ -27,7 +27,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		History     []store.Presence          `json:"history"`
 		Events      []store.CoordinationEvent `json:"events"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -68,6 +68,13 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
+	}
+	if agent.KeyID != nil {
+		if err := s.store.BindMachineRunner(ctx, scopeKey, req.MachineID, agent.ID, *agent.KeyID); err != nil {
+			slog.Error("bind machine runner", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
+			return
+		}
 	}
 	if len(req.History) > 0 {
 		if err := s.store.RecordAgentHistory(ctx, scopeKey, agent.ID, req.History); err != nil {
@@ -138,7 +145,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
 }
 
 func resourcesOverlap(a, b string) bool {
