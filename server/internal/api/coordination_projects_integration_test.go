@@ -41,13 +41,13 @@ func TestProjectRegistrationAndGrantsLeaveCoordinationInTeamScope(t *testing.T) 
 	})
 	e.must(200, status, body, "check owner claim through approved alias")
 	var check struct {
-		Available     bool   `json:"available"`
-		HolderSession string `json:"holder_session"`
+		Decision string         `json:"decision"`
+		Details  map[string]any `json:"details"`
 	}
 	if err := json.Unmarshal(body, &check); err != nil {
 		t.Fatal(err)
 	}
-	if check.Available || check.HolderSession != "codex:owner" {
+	if check.Decision != "block" || check.Details["session"] != "codex:owner" {
 		t.Fatalf("team-scope check = %+v, want unavailable held by owner", check)
 	}
 
