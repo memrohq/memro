@@ -86,6 +86,9 @@ func (s *Server) coordinationSpendCheck(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if !s.taskReadAllowed(w, a) {
+		return
+	}
 	var req store.SpendRequest
 	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid spend check")
@@ -115,6 +118,9 @@ func (s *Server) coordinationSpendCheck(w http.ResponseWriter, r *http.Request) 
 func (s *Server) coordinationSpendReport(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
 		return
 	}
 	var req store.SpendRequest
