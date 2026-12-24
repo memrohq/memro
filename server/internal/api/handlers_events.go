@@ -37,7 +37,7 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Events []store.CoordinationEvent `json:"events"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -81,7 +81,7 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 		}
 		s.changed(scopeKey)
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
+	writeRedactedJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
 }
 
 // GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
@@ -109,5 +109,5 @@ func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) 
 		httpError(w, http.StatusInternalServerError, "Failed to list events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"events": events})
 }

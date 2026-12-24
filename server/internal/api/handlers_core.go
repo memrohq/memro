@@ -36,6 +36,13 @@ func (s *Server) audit(r *http.Request, a Agent, action string, resourceID *stri
 // auditChange writes an audit row with who acted, through what, the content
 // before and after, and why (ADR 0032).
 func (s *Server) auditChange(r *http.Request, a Agent, action string, resourceID *string, before, after any, reason string) {
+	if resourceID != nil {
+		clean := redactAuditText(*resourceID)
+		resourceID = &clean
+	}
+	before = redactSecretValue(before)
+	after = redactSecretValue(after)
+	reason = redactAuditText(reason)
 	if err := s.store.Record(r.Context(), s.auditRecord(r, a, action, resourceID, before, after, reason)); err != nil {
 		slog.Error("audit log write failed", "action", action, "err", err)
 	}
