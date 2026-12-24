@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // End-to-end against a running server; skipped unless MEMRO_TEST_BASE_URL is set.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

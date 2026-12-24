@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // `memro doctor`: for each tool, which Memro config it uses (project or
 // global), where its key comes from, and whether the server accepts that key
 // and lists its tools. It reads config files and talks to the Memro MCP server

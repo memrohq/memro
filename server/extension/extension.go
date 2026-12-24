@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package extension defines interfaces a Memro distribution can plug in to
 // customise server behaviour without forking it: usage metering, quotas,
 // sign-in codes, and hosted task bundle export.

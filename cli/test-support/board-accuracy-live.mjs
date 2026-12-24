@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Local-only sampler. It compares structured Memro leases with Herdr's own
 // agent-state detector and stores state labels only (no pane output/content).
 import fs from "node:fs";

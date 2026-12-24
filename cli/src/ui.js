@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Terminal output for memro-cli: one visual language for the whole flow.
 //
 //   ┌  Memro connect  api.memro.co

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { useMemo, useState } from "react";
 import { Panel, Icon, PageHeader, Skeleton, Empty, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
 import { MemoryList } from "./Memories";

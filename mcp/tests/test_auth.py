@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Every hosted request must bring its own credential, and a connection only
 ever acts as the agent it authenticated as."""
 import os

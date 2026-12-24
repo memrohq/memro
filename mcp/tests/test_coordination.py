@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Server-side multi-agent coordination tests for MCP tools.
 
 Tests atomic leases, expiry, heartbeats, handoffs, and scope isolation between

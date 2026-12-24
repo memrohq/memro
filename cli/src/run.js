@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // `memro run <claude|codex> "<task>"` hands off to memrod, Memro's agent
 // runtime in Go (memrod/, ADR 0039): it starts the agent in a worktree and
 // routes its permission prompts to the Memro apps. This file only finds or

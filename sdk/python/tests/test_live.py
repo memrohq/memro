@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """
 End-to-end tests against a running Memro server. Skipped unless
 MEMRO_TEST_BASE_URL is set, e.g. MEMRO_TEST_BASE_URL=http://localhost:8081.

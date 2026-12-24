@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Failure analysis for a graded run: rebuild the exact prompt each wrong
 answer was given, check whether the answer-bearing exchanges were in it, and
 optionally re-answer the same prompt with another model.

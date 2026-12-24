@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Claude Code and Codex hook that claims every file before the agent edits it,
 // so coordination no longer depends on the model remembering to call
 // claim_task (memro ADR 0019). `memro connect` copies this file to

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";

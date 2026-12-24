@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { Panel, Icon, PageHeader } from "../components/ui";
 
 const Row = ({ label, children }) => (

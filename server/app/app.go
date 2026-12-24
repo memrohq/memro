@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package app builds and runs the Memro server. The community binary
 // (cmd/memro-api) calls Run with no options; other distributions, such as
 // Memro Cloud, pass options to plug in their own metering, quotas and routes.

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Reference analysis consumes the same tokens as the declaration parsers.
 // Keep repo paths POSIX even when the hook runs on Windows.
 import { posix as path } from "node:path";

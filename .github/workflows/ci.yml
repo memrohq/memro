@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  headers:
+    name: Source license headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/check_source_headers.sh
+
   server:
     name: Server (Go)
     runs-on: ubuntu-latest

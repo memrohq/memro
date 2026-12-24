@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // S1 (claude-a, legacy reader) + S2 (claude-b, reset) touch different files, so Git merges them cleanly.
 // A reset that only clears appearance.theme brings the legacy "dark" back.
 import { test } from "node:test";

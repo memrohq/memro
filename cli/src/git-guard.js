@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Advisory checks for Git state shared across worktrees. Existing permission
 // decisions still win. No Git operation here writes refs, files or the index.
 import fs from "node:fs";

@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """
 Supermemory-style enhancements for Memro MCP Server
 Implements: temporal reasoning, knowledge chains, atomic memory generation

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Command coordload load-tests Memro coordination: many agent sessions on one
 // key claiming files at once, plus how fast the change stream reports a claim.
 // It registers a throwaway agent identity and deletes it afterwards.
