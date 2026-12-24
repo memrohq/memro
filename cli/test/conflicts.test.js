@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
+import { allowWorktree, allowedWorktrees, changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
 
@@ -741,5 +741,39 @@ test("a worktree hears once when main changed files it changes too, and not for 
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
+test("worktree ownership follows file holds, not a background process's folder (#358)", () => {
+  const root = path.join(TEMP, "owned-by-editor");
+  fs.mkdirSync(root);
+  git(root, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(root, "index.html"), "<p>x</p>\n");
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "base");
+  const dir = path.join(TEMP, "owned-by-editor-wt");
+  git(root, "worktree", "add", "-q", "-b", "site", dir);
+  const checkout = `${dir.replace(/\\/g, "/")}@${os.hostname()}`;
+  const status = (session) => ({ resource: `agents/${session}`, session_id: session, reason: JSON.stringify({ branch: "site", checkout, repo_id: "r" }) });
+  const hold = (session) => ({ resource: "site/index.html", session_id: session, reason: `editing [${checkout}]` });
+  // Claude only started a preview server there: it reports that folder but holds nothing.
+  // Codex edited the files and holds them, so Codex may commit its own branch.
+  const claims = [status("claude:preview"), status("codex:editor"), hold("codex:editor")];
+  assert.equal(ownedWorktreeWrite({ command: "git add -A && git commit -m site", cwd: dir, sessionId: "codex:editor", claims }), null);
+  // The preview session, which edited nothing, is still kept out of Codex's work.
+  assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "claude:preview", claims })?.owner, "codex:editor");
+  // Nobody holds files: the reported folder still decides, as before.
+  assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "codex:editor", claims: [status("claude:preview")] })?.owner, "claude:preview");
+  // A person's approval opens the worktree to other sessions until it expires.
+  const prev = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = path.join(TEMP, "allow-hooks");
+  try {
+    const now = Date.now();
+    allowWorktree(dir, 10, now);
+    const allowed = allowedWorktrees(now + 60_000);
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "claude:preview", claims, allowed }), null);
+    assert.equal(allowedWorktrees(now + 11 * 60_000).size, 0, "approval expires");
+  } finally {
+    if (prev === undefined) delete process.env.MEMRO_HOOKS_DIR; else process.env.MEMRO_HOOKS_DIR = prev;
   }
 });

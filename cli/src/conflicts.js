@@ -293,14 +293,54 @@ export function endedSessions(claims) {
   return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
 }
 
-/** Return the live owner of any worktree a git write would mutate. */
-export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
+// Where a file hold was taken: the last "[<checkout>]" tag of its reason, as
+// hook.js whereOf reads it (kept here to avoid an import cycle).
+const heldIn = (reason = "") => [...(String(reason).match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)]
+  .map((m) => m[1]).find((t) => !/^(herdr|t3|orca) /.test(t) && !/^memro-(branch|files|machine):/.test(t)) || "";
+
+const allowFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "allow-worktree.json");
+
+/** Worktrees a person approved for other sessions' git writes, until each approval expires. */
+export function allowedWorktrees(now = Date.now()) {
+  try {
+    return new Set(Object.entries(JSON.parse(fs.readFileSync(allowFile(), "utf8"))).filter(([, until]) => until > now).map(([checkout]) => checkout));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Let other sessions' git writes into the worktree at dir for `minutes` (memro allow). */
+export function allowWorktree(dir, minutes = 10, now = Date.now()) {
+  const root = gitTop(dir);
+  if (!root) throw new Error(`${dir} is not inside a git worktree`);
+  const checkout = normalizedCheckout(checkoutTag(root));
+  let all = {};
+  try { all = JSON.parse(fs.readFileSync(allowFile(), "utf8")); } catch { /* first approval */ }
+  for (const [k, until] of Object.entries(all)) if (until <= now) delete all[k];
+  all[checkout] = now + minutes * 60_000;
+  fs.mkdirSync(path.dirname(allowFile()), { recursive: true });
+  fs.writeFileSync(allowFile(), JSON.stringify(all));
+  return { root, until: new Date(all[checkout]) };
+}
+
+/** Return the live owner of any worktree a git write would mutate. A session
+ * whose only trace in a worktree is its reported folder (a dev server or
+ * watcher it started there) doesn't keep out the session that holds the files
+ * it edited there (#358). */
+export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false, allowed = new Set() }) {
   if (approved) return null;
   const ended = endedSessions(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
     const here = normalizedCheckout(checkoutTag(root));
+    if (allowed.has(here)) continue;
+    const editors = new Set(claims.filter((c) => !String(c.resource || "").startsWith("agents/") && c.session_id && !ended.has(c.session_id)
+      && heldIn(c.reason) && normalizedCheckout(heldIn(c.reason)) === here).map((c) => c.session_id));
+    // The writer holds files here and nobody else does: it is the one editing
+    // this worktree, whoever else reports the folder. Holds never add an owner;
+    // shared checkouts keep their finer per-file checks.
+    if (editors.has(sessionId) && editors.size === 1) continue;
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
@@ -1161,13 +1201,15 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
   if (!cfg || !session) return null;
   if (command && gitWriteTargets(command, input.cwd).length && process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE !== "1") {
     const claims = await activeClaims(cfg, session);
-    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims });
+    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims, allowed: allowedWorktrees() });
     if (owner) {
       const permissionDecision = tool === "claude-code" ? "ask" : "deny";
+      const root = gitTop(input.cwd) || input.cwd;
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision,
         permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
           + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
-          + " needs the user's approval before another session can change this worktree." } };
+          + " needs the user's approval before another session can change this worktree."
+          + (permissionDecision === "deny" ? " Ask the user; to approve, they run: npx memro-cli allow \"" + root + "\" (allows it for 10 minutes), then retry." : "") } };
     }
   }
   return null;
