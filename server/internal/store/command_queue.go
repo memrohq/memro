@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -55,12 +56,21 @@ func (s *Store) CommandRun(ctx context.Context, scope, machine, session string) 
 }
 
 func (s *Store) MachineSyncAgent(ctx context.Context, scope, machine string) (agentID, runnerKeyID string, found bool, err error) {
-	err = s.Pool.QueryRow(ctx, `SELECT agent_id, COALESCE(runner_key_id::text,'') FROM coordination_machine_syncs WHERE scope_key=$1 AND machine_id=$2 AND updated_at>NOW()-$3::interval`,
+	err = s.Pool.QueryRow(ctx, `SELECT agent_id, runner_key_id::text FROM coordination_machine_command_keys WHERE scope_key=$1 AND machine_id=$2 AND updated_at>NOW()-$3::interval`,
 		scope, normalizeCommandMachine(machine), PresenceFresh).Scan(&agentID, &runnerKeyID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", false, nil
 	}
 	return agentID, runnerKeyID, err == nil, err
+}
+
+// BindMachineRunner keeps command credentials separate from the machine's
+// presence rows, which remain shared with the local coordinator protocol.
+func (s *Store) BindMachineRunner(ctx context.Context, scope, machine, agentID string, runnerKeyID uuid.UUID) error {
+	_, err := s.Pool.Exec(ctx, `INSERT INTO coordination_machine_command_keys(scope_key,machine_id,agent_id,runner_key_id,updated_at)
+		VALUES ($1,$2,$3,$4,NOW()) ON CONFLICT (scope_key,machine_id) DO UPDATE
+		SET agent_id=EXCLUDED.agent_id,runner_key_id=EXCLUDED.runner_key_id,updated_at=NOW()`, scope, normalizeCommandMachine(machine), agentID, runnerKeyID)
+	return err
 }
 
 // EnqueueCommand is idempotent for a sender and command ID. The payload hash
@@ -169,8 +179,8 @@ func (s *Store) RecordCommandReceipt(ctx context.Context, scope, agentID, runner
 	var expiresAt time.Time
 	err = tx.QueryRow(ctx, `SELECT c.machine_id,c.payload->>'action',c.status,c.reason,c.expires_at FROM coordination_commands c
 		WHERE c.scope_key=$1 AND c.command_id=$2
-		AND EXISTS (SELECT 1 FROM coordination_machine_syncs m WHERE m.scope_key=c.scope_key AND m.machine_id=c.machine_id AND m.agent_id=$3 AND m.runner_key_id=$4::uuid)
-		FOR UPDATE OF c`, scope, commandID, agentID, runnerKeyID).
+		AND EXISTS (SELECT 1 FROM coordination_machine_command_keys m WHERE m.scope_key=c.scope_key AND m.machine_id=c.machine_id AND m.agent_id=$3 AND m.runner_key_id=$4::uuid AND m.updated_at>NOW()-$5::interval)
+		FOR UPDATE OF c`, scope, commandID, agentID, runnerKeyID, PresenceFresh).
 		Scan(&event.MachineID, &event.Action, &event.Status, &event.Reason, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrCommandNotFound
