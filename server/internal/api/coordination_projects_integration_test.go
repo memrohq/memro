@@ -61,7 +61,7 @@ func TestProjectRegistrationAndGrantsLeaveCoordinationInTeamScope(t *testing.T) 
 	if err := json.Unmarshal(body, &active); err != nil {
 		t.Fatal(err)
 	}
-	if len(active.Leases) != 1 || active.Leases[0].Resource != "cli/a.js" {
+	if len(active.Leases) != 1 || active.Leases[0].Resource != "memro/cli/a.js" {
 		t.Fatalf("registered project split an existing team claim: %+v", active.Leases)
 	}
 
