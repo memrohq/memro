@@ -435,10 +435,14 @@ func (m *Manager) JiraWebhook(ctx context.Context, hdr http.Header, body []byte)
 		return http.StatusOK
 	}
 	account := jiraCloudID(ev.Issue.Self)
+	siteHost := ""
 	if account == "" {
+		siteHost = jiraSiteHost(ev.Issue.Self)
+	}
+	if account == "" && siteHost == "" {
 		return http.StatusOK
 	}
-	ch := webhookChange{account: account, source: ev.Issue.Fields.Project.Key, kind: jobItem, key: ev.Issue.Key, delay: 5 * time.Second}
+	ch := webhookChange{account: account, siteHost: siteHost, source: ev.Issue.Fields.Project.Key, kind: jobItem, key: ev.Issue.Key, delay: 5 * time.Second}
 	if ev.WebhookEvent == "jira:issue_deleted" {
 		ch.kind = jobDelete
 		ch.delay = 0
@@ -456,4 +460,15 @@ func jiraCloudID(self string) string {
 	}
 	id, _, _ := strings.Cut(rest, "/")
 	return id
+}
+
+// jiraSiteHost returns the host from a site-hosted Jira issue API URL.
+// Requiring HTTPS and rejecting user info avoids treating malformed or
+// deceptive URLs as a connection site match.
+func jiraSiteHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 }
