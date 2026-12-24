@@ -86,9 +86,20 @@ func (s *Store) SuggestedCoordinationHandoffReceiver(ctx context.Context, projec
 			counts[best.OwnerUserID]++
 		}
 	}
+	candidates := make([]uuid.UUID, 0, len(counts))
+	for id := range counts {
+		candidates = append(candidates, id)
+	}
+	away, err := s.CoordinationAwayUsers(ctx, project.TenantID, candidates)
+	if err != nil {
+		return nil, err
+	}
 	var winner *uuid.UUID
 	bestCount := 0
 	for id, n := range counts {
+		if away[id] {
+			continue
+		}
 		if n > bestCount || (n == bestCount && winner != nil && id.String() < winner.String()) {
 			x := id
 			winner = &x

@@ -725,6 +725,27 @@ work. The response records the task and hold counts.
 for the authenticated receiver. The notice keeps the handoff summary after a
 reconnect. Running tasks stay with their current worker.
 
+### 🔒 Project member availability
+
+Each project member sets their own timezone, weekly local working hours and
+away status with `PUT /coordination/projects/{repo_id}/availability`:
+
+```json
+{
+  "timezone": "America/Los_Angeles",
+  "working_hours": {"monday":[{"start":"09:00","end":"17:00"}]},
+  "away": true,
+  "away_until": "2026-12-30T17:00:00Z",
+  "away_message": "Back next week"
+}
+```
+
+Use `away:false` to clear away status. `GET` on the same route lets project
+members see saved schedules and away status. Path-owner lookups include the
+owner's availability when it has been set. Default handoff suggestions skip
+members who are currently away; they do not skip people outside their working
+hours.
+
 ### 🔒 `POST /coordination/tasks`
 
 Create a task ([ADR 0048](decisions/0048-memro-dispatches-agent-tasks.md)). `after` holds task IDs or `pr:<repo>#<n>` references. Tasks with unfinished dependencies start `queued`; failed/cancelled dependencies block them.

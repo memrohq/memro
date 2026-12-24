@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -14,15 +15,54 @@ import (
 )
 
 type CoordinationPathOwner struct {
-	PathPrefix  string    `json:"path_prefix"`
-	OwnerUserID uuid.UUID `json:"owner_user_id"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	PathPrefix   string                          `json:"path_prefix"`
+	OwnerUserID  uuid.UUID                       `json:"owner_user_id"`
+	UpdatedAt    time.Time                       `json:"updated_at"`
+	Availability *CoordinationPersonAvailability `json:"availability,omitempty"`
+}
+
+func scanCoordinationPathOwner(row pgx.Row) (*CoordinationPathOwner, error) {
+	var owner CoordinationPathOwner
+	var timezone *string
+	var raw []byte
+	var away *bool
+	var awayUntil *time.Time
+	var awayMessage *string
+	var availabilityUpdatedAt *time.Time
+	err := row.Scan(&owner.PathPrefix, &owner.OwnerUserID, &owner.UpdatedAt, &timezone, &raw, &away, &awayUntil, &awayMessage, &availabilityUpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if timezone != nil {
+		availability := &CoordinationPersonAvailability{UserID: owner.OwnerUserID, Timezone: *timezone, AwayUntil: awayUntil}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &availability.WorkingHours); err != nil {
+				return nil, err
+			}
+		}
+		if availability.WorkingHours == nil {
+			availability.WorkingHours = WorkingHours{}
+		}
+		if away != nil {
+			availability.Away = *away
+		}
+		if awayMessage != nil {
+			availability.AwayMessage = *awayMessage
+		}
+		if availabilityUpdatedAt != nil {
+			availability.UpdatedAt = *availabilityUpdatedAt
+		}
+		owner.Availability = availability
+	}
+	return &owner, nil
 }
 
 func (s *Store) CoordinationPathOwners(ctx context.Context, tenantID uuid.UUID, repoID string) ([]CoordinationPathOwner, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT o.path_prefix, o.owner_user_id, o.updated_at
+	rows, err := s.Pool.Query(ctx, `SELECT o.path_prefix, o.owner_user_id, o.updated_at,
+		a.timezone,a.working_hours,a.away,a.away_until,a.away_message,a.updated_at
 		FROM coordination_path_owners o
 		JOIN coordination_projects p ON p.tenant_id=o.tenant_id AND p.repo_id=o.repo_id
+		LEFT JOIN coordination_person_availability a ON a.tenant_id=o.tenant_id AND a.user_id=o.owner_user_id
 		WHERE o.tenant_id=$1 AND o.repo_id=$2
 		AND (o.owner_user_id=p.owner_user_id OR (p.sharing_enabled AND EXISTS (
 			SELECT 1 FROM coordination_project_members m WHERE m.tenant_id=o.tenant_id AND m.repo_id=o.repo_id AND m.user_id=o.owner_user_id)))
@@ -33,33 +73,34 @@ func (s *Store) CoordinationPathOwners(ctx context.Context, tenantID uuid.UUID, 
 	defer rows.Close()
 	owners := []CoordinationPathOwner{}
 	for rows.Next() {
-		var owner CoordinationPathOwner
-		if err := rows.Scan(&owner.PathPrefix, &owner.OwnerUserID, &owner.UpdatedAt); err != nil {
+		owner, err := scanCoordinationPathOwner(rows)
+		if err != nil {
 			return nil, err
 		}
-		owners = append(owners, owner)
+		owners = append(owners, *owner)
 	}
 	return owners, rows.Err()
 }
 
 func (s *Store) CoordinationPathOwner(ctx context.Context, tenantID uuid.UUID, repoID, resource string) (*CoordinationPathOwner, error) {
-	var owner CoordinationPathOwner
-	err := s.Pool.QueryRow(ctx, `SELECT o.path_prefix, o.owner_user_id, o.updated_at
+	owner, err := scanCoordinationPathOwner(s.Pool.QueryRow(ctx, `SELECT o.path_prefix, o.owner_user_id, o.updated_at,
+		a.timezone,a.working_hours,a.away,a.away_until,a.away_message,a.updated_at
 		FROM coordination_path_owners o
 		JOIN coordination_projects p ON p.tenant_id=o.tenant_id AND p.repo_id=o.repo_id
+		LEFT JOIN coordination_person_availability a ON a.tenant_id=o.tenant_id AND a.user_id=o.owner_user_id
 		WHERE o.tenant_id=$1 AND o.repo_id=$2
 		AND (o.owner_user_id=p.owner_user_id OR (p.sharing_enabled AND EXISTS (
 			SELECT 1 FROM coordination_project_members m WHERE m.tenant_id=o.tenant_id AND m.repo_id=o.repo_id AND m.user_id=o.owner_user_id)))
 		AND ($3=o.path_prefix OR left($3,length(o.path_prefix)+1)=o.path_prefix||'/')
 		ORDER BY length(o.path_prefix) DESC, o.path_prefix
-		LIMIT 1`, tenantID, NormalizeRepoID(repoID), strings.Trim(resource, "/")).Scan(&owner.PathPrefix, &owner.OwnerUserID, &owner.UpdatedAt)
+		LIMIT 1`, tenantID, NormalizeRepoID(repoID), strings.Trim(resource, "/")))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &owner, nil
+	return owner, nil
 }
 
 func (s *Store) PutCoordinationPathOwner(ctx context.Context, tenantID uuid.UUID, repoID, pathPrefix string, ownerID, updatedBy uuid.UUID) error {

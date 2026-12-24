@@ -79,7 +79,7 @@ func (s *Server) coordinationPersonHandoff(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if suggested == nil {
-			httpError(w, http.StatusBadRequest, "to_user_id is required because no path owner can be suggested")
+			httpError(w, http.StatusBadRequest, "to_user_id is required because no available path owner can be suggested")
 			return
 		}
 		to = *suggested
