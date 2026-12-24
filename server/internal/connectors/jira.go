@@ -223,9 +223,27 @@ func (p *jiraProvider) handle(ctx context.Context, c *conn, j *job) error {
 		return p.syncProject(ctx, c, j.Key)
 	case jobItem:
 		return p.syncIssue(ctx, c, j.Key)
+	case jobDelete:
+		return p.deleteIssueIfMissing(ctx, c, j.Key)
 	default:
 		return &permanentError{msg: "unknown jira job " + j.Kind}
 	}
+}
+
+// deleteIssueIfMissing verifies a Jira deletion with this connection's own
+// credentials before removing the stored issue. A shared webhook secret alone
+// cannot establish which tenant's Jira site sent the event.
+func (p *jiraProvider) deleteIssueIfMissing(ctx context.Context, c *conn, issueKey string) error {
+	var issue jiraIssue
+	path := fmt.Sprintf("/rest/api/3/issue/%s?fields=id", url.PathEscape(issueKey))
+	err := p.apiGet(ctx, c, path, &issue)
+	if err == nil {
+		return nil
+	}
+	if !inaccessible(err) {
+		return err
+	}
+	return p.m.removeItem(ctx, c, "issue:"+issueKey)
 }
 
 func (p *jiraProvider) refreshSources(ctx context.Context, c *conn) error {
@@ -416,12 +434,14 @@ func (m *Manager) JiraWebhook(ctx context.Context, hdr http.Header, body []byte)
 	if ev.Issue.Key == "" || ev.Issue.Fields.Project.Key == "" {
 		return http.StatusOK
 	}
-	ch := webhookChange{account: jiraCloudID(ev.Issue.Self), source: ev.Issue.Fields.Project.Key, kind: jobItem, key: ev.Issue.Key, delay: 5 * time.Second}
+	account := jiraCloudID(ev.Issue.Self)
+	if account == "" {
+		return http.StatusOK
+	}
+	ch := webhookChange{account: account, source: ev.Issue.Fields.Project.Key, kind: jobItem, key: ev.Issue.Key, delay: 5 * time.Second}
 	if ev.WebhookEvent == "jira:issue_deleted" {
-		ch.deleteKey = "issue:" + ev.Issue.Key
-		if ev.Timestamp > 0 {
-			ch.deletedAt = time.UnixMilli(ev.Timestamp)
-		}
+		ch.kind = jobDelete
+		ch.delay = 0
 	}
 	return m.receiveChange(ctx, ProviderJira, hdr.Get("X-Atlassian-Webhook-Identifier"), ch)
 }
