@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/auth"
 	"github.com/memrohq/memro/server/internal/domain"
 )
 
@@ -200,5 +201,66 @@ func TestRemoteCommandQueueLifecycleAndMachineSignature(t *testing.T) {
 	var expiredState string
 	if err := e.st.Pool.QueryRow(context.Background(), `SELECT status FROM coordination_commands WHERE command_id=$1`, expiredID).Scan(&expiredState); err != nil || expiredState != "expired" {
 		t.Fatalf("expired command state=%q, err=%v", expiredState, err)
+	}
+}
+
+func TestFreshMachineRunnerBindingCannotBeReplaced(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("runner-binding"))
+	firstKey, secondKey := e.createKey(session), e.createKey(session)
+	firstAgent, firstID, _, _, err := e.st.AgentForAPIKey(context.Background(), auth.HashToken(firstKey))
+	if err != nil || firstAgent == nil {
+		t.Fatalf("first runner key: agent=%v err=%v", firstAgent, err)
+	}
+	secondAgent, secondID, _, _, err := e.st.AgentForAPIKey(context.Background(), auth.HashToken(secondKey))
+	if err != nil || secondAgent == nil {
+		t.Fatalf("second runner key: agent=%v err=%v", secondAgent, err)
+	}
+	const scope, machine = "team:test-binding", "machine-a"
+	if err := e.st.BindMachineRunner(context.Background(), scope, machine, firstAgent.ID, firstID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.BindMachineRunner(context.Background(), scope, machine, secondAgent.ID, secondID); err == nil {
+		t.Fatal("fresh runner binding was replaced by another API key")
+	}
+	agentID, keyID, found, err := e.st.MachineSyncAgent(context.Background(), scope, machine)
+	if err != nil || !found || agentID != firstAgent.ID || keyID != firstID.String() {
+		t.Fatalf("binding after rejected replacement = (%q, %q, %v, %v)", agentID, keyID, found, err)
+	}
+	if err := e.st.BindMachineRunner(context.Background(), scope, machine, firstAgent.ID, firstID); err != nil {
+		t.Fatalf("same runner could not refresh its binding: %v", err)
+	}
+	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_machine_command_keys SET updated_at=NOW()-interval '2 hours' WHERE scope_key=$1 AND machine_id=$2`, scope, machine); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.BindMachineRunner(context.Background(), scope, machine, secondAgent.ID, secondID); err != nil {
+		t.Fatalf("stale runner binding could not be replaced: %v", err)
+	}
+}
+
+func TestRunnerBindingConflictDoesNotBlockPresenceSync(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("sync-runner-binding"))
+	firstKey, secondKey := e.createKey(session), e.createKey(session)
+	const machine = "machine-reconnect"
+	sync := func(key, runSession string) {
+		t.Helper()
+		status := map[string]any{"state": "working", "agent_id": "sync-runner", "repo": "memro", "branch": runSession}
+		code, body := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{
+			"machine_id": machine,
+			"leases":     []map[string]any{{"resource": "agents/" + runSession, "session": runSession, "repo_id": "memro", "status": status}},
+		}), commandBearer(key))
+		e.must(200, code, body, "sync presence with runner key")
+	}
+	sync(firstKey, "first-session")
+	sync(secondKey, "second-session")
+	var present bool
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT 1 FROM coordination_presence WHERE machine_id=$1 AND session=$2 AND resource=$3
+	)`, machine, "second-session", "agents/second-session").Scan(&present); err != nil {
+		t.Fatal(err)
+	}
+	if !present {
+		t.Fatal("runner binding conflict prevented the new presence row from syncing")
 	}
 }

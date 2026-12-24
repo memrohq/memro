@@ -90,6 +90,61 @@ func TestMemoryArchiveRestorePurgeHistory(t *testing.T) {
 	}
 }
 
+func TestFormerTeamMemberCannotRestoreIntoTeamScope(t *testing.T) {
+	e := setup(t)
+	team, _ := e.newTeam()
+	member := e.person("member", team)
+	code, body := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": "Team-only deployment rule", "memory_type": "semantic"}), bearer(member.key))
+	e.must(200, code, body, "create team memory")
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(nil, "", "DELETE", "/memory/"+created.ID, nil, bearer(member.key))
+	e.must(204, code, body, "archive team memory")
+	if _, err := e.st.SetMemberRole(t.Context(), team, member.user, ""); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(nil, "", "POST", "/memory/restore/"+created.ID, nil, bearer(member.key))
+	e.must(200, code, body, "restore as former member")
+	var restored struct {
+		TeamID *string `json:"team_id"`
+	}
+	if err := json.Unmarshal(body, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.TeamID != nil {
+		t.Fatalf("former member restored team scope %q", *restored.TeamID)
+	}
+}
+
+func TestMemoryOwnerCannotUndoTeamModerationByRestore(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	member := e.person("member", team)
+	code, body := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": "Moderated team rule", "memory_type": "semantic"}), bearer(member.key))
+	e.must(200, code, body, "create team memory")
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(nil, "", "DELETE", "/memory/"+created.ID+"?reason=outdated", nil, bearer(owner.key))
+	e.must(204, code, body, "owner archives member memory")
+	code, body = e.do(nil, "", "POST", "/memory/restore/"+created.ID, nil, bearer(member.key))
+	e.must(404, code, body, "owner's moderation remains in effect")
+	var archived bool
+	if err := e.st.Pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM memory_archive WHERE id=$1)`, created.ID).Scan(&archived); err != nil {
+		t.Fatal(err)
+	}
+	if !archived {
+		t.Fatal("rejected restore removed the moderated archive")
+	}
+}
+
 // "What did the agent know at time T?": live memories created by T plus those
 // archived after T.
 func TestListMemoriesAsOf(t *testing.T) {
