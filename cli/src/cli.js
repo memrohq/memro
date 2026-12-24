@@ -14,7 +14,7 @@ import { localFile, readLocal } from "./local.js";
 import { installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
-import { rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
 import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
@@ -54,6 +54,9 @@ Usage
   npx memro-cli release <file>
                              Free a file an agent left held (a closed or crashed
                              window), by its name in \`agents\`, e.g. memro/README.md
+  npx memro-cli allow [folder] [--minutes N]
+                             Approve git writes by other agents into a worktree a
+                             live agent owns, for 10 minutes (when Memro blocked one)
   npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]
                              Hold a shared resource your agents and teammates use,
                              such as port/3000@laptop, migration/0054 or
@@ -195,7 +198,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1492,6 +1495,14 @@ export async function main(argv) {
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
+    case "allow": {
+      const minutes = opts.args.includes("--minutes") ? Number(opts.args[opts.args.indexOf("--minutes") + 1]) : 10;
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 120) throw new Error("--minutes must be between 1 and 120");
+      const dir = opts.args.find((a, i) => !a.startsWith("--") && opts.args[i - 1] !== "--minutes") || process.cwd();
+      const { root, until } = coordinationAllowWorktree(dir, minutes);
+      console.log(`Other sessions may change ${root} until ${until.toLocaleTimeString()}.`);
+      return;
+    }
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);
