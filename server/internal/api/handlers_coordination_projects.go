@@ -119,41 +119,6 @@ func (s *Server) coordinationProjectMember(w http.ResponseWriter, r *http.Reques
 		taskInternalError(w, "Failed to update coordination project member", err)
 		return
 	}
-	if !allow {
-		s.changed(store.CoordinationProjectScope(project.TenantID, project.RepoID))
-	}
 	s.audit(r, a, "coordination.project.member", &project.CanonicalRepo)
 	writeRedactedJSON(w, http.StatusOK, map[string]any{"repo_id": project.RepoID, "user_id": userID, "allowed": allow})
-}
-
-func (s *Server) coordinationProjectScope(w http.ResponseWriter, r *http.Request, a Agent, repoID string) (string, bool) {
-	scope := coordinationScope(a)
-	if strings.TrimSpace(repoID) == "" || a.Team == nil || a.UserID == nil {
-		return scope, true
-	}
-	project, found, err := s.store.CoordinationProject(r.Context(), a.Team.ID, repoID)
-	if err != nil {
-		taskInternalError(w, "Failed to resolve coordination project", err)
-		return "", false
-	}
-	if !found {
-		return scope, true
-	}
-	allowed := a.teamCan(permPolicyManage)
-	if !allowed {
-		allowed, err = s.store.CoordinationProjectMember(r.Context(), project, *a.UserID)
-		if err != nil {
-			taskInternalError(w, "Failed to check coordination project access", err)
-			return "", false
-		}
-	}
-	if !allowed {
-		httpError(w, http.StatusForbidden, "You do not have access to this coordination project")
-		return "", false
-	}
-	if !a.teamCan(permCoordView) {
-		httpError(w, http.StatusForbidden, "Your team role cannot view coordination")
-		return "", false
-	}
-	return store.CoordinationProjectScope(project.TenantID, project.RepoID), true
 }

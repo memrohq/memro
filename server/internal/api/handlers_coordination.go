@@ -89,10 +89,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {
@@ -176,10 +173,7 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {
@@ -226,10 +220,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {
@@ -284,10 +275,7 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {
@@ -337,10 +325,7 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {
@@ -368,10 +353,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 		prefix = r.URL.Query().Get("prefix")
 	}
 
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	leases, intents, err := s.store.ActiveCoordination(r.Context(), scopeKey, prefix)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to get active coordination: "+err.Error())
@@ -457,10 +439,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 // GET /coordination/board includes terminal agent cards retained for seven days.
 func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
-	scope, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
-	if !ok {
-		return
-	}
+	scope := coordinationScope(agent)
 	leases, err := s.store.RecentAgentLeases(r.Context(), scope)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to get agent board: "+err.Error())
@@ -510,10 +489,7 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
-	if !ok {
-		return
-	}
+	scopeKey := coordinationScope(agent)
 	var normalizeErr error
 	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
 	if normalizeErr != nil {

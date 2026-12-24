@@ -21,10 +21,6 @@ type CoordinationProject struct {
 	OwnerUserID   uuid.UUID `json:"owner_user_id"`
 }
 
-func CoordinationProjectScope(teamID uuid.UUID, repoID string) string {
-	return "project:" + teamID.String() + ":" + NormalizeRepoID(repoID)
-}
-
 func (s *Store) PutCoordinationProject(ctx context.Context, project CoordinationProject) error {
 	project.RepoID = NormalizeRepoID(project.RepoID)
 	_, err := s.Pool.Exec(ctx, `INSERT INTO coordination_projects
@@ -46,19 +42,6 @@ func (s *Store) CoordinationProject(ctx context.Context, teamID uuid.UUID, repoI
 		return CoordinationProject{}, false, nil
 	}
 	return project, err == nil, err
-}
-
-func (s *Store) CoordinationProjectMember(ctx context.Context, project CoordinationProject, userID uuid.UUID) (bool, error) {
-	if project.OwnerUserID == userID {
-		return true, nil
-	}
-	if !project.Sharing {
-		return false, nil
-	}
-	var allowed bool
-	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_project_members
-		WHERE tenant_id=$1 AND repo_id=$2 AND user_id=$3)`, project.TenantID, project.RepoID, userID).Scan(&allowed)
-	return allowed, err
 }
 
 func (s *Store) SetCoordinationProjectMember(ctx context.Context, project CoordinationProject, userID, grantedBy uuid.UUID, allowed bool) error {

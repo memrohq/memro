@@ -5,13 +5,12 @@ package api_test
 
 import (
 	"encoding/json"
-	"net/url"
 	"testing"
 
 	"github.com/memrohq/memro/server/internal/store"
 )
 
-func TestCoordinationProjectSharingScopesClaimsAndChecksMembership(t *testing.T) {
+func TestProjectRegistrationAndGrantsLeaveCoordinationInTeamScope(t *testing.T) {
 	e := setup(t)
 	teamID, owner := e.newTeam()
 	member := e.person("member", teamID)
@@ -19,15 +18,15 @@ func TestCoordinationProjectSharingScopesClaimsAndChecksMembership(t *testing.T)
 	repoID := store.NormalizeRepoID("https://github.com/memrohq/memro.git")
 	projectURL := "/coordination/projects/" + repoID
 
-	status, body := taskCall(e, owner.key, "codex:owner", "PUT", projectURL, map[string]any{
+	status, body := taskCall(e, owner.key, "codex:owner", "POST", "/coordination/claim", map[string]any{
+		"resource": "memro/cli/a.js", "repo_id": repoID, "repo_name": "memro",
+	})
+	e.must(200, status, body, "claim project path before registration")
+
+	status, body = taskCall(e, owner.key, "codex:owner", "PUT", projectURL, map[string]any{
 		"canonical_repo": "https://github.com/memrohq/memro.git",
 	})
 	e.must(200, status, body, "register private project")
-
-	status, body = taskCall(e, member.key, "codex:member", "POST", "/coordination/claim", map[string]any{
-		"resource": "memro/cli/a.js", "repo_id": repoID, "repo_name": "memro",
-	})
-	e.must(403, status, body, "private project rejects team member")
 
 	status, body = taskCall(e, owner.key, "codex:owner", "PUT", projectURL, map[string]any{
 		"canonical_repo": "https://github.com/memrohq/memro.git", "sharing_enabled": true,
@@ -36,11 +35,6 @@ func TestCoordinationProjectSharingScopesClaimsAndChecksMembership(t *testing.T)
 	e.must(200, status, body, "enable project sharing")
 	status, body = taskCall(e, owner.key, "codex:owner", "PUT", projectURL+"/members/"+member.user.String(), nil)
 	e.must(200, status, body, "grant project member")
-
-	status, body = taskCall(e, owner.key, "codex:owner", "POST", "/coordination/claim", map[string]any{
-		"resource": "memro/cli/a.js", "repo_id": repoID, "repo_name": "memro",
-	})
-	e.must(200, status, body, "claim project path as owner")
 
 	status, body = taskCall(e, member.key, "codex:member", "POST", "/coordination/check", map[string]any{
 		"resource": "memro/cli/a.js", "repo_id": "https://github.com/acme/memro-mirror.git", "repo_name": "memro",
@@ -54,20 +48,32 @@ func TestCoordinationProjectSharingScopesClaimsAndChecksMembership(t *testing.T)
 		t.Fatal(err)
 	}
 	if check.Available || check.HolderSession != "codex:owner" {
-		t.Fatalf("project check = %+v, want unavailable held by owner", check)
+		t.Fatalf("team-scope check = %+v, want unavailable held by owner", check)
 	}
 
-	status, body = taskCall(e, outsider.key, "codex:outsider", "GET", "/coordination/active?repo_id="+url.QueryEscape(repoID), nil)
-	e.must(403, status, body, "outsider cannot read project claims")
 	status, body = taskCall(e, outsider.key, "codex:outsider", "GET", "/coordination/active", nil)
-	e.must(200, status, body, "outsider can still read ordinary team coordination")
+	e.must(200, status, body, "outsider reads unchanged team coordination")
 	var active struct {
-		Leases []any `json:"leases"`
+		Leases []struct {
+			Resource string `json:"resource"`
+		} `json:"leases"`
 	}
 	if err := json.Unmarshal(body, &active); err != nil {
 		t.Fatal(err)
 	}
-	if len(active.Leases) != 0 {
-		t.Fatalf("team scope leaked %d project leases", len(active.Leases))
+	if len(active.Leases) != 1 || active.Leases[0].Resource != "cli/a.js" {
+		t.Fatalf("registered project split an existing team claim: %+v", active.Leases)
+	}
+
+	status, body = taskCall(e, owner.key, "codex:owner", "DELETE", projectURL+"/members/"+member.user.String(), nil)
+	e.must(200, status, body, "revoke project member")
+	var grant struct {
+		Allowed bool `json:"allowed"`
+	}
+	if err := json.Unmarshal(body, &grant); err != nil {
+		t.Fatal(err)
+	}
+	if grant.Allowed {
+		t.Fatal("revoked project membership still reports allowed")
 	}
 }
