@@ -1,4 +1,5 @@
-// Required Notice: Copyright 2026 Memro (https://memro.co)
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package api
 
 import (
@@ -12,10 +13,11 @@ import (
 const redactedSecret = "[REDACTED]"
 
 var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(?:memro_sk_[a-z0-9_-]{12,}|github_pat_[a-z0-9_]{20,}|gh[pousr]_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{16,}|sk-(?:ant-|proj-)?[a-z0-9_-]{20,}|sk_(?:live|test)_[a-z0-9]{16,}|akia[a-z0-9]{16}|AIza[0-9a-z_-]{35}|npm_[a-z0-9]{36})\b`),
+	regexp.MustCompile(`(?i)\b(?:memro_sk_[a-z0-9_-]{12,}|github_pat_[a-z0-9_]{20,}|gh[pousr]_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{16,}|xapp-[a-z0-9-]{16,}|re_[a-z0-9_]{20,}|rk_(?:live|test)_[a-z0-9]{16,}|ya29\.[a-z0-9_-]{20,}|sk-(?:ant-|proj-)?[a-z0-9_-]{20,}|sk_(?:live|test)_[a-z0-9]{16,}|akia[a-z0-9]{16}|AIza[0-9a-z_-]{35}|npm_[a-z0-9]{36})\b`),
 	regexp.MustCompile(`(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|private[_-]?key)\b\s*[:=]\s*["']?)[^\s,"';]+`),
 	regexp.MustCompile(`(?i)(\bbearer\s+)[a-z0-9._~+/-]{12,}={0,2}`),
 	regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b`),
+	regexp.MustCompile(`(?s)-----BEGIN OPENSSH PRIVATE KEY-----.*?-----END OPENSSH PRIVATE KEY-----`),
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
 }
 
@@ -55,7 +57,7 @@ func redactSecretValue(value any) any {
 	}
 }
 
-var sensitiveSecretField = regexp.MustCompile(`(?i)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|github[_-]?token|client[_-]?secret|password|private[_-]?key|secret|token)`)
+var sensitiveSecretField = regexp.MustCompile(`(?i)^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|github[_-]?token|client[_-]?secret|password|private[_-]?key|secret|token)$`)
 
 func redactJSONValue(raw json.RawMessage) any {
 	var value any

@@ -1,4 +1,5 @@
-// Required Notice: Copyright 2026 Memro (https://memro.co)
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package api_test
 
 import (
@@ -36,7 +37,7 @@ func TestSyncRedactsSecretStatusBeforeStorageAndOnRead(t *testing.T) {
 	}
 	syncMachine(owner, "machine-a", []map[string]any{{
 		"resource": "repo/credentials.txt", "session": "owner-session", "intent": "api_key=" + rawSecret,
-		"status": map[string]any{"summary": "Bearer abcdefghijklmnopqrstuvwxyz123456", "access_token": "ordinary-looking-secret", "details": []string{"key=" + rawSecret}},
+		"status": map[string]any{"summary": "Bearer abcdefghijklmnopqrstuvwxyz123456", "access_token": "ordinary-looking-secret", "input_tokens": 17, "max_tokens": 100, "token_count": 3, "details": []string{"key=" + rawSecret}},
 	}})
 	var storedIntent, storedStatus string
 	if err := e.st.Pool.QueryRow(ctx, `SELECT intent,status::text FROM coordination_presence
@@ -45,6 +46,15 @@ func TestSyncRedactsSecretStatusBeforeStorageAndOnRead(t *testing.T) {
 	}
 	if strings.Contains(storedIntent+storedStatus, rawSecret) || strings.Contains(storedIntent+storedStatus, "ordinary-looking-secret") || !strings.Contains(storedIntent+storedStatus, redactionMarker) {
 		t.Fatalf("sync stored unredacted secrets: intent=%q status=%s", storedIntent, storedStatus)
+	}
+	var storedStatusFields map[string]any
+	if err := json.Unmarshal([]byte(storedStatus), &storedStatusFields); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]float64{"input_tokens": 17, "max_tokens": 100, "token_count": 3} {
+		if got, ok := storedStatusFields[key].(float64); !ok || got != want {
+			t.Fatalf("token-count field %s = %v, want %v in %s", key, storedStatusFields[key], want, storedStatus)
+		}
 	}
 
 	readerBody := syncMachine(reader, "machine-b", nil)

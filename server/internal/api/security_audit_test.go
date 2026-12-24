@@ -1,4 +1,5 @@
-// Required Notice: Copyright 2026 Memro (https://memro.co)
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package api
 
 import (
@@ -32,5 +33,19 @@ func TestAuditRedactsSecretLikeFields(t *testing.T) {
 	}
 	if !strings.Contains(storedResource, redactedSecret) || !strings.Contains(storedAfter, redactedSecret) || !strings.Contains(reason, redactedSecret) {
 		t.Fatalf("audit row did not preserve redaction markers: resource=%q after=%s reason=%q", storedResource, storedAfter, reason)
+	}
+}
+
+func TestRedactorCoversRequestedSecretFormats(t *testing.T) {
+	for _, secret := range []string{
+		"re_abcdefghijklmnopqrstuvwxyz123456",
+		"rk_" + "live_" + strings.Repeat("a", 24),
+		"xapp-1-A1234567890-1234567890-abcdef",
+		"ya29.abcdefghijklmnopqrstuvwxyz1234567890",
+		"-----BEGIN OPENSSH PRIVATE KEY-----\nopenssh-key-v1\nsecret-material\n-----END OPENSSH PRIVATE KEY-----",
+	} {
+		if got := redactSecretText(secret); got != redactedSecret {
+			t.Errorf("redactSecretText(%q) = %q, want %q", secret, got, redactedSecret)
+		}
 	}
 }
