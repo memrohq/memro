@@ -90,23 +90,39 @@ score = similarity × (1 − w) + recency × w     recency = 1 / (1 + age_in_day
 `w` (`temporal_weight`) is 0.3 by default. Use 0 to ignore age, 1 to rank
 purely by recency.
 
-New writes can add an update relation when they contradict an older memory.
-Recall resolves these conflicts by default and labels the older value as
-superseded. `MEMORY_UPDATE_DETECTION=false` disables save-time detection.
+On single-memory saves, Memro can record an `updates` relation from a newer
+short decision to an older one. Recall can label that older value as superseded.
+
+For longer notes, the same-account linker looks for an explicit change and
+shared terms in the same project. It can also compare dated older notes that
+name the same project in their headings. It orders the pair by effective
+date (`valid_from`, then `event_date`, `document_date` and creation time).
+A match is an unresolved `possible_update` association. Both memories stay
+visible in recall. The rules can miss implicit changes or surface a pair
+that still needs a closer look.
+
+Save-time checks use a best-effort budget of 200 ms and inspect at most eight
+candidates on the normal save path. `MEMORY_UPDATE_DETECTION` enables updates by
+default. `GRAPH_WRITE_EDGES` is off by default and also enables association
+edges when turned on. Set both flags to false to disable save-time linking.
+Changing the flags does not backfill old saves, and batch ingest does not run
+this linker.
 
 ## The memory engine
 
-On top of storage and search, Memro keeps a graph of how memories relate
-(`updates`, `extends`, `derives`) and uses it:
+Memro can record `updates` for superseding decisions or restatements,
+`associated` for shared entities and possible changes, and `derives` for consolidation. A related
+memory can supply context on a why/how query when a path is recorded. These
+links do not establish causation.
 
 | Endpoint | Does |
 |---|---|
-| `POST /mee/reason` | Answers a question from memory. Simple questions return the best match; *why/how* questions follow the graph from the top hits and return the path. |
-| `POST /mee/evolve` | When there are 3+ episodic memories from the last 30 days, writes one consolidated semantic memory (linked to them with `derives`) and halves the episodes' confidence. Also links contradicting profile/semantic memories with `updates`. |
+| `POST /mee/reason` | Answers a question from memory. Simple questions return the best match; *why/how* questions can follow outgoing links from the best hit, or return the direct match if no path is available. |
+| `POST /mee/evolve` | When there are 3+ episodic memories from the last 30 days, writes one consolidated semantic memory (linked to them with `derives`) and halves the episodes' confidence. Also links short, contradicting profile/semantic memories with `updates`. |
 | `POST /mee/resolve` | Given two conflicting memories, picks the more trustworthy (recency, access frequency, confidence). |
-| `GET /memory/chain/{id}` | A memory and every memory linked to it. |
+| `GET /memory/chain/{id}` | A memory and its directly linked memories visible to the caller. The related list can be empty. |
 | `GET /mee/timeline/{id}` | The audit history of a memory (for example when it was created). |
-| `GET /analyze/conflicts` | How many contradictions exist and how many are unresolved. |
+| `GET /analyze/conflicts` | Counts recorded updates and unresolved possible updates. Up to 20 possible updates include both memory IDs for comparison with `POST /mee/resolve`. Compare returns a recommendation and leaves both memories intact. |
 
 ## Files
 
