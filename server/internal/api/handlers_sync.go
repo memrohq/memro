@@ -60,6 +60,13 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
 	}
+	if agent.KeyID != nil {
+		if err := s.store.BindMachineRunner(ctx, scopeKey, req.MachineID, agent.ID, *agent.KeyID); err != nil {
+			slog.Error("bind machine runner", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
+			return
+		}
+	}
 	if len(req.History) > 0 {
 		if err := s.store.RecordAgentHistory(ctx, scopeKey, agent.ID, req.History); err != nil {
 			slog.Error("sync agent history", "err", err)
