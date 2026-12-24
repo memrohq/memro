@@ -393,32 +393,34 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id uuid.UUID, agentID string) 
 // --- Device-code login ---------------------------------------------------------------
 
 type DeviceCode struct {
-	UserCode   string
-	ClientName string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	ApprovedAt *time.Time
-	ConsumedAt *time.Time
-	AgentID    *string
-	TenantID   *uuid.UUID
-	TeamID     *uuid.UUID // the team the key will act in (ADR 0045), when chosen
+	UserCode         string
+	ClientName       string
+	RequestIP        string
+	RequestUserAgent string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	ApprovedAt       *time.Time
+	ConsumedAt       *time.Time
+	AgentID          *string
+	TenantID         *uuid.UUID
+	TeamID           *uuid.UUID // the team the key will act in (ADR 0045), when chosen
 }
 
-func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName string, expires time.Time) error {
+func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName, requestIP, requestUserAgent string, expires time.Time) error {
 	_, err := s.Pool.Exec(ctx, `DELETE FROM device_codes WHERE expires_at < NOW() - INTERVAL '1 day'`)
 	if err != nil {
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, expires_at)
-		VALUES ($1, $2, $3, $4)`, deviceHash, userCode, clientName, expires)
+	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, request_ip, request_user_agent, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`, deviceHash, userCode, clientName, requestIP, requestUserAgent, expires)
 	return err
 }
 
 func (s *Store) DeviceCodeByUserCode(ctx context.Context, userCode string) (*DeviceCode, error) {
 	var d DeviceCode
-	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
+	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, request_ip, request_user_agent, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
 		FROM device_codes WHERE user_code = $1`, userCode).
-		Scan(&d.UserCode, &d.ClientName, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
+		Scan(&d.UserCode, &d.ClientName, &d.RequestIP, &d.RequestUserAgent, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
 	return nilIfNoRows(&d, err)
 }
 

@@ -124,14 +124,9 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, "OTP expired")
 		return
 	}
-	// The attempt is counted before the code is compared, atomically, so
-	// parallel guesses share the same small budget.
-	allowed, err := s.store.ReserveOTPAttempt(ctx, user.ID, maxOTPAttempts)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Database error")
-		return
-	}
-	if !allowed {
+	// A caller's guesses consume only that requester's address budget, not the
+	// account's code budget; another person can still use the issued code.
+	if !s.verifyLimiter.Allow(s.clientIP(r)) {
 		httpError(w, http.StatusTooManyRequests, "Too many attempts. Request a new code.")
 		return
 	}

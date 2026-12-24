@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -52,12 +53,21 @@ func (s *Server) deviceCode(w http.ResponseWriter, r *http.Request) {
 	if utf8.RuneCountInString(name) > 60 {
 		name = string([]rune(name)[:60])
 	}
+	requestUserAgent := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(r.UserAgent(), ""))
+	if len(requestUserAgent) > 512 {
+		requestUserAgent = string([]rune(requestUserAgent)[:512])
+	}
 	deviceCode, userCode, err := auth.NewDeviceCode()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to create code")
 		return
 	}
-	if err := s.store.CreateDeviceCode(r.Context(), auth.HashToken(deviceCode), userCode, name, time.Now().Add(deviceCodeTTL)); err != nil {
+	if err := s.store.CreateDeviceCode(r.Context(), auth.HashToken(deviceCode), userCode, name, s.clientIP(r), requestUserAgent, time.Now().Add(deviceCodeTTL)); err != nil {
 		slog.Error("create device code", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to create code")
 		return
@@ -149,7 +159,10 @@ func (s *Server) deviceInfo(w http.ResponseWriter, r *http.Request) {
 	case time.Now().After(d.ExpiresAt):
 		status = "expired"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"client_name": d.ClientName, "created_at": d.CreatedAt, "expires_at": d.ExpiresAt, "status": status})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"client_name": d.ClientName, "request_ip": d.RequestIP, "request_user_agent": d.RequestUserAgent,
+		"created_at": d.CreatedAt, "expires_at": d.ExpiresAt, "status": status,
+	})
 }
 
 // POST /auth/device/approve {"user_code": "…"} — connect the waiting CLI to
