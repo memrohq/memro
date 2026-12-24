@@ -81,8 +81,9 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
 // Keep version and platform visible without publishing tasks or checkout data.
-function lifecycleStatus({ v, state, state_since, tool, machine, platform, hook }) {
-  return { v, state, state_since, tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown" };
+function lifecycleStatus({ v, state, state_since, tool, machine, platform, hook, parent_session }) {
+  return { v, state, state_since, tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown",
+    ...(parent_session ? { parent_session } : {}) };
 }
 
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
@@ -148,10 +149,11 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const asClaim = (l) => ({
     lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
+    ...(l.parent_session ? { parent_session: l.parent_session } : {}),
     ...(l.status ? { status: l.status } : {}),
   });
 
-  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", parent_session: parentSession = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
@@ -170,8 +172,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const expires = t + Math.max(1, Math.min(Number(ttl) || 900, 7200)) * 1000;
     let l = alive(leases.get(resource));
     const fresh = !l;
-    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "" });
-    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, created: t, heartbeat: t, expires }));
+    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "", parent_session: parentSession || l.parent_session || "" });
+    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, parent_session: parentSession, created: t, heartbeat: t, expires }));
     // A hook may be a child of a short-lived shell or conflict worker. Only
     // trust its parent after separate events have observed the same process.
     if (parent !== undefined && !pid && resource.startsWith("agents/")) {
@@ -226,6 +228,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
+      ...(p.parent_session ? { parent_session: p.parent_session } : {}),
       created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
       ...(p.status ? { status: p.status } : {}),
     }));
@@ -258,7 +261,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       project_ids: projectIDs,
       leases: liveLeases.map((l) => ({
         resource: l.resource, session: l.session, since: iso(l.created),
-        repo_id: l.repo_id || "", sync_mode: syncMode,
+        repo_id: l.repo_id || "", sync_mode: syncMode, ...(l.parent_session ? { parent_session: l.parent_session } : {}),
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
         ...(l.status ? { status: shareIntents ? l.status : lifecycleStatus(l.status) } : {}),
       })),
@@ -628,7 +631,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
   for (const cl of claims) {
     if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
     const expires = Date.parse(cl.expires_at);
-    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id })) continue;
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id, parent_session: cl.parent_session })) continue;
     adopted++;
     await fetchImpl(`${cloud.api}/coordination/release`, {
       method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
