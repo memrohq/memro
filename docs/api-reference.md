@@ -52,6 +52,24 @@ passes 80% of it.
 
 ## Memories
 
+### Explicitly share a personal memory with a team
+
+Personal memories remain private by default. A team member with `memory.write`
+can opt one of their own non-profile memories into a team project with
+`POST /teams/{team_id}/memories/{id}/promote`:
+
+```json
+{
+  "project_id": "github.com/acme/shop",
+  "reason": "This is the team's approved refund rule."
+}
+```
+
+The team's current sharing policy must already include that project (or one of
+the memory's topics in topics mode). The memory keeps its author and ID, and
+the reason is stored with it and in the audit event. Other members' agents can
+then find it through the existing team-aware search and memory list.
+
 ### 🔒 `POST /memory`
 
 | Field | Type | |
