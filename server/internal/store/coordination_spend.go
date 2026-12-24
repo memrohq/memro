@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var ErrSpendValidation = errors.New("invalid spend request")
+
 type SpendLimit struct {
 	Kind           string    `json:"kind"`
 	Period         string    `json:"period"`
@@ -69,16 +71,16 @@ type SpendTotals struct {
 
 func (s *Store) SetSpendLimit(ctx context.Context, scope string, limit SpendLimit) error {
 	if limit.Kind != "org" && limit.Kind != "person" && limit.Kind != "project" {
-		return errors.New("kind must be org, person, or project")
+		return fmt.Errorf("%w: kind must be org, person, or project", ErrSpendValidation)
 	}
 	if limit.Period != "day" && limit.Period != "project" && limit.Period != "run" {
-		return errors.New("period must be day, project, or run")
+		return fmt.Errorf("%w: period must be day, project, or run", ErrSpendValidation)
 	}
 	if limit.CapUSD < 0 || limit.WarningPercent <= 0 || limit.WarningPercent > 100 {
-		return errors.New("cap_usd must be non-negative and warning_percent must be between 0 and 100")
+		return fmt.Errorf("%w: cap_usd must be non-negative and warning_percent must be between 0 and 100", ErrSpendValidation)
 	}
 	if (limit.Kind == "person" && limit.Subject == "") || (limit.Kind == "project" && limit.Subject == "") || (limit.Period == "project" && limit.Project == "") {
-		return errors.New("person or project subject is required for this limit")
+		return fmt.Errorf("%w: person or project subject is required for this limit", ErrSpendValidation)
 	}
 	_, err := s.Pool.Exec(ctx, `INSERT INTO coordination_spend_limits(scope_key,kind,period,subject,project,cap_usd,warning_percent,updated_at)
 		VALUES($1,$2,$3,$4,$5,$6,$7,NOW()) ON CONFLICT(scope_key,kind,period,subject,project)
@@ -106,7 +108,7 @@ func (s *Store) SpendLimits(ctx context.Context, scope string) ([]SpendLimit, er
 
 func (s *Store) RecordSpend(ctx context.Context, scope string, req SpendRequest) (SpendDecision, error) {
 	if req.EventID == "" || req.RunID == "" || req.AgentID == "" || req.AmountUSD < 0 {
-		return SpendDecision{}, errors.New("event_id, run_id, agent_id, and non-negative amount_usd are required")
+		return SpendDecision{}, fmt.Errorf("%w: event_id, run_id, agent_id, and non-negative amount_usd are required", ErrSpendValidation)
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -135,7 +137,7 @@ func (s *Store) RecordSpend(ctx context.Context, scope string, req SpendRequest)
 
 func (s *Store) CheckSpend(ctx context.Context, scope string, req SpendRequest) (SpendDecision, error) {
 	if req.RunID == "" || req.AgentID == "" || req.AmountUSD < 0 {
-		return SpendDecision{}, errors.New("run_id, agent_id, and non-negative amount_usd are required")
+		return SpendDecision{}, fmt.Errorf("%w: run_id, agent_id, and non-negative amount_usd are required", ErrSpendValidation)
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -204,7 +206,7 @@ func evaluateSpend(ctx context.Context, tx interface {
 		}
 		hasLimit = true
 		decision.SpentUSD = max(decision.SpentUSD, spent)
-		if spent+req.AmountUSD > capUSD {
+		if capUSD == 0 || spent >= capUSD || spent+req.AmountUSD > capUSD {
 			decision.Allowed = false
 			decision.Reason = strings.Join([]string{kind, period, "budget reached"}, " ")
 		}

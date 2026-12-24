@@ -106,3 +106,16 @@ func TestSpendLimitsAreTeamScoped(t *testing.T) {
 		t.Fatal("test fixture did not create independent teams")
 	}
 }
+
+func TestZeroSpendCapBlocksZeroEstimate(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	status, body := humanTaskCall(e, owner.session, team, "PUT", "/coordination/spend/limits", map[string]any{
+		"kind": "org", "period": "day", "cap_usd": 0, "warning_percent": 80,
+	})
+	e.must(200, status, body, "set zero spend cap")
+	status, body = humanTaskCall(e, owner.session, team, "POST", "/coordination/spend/check", map[string]any{
+		"run_id": "run-zero", "project": "atlas", "amount_usd": 0,
+	})
+	e.must(402, status, body, "zero cap blocks new run")
+}

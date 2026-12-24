@@ -336,6 +336,8 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /coordination/spend/today", s.coordinationSpendToday)
 	protected("POST /coordination/spend/check", s.coordinationSpendCheck)
 	protected("POST /coordination/spend/report", s.coordinationSpendReport)
+	protected("POST /coordination/workers/budget", s.coordinationWorkerBudget)
+	protected("GET /coordination/workers/budget", s.coordinationWorkerBudgets)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 

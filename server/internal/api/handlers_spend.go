@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -69,7 +70,11 @@ func (s *Server) coordinationSpendLimits(w http.ResponseWriter, r *http.Request)
 		limit.WarningPercent = 80
 	}
 	if err := s.store.SetSpendLimit(r.Context(), scope, limit); err != nil {
-		httpError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, store.ErrSpendValidation) {
+			httpError(w, http.StatusBadRequest, err.Error())
+		} else {
+			taskInternalError(w, "Failed to save spend limit", err)
+		}
 		return
 	}
 	s.changed(scope)
@@ -93,7 +98,11 @@ func (s *Server) coordinationSpendCheck(w http.ResponseWriter, r *http.Request) 
 	req.TaskID = safeTaskText(req.TaskID)
 	decision, err := s.store.CheckSpend(r.Context(), coordinationScope(a), req)
 	if err != nil {
-		httpError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, store.ErrSpendValidation) {
+			httpError(w, http.StatusBadRequest, err.Error())
+		} else {
+			taskInternalError(w, "Failed to check spend limit", err)
+		}
 		return
 	}
 	status := http.StatusOK
@@ -121,7 +130,11 @@ func (s *Server) coordinationSpendReport(w http.ResponseWriter, r *http.Request)
 	req.TaskID = safeTaskText(req.TaskID)
 	decision, err := s.store.RecordSpend(r.Context(), coordinationScope(a), req)
 	if err != nil {
-		httpError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, store.ErrSpendValidation) {
+			httpError(w, http.StatusBadRequest, err.Error())
+		} else {
+			taskInternalError(w, "Failed to record spend", err)
+		}
 		return
 	}
 	status := http.StatusOK
