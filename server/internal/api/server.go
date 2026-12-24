@@ -455,7 +455,7 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			}
 			_ = json.Unmarshal(raw, &req)
 			sessionKey := agentRateLimitKey(agent.ID, r.Pattern, coordinationSession(r, agent, req.SessionID))
-			if !s.agentLimiter.Allow(sessionKey) {
+			if !s.agentLimiter.AllowSession(sessionKey) {
 				writeRateLimit(w, s.agentLimiter, sessionKey)
 				metrics.RateLimitHits.Inc()
 				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
@@ -951,6 +951,17 @@ func (l *RateLimiter) RetryAfter(key string) time.Duration {
 }
 
 func (l *RateLimiter) Allow(key string) bool {
+	return l.allow(key, false)
+}
+
+// AllowSession applies the session-level limit while capacity is available.
+// A new session key is allowed without tracking when the shared map is full;
+// callers must still apply their separate agent-wide limiter.
+func (l *RateLimiter) AllowSession(key string) bool {
+	return l.allow(key, true)
+}
+
+func (l *RateLimiter) allow(key string, skipWhenFull bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -965,7 +976,7 @@ func (l *RateLimiter) Allow(key string) bool {
 			l.nextSweep = now.Add(time.Second)
 		}
 		if len(l.hits) >= l.maxEntries {
-			return false
+			return skipWhenFull
 		}
 		l.hits[key] = &window{start: now, count: 1}
 		return true

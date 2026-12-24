@@ -924,12 +924,31 @@ func TestOTPGuessesFromOneIPDoNotExhaustAnotherCallersBudget(t *testing.T) {
 	e := setup(t, func(d *api.Deps) { d.Config.TrustProxyHeaders = true })
 	const otp = "135790"
 	email := e.userWithCode(otp)
-	for range 5 {
+	for range 4 {
 		code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "000000"}), map[string]string{"X-Real-IP": "192.0.2.10"})
 		e.must(401, code, body, "attacker guess")
 	}
 	code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": otp}), map[string]string{"X-Real-IP": "192.0.2.20"})
 	e.must(200, code, body, "legitimate caller remains within their IP budget")
+}
+
+func TestOTPCapAppliesAcrossIPsAndNewCodeResetsLockout(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.TrustProxyHeaders = true })
+	const firstOTP = "246810"
+	email := e.userWithCode(firstOTP)
+	for i := range 5 {
+		code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "000000"}), map[string]string{"X-Real-IP": fmt.Sprintf("192.0.2.%d", i+1)})
+		e.must(401, code, body, "wrong OTP from a distinct IP")
+	}
+	code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": firstOTP}), map[string]string{"X-Real-IP": "192.0.2.20"})
+	e.must(429, code, body, "wrong guesses from many IPs exhaust the code")
+
+	const secondOTP = "975310"
+	if err := e.st.SetUserOTP(context.Background(), email, uuid.Nil, auth.HashOTP(email, secondOTP), time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": secondOTP}), map[string]string{"X-Real-IP": "192.0.2.30"})
+	e.must(200, code, body, "new OTP resets the per-code lockout")
 }
 
 func TestOTPIsSingleUse(t *testing.T) {
