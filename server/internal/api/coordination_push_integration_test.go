@@ -11,11 +11,15 @@ import (
 	"time"
 )
 
-func openMachineStream(t *testing.T, e *env, key, machine, cursor string) (*http.Response, *bufio.Reader, int64) {
+func openMachineStream(t *testing.T, e *env, key, machine, cursor string, repoIDs ...string) (*http.Response, *bufio.Reader, int64) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.srv.URL+"/coordination/machines/stream?machine_id="+machine, nil)
+	streamURL := e.srv.URL + "/coordination/machines/stream?machine_id=" + machine
+	if len(repoIDs) > 0 && repoIDs[0] != "" {
+		streamURL += "&repo_id=" + repoIDs[0]
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,5 +118,24 @@ func TestMachineCoordinationStreamFansOutAndResumesByCursor(t *testing.T) {
 	}
 	if replayed := nextMachineStreamID(t, resumedReader); replayed <= next {
 		t.Fatalf("resumed cursor = %d, want later durable event after %d", replayed, next)
+	}
+}
+
+func TestProjectMachineCoordinationStreamUsesProjectScope(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	repoID := registerSharedCoordinationProject(t, e, owner)
+	status, body := taskCall(e, owner.key, "codex:stream-owner", "POST", "/coordination/sync", map[string]any{
+		"machine_id": "project-machine", "project_ids": []string{repoID}, "leases": []any{},
+	})
+	e.must(http.StatusOK, status, body, "sync project machine")
+	resp, reader, cursor := openMachineStream(t, e, owner.key, "project-machine", "", repoID)
+	defer resp.Body.Close()
+	status, body = taskCall(e, owner.key, "codex:stream-owner", "POST", "/coordination/claim", map[string]any{
+		"resource": "memro/stream.js", "repo_id": repoID, "repo_name": "memro", "session_id": "codex:changed",
+	})
+	e.must(http.StatusOK, status, body, "claim in project scope")
+	if got := nextMachineStreamID(t, reader); got <= cursor {
+		t.Fatalf("project push cursor %d did not advance from %d", got, cursor)
 	}
 }

@@ -93,7 +93,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const handoffs = new Map(); // resource → { summary, from }
   let history = Array.isArray(initial.history) ? initial.history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500) : [];
   let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
-  let remote = { presence: [], intents: [] };
+  let remote = { presence: [], intents: [], project_repo_ids: [] };
   let dirty = true;
   let revision = 0;
   let syncMode = "batch";
@@ -160,7 +160,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       // A hook probe may still go ahead in a different checkout. The
       // hook reports its own waits, including when it starts polling.
       if (!hookProbe && !/^(agents|plans)\//.test(resource)) {
-        addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session }] });
+        addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session, repo_id: repoID }] });
       }
       return [200, {
         granted: false, holder: "local", holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
@@ -246,10 +246,17 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const sentRevision = revision;
     const sent = events;
     let eventsDiscarded = false;
+    const liveLeases = live();
+    const projectIDs = [...new Set([
+      ...liveLeases.map((lease) => lease.repo_id),
+      ...history.map((item) => item.repo_id),
+      ...sent.map((event) => event.repo_id),
+    ].filter(Boolean))].slice(0, 100);
     const payload = {
       machine_id: machine,
       changed,
-      leases: live().map((l) => ({
+      project_ids: projectIDs,
+      leases: liveLeases.map((l) => ({
         resource: l.resource, session: l.session, since: iso(l.created),
         repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
@@ -269,7 +276,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         if (!eventsDiscarded) events = events.slice(payload.events.length);
         if (changed && sentRevision === revision) dirty = false;
         const before = agentsFingerprint(remote.presence);
-        remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
+        remote = { presence: answer?.presence || [], intents: answer?.intents || [], project_repo_ids: answer?.project_repo_ids || [] };
         // Another machine's agent (a teammate's too) changed its files or state: rescan this machine's agents against it.
         if (agentsFingerprint(remote.presence) !== before) onChange(undefined);
       },
@@ -299,7 +306,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     syncMode = mode;
     changed(null);
   };
-  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode };
+  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
+    projectRepoIDs: () => remote.project_repo_ids || [] };
 }
 
 /** Fast sync is based on repository identity, never checkout path. A peer
@@ -436,8 +444,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let inFlight = false;
   let forcePending = false;
   let closing = false;
-  let streamTask = null;
-  let streamController = null;
+  const streamTasks = new Map();
+  const streamControllers = new Map();
+  const streamCursors = new Map();
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -479,8 +488,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
         retryDelay = SYNC_FAST_MS;
         const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
         c.setSyncMode(nextMode);
-        if (nextMode === "fast") ensureStream();
-        else streamController?.abort();
+        if (nextMode === "fast") ensureStreams();
+        else for (const controller of streamControllers.values()) controller.abort();
       } else {
         lastSync = { status: res.status, reason: rejectedEventsStatus == null
           ? "sync request was rejected"
@@ -508,13 +517,21 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
-  const streamChanges = async () => {
+  const streamChanges = async (repoID) => {
+    const streamKey = repoID || "team";
     while (!closing && cloud && c.syncMode() === "fast") {
+      const desired = new Set(["", ...c.projectRepoIDs()]);
+      if (!desired.has(repoID)) break;
       const controller = new AbortController();
-      streamController = controller;
+      streamControllers.set(streamKey, controller);
       try {
-        const response = await fetchImpl(cloud.api + "/coordination/stream", {
-          headers: { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine },
+        const query = new URLSearchParams({ machine_id: machine });
+        if (repoID) query.set("repo_id", repoID);
+        const cursor = streamCursors.get(streamKey);
+        const headers = { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine };
+        if (cursor) headers["Last-Event-ID"] = cursor;
+        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, {
+          headers,
           signal: controller.signal,
         });
         if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
@@ -529,22 +546,32 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
           while ((boundary = pending.indexOf("\n\n")) >= 0) {
             const block = pending.slice(0, boundary);
             pending = pending.slice(boundary + 2);
-            if (block.split("\n").some((line) => line === "event: change")) tick(true);
+            const lines = block.split("\n");
+            const id = lines.find((line) => line.startsWith("id: "))?.slice(4).trim();
+            if (id) streamCursors.set(streamKey, id);
+            if (lines.some((line) => line === "event: change" || line === "event: coordination")) tick(true);
           }
         }
       } catch { /* reconnect while another machine is active */ }
       finally {
-        if (streamController === controller) streamController = null;
+        if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
       }
-      if (!closing && c.syncMode() === "fast") await wait(500);
+      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) await wait(500);
     }
   };
-  function ensureStream() {
-    if (streamTask || !cloud || closing) return;
-    streamTask = streamChanges().finally(() => {
-      streamTask = null;
-      if (!closing && c.syncMode() === "fast") ensureStream();
-    });
+  function ensureStreams() {
+    if (!cloud || closing) return;
+    const desired = new Set(["", ...c.projectRepoIDs()]);
+    for (const [repoID, controller] of streamControllers) if (!desired.has(repoID === "team" ? "" : repoID)) controller.abort();
+    for (const repoID of desired) {
+      const streamKey = repoID || "team";
+      if (streamTasks.has(streamKey)) continue;
+      const task = streamChanges(repoID).finally(() => {
+        streamTasks.delete(streamKey);
+        if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) ensureStreams();
+      });
+      streamTasks.set(streamKey, task);
+    }
   }
   let updateTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
@@ -556,7 +583,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     closing = true;
     clearInterval(timer);
     clearInterval(updateTimer);
-    streamController?.abort();
+    for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
     server.close(after);
     server.closeIdleConnections?.();

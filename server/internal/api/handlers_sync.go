@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,15 +16,14 @@ const (
 	maxSyncEvents = 200
 )
 
-// POST /coordination/sync: a machine's local coordinator (ADR 0038) reports
-// everything it holds and its conflict events in one batch, every few seconds
-// instead of per edit, and gets back what other machines hold (advisory) and
-// messages for its agents.
+// POST /coordination/sync replaces a machine's scoped presence snapshot and
+// returns the other authorized project scopes that machine should observe.
 func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MachineID   string                    `json:"machine_id"`
 		Changed     bool                      `json:"changed"`
 		Reconnected bool                      `json:"reconnected"`
+		ProjectIDs  []string                  `json:"project_ids"`
 		Leases      []store.Presence          `json:"leases"`
 		History     []store.Presence          `json:"history"`
 		Events      []store.CoordinationEvent `json:"events"`
@@ -36,61 +37,167 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "machine_id is required (at most 100 characters)")
 		return
 	}
-	if len(req.Leases) > maxSyncLeases || len(req.History) > 500 || len(req.Events) > maxSyncEvents {
-		httpError(w, http.StatusBadRequest, "at most 5000 leases, 500 history cards, and 200 events per sync")
+	if len(req.Leases) > maxSyncLeases || len(req.History) > 500 || len(req.Events) > maxSyncEvents || len(req.ProjectIDs) > 100 {
+		httpError(w, http.StatusBadRequest, "at most 5000 leases, 500 history cards, 200 events and 100 project ids per sync")
 		return
-	}
-	for i := range req.Leases {
-		req.Leases[i].Machine = req.MachineID
-		req.Leases[i].Resource = store.NormalizeResourceForRepo(req.Leases[i].Resource, req.Leases[i].RepoID, req.Leases[i].RepoName)
-		req.Leases[i].RepoID = store.NormalizeRepoID(req.Leases[i].RepoID)
-	}
-	for i := range req.History {
-		req.History[i].Resource = store.NormalizeResourceForRepo(req.History[i].Resource, req.History[i].RepoID, req.History[i].RepoName)
-		req.History[i].RepoID = store.NormalizeRepoID(req.History[i].RepoID)
 	}
 	agent := agentFrom(r)
 	if !s.coordWriteAllowed(w, agent) {
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	ctx := r.Context()
-	lastSync, hasSynced, err := s.store.LastPresenceSync(ctx, scopeKey, req.MachineID)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to read prior machine sync")
-		return
-	}
-	wasOffline := req.Reconnected || !hasSynced || time.Since(lastSync) > store.PresenceFresh
+	teamScope := coordinationScope(agent)
+	rowsByScope := map[string][]store.Presence{teamScope: {}}
+	projectsByScope := map[string]store.CoordinationProject{}
+	projectScopeIDs := map[string]bool{}
+	deniedRepoIDs := map[string]bool{}
+	failed := false
 
+	resolve := func(repoID string) (string, *store.CoordinationProject, bool) {
+		if strings.TrimSpace(repoID) == "" || agent.Team == nil {
+			return teamScope, nil, true
+		}
+		project, found, err := s.store.CoordinationProject(r.Context(), agent.Team.ID, repoID)
+		if err != nil {
+			taskInternalError(w, "Failed to resolve coordination project", err)
+			failed = true
+			return "", nil, false
+		}
+		if !found {
+			return teamScope, nil, true
+		}
+		allowed := agent.teamCan(permPolicyManage)
+		if !allowed && agent.UserID != nil {
+			allowed, err = s.store.CoordinationProjectMember(r.Context(), project, *agent.UserID)
+			if err != nil {
+				taskInternalError(w, "Failed to check coordination project access", err)
+				failed = true
+				return "", nil, false
+			}
+		}
+		if !allowed || !agent.teamCan(permCoordView) {
+			deniedRepoIDs[project.RepoID] = true
+			return "", nil, false
+		}
+		scope := store.CoordinationProjectScope(project.TenantID, project.RepoID)
+		projectsByScope[scope] = project
+		projectScopeIDs[scope] = true
+		if _, ok := rowsByScope[scope]; !ok {
+			rowsByScope[scope] = []store.Presence{}
+		}
+		return scope, &project, true
+	}
+
+	for _, repoID := range req.ProjectIDs {
+		if _, _, ok := resolve(repoID); !ok && failed {
+			return
+		}
+	}
+	for i := range req.Leases {
+		item := &req.Leases[i]
+		item.Machine = req.MachineID
+		scope, project, ok := resolve(item.RepoID)
+		if !ok {
+			if failed {
+				return
+			}
+			continue
+		}
+		if project != nil {
+			item.Resource = normalizeProjectResource(item.Resource, item.RepoID, item.RepoName, project)
+			item.RepoID = project.RepoID
+			item.RepoName = store.ProjectRepoName(project.CanonicalRepo)
+		} else {
+			item.Resource = store.NormalizeResourceForRepo(item.Resource, item.RepoID, item.RepoName)
+			item.RepoID = store.NormalizeRepoID(item.RepoID)
+		}
+		rowsByScope[scope] = append(rowsByScope[scope], *item)
+	}
+	historyByScope := map[string][]store.Presence{}
+	for i := range req.History {
+		item := &req.History[i]
+		scope, project, ok := resolve(item.RepoID)
+		if !ok {
+			if failed {
+				return
+			}
+			continue
+		}
+		if project != nil {
+			item.Resource = normalizeProjectResource(item.Resource, item.RepoID, item.RepoName, project)
+			item.RepoID = project.RepoID
+			item.RepoName = store.ProjectRepoName(project.CanonicalRepo)
+		} else {
+			item.Resource = store.NormalizeResourceForRepo(item.Resource, item.RepoID, item.RepoName)
+			item.RepoID = store.NormalizeRepoID(item.RepoID)
+		}
+		historyByScope[scope] = append(historyByScope[scope], *item)
+	}
+	eventsByScope := map[string][]store.CoordinationEvent{}
 	knownEvents, skippedEvents := knownCoordinationEvents(req.Events)
-	req.Events = knownEvents
-	if err := s.store.ReplacePresence(ctx, scopeKey, req.MachineID, req.Leases); err != nil {
+	for i := range knownEvents {
+		event := &knownEvents[i]
+		scope, project, ok := resolve(event.RepoID)
+		if !ok {
+			if failed {
+				return
+			}
+			continue
+		}
+		if project != nil {
+			event.Resource = normalizeProjectResource(event.Resource, event.RepoID, "", project)
+			event.RepoID = project.RepoID
+		}
+		eventsByScope[scope] = append(eventsByScope[scope], *event)
+	}
+	projectScopes := make([]string, 0, len(projectScopeIDs))
+	for scope := range projectScopeIDs {
+		projectScopes = append(projectScopes, scope)
+	}
+
+	lastSync := map[string]time.Time{}
+	wasOffline := map[string]bool{}
+	allScopes := append([]string{teamScope}, projectScopes...)
+	for _, scope := range allScopes {
+		last, found, err := s.store.LastPresenceSync(r.Context(), scope, req.MachineID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to read prior machine sync")
+			return
+		}
+		lastSync[scope] = last
+		wasOffline[scope] = req.Reconnected || !found || time.Since(last) > store.PresenceFresh
+	}
+	if err := s.store.ReplacePresenceInScopes(r.Context(), teamScope, req.MachineID, rowsByScope, projectScopes); err != nil {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
 	}
+	// Command queue runner identity stays bound to the organisation scope.
 	if agent.KeyID != nil {
-		if err := s.store.BindMachineRunner(ctx, scopeKey, req.MachineID, agent.ID, *agent.KeyID); err != nil {
+		if err := s.store.BindMachineRunner(r.Context(), teamScope, req.MachineID, agent.ID, *agent.KeyID); err != nil {
 			slog.Error("bind machine runner", "err", err)
 			httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
 			return
 		}
 	}
-	if len(req.History) > 0 {
-		if err := s.store.RecordAgentHistory(ctx, scopeKey, agent.ID, req.History); err != nil {
-			slog.Error("sync agent history", "err", err)
+	for scope, history := range historyByScope {
+		if err := s.store.RecordAgentHistory(r.Context(), scope, agent.ID, history); err != nil {
 			httpError(w, http.StatusInternalServerError, "Failed to record finished agent cards")
 			return
 		}
-		for _, item := range req.History {
-			s.pushIfStatus(scopeKey, item.Resource, item.Status)
+		for _, item := range history {
+			s.pushIfStatus(scope, item.Resource, item.Status)
 		}
 	}
-	// Reconcile claims that overlapped while either machine was offline. These
-	// are advisory across checkouts, and NotifyConflictPair deduplicates races.
-	peers, peerErr := s.store.FreshPresence(ctx, scopeKey, req.MachineID)
-	if wasOffline && peerErr == nil {
-		for _, own := range req.Leases {
+	for _, scope := range allScopes {
+		peers, err := s.store.FreshPresence(r.Context(), scope, req.MachineID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to reconcile other machines")
+			return
+		}
+		if !wasOffline[scope] {
+			continue
+		}
+		for _, own := range rowsByScope[scope] {
 			if own.RepoID == "" || strings.HasPrefix(own.Resource, "agents/") {
 				continue
 			}
@@ -99,53 +206,116 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				message := "Offline coordination conflict: " + own.Resource + " overlaps another session's work. Review both changes."
-				if _, err := s.store.NotifyConflictPair(ctx, scopeKey, agent.ID, own.Session, peer.Session, own.Resource, "sync", message); err == nil {
-					s.changed(scopeKey)
+				if _, err := s.store.NotifyConflictPair(r.Context(), scope, agent.ID, own.Session, peer.Session, own.Resource, "sync", message); err == nil {
+					s.changed(scope)
 				}
 			}
 		}
 	}
-	if len(req.Events) > 0 {
-		if err := s.store.AddCoordinationEvents(ctx, scopeKey, agent.ID, req.Events); err != nil {
+	for scope, events := range eventsByScope {
+		if err := s.store.AddCoordinationEvents(r.Context(), scope, agent.ID, events); err != nil {
 			httpError(w, http.StatusInternalServerError, "Failed to record events")
 			return
 		}
 	}
-	for _, l := range req.Leases {
-		if strings.HasPrefix(l.Resource, "agents/") {
-			if len(l.Status) == 0 {
-				s.pushIfWaiting(scopeKey, l.Resource, l.Intent)
-			} else {
-				s.pushIfStatus(scopeKey, l.Resource, l.Status)
+	for scope, rows := range rowsByScope {
+		for _, item := range rows {
+			if strings.HasPrefix(item.Resource, "agents/") {
+				if len(item.Status) == 0 {
+					s.pushIfWaiting(scope, item.Resource, item.Intent)
+				} else {
+					s.pushIfStatus(scope, item.Resource, item.Status)
+				}
 			}
 		}
 	}
-	if req.Changed || len(req.Events) > 0 {
-		s.changed(scopeKey)
-	}
-
-	presence, err := s.store.FreshPresence(ctx, scopeKey, req.MachineID)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to read other machines")
-		return
-	}
-	// Cloud leases (MCP tools, agents without a local coordinator) count as
-	// another machine too.
-	leases, intents, err := s.store.ActiveCoordination(ctx, scopeKey, "")
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to read the board")
-		return
-	}
-	for _, l := range leases {
-		presence = append(presence, store.Presence{Machine: "cloud", Session: l.HolderSession, Resource: l.Resource, Intent: l.Intent, Since: l.CreatedAt, UpdatedAt: l.HeartbeatAt, Status: l.Status})
-	}
-	inbox := []map[string]any{}
-	for _, it := range intents {
-		if strings.HasPrefix(it.Resource, "inbox/") {
-			inbox = append(inbox, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
+	if req.Changed {
+		for _, scope := range allScopes {
+			s.changed(scope)
 		}
 	}
-	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": inbox, "skipped_events": skippedEvents})
+	for scope := range eventsByScope {
+		s.changed(scope)
+	}
+
+	presence := []store.Presence{}
+	intents := []map[string]any{}
+	for _, scope := range allScopes {
+		rows, err := s.store.FreshPresence(r.Context(), scope, req.MachineID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to read other machines")
+			return
+		}
+		leases, scopeIntents, err := s.store.ActiveCoordination(r.Context(), scope, "")
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to read the board")
+			return
+		}
+		project, isProject := projectsByScope[scope]
+		for i := range rows {
+			if isProject {
+				rows[i].RepoID = project.RepoID
+				if !project.ShareIntents {
+					rows[i].Intent = ""
+					rows[i].Status = lifecycleStatusJSON(rows[i].Status)
+				}
+			}
+		}
+		presence = append(presence, rows...)
+		for _, lease := range leases {
+			row := store.Presence{Machine: "cloud", Session: lease.HolderSession, Resource: lease.Resource, Intent: lease.Intent, RepoID: lease.RepoID, Since: lease.CreatedAt, UpdatedAt: lease.HeartbeatAt, Status: lease.Status}
+			if isProject {
+				row.RepoID = project.RepoID
+				if !project.ShareIntents {
+					row.Intent = ""
+					row.Status = lifecycleStatusJSON(row.Status)
+				}
+			}
+			presence = append(presence, row)
+		}
+		if scope == teamScope {
+			for _, it := range scopeIntents {
+				if strings.HasPrefix(it.Resource, "inbox/") {
+					intents = append(intents, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
+				}
+			}
+		}
+	}
+	projectRepoIDs := make([]string, 0, len(projectsByScope))
+	for _, project := range projectsByScope {
+		projectRepoIDs = append(projectRepoIDs, project.RepoID)
+	}
+	denied := make([]string, 0, len(deniedRepoIDs))
+	for repoID := range deniedRepoIDs {
+		denied = append(denied, repoID)
+	}
+	sort.Strings(projectRepoIDs)
+	sort.Strings(denied)
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents,
+		"project_repo_ids": projectRepoIDs, "denied_repo_ids": denied})
+}
+
+func lifecycleStatusJSON(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var status struct {
+		V          any    `json:"v,omitempty"`
+		State      string `json:"state,omitempty"`
+		StateSince string `json:"state_since,omitempty"`
+		Tool       string `json:"tool,omitempty"`
+		Machine    string `json:"machine,omitempty"`
+		Platform   string `json:"platform,omitempty"`
+		Hook       string `json:"hook,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return nil
+	}
+	out, err := json.Marshal(status)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func resourcesOverlap(a, b string) bool {

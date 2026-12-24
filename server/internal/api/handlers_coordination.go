@@ -89,13 +89,11 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, project, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" {
 		httpError(w, http.StatusBadRequest, "resource is required")
 		return
@@ -115,14 +113,21 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	if !strings.HasPrefix(req.Resource, "agents/") {
-		if done := s.claimByMode(w, r, agent, scopeKey, sessionID, req.Resource, req.Mode, req.Intent, ttl); done {
+		if done := s.claimByMode(w, r, agent, scopeKey, sessionID, req.Resource, req.Mode, req.Intent, ttl, req.RepoID); done {
 			return
 		}
 	}
-	result, err := s.store.ClaimLease(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl)
+	result, err := s.store.ClaimLease(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, req.RepoID)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to claim lease: "+err.Error())
 		return
+	}
+	if project != nil && !project.ShareIntents {
+		result.Intent = ""
+		result.HandoffSummary = ""
+		for i := range result.Elsewhere {
+			result.Elsewhere[i].Intent = ""
+		}
 	}
 	s.audit(r, agent, "coordination.claim", &req.Resource)
 	if !result.Granted && !req.HookProbe {
@@ -173,13 +178,11 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, _, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -220,13 +223,11 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, _, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -275,13 +276,11 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, _, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" && req.LeaseID == nil {
 		httpError(w, http.StatusBadRequest, "resource or lease_id is required")
 		return
@@ -325,13 +324,11 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, project, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" {
 		httpError(w, http.StatusBadRequest, "resource is required")
 		return
@@ -341,6 +338,9 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to check coordination: "+err.Error())
 		return
+	}
+	if project != nil && !project.ShareIntents && result.Details != nil {
+		delete(result.Details, "reason")
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -353,7 +353,17 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 		prefix = r.URL.Query().Get("prefix")
 	}
 
-	scopeKey := coordinationScope(agent)
+	repoID := r.URL.Query().Get("repo_id")
+	if strings.HasPrefix(prefix, "inbox/") {
+		repoID = ""
+	}
+	scopeKey, project, ok := s.coordinationProjectScope(w, r, agent, repoID)
+	if !ok {
+		return
+	}
+	if project != nil && prefix != "" {
+		prefix = normalizeProjectResource(prefix, project.RepoID, store.ProjectRepoName(project.CanonicalRepo), project)
+	}
 	leases, intents, err := s.store.ActiveCoordination(r.Context(), scopeKey, prefix)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to get active coordination: "+err.Error())
@@ -374,6 +384,12 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		intents = visibleIntents
+	}
+	leases = sanitizeProjectLeases(project, leases)
+	if project != nil && !project.ShareIntents {
+		for i := range intents {
+			intents[i].Intent = ""
+		}
 	}
 
 	// Format claims for MCP / UI compatibility
@@ -420,6 +436,10 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			if prefix != "" && p.Resource != prefix && !strings.HasPrefix(p.Resource, prefix+"/") {
 				continue
 			}
+			if project != nil && !project.ShareIntents {
+				p.Intent = ""
+				p.Status = lifecycleStatusJSON(p.Status)
+			}
 			claims = append(claims, map[string]any{
 				"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent,
 				"session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
@@ -439,7 +459,10 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 // GET /coordination/board includes terminal agent cards retained for seven days.
 func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
-	scope := coordinationScope(agent)
+	scope, project, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
+	if !ok {
+		return
+	}
 	leases, err := s.store.RecentAgentLeases(r.Context(), scope)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to get agent board: "+err.Error())
@@ -450,6 +473,13 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to get active board: "+err.Error())
 		return
 	}
+	leases = sanitizeProjectLeases(project, leases)
+	active = sanitizeProjectLeases(project, active)
+	if project != nil && !project.ShareIntents {
+		for i := range intents {
+			intents[i].Intent = ""
+		}
+	}
 	claims := make([]map[string]any, 0, len(active)+len(leases))
 	for _, l := range active {
 		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status})
@@ -457,6 +487,10 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	presence, err := s.store.FreshPresence(r.Context(), scope, "")
 	if err == nil {
 		for _, p := range presence {
+			if project != nil && !project.ShareIntents {
+				p.Intent = ""
+				p.Status = lifecycleStatusJSON(p.Status)
+			}
 			claims = append(claims, map[string]any{"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent, "session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt, "status": p.Status})
 		}
 	}
@@ -489,13 +523,11 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
-	scopeKey := coordinationScope(agent)
-	var normalizeErr error
-	req.Resource, req.RepoName, normalizeErr = s.normalizeCoordinationResource(r.Context(), scopeKey, req.Resource, req.RepoID, req.RepoName)
-	if normalizeErr != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to resolve repository identity")
+	scopeKey, _, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
 		return
 	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
 	if req.Resource == "" || req.Intent == "" {
 		httpError(w, http.StatusBadRequest, "resource and intent are required")
 		return
@@ -503,7 +535,7 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 
 	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
-	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session")
+	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session", req.RepoID)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to log intent: "+err.Error())
 		return
@@ -521,6 +553,8 @@ func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Reque
 	}
 	var req struct {
 		Resource     string `json:"resource"`
+		RepoID       string `json:"repo_id"`
+		RepoName     string `json:"repo_name"`
 		OtherSession string `json:"other_session"`
 		Message      string `json:"message"`
 		SessionID    string `json:"session_id"`
@@ -539,13 +573,18 @@ func (s *Server) coordinationConflictNotice(w http.ResponseWriter, r *http.Reque
 		httpError(w, http.StatusBadRequest, "conflict notice fields are too long")
 		return
 	}
-	notified, err := s.store.NotifyConflictPair(r.Context(), coordinationScope(agent), agent.ID, session, req.OtherSession, req.Resource, req.Tool, req.Message)
+	scopeKey, _, resource, repoID, repoName, ok := s.coordinationProjectResource(w, r, agent, req.Resource, req.RepoID, req.RepoName)
+	if !ok {
+		return
+	}
+	req.Resource, req.RepoID, req.RepoName = resource, repoID, repoName
+	notified, err := s.store.NotifyConflictPair(r.Context(), scopeKey, agent.ID, session, req.OtherSession, req.Resource, req.Tool, req.Message)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to notify conflict pair")
 		return
 	}
 	if notified {
-		s.changed(coordinationScope(agent))
+		s.changed(scopeKey)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"notified": notified})
 }
@@ -564,11 +603,11 @@ func (s *Server) coordWriteAllowed(w http.ResponseWriter, a Agent) bool {
 // true; an exclusive claim returns false and goes to the lease, which refuses
 // it while others hold the resource shared. Shared holds and exclusive leases
 // are checked under the same per-resource lock, so they can't both pass.
-func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent, scopeKey, sessionID, resource, mode, intent string, ttl time.Duration) bool {
+func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent, scopeKey, sessionID, resource, mode, intent string, ttl time.Duration, repoIDs ...string) bool {
 	if mode == "exclusive" {
 		return false
 	}
-	blocker, err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl)
+	blocker, err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl, repoIDs...)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to hold: "+err.Error())
 		return true

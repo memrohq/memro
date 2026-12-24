@@ -104,6 +104,12 @@ const streamPing = 25 * time.Second
 // the conflict log changed; clients then refetch /coordination/active or
 // /coordination/events. A comment every 25 s keeps proxies from closing it.
 func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	repoID := r.URL.Query().Get("repo_id")
+	scope, _, ok := s.coordinationProjectScope(w, r, a, repoID)
+	if !ok {
+		return
+	}
 	rc := http.NewResponseController(w)
 	// The server's write timeout is for ordinary requests; a stream stays open.
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -111,7 +117,7 @@ func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no")
-	ch, done := s.stream.subscribe(coordinationScope(agentFrom(r)))
+	ch, done := s.stream.subscribe(scope)
 	defer done()
 
 	if _, err := fmt.Fprint(w, "event: ready\ndata: {}\n\n"); err != nil || rc.Flush() != nil {
@@ -124,6 +130,9 @@ func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ch:
+			if _, _, ok := s.coordinationProjectScope(w, r, a, repoID); !ok {
+				return
+			}
 			fmt.Fprint(w, "event: change\ndata: {}\n\n")
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")

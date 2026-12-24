@@ -305,6 +305,13 @@ export function checkURL(url, what) {
 }
 
 async function request(api, route, { method = "GET", json, key } = {}) {
+  const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    json = { ...json, repo_id: repoID, repo_name: repoOf(process.cwd()) };
+  }
   let res;
   try {
     res = await fetch(api + route, {

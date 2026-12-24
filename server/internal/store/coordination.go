@@ -35,6 +35,7 @@ const (
 type Lease struct {
 	ID             uuid.UUID       `json:"id"`
 	ScopeKey       string          `json:"scope_key"`
+	RepoID         string          `json:"repo_id,omitempty"`
 	Resource       string          `json:"resource"`
 	HolderAgentID  string          `json:"holder_agent_id"`
 	HolderSession  string          `json:"holder_session"`
@@ -64,6 +65,7 @@ func (s *Store) UpdateLeaseStatus(ctx context.Context, scopeKey, agentID, sessio
 type Intent struct {
 	ID        uuid.UUID `json:"id"`
 	ScopeKey  string    `json:"scope_key"`
+	RepoID    string    `json:"repo_id,omitempty"`
 	Resource  string    `json:"resource"`
 	AgentID   string    `json:"agent_id"`
 	Session   string    `json:"session"`
@@ -306,7 +308,11 @@ func clampTTL(ttl time.Duration) time.Duration {
 }
 
 // ClaimLease attempts to atomically acquire or extend a lease.
-func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration) (*ClaimResult, error) {
+func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, repoIDs ...string) (*ClaimResult, error) {
+	repoID := ""
+	if len(repoIDs) > 0 {
+		repoID = NormalizeRepoID(repoIDs[0])
+	}
 	resource = NormalizeResource(resource)
 	if resource == "" {
 		return nil, fmt.Errorf("resource is required")
@@ -426,8 +432,9 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			var newExpires time.Time
 			if err := tx.QueryRow(ctx, `UPDATE coordination_leases
 				SET expires_at = NOW() + $2, heartbeat_at = NOW(),
-					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END
-				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent).Scan(&newExpires); err != nil {
+					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END,
+					repo_id = CASE WHEN $4 != '' THEN $4 ELSE repo_id END
+				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent, repoID).Scan(&newExpires); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(ctx); err != nil {
@@ -496,11 +503,11 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	leaseID := uuid.New()
 	var expiresAt time.Time
 	err = tx.QueryRow(ctx, `INSERT INTO coordination_leases 
-		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7)
+		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, repo_id)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7, $8)
 		ON CONFLICT (scope_key, resource) WHERE released_at IS NULL DO NOTHING
 		RETURNING expires_at`,
-		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl).Scan(&expiresAt)
+		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl, repoID).Scan(&expiresAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "23505") {
@@ -760,12 +767,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	var leaseRows pgx.Rows
 	var err error
 	if resourcePrefix != "" {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -779,7 +786,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	for leaseRows.Next() {
 		var l Lease
 		if err := leaseRows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent,
-			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status, &l.RepoID); err != nil {
 			return nil, nil, err
 		}
 		leases = append(leases, l)
@@ -790,12 +797,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 	var intentRows pgx.Rows
 	if resourcePrefix != "" {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, '')
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, '')
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -808,7 +815,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	intents := []Intent{}
 	for intentRows.Next() {
 		var it Intent
-		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode); err != nil {
+		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode, &it.RepoID); err != nil {
 			return nil, nil, err
 		}
 		intents = append(intents, it)
@@ -822,7 +829,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 // RecentAgentLeases returns live agent cards and terminal cards retained for seven days.
 func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 		FROM coordination_leases
 		WHERE scope_key=$1 AND resource LIKE 'agents/%' AND (released_at IS NULL OR released_at > NOW() - INTERVAL '7 days')
 		ORDER BY COALESCE(released_at, heartbeat_at) DESC`, scopeKey)
@@ -833,7 +840,7 @@ func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease
 	out := []Lease{}
 	for rows.Next() {
 		var l Lease
-		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status, &l.RepoID); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
@@ -842,7 +849,11 @@ func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease
 }
 
 // LogIntent records a soft, non-blocking intent.
-func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool) (*Intent, error) {
+func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool, repoIDs ...string) (*Intent, error) {
+	repoID := ""
+	if len(repoIDs) > 0 {
+		repoID = NormalizeRepoID(repoIDs[0])
+	}
 	sessionID = sessionOrDefault(sessionID)
 	resource = NormalizeResource(resource)
 	if resource == "" {
@@ -855,13 +866,13 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	// inbox. A person's messages always go in: two "yes" answer two prompts.
 	if !fromPerson && sessionID != "user" {
 		var same Intent
-		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6)
+		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6), repo_id=CASE WHEN $8 != '' THEN $8 ELSE repo_id END
 			WHERE id = (SELECT id FROM coordination_intents
 				WHERE scope_key = $1 AND (resource COLLATE "C") = $2 AND session = $3 AND intent = $4 AND agent_id = $5
 				  AND created_at > NOW() - $7::interval AND expires_at > NOW()
 				ORDER BY created_at DESC LIMIT 1)
 			RETURNING id, created_at, expires_at`,
-			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String()).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
+			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String(), repoID).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
 		if err == nil {
 			same.ScopeKey, same.Resource, same.AgentID, same.Session, same.Intent = scopeKey, resource, agentID, sessionID, intent
 			return &same, nil
@@ -873,16 +884,17 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
-		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8)
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, repo_id)
+		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8, $9)
 		RETURNING created_at, expires_at`,
-		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson).Scan(&createdAt, &expiresAt)
+		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson, repoID).Scan(&createdAt, &expiresAt)
 	if err != nil {
 		return nil, err
 	}
 	return &Intent{
 		ID:         id,
 		ScopeKey:   scopeKey,
+		RepoID:     repoID,
 		Resource:   resource,
 		AgentID:    agentID,
 		Session:    sessionID,

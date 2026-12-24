@@ -73,6 +73,67 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 	return nil
 }
 
+// ReplacePresenceInScopes atomically replaces one machine's team and project
+// presence snapshot while retaining the team heartbeat used by command runners.
+func (s *Store) ReplacePresenceInScopes(ctx context.Context, teamScope, machine string, scopedRows map[string][]Presence, projectScopes []string) error {
+	machine = NormalizeMachineID(machine)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	projectPrefix := strings.TrimPrefix(teamScope, "team:")
+	projectPrefix = "project:" + projectPrefix + ":"
+	if _, err := tx.Exec(ctx, `DELETE FROM coordination_presence WHERE machine_id=$1 AND
+		(scope_key=$2 OR left(scope_key,length($3))=$3)`, machine, teamScope, projectPrefix); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM coordination_machine_syncs WHERE machine_id=$1
+		AND left(scope_key,length($2))=$2 AND NOT(scope_key=ANY($3::text[]))`, machine, projectPrefix, projectScopes); err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, scope := range append([]string{teamScope}, projectScopes...) {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key,machine_id,updated_at) VALUES($1,$2,$3)
+			ON CONFLICT(scope_key,machine_id) DO UPDATE SET updated_at=EXCLUDED.updated_at`, scope, machine, now); err != nil {
+			return err
+		}
+	}
+	for scope, rows := range scopedRows {
+		if len(rows) == 0 {
+			continue
+		}
+		sessions, resources, intents := make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows))
+		repos, modes, since, statuses := make([]string, len(rows)), make([]string, len(rows)), make([]time.Time, len(rows)), make([]string, len(rows))
+		for i, row := range rows {
+			sessions[i] = sessionOrDefault(row.Session)
+			resources[i] = NormalizeResourceForRepo(row.Resource, row.RepoID, row.RepoName)
+			intents[i], repos[i], modes[i], since[i] = row.Intent, NormalizeRepoID(row.RepoID), row.SyncMode, row.Since
+			if modes[i] != "fast" {
+				modes[i] = "batch"
+			}
+			if since[i].IsZero() {
+				since[i] = now
+			}
+			if json.Valid(row.Status) {
+				statuses[i] = string(row.Status)
+			} else {
+				statuses[i] = "{}"
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_presence(scope_key,machine_id,session,resource,intent,repo_id,sync_mode,since,status)
+			SELECT $1,$2,s,r,i,repo,mode,t,st::jsonb FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::timestamptz[],$9::text[])
+			AS u(s,r,i,repo,mode,t,st)`, scope, machine, sessions, resources, intents, repos, modes, since, statuses); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	metrics.CoordinationMachineSyncs.Inc()
+	return nil
+}
+
 // RecordAgentHistory keeps local-coordinator terminal cards after their live presence is removed.
 func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string, rows []Presence) error {
 	for _, row := range rows {
@@ -109,9 +170,9 @@ func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string
 		if since.IsZero() {
 			since = time.Now()
 		}
-		if _, err := s.Pool.Exec(ctx, `INSERT INTO coordination_leases (id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW(), NOW(), $8, $9::jsonb)
-			ON CONFLICT DO NOTHING`, uuid.New(), scopeKey, resource, agentID, row.Session, intent, since, releaseStatus, string(row.Status)); err != nil {
+		if _, err := s.Pool.Exec(ctx, `INSERT INTO coordination_leases (id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, status, repo_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW(), NOW(), $8, $9::jsonb, $10)
+			ON CONFLICT DO NOTHING`, uuid.New(), scopeKey, resource, agentID, row.Session, intent, since, releaseStatus, string(row.Status), NormalizeRepoID(row.RepoID)); err != nil {
 			return err
 		}
 	}

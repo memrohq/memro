@@ -25,7 +25,11 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 		httpError(w, http.StatusBadRequest, "machine_id is required")
 		return
 	}
-	scope := coordinationScope(a)
+	repoID := r.URL.Query().Get("repo_id")
+	scope, _, ok := s.coordinationProjectScope(w, r, a, repoID)
+	if !ok {
+		return
+	}
 	found, err := s.store.MachineSyncedRecently(r.Context(), scope, machine)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to verify machine")
@@ -78,6 +82,9 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil || rc.Flush() != nil {
 				return
 			}
+		}
+		if _, _, ok := s.coordinationProjectScope(w, r, a, repoID); !ok {
+			return
 		}
 		events, err := s.store.CoordinationPushEvents(r.Context(), scope, cursor, 200)
 		if err != nil {
