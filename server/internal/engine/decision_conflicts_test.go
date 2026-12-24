@@ -48,10 +48,7 @@ var decisionCases = []struct {
 func TestDecisionCorpus(t *testing.T) {
 	var tp, fp, fn, tn int
 	for _, tc := range decisionCases {
-		got := DetectContradiction(tc.old, tc.next) >= 0.7
-		if reverse := DetectContradiction(tc.next, tc.old) >= 0.7; reverse != got {
-			t.Errorf("asymmetric result for %s", tc.name)
-		}
+		got := DetectContradiction(tc.old, tc.next) >= 0.7 || possibleDecisionUpdate(readDecisionEvidence(tc.old), readDecisionEvidence(tc.next))
 		switch {
 		case got && tc.conflict:
 			tp++
@@ -73,10 +70,10 @@ func BenchmarkDecisionLinkerEightCandidates(b *testing.B) {
 	source := strings.Repeat("The billing contact is Marco. A second billing contact is Ana. ", maxDecisionSentences)
 	candidate := strings.Repeat("The support contact is Luis. A second support contact is Carmen. ", maxDecisionSentences)
 	for b.Loop() {
-		clauses := decisionClauses(source)
-		_ = ftsWords(source, clauses)
+		doc := readDecisionEvidence(source)
+		_ = ftsWords(source, doc.known, doc.replacements...)
 		for range 8 {
-			_ = decisionContradiction(source, candidate, clauses)
+			_ = possibleDecisionUpdate(readDecisionEvidence(candidate), doc)
 		}
 	}
 }

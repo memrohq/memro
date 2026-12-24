@@ -1049,6 +1049,9 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 
 	for i := 0; i < len(results); i++ {
 		for j := i + 1; j < len(results); j++ {
+			if hasDecisionParagraph(results[i].Content) || hasDecisionParagraph(results[j].Content) {
+				continue // Do not hide a paragraph based on one suspected change.
+			}
 			conf := DetectContradictionWithIntent(results[i].Content, results[j].Content, agg)
 			// A restatement makes the older copy redundant, except when counting
 			// ("how many tanks do I currently have"), where repeats are separate items.
@@ -1559,11 +1562,13 @@ func (e *Engine) MemoryChain(ctx context.Context, agentID string, tenantID uuid.
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	rows, err := e.pool.Query(ctx, `SELECT m.id::TEXT, m.content, r.relation_type, COALESCE(r.confidence, 1.0)::REAL
+	rows, err := e.pool.Query(ctx, `SELECT m.id::TEXT, m.content,
+		CASE WHEN r.relation_type = 'associated' AND r.metadata->>'basis' = $4 THEN $4::text ELSE r.relation_type END,
+		COALESCE(r.confidence, 1.0)::REAL
 		FROM memory_relations r
 		JOIN memories m ON m.id = CASE WHEN r.source_memory_id = $1 THEN r.target_memory_id ELSE r.source_memory_id END
 		WHERE (r.source_memory_id = $1 OR r.target_memory_id = $1) AND r.tenant_id = $2 AND m.agent_id = $3
-		ORDER BY r.created_at`, id, tenantID, agentID)
+		ORDER BY r.created_at`, id, tenantID, agentID, possibleUpdateBasis)
 	if err != nil {
 		return nil, err
 	}
@@ -1625,23 +1630,50 @@ func (e *Engine) TemporalStats(ctx context.Context, agentID string, tenantID uui
 	return st, rows.Err()
 }
 
-// ConflictAnalysis summarizes the contradictions Evolve has recorded.
+type PossibleUpdate struct {
+	NewerMemoryID uuid.UUID `json:"newer_memory_id"`
+	OlderMemoryID uuid.UUID `json:"older_memory_id"`
+	Confidence    float32   `json:"confidence"`
+}
+
+// ConflictAnalysis summarizes recorded updates and possible updates.
 type ConflictAnalysis struct {
-	TotalConflicts        int64   `json:"total_conflicts"`
-	UnresolvedConflicts   int64   `json:"unresolved_conflicts"`
-	AvgResolutionTimeSecs float64 `json:"avg_resolution_time_sec"`
+	TotalConflicts        int64            `json:"total_conflicts"`
+	UnresolvedConflicts   int64            `json:"unresolved_conflicts"`
+	AvgResolutionTimeSecs float64          `json:"avg_resolution_time_sec"`
+	PossibleUpdateCount   int64            `json:"possible_update_count"`
+	PossibleUpdates       []PossibleUpdate `json:"possible_updates,omitempty"`
 }
 
 func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID uuid.UUID) (*ConflictAnalysis, error) {
 	var a ConflictAnalysis
-	// A conflict counts as unresolved while both sides are still trusted.
-	err := e.pool.QueryRow(ctx, `SELECT COUNT(*),
-			COUNT(*) FILTER (WHERE COALESCE(s.confidence, 1.0) > 0.3 AND COALESCE(t.confidence, 1.0) > 0.3)
-		FROM memory_relations r
-		JOIN memories s ON s.id = r.source_memory_id
-		JOIN memories t ON t.id = r.target_memory_id
-		WHERE r.relation_type = 'updates' AND r.created_by = $1 AND r.tenant_id = $2`, agentID, tenantID).
-		Scan(&a.TotalConflicts, &a.UnresolvedConflicts)
+	// Include candidate IDs for mee_resolve without returning memory text.
+	var possible []byte
+	err := e.pool.QueryRow(ctx, `
+		WITH conflicts AS (
+			SELECT r.source_memory_id, r.target_memory_id, r.created_at,
+				COALESCE(r.confidence, 1.0)::REAL AS confidence,
+				r.relation_type = 'associated' AS possible,
+				COALESCE(s.confidence, 1.0) > 0.3 AND COALESCE(t.confidence, 1.0) > 0.3 AS trusted
+			FROM memory_relations r
+			JOIN memories s ON s.id = r.source_memory_id
+			JOIN memories t ON t.id = r.target_memory_id
+			WHERE r.created_by = $1 AND r.tenant_id = $2
+			  AND (r.relation_type = 'updates' OR
+			       (r.relation_type = 'associated' AND r.metadata->>'basis' = $3
+			        AND s.agent_id = $1 AND t.agent_id = $1
+			        AND NOT EXISTS (SELECT 1 FROM memory_relations u WHERE u.relation_type = 'updates'
+			                        AND u.source_memory_id = r.source_memory_id AND u.target_memory_id = r.target_memory_id)))
+		)
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE possible OR trusted), COUNT(*) FILTER (WHERE possible),
+			(SELECT jsonb_agg(p ORDER BY p.created_at DESC, p.newer_memory_id, p.older_memory_id)
+			 FROM (SELECT source_memory_id AS newer_memory_id, target_memory_id AS older_memory_id, confidence, created_at
+			       FROM conflicts WHERE possible ORDER BY created_at DESC, source_memory_id, target_memory_id LIMIT 20) p)
+		FROM conflicts`, agentID, tenantID, possibleUpdateBasis).
+		Scan(&a.TotalConflicts, &a.UnresolvedConflicts, &a.PossibleUpdateCount, &possible)
+	if err == nil && len(possible) > 0 {
+		err = json.Unmarshal(possible, &a.PossibleUpdates)
+	}
 	return &a, err
 }
 

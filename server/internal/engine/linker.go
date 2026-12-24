@@ -67,6 +67,8 @@ type candidateMemory struct {
 	DocumentDate time.Time
 	EventDate    *time.Time
 	EntityTags   []string
+	AgentID      string
+	ProjectID    *string
 }
 
 func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerConfig) error {
@@ -83,8 +85,8 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 			break
 		}
 	}
-	clauses := decisionClauses(m.Content)
-	words := ftsWords(m.Content, clauses)
+	evidence := readDecisionEvidence(m.Content)
+	words := ftsWords(m.Content, evidence.known, evidence.replacements...)
 	if len(specificTags) == 0 && words == "" {
 		return nil
 	}
@@ -105,13 +107,13 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	const whose = `((agent_id = $1 AND tenant_id = $2)
 			   OR ($8::uuid IS NOT NULL AND $7::text IS NOT NULL AND team_id = $8 AND project_id = $7 AND memory_type <> 'profile'))`
 	rows, err := e.pool.Query(ctx, `
-		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status
+		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status,agent_id,project_id
 		FROM memories
 		WHERE `+whose+` AND id != $3
 		  AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 		  AND (entity_tags && $4::text[] OR to_tsvector('english', content) @@ to_tsquery('english', NULLIF($6, '')))
-		ORDER BY (project_id IS NOT DISTINCT FROM $7::text) DESC,
-		         COALESCE(ts_rank(to_tsvector('english', content), to_tsquery('english', NULLIF($6, '')), 32), 0) DESC,
+		ORDER BY COALESCE(ts_rank(to_tsvector('english', content), to_tsquery('english', NULLIF($6, '')), 32), 0) DESC,
+		         (project_id IS NOT DISTINCT FROM $7::text) DESC,
 		         COALESCE(entity_tags && $4::text[], false) DESC,
 		         created_at DESC, id
 		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID)
@@ -123,7 +125,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	var candidates []candidateMemory
 	for rows.Next() {
 		var c candidateMemory
-		if err := rows.Scan(&c.ID, &c.Content, &c.CreatedAt, &c.DocumentDate, &c.EventDate, &c.EntityTags, &c.ValidFrom, &c.ValidUntil, &c.FactStatus); err != nil {
+		if err := rows.Scan(&c.ID, &c.Content, &c.CreatedAt, &c.DocumentDate, &c.EventDate, &c.EntityTags, &c.ValidFrom, &c.ValidUntil, &c.FactStatus, &c.AgentID, &c.ProjectID); err != nil {
 			return err
 		}
 		candidates = append(candidates, c)
@@ -147,12 +149,24 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 
 		// A newer fact replaces an older one when they contradict, or when it
 		// restates it (not for episodes: a repeated event is a second event).
-		conf, basis := decisionContradiction(m.Content, cand.Content, clauses), "contradiction"
-		if conf < 0.7 && m.MemoryType != domain.Episodic &&
-			!hasDecisionParagraph(m.Content) && !hasDecisionParagraph(cand.Content) && NearDuplicate(m.Content, cand.Content) {
+		long := hasDecisionParagraph(m.Content) || hasDecisionParagraph(cand.Content)
+		if long && candidateConfirmed(m.FactStatus, cand.FactStatus) {
+			linked, err := e.linkPossibleUpdate(ctx, m, cand, evidence)
+			if err != nil {
+				return err
+			}
+			if linked {
+				continue
+			}
+		}
+		conf, basis := float32(0), "contradiction"
+		if !long {
+			conf = DetectContradiction(m.Content, cand.Content)
+		}
+		if !long && conf < 0.7 && m.MemoryType != domain.Episodic && NearDuplicate(m.Content, cand.Content) {
 			conf, basis = 0.9, "duplicate"
 		}
-		if conf >= 0.7 && (m.FactStatus == "" || m.FactStatus == "confirmed") && (cand.FactStatus == "" || cand.FactStatus == "confirmed") {
+		if conf >= 0.7 && candidateConfirmed(m.FactStatus, cand.FactStatus) {
 			// Updates edge: directed newer -> older
 			newerID, olderID := determineTemporalOrder(m, cand)
 			if newerID == uuid.Nil {
@@ -192,7 +206,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 
 // ftsWords turns content into an OR full-text query of its distinctive words
 // ("deploys | moved | tuesdays"), or "" when there are none.
-func ftsWords(content string, clauses []decisionClause) string {
+func ftsWords(content string, clauses []decisionClause, replacements ...priorDecision) string {
 	var words []string
 	add := func(text string) {
 		for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
@@ -209,6 +223,16 @@ func ftsWords(content string, clauses []decisionClause) string {
 	}
 	// Reserve terms for the actual subject and value, even when the
 	// surrounding note has many alphabetically earlier words.
+	for _, r := range replacements {
+		add(strings.Join(r.past, " "))
+	}
+	for _, explicit := range []bool{true, false} {
+		for _, r := range replacements {
+			if r.explicit == explicit {
+				add(strings.Join(r.context, " "))
+			}
+		}
+	}
 	for _, clause := range clauses {
 		for _, match := range [][]string{clause.dropped, clause.only, clause.change, clause.timeOrPlace} {
 			if match != nil {
@@ -225,6 +249,47 @@ func ftsWords(content string, clauses []decisionClause) string {
 	}
 	add(content[:min(len(content), maxDecisionBytes)])
 	return strings.Join(words, " | ")
+}
+
+func candidateConfirmed(a, b string) bool {
+	return (a == "" || a == "confirmed") && (b == "" || b == "confirmed")
+}
+
+func (e *Engine) linkPossibleUpdate(ctx context.Context, m *domain.Memory, candidate candidateMemory, evidence decisionEvidence) (bool, error) {
+	// Both references must be reviewable by the account that owns the
+	// candidate. Cross-account review is a separate permission decision.
+	if candidate.AgentID != m.AgentID {
+		return false, nil
+	}
+	newer, older := determineTemporalOrder(m, candidate)
+	if newer == uuid.Nil {
+		return false, nil
+	}
+	peer := readDecisionEvidence(candidate.Content)
+	if !possibleUpdateScope(m.ProjectID, candidate.ProjectID, evidence.scope, peer.scope) {
+		return false, nil
+	}
+	prior, later := peer, evidence
+	if newer != m.ID {
+		prior, later = evidence, peer
+	}
+	if !possibleDecisionUpdate(prior, later) {
+		return false, nil
+	}
+	// Use the existing association type so a candidate cannot suppress facts
+	// through the updates path. The basis distinguishes it at review time.
+	meta, _ := json.Marshal(map[string]string{"basis": possibleUpdateBasis})
+	tag, err := e.pool.Exec(ctx, `
+		INSERT INTO memory_relations (id, tenant_id, source_memory_id, target_memory_id, relation_type, confidence, metadata, created_by)
+		VALUES ($1, $2, $3, $4, 'associated', $5, $6, $7)
+		ON CONFLICT (source_memory_id, target_memory_id, relation_type) DO UPDATE
+		SET metadata = EXCLUDED.metadata, confidence = EXCLUDED.confidence
+		WHERE memory_relations.metadata->>'basis' IS DISTINCT FROM $8`,
+		uuid.New(), m.TenantID, newer, older, possibleUpdateConfidence, meta, m.AgentID, possibleUpdateBasis)
+	if err == nil && tag.RowsAffected() > 0 {
+		metrics.GraphEdgesCreated.WithLabelValues(possibleUpdateBasis).Inc()
+	}
+	return err == nil, err
 }
 
 func (e *Engine) insertEdge(ctx context.Context, tenantID uuid.UUID, src, tgt uuid.UUID, rel domain.RelationType, conf float32, meta json.RawMessage, createdBy string) error {

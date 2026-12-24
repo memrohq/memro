@@ -127,15 +127,6 @@ func compareDecisionClauses(a, b []decisionClause) float32 {
 
 func hasDecisionParagraph(text string) bool {
 	// Also bound legacy evaluation for large, unpunctuated inputs.
-	return len(text) > maxDecisionClause || decisionBoundary.MatchString(text)
-}
-
-func decisionContradiction(a, b string, clauses []decisionClause) float32 {
-	if !hasDecisionParagraph(a) && !hasDecisionParagraph(b) {
-		// Explicit scope-and-value removal also works on two short notes.
-		if conf := DetectContradictionWithIntent(a, b, false); conf > 0 {
-			return conf
-		}
-	}
-	return compareDecisionClauses(clauses, decisionClauses(b))
+	return len(text) > maxDecisionClause || decisionBoundary.MatchString(text) ||
+		(len(text) > 100 && strings.ContainsRune(text, ';'))
 }

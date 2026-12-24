@@ -84,8 +84,8 @@ def get_supermemory_tools():
         Tool(
             name="get_memory_chain",
             description=(
-                "Get a memory and its recorded direct links, such as updates, associations, "
-                "or consolidation links. The related list can be empty."
+                "Get a memory and its recorded links, including updates, possible updates, "
+                "associations, or consolidation links. The related list can be empty."
             ),
             inputSchema={
                 "type": "object",
@@ -101,9 +101,9 @@ def get_supermemory_tools():
         Tool(
             name="find_contradictions",
             description=(
-                "Count recorded updates, including restatements, and those whose two memories "
-                "still have high enough confidence to be unresolved. This tool does not scan for "
-                "new contradictions. Use mee_resolve to compare a specific pair."
+                "Count recorded updates and unresolved possible updates. Returns the memory IDs "
+                "for up to 20 possible updates. Use mee_resolve to compare a pair. A possible "
+                "update keeps both memories visible. This tool does not scan for new contradictions."
             ),
             inputSchema={"type": "object", "properties": {}},
         ),
@@ -157,7 +157,7 @@ def get_supermemory_tools():
         ),
         Tool(
             name="mee_resolve",
-            description="Resolve a detected conflict between two memories using evidence-based scoring.",
+            description="Compare two memories by recency, access and confidence. Returns a recommendation without changing either memory.",
             inputSchema={
                 "type": "object",
                 "properties": {
