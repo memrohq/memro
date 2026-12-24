@@ -15,7 +15,7 @@ func TestLowQuotaWorkerDrainsAndHandsQueueToCapablePeer(t *testing.T) {
 	registerTaskWorker(e, owner.key, "host-b", "worker-b", 1)
 
 	var tasks []taskView
-	for _, title := range []string{"first queued task", "second queued task"} {
+	for _, title := range []string{"Migrate legacy alert status endpoint", "Document retry policy for audit exports"} {
 		status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
 			"repo": "memro", "title": title, "brief": "scheduled to the worker before its quota drains",
 			"assignee": "codex:runner-a", "machine": "host-a",
