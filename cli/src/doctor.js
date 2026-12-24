@@ -93,7 +93,7 @@ function codexHooksNeedReview(configFile, scope, cwd) {
   });
 }
 
-const keySource = (auth) => (auth.env ? `$${auth.env}` : auth.key ? "in the file" : "none");
+const keySource = (auth) => (auth.env ? `$${auth.env}` : auth.key ? "inline in config · use --env-key" : "none");
 
 function readJSONQuiet(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }

@@ -69,6 +69,14 @@ test("the project config wins over the global one, and its key is what gets chec
   assert.equal(globalRow.tools, 25);
 });
 
+test("doctor warns when a client config contains an inline API key without exposing it", async () => {
+  const inlineKey = "memro_sk_inline_secret_for_test";
+  claude.add({ mcpUrl: URL_, apiKey: inlineKey }, { scope: "project", cwd: PROJECT });
+  const [row] = await diagnose([claude], { cwd: PROJECT, inProject: true, check: async () => ({ ok: true, tools: 25 }) });
+  assert.match(row.keySource, /inline in config.*--env-key/);
+  assert.doesNotMatch(row.keySource, new RegExp(inlineKey));
+});
+
 const trustProject = () => {
   fs.mkdirSync(path.dirname(codex.file("user")), { recursive: true });
   fs.writeFileSync(codex.file("user"), `[projects.${JSON.stringify(PROJECT)}]\ntrust_level = "trusted"\n`);
