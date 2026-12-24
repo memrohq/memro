@@ -306,6 +306,7 @@ func (s *Server) Handler() http.Handler {
 	protected("PUT /coordination/settings", s.coordinationSettingsPut)
 	protected("POST /coordination/activity", s.coordinationActivityPost)
 	protected("GET /coordination/activity", s.coordinationActivityList)
+	protected("GET /coordination/timeline", s.coordinationTimeline)
 	protected("GET /coordination/stream", s.coordinationStream)
 	protected("GET /coordination/machines/stream", s.coordinationMachineStream)
 	protected("POST /coordination/sync", s.coordinationSync)
