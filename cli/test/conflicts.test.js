@@ -777,3 +777,33 @@ test("worktree ownership follows file holds, not a background process's folder (
     if (prev === undefined) delete process.env.MEMRO_HOOKS_DIR; else process.env.MEMRO_HOOKS_DIR = prev;
   }
 });
+
+test("a squash-merged stale checkout predicts no conflict; a real new edit on it still does (#334)", async () => {
+  const repo = path.join(TEMP, "squash-stale");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  const write = (dir, text) => fs.writeFileSync(path.join(dir, "guard.js"), `${text}\n`);
+  write(repo, "const mode = 'base';");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "base");
+  const stale = path.join(TEMP, "squash-stale-old");
+  git(repo, "worktree", "add", "-q", "-b", "old-feature", stale);
+  write(stale, "const mode = 'feature';");
+  git(stale, "commit", "-qam", "feature");
+  // main squash-merges the feature (same content, new commit), then rewrites the line again.
+  write(repo, "const mode = 'feature';");
+  git(repo, "commit", "-qam", "Squash: feature");
+  write(repo, "const mode = 'rewritten on main';");
+  git(repo, "commit", "-qam", "main moves on");
+  const fresh = path.join(TEMP, "squash-stale-new");
+  git(repo, "worktree", "add", "-q", "-b", "new-work", fresh);
+  write(fresh, "const mode = 'new work';");
+  git(fresh, "commit", "-qam", "new work");
+  const agent = (dir, branch) => ({ session: branch, branch, checkout: `${dir.replace(/\\/g, "/")}@${os.hostname()}`, repo_id: "r" });
+  const pair = () => predictLocalPair({ cwd: stale, first: agent(stale, "old-feature"), second: agent(fresh, "new-work"), repo: "repo", deadline: Date.now() + 20_000 });
+  assert.deepEqual(await pair(), [], "the stale checkout's only change already landed on main");
+  write(stale, "const mode = 'a new edit on the stale branch';");
+  const real = await pair();
+  assert.equal(real?.length, 1, "a real new edit on the stale checkout still warns");
+  assert.equal(real[0].path, "repo/guard.js");
+});

@@ -545,16 +545,36 @@ async function ownDiff(cwd, ref, target, paths, deadline) {
   return { base, files: parseDiffRanges(diff) };
 }
 
+// A side's version of a file that once existed on the target branch has
+// already landed there (a squash merge leaves no shared commit), so it is not
+// that side's own change. Looks back at most 300 commits per path (#334).
+async function landedOnTarget(cwd, ref, target, path, deadline) {
+  try {
+    const [blob, log] = await Promise.all([
+      runAsync(cwd, ["rev-parse", "--verify", "--quiet", `${ref}:${path}`], { deadline }),
+      runAsync(cwd, ["log", "--raw", "--no-abbrev", "--format=", "-n", "300", target, "--", path], { deadline }),
+    ]);
+    return Boolean(blob) && log.split("\n").some((line) => line.split(/\s+/)[3] === blob);
+  } catch (error) {
+    if (error.code === "MEMRO_SCAN_BUDGET") throw error;
+    return false;
+  }
+}
+
 async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
   const target = targetBranch(cwd, deadline);
   if (!target) return [];
   const [a, b] = await Promise.all([left, right].map(({ ref, branch }) =>
     ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || target, conflicts, deadline)));
   const overlaps = rangeOverlaps(a.files, b.files);
+  const landed = new Set();
+  await Promise.all(conflicts.flatMap((path) => [left, right].map(async ({ ref }) => {
+    if (await landedOnTarget(cwd, ref, target, path, deadline)) landed.add(path);
+  })));
   return conflicts.flatMap((path) => {
     const first = a.files.find((item) => item.path === path);
     const second = b.files.find((item) => item.path === path);
-    if (!first || !second) return [];
+    if (!first || !second || landed.has(path)) return [];
     const overlap = overlaps.find((item) => item.path === path);
     // Git can conflict on adjacent edits. Only trust that fallback when
     // neither side has inherited changes from a newer target.
@@ -592,8 +612,19 @@ function branchFor(agent, cwd, deadline) {
 }
 
 // The primary worktree is the landing target used by memro land.
+// The primary branch, or its origin copy when that is newer: a primary
+// checkout left behind would make main's own history look like branch edits.
 function targetBranch(cwd, deadline) {
-  return primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  const local = primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  if (!local) return "";
+  try {
+    const remote = `origin/${local}`;
+    run(cwd, ["rev-parse", "--verify", "--quiet", `refs/remotes/${remote}`], { deadline });
+    run(cwd, ["merge-base", "--is-ancestor", local, remote], { deadline });
+    return remote;
+  } catch {
+    return local;
+  }
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
