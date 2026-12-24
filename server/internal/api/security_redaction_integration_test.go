@@ -18,6 +18,7 @@ func TestSyncRedactsSecretStatusBeforeStorageAndOnRead(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 	const rawSecret = "memro_sk_abcdefghijklmnopqrstuvwxyz123456"
+	const bearerSecret = "abcdefghijklmnopqrstuvwxyz123456"
 	email := uniqueEmail("redaction")
 	owner, _ := e.dashboardSession(email)
 	u, err := e.st.GetUserByEmail(ctx, email, uuid.Nil)
@@ -44,7 +45,7 @@ func TestSyncRedactsSecretStatusBeforeStorageAndOnRead(t *testing.T) {
 		WHERE scope_key=$1 AND machine_id='machine-a' AND resource='repo/credentials.txt'`, scope).Scan(&storedIntent, &storedStatus); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(storedIntent+storedStatus, rawSecret) || strings.Contains(storedIntent+storedStatus, "ordinary-looking-secret") || !strings.Contains(storedIntent+storedStatus, redactionMarker) {
+	if strings.Contains(storedIntent+storedStatus, rawSecret) || strings.Contains(storedIntent+storedStatus, bearerSecret) || strings.Contains(storedIntent+storedStatus, "ordinary-looking-secret") || !strings.Contains(storedIntent+storedStatus, redactionMarker) {
 		t.Fatalf("sync stored unredacted secrets: intent=%q status=%s", storedIntent, storedStatus)
 	}
 	var storedStatusFields map[string]any
