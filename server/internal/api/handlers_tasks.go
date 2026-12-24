@@ -86,6 +86,9 @@ func taskSession(r *http.Request, a Agent) string {
 // authenticated credential before using it to identify a task worker.
 func taskWorker(r *http.Request, a Agent) store.TaskWorkerIdentity {
 	w := store.TaskWorkerIdentity{Session: safeTaskText(taskSession(r, a))}
+	if a.UserID != nil {
+		w.UserID = a.UserID.String()
+	}
 	switch {
 	case a.RunClaims != nil:
 		w.Principal = "workspace:" + a.RunClaims.WorkspaceID

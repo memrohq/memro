@@ -316,6 +316,8 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
 	protected("PUT /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
 	protected("DELETE /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
+	protected("GET /coordination/projects/{repo_id}/handoffs", s.coordinationPersonHandoff)
+	protected("POST /coordination/projects/{repo_id}/handoffs", s.coordinationPersonHandoff)
 	protected("POST /coordination/commands", s.coordinationCommandCreate)
 	protected("GET /coordination/commands", s.coordinationCommandPoll)
 	protected("POST /coordination/commands/receipt", s.coordinationCommandReceipt)

@@ -309,6 +309,14 @@ func clampTTL(ttl time.Duration) time.Duration {
 
 // ClaimLease attempts to atomically acquire or extend a lease.
 func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, repoIDs ...string) (*ClaimResult, error) {
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, nil, repoIDs...)
+}
+
+func (s *Store) ClaimLeaseForUser(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, userID, repoIDs...)
+}
+
+func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
 	repoID := ""
 	if len(repoIDs) > 0 {
 		repoID = NormalizeRepoID(repoIDs[0])
@@ -489,7 +497,8 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	// No active lease: pass on the last handoff note for this resource.
 	var handoffSummary, handoffFrom string
 	if errHandoff == nil {
-		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID) {
+		targetedToUser := userID != nil && prevHandoffTo != nil && *prevHandoffTo == "person:"+userID.String()
+		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID || targetedToUser) {
 			handoffSummary = *prevHandoffSummary
 			if prevHolder != nil {
 				handoffFrom = *prevHolder

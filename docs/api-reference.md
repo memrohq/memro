@@ -689,9 +689,24 @@ same route. `PUT` takes `{"resource":"memro/cli","owner_user_id":"<team user UUI
 and have access to the project. A deeper prefix takes precedence over its
 parent. Project members can read the map; other team members cannot.
 
-This first ownership slice is an explicit registry. CODEOWNERS import, owner
-notifications and review routing, person handoff, and availability-aware
-routing remain follow-up work.
+Path-owner lookups omit owners who no longer have project access.
+
+### 🔒 Project person handoff
+
+`POST /coordination/projects/{repo_id}/handoffs` reassigns the caller's queued
+or ready tasks and hands off their active holds to another project member.
+The request requires a summary; `to_user_id` is optional and defaults to the
+path owner who owns the most matching paths in the person's tasks and holds.
+Team owners and admins may pass `from_user_id` to hand off another person's
+work. The response records the task and hold counts.
+
+```json
+{"to_user_id":"<optional project member UUID>","summary":"Finish the CLI path and keep the coverage."}
+```
+
+`GET /coordination/projects/{repo_id}/handoffs` returns durable notifications
+for the authenticated receiver. The notice keeps the handoff summary after a
+reconnect. Running tasks stay with their current worker.
 
 ### 🔒 `POST /coordination/tasks`
 

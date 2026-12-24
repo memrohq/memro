@@ -117,7 +117,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	result, err := s.store.ClaimLease(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, req.RepoID)
+	result, err := s.store.ClaimLeaseForUser(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, agent.UserID, req.RepoID)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to claim lease: "+err.Error())
 		return
