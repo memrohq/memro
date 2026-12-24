@@ -19,7 +19,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -60,6 +60,7 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   execFileSync("git", ["init", "-q"], { cwd: repo });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
   assert.equal(resourceFor("src/cli.js", repo), "memro/src/cli.js");
+  assert.equal(repoName(repo), "memro");
   // Write may target a folder that doesn't exist yet.
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
@@ -146,6 +147,7 @@ test("an edit claims the file for this window and passes when granted", async ()
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
   assert.equal(fileClaims()[0].route, "/coordination/claim");
   assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.repo_name, repoName(TEST_DIR));
   assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });

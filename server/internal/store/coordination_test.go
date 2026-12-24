@@ -38,8 +38,15 @@ func TestNormalizeCoordinationIdentityParts(t *testing.T) {
 	if full != "memro/server/internal/api.go" || short != full {
 		t.Fatalf("canonical resource aliases differ: full=%q short=%q", full, short)
 	}
-	if got := NormalizeResourceForRepo(`memrohq/memro/cli\a.js`, web); got != "memro/cli/a.js" {
+	if got := NormalizeResourceForRepo(`memrohq/memro/cli\a.js`, web, "memro"); got != "memro/cli/a.js" {
 		t.Fatalf("hashed repo resource = %q, want memro/cli/a.js", got)
+	}
+	canonical := "memro/server/internal/api.go"
+	if got := NormalizeResourceForRepo(canonical, web); got != canonical {
+		t.Fatalf("canonical hashed-repo path changed: %q", got)
+	}
+	if got := NormalizeResourceForRepo("memrohq/memro/server/internal/api.go", web, "memro"); got != canonical {
+		t.Fatalf("owner-prefixed hashed-repo path = %q, want %q", got, canonical)
 	}
 	if got := NormalizeResourceForRepo("repo/nested/path/file.go", ""); got != "repo/nested/path/file.go" {
 		t.Fatalf("unscoped canonical path changed: %q", got)

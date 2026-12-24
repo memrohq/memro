@@ -156,10 +156,10 @@ func repositoryLocation(id string) (host, repoPath string) {
 }
 
 // NormalizeResourceForRepo stores file resources as <repo>/<path>. Repository
-// URLs let us remove the owner component; opaque repo hashes cannot, so a
-// resource with an owner/repo/path prefix is canonicalized from its own prefix.
+// URLs or an explicitly known repo name let us remove the owner component.
+// Opaque hashes alone are ambiguous, so unknown names leave paths unchanged.
 // Typed resources such as agents/ and inbox/ are left untouched.
-func NormalizeResourceForRepo(resource, repoID string) string {
+func NormalizeResourceForRepo(resource, repoID string, repoNames ...string) string {
 	resource = NormalizeResource(resource)
 	if resource == "" || strings.HasPrefix(resource, "agents/") || strings.HasPrefix(resource, "inbox/") || strings.HasPrefix(resource, "plans/") {
 		return resource
@@ -175,17 +175,44 @@ func NormalizeResourceForRepo(resource, repoID string) string {
 			return resource
 		}
 	}
-	// Hooks send a repository hash, which cannot reveal the repo name. For
-	// those calls, an owner/repo/path claim carries the repo name in its prefix.
-	// Do not infer this from arbitrary paths: repo/path may itself be nested.
-	if !isRepoHash(repoID) {
-		return resource
-	}
-	parts := strings.Split(resource, "/")
-	if len(parts) >= 4 {
-		return NormalizeResource(strings.Join(parts[1:], "/"))
+	// Hashes cannot reveal a repository name. Only remove an owner prefix when
+	// the caller or a stored presence row identifies the next segment as the
+	// repo name; segment count alone confuses owner/repo/path with repo/deep/path.
+	if isRepoHash(repoID) && len(repoNames) > 0 {
+		repoName := strings.Trim(strings.TrimSpace(repoNames[0]), "/")
+		if repoName != "" {
+			if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+				return resource
+			}
+			parts := strings.Split(resource, "/")
+			if len(parts) >= 3 && strings.EqualFold(parts[1], repoName) {
+				return NormalizeResource(strings.Join(parts[1:], "/"))
+			}
+		}
 	}
 	return resource
+}
+
+// CoordinationRepoName resolves the canonical first path segment already
+// associated with an opaque repo hash in this scope. Unknown hashes stay
+// unresolved so callers can preserve canonical repo/path names.
+func (s *Store) CoordinationRepoName(ctx context.Context, scopeKey, repoID string) (string, error) {
+	if !isRepoHash(strings.TrimSpace(repoID)) {
+		_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
+		return path.Base(strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")), nil
+	}
+	repoID = NormalizeRepoID(repoID)
+	var resource string
+	err := s.Pool.QueryRow(ctx, `SELECT resource FROM coordination_presence
+		WHERE scope_key=$1 AND repo_id=$2 AND resource !~ '^(agents|inbox|plans)/'
+		ORDER BY updated_at DESC LIMIT 1`, scopeKey, repoID).Scan(&resource)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.Split(resource, "/")[0], nil
 }
 
 func isRepoHash(repoID string) bool {

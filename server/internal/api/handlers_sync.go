@@ -42,11 +42,11 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range req.Leases {
 		req.Leases[i].Machine = req.MachineID
-		req.Leases[i].Resource = store.NormalizeResourceForRepo(req.Leases[i].Resource, req.Leases[i].RepoID)
+		req.Leases[i].Resource = store.NormalizeResourceForRepo(req.Leases[i].Resource, req.Leases[i].RepoID, req.Leases[i].RepoName)
 		req.Leases[i].RepoID = store.NormalizeRepoID(req.Leases[i].RepoID)
 	}
 	for i := range req.History {
-		req.History[i].Resource = store.NormalizeResourceForRepo(req.History[i].Resource, req.History[i].RepoID)
+		req.History[i].Resource = store.NormalizeResourceForRepo(req.History[i].Resource, req.History[i].RepoID, req.History[i].RepoName)
 		req.History[i].RepoID = store.NormalizeRepoID(req.History[i].RepoID)
 	}
 	agent := agentFrom(r)

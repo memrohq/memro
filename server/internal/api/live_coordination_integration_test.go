@@ -427,6 +427,7 @@ func TestCoordinationResourceCanonicalizationAcrossEntryPoints(t *testing.T) {
 		"machine_id": "machine-a",
 		"leases": []map[string]any{
 			{"resource": "memro/cli/a.js", "repo_id": repoID, "session": "local-a", "intent": "edit"},
+			{"resource": "memro/cli/a/b.js", "repo_id": repoID, "session": "local-nested", "intent": "edit"},
 			{"resource": `memro\\cli\\b.js`, "repo_id": repoID, "session": "local-b", "intent": "edit"},
 			{"resource": "memro/cli/legacy.js", "repo_id": repoID, "session": "local-c", "intent": "edit"},
 		},
@@ -440,6 +441,7 @@ func TestCoordinationResourceCanonicalizationAcrossEntryPoints(t *testing.T) {
 	}
 	for _, tc := range []struct{ path, session string }{
 		{"memrohq/memro/cli/a.js", "cloud-a"},
+		{"memro/cli/a/b.js", "cloud-nested"},
 		{"memro/cli/b.js", "cloud-b"},
 		{"memrohq/memro/cli/legacy.js", "cloud-c"},
 	} {
@@ -457,6 +459,14 @@ func TestCoordinationResourceCanonicalizationAcrossEntryPoints(t *testing.T) {
 		if !result.Granted || len(result.Elsewhere) == 0 || result.Elsewhere[0].Machine != "machine-a" {
 			t.Fatalf("claim %q should be granted with machine-a conflict, got %s", tc.path, body)
 		}
+	}
+	var canonical string
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT resource FROM coordination_leases
+		WHERE scope_key=$1 AND holder_session='cloud-nested' AND released_at IS NULL`, store.CoordinationScopeKey(uuid.Nil, nil, a.id)).Scan(&canonical); err != nil {
+		t.Fatal(err)
+	}
+	if canonical != "memro/cli/a/b.js" {
+		t.Fatalf("hook claim path = %q, want canonical repo/path", canonical)
 	}
 }
 
