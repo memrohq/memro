@@ -23,7 +23,7 @@ import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { taskCommand } from "./tasks.js";
+import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -77,6 +77,10 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
+                             Finish a board task by hand (or cancel it); task link
+                             <id> <pr-url> finishes it automatically when the PR
+                             merges or closes, which task sync, new and check notice
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -240,7 +244,7 @@ export function taskListText(result) {
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -253,7 +257,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
       options.allow_duplicate = true;
       continue;
     }
-    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine"] : ["--paths", "--repo", "--brief"];
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine", "--pr"] : ["--paths", "--repo", "--brief"];
     if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -262,12 +266,21 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     else if (name === "--brief") options.brief = value;
     else if (name === "--assignee") options.assignee = value;
     else if (name === "--machine") options.machine = value;
+    else if (name === "--pr") options.pr = value;
   }
   options.repo ||= repoIdentity(cwd);
   if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
   options.paths = normalizeTaskPaths(options.paths, options.repo);
   if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
+  if (options.pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(options.pr)) throw new Error("--pr needs a GitHub pull request URL");
+  // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
+  try {
+    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState });
+    for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
+  } catch {
+    // Best effort: without gh or the network the check still runs.
+  }
   const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
   if (verb === "new" && options.assignee) body.assignee = options.assignee;
   if (verb === "new" && options.machine) body.machine = options.machine;
@@ -291,6 +304,12 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     const lines = overlapLines(data?.overlaps || []);
     out(lines.length ? lines.join("\n") : "No overlapping work found.");
   } else {
+    if (options.pr && data?.id) {
+      const linked = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(data.id)}`, {
+        method: "PUT", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ pr_url: options.pr }),
+      });
+      if (!linked.ok) out(`Created the task, but couldn't link ${options.pr}; run \`memro task link ${data.id} ${options.pr}\`.`);
+    }
     const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
     out(lines.join("\n"));
   }

@@ -9,7 +9,7 @@ import path from "node:path";
 import { execFileSync } from "../src/child.js";
 import { main, taskListText, taskOverlapCommand } from "../src/cli.js";
 import { repoIdentity } from "../src/hook.js";
-import { taskCommand } from "../src/tasks.js";
+import { syncTaskPRs, taskCommand } from "../src/tasks.js";
 
 test("task new defaults the repo identity, normalizes paths, and posts a new task", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "memro-task-overlap-new-"));
@@ -246,4 +246,87 @@ test("task reviewer rejects agent labels and non-UUID values", async () => {
   await assert.rejects(taskCommand(["add", "Reviewable", "--brief", "Do it", "--base", "main", "--reviewer", "codex:reviewer"], {
     api: "https://memro.test", key: "fake", cwd: "/tmp", fetchImpl: async () => new Response("{}"), out: () => {},
   }), /human user UUID/);
+});
+
+const PR = "https://github.com/memrohq/memro/pull/324";
+const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status });
+
+test("task sync completes merged-PR tasks, cancels closed ones and leaves the rest", async () => {
+  const finishes = [];
+  const tasks = [
+    { id: "t-merged", title: "Merged work", state: "ready", result: { pr_url: PR } },
+    { id: "t-closed", title: "Closed work", state: "queued", result: { pr_url: PR.replace("324", "325") } },
+    { id: "t-open", title: "Open PR", state: "ready", result: { pr_url: PR.replace("324", "326") } },
+    { id: "t-nolink", title: "No PR", state: "ready", result: null },
+    { id: "t-running", title: "Dispatcher run", state: "running", result: { pr_url: PR.replace("324", "327") } },
+  ];
+  const states = { [PR]: { state: "MERGED", commit: "b0ec44ed6" }, [PR.replace("324", "325")]: { state: "CLOSED", commit: "" }, [PR.replace("324", "326")]: { state: "OPEN", commit: "" } };
+  const looked = [];
+  const finished = await syncTaskPRs({
+    api: "https://memro.test", key: "fake", repo: "memro",
+    prState: (url) => { looked.push(url); return states[url] || null; },
+    fetchImpl: async (url, init = {}) => {
+      if (!init.method) {
+        assert.equal(url, "https://memro.test/coordination/tasks?repo=memro");
+        return jsonResponse({ tasks });
+      }
+      finishes.push({ url, body: JSON.parse(init.body) });
+      return jsonResponse({ ok: true });
+    },
+  });
+  assert.deepEqual(finishes, [
+    { url: "https://memro.test/coordination/tasks/t-merged/finish", body: { state: "completed", pr_url: PR, merge_commit: "b0ec44ed6" } },
+    { url: "https://memro.test/coordination/tasks/t-closed/finish", body: { state: "cancelled", pr_url: PR.replace("324", "325"), note: "PR closed without merging" } },
+  ]);
+  assert.deepEqual(finished.map((t) => [t.id, t.state]), [["t-merged", "completed"], ["t-closed", "cancelled"]]);
+  assert.equal(looked.includes(PR.replace("324", "327")), false, "tasks a dispatcher worker holds are not looked up");
+});
+
+test("task check finishes merged-PR tasks before asking for overlaps", async () => {
+  const calls = [];
+  const output = [];
+  await taskOverlapCommand(["check", "Finish tasks", "--repo", "memro", "--paths", "server/internal/store/tasks.go"], {
+    api: "https://memro.test", key: "fake",
+    prState: () => ({ state: "MERGED", commit: "abc1234" }),
+    fetchImpl: async (url, init = {}) => {
+      calls.push(`${init.method || "GET"} ${url.replace("https://memro.test", "")}`);
+      if (!init.method) return jsonResponse({ tasks: [{ id: "t1", title: "Old work", state: "ready", result: { pr_url: PR } }] });
+      if (url.endsWith("/finish")) return jsonResponse({ ok: true });
+      return jsonResponse({ overlaps: [] });
+    },
+    out: (value) => output.push(value),
+  });
+  assert.deepEqual(calls, ["GET /coordination/tasks?repo=memro", "POST /coordination/tasks/t1/finish", "POST /coordination/tasks/overlaps"]);
+  assert.equal(output[0], "Completed t1: Old work (its PR merged)");
+});
+
+test("task new --pr links the PR after creating the task, and rejects other URLs", async () => {
+  const calls = [];
+  await taskOverlapCommand(["new", "Linked work", "--repo", "memro", "--brief", "b", "--paths", "cli/src", "--pr", PR], {
+    api: "https://memro.test", key: "fake", prState: () => null,
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url: url.replace("https://memro.test", ""), body: init.body ? JSON.parse(init.body) : null });
+      if (!init.method) return jsonResponse({ tasks: [] });
+      if (init.method === "PUT") return jsonResponse({ id: "t9" });
+      return jsonResponse({ id: "t9", title: "Linked work" }, 201);
+    },
+    out: () => {},
+  });
+  assert.deepEqual(calls.slice(-1)[0], { method: "PUT", url: "/coordination/tasks/t9", body: { pr_url: PR } });
+  await assert.rejects(taskOverlapCommand(["new", "x", "--repo", "memro", "--brief", "b", "--paths", "cli", "--pr", "https://example.com/pull/1"], { api: "https://memro.test", key: "fake" }), /GitHub pull request URL/);
+});
+
+test("task done and task link call the finish and update endpoints", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push({ method: init.method, url: url.replace("https://memro.test", ""), body: JSON.parse(init.body) }); return jsonResponse({ ok: true }); };
+  const opts = { api: "https://memro.test", key: "fake", fetchImpl, out: () => {} };
+  await taskCommand(["done", "t1", "--pr", PR, "--commit", "abc1234"], opts);
+  await taskCommand(["done", "t2", "--cancel", "--note", "superseded"], opts);
+  await taskCommand(["link", "t3", PR], opts);
+  assert.deepEqual(calls, [
+    { method: "POST", url: "/coordination/tasks/t1/finish", body: { state: "completed", pr_url: PR, merge_commit: "abc1234" } },
+    { method: "POST", url: "/coordination/tasks/t2/finish", body: { state: "cancelled", note: "superseded" } },
+    { method: "PUT", url: "/coordination/tasks/t3", body: { pr_url: PR } },
+  ]);
+  await assert.rejects(taskCommand(["link", "t3", "not-a-pr"], opts), /Usage: memro task link/);
 });

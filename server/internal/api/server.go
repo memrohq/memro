@@ -347,6 +347,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
 	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
 	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
+	protected("POST /coordination/tasks/{id}/finish", s.coordinationTaskFinish)
 	protected("GET /coordination/tasks/{id}/events", s.coordinationTaskEvents)
 	public("GET /coordination/tasks/{id}/attempts/{attempt_id}/bundle", s.coordinationTaskBundle)
 	protected("POST /coordination/workers", s.coordinationWorkerRegister)

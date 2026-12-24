@@ -331,6 +331,64 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	writeRedactedJSON(w, 201, t)
 }
 
+// POST /coordination/tasks/{id}/finish {"state":"completed"|"cancelled",
+// "pr_url","merge_commit","note"}: finishes a task no dispatcher worker holds,
+// such as an interactive agent's task whose PR merged or closed (#324).
+func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
+		return
+	}
+	id, err := taskID(r)
+	if err != nil {
+		httpError(w, 400, "Invalid task id")
+		return
+	}
+	var req struct {
+		State       string `json:"state"`
+		PRURL       string `json:"pr_url"`
+		MergeCommit string `json:"merge_commit"`
+		Note        string `json:"note"`
+	}
+	if err = decodeRedactedJSON(body(r), &req); err != nil || (req.State != "completed" && req.State != "cancelled") {
+		httpError(w, 400, `state must be "completed" or "cancelled"`)
+		return
+	}
+	req.PRURL = strings.TrimSpace(req.PRURL)
+	if req.PRURL != "" && !taskPRURL.MatchString(req.PRURL) {
+		httpError(w, 400, "pr_url must be a GitHub pull request URL")
+		return
+	}
+	req.MergeCommit = strings.TrimSpace(req.MergeCommit)
+	if req.MergeCommit != "" && !taskCommitSHA.MatchString(req.MergeCommit) {
+		httpError(w, 400, "merge_commit must be a commit SHA")
+		return
+	}
+	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)))
+	if errors.Is(err, store.ErrTaskNotFound) {
+		httpError(w, 404, "Task not found")
+		return
+	}
+	if errors.Is(err, store.ErrTaskTransition) {
+		httpError(w, 409, err.Error())
+		return
+	}
+	if err != nil {
+		taskInternalError(w, "Failed to finish task", err)
+		return
+	}
+	s.changed(t.ScopeKey)
+	writeRedactedJSON(w, 200, t)
+}
+
+var (
+	taskPRURL     = regexp.MustCompile(`^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$`)
+	taskCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+)
+
 func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {
@@ -860,9 +918,34 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		Paths    *[]string               `json:"paths"`
 		Assignee *string                 `json:"assignee"`
 		Machine  json.RawMessage         `json:"machine"`
+		PRURL    *string                 `json:"pr_url"`
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, 400, "invalid task update")
+		return
+	}
+	if req.PRURL != nil {
+		// Linking a PR lets the task finish when the PR merges or closes (#324).
+		if req.Assignee != nil || len(req.Machine) > 0 || req.After != nil || req.Requires != nil || req.Paths != nil {
+			httpError(w, 400, "pr_url cannot be combined with other task updates")
+			return
+		}
+		url := strings.TrimSpace(*req.PRURL)
+		if !taskPRURL.MatchString(url) {
+			httpError(w, 400, "pr_url must be a GitHub pull request URL")
+			return
+		}
+		t, err := s.store.LinkTaskPR(r.Context(), coordinationScope(a), id, url, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "Task not found")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to link pull request", err)
+			return
+		}
+		s.changed(t.ScopeKey)
+		writeRedactedJSON(w, 200, t)
 		return
 	}
 	assignmentUpdate := req.Assignee != nil || len(req.Machine) > 0

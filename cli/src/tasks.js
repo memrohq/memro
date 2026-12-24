@@ -18,6 +18,43 @@ function defaultTargetBranch(cwd) {
   throw new Error("Couldn't determine the repo's target branch; pass --base <branch|commit>.");
 }
 
+const OPEN_TASK = new Set(["queued", "ready", "blocked", "needs_attention"]);
+const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
+
+/** A GitHub PR's state from gh: { state: MERGED|CLOSED|OPEN, commit }, or null when gh can't tell. */
+export function githubPRState(url) {
+  const r = spawnSync("gh", ["pr", "view", url, "--json", "state,mergeCommit"], { encoding: "utf8", timeout: 15000 });
+  if (r.status !== 0) return null;
+  try {
+    const data = JSON.parse(r.stdout);
+    return { state: data.state, commit: data.mergeCommit?.oid || "" };
+  } catch {
+    return null;
+  }
+}
+
+/** Finish open tasks whose linked PR merged (completed) or closed unmerged (cancelled) (#324). */
+export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25 } = {}) {
+  const query = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+  const res = await fetchImpl(`${api}/coordination/tasks${query}`, { headers: { Authorization: `Bearer ${key}` } });
+  if (!res.ok) return [];
+  const data = await res.json();
+  const finished = [];
+  const tasks = (data?.tasks || []).filter((t) => OPEN_TASK.has(t.state) && PR_URL.test(t.result?.pr_url || "")).slice(0, limit);
+  for (const task of tasks) {
+    const pr = prState(task.result.pr_url);
+    if (pr?.state !== "MERGED" && pr?.state !== "CLOSED") continue;
+    const body = pr.state === "MERGED"
+      ? { state: "completed", pr_url: task.result.pr_url, ...(pr.commit ? { merge_commit: pr.commit } : {}) }
+      : { state: "cancelled", pr_url: task.result.pr_url, note: "PR closed without merging" };
+    const done = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(task.id)}/finish`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (done.ok) finished.push({ id: task.id, title: task.title, state: body.state, pr: task.result.pr_url });
+  }
+  return finished;
+}
+
 /** Parse and execute the public task command against /coordination/tasks. */
 export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, fetchImpl = fetch, out = console.log } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -147,6 +184,12 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return result;
   }
 
+  if (verb === "sync") {
+    const finished = await syncTaskPRs({ api, key, fetchImpl });
+    out(finished.length ? finished.map((t) => `${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (${t.pr})`).join("\n") : "No linked PRs have merged or closed.");
+    return finished;
+  }
+
   const id = args.shift();
   if (!id) throw new Error(`Usage: memro task ${verb || "<list|show|answer|approve|changes>"} <id> [value]`);
   if (verb === "show") {
@@ -160,6 +203,29 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     if (!attemptID) throw new Error(`Task ${id} has no current attempt; refresh the task and retry.`);
     return attemptID;
   };
+  if (verb === "link") {
+    const url = args.shift();
+    if (!url || !PR_URL.test(url)) throw new Error("Usage: memro task link <id> <https://github.com/owner/repo/pull/N>");
+    const result = await call(`/${encodeURIComponent(id)}`, { method: "PUT", json: { pr_url: url } });
+    out(result);
+    return result;
+  }
+  if (verb === "done") {
+    const json = { state: "completed" };
+    for (let i = 0; i < args.length; i++) {
+      const name = args[i];
+      if (name === "--cancel") { json.state = "cancelled"; continue; }
+      const value = args[++i];
+      if (!["--pr", "--commit", "--note"].includes(name)) throw new Error(`Unexpected task done argument: ${name}`);
+      if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
+      if (name === "--pr") json.pr_url = value;
+      else if (name === "--commit") json.merge_commit = value;
+      else json.note = value;
+    }
+    const result = await call(`/${encodeURIComponent(id)}/finish`, { method: "POST", json });
+    out(result);
+    return result;
+  }
   if (verb === "answer") {
     const answer = args.join(" ").trim();
     if (!answer) throw new Error('Usage: memro task answer <id> "<text>"');
@@ -197,5 +263,5 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     out(result);
     return result;
   }
-  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, answer, approve or changes.`);
+  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, link, done, sync, answer, approve or changes.`);
 }
