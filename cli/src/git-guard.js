@@ -30,12 +30,23 @@ function save(file, value) {
   fs.renameSync(tmp, file);
 }
 
-function probe(cwd, deadline, ...args) {
-  const timeout = Math.min(600, deadline - Date.now());
-  if (timeout <= 0) return Promise.resolve("");
-  return new Promise((resolve) => execFile("git", args, {
+function timedOut() {
+  debugFailure("git-guard", "deadline exceeded");
+  return "";
+}
+
+function probe(run, cwd, deadline, args) {
+  const timeout = deadline - Date.now();
+  if (timeout <= 0) {
+    timedOut();
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => run("git", args, {
     cwd, encoding: "utf8", timeout, maxBuffer: 512 * 1024,
-  }, (err, out) => resolve(err ? "" : out.trimEnd())));
+  }, (err, out) => {
+    if (err?.killed || err?.code === "ETIMEDOUT") timedOut();
+    resolve(err ? null : out.trimEnd());
+  }));
 }
 
 function succeeded(input) {
@@ -145,31 +156,56 @@ const beforeOnly = new Set(["cursor", "gemini-cli", "opencode", "antigravity"]);
 
 // With no post event, only an actual "update by push" reflog change can
 // establish local ownership. Never record a mere attempt as a successful push.
-async function trackPush(ctx, target, state) {
+async function trackPushes(ctx, targets, state) {
   const { session, input, post, git, tool } = ctx;
-  const key = hash(target.remote + "\n" + target.name);
-  target.key = key;
   const pushes = state.pushes ||= {};
+  for (const target of targets) target.key = hash(target.remote + "\n" + target.name);
   if (post) {
     const output = input.tool_response ?? input.tool_result ?? input.output ?? "";
-    if (target.deleting || !succeeded(input) || /everything.up.to.date/i.test(JSON.stringify(output))) return;
-    pushes[key] = { session, at: Date.now() };
-    ctx.published.push(key);
+    if (!succeeded(input) || /everything.up.to.date/i.test(JSON.stringify(output))) return;
+    for (const { key, deleting } of targets) {
+      if (deleting) continue;
+      pushes[key] = { session, at: Date.now() };
+      ctx.published.push(key);
+    }
     return;
   }
+
   const pending = state.tracking ||= {};
-  if (pending[key] || beforeOnly.has(tool)) {
-    const ref = "refs/remotes/" + target.remote + "/" + target.name;
-    const tip = await git("reflog", "show", "-1", "--format=%H%x09%gs", ref);
-    const prev = pending[key];
-    if (prev && hash(tip) !== prev.tip && tip.endsWith("\tupdate by push") && Date.now() - prev.at < 600_000) {
-      pushes[key] = { session: prev.session, at: prev.at };
-    }
-    delete pending[key];
-    if (beforeOnly.has(tool) && !target.deleting) pending[key] = { session, at: Date.now(), tip: hash(tip) };
+  const preOnly = beforeOnly.has(tool);
+  const refs = new Map();
+  for (const target of targets) {
+    const { key, remote, name, deleting } = target;
+    if (!pending[key] && !(preOnly && !deleting)) continue;
+    const ref = "refs/remotes/" + remote + "/" + name;
+    if (!/[?*\[\\]/.test(ref)) refs.set(ref, target);
   }
-  const previous = pushes[key];
-  if (previous && previous.session !== session && Date.now() - previous.at < 86_400_000) target.owner = previous.session;
+  if (refs.size) {
+    // Exact globs tolerate new (missing) destinations. [r] prevents Git from
+    // appending /*. Only the latest entry inside the pending window matters.
+    const log = await git("log", "-g", "--format=%gD%x09%H%x09%gs", "--since=10 minutes ago",
+      ...Array.from(refs.keys(), (ref) => "--glob=" + ref.replace("refs/remotes/", "refs/[r]emotes/")), "--");
+    if (log != null) {
+      const tips = new Map();
+      for (const row of log.split("\n")) {
+        const at = row.indexOf("@{0}\t");
+        if (at >= 0) tips.set(row.slice(0, at), row.slice(at + 5));
+      }
+      for (const [ref, { key, deleting }] of refs) {
+        const tip = tips.get(ref) || "";
+        const prev = pending[key];
+        if (prev && hash(tip) !== prev.tip && tip.endsWith("\tupdate by push") && Date.now() - prev.at < 600_000) {
+          pushes[key] = { session: prev.session, at: prev.at };
+        }
+        delete pending[key];
+        if (preOnly && !deleting) pending[key] = { session, at: Date.now(), tip: hash(tip) };
+      }
+    }
+  }
+  for (const target of targets) {
+    const previous = pushes[target.key];
+    if (previous && previous.session !== session && Date.now() - previous.at < 86_400_000) target.owner = previous.session;
+  }
 }
 
 async function peerWarnings(ctx, operation, state) {
@@ -177,9 +213,12 @@ async function peerWarnings(ctx, operation, state) {
   const { top, git, branch, active, repo, post, session } = ctx;
   const targets = op === "push" ? pushTargets(args, branch) : [];
   const warnings = [];
-  for (const target of targets) await trackPush(ctx, target, state);
+  if (targets.length) await trackPushes(ctx, targets, state);
   if (post || (op === "push" && !targets.some((t) => t.unsafe || t.deleting))) return warnings;
-  const board = await active();
+  if (op === "branch") for (const name of args.filter((a) => !a.startsWith("-"))) targets.push({ name, deleting: true });
+  // A confirmed local push already supplies the warning, even offline.
+  const known = op === "push" && targets.every((t) => t.owner || (!t.unsafe && !t.deleting));
+  const board = known ? null : await active();
   const rows = peerRows(board?.claims || [], session);
   const here = tag(top);
   if (wipe) {
@@ -187,7 +226,9 @@ async function peerWarnings(ctx, operation, state) {
     if (owner) warnings.push(owner.session + " uses this checkout. Inspect git status and save your own files by path in a separate worktree before git " + op + ".");
     return warnings;
   }
-  const trees = (await git("worktree", "list", "--porcelain", "-z")).split("\0\0").filter(Boolean).map((entry) => ({
+  const needsTrees = op === "worktree" || rows.some((r) => r.checkout && !(repo && r.repo_id)
+    && targets.some((t) => t.name === r.branch && (t.deleting || t.unsafe)));
+  const trees = !needsTrees ? [] : (await git("worktree", "list", "--porcelain", "-z") || "").split("\0\0").filter(Boolean).map((entry) => ({
     dir: entry.split("\0")[0].slice("worktree ".length), stale: entry.includes("\0prunable"),
   }));
   if (op === "worktree") {
@@ -202,7 +243,6 @@ async function peerWarnings(ctx, operation, state) {
   }
   const sameRepo = (r) => repo && r.repo_id ? repo === r.repo_id
     : trees.some((tree) => tag(tree.dir) === r.checkout) || (!r.repo_id && !r.checkout);
-  if (op === "branch") for (const name of args.filter((a) => !a.startsWith("-"))) targets.push({ name, deleting: true });
   for (const { name, owner, unsafe, deleting, key } of targets) {
     const pushed = key && repo && board?.intents?.find((i) => i.resource === pushResource(repo, key) && i.session_id !== session);
     const other = rows.find((r) => r.branch === name && sameRepo(r))?.session || owner || pushed?.session_id;
@@ -215,7 +255,7 @@ async function peerWarnings(ctx, operation, state) {
 
 async function inspect(input, opts) {
   const post = input.hook_event_name === "PostToolUse";
-  const deadline = Math.min(opts.deadline ?? Infinity, Date.now() + 1200);
+  const { deadline } = opts;
   const warnings = new Set();
   let board;
   const active = () => board ||= opts.active().catch(() => {
@@ -225,10 +265,11 @@ async function inspect(input, opts) {
   for (const operation of commands(input, opts)) {
     const { cwd, op, args } = operation;
     if (post && !["stash", "push"].includes(op)) continue;
-    if (Date.now() >= deadline) break;
-    const git = (...args) => probe(cwd, deadline, ...args);
-    const [common, top, branch] = (await git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--abbrev-ref", "HEAD")).split("\n");
-    if (!top || !common || Date.now() >= deadline) continue;
+    if (Date.now() >= deadline) { timedOut(); break; }
+    const git = (...args) => probe(opts.execFile ?? execFile, cwd, deadline, args);
+    const [common, top, branch] = (await git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--abbrev-ref", "HEAD") || "").split("\n");
+    if (Date.now() >= deadline) { timedOut(); break; }
+    if (!top || !common) continue;
     const file = path.join(guardDir(), hash(normalizedCheckout(common)) + ".json");
     const state = read(file);
     // Reuse the just-published checkout identity. A different -C target
@@ -271,14 +312,15 @@ export async function gitGuard(input, reply, opts) {
     if (!["PreToolUse", "PostToolUse"].includes(event)) return reply;
     const command = opts.command || (tool === "antigravity" && input.tool_name === "run_command" && input.tool_input?.CommandLine);
     if (!command || !/git/i.test(command)) return reply;
-    const remaining = Math.min(1250, (opts.deadline ?? Infinity) - Date.now() - 30);
-    if (remaining < 50) return reply;
+    const now = Date.now();
+    const remaining = Math.min(opts.budgetMs ?? 1250, (opts.deadline ?? Infinity) - now - 30);
+    if (remaining < 50) { timedOut(); return reply; }
     let timer, warning;
     try {
       const denied = reply?.hookSpecificOutput?.permissionDecision === "deny" ||
         reply?.decision === "deny" || reply?.permission === "deny";
-      warning = await Promise.race([inspect(input, { ...opts, command, denied }),
-        new Promise((done) => { timer = setTimeout(() => done(""), remaining); })]);
+      warning = await Promise.race([inspect(input, { ...opts, command, denied, deadline: now + remaining - 30 }),
+        new Promise((done) => { timer = setTimeout(() => done(timedOut()), remaining); })]);
     } finally { clearTimeout(timer); }
     if (!warning) return reply;
     if (tool === "cursor") return { permission: "allow", ...reply, agent_message: line(reply?.agent_message, warning), user_message: line(reply?.user_message, warning) };

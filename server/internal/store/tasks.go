@@ -53,6 +53,7 @@ type TaskWorker struct {
 type TaskWorkerIdentity struct {
 	Session   string
 	Principal string
+	UserID    string
 }
 type TaskAttempt struct {
 	AttemptID      string     `json:"attempt_id"`
@@ -707,7 +708,7 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	if t.State != "ready" || (t.Machine != nil && *t.Machine != machine) {
 		return nil, ErrTaskClaimConflict
 	}
-	if !taskAssigneeEligible(t.Assignee, session, kind) {
+	if !taskAssigneeEligible(t.Assignee, session, kind, worker.UserID) {
 		return nil, ErrTaskClaimConflict
 	}
 	var workerID string
@@ -745,9 +746,12 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	}
 	return s.GetTask(ctx, scope, id)
 }
-func taskAssigneeEligible(assignee, session, kind string) bool {
+func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 	if assignee == "" {
 		return false
+	}
+	if strings.HasPrefix(assignee, "person:") {
+		return strings.TrimPrefix(assignee, "person:") == userID && userID != ""
 	}
 	if !strings.HasPrefix(assignee, "any:") {
 		return assignee == session
@@ -902,7 +906,7 @@ func checkTaskApproval(ctx context.Context, tx pgx.Tx, t *Task, worker *TaskWork
 	err := tx.QueryRow(ctx, `SELECT session,worker_principal FROM coordination_task_attempts
 		WHERE id=$1 AND task_id=$2 AND status='completed' AND approved_commit=$3
 		AND worker_principal IS NOT NULL`, t.CurrentAttempt, t.ID, t.Result.Verification.Commit).Scan(&owner.Session, &owner.Principal)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && worker != nil && *worker != owner) {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && worker != nil && (worker.Session != owner.Session || worker.Principal != owner.Principal)) {
 		return ErrTaskExportForbidden
 	}
 	return err

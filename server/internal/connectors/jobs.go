@@ -23,6 +23,7 @@ const (
 	jobThread  = "thread"  // fetch one Slack thread (key: channel/ts)
 	jobRender  = "render"  // rebuild one Slack item's memories (key: item key)
 	jobItem    = "item"    // fetch one GitHub issue or pull request (key: repo/number)
+	jobDelete  = "delete"  // re-check and remove one Jira issue (key: issue key)
 )
 
 const (

@@ -38,7 +38,7 @@ func TestNativeWebhookDelivery(t *testing.T) {
 		}, "", "", `{"type":"event_callback","event_id":"%s","team_id":"123","event":{"type":"message","channel":"42","ts":"1700000000.001","text":"hello"}}`},
 		ProviderGitHub: {m.GitHubWebhook, "X-Hub-Signature-256", "X-GitHub-Delivery", `{"installation":{"id":123},"repository":{"id":42,"full_name":"org/repo"},"issue":{"number":1}}`},
 		ProviderLinear: {m.LinearWebhook, "Linear-Signature", "Linear-Delivery", `{"type":"Issue","action":"update","organizationId":"123","data":{"id":"i"}}`},
-		ProviderJira:   {m.JiraWebhook, "X-Hub-Signature", "X-Atlassian-Webhook-Identifier", `{"webhookEvent":"jira:issue_updated","issue":{"key":"A-1","fields":{"project":{"key":"42"}}}}`},
+		ProviderJira:   {m.JiraWebhook, "X-Hub-Signature", "X-Atlassian-Webhook-Identifier", `{"webhookEvent":"jira:issue_updated","issue":{"self":"https://api.atlassian.com/ex/jira/123/rest/api/3/issue/A-1","key":"A-1","fields":{"project":{"key":"42"}}}}`},
 		ProviderNotion: {m.NotionWebhook, "X-Notion-Signature", "", `{"id":"%s","type":"page.content_updated","workspace_id":"123","entity":{"type":"page","id":"page1"}}`},
 		ProviderSentry: {m.SentryWebhook, "Sentry-Hook-Signature", "Request-ID", `{"action":"created","data":{"issue":{"id":"1","project":{"slug":"42"}}}}`},
 		ProviderGitLab: {m.GitLabWebhook, "X-Gitlab-Token", "Idempotency-Key", `{"object_kind":"merge_request","project":{"id":42},"object_attributes":{"iid":1}}`},
@@ -98,6 +98,31 @@ func TestNativeWebhookDelivery(t *testing.T) {
 	check(t, err)
 	if !claimed {
 		t.Fatal("failed transaction consumed delivery")
+	}
+}
+
+func TestJiraWebhookRoutesSiteHostedSelfByConnectionSite(t *testing.T) {
+	m := failureManager(t, http.NotFoundHandler())
+	ctx := t.Context()
+	matching := testConnection(t, m, m.jira.info(), "cloud-a", "ENG")
+	other := testConnection(t, m, m.jira.info(), "cloud-b", "ENG")
+	matching.creds["site_url"] = "https://acme.atlassian.net"
+	other.creds["site_url"] = "https://other.atlassian.net"
+	check(t, matching.saveCreds(ctx))
+	check(t, other.saveCreds(ctx))
+
+	body := []byte(`{"webhookEvent":"jira:issue_updated","issue":{"self":"https://acme.atlassian.net/rest/api/3/issue/ENG-5","key":"ENG-5","fields":{"project":{"key":"ENG"}}}}`)
+	mac := hmac.New(sha256.New, []byte("secret"))
+	mac.Write(body)
+	h := http.Header{"X-Hub-Signature": {"sha256=" + hex.EncodeToString(mac.Sum(nil))}, "X-Atlassian-Webhook-Identifier": {uuid.NewString()}}
+	if code := m.JiraWebhook(ctx, h, body); code != http.StatusOK {
+		t.Fatalf("webhook HTTP %d", code)
+	}
+	var matchingJobs, otherJobs int
+	check(t, m.deps.Pool.QueryRow(ctx, "SELECT count(*) FROM connector_jobs WHERE connection_id=$1", matching.ID).Scan(&matchingJobs))
+	check(t, m.deps.Pool.QueryRow(ctx, "SELECT count(*) FROM connector_jobs WHERE connection_id=$1", other.ID).Scan(&otherJobs))
+	if matchingJobs != 1 || otherJobs != 0 {
+		t.Fatalf("site-hosted webhook queued matching=%d other=%d jobs, want 1 and 0", matchingJobs, otherJobs)
 	}
 }
 

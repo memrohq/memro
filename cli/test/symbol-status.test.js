@@ -67,20 +67,23 @@ test("independent caps count unique symbols dropped, including uses repeated on 
 test("a stalled worker never holds a hook open, coalesces concurrent misses and respects sharing", t => {
   const { home } = fixture(t);
   let starts = 0;
-  const start = () => { starts++; return new Promise(() => {}); };
+  const stalled = new Promise(() => {});
+  const start = () => { starts++; return stalled; };
   const opts = { cwd: home, mergeBase: "a".repeat(40), head: "b".repeat(40), shared: true, start };
   assert.deepEqual(symbolStatus({ ...opts, shared: false }), {});
   assert.equal(starts, 0);
-  const at = performance.now();
+  // A synchronous empty result while the worker is still pending proves the
+  // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
-  assert.deepEqual(symbolStatus(opts), {});
-  assert.ok(performance.now() - at < 250);
   assert.equal(starts, 1);
-  const dir = path.join(home, ".memro", "symbols", "status-v1");
-  const lock = path.join(dir, fs.readdirSync(dir)[0]);
-  const past = new Date(Date.now() - 60_000);
-  fs.utimesSync(lock, past, past);
-  symbolStatus(opts);
+  const lock = path.join(home, ".memro", "symbols", "status-v1", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const created = fs.statSync(lock).mtimeMs;
+  let now = created + 29_999;
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(symbolStatus(opts), {});
+  assert.equal(starts, 1);
+  now = created + 30_001;
+  assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 2);
   assert.deepEqual(symbolStatus({ ...opts, head: opts.mergeBase }), projectSymbols([], []));
   assert.equal(starts, 2);

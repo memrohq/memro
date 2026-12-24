@@ -214,7 +214,7 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
 const LATE = Symbol("late");
 
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
-export async function run(raw, cfg, tool, budgetMs) {
+export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const adapter = ADAPTERS[tool];
   const input = adapter ? adapter.in(raw) : raw;
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
@@ -222,7 +222,7 @@ export async function run(raw, cfg, tool, budgetMs) {
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
   if (!input || !cfg) return reply;
   const session = sessionOf(input, tool);
-  return gitGuard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
+  return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
     active: () => call(cfg, "/coordination/active", undefined, session, 300),
     publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }
@@ -365,6 +365,8 @@ export function loadConfig(env = process.env) {
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
+const sessionRepoIDs = new Map();
+const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
@@ -414,14 +416,24 @@ async function localCoordinator() {
 
 async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS) {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
-  const send = () => fetch((local ? local.url : cfg.api) + route, {
+  const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
+  let scopedRoute = route;
+  let scopedJSON = json;
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    scopedRoute += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
+    if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
+  }
+  const send = () => fetch((local ? local.url : cfg.api) + scopedRoute, {
     method: json ? "POST" : "GET",
     headers: {
       Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
       ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}),
       ...(session ? { "X-Session-Id": session } : {}),
     },
-    body: json ? JSON.stringify(json) : undefined,
+    body: scopedJSON ? JSON.stringify(scopedJSON) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
   // A burst can make the local coordinator drop a connection; retrying is cheap
@@ -522,6 +534,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || await repoOfAsync(cwd);
   const checkout = sameRoot ? previous.checkout || "" : fastEvent ? await checkoutOfAsync(cwd) : checkoutOf(cwd);
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
+  sessionRepoIDs.set(session, repoId);
+  sessionRepoNames.set(session, repoName);
   const changed = snapshot.files;
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
@@ -554,8 +568,10 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const conflicts = sameRoot ? previous.conflicts || [] : [];
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
+  const parentSession = herdrParentSession(session, workspace);
   const status = {
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
+    ...(parentSession ? { parent_session: parentSession } : {}),
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
@@ -574,7 +590,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     }
   }
   const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool,
-    machine: status.machine, platform: status.platform, hook: status.hook };
+    machine: status.machine, platform: status.platform, hook: status.hook,
+    ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
   // the selected merge-base, so reuse it for the legacy tag instead of doing
@@ -590,7 +607,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repoName + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
-  writeState(session, { ...previous, ...status, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
@@ -598,7 +615,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
-      resource: "agents/" + session, session_id: session, repo_id: repoId,
+      resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
       intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
       ...taskContext(),
     });
@@ -610,6 +627,32 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     if (current.at === now) writeState(session, { ...current, status_failed: true });
     throw error;
   }
+}
+
+// MEMRO_PARENT_SESSION is a per-child launcher contract; do not export it
+// globally. Ignore it when it names this session. In Herdr, a child can
+// inherit its pane ID; link it to the already-published primary session in
+// that verified pane. A pane's primary agent never parents itself.
+export function herdrParentSession(session, workspace, env = process.env) {
+  const explicit = String(env.MEMRO_PARENT_SESSION || "").trim().slice(0, 160);
+  if (explicit) return explicit === session ? "" : explicit;
+  if (workspace?.kind === "herdr" && workspace.verified) return "";
+  const pane = env.HERDR_ENV === "1" ? String(env.HERDR_PANE_ID || "") : "";
+  if (!pane) return "";
+  let files = [];
+  try { files = fs.readdirSync(path.dirname(stateFile(session))).filter((name) => /^state-.*\.json$/.test(name)); }
+  catch { return ""; }
+  const now = Date.now();
+  for (const name of files) {
+    try {
+      const candidate = JSON.parse(fs.readFileSync(path.join(path.dirname(stateFile(session)), name), "utf8"));
+      if (!candidate.session || candidate.session === session || candidate.workspace?.kind !== "herdr" ||
+          candidate.workspace.id !== pane || candidate.workspace.verified !== true ||
+          !["working", "idle", "waiting_for_you"].includes(candidate.state) || now - Number(candidate.at || 0) > 2 * 60 * 60 * 1000) continue;
+      return String(candidate.session).slice(0, 160);
+    } catch { /* another hook may be writing its state */ }
+  }
+  return "";
 }
 
 // Agents took "shop/src/cart.js" for a different file than their src/cart.js.
@@ -763,6 +806,26 @@ export function repoIdentity(cwd = process.cwd()) {
   repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
   if (!host || !repoPath || repoPath.split("/").length < 2) return "";
   return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
+}
+
+/** The final path segment of the origin repo, matching `<repo>/<path>` claims. */
+export function repoName(cwd = process.cwd()) {
+  const remote = git(cwd, "remote", "get-url", "origin");
+  if (!remote) return path.basename(repoOf(cwd)).toLowerCase();
+  try {
+    let repoPath = "";
+    if (/^[^/]+@[^:]+:.+/.test(remote)) {
+      repoPath = remote.match(/^[^@]+@[^:]+:(.+)$/)?.[1] || "";
+    } else {
+      const parsed = new URL(remote);
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return path.basename(repoOf(cwd)).toLowerCase();
+      repoPath = parsed.pathname;
+    }
+    const name = repoPath.replace(/^\/+|\/+$/g, "").split("/").at(-1)?.replace(/\.git$/i, "").toLowerCase();
+    return name || path.basename(repoOf(cwd)).toLowerCase();
+  } catch {
+    return path.basename(repoOf(cwd)).toLowerCase();
+  }
 }
 
 const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, ".memro", "project"), "utf8").trim(); } catch { return ""; } };
@@ -1258,7 +1321,6 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
-
   const event = input.hook_event_name;
 
   // Only a verified mutation can create a broadcast. The local coordinator
@@ -2071,9 +2133,14 @@ export const flushReports = () => Promise.allSettled(reports.splice(0));
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout } = locate(file, cwd);
+  const repoID = repoIdentity(cwd);
+  const name = repoName(cwd);
+  sessionRepoIDs.set(session, repoID);
+  sessionRepoNames.set(session, name);
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
-    repo_id: repoIdentity(cwd),
+    repo_id: repoID,
+    repo_name: name,
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
     hook_probe: true, // Only this hook knows whether a refusal really blocks the edit.

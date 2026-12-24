@@ -19,6 +19,7 @@ import Keys from "./views/Keys";
 import Integrations from "./views/Integrations";
 import Organization from "./views/Organization";
 import AdminConsole from "./views/Admin";
+import TeamMetrics from "./views/TeamMetrics";
 
 // The graph brings in sigma.js (WebGL); load it only when the page is opened.
 const Graph = lazy(() => import("./views/Graph"));
@@ -44,6 +45,7 @@ const NAV = [
     { id: "agent", label: "Account", icon: "person" },
     { id: "org", label: "Organization", icon: "corporate_fare" },
     { id: "activity", label: "Activity", icon: "history" },
+    { id: "team-metrics", label: "Team metrics", icon: "insights" },
     { id: "settings", label: "Settings", icon: "tune" },
   ] },
 ];
@@ -478,7 +480,7 @@ export default function App() {
 
         <main className="flex-1 overflow-y-auto scroll-thin">
           {/* The connector catalog and the graph use the full width; other pages keep a reading width. */}
-          <div className={`${view === "integrations" || view === "graph" ? "max-w-[1680px]" : "max-w-[1240px]"} mx-auto px-4 md:px-8 py-6 md:py-8`}>
+          <div className={`${view === "integrations" || view === "graph" || view === "team-metrics" ? "max-w-[1680px]" : "max-w-[1240px]"} mx-auto px-4 md:px-8 py-6 md:py-8`}>
             <div key={view} className="fade-in">
               {activeExtension ? (
                 <ExtensionView view={activeExtension} dark={dark} />
@@ -510,6 +512,8 @@ export default function App() {
                 <Agent agentId={agentId} email={email} onCopy={copy} onExport={exportData} onSignOut={signOut} onOpenKeys={() => go("keys")} />
               ) : view === "activity" ? (
                 <Activity events={events} />
+              ) : view === "team-metrics" ? (
+                <TeamMetrics apiBase={apiBase} auth={auth} />
               ) : (
                 <Settings apiBaseUrl={apiBase} health={health} onSave={saveApiBase} theme={theme} onTheme={setTheme} />
               )}

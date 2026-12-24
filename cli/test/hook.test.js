@@ -22,7 +22,8 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -41,9 +42,10 @@ let calls;
 const serve = (reply) => {
   calls = [];
   globalThis.fetch = async (url, init) => {
-    const route = url.slice(cfg.api.length);
+    const parsed = new URL(url);
+    const route = parsed.pathname + (parsed.pathname.startsWith("/coordination/") ? "" : parsed.search);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body, headers: init.headers || {} });
+    calls.push({ route, query: parsed.searchParams, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };
@@ -63,6 +65,7 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   execFileSync("git", ["init", "-q"], { cwd: repo });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
   assert.equal(resourceFor("src/cli.js", repo), "memro/src/cli.js");
+  assert.equal(repoName(repo), "memro");
   // Write may target a folder that doesn't exist yet.
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
@@ -149,6 +152,7 @@ test("an edit claims the file for this window and passes when granted", async ()
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
   assert.equal(fileClaims()[0].route, "/coordination/claim");
   assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.repo_name, repoName(TEST_DIR));
   assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });
@@ -1295,6 +1299,30 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
   assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
+});
+
+test("the status propagates MEMRO_PARENT_SESSION", async () => {
+  const previous = process.env.MEMRO_PARENT_SESSION;
+  process.env.MEMRO_PARENT_SESSION = "codex:parent-session";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit", { prompt: "Run helper task" }), cfg);
+    const claim = calls.find((c) => c.route === "/coordination/claim").body;
+    assert.equal(claim.parent_session, "codex:parent-session");
+    assert.equal(claim.status.parent_session, "codex:parent-session");
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_PARENT_SESSION;
+    else process.env.MEMRO_PARENT_SESSION = previous;
+  }
+});
+
+test("Herdr primary stays parentless and a second session links to its real session id", () => {
+  const pane = { kind: "herdr", id: "w1:p13", verified: true };
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "main", HERDR_PANE_ID: "w1:p13" };
+  writeState("codex:primary-session", { session: "codex:primary-session", state: "working", at: Date.now(), workspace: pane });
+  assert.equal(herdrParentSession("codex:primary-session", pane, env), "");
+  assert.equal(herdrParentSession("codex:helper-session", { ...pane, verified: false }, env), "codex:primary-session");
+  assert.equal(herdrParentSession("codex:self", null, { MEMRO_PARENT_SESSION: "codex:self" }), "");
 });
 
 test("a later user prompt replaces the status task and redacts credentials", async () => {

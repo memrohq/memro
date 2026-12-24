@@ -53,8 +53,12 @@ func (s *Store) ResourceHolders(ctx context.Context, scopeKey, resource string) 
 // someone else holds the resource exclusively. It takes the resource's lock,
 // the one ClaimLease takes, so a shared hold and an exclusive claim can't both
 // pass at the same moment.
-func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, sessionID, mode, intent string, ttl time.Duration) (*Holder, error) {
+func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, sessionID, mode, intent string, ttl time.Duration, repoIDs ...string) (*Holder, error) {
 	resource, sessionID, ttl = NormalizeResource(resource), sessionOrDefault(sessionID), clampTTL(ttl)
+	repoID := ""
+	if len(repoIDs) > 0 {
+		repoID = NormalizeRepoID(repoIDs[0])
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -81,9 +85,9 @@ func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, s
 		scopeKey, resource, agentID, sessionID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents (id, scope_key, resource, agent_id, session, intent, created_at, expires_at, mode)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, NOW(), NOW() + $6, $7)`,
-		scopeKey, resource, agentID, sessionID, intent, ttl, mode); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents (id, scope_key, resource, agent_id, session, intent, created_at, expires_at, mode, repo_id)
+		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, NOW(), NOW() + $6, $7, $8)`,
+		scopeKey, resource, agentID, sessionID, intent, ttl, mode, repoID); err != nil {
 		return nil, err
 	}
 	return nil, tx.Commit(ctx)

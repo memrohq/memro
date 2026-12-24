@@ -9,9 +9,9 @@
 export const authHeaders = ({ sessionToken }) => (sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {});
 
 /** fetch wrapper that throws an Error carrying the server's message. */
-export async function api(baseUrl, path, { method = "GET", auth, json, form } = {}) {
+export async function api(baseUrl, path, { method = "GET", auth, json, form, headers: extraHeaders } = {}) {
   const body = json !== undefined ? JSON.stringify(json) : form;
-  const headers = { ...(auth ? authHeaders(auth) : {}) };
+  const headers = { ...(auth ? authHeaders(auth) : {}), ...(extraHeaders || {}) };
   if (json !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${baseUrl}${path}`, { method, headers, body });
   if (!res.ok) {

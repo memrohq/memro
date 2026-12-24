@@ -791,18 +791,10 @@ class AuthMiddleware:
         query_string = scope.get("query_string", b"").decode()
         params = parse_qs(query_string)
         
-        # The coordination session: an explicit ?session_id=, else the MCP
-        # transport's per-connection Mcp-Session-Id, so each connected tool
-        # (Claude Code, Cursor, ...) is its own holder even on one account.
-        session_id = params.get("session_id", [None])[0]
-        if not session_id:
-            sid = dict(scope.get("headers") or []).get(b"mcp-session-id", b"").decode().strip()
-            session_id = f"mcp:{sid}" if sid else None
-        if not session_id:
-            # Stateless transport and no ?session_id= (tools connected before
-            # `memro connect` added it): tell tools apart by User-Agent.
-            session_id = _session_from_user_agent(
-                dict(scope.get("headers") or []).get(b"user-agent", b"").decode(errors="replace"))
+        # Prefer the transport's per-connection ID over the legacy per-tool
+        # query value. Separate MCP windows can share one config URL, while the
+        # transport ID is unique to each initialized connection.
+        session_id = _coordination_session(scope, params)
         agent_id = token = None
         # Only the legacy SSE transport takes credentials in the URL, where
         # they end up in proxy logs; everything else needs the header.
@@ -832,6 +824,20 @@ class AuthMiddleware:
 # HTTP libraries and browsers that say nothing about which tool is calling.
 _GENERIC_AGENTS = {"mozilla", "node", "node-fetch", "undici", "axios", "python-httpx", "python-requests",
                    "python-urllib", "aiohttp", "curl", "wget", "go-http-client", "okhttp", "java", "dart"}
+
+
+def _coordination_session(scope, params):
+    headers = dict(scope.get("headers") or [])
+    sid = headers.get(b"mcp-session-id", b"").decode(errors="replace").strip()
+    if sid:
+        return f"mcp:{sid}"
+    # Older stateless clients may still send a bare tool name here. Keep it
+    # valid; hooks provide their window-specific holder_session on writes.
+    session_id = params.get("session_id", [None])[0]
+    if session_id:
+        return session_id.strip()
+    # Stateless transports without the hook still get a tool-specific fallback.
+    return _session_from_user_agent(headers.get(b"user-agent", b"").decode(errors="replace"))
 
 
 def _session_from_user_agent(ua: str):

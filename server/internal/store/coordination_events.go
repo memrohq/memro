@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/metrics"
 )
 
 // CoordinationEvent is one moment a hook logged: an agent refused, made to
 // wait, warned about another worktree, or stopped from wiping a checkout.
 type CoordinationEvent struct {
 	ID        int64     `json:"id"`
+	RepoID    string    `json:"repo_id,omitempty"`
 	Session   string    `json:"session"`
 	Tool      string    `json:"tool"`
 	Outcome   string    `json:"outcome"`
@@ -56,13 +58,19 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
-			(scope_key, agent_id, session, tool, outcome, resource, holder, detail, task_id, attempt_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-			scopeKey, agentID, sessionOrDefault(e.Session), e.Tool, e.Outcome, NormalizeResource(e.Resource), e.Holder, e.Detail, e.TaskID, e.AttemptID); err != nil {
+			(scope_key, agent_id, session, tool, outcome, resource, holder, detail, task_id, attempt_id, repo_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			scopeKey, agentID, sessionOrDefault(e.Session), e.Tool, e.Outcome, NormalizeResource(e.Resource), e.Holder, e.Detail, e.TaskID, e.AttemptID, NormalizeRepoID(e.RepoID)); err != nil {
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, e := range events {
+		metrics.CoordinationHookEvents.WithLabelValues(e.Outcome).Inc()
+	}
+	return nil
 }
 
 // NotifyConflictPair atomically rate limits a cross-worktree notice, sends both
@@ -115,7 +123,7 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 
 // CoordinationEvents lists a scope's events since a time, newest first.
 func (s *Store) CoordinationEvents(ctx context.Context, scopeKey string, since time.Time, limit int) ([]CoordinationEvent, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, session, tool, outcome, resource, holder, detail, created_at
+	rows, err := s.Pool.Query(ctx, `SELECT id, session, tool, outcome, resource, holder, detail, created_at, repo_id
 		FROM coordination_events WHERE scope_key = $1 AND created_at >= $2
 		ORDER BY created_at DESC, id DESC LIMIT $3`, scopeKey, since, limit)
 	if err != nil {
@@ -125,7 +133,7 @@ func (s *Store) CoordinationEvents(ctx context.Context, scopeKey string, since t
 	events := []CoordinationEvent{}
 	for rows.Next() {
 		var e CoordinationEvent
-		if err := rows.Scan(&e.ID, &e.Session, &e.Tool, &e.Outcome, &e.Resource, &e.Holder, &e.Detail, &e.At); err != nil {
+		if err := rows.Scan(&e.ID, &e.Session, &e.Tool, &e.Outcome, &e.Resource, &e.Holder, &e.Detail, &e.At, &e.RepoID); err != nil {
 			return nil, err
 		}
 		events = append(events, e)

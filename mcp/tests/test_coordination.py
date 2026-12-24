@@ -15,6 +15,16 @@ os.environ["MCP_TRANSPORT"] = "sse"
 import memro_mcp.server as srv
 
 
+def test_mcp_transport_session_overrides_legacy_bare_tool_name():
+    params = {"session_id": ["claude-code"]}
+    first = srv._coordination_session({"headers": [(b"mcp-session-id", b"window-1")]}, params)
+    second = srv._coordination_session({"headers": [(b"mcp-session-id", b"window-2")]}, params)
+    assert first == "mcp:window-1"
+    assert second == "mcp:window-2"
+    assert first != second
+    assert srv._coordination_session({"headers": []}, params) == "claude-code"
+
+
 class CoordinationScope:
     """Simulates server-side lease and intent state for a single scope."""
 

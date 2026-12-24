@@ -38,9 +38,10 @@ func knownCoordinationEvents(events []store.CoordinationEvent) ([]store.Coordina
 // every machine's conflicts show in the apps, not only the one they happened on.
 func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		RepoID string                    `json:"repo_id"`
 		Events []store.CoordinationEvent `json:"events"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -76,19 +77,43 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 			*f = safeTaskText(*f)
 		}
 	}
-	scopeKey := coordinationScope(agent)
-	if len(req.Events) > 0 {
-		if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, req.Events); err != nil {
-			httpError(w, http.StatusInternalServerError, "Failed to record events")
+	eventsByScope := map[string][]store.CoordinationEvent{}
+	for i := range req.Events {
+		e := &req.Events[i]
+		if e.RepoID == "" {
+			e.RepoID = req.RepoID
+		}
+		scope, project, ok := s.coordinationProjectScope(w, r, agent, e.RepoID)
+		if !ok {
 			return
 		}
-		s.changed(scopeKey)
+		if project != nil {
+			e.Resource = normalizeProjectResource(e.Resource, e.RepoID, "", project)
+			e.RepoID = project.RepoID
+		}
+		eventsByScope[scope] = append(eventsByScope[scope], *e)
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
+	for scopeKey, events := range eventsByScope {
+		if len(events) > 0 {
+			if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, events); err != nil {
+				httpError(w, http.StatusInternalServerError, "Failed to record events")
+				return
+			}
+			s.changed(scopeKey)
+		}
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
 }
 
 // GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
 func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskReadAllowed(w, a) {
+		return
+	}
 	since := time.Now().Add(-24 * time.Hour)
 	if v := r.URL.Query().Get("since"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
@@ -107,10 +132,19 @@ func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) 
 		}
 		limit = min(n, 2000)
 	}
-	events, err := s.store.CoordinationEvents(r.Context(), coordinationScope(agentFrom(r)), since, limit)
+	scopeKey, project, ok := s.coordinationProjectScope(w, r, a, r.URL.Query().Get("repo_id"))
+	if !ok {
+		return
+	}
+	events, err := s.store.CoordinationEvents(r.Context(), scopeKey, since, limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to list events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	if project != nil && !project.ShareIntents {
+		for i := range events {
+			events[i].Detail = ""
+		}
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"events": events})
 }
