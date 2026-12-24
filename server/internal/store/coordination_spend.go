@@ -164,17 +164,30 @@ func evaluateSpend(ctx context.Context, tx interface {
 	if err != nil {
 		return SpendDecision{}, err
 	}
-	defer rows.Close()
+	type spendLimitRow struct {
+		kind, period, subject, project string
+		capUSD, warningPercent         float64
+	}
+	limits := make([]spendLimitRow, 0)
+	for rows.Next() {
+		var limit spendLimitRow
+		if err := rows.Scan(&limit.kind, &limit.period, &limit.subject, &limit.project, &limit.capUSD, &limit.warningPercent); err != nil {
+			rows.Close()
+			return SpendDecision{}, err
+		}
+		limits = append(limits, limit)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return SpendDecision{}, err
+	}
+	rows.Close()
 	decision := SpendDecision{Allowed: true, EstimateUSD: req.AmountUSD}
 	hasLimit := false
 	now := time.Now().UTC()
 	dayStart := now.Truncate(24 * time.Hour)
-	for rows.Next() {
-		var kind, period, subject, project string
-		var capUSD, warningPercent float64
-		if err := rows.Scan(&kind, &period, &subject, &project, &capUSD, &warningPercent); err != nil {
-			return SpendDecision{}, err
-		}
+	for _, limit := range limits {
+		kind, period, subject, capUSD, warningPercent := limit.kind, limit.period, limit.subject, limit.capUSD, limit.warningPercent
 		query := `SELECT COALESCE(SUM(amount_usd),0) FROM coordination_spend_events WHERE scope_key=$1`
 		args := []any{scope}
 		switch kind {
@@ -214,7 +227,7 @@ func evaluateSpend(ctx context.Context, tx interface {
 			decision.Warning = true
 		}
 	}
-	return decision, rows.Err()
+	return decision, nil
 }
 
 func (s *Store) SpendToday(ctx context.Context, scope string) (SpendTotals, error) {
