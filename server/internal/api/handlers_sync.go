@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -207,9 +208,11 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	// Command queue runner identity stays bound to the organisation scope.
 	if agent.KeyID != nil {
 		if err := s.store.BindMachineRunner(r.Context(), teamScope, req.MachineID, agent.ID, *agent.KeyID); err != nil {
-			slog.Error("bind machine runner", "err", err)
-			httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
-			return
+			if !errors.Is(err, store.ErrMachineRunnerBound) {
+				slog.Error("bind machine runner", "err", err)
+				httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
+				return
+			}
 		}
 	}
 	for scope, history := range historyByScope {

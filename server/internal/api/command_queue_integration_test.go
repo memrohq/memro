@@ -236,3 +236,30 @@ func TestFreshMachineRunnerBindingCannotBeReplaced(t *testing.T) {
 		t.Fatalf("stale runner binding could not be replaced: %v", err)
 	}
 }
+
+func TestRunnerBindingConflictDoesNotBlockPresenceSync(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("sync-runner-binding"))
+	firstKey, secondKey := e.createKey(session), e.createKey(session)
+	const machine = "machine-reconnect"
+	sync := func(key, runSession string) {
+		t.Helper()
+		status := map[string]any{"state": "working", "agent_id": "sync-runner", "repo": "memro", "branch": runSession}
+		code, body := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{
+			"machine_id": machine,
+			"leases":     []map[string]any{{"resource": "agents/" + runSession, "session": runSession, "repo_id": "memro", "status": status}},
+		}), commandBearer(key))
+		e.must(200, code, body, "sync presence with runner key")
+	}
+	sync(firstKey, "first-session")
+	sync(secondKey, "second-session")
+	var present bool
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT 1 FROM coordination_presence WHERE machine_id=$1 AND session=$2 AND resource=$3
+	)`, machine, "second-session", "agents/second-session").Scan(&present); err != nil {
+		t.Fatal(err)
+	}
+	if !present {
+		t.Fatal("runner binding conflict prevented the new presence row from syncing")
+	}
+}
