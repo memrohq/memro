@@ -27,7 +27,20 @@ type Presence struct {
 }
 
 // ReplacePresence makes rows the whole of what a machine holds now.
-func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence) error {
+
+func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence, syncingAgents ...string) error {
+	agentID := ""
+	var runnerKeyID *uuid.UUID
+	if len(syncingAgents) > 0 {
+		agentID = syncingAgents[0]
+	}
+	if len(syncingAgents) > 1 && syncingAgents[1] != "" {
+		keyID, err := uuid.Parse(syncingAgents[1])
+		if err != nil {
+			return err
+		}
+		runnerKeyID = &keyID
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -36,8 +49,8 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 	if _, err := tx.Exec(ctx, `DELETE FROM coordination_presence WHERE scope_key = $1 AND machine_id = $2`, scopeKey, machine); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key, machine_id, updated_at)
-		VALUES ($1, $2, NOW()) ON CONFLICT (scope_key, machine_id) DO UPDATE SET updated_at=NOW()`, scopeKey, machine); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key, machine_id, updated_at, agent_id, runner_key_id)
+		VALUES ($1, $2, NOW(), $3, $4) ON CONFLICT (scope_key, machine_id) DO UPDATE SET updated_at=NOW(), agent_id=EXCLUDED.agent_id, runner_key_id=EXCLUDED.runner_key_id`, scopeKey, machine, agentID, runnerKeyID); err != nil {
 		return err
 	}
 	if len(rows) > 0 {

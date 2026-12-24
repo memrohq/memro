@@ -55,7 +55,11 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 
 	knownEvents, skippedEvents := knownCoordinationEvents(req.Events)
 	req.Events = knownEvents
-	if err := s.store.ReplacePresence(ctx, scopeKey, req.MachineID, req.Leases); err != nil {
+	runnerKeyID := ""
+	if agent.KeyID != nil {
+		runnerKeyID = agent.KeyID.String()
+	}
+	if err := s.store.ReplacePresence(ctx, scopeKey, req.MachineID, req.Leases, agent.ID, runnerKeyID); err != nil {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
