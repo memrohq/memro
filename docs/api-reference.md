@@ -698,11 +698,15 @@ and `POST /coordination/projects/{repo_id}/ownership/import/apply`. Both take
 `preview_hash` returned by preview. The importer matches exact member emails
 and GitHub logins from active GitHub connections, and requires project access.
 Unmapped owners and unsupported patterns are returned in the preview and do
-not reject other valid rules. Literal repo-relative paths and directory
-prefixes are supported; glob, negation and character-class patterns are
-reported as unsupported. Since the ownership map stores one owner per prefix,
-rules resolving to multiple members are also reported as unsupported. Apply
-upserts mapped prefixes and leaves other explicit ownership entries unchanged.
+not reject other valid rules. Only root-anchored literal paths and directory
+prefixes (for example, `/Makefile` or `/docs/`) are supported; unanchored
+patterns, glob, negation and character-class patterns are reported as
+unsupported. If a later broader rule would override an earlier narrower rule
+under GitHub's last-match-wins behavior, the narrower rule is reported as
+shadowed because Memro gives narrower prefixes precedence. Since the ownership
+map stores one owner per prefix, rules resolving to multiple members are also
+reported as unsupported. Apply upserts mapped prefixes and leaves other
+explicit ownership entries unchanged.
 
 ### 🔒 Project person handoff
 

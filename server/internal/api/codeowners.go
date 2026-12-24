@@ -44,7 +44,7 @@ type codeownersImportPreview struct {
 
 func codeownersPathPrefix(pattern string, project store.CoordinationProject) (string, bool) {
 	pattern = strings.TrimSpace(pattern)
-	if pattern == "" || strings.ContainsAny(pattern, "*?![]\\") {
+	if !strings.HasPrefix(pattern, "/") || strings.ContainsAny(pattern, "*?![]\\") {
 		return "", false
 	}
 	pattern = strings.TrimPrefix(pattern, "/")
@@ -73,7 +73,13 @@ func codeownersOwnerKey(owner string) (string, bool) {
 
 func previewCodeowners(content, source string, project store.CoordinationProject, ownerMap map[string][]uuid.UUID) codeownersImportPreview {
 	preview := codeownersImportPreview{Source: source, Mapped: []codeownersMappedRule{}, Unmapped: []codeownersImportIssue{}, Unsupported: []codeownersImportIssue{}}
-	byPrefix := map[string]codeownersMappedRule{}
+	type parsedRule struct {
+		line    int
+		pattern string
+		prefix  string
+		owners  []string
+	}
+	parsed := []parsedRule{}
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	scanner.Buffer(make([]byte, 4096), 1024*1024)
 	for line := 1; scanner.Scan(); line++ {
@@ -92,16 +98,34 @@ func previewCodeowners(content, source string, project store.CoordinationProject
 			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: "rule has no owner"})
 			continue
 		}
+		parsed = append(parsed, parsedRule{line: line, pattern: pattern, prefix: prefix, owners: fields[1:]})
+	}
+	if err := scanner.Err(); err != nil {
+		preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Reason: fmt.Sprintf("could not read file: %v", err)})
+	}
+
+	// GitHub uses the last rule for a path. Resolve only the last rule at each
+	// exact prefix, then omit earlier narrow prefixes covered by a later parent
+	// rule because Memro would otherwise give the narrow prefix precedence.
+	lastAtPrefix := map[string]parsedRule{}
+	for _, rule := range parsed {
+		lastAtPrefix[rule.prefix] = rule
+	}
+	byPrefix := map[string]codeownersMappedRule{}
+	for _, rule := range parsed {
+		if lastAtPrefix[rule.prefix].line != rule.line {
+			continue
+		}
 		matched := map[uuid.UUID]bool{}
-		for _, owner := range fields[1:] {
+		for _, owner := range rule.owners {
 			key, valid := codeownersOwnerKey(owner)
 			if !valid {
-				preview.Unmapped = append(preview.Unmapped, codeownersImportIssue{Line: line, Pattern: pattern, Owner: owner, Reason: "owner is not a supported GitHub handle or email"})
+				preview.Unmapped = append(preview.Unmapped, codeownersImportIssue{Line: rule.line, Pattern: rule.pattern, Owner: owner, Reason: "owner is not a supported GitHub handle or email"})
 				continue
 			}
 			ids := ownerMap[key]
 			if len(ids) == 0 {
-				preview.Unmapped = append(preview.Unmapped, codeownersImportIssue{Line: line, Pattern: pattern, Owner: owner, Reason: "owner does not match a project-access member"})
+				preview.Unmapped = append(preview.Unmapped, codeownersImportIssue{Line: rule.line, Pattern: rule.pattern, Owner: owner, Reason: "owner does not match a project-access member"})
 				continue
 			}
 			for _, id := range ids {
@@ -112,17 +136,23 @@ func previewCodeowners(content, source string, project store.CoordinationProject
 			continue
 		}
 		if len(matched) > 1 {
-			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: "one path prefix can have only one owner"})
+			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: rule.line, Pattern: rule.pattern, Reason: "one path prefix can have only one owner"})
 			continue
 		}
 		var ownerID uuid.UUID
 		for id := range matched {
 			ownerID = id
 		}
-		byPrefix[prefix] = codeownersMappedRule{Line: line, Pattern: pattern, PathPrefix: prefix, OwnerUserID: ownerID}
+		byPrefix[rule.prefix] = codeownersMappedRule{Line: rule.line, Pattern: rule.pattern, PathPrefix: rule.prefix, OwnerUserID: ownerID}
 	}
-	if err := scanner.Err(); err != nil {
-		preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Reason: fmt.Sprintf("could not read file: %v", err)})
+	for prefix, rule := range byPrefix {
+		for _, later := range parsed {
+			if later.line > rule.Line && strings.HasPrefix(prefix, later.prefix+"/") {
+				preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: rule.Line, Pattern: rule.Pattern, Reason: "shadowed by later broader rule on line " + fmt.Sprint(later.line)})
+				delete(byPrefix, prefix)
+				break
+			}
+		}
 	}
 	for _, rule := range byPrefix {
 		preview.Mapped = append(preview.Mapped, rule)

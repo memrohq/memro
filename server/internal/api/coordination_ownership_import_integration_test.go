@@ -38,7 +38,7 @@ func TestProjectCodeownersImportPreviewsMapsAndAppliesOnlyProjectMembers(t *test
 	addGitHubLogin(t, e, team, member, "alice")
 	addGitHubLogin(t, e, team, outsider, "outsider")
 
-	content := "# project owners\n/docs/ @alice\ninternal/ " + member.email + "\nprivate/ @outsider\n*.go @alice\n"
+	content := "# project owners\n/docs/ @alice\n/internal/ " + member.email + "\n/private/ @outsider\n*.go @alice\n"
 	path := "/coordination/projects/" + repoID + "/ownership/import/preview"
 	status, body := taskCall(e, member.key, "codex:member", "POST", path, map[string]any{
 		"source": ".github/CODEOWNERS", "content": content,
