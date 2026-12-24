@@ -94,6 +94,13 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range req.Leases {
 		item := &req.Leases[i]
+		if item.ParentSession == "" {
+			var status struct {
+				ParentSession string `json:"parent_session"`
+			}
+			_ = json.Unmarshal(item.Status, &status)
+			item.ParentSession = status.ParentSession
+		}
 		item.Machine = req.MachineID
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
@@ -115,6 +122,13 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	historyByScope := map[string][]store.Presence{}
 	for i := range req.History {
 		item := &req.History[i]
+		if item.ParentSession == "" {
+			var status struct {
+				ParentSession string `json:"parent_session"`
+			}
+			_ = json.Unmarshal(item.Status, &status)
+			item.ParentSession = status.ParentSession
+		}
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
 			if failed {

@@ -229,6 +229,21 @@ func (s *Store) ExpireOrphanedHelpers(ctx context.Context, scopeKey string, ende
 				AND NOT EXISTS (SELECT 1 FROM coordination_leases parent
 					WHERE parent.scope_key=child.scope_key AND parent.holder_session=child.parent_session
 					AND parent.released_at IS NULL AND parent.expires_at>NOW())
+				AND (
+					EXISTS (SELECT 1 FROM coordination_presence seen
+						WHERE seen.scope_key=child.scope_key AND seen.session=child.parent_session
+						AND seen.updated_at<=NOW()-$3::interval)
+					OR EXISTS (SELECT 1 FROM coordination_leases seen
+						WHERE seen.scope_key=child.scope_key AND seen.holder_session=child.parent_session
+						AND (seen.released_at IS NOT NULL OR seen.expires_at<=NOW()))
+					OR (
+						NOT EXISTS (SELECT 1 FROM coordination_presence seen
+							WHERE seen.scope_key=child.scope_key AND seen.session=child.parent_session)
+						AND NOT EXISTS (SELECT 1 FROM coordination_leases seen
+							WHERE seen.scope_key=child.scope_key AND seen.holder_session=child.parent_session)
+						AND child.since<NOW()-(2*$3::interval)
+					)
+				)
 			)
 		)
 		RETURNING child.machine_id,child.session,child.parent_session,child.resource,child.intent,child.repo_id,child.sync_mode,child.since,child.updated_at`,

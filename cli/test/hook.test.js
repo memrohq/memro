@@ -19,7 +19,8 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -1310,6 +1311,15 @@ test("the status propagates MEMRO_PARENT_SESSION", async () => {
     if (previous === undefined) delete process.env.MEMRO_PARENT_SESSION;
     else process.env.MEMRO_PARENT_SESSION = previous;
   }
+});
+
+test("Herdr primary stays parentless and a second session links to its real session id", () => {
+  const pane = { kind: "herdr", id: "w1:p13", verified: true };
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "main", HERDR_PANE_ID: "w1:p13" };
+  writeState("codex:primary-session", { session: "codex:primary-session", state: "working", at: Date.now(), workspace: pane });
+  assert.equal(herdrParentSession("codex:primary-session", pane, env), "");
+  assert.equal(herdrParentSession("codex:helper-session", { ...pane, verified: false }, env), "codex:primary-session");
+  assert.equal(herdrParentSession("codex:self", null, { MEMRO_PARENT_SESSION: "codex:self" }), "");
 });
 
 test("a later user prompt replaces the status task and redacts credentials", async () => {
