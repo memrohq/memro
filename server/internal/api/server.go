@@ -52,9 +52,10 @@ type Server struct {
 	quota    extension.QuotaPolicy
 	extra    map[string]http.Handler
 
-	connectors   *connectors.Manager
-	ipLimiter    *RateLimiter
-	agentLimiter *RateLimiter
+	connectors     *connectors.Manager
+	ipLimiter      *RateLimiter
+	agentLimiter   *RateLimiter
+	sessionLimiter *RateLimiter
 	// coordinationLimiter caps one key's coordination calls across all its sessions.
 	coordinationLimiter *RateLimiter
 	otpLimiter          *RateLimiter // sign-in codes requested per email
@@ -147,6 +148,7 @@ func NewServer(d Deps) *Server {
 		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		sessionLimiter:      NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
 		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),
@@ -455,8 +457,8 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			}
 			_ = json.Unmarshal(raw, &req)
 			sessionKey := agentRateLimitKey(agent.ID, r.Pattern, coordinationSession(r, agent, req.SessionID))
-			if !s.agentLimiter.AllowSession(sessionKey) {
-				writeRateLimit(w, s.agentLimiter, sessionKey)
+			if !s.sessionLimiter.AllowSession(sessionKey) {
+				writeRateLimit(w, s.sessionLimiter, sessionKey)
 				metrics.RateLimitHits.Inc()
 				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
 				return

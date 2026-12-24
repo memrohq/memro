@@ -41,25 +41,33 @@ func TestRateLimiterKeepsEntryCountBounded(t *testing.T) {
 }
 
 func TestRateLimiterCapacitySkipsNewSessionKeysWithoutLockingOutOtherAgents(t *testing.T) {
-	limiter := NewRateLimiter(2, time.Minute)
-	limiter.maxEntries = 2
-	if !limiter.AllowSession("agent-a:route:session-1") || !limiter.AllowSession("agent-a:route:session-2") {
+	s := &Server{
+		agentLimiter:        NewRateLimiter(2, time.Minute),
+		sessionLimiter:      NewRateLimiter(2, time.Minute),
+		coordinationLimiter: NewRateLimiter(2, time.Minute),
+	}
+	s.sessionLimiter.maxEntries = 2
+	if !s.sessionLimiter.AllowSession("agent-a:route:session-1") || !s.sessionLimiter.AllowSession("agent-a:route:session-2") {
 		t.Fatal("initial sessions should be allowed")
 	}
-	if !limiter.AllowSession("agent-a:route:session-flood") {
+	if !s.sessionLimiter.AllowSession("agent-a:route:session-flood") {
 		t.Fatal("a new session key should be skipped when the global map is full")
 	}
-	if len(limiter.hits) != 2 {
-		t.Fatalf("limiter retained %d keys, want cap 2", len(limiter.hits))
+	if len(s.sessionLimiter.hits) != 2 {
+		t.Fatalf("session limiter retained %d keys, want cap 2", len(s.sessionLimiter.hits))
 	}
-	if !limiter.AllowSession("agent-b:route:first-session") {
+	if !s.sessionLimiter.AllowSession("agent-b:route:first-session") {
 		t.Fatal("one agent's session-key flood locked out another agent")
 	}
-
-	// The separate agent-wide coordination limiter still enforces the account
-	// level bound even when per-session entries are not tracked.
-	agentLimiter := NewRateLimiter(1, time.Minute)
-	if !agentLimiter.Allow("agent-a:route") || agentLimiter.Allow("agent-a:route") {
-		t.Fatal("agent-wide limit was bypassed")
+	// These are the same Server limiter instances the middleware applies after
+	// the session check. Saturating session state must not consume agent keys.
+	if !s.agentLimiter.Allow("agent-b:route") {
+		t.Fatal("session-key flood locked out another agent's agent-level key")
+	}
+	if !s.coordinationLimiter.Allow("agent-b:coordination") {
+		t.Fatal("session-key flood locked out another agent's coordination key")
+	}
+	if !s.coordinationLimiter.Allow("agent-a:coordination") || !s.coordinationLimiter.Allow("agent-a:coordination") || s.coordinationLimiter.Allow("agent-a:coordination") {
+		t.Fatal("coordination-wide per-agent limit was bypassed")
 	}
 }
