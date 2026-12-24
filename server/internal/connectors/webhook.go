@@ -46,6 +46,7 @@ func (m *Manager) delivery(ctx context.Context, provider, id string, apply func(
 // Otherwise match the account, and the chosen source when one was supplied.
 type webhookChange struct {
 	account, source string
+	siteHost        string
 	kind, key       string
 	payload         any
 	delay           time.Duration
@@ -59,10 +60,10 @@ type removal struct {
 }
 
 func (m *Manager) applyChange(ctx context.Context, tx pgx.Tx, provider string, ch webhookChange) ([]removal, error) {
-	if ch.account == "" && ch.source == "" {
+	if ch.account == "" && ch.source == "" && ch.siteHost == "" {
 		return nil, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT c.id, c.agent_id FROM connector_connections c
+	rows, err := tx.Query(ctx, `SELECT c.id, c.agent_id, c.account_id, c.credentials FROM connector_connections c
 		WHERE c.provider = $1 AND c.status = 'active' AND ($2 = '' OR c.account_id = $2)
 			AND ($3 = '' OR EXISTS (SELECT 1 FROM connector_sources s
 				WHERE s.connection_id = c.id AND s.external_id = $3 AND s.enabled))
@@ -70,16 +71,36 @@ func (m *Manager) applyChange(ctx context.Context, tx pgx.Tx, provider string, c
 	if err != nil {
 		return nil, err
 	}
-	targets, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (conn, error) {
+	targets, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (struct {
+		connection conn
+		sealed     []byte
+	}, error) {
 		c := conn{Connection: Connection{Provider: provider}}
-		err := row.Scan(&c.ID, &c.AgentID)
-		return c, err
+		var account string
+		var sealed []byte
+		err := row.Scan(&c.ID, &c.AgentID, &account, &sealed)
+		c.AccountID = account
+		return struct {
+			connection conn
+			sealed     []byte
+		}{connection: c, sealed: sealed}, err
 	})
 	if err != nil {
 		return nil, err
 	}
 	var removed []removal
-	for _, c := range targets {
+	for _, target := range targets {
+		c := target.connection
+		if ch.siteHost != "" {
+			var creds map[string]any
+			if _, err := m.sealer.Open(target.sealed, c.ID.String(), &creds); err != nil {
+				return nil, &permanentError{msg: "cannot decrypt connector credentials for Jira webhook routing"}
+			}
+			siteURL, _ := creds["site_url"].(string)
+			if jiraSiteHost(siteURL) != ch.siteHost {
+				continue
+			}
+		}
 		if ch.deleteKey != "" {
 			if ch.deletedAt.IsZero() {
 				ch.deletedAt = m.now()
