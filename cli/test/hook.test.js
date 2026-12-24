@@ -38,9 +38,10 @@ let calls;
 const serve = (reply) => {
   calls = [];
   globalThis.fetch = async (url, init) => {
-    const route = url.slice(cfg.api.length);
+    const parsed = new URL(url);
+    const route = parsed.pathname + (parsed.pathname.startsWith("/coordination/") ? "" : parsed.search);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body, headers: init.headers || {} });
+    calls.push({ route, query: parsed.searchParams, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };

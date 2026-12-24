@@ -7,6 +7,7 @@ import "../test-support/workspace-env.js";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-release-test-"));
 const { main } = await import("../src/cli.js");
+const { repoIdentity, repoOf } = await import("../src/hook.js");
 
 /** Run `release …` against a fake Memro API holding `claims`. */
 async function release(args, claims) {
@@ -33,7 +34,7 @@ test("release frees every lease on the file, whoever holds it, and nothing else"
     { lease_id: "l2", resource: "memro/cli/src/hook.js", session_id: "claude-code:mactest0" },
     { lease_id: "l3", resource: "agents/claude-code:mactest0", session_id: "claude-code:mactest0" },
   ]);
-  assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body), [{ lease_id: "l1", status: "abandoned" }]);
+  assert.deepEqual(calls.filter((c) => c.route === "/coordination/release").map((c) => c.body), [{ lease_id: "l1", status: "abandoned", repo_id: repoIdentity(process.cwd()), repo_name: repoOf(process.cwd()) }]);
   assert.match(out, /Released memro\/README\.md \(held by claude-code:mactest0\)/);
 });
 

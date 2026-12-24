@@ -362,6 +362,8 @@ export function loadConfig(env = process.env) {
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
+const sessionRepoIDs = new Map();
+const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
@@ -411,14 +413,24 @@ async function localCoordinator() {
 
 async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS) {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
-  const send = () => fetch((local ? local.url : cfg.api) + route, {
+  const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
+  let scopedRoute = route;
+  let scopedJSON = json;
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    scopedRoute += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
+    if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
+  }
+  const send = () => fetch((local ? local.url : cfg.api) + scopedRoute, {
     method: json ? "POST" : "GET",
     headers: {
       Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
       ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}),
       ...(session ? { "X-Session-Id": session } : {}),
     },
-    body: json ? JSON.stringify(json) : undefined,
+    body: scopedJSON ? JSON.stringify(scopedJSON) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
   // A burst can make the local coordinator drop a connection; retrying is cheap
@@ -519,6 +531,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || await repoOfAsync(cwd);
   const checkout = sameRoot ? previous.checkout || "" : fastEvent ? await checkoutOfAsync(cwd) : checkoutOf(cwd);
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
+  sessionRepoIDs.set(session, repoId);
+  sessionRepoNames.set(session, repoName);
   const changed = snapshot.files;
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
@@ -1275,7 +1289,6 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
-
   const event = input.hook_event_name;
 
   // Only a verified mutation can create a broadcast. The local coordinator
@@ -2088,10 +2101,14 @@ export const flushReports = () => Promise.allSettled(reports.splice(0));
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout } = locate(file, cwd);
+  const repoID = repoIdentity(cwd);
+  const name = repoName(cwd);
+  sessionRepoIDs.set(session, repoID);
+  sessionRepoNames.set(session, name);
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
-    repo_id: repoIdentity(cwd),
-    repo_name: repoName(cwd),
+    repo_id: repoID,
+    repo_name: name,
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
     hook_probe: true, // Only this hook knows whether a refusal really blocks the edit.

@@ -45,7 +45,7 @@ test("local claim waits sync with the actual holder and exclude hook probes", ()
   claim({ resource: "repo/src/file", session_id: "b", hook_probe: true });
   claim({ resource: "repo/src/file", session_id: "c" });
   assert.deepEqual(c.syncPayload("m1").payload.events,
-    [{ session: "c", tool: "claim", outcome: "deny", resource: "repo/src/file", holder: "a" }]);
+    [{ session: "c", tool: "claim", outcome: "deny", resource: "repo/src/file", holder: "a", repo_id: "" }]);
 });
 
 test("the local active list returns the same structured status object as the cloud", () => {
@@ -160,6 +160,13 @@ test("sync sends what this machine holds and takes back other machines' work", (
   const [, b] = call(c, "POST /coordination/claim", { resource: "r/b.js", session_id: "s1" });
   assert.equal(b.granted, true);
   assert.deepEqual(b.elsewhere, [{ holder_session: "codex:9", resource: "r/b.js", intent: "refactor [/other@laptop]", machine: "m2" }]);
+});
+
+test("sync announces every project repo used by active leases, history and events", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "memro/a.js", session_id: "s1", repo_id: "repo-a" });
+  call(c, "POST /coordination/events", { events: [{ session: "s1", outcome: "warn", repo_id: "repo-b" }] });
+  assert.deepEqual(c.syncPayload("machine").payload.project_ids.sort(), ["repo-a", "repo-b"]);
 });
 
 test("with share_intents off, only the checkout tag leaves the machine", () => {
