@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/metrics"
 )
 
 // CoordinationEvent is one moment a hook logged: an agent refused, made to
@@ -59,7 +60,13 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, e := range events {
+		metrics.CoordinationHookEvents.WithLabelValues(e.Outcome).Inc()
+	}
+	return nil
 }
 
 // NotifyConflictPair atomically rate limits a cross-worktree notice, sends both
