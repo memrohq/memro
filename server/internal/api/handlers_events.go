@@ -86,6 +86,13 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 
 // GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
 func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskReadAllowed(w, a) {
+		return
+	}
 	since := time.Now().Add(-24 * time.Hour)
 	if v := r.URL.Query().Get("since"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
@@ -104,7 +111,7 @@ func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) 
 		}
 		limit = min(n, 2000)
 	}
-	events, err := s.store.CoordinationEvents(r.Context(), coordinationScope(agentFrom(r)), since, limit)
+	events, err := s.store.CoordinationEvents(r.Context(), coordinationScope(a), since, limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to list events")
 		return
