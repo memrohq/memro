@@ -26,7 +26,7 @@ func projectRepoID(raw string) (string, bool) {
 
 func (s *Server) coordinationProjectScope(w http.ResponseWriter, r *http.Request, a Agent, repoID string) (string, *store.CoordinationProject, bool) {
 	scope := coordinationScope(a)
-	if strings.TrimSpace(repoID) == "" || a.Team == nil || a.UserID == nil {
+	if strings.TrimSpace(repoID) == "" || a.Team == nil {
 		return scope, nil, true
 	}
 	project, found, err := s.store.CoordinationProject(r.Context(), a.Team.ID, repoID)
@@ -38,7 +38,7 @@ func (s *Server) coordinationProjectScope(w http.ResponseWriter, r *http.Request
 		return scope, nil, true
 	}
 	allowed := a.teamCan(permPolicyManage)
-	if !allowed {
+	if !allowed && a.UserID != nil {
 		allowed, err = s.store.CoordinationProjectMember(r.Context(), project, *a.UserID)
 		if err != nil {
 			taskInternalError(w, "Failed to check coordination project access", err)

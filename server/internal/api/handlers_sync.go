@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -48,24 +49,46 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	rowsByScope := map[string][]store.Presence{teamScope: {}}
 	projectsByScope := map[string]store.CoordinationProject{}
 	projectScopeIDs := map[string]bool{}
+	deniedRepoIDs := map[string]bool{}
+	failed := false
 
 	resolve := func(repoID string) (string, *store.CoordinationProject, bool) {
-		scope, project, ok := s.coordinationProjectScope(w, r, agent, repoID)
-		if !ok {
+		if strings.TrimSpace(repoID) == "" || agent.Team == nil {
+			return teamScope, nil, true
+		}
+		project, found, err := s.store.CoordinationProject(r.Context(), agent.Team.ID, repoID)
+		if err != nil {
+			taskInternalError(w, "Failed to resolve coordination project", err)
+			failed = true
 			return "", nil, false
 		}
-		if project != nil {
-			projectsByScope[scope] = *project
-			projectScopeIDs[scope] = true
-			if _, ok := rowsByScope[scope]; !ok {
-				rowsByScope[scope] = []store.Presence{}
+		if !found {
+			return teamScope, nil, true
+		}
+		allowed := agent.teamCan(permPolicyManage)
+		if !allowed && agent.UserID != nil {
+			allowed, err = s.store.CoordinationProjectMember(r.Context(), project, *agent.UserID)
+			if err != nil {
+				taskInternalError(w, "Failed to check coordination project access", err)
+				failed = true
+				return "", nil, false
 			}
 		}
-		return scope, project, true
+		if !allowed || !agent.teamCan(permCoordView) {
+			deniedRepoIDs[project.RepoID] = true
+			return "", nil, false
+		}
+		scope := store.CoordinationProjectScope(project.TenantID, project.RepoID)
+		projectsByScope[scope] = project
+		projectScopeIDs[scope] = true
+		if _, ok := rowsByScope[scope]; !ok {
+			rowsByScope[scope] = []store.Presence{}
+		}
+		return scope, &project, true
 	}
 
 	for _, repoID := range req.ProjectIDs {
-		if _, _, ok := resolve(repoID); !ok {
+		if _, _, ok := resolve(repoID); !ok && failed {
 			return
 		}
 	}
@@ -74,7 +97,10 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		item.Machine = req.MachineID
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
-			return
+			if failed {
+				return
+			}
+			continue
 		}
 		if project != nil {
 			item.Resource = normalizeProjectResource(item.Resource, item.RepoID, item.RepoName, project)
@@ -91,7 +117,10 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		item := &req.History[i]
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
-			return
+			if failed {
+				return
+			}
+			continue
 		}
 		if project != nil {
 			item.Resource = normalizeProjectResource(item.Resource, item.RepoID, item.RepoName, project)
@@ -109,7 +138,10 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		event := &knownEvents[i]
 		scope, project, ok := resolve(event.RepoID)
 		if !ok {
-			return
+			if failed {
+				return
+			}
+			continue
 		}
 		if project != nil {
 			event.Resource = normalizeProjectResource(event.Resource, event.RepoID, "", project)
@@ -253,7 +285,14 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	for _, project := range projectsByScope {
 		projectRepoIDs = append(projectRepoIDs, project.RepoID)
 	}
-	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents, "project_repo_ids": projectRepoIDs})
+	denied := make([]string, 0, len(deniedRepoIDs))
+	for repoID := range deniedRepoIDs {
+		denied = append(denied, repoID)
+	}
+	sort.Strings(projectRepoIDs)
+	sort.Strings(denied)
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents,
+		"project_repo_ids": projectRepoIDs, "denied_repo_ids": denied})
 }
 
 func lifecycleStatusJSON(raw []byte) []byte {

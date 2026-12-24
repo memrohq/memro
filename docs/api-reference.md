@@ -648,6 +648,18 @@ List active leases and intents in the calling agent's scope. Optional query para
 
 → `{"leases": [...], "intents": [...]}`
 
+Coordination requests and synced rows with a registered `repo_id` use that
+project's scope and require project membership. Requests and rows without
+`repo_id` remain in the team scope.
+
+### 🔒 `POST /coordination/sync`
+
+Replace this machine's team and project presence snapshots. The request may
+include `project_ids`, and each lease, history card, or event may carry its own
+`repo_id`. Rows for registered projects the caller cannot access are skipped;
+the successful response includes their canonical IDs in `denied_repo_ids` so
+the rest of the machine's team and authorized project presence can still sync.
+
 ### 🔒 `POST /coordination/intent`
 
 Declare a soft, non-blocking intention for a resource without acquiring a lease.
