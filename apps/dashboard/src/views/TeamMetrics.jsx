@@ -33,7 +33,11 @@ function Trend({ days, completed, conflicts }) {
 }
 
 function downloadCSV(rows, spend, filename) {
-	const cell = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+	const cell = (value) => {
+		let text = String(value ?? "");
+		if (/^[=+\-@]/.test(text)) text = `'${text}`;
+		return `"${text.replaceAll('"', '""')}"`;
+	};
 	const lines = ["type,date,person,project,task,completed_tasks,conflict_events,usd", ...rows.map((r) => ["daily", r.day, "", "", "", r.completed, r.conflicts, ""].map(cell).join(","))];
 	for (const row of spend?.by_person || []) lines.push(["person", "", row.person_id, "", "", "", "", row.usd].map(cell).join(","));
 	for (const row of spend?.by_agent || []) lines.push(["agent", "", row.agent_id, "", "", "", "", row.usd].map(cell).join(","));
@@ -71,8 +75,8 @@ export default function TeamMetrics({ apiBase, auth }) {
     let alive = true;
     const headers = { "X-Team-Id": teamId };
     const start = new Date();
-    start.setDate(start.getDate() - (days * 2 - 1));
-    start.setHours(0, 0, 0, 0);
+    start.setUTCHours(0, 0, 0, 0);
+    start.setUTCDate(start.getUTCDate() - (days * 2 - 1));
     setLoading(true);
     setData(null);
     setError("");
@@ -82,7 +86,8 @@ export default function TeamMetrics({ apiBase, auth }) {
       api(apiBase, "/coordination/spend/today", { auth, headers }).catch(() => null),
     ]).then(([taskResponse, eventResponse, spend]) => {
       if (!alive) return;
-      setData({ tasks: taskResponse?.tasks || [], events: eventResponse?.events || [], spend });
+      const events = eventResponse?.events || [];
+      setData({ tasks: taskResponse?.tasks || [], events, eventsPartial: events.length >= 2000, spend });
     }).catch((err) => { if (alive) setError(err.message); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
@@ -91,11 +96,11 @@ export default function TeamMetrics({ apiBase, auth }) {
   const projects = useMemo(() => [...new Set((data?.tasks || []).map((task) => task.repo).filter(Boolean))].sort(), [data]);
   const view = useMemo(() => {
     const end = new Date();
-    end.setHours(0, 0, 0, 0);
+    end.setUTCHours(0, 0, 0, 0);
     const currentStart = new Date(end);
-    currentStart.setDate(end.getDate() - (days - 1));
+    currentStart.setUTCDate(end.getUTCDate() - (days - 1));
     const previousStart = new Date(currentStart);
-    previousStart.setDate(currentStart.getDate() - days);
+    previousStart.setUTCDate(currentStart.getUTCDate() - days);
     const tasks = (data?.tasks || []).filter((task) => !project || task.repo === project);
     const events = (data?.events || []).filter((event) => !project || !event.resource || event.resource.startsWith(`${project}/`));
     const completed = tasks.filter((task) => task.state === "completed" && within(task.updated_at, currentStart));
@@ -105,18 +110,18 @@ export default function TeamMetrics({ apiBase, auth }) {
     const resolved = events.filter((event) => event.outcome === "overlap-resolved" && within(event.t, currentStart));
     const waiting = tasks.filter((task) => task.state === "waiting_for_input");
     const waitingHours = waiting.reduce((sum, task) => sum + (task.question?.asked_at ? Math.max(0, Date.now() - new Date(task.question.asked_at).getTime()) / 3600000 : 0), 0);
-    const dates = Array.from({ length: days }, (_, i) => { const date = new Date(currentStart); date.setDate(currentStart.getDate() + i); return isoDay(date); });
+    const dates = Array.from({ length: days }, (_, i) => { const date = new Date(currentStart); date.setUTCDate(currentStart.getUTCDate() + i); return isoDay(date); });
     const daily = dates.map((day) => ({
       day,
       completed: completed.filter((task) => task.updated_at?.slice(0, 10) === day).length,
       conflicts: conflictEvents.filter((event) => event.t?.slice(0, 10) === day).length,
     }));
     const landed = completed.filter((task) => !!task.result?.commit).length;
-    return { tasks, completed, previousCompleted, conflictEvents, previousConflicts, resolved, waiting, waitingHours, landed, daily };
+    return { tasks, completed, previousCompleted, conflictEvents, previousConflicts, resolved, waiting, waitingHours, landed, daily, eventsPartial: data?.eventsPartial || false };
   }, [data, days, project]);
 
   const team = teams?.find((item) => item.tenant_id === teamId);
-  const exportRows = () => downloadCSV(view.daily, data?.spend, `memro-team-metrics-${days}d.csv`);
+  const exportRows = () => downloadCSV(view.daily.map((row) => ({ ...row, conflicts: view.eventsPartial ? "partial" : row.conflicts })), data?.spend, `memro-team-metrics-${days}d.csv`);
   const spend = data?.spend;
   const cost = project ? (spend?.by_project || []).find((item) => item.project === project)?.usd || 0 : spend?.today_usd || 0;
 
@@ -142,22 +147,22 @@ export default function TeamMetrics({ apiBase, auth }) {
       <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-3">
         {loading && !data ? [0, 1, 2, 3].map((key) => <div key={key} className="card p-5"><Skeleton className="h-4 w-24" /><Skeleton className="h-8 w-16 mt-4" /></div>) : <>
           <Stat label="Tasks completed" value={view.completed.length} foot={`${view.landed} with a landed commit`} icon="task_alt" />
-          <Stat label="Conflict events" value={view.conflictEvents.length} foot={`${view.resolved.length} later marked resolved`} icon="warning" />
-          <Stat label="Waiting on a person" value={view.waiting.length} foot={`${view.waitingHours.toFixed(1)} active hours`} icon="hourglass_top" />
+          <Stat label="Conflict events" value={view.eventsPartial ? "Partial" : view.conflictEvents.length} foot={view.eventsPartial ? "2,000-event limit reached; count incomplete" : `${view.resolved.length} later marked resolved`} icon="warning" />
+          <Stat label="Waiting on a person" value={view.waiting.length} foot={`${view.waitingHours.toFixed(1)} total hours waiting`} icon="hourglass_top" />
           <Stat label="Spend today" value={spend ? money(cost) : "—"} foot={spend ? "Reported tool costs" : "Spend reporting is not available yet"} icon="payments" />
         </>}
       </div>
-      <Panel title="Daily trend" description="Completed tasks and recorded conflict events">
-        {view.daily.length > 0 ? <Trend days={view.daily.map((item) => item.day)} completed={view.daily.map((item) => item.completed)} conflicts={view.daily.map((item) => item.conflicts)} /> : <Empty icon="insights" title="No activity in this period" />}
+      <Panel title="Daily trend" description={`Completed tasks and recorded conflict events by UTC day${view.eventsPartial ? " · conflict events are partial (newest 2,000 only)" : ""}`}>
+        {view.daily.length > 0 ? <Trend days={view.daily.map((item) => item.day)} completed={view.daily.map((item) => item.completed)} conflicts={view.daily.map((item) => view.eventsPartial ? 0 : item.conflicts)} /> : <Empty icon="insights" title="No activity in this period" />}
       </Panel>
-      <Panel title="Compared with the previous period" description={`Same ${days}-day window immediately before this one`}>
+      <Panel title="Compared with the previous period" description={`Same ${days}-day window immediately before this one · UTC`}>
         <div className="grid sm:grid-cols-2 gap-4 text-[13px]">
           <div className="rounded-xl border border-line p-4"><p className="text-muted">Completed tasks</p><p className="mt-2 font-semibold tabular">{view.previousCompleted.length} before <span className="text-subtle mx-1">→</span> {view.completed.length} now</p></div>
-          <div className="rounded-xl border border-line p-4"><p className="text-muted">Conflict events</p><p className="mt-2 font-semibold tabular">{view.previousConflicts.length} before <span className="text-subtle mx-1">→</span> {view.conflictEvents.length} now</p></div>
+          <div className="rounded-xl border border-line p-4"><p className="text-muted">Conflict events</p><p className="mt-2 font-semibold tabular">{view.eventsPartial ? "Partial data: 2,000-event limit reached" : <>{view.previousConflicts.length} before <span className="text-subtle mx-1">→</span> {view.conflictEvents.length} now</>}</p></div>
         </div>
       </Panel>
       <Panel title="Spend breakdown" description="Today's reported costs">
-        {!spend ? <p className="text-[13px] text-muted">Spend visibility becomes available when the server's spend ledger is enabled.</p> : (spend.by_person || []).length === 0 ? <Empty icon="payments" title="No reported spend today" /> : <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-5">
+        {!spend ? <p className="text-[13px] text-muted">Spend visibility becomes available when the server's spend ledger is enabled.</p> : !(spend.today_usd > 0 || [spend.by_person, spend.by_agent, spend.by_project, spend.by_task].some((items) => (items || []).length > 0)) ? <Empty icon="payments" title="No reported spend today" /> : <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-5">
           {[
             ["By person", spend.by_person || [], (item) => item.person_id],
             ["By agent", spend.by_agent || [], (item) => item.agent_id],
