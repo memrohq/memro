@@ -691,6 +691,19 @@ parent. Project members can read the map; other team members cannot.
 
 Path-owner lookups omit owners who no longer have project access.
 
+Team owners and admins can preview and apply one of the repository's supported
+CODEOWNERS files at `POST /coordination/projects/{repo_id}/ownership/import/preview`
+and `POST /coordination/projects/{repo_id}/ownership/import/apply`. Both take
+`{"source":".github/CODEOWNERS","content":"..."}`; apply also requires the
+`preview_hash` returned by preview. The importer matches exact member emails
+and GitHub logins from active GitHub connections, and requires project access.
+Unmapped owners and unsupported patterns are returned in the preview and do
+not reject other valid rules. Literal repo-relative paths and directory
+prefixes are supported; glob, negation and character-class patterns are
+reported as unsupported. Since the ownership map stores one owner per prefix,
+rules resolving to multiple members are also reported as unsupported. Apply
+upserts mapped prefixes and leaves other explicit ownership entries unchanged.
+
 ### 🔒 Project person handoff
 
 `POST /coordination/projects/{repo_id}/handoffs` reassigns the caller's queued
