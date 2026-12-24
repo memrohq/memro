@@ -101,6 +101,7 @@ type TaskVerification struct {
 	Tests        TaskTestResult `json:"tests"`
 	VerifiedBy   string         `json:"verified_by"`
 	At           time.Time      `json:"at"`
+	SelfReported bool           `json:"self_reported,omitempty"`
 }
 type TaskRequirements struct {
 	Tool      *string  `json:"tool"`
@@ -1188,7 +1189,7 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 			return nil, err
 		}
 	}
-	autoApprove := to == "review_required" && t.Review == "none"
+	autoApprove := to == "review_required" && t.Review == "none" && !result.Verification.SelfReported
 	if to == "approved" || autoApprove {
 		approver := deref(actor.UserID)
 		if autoApprove {

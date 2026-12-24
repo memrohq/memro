@@ -790,6 +790,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid memory ID format")
 		return
 	}
+	archivedBy := a.ID
 	a = s.memoryOwner(r, a, id) // an owner or admin may delete a teammate's shared memory
 	reason := r.URL.Query().Get("reason")
 	purge, _ := strconv.ParseBool(r.URL.Query().Get("purge"))
@@ -802,7 +803,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		ok, fileID, err = s.store.PurgeMemory(r.Context(), id, a.ID, a.TenantID)
 	} else {
 		var row json.RawMessage
-		row, fileID, err = s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, reason)
+		row, fileID, err = s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, archivedBy, reason)
 		if ok = row != nil; ok {
 			var m domain.Memory
 			if json.Unmarshal(row, &m) == nil {

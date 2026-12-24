@@ -150,6 +150,9 @@ func sanitizeTaskResult(v *store.TaskResult) {
 	v.Tests.Command = safeTaskText(v.Tests.Command)
 	v.Tests.Summary = safeTaskText(v.Tests.Summary)
 	if v.Verification != nil {
+		// Worker-provided verification is retained for the reviewer, but it is
+		// advisory and cannot be used for automatic approval or landing.
+		v.Verification.SelfReported = true
 		v.Verification.Commit = safeTaskText(v.Verification.Commit)
 		v.Verification.Base = safeTaskText(v.Verification.Base)
 		v.Verification.VerifiedBy = safeTaskText(v.Verification.VerifiedBy)

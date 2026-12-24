@@ -565,6 +565,21 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 	e.must(403, code, b, "activity after sharing is off")
 }
 
+func TestWatchOnlyTeamViewerCannotChangeActivitySettings(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	viewer := e.person("viewer", team)
+
+	code, body := humanTaskCall(e, viewer.session, team, "PUT", "/coordination/settings", map[string]any{"share_activity": true})
+	e.must(403, code, body, "watch-only viewer cannot change activity settings")
+
+	code, body = humanTaskCall(e, owner.session, team, "GET", "/coordination/settings", nil)
+	e.must(200, code, body, "read activity settings after rejected update")
+	if !strings.Contains(string(body), `"share_activity":false`) {
+		t.Fatalf("rejected update changed the team setting: %s", body)
+	}
+}
+
 const maxActivityTextForTest = 2000
 
 // Only a message a signed-in person sent may answer a memro run agent's prompt

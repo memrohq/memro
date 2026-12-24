@@ -253,7 +253,16 @@ func workspaceRunResourceAllowed(resource string, claims *workspaceRunClaims) bo
 	if resource == "agents/"+claims.SessionID {
 		return true
 	}
-	return strings.HasPrefix(resource, claims.RepoName+"/") && len(resource) > len(claims.RepoName)+1
+	prefix := claims.RepoName + "/"
+	if !strings.HasPrefix(resource, prefix) || len(resource) == len(prefix) || strings.Contains(resource, `\`) {
+		return false
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(resource, prefix), "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func workspaceRunResourceVisible(resource, intent string, claims *workspaceRunClaims) bool {
