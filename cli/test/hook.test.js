@@ -1297,6 +1297,21 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
 });
 
+test("the status propagates MEMRO_PARENT_SESSION", async () => {
+  const previous = process.env.MEMRO_PARENT_SESSION;
+  process.env.MEMRO_PARENT_SESSION = "codex:parent-session";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit", { prompt: "Run helper task" }), cfg);
+    const claim = calls.find((c) => c.route === "/coordination/claim").body;
+    assert.equal(claim.parent_session, "codex:parent-session");
+    assert.equal(claim.status.parent_session, "codex:parent-session");
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_PARENT_SESSION;
+    else process.env.MEMRO_PARENT_SESSION = previous;
+  }
+});
+
 test("a later user prompt replaces the status task and redacts credentials", async () => {
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "First task" }), cfg);

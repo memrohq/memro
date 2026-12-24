@@ -407,6 +407,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"handoff_summary": l.HandoffSummary,
 			"handoff_to":      l.HandoffTo,
 			"status":          l.Status,
+			"parent_session":  statusParentSession(l.Status),
 		}
 	}
 
@@ -442,7 +443,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			}
 			claims = append(claims, map[string]any{
 				"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent,
-				"session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
+				"session_id": p.Session, "parent_session": p.ParentSession, "created_at": p.Since, "heartbeat_at": p.UpdatedAt,
 				"repo_id": p.RepoID, "sync_mode": p.SyncMode,
 				"status": p.Status,
 			})
@@ -482,7 +483,7 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := make([]map[string]any, 0, len(active)+len(leases))
 	for _, l := range active {
-		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status})
+		claims = append(claims, map[string]any{"agent": l.HolderAgentID, "resource": l.Resource, "reason": l.Intent, "session_id": l.HolderSession, "parent_session": statusParentSession(l.Status), "created_at": l.CreatedAt, "heartbeat_at": l.HeartbeatAt, "status": l.Status})
 	}
 	presence, err := s.store.FreshPresence(r.Context(), scope, "")
 	if err == nil {
@@ -491,7 +492,7 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 				p.Intent = ""
 				p.Status = lifecycleStatusJSON(p.Status)
 			}
-			claims = append(claims, map[string]any{"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent, "session_id": p.Session, "created_at": p.Since, "heartbeat_at": p.UpdatedAt, "status": p.Status})
+			claims = append(claims, map[string]any{"agent": "local", "machine": p.Machine, "resource": p.Resource, "reason": p.Intent, "session_id": p.Session, "parent_session": p.ParentSession, "created_at": p.Since, "heartbeat_at": p.UpdatedAt, "status": p.Status})
 		}
 	}
 	for _, l := range leases {
@@ -503,6 +504,16 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	stuck := s.scanStuck(r.Context(), scope, active, presence, intents)
 	symbolConflicts := store.SymbolConflicts(scope, active, presence, leases)
 	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims, "stuck": stuck, "symbol_conflicts": symbolConflicts})
+}
+
+func statusParentSession(status json.RawMessage) string {
+	var value struct {
+		ParentSession string `json:"parent_session"`
+	}
+	if json.Unmarshal(status, &value) != nil {
+		return ""
+	}
+	return value.ParentSession
 }
 
 // POST /coordination/intent

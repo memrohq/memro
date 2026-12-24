@@ -565,8 +565,11 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const conflicts = sameRoot ? previous.conflicts || [] : [];
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
+  const parentSession = String(process.env.MEMRO_PARENT_SESSION ||
+    (workspace?.kind === "herdr" && workspace.verified ? `herdr:${process.env.HERDR_SESSION || "default"}:${workspace.id}@${os.hostname()}` : "")).trim().slice(0, 160);
   const status = {
     v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
+    ...(parentSession ? { parent_session: parentSession } : {}),
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
@@ -585,7 +588,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     }
   }
   const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool,
-    machine: status.machine, platform: status.platform, hook: status.hook };
+    machine: status.machine, platform: status.platform, hook: status.hook,
+    ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
   // the selected merge-base, so reuse it for the legacy tag instead of doing
@@ -609,7 +613,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
-      resource: "agents/" + session, session_id: session, repo_id: repoId,
+      resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
       intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
       ...taskContext(),
     });

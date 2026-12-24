@@ -162,6 +162,13 @@ test("sync sends what this machine holds and takes back other machines' work", (
   assert.deepEqual(b.elsewhere, [{ holder_session: "codex:9", resource: "r/b.js", intent: "refactor [/other@laptop]", machine: "m2" }]);
 });
 
+test("sync preserves a helper's parent session", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "agents/helper", session_id: "helper", parent_session: "parent", status: { state: "working", parent_session: "parent" } });
+  assert.equal(c.syncPayload("m1").payload.leases[0].parent_session, "parent");
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].parent_session, "parent");
+});
+
 test("sync announces every project repo used by active leases, history and events", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "memro/a.js", session_id: "s1", repo_id: "repo-a" });
@@ -178,9 +185,9 @@ test("with share_intents off, only the checkout tag leaves the machine", () => {
 test("with share_intents off, synced agent status contains only lifecycle fields", () => {
   const c = createCoordinator({ shareIntents: false });
   call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
-    status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
+    parent_session: "parent", status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", parent_session: "parent", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
   const status = c.syncPayload("m").payload.leases[0].status;
-  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "parent_session", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(JSON.stringify(status).includes("private"), false);
 });
 

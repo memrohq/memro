@@ -169,20 +169,20 @@ func (s *Store) PutCoordinationProject(ctx context.Context, project Coordination
 			return err
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT machine_id,session,resource,intent,repo_id,sync_mode,since,updated_at,status
+	rows, err := tx.Query(ctx, `SELECT machine_id,session,parent_session,resource,intent,repo_id,sync_mode,since,updated_at,status
 		FROM coordination_presence WHERE scope_key=$1 AND repo_id=ANY($2::text[]) FOR UPDATE`, teamScope, repoIDs)
 	if err != nil {
 		return err
 	}
 	type movedPresence struct {
-		machine, session, resource, intent, repoID, syncMode string
-		since, updatedAt                                     time.Time
-		status                                               []byte
+		machine, session, parentSession, resource, intent, repoID, syncMode string
+		since, updatedAt                                                    time.Time
+		status                                                              []byte
 	}
 	var moved []movedPresence
 	for rows.Next() {
 		var p movedPresence
-		if err := rows.Scan(&p.machine, &p.session, &p.resource, &p.intent, &p.repoID, &p.syncMode, &p.since, &p.updatedAt, &p.status); err != nil {
+		if err := rows.Scan(&p.machine, &p.session, &p.parentSession, &p.resource, &p.intent, &p.repoID, &p.syncMode, &p.since, &p.updatedAt, &p.status); err != nil {
 			rows.Close()
 			return err
 		}
@@ -198,12 +198,12 @@ func (s *Store) PutCoordinationProject(ctx context.Context, project Coordination
 	}
 	for _, p := range moved {
 		p.resource = NormalizeProjectResource(p.resource, project)
-		if _, err := tx.Exec(ctx, `INSERT INTO coordination_presence(scope_key,machine_id,session,resource,intent,repo_id,sync_mode,since,updated_at,status)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_presence(scope_key,machine_id,session,parent_session,resource,intent,repo_id,sync_mode,since,updated_at,status)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
 			ON CONFLICT(scope_key,machine_id,session,resource) DO UPDATE SET intent=EXCLUDED.intent,
 			repo_id=EXCLUDED.repo_id,sync_mode=EXCLUDED.sync_mode,since=LEAST(coordination_presence.since,EXCLUDED.since),
 			updated_at=GREATEST(coordination_presence.updated_at,EXCLUDED.updated_at),status=EXCLUDED.status`,
-			projectScope, p.machine, p.session, p.resource, p.intent, project.RepoID, p.syncMode, p.since, p.updatedAt, p.status); err != nil {
+			projectScope, p.machine, p.session, p.parentSession, p.resource, p.intent, project.RepoID, p.syncMode, p.since, p.updatedAt, p.status); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key,machine_id,updated_at) VALUES($1,$2,$3)

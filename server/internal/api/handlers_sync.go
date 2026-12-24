@@ -171,6 +171,25 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
 	}
+	endedParents := []string{}
+	for _, item := range req.History {
+		var status struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(item.Status, &status) == nil && (status.State == "finished" || status.State == "stopped" || status.State == "crashed") {
+			endedParents = append(endedParents, item.Session)
+		}
+	}
+	for _, scope := range allScopes {
+		expired, err := s.store.ExpireOrphanedHelpers(r.Context(), scope, endedParents)
+		if err != nil {
+			taskInternalError(w, "Failed to expire child agent presence", err)
+			return
+		}
+		if len(expired) > 0 {
+			historyByScope[scope] = append(historyByScope[scope], expired...)
+		}
+	}
 	// Command queue runner identity stays bound to the organisation scope.
 	if agent.KeyID != nil {
 		if err := s.store.BindMachineRunner(r.Context(), teamScope, req.MachineID, agent.ID, *agent.KeyID); err != nil {
