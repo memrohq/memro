@@ -762,6 +762,26 @@ export function repoIdentity(cwd = process.cwd()) {
   return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
 }
 
+/** The final path segment of the origin repo, matching `<repo>/<path>` claims. */
+export function repoName(cwd = process.cwd()) {
+  const remote = git(cwd, "remote", "get-url", "origin");
+  if (!remote) return path.basename(repoOf(cwd)).toLowerCase();
+  try {
+    let repoPath = "";
+    if (/^[^/]+@[^:]+:.+/.test(remote)) {
+      repoPath = remote.match(/^[^@]+@[^:]+:(.+)$/)?.[1] || "";
+    } else {
+      const parsed = new URL(remote);
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return path.basename(repoOf(cwd)).toLowerCase();
+      repoPath = parsed.pathname;
+    }
+    const name = repoPath.replace(/^\/+|\/+$/g, "").split("/").at(-1)?.replace(/\.git$/i, "").toLowerCase();
+    return name || path.basename(repoOf(cwd)).toLowerCase();
+  } catch {
+    return path.basename(repoOf(cwd)).toLowerCase();
+  }
+}
+
 const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, ".memro", "project"), "utf8").trim(); } catch { return ""; } };
 
 /** The project a memory call in `cwd` belongs to (ADR 0044), first match wins:
@@ -2071,6 +2091,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
     repo_id: repoIdentity(cwd),
+    repo_name: repoName(cwd),
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
     hook_probe: true, // Only this hook knows whether a refusal really blocks the edit.

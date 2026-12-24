@@ -2,10 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -103,16 +106,149 @@ type CheckResult struct {
 // ("./src//a.go" -> "src/a.go"). URLs and plain names are kept as given.
 func NormalizeResource(r string) string {
 	r = strings.TrimSpace(r)
-	if r == "" || strings.Contains(r, "://") || !strings.Contains(r, "/") {
+	if r == "" || strings.Contains(r, "://") || (!strings.Contains(r, "/") && !strings.Contains(r, "\\")) {
 		return r
 	}
+	r = strings.ReplaceAll(r, "\\", "/")
+	if len(r) >= 2 && r[1] == ':' && ((r[0] >= 'A' && r[0] <= 'Z') || (r[0] >= 'a' && r[0] <= 'z')) {
+		r = strings.ToLower(r[:1]) + r[1:]
+	}
 	return path.Clean(r)
+}
+
+// NormalizeMachineID and NormalizeRepoID make equivalent OS/URL spellings
+// share one key while leaving opaque machine IDs intact.
+func NormalizeMachineID(id string) string { return strings.ToLower(strings.TrimSpace(id)) }
+func NormalizeRepoID(id string) string {
+	id = strings.TrimSpace(id)
+	lower := strings.ToLower(id)
+	if len(lower) == 64 {
+		if _, err := hex.DecodeString(lower); err == nil {
+			return lower
+		}
+	}
+	host, repoPath := repositoryLocation(id)
+	if host == "" || repoPath == "" {
+		return lower
+	}
+	repoPath = strings.Trim(repoPath, "/")
+	repoPath = strings.TrimSuffix(strings.ToLower(repoPath), ".git")
+	if len(strings.Split(repoPath, "/")) < 2 {
+		return lower
+	}
+	identity := strings.ToLower(host) + "/" + repoPath
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+func repositoryLocation(id string) (host, repoPath string) {
+	if at := strings.LastIndex(id, "@"); at >= 0 {
+		if colon := strings.Index(id[at+1:], ":"); colon >= 0 {
+			host, repoPath = id[at+1:at+1+colon], id[at+2+colon:]
+		}
+	}
+	if host == "" {
+		if parsed, err := url.Parse(id); err == nil && parsed.Hostname() != "" {
+			host, repoPath = parsed.Hostname(), parsed.EscapedPath()
+		}
+	}
+	return host, repoPath
+}
+
+// NormalizeResourceForRepo stores file resources as <repo>/<path>. Repository
+// URLs or an explicitly known repo name let us remove the owner component.
+// Opaque hashes alone are ambiguous, so unknown names leave paths unchanged.
+// Typed resources such as agents/ and inbox/ are left untouched.
+func NormalizeResourceForRepo(resource, repoID string, repoNames ...string) string {
+	resource = NormalizeResource(resource)
+	if resource == "" || strings.HasPrefix(resource, "agents/") || strings.HasPrefix(resource, "inbox/") || strings.HasPrefix(resource, "plans/") {
+		return resource
+	}
+	_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
+	repoPath = strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")
+	repoName := path.Base(repoPath)
+	if repoPath != "" {
+		if len(resource) > len(repoPath) && strings.EqualFold(resource[:len(repoPath)], repoPath) && resource[len(repoPath)] == '/' {
+			return NormalizeResource(repoName + resource[len(repoPath):])
+		}
+		if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+			return resource
+		}
+	}
+	// Hashes cannot reveal a repository name. Only remove an owner prefix when
+	// the caller or a stored presence row identifies the next segment as the
+	// repo name; segment count alone confuses owner/repo/path with repo/deep/path.
+	if isRepoHash(repoID) && len(repoNames) > 0 {
+		repoName := strings.Trim(strings.TrimSpace(repoNames[0]), "/")
+		if repoName != "" {
+			if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+				return resource
+			}
+			parts := strings.Split(resource, "/")
+			if len(parts) >= 3 && strings.EqualFold(parts[1], repoName) {
+				return NormalizeResource(strings.Join(parts[1:], "/"))
+			}
+		}
+	}
+	return resource
+}
+
+// CoordinationRepoName resolves the canonical first path segment already
+// associated with an opaque repo hash in this scope. Unknown hashes stay
+// unresolved so callers can preserve canonical repo/path names.
+func (s *Store) CoordinationRepoName(ctx context.Context, scopeKey, repoID string) (string, error) {
+	if !isRepoHash(strings.TrimSpace(repoID)) {
+		_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
+		return path.Base(strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")), nil
+	}
+	repoID = NormalizeRepoID(repoID)
+	var resource string
+	err := s.Pool.QueryRow(ctx, `SELECT resource FROM coordination_presence
+		WHERE scope_key=$1 AND repo_id=$2 AND resource !~ '^(agents|inbox|plans)/'
+		ORDER BY updated_at DESC LIMIT 1`, scopeKey, repoID).Scan(&resource)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.Split(resource, "/")[0], nil
+}
+
+func isRepoHash(repoID string) bool {
+	repoID = strings.TrimSpace(repoID)
+	if len(repoID) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(repoID)
+	return err == nil
+}
+
+// ResourcesOverlap reports whether two normalized file resources refer to
+// overlapping paths. URLs and typed resources only match exactly.
+func ResourcesOverlap(a, b string) bool {
+	a, b = NormalizeResource(a), NormalizeResource(b)
+	if a == b {
+		return true
+	}
+	if strings.Contains(a, "://") || strings.Contains(b, "://") || strings.HasPrefix(a, "agents/") || strings.HasPrefix(b, "agents/") {
+		return false
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 // DefaultCoordinationSession is the session used when a caller names none.
 const DefaultCoordinationSession = "default"
 
 func sessionOrDefault(s string) string {
+	return NormalizeCoordinationSession(s)
+}
+
+// NormalizeCoordinationSession keeps caller-supplied IDs stable while
+// removing surrounding whitespace and supplying the legacy default only when
+// no session was provided. Bare tool names remain valid for old MCP clients.
+func NormalizeCoordinationSession(s string) string {
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return DefaultCoordinationSession
 	}

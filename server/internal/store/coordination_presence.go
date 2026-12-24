@@ -21,6 +21,7 @@ type Presence struct {
 	Resource  string          `json:"resource"`
 	Intent    string          `json:"intent"`
 	RepoID    string          `json:"repo_id"`
+	RepoName  string          `json:"repo_name,omitempty"`
 	SyncMode  string          `json:"sync_mode"`
 	Since     time.Time       `json:"since"`
 	UpdatedAt time.Time       `json:"updated_at"`
@@ -29,6 +30,7 @@ type Presence struct {
 
 // ReplacePresence makes rows the whole of what a machine holds now.
 func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence) error {
+	machine = NormalizeMachineID(machine)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -44,8 +46,8 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 	if len(rows) > 0 {
 		sessions, resources, intents, repos, modes, since, statuses := make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]time.Time, len(rows)), make([]string, len(rows))
 		for i, r := range rows {
-			sessions[i], resources[i], intents[i], since[i] = sessionOrDefault(r.Session), NormalizeResource(r.Resource), r.Intent, r.Since
-			repos[i], modes[i] = r.RepoID, r.SyncMode
+			sessions[i], resources[i], intents[i], since[i] = sessionOrDefault(r.Session), NormalizeResourceForRepo(r.Resource, r.RepoID, r.RepoName), r.Intent, r.Since
+			repos[i], modes[i] = NormalizeRepoID(r.RepoID), r.SyncMode
 			if json.Valid(r.Status) {
 				statuses[i] = string(r.Status)
 			} else {
@@ -86,7 +88,7 @@ func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string
 		if state != "finished" && state != "stopped" && state != "crashed" {
 			continue
 		}
-		resource := NormalizeResource(row.Resource)
+		resource := NormalizeResourceForRepo(row.Resource, row.RepoID, row.RepoName)
 		intent := row.Intent
 		if intent == "" {
 			intent = state
@@ -119,6 +121,7 @@ func (s *Store) RecordAgentHistory(ctx context.Context, scopeKey, agentID string
 // LastPresenceSync tells sync reconciliation whether this machine was absent
 // long enough for overlapping edits to have happened without shared presence.
 func (s *Store) LastPresenceSync(ctx context.Context, scopeKey, machine string) (time.Time, bool, error) {
+	machine = NormalizeMachineID(machine)
 	var last time.Time
 	var found bool
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_machine_syncs WHERE scope_key=$1 AND machine_id=$2), COALESCE((SELECT updated_at FROM coordination_machine_syncs WHERE scope_key=$1 AND machine_id=$2), NOW())`, scopeKey, machine).Scan(&found, &last)
@@ -131,6 +134,7 @@ func (s *Store) LastPresenceSync(ctx context.Context, scopeKey, machine string) 
 // FreshPresence lists what machines other than `except` hold, from syncs in
 // the last PresenceFresh. except "" lists every machine.
 func (s *Store) FreshPresence(ctx context.Context, scopeKey, except string) ([]Presence, error) {
+	except = NormalizeMachineID(except)
 	rows, err := s.Pool.Query(ctx, `SELECT machine_id, session, resource, intent, repo_id, sync_mode, since, updated_at, status
 		FROM coordination_presence
 		WHERE scope_key = $1 AND machine_id <> $2 AND updated_at > NOW() - $3::interval
@@ -152,12 +156,20 @@ func (s *Store) FreshPresence(ctx context.Context, scopeKey, except string) ([]P
 
 // PresenceOverlapping lists fresh presence on resource, a folder holding it,
 // or a path inside it, from sessions other than session.
-func (s *Store) PresenceOverlapping(ctx context.Context, scopeKey, resource, session string) ([]Presence, error) {
-	resource = NormalizeResource(resource)
+func (s *Store) PresenceOverlapping(ctx context.Context, scopeKey, resource, session string, repoIDs ...string) ([]Presence, error) {
+	repoID := ""
+	repoName := ""
+	if len(repoIDs) > 0 {
+		repoID = repoIDs[0]
+	}
+	if len(repoIDs) > 1 {
+		repoName = repoIDs[1]
+	}
+	resource = NormalizeResourceForRepo(resource, repoID, repoName)
 	rows, err := s.Pool.Query(ctx, `SELECT machine_id, session, resource, intent, repo_id, sync_mode, since, updated_at, status
 		FROM coordination_presence
-		WHERE scope_key = $1 AND updated_at > NOW() - $4::interval AND session <> $3 AND `+overlapsSQL+`
-		LIMIT 5`, scopeKey, resource, session, PresenceFresh, containingFolders(resource))
+		WHERE scope_key = $1 AND updated_at > NOW() - $2::interval AND session <> $3
+		ORDER BY updated_at DESC LIMIT 5000`, scopeKey, PresenceFresh, session)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +180,13 @@ func (s *Store) PresenceOverlapping(ctx context.Context, scopeKey, resource, ses
 		if err := rows.Scan(&p.Machine, &p.Session, &p.Resource, &p.Intent, &p.RepoID, &p.SyncMode, &p.Since, &p.UpdatedAt, &p.Status); err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		p.Resource = NormalizeResourceForRepo(p.Resource, p.RepoID, repoName)
+		if ResourcesOverlap(resource, p.Resource) {
+			out = append(out, p)
+			if len(out) == 5 {
+				break
+			}
+		}
 	}
 	return out, rows.Err()
 }
@@ -177,11 +195,11 @@ func (s *Store) PresenceOverlapping(ctx context.Context, scopeKey, resource, ses
 // folder holding it, or a file inside it), as presence: how an agent editing
 // a held file in another checkout tells the holder it is there too.
 func (s *Store) IntentsOverlapping(ctx context.Context, scopeKey, resource, session string) ([]Presence, error) {
-	resource = NormalizeResource(resource)
+	resource = NormalizeResourceForRepo(resource, "")
 	rows, err := s.Pool.Query(ctx, `SELECT session, resource, intent, created_at
 		FROM coordination_intents
-		WHERE scope_key = $1 AND expires_at > NOW() AND session <> $3 AND resource NOT LIKE $4 AND `+overlapsSQL+`
-		ORDER BY created_at DESC LIMIT 5`, scopeKey, resource, session, "inbox/%", containingFolders(resource))
+		WHERE scope_key = $1 AND expires_at > NOW() AND session <> $2 AND resource NOT LIKE 'inbox/%'
+		ORDER BY created_at DESC LIMIT 5000`, scopeKey, session)
 	if err != nil {
 		return nil, err
 	}
@@ -192,8 +210,15 @@ func (s *Store) IntentsOverlapping(ctx context.Context, scopeKey, resource, sess
 		if err := rows.Scan(&p.Session, &p.Resource, &p.Intent, &p.Since); err != nil {
 			return nil, err
 		}
+		p.Resource = NormalizeResourceForRepo(p.Resource, "")
+		if !ResourcesOverlap(resource, p.Resource) {
+			continue
+		}
 		p.UpdatedAt = p.Since
 		out = append(out, p)
+		if len(out) == 5 {
+			break
+		}
 	}
 	return out, rows.Err()
 }
