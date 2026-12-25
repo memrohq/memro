@@ -33,6 +33,9 @@ const (
 	DefaultLeaseTTL = 15 * time.Minute
 	MaxLeaseTTL     = 2 * time.Hour
 	MinLeaseTTL     = 1 * time.Second
+	// LeaseHolderQuiet is how long a holder can go without a heartbeat before
+	// a block on its lease counts as likely false in metrics.
+	LeaseHolderQuiet = 5 * time.Minute
 )
 
 type Lease struct {
@@ -733,15 +736,21 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 	// 1. An active lease by someone else on this resource, a folder
 	// containing it, or a path inside it blocks. Your own leases allow.
 	var holderID, holderSession, holderIntent, heldResource string
-	var expiresAt time.Time
-	err := s.Pool.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent, expires_at, resource
+	var expiresAt, heartbeatAt time.Time
+	err := s.Pool.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent, expires_at, resource, heartbeat_at
 		FROM coordination_leases 
 		WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND `+overlapsSQL+`
 			AND NOT (holder_agent_id = $3 AND holder_session = $4)
 		ORDER BY (resource = $2) DESC, created_at LIMIT 1`,
-		scopeKey, resource, agentID, sessionID, containingFolders(resource)).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource)
+		scopeKey, resource, agentID, sessionID, containingFolders(resource)).Scan(&holderID, &holderSession, &holderIntent, &expiresAt, &heldResource, &heartbeatAt)
 
 	if err == nil {
+		// A block by a holder that stopped heartbeating is likely a false block.
+		if time.Since(heartbeatAt) > LeaseHolderQuiet {
+			metrics.CoordinationChecks.WithLabelValues("block_stale").Inc()
+		} else {
+			metrics.CoordinationChecks.WithLabelValues("block").Inc()
+		}
 		reason := fmt.Sprintf("Resource '%s' is currently claimed by session '%s'.", resource, holderSession)
 		if heldResource != resource {
 			reason = fmt.Sprintf("Resource '%s' overlaps '%s', currently claimed by session '%s'.", resource, heldResource, holderSession)
@@ -790,6 +799,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 	}
 
 	if len(intents) > 0 {
+		metrics.CoordinationChecks.WithLabelValues("warn").Inc()
 		return &CheckResult{
 			Decision: "warn",
 			Reason:   fmt.Sprintf("Active intent(s) logged by other agents for '%s'", resource),
@@ -800,6 +810,7 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 		}, nil
 	}
 
+	metrics.CoordinationChecks.WithLabelValues("allow").Inc()
 	return &CheckResult{Decision: "allow"}, nil
 }
 

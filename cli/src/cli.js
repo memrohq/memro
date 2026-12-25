@@ -25,6 +25,7 @@ import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
+import { summaryLines } from "./summary.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -60,6 +61,8 @@ Usage
                              message feed, and a chat line to message an agent
   npx memro-cli timeline <session>
                              What one agent was told, claimed, warned about and did
+  npx memro-cli summary [--since 12h]
+                             What every agent did: PRs, tests, tasks, conflicts, cost
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
@@ -85,9 +88,13 @@ Usage
                              milliseconds and only a summary syncs to Memro
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
+  npx memro-cli local tasks on|off
+                             Whether an agent that finishes its turn starts its
+                             next assigned task (off by default; it shows a notice)
   npx memro-cli local remote on|off
-                             Whether you can prompt this machine's agents from your
-                             other devices (off by default; teammates never can)
+                             Whether you can prompt this machine's agents, and answer
+                             Claude Code's permission prompts, from your other
+                             devices (off by default; teammates never can)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -217,6 +224,8 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--since" && opts.command === "summary") {
+      opts.since = argv[++i];
     } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny"].includes(opts.command)) {
       opts.args.push(a);
     } else {
@@ -1431,8 +1440,8 @@ async function timeline(opts) {
   const session = opts.args[0];
   if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
   const { api, key } = account(opts);
-  const data = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
-  if (data?.error || data?.message && !data?.timeline) throw new Error(data.error || data.message);
+  const { ok, status, data } = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
   const entries = data?.timeline || [];
   if (!entries.length) console.log(`No timeline entries for ${session}.`);
   for (const e of entries) {
@@ -1442,6 +1451,16 @@ async function timeline(opts) {
   for (const m of data?.machines || []) {
     console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
   }
+}
+
+/** memro summary [--since 12h]: what every agent did in a period (#294). */
+async function summary(opts) {
+  const since = opts.since || "24h";
+  const { api, key } = account(opts);
+  const { ok, status, data } = await request(api, `/coordination/summary?since=${encodeURIComponent(since)}`, { key });
+  if (status === 404) throw new Error("This Memro server doesn't have summaries yet. Update it, then try again.");
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
+  for (const line of summaryLines(data, since)) console.log(/^\S/.test(line) ? ui.c.bold(line) : line);
 }
 
 async function disconnect(opts) {
@@ -1510,6 +1529,16 @@ async function local(opts) {
       : "Only file names and folders leave this machine now; what each agent is doing stays here.");
     return;
   }
+  if (action === "tasks") {
+    const tasks = opts.args[1];
+    if (tasks !== "on" && tasks !== "off") throw new Error("Usage: npx memro-cli local tasks on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, start_tasks: tasks === "on" }, null, 2) + "\n", { mode: 0o600 });
+    ui.line(tasks === "on"
+      ? "When an agent here finishes its turn, it starts its next task from your own account. Teammates' tasks only show a notice."
+      : "Agents here only show a notice when a task is assigned to them.");
+    return;
+  }
   if (action === "remote") {
     const remote = opts.args[1];
     if (remote !== "on" && remote !== "off") throw new Error("Usage: npx memro-cli local remote on|off");
@@ -1518,12 +1547,12 @@ async function local(opts) {
     // As above: the coordinator reads this when it starts.
     if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
     ui.line(remote === "on"
-      ? "You can now prompt this machine's agents from your other devices. Teammates can't."
-      : "This machine no longer accepts prompts from your other devices.");
+      ? "You can now prompt this machine's agents, and approve or deny Claude Code's permission prompts, from your other devices. Teammates can't."
+      : "This machine no longer accepts prompts or approvals from your other devices.");
     if (remote === "on" && !settings.enabled) ui.line(ui.c.dim("It needs local coordination: npx memro-cli local on"));
     return;
   }
-  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off|remote on|off");
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off|remote on|off|tasks on|off");
   let running = false;
   let syncMode = "batch";
   if (settings.port) {
@@ -1540,7 +1569,8 @@ async function local(opts) {
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
-  ui.line(ui.c.dim(`Prompts from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
+  ui.line(ui.c.dim(`Start assigned tasks: ${settings.start_tasks === true ? "on" : "off (npx memro-cli local tasks on)"}`));
+  ui.line(ui.c.dim(`Prompts and approvals from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
@@ -1556,6 +1586,7 @@ export async function main(argv) {
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
+    case "summary": return summary(opts);
     case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });

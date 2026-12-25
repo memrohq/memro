@@ -326,6 +326,17 @@ func TestAdminUserMemoryCapOverride(t *testing.T) {
 	if !strings.Contains(string(body), `"memory_limit":4`) {
 		t.Fatalf("usage should report the raised limit: %s", body)
 	}
+	// The admin panel shows the cap, and its Activity page who set it.
+	code, body = e.do(nil, "", "GET", "/admin/users/"+who.UserID, nil, bearer(staff))
+	e.must(200, code, body, "user detail")
+	if !strings.Contains(string(body), `"memory_cap":4`) {
+		t.Fatalf("detail should show the cap: %s", body)
+	}
+	code, body = e.do(nil, "", "GET", "/admin/activity?action=admin.user.memory-cap", nil, bearer(staff))
+	e.must(200, code, body, "activity")
+	if !strings.Contains(string(body), who.UserID) || !strings.Contains(string(body), "memory cap set to 4 per agent") {
+		t.Fatalf("activity should show the audited change: %s", body)
+	}
 	// Someone else keeps the server default.
 	if o1, o2, o3 := write(other), write(other), write(other); o1 != 200 || o2 != 200 || o3 != 403 {
 		t.Fatalf("other person's cap changed: %d %d %d", o1, o2, o3)
@@ -341,4 +352,20 @@ func TestAdminUserMemoryCapOverride(t *testing.T) {
 	if c := write(user); c != 200 {
 		t.Fatalf("0 should mean unlimited, got %d", c)
 	}
+
+	// Staff can raise their own cap, and still can't lock themselves out.
+	code, body = e.do(nil, "", "GET", "/auth/whoami", nil, bearer(staff))
+	e.must(200, code, body, "staff whoami")
+	_ = json.Unmarshal(body, &who)
+	capURL = "/admin/users/" + who.UserID + "/memory-cap"
+	if c1, c2, c3 := write(staff), write(staff), write(staff); c1 != 200 || c2 != 200 || c3 != 403 {
+		t.Fatalf("staff default cap: %d %d %d", c1, c2, c3)
+	}
+	code, body = setCap(staff, 3)
+	e.must(200, code, body, "staff raises their own cap")
+	if c := write(staff); c != 200 {
+		t.Fatalf("staff's raised cap should apply, got %d", c)
+	}
+	code, body = e.do(nil, "", "POST", "/admin/users/"+who.UserID+"/suspend", j(map[string]any{"reason": "x"}), bearer(staff))
+	e.must(409, code, body, "staff can't suspend themselves")
 }

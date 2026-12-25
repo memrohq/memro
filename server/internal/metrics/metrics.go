@@ -37,9 +37,15 @@ var (
 	CoordinationMachineSyncs = counter("memro_coordination_machine_syncs_total", "Machine presence syncs accepted")
 	CoordinationExpirations  = counter("memro_coordination_expirations_total", "Total expired coordination leases reaped")
 	CoordinationHandoffs     = counter("memro_coordination_handoffs_total", "Total coordination task handoffs")
-	GraphEdgesCreated        = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_edges_created_total", Help: "Total graph edges created by relation type"}, []string{"type"})
-	GraphExpansionErrors     = counter("memro_graph_expansion_errors_total", "Total graph expansion queries that failed or timed out")
-	GraphExpansionApplied    = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_expansion_applied_total", Help: "Search graph expansions applied by mode"}, []string{"mode"})
+	CoordinationChecks       = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_coordination_checks_total", Help: "Pre-action checks by decision; blocks are split by whether the holder is still heartbeating"}, []string{"decision"})
+	CoordinationTasksLost    = counter("memro_coordination_tasks_lost_total", "Task attempts whose worker stopped heartbeating before finishing")
+	CoordinationTaskRecovery = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name: "memro_coordination_task_recovery_seconds", Help: "Time from a lost task attempt to its recovery by a person",
+		Buckets: prometheus.ExponentialBuckets(30, 2, 12),
+	})
+	GraphEdgesCreated     = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_edges_created_total", Help: "Total graph edges created by relation type"}, []string{"type"})
+	GraphExpansionErrors  = counter("memro_graph_expansion_errors_total", "Total graph expansion queries that failed or timed out")
+	GraphExpansionApplied = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_expansion_applied_total", Help: "Search graph expansions applied by mode"}, []string{"mode"})
 )
 
 func counter(name, help string) prometheus.Counter {

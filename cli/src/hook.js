@@ -249,15 +249,45 @@ export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const stamp = raw?.memro_event_at_ms;
   const input = mapped && { ...mapped, memro_event_at_ms:
     Number.isSafeInteger(stamp) && stamp > 0 && stamp <= received ? stamp : received };
+  if (input?.hook_event_name === "PermissionRequest") input.memro_approval = cfg ? await offerApproval(input, tool) : null;
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
   if (!input || !cfg) return reply;
   const session = sessionOf(input, tool);
+  if (input.memro_approval) return remoteAnswer(input, cfg, tool, session);
   return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
     active: () => call(cfg, "/coordination/active", undefined, session, 300),
     publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }
+
+/** What another device may answer, when this machine's user allowed that. Only
+ * Claude Code shows its own prompt while the hook waits; Codex would hold the
+ * prompt back from the person sitting here. */
+async function offerApproval(input, tool) {
+  if (tool !== "claude-code") return null;
+  try {
+    const local = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8"));
+    if (local.remote_control !== true || local.enabled === false || local.share_intents === false) return null;
+    return (await import("./remote-runner.js")).pendingApproval(input, redactTask);
+  } catch { return null; }
+}
+
+/** Wait beside the local prompt for a remote answer. No answer means no
+ * decision: the local prompt stays, and nothing is approved by default. */
+async function remoteAnswer(input, cfg, tool, session) {
+  const pending = input.memro_approval;
+  const current = () => { const s = readState(session); return s.request_id === pending.request_id && !s.status_failed; };
+  if (!current()) return null;
+  const { waitForApproval } = await import("./remote-runner.js");
+  const answer = await waitForApproval(pending, { key: cfg.apiKey, session, current, waitMs: APPROVAL_WAIT_MS });
+  if (!answer && !current()) return null; // answered here, or another prompt replaced it
+  await postStatus(cfg, session, answer ? "working" : "waiting_for_you", readState(session).repo, readTask(session), input.cwd, tool,
+    { fastEvent: true, approval: null }).catch(() => {});
+  return answer && { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: answer === "approve" ? { behavior: "allow" }
+    : { behavior: "deny", message: "The user denied this from another device." } } };
+}
+const APPROVAL_WAIT_MS = Number(process.env.MEMRO_APPROVAL_WAIT_MS) || 570_000; // under the 600 s hook timeout
 
 /** This window as a lease holder: two windows are two holders. Every window's
  * MCP tools share the bare tool id (the MCP URL's ?session_id=<tool>). */
@@ -446,7 +476,7 @@ async function localCoordinator() {
   return (localTarget = t);
 }
 
-async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS) {
+async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS, method = json ? "POST" : "GET") {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
   const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
   let scopedRoute = route;
@@ -459,7 +489,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
     if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
   }
   const send = () => fetch((local ? local.url : cfg.api) + scopedRoute, {
-    method: json ? "POST" : "GET",
+    method,
     headers: {
       Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
       ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}),
@@ -603,6 +633,10 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
   const parentSession = herdrParentSession(session, workspace);
+  // A pending permission prompt stays on the card until the agent moves on.
+  const pending = details.approval !== undefined ? details.approval
+    : state === "waiting_for_you" && previous.request_id ? previous : null;
+  const { request_id, action_digest, approval } = shareIntents && pending || {};
   const status = {
     v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
     ...(parentSession ? { parent_session: parentSession } : {}),
@@ -615,6 +649,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
+    ...(request_id ? { request_id, action_digest, approval } : {}),
   };
   if (previous.last_pr) {
     status.results.last_pr = previous.last_pr;
@@ -643,7 +678,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
@@ -934,9 +969,13 @@ const GENERIC = /^(?:any|anything|the|a|an|this|that|these|those|it|them|tools?|
 // as a rule"), and a question asks rather than decides: quoting a bug report
 // about rule capture once saved three of its sentences as rules.
 const QUOTED_WORDS = /"[^"\n]*"|“[^”\n]*”/g;
+// "Run exactly this once, and never retry" is about the task at hand. Four such test
+// prompts became rules that told every later agent to run a command. "Exactly once"
+// alone isn't enough: "always call init exactly once" is a rule.
+const ONE_OFF = /\bthis (?:once|one time|time only)\b|\b(?:for|in|during) this (?:task|turn|session|run|prompt|conversation|chat)\b/i;
 const isRule = (sentence) => {
   const x = sentence.replace(QUOTED_WORDS, "");
-  if (/\?\s*$/.test(x)) return false;
+  if (/\?\s*$/.test(x) || ONE_OFF.test(x)) return false;
   const banned = x.match(DONT_USE);
   return STANDING.test(x) || (!!banned && !GENERIC.test(banned[1].replace(/^[`']/, "")));
 };
@@ -1225,6 +1264,68 @@ const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
 
+// Tasks on the board for this window (#311): assigned to it by name, or to any
+// agent of its tool on this machine, in the repo it works in.
+const TASK_CHECK_MS = Number(process.env.MEMRO_TASK_CHECK_MS) || 60_000;
+const TASK_TOOLS = { "claude-code": "claude", codex: "codex" };
+async function assignedTasks(cfg, session, tool, repo) {
+  if (!TASK_TOOLS[tool]) return [];
+  const here = os.hostname().toLowerCase();
+  const name = (value) => String(value || "").split("/").pop().toLowerCase();
+  const data = await call(cfg, "/coordination/tasks?state=ready", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
+  return (data?.tasks || []).filter((task) => /^tsk_\w+$/.test(task.id) && task.state === "ready" && (task.assignee === session
+    ? !task.machine || task.machine.toLowerCase() === here
+    : task.assignee === "any:" + TASK_TOOLS[tool] && task.machine?.toLowerCase() === here && name(task.repo) === name(repo)));
+}
+
+/** One line per task this window hasn't been told about, or "". */
+const taskNotice = (tasks, session) => tasks.filter((task) => firstSighting(session, "task-notice " + task.id)).slice(0, 3)
+  .map((task) => `Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`).join("\n");
+
+/** The task this window starts now that its turn is over, or null. Only when
+ * the machine's user turned that on, and only for tasks from their own account:
+ * a teammate's task text must not start work here. */
+async function nextTask(cfg, session, tasks, lastMessage) {
+  try { if (JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).start_tasks !== true) return null; }
+  catch { return null; }
+  // The agent just asked the person something: wait for them.
+  if (!tasks.length || /[?\uff1f][\s*_`"')\]]*$/.test(String(lastMessage || "").trim())) return null;
+  const me = await call(cfg, "/auth/whoami", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
+  if (!me?.user_id) return null;
+  for (const task of tasks.filter((item) => item.created_by?.user_id === me.user_id)) {
+    if (!firstSighting(session, "task-start " + task.id)) continue;
+    if (task.assignee === session) return task;
+    // Open to several agents: the lease lets one of them put its name on the
+    // task, and the server refuses that once a worker has claimed it.
+    try {
+      const lease = await call(cfg, "/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
+      if (lease?.granted !== true) continue;
+      const now = await call(cfg, "/coordination/tasks/" + task.id, undefined, session);
+      if (now?.state !== "ready" || now.assignee !== task.assignee) continue;
+      await call(cfg, "/coordination/tasks/" + task.id, { assignee: session }, session, TIMEOUT_MS, "PUT");
+      return task;
+    } catch { /* taken, or Memro is unreachable: the next agent or turn tries again */ }
+  }
+  return null;
+}
+
+/** A busy agent hears about a waiting task at a tool call, checked once a minute. */
+async function waitingTasks(cfg, session, tool, cwd) {
+  const file = path.join(memroHome(), ".memro", "hooks", `tasks-${session.replace(/[^\w-]/g, "_")}.txt`);
+  try { if (Date.now() - fs.statSync(file).mtimeMs < TASK_CHECK_MS) return ""; } catch { /* first check */ }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "");
+  return taskNotice(await assignedTasks(cfg, session, tool, await repoOfAsync(cwd)), session);
+}
+
+const startTask = (task, session) => [
+  `Memro: your next assigned task (you are ${session}). The user turned on starting assigned tasks on this machine; this one comes from their own account.`,
+  `Task ${task.id}: ${terminalText(task.title)}`, `Repo: ${terminalText(task.repo)}`,
+  task.paths?.length && `Paths: ${task.paths.map(terminalText).join(", ")}`,
+  `Brief: ${terminalText(task.brief).slice(0, 6000)}`,
+  "Start it now, under the same rules and permissions as before. If it doesn't fit this checkout or needs a decision, say so and stop.",
+].filter(Boolean).join("\n");
+
 /** Release this session's file leases, and its status too when `all`. */
 async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
@@ -1448,6 +1549,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
+      approval: input.memro_approval,
       workspaceFor,
     });
     // An approval hook is observational. Never decide a request or consume
@@ -1471,8 +1573,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // The inbox is read on its own: an account's whole list can be megabytes and
     // miss the timeout, which silently dropped messages sent from the apps.
     const none = { claims: [], intents: [] };
-    const [, active, older, mine] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
-      quiet ? [] : fetchInbox(cfg, session), shared]);
+    const [, active, older, mine, , tasks] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
+      quiet ? [] : fetchInbox(cfg, session), shared, quiet ? [] : assignedTasks(cfg, session, tool, repo)]);
     if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
     // A prediction is an FYI. Leave it unread until a prompt, even if a
     // regular message in the same batch restarts the turn at Stop.
@@ -1484,8 +1586,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     if (event === "Stop") {
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
-      await releaseFiles(cfg, session, { note: handoffNote(session, task, input.last_assistant_message || lastAssistantText(input.transcript_path)) });
-      return null;
+      const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
+      const next = await nextTask(cfg, session, tasks, lastMessage);
+      if (next) return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block", reason: startTask(next, session) };
+      await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
+      const waiting = taskNotice(tasks, session);
+      return waiting ? { systemMessage: waiting } : null;
     }
     const earlier = [...new Set([...(event === "UserPromptSubmit" ? readRules(input.cwd) : []), ...(older || []).map((r) => r.text)])]
       .filter((r) => !stated.some((s) => r === s.replace(/\s+/g, " ").trim()));
@@ -1499,6 +1605,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
       behindNote,
+      taskNotice(tasks, session),
       inbox.length && formatMessages(inbox, session),
     ].filter(Boolean);
     const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inbox.length && formatMessages(inbox, session), prNote].filter(Boolean).join("\n") }),
@@ -1512,10 +1619,13 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   const canDeliver = !input.status_only && (tool === "claude-code" || tool === "codex");
   // Fetch alongside the existing checks, but only mark messages seen after
   // those checks succeed. A failed inbox lookup must never bypass a denial.
-  const [reply, messages] = await Promise.all([
+  const [handled, messages, waiting] = await Promise.all([
     handleTool(input, cfg, session, tool, workspaceFor),
     canDeliver ? fetchInbox(cfg, session, TIMEOUT_MS) : [],
+    canDeliver && event === "PostToolUse" ? waitingTasks(cfg, session, tool, input.cwd).catch(() => "") : "",
   ]);
+  const reply = !waiting ? handled : { ...handled, hookSpecificOutput: { hookEventName: event, ...handled?.hookSpecificOutput,
+    additionalContext: [handled?.hookSpecificOutput?.additionalContext, waiting].filter(Boolean).join("\n\n") } };
   if (!messages.length) return reply;
   let inbox;
   try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
