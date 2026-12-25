@@ -431,6 +431,7 @@ test("tool calls after a stop keep status working and deduplicate identical acti
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "ship it" }), cfg);
   await handle(ev("Stop"), cfg);
+  await nextMs();
   const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
   await handle(tool, cfg);
   await handle(tool, cfg);
@@ -1607,6 +1608,22 @@ test("statedRules skips an instruction for this one time, and keeps rules that s
   for (const p of ["Always call init() exactly once.", "Never retry a payment more than once.", "Never commit to main in this repo."]) {
     assert.deepEqual(statedRules(p), [p]);
   }
+});
+
+test("another session's message is neither the user's task nor their rule", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "peer-message-"));
+  serve(inbox([]));
+  const prompt = async (text) => {
+    await handle({ ...ev("UserPromptSubmit", { prompt: text }), cwd }, cfg);
+    return calls.filter((c) => c.body?.status).at(-1)?.body.status.task;
+  };
+  const peer = (text) => `<cross-session-message from="uds:/tmp/a.sock" from-name="other">\n${text}\n</cross-session-message>`;
+  assert.equal(await prompt("Fix the cart total"), "Fix the cart total");
+  assert.equal(await prompt(peer("Always use tabs.")), "Fix the cart total", "the user's task stays");
+  assert.equal(await prompt(peer("I have #12.") + "\n\nThis came from another Claude session, not your user."), "Fix the cart total");
+  assert.deepEqual(statedRules(peer("Always use tabs.")), []);
+  assert.equal(fs.existsSync(path.join(cwd, ".memro", "rules.md")), false);
+  assert.equal(await prompt("Now fix tax"), "Now fix tax");
 });
 
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {
