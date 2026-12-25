@@ -32,8 +32,13 @@ type boardAgent struct {
 	Files                                      int
 	Since                                      time.Time
 	Held, PRs                                  []string // held file paths; PRs it opened, pushed or merged, newest first
+	holds                                      []boardHold
 	Conflicts                                  []boardConflict
 }
+
+// boardHold is one file hold, with what releasing it needs (the cloud takes the
+// lease ID, the local coordinator the resource and session).
+type boardHold struct{ LeaseID, Resource, Session string }
 
 type boardConflict struct {
 	With  string
@@ -68,6 +73,7 @@ func parseBoard(raw []byte) (boardData, error) {
 	var active struct {
 		Claims []struct {
 			Resource  string          `json:"resource"`
+			LeaseID   string          `json:"lease_id"`
 			Session   string          `json:"session_id"`
 			Machine   string          `json:"machine"`
 			Heartbeat time.Time       `json:"heartbeat_at"`
@@ -86,9 +92,11 @@ func parseBoard(raw []byte) (boardData, error) {
 	}
 	agents := map[string]*boardAgent{}
 	files := map[string][]string{}
+	holds := map[string][]boardHold{}
 	for _, c := range active.Claims {
 		if !strings.HasPrefix(c.Resource, "agents/") {
 			files[c.Session] = append(files[c.Session], c.Resource)
+			holds[c.Session] = append(holds[c.Session], boardHold{LeaseID: c.LeaseID, Resource: c.Resource, Session: c.Session})
 			continue
 		}
 		var fields map[string]any
@@ -122,7 +130,7 @@ func parseBoard(raw []byte) (boardData, error) {
 	}
 	var out boardData
 	for session, a := range agents {
-		a.Held = files[session]
+		a.Held, a.holds = files[session], holds[session]
 		sort.Strings(a.Held)
 		a.Files = len(a.Held)
 		if a.State == "finished" || a.State == "stopped" || a.State == "crashed" {
@@ -354,6 +362,7 @@ type boardModel struct {
 	live    bool             // the coordination stream is connected
 	events  chan streamEvent // changes from the stream; nil in tests
 	lines   []string         // the selected agent's timeline, after t
+	confirm string           // the session whose holds r will release on the next r
 }
 
 type boardLoaded struct {
@@ -366,6 +375,12 @@ type timelineLoaded struct {
 	lines   []string
 	err     error
 }
+type released struct {
+	session string
+	n       int
+	err     error
+}
+
 type chatSent struct {
 	to  string
 	err error
@@ -520,6 +535,12 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return b, b.watch()
 	case boardTick:
 		return b, b.load()
+	case released:
+		b.notice = fmt.Sprintf("Released %d file(s) from %s.", msg.n, msg.session)
+		if msg.err != nil {
+			b.notice = fmt.Sprintf("Released %d file(s) from %s, then: %v", msg.n, msg.session, msg.err)
+		}
+		return b, b.load()
 	case timelineLoaded:
 		b.lines = msg.lines
 		if msg.err != nil {
@@ -565,6 +586,9 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if b.sel < len(b.data.Agents) {
 			picked = &b.data.Agents[b.sel]
 		}
+		if msg.String() != "r" {
+			b.confirm = ""
+		}
 		switch key := msg.String(); key {
 		case "q", "ctrl+c":
 			return b, tea.Quit
@@ -584,6 +608,22 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b.tab = 5
 		case "esc":
 			b.lines = nil
+		case "r":
+			if b.tab != 0 || picked == nil {
+				break
+			}
+			if len(picked.holds) == 0 {
+				b.notice = picked.Session + " holds no files."
+				break
+			}
+			if b.confirm != picked.Session {
+				// Releasing someone's holds can let another agent overwrite their work: ask first.
+				b.confirm = picked.Session
+				b.notice = fmt.Sprintf("Release %d file(s) held by %s (%s)? Press r again to confirm.", len(picked.holds), picked.Session, picked.State)
+				return b, nil
+			}
+			b.confirm = ""
+			return b, b.release(picked.Session, picked.holds)
 		case "o":
 			if u := prToOpen(picked); u != "" {
 				b.notice = "Opening " + u
@@ -633,6 +673,23 @@ func (b boardModel) answer(token, to, verdict string) tea.Cmd {
 		person := &memro{api: b.m.api, key: token, client: b.m.client}
 		err := person.call(ctx, "/coordination/intent", map[string]any{"resource": "inbox/" + to, "intent": verdict, "session_id": "user", "ttl_seconds": 7200}, "cli-person", nil)
 		return chatSent{to: to, err: err}
+	}
+}
+
+// release frees an agent's file holds, as `memro release <file>` does.
+func (b boardModel) release(session string, holds []boardHold) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		n := 0
+		for _, h := range holds {
+			body := map[string]any{"lease_id": h.LeaseID, "resource": h.Resource, "session_id": h.Session, "status": "abandoned"}
+			if err := b.m.call(ctx, "/coordination/release", body, h.Session, nil); err != nil {
+				return released{session: session, n: n, err: err}
+			}
+			n++
+		}
+		return released{session: session, n: n}
 	}
 }
 
@@ -720,7 +777,7 @@ func (b boardModel) View() string {
 	case 2:
 		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
 	}
-	help := styleDim.Render("Tab or 1-6 switch · i inbox · ↑↓ pick · a approve · d deny · m message · u urgent · o open PR · t timeline · q quit")
+	help := styleDim.Render("Tab or 1-6 switch · i inbox · ↑↓ pick · a approve · d deny · m message · u urgent · o open PR · t timeline · r release holds · q quit")
 	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
 }
 
