@@ -59,6 +59,7 @@ type Server struct {
 	ipLimiter      *RateLimiter
 	agentLimiter   *RateLimiter
 	sessionLimiter *RateLimiter
+	urgentLimiter  *RateLimiter // urgent messages per sender (#366)
 	// coordinationLimiter caps one key's coordination calls across all its sessions.
 	coordinationLimiter *RateLimiter
 	otpLimiter          *RateLimiter // sign-in codes requested per email
@@ -152,6 +153,7 @@ func NewServer(d Deps) *Server {
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		sessionLimiter:      NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		urgentLimiter:       NewRateLimiter(urgentMessagesPerHour, time.Hour),
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
 		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),

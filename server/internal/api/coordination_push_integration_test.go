@@ -224,3 +224,38 @@ func TestBareToolSessionsAreQualifiedByCredential(t *testing.T) {
 		t.Fatalf("full session changed (%d): %s", code, body)
 	}
 }
+
+// #366: one sender can send at most 20 urgent messages an hour; normal
+// messages are unaffected, and each urgent one is audited.
+func TestUrgentMessagesAreRateLimitedPerSender(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("urgent-limit"))
+	key := e.createKey(session)
+	send := func(from, text string) int {
+		code, _ := e.do(nil, "", http.MethodPost, "/coordination/intent", j(map[string]any{
+			"resource": "inbox/codex:target", "intent": text, "session_id": from, "ttl_seconds": 600,
+		}), bearer(key))
+		return code
+	}
+	for i := 0; i < 20; i++ {
+		if code := send("claude-code:boss", fmt.Sprintf("URGENT: stop %d", i)); code != http.StatusOK {
+			t.Fatalf("urgent %d = %d", i, code)
+		}
+	}
+	if code := send("claude-code:boss", "URGENT: one too many"); code != http.StatusTooManyRequests {
+		t.Fatalf("21st urgent message = %d, want 429", code)
+	}
+	if code := send("claude-code:boss", "not urgent, still fine"); code != http.StatusOK {
+		t.Fatalf("normal message after the cap = %d", code)
+	}
+	if code := send("claude-code:other", "URGENT: a different sender"); code != http.StatusOK {
+		t.Fatalf("another sender's urgent message = %d", code)
+	}
+	var audited int
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE action = 'coordination.urgent_message'`).Scan(&audited); err != nil {
+		t.Fatal(err)
+	}
+	if audited != 21 {
+		t.Fatalf("audited %d urgent messages, want 21 (20 + the other sender's)", audited)
+	}
+}
