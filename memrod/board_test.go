@@ -242,3 +242,60 @@ func TestBoardInboxTab(t *testing.T) {
 		t.Fatal("empty inbox text")
 	}
 }
+
+func TestBoardReleasesAnAgentsHoldsAfterConfirming(t *testing.T) {
+	// Releases go to a local coordinator when one runs: never this machine's real one.
+	t.Setenv("MEMRO_HOME", t.TempDir())
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/coordination/release" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			got = append(got, body)
+		}
+		w.Write([]byte(`{"claims":[],"intents":[]}`))
+	}))
+	defer srv.Close()
+	d, err := parseBoard([]byte(`{"claims":[
+  {"resource":"agents/codex:gone","session_id":"codex:gone","status":{"state":"idle"}},
+  {"resource":"memro/a.go","lease_id":"lease-1","session_id":"codex:gone"},
+  {"resource":"memro/b.go","lease_id":"lease-2","session_id":"codex:gone"},
+  {"resource":"agents/claude-code:free","session_id":"claude-code:free","status":{"state":"working"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := boardModel{m: &memro{api: srv.URL, key: "k", client: srv.Client()}, data: d}
+	for i, a := range b.data.Agents {
+		if a.Session == "codex:gone" {
+			b.sel = i
+		}
+	}
+	press := func(b boardModel, k string) (boardModel, tea.Cmd) {
+		m, cmd := b.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		return m.(boardModel), cmd
+	}
+	b, cmd := press(b, "r")
+	if cmd != nil || !strings.Contains(b.notice, "Press r again") || len(got) != 0 {
+		t.Fatalf("first r must only ask: %q, %d sent", b.notice, len(got))
+	}
+	if b2, _ := press(b, "j"); b2.confirm != "" {
+		t.Fatal("another key cancels the confirmation")
+	}
+	b, cmd = press(b, "r")
+	if cmd == nil {
+		t.Fatal("second r should release")
+	}
+	msg := cmd().(released)
+	if msg.err != nil || msg.n != 2 || len(got) != 2 || got[0]["lease_id"] != "lease-1" || got[0]["resource"] != "memro/a.go" ||
+		got[0]["session_id"] != "codex:gone" || got[0]["status"] != "abandoned" {
+		t.Fatalf("released %+v, sent %+v", msg, got)
+	}
+	for i, a := range b.data.Agents {
+		if a.Session == "claude-code:free" {
+			b.sel = i
+		}
+	}
+	if b2, _ := press(b, "r"); !strings.Contains(b2.notice, "holds no files") {
+		t.Fatalf("an agent with no holds: %q", b2.notice)
+	}
+}
