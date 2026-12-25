@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ed25519PublicKey, proxyWorkspaceID, workspaceAlias } from "../src/ssh.js";
-import { sshConfigBlock } from "../src/ssh.js";
+import { sshCommand, sshConfigBlock } from "../src/ssh.js";
 
 const workspace = "4f16c7a8-b374-4e2e-bf64-1af44e510123";
 
@@ -44,4 +44,13 @@ test("Remote-SSH config is parsed by OpenSSH with the Memro proxy and identity p
   assert.match(output, /^certificatefile .*identity key-cert\.pub$/m);
   assert.match(output, /proxycommand npx --yes memro-cli ssh --proxy %h/);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("the workspace list is fetched with the signed-in session", async (t) => {
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  const seen = [];
+  globalThis.fetch = async (url, init) => { seen.push([url, init.headers.Authorization]); return Response.json({ workspaces: [] }); };
+  await assert.rejects(sshCommand({ args: ["missing"] }, { api: "https://api.test", token: "session" }), /Workspace not found/);
+  assert.deepEqual(seen, [["https://api.test/workspaces", "Bearer session"]]);
 });
