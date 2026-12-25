@@ -109,11 +109,23 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 		uuid.New(), scopeKey, "inbox/"+session, agentID, otherSession, message); err != nil {
 		return false, err
 	}
+	peopleNotified, err := s.insertPersonConflictNotices(ctx, tx, scopeKey, pairKey, session, otherSession, session, agentID, resource, message)
+	if err != nil {
+		return false, err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
 		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
 		VALUES ($1, $2, $3, $4, 'conflict-pair-notified', $5, $6, '')`,
 		scopeKey, agentID, sessionOrDefault(session), tool, resource, otherSession); err != nil {
 		return false, err
+	}
+	if peopleNotified {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+			(scope_key,agent_id,session,tool,outcome,resource,holder,detail)
+			VALUES($1,$2,$3,$4,'person-conflict-notified',$5,$6,$7)`,
+			scopeKey, agentID, sessionOrDefault(session), tool, resource, otherSession, message); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
@@ -125,7 +137,7 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 // message, once per contract change (#290): the key is the conflict's
 // signature and the two sessions, and unlike NotifyConflictPair it never
 // repeats on a timer. A new change to the symbol is a new signature.
-func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID string, c SymbolConflict) (bool, error) {
+func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID string, c SymbolConflict, currentSessions ...string) (bool, error) {
 	pair := []string{c.ChangedBy, c.UsedBy}
 	sort.Strings(pair)
 	sum := sha256.Sum256([]byte(strings.Join(append(pair, c.Signature()), "\x00")))
@@ -148,11 +160,28 @@ func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID stri
 			return false, err
 		}
 	}
+	currentSession := ""
+	if len(currentSessions) > 0 {
+		currentSession = currentSessions[0]
+	}
+	peopleNotified, err := s.insertPersonConflictNotices(ctx, tx, scopeKey, hex.EncodeToString(sum[:]), c.ChangedBy, c.UsedBy, currentSession, agentID,
+		c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, message)
+	if err != nil {
+		return false, err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
 		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
 		VALUES ($1, $2, $3, 'server', 'symbol-conflict-notified', $4, $5, $6)`,
 		scopeKey, agentID, c.ChangedBy, c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, c.UsedBy, strings.Join(c.Changes, ", ")); err != nil {
 		return false, err
+	}
+	if peopleNotified {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+			(scope_key,agent_id,session,tool,outcome,resource,holder,detail)
+			VALUES($1,$2,$3,'server','person-conflict-notified',$4,$5,$6)`,
+			scopeKey, agentID, c.ChangedBy, c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, c.UsedBy, message); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit(ctx)
 }

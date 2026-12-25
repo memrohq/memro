@@ -710,7 +710,7 @@ func (s *Server) notifySymbolConflicts(scope, agentID, session string, status js
 		if c.ChangedBy != session && c.UsedBy != session {
 			continue
 		}
-		if sent, err := s.store.NotifySymbolConflict(ctx, scope, agentID, c); err != nil {
+		if sent, err := s.store.NotifySymbolConflict(ctx, scope, agentID, c, session); err != nil {
 			slog.Warn("symbol conflict notice", "err", err)
 		} else if sent {
 			s.changed(scope)
