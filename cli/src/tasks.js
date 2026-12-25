@@ -83,7 +83,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
   };
   const humanKey = () => {
     const token = humanToken;
-    if (!token) throw new Error("This action needs MEMRO_HUMAN_SESSION_TOKEN from a signed-in human session; agent API keys cannot answer, review, or recover tasks.");
+    if (!token) throw new Error("This needs you signed in as yourself: run `npx memro-cli login` (or set MEMRO_HUMAN_SESSION_TOKEN). Agent API keys cannot answer, review or recover tasks.");
     return token;
   };
 
