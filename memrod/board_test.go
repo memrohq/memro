@@ -299,3 +299,28 @@ func TestBoardReleasesAnAgentsHoldsAfterConfirming(t *testing.T) {
 		t.Fatalf("an agent with no holds: %q", b2.notice)
 	}
 }
+
+func TestBoardShowsTheToolQuota(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	d, err := parseBoard([]byte(`{"claims":[{"resource":"agents/codex:mac","session_id":"codex:mac",
+	  "status":{"state":"working","quota":{"used_percent":85.4,"window_minutes":10080,"resets_at":"2026-12-29T10:00:00Z"}}}]}`))
+	if err != nil || len(d.Agents) != 1 || d.Agents[0].Quota == nil {
+		t.Fatalf("parse: %+v %v", d, err)
+	}
+	if got := quotaLine(d.Agents[0].Quota, now); got != "85% of weekly limit used · resets in 4d" {
+		t.Fatalf("quota line = %q", got)
+	}
+	full, day := 100.0, 30.0
+	if got := quotaLine(&boardQuota{UsedPercent: &full, WindowMinutes: 300, ResetsAt: "2026-12-25T13:00:00Z"}, now); got != "100% of 5-hour limit used (limit reached) · resets in 3h" {
+		t.Fatalf("full = %q", got)
+	}
+	if got := quotaLine(&boardQuota{UsedPercent: &day, WindowMinutes: 1440}, now); got != "30% of daily limit used" {
+		t.Fatalf("daily = %q", got)
+	}
+	if quotaLine(nil, now) != "" || quotaLine(&boardQuota{}, now) != "" {
+		t.Fatal("no quota, no line")
+	}
+	if out := renderAgents(d.Agents, 200, -1); !strings.Contains(out, "85% of weekly limit used") {
+		t.Fatalf("agents tab: %q", out)
+	}
+}
