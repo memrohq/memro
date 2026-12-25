@@ -13,7 +13,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +30,13 @@ type boardAgent struct {
 	Session, Machine, State, Task, Branch, Now string
 	Files                                      int
 	Since                                      time.Time
+	Held, PRs                                  []string // held file paths; PRs it opened, pushed or merged, newest first
+	Conflicts                                  []boardConflict
+}
+
+type boardConflict struct {
+	With  string
+	Files []string
 }
 
 type boardMessage struct {
@@ -64,10 +74,10 @@ func parseBoard(raw []byte) (boardData, error) {
 		return boardData{}, err
 	}
 	agents := map[string]*boardAgent{}
-	files := map[string]int{}
+	files := map[string][]string{}
 	for _, c := range active.Claims {
 		if !strings.HasPrefix(c.Resource, "agents/") {
-			files[c.Session]++
+			files[c.Session] = append(files[c.Session], c.Resource)
 			continue
 		}
 		var fields map[string]any
@@ -75,13 +85,35 @@ func parseBoard(raw []byte) (boardData, error) {
 		get := func(k string) string { v, _ := fields[k].(string); return v }
 		a := boardAgent{Session: c.Session, Machine: cmp(get("machine"), c.Machine, "this account"), State: cmp(get("state"), "working"),
 			Task: get("task"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
+		var extra struct {
+			Results struct {
+				PRs []string `json:"prs"`
+			} `json:"results"`
+			Conflicts []struct {
+				With  string `json:"with"`
+				Files []struct {
+					Path string `json:"path"`
+				} `json:"files"`
+			} `json:"conflicts"`
+		}
+		_ = json.Unmarshal(c.Status, &extra)
+		a.PRs = extra.Results.PRs
+		for _, k := range extra.Conflicts {
+			bc := boardConflict{With: k.With}
+			for _, f := range k.Files {
+				bc.Files = append(bc.Files, f.Path)
+			}
+			a.Conflicts = append(a.Conflicts, bc)
+		}
 		if prev := agents[c.Session]; prev == nil || a.Since.After(prev.Since) {
 			agents[c.Session] = &a
 		}
 	}
 	var out boardData
 	for session, a := range agents {
-		a.Files = files[session]
+		a.Held = files[session]
+		sort.Strings(a.Held)
+		a.Files = len(a.Held)
 		if a.State == "finished" || a.State == "stopped" || a.State == "crashed" {
 			continue
 		}
@@ -186,6 +218,69 @@ func renderAgents(agents []boardAgent, width, sel int) string {
 	return b.String()
 }
 
+// renderFiles lists every held file under the agent holding it.
+func renderFiles(agents []boardAgent, width int) string {
+	var b strings.Builder
+	for _, a := range agents {
+		if len(a.Held) == 0 {
+			continue
+		}
+		b.WriteString(styleTitle.Render(boardClip(a.Session, width)) + styleDim.Render(" · "+a.Machine) + "\n")
+		for _, f := range a.Held {
+			b.WriteString("  " + boardClip(f, width-2) + "\n")
+		}
+	}
+	if b.Len() == 0 {
+		return styleDim.Render("No agent holds a file right now.")
+	}
+	return b.String()
+}
+
+// renderConflicts lists the overlaps Memro predicted for each agent.
+func renderConflicts(agents []boardAgent, width int) string {
+	var b strings.Builder
+	for _, a := range agents {
+		for _, c := range a.Conflicts {
+			b.WriteString(styleWaiting.Render(boardClip(a.Session+" ↔ "+c.With, width)) + "\n")
+			for _, f := range c.Files {
+				b.WriteString("  " + boardClip(f, width-2) + "\n")
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return styleDim.Render("No predicted conflicts.")
+	}
+	return b.String()
+}
+
+// prToOpen is the selected agent's newest PR, only when it is a GitHub pull
+// request link: the URL comes from another agent's status.
+func prToOpen(a *boardAgent) string {
+	if a == nil || len(a.PRs) == 0 {
+		return ""
+	}
+	if u := a.PRs[0]; strings.HasPrefix(u, "https://github.com/") && strings.Contains(u, "/pull/") && !strings.ContainsAny(u, " \t\n\"'`;&|$<>") {
+		return u
+	}
+	return ""
+}
+
+// newlyWaiting reports whether an agent started waiting for you since the last load.
+func newlyWaiting(before, after []boardAgent) bool {
+	was := map[string]bool{}
+	for _, a := range before {
+		if strings.HasPrefix(a.State, "waiting") {
+			was[a.Session] = true
+		}
+	}
+	for _, a := range after {
+		if strings.HasPrefix(a.State, "waiting") && !was[a.Session] {
+			return true
+		}
+	}
+	return false
+}
+
 // renderFeed lists the newest messages first.
 func renderFeed(messages []boardMessage, width, limit int) string {
 	if len(messages) == 0 {
@@ -244,6 +339,8 @@ type boardModel struct {
 	chat    string
 	notice  string
 	updated time.Time
+	loaded  bool
+	lines   []string // the selected agent's timeline, after t
 }
 
 type boardLoaded struct {
@@ -251,6 +348,11 @@ type boardLoaded struct {
 	err  error
 }
 type boardTick struct{}
+type timelineLoaded struct {
+	session string
+	lines   []string
+	err     error
+}
 type chatSent struct {
 	to  string
 	err error
@@ -278,11 +380,22 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case boardLoaded:
 		b.err = msg.err
 		if msg.err == nil {
-			b.data, b.updated = msg.data, time.Now()
+			if b.loaded && newlyWaiting(b.data.Agents, msg.data.Agents) {
+				fmt.Fprint(os.Stderr, "\a") // a terminal bell when an agent starts waiting for you
+			}
+			b.data, b.updated, b.loaded = msg.data, time.Now(), true
+			b.sel = min(b.sel, max(len(b.data.Agents)-1, 0))
 		}
 		return b, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return boardTick{} })
 	case boardTick:
 		return b, b.load()
+	case timelineLoaded:
+		b.lines = msg.lines
+		if msg.err != nil {
+			b.lines, b.notice = nil, "Couldn't load the timeline: "+msg.err.Error()
+		} else if len(msg.lines) == 0 {
+			b.notice = "No timeline entries for " + msg.session + "."
+		}
 	case chatSent:
 		b.notice = "Sent to " + msg.to + "."
 		if msg.err != nil {
@@ -325,13 +438,30 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return b, tea.Quit
 		case "tab":
-			b.tab = (b.tab + 1) % 3
+			b.tab = (b.tab + 1) % 5
 		case "1":
 			b.tab = 0
 		case "2":
 			b.tab = 1
 		case "3":
 			b.tab = 2
+		case "4":
+			b.tab = 3
+		case "5":
+			b.tab = 4
+		case "esc":
+			b.lines = nil
+		case "o":
+			if u := prToOpen(picked); u != "" {
+				b.notice = "Opening " + u
+				openURL(u)
+			} else if picked != nil {
+				b.notice = picked.Session + " has no pull request yet."
+			}
+		case "t":
+			if b.tab == 0 && picked != nil {
+				return b, b.timeline(picked.Session)
+			}
 		case "up", "k":
 			b.sel = max(b.sel-1, 0)
 		case "down", "j":
@@ -373,6 +503,34 @@ func (b boardModel) answer(token, to, verdict string) tea.Cmd {
 	}
 }
 
+func (b boardModel) timeline(session string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var out struct {
+			Timeline []struct {
+				At                              time.Time
+				Kind, Outcome, Resource, Detail string
+			} `json:"timeline"`
+		}
+		err := b.m.call(ctx, "/coordination/timeline?session="+url.QueryEscape(session)+"&limit=20", nil, "", &out)
+		var lines []string
+		for _, e := range out.Timeline {
+			line := e.At.Local().Format("15:04") + "  " + e.Kind
+			for _, part := range []string{e.Outcome, e.Resource} {
+				if part != "" {
+					line += " · " + part
+				}
+			}
+			if e.Detail != "" {
+				line += "  " + e.Detail
+			}
+			lines = append(lines, line)
+		}
+		return timelineLoaded{session: session, lines: lines, err: err}
+	}
+}
+
 func (b boardModel) send(to, text string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -387,7 +545,7 @@ func (b boardModel) View() string {
 	if width <= 0 {
 		width = 100
 	}
-	tabs := []string{"1 Agents", "2 Feed", "3 Chat"}
+	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts"}
 	var head []string
 	for i, t := range tabs {
 		if i == b.tab {
@@ -404,12 +562,22 @@ func (b boardModel) View() string {
 	switch b.tab {
 	case 0:
 		body = renderAgents(b.data.Agents, width, b.sel) + "\n" + styleDim.Render(b.notice)
+		if len(b.lines) > 0 {
+			body += "\n" + styleTitle.Render("Timeline") + styleDim.Render(" · Esc to close") + "\n"
+			for _, l := range b.lines {
+				body += "  " + boardClip(l, width-2) + "\n"
+			}
+		}
 	case 1:
 		body = renderFeed(b.data.Messages, width, 30)
+	case 3:
+		body = renderFiles(b.data.Agents, width)
+	case 4:
+		body = renderConflicts(b.data.Agents, width)
 	case 2:
 		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
 	}
-	help := styleDim.Render("Tab or 1-3 switch · ↑↓ pick · a approve · d deny · m message · u urgent · q quit")
+	help := styleDim.Render("Tab or 1-5 switch · ↑↓ pick · a approve · d deny · m message · u urgent · o open PR · t timeline · q quit")
 	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
 }
 
@@ -432,4 +600,18 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 	}
 	_, err := tea.NewProgram(boardModel{m: m}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
+}
+
+// openURL opens a checked link in the default browser, without a shell.
+func openURL(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	_ = cmd.Start()
 }

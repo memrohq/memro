@@ -126,3 +126,37 @@ func TestBoardKeysAnswerTheWaitingAgentAsThePerson(t *testing.T) {
 		t.Fatalf("approve without a sign-in: %q", b2.notice)
 	}
 }
+
+func TestBoardFilesConflictsAndPRs(t *testing.T) {
+	d, err := parseBoard([]byte(`{"claims":[
+  {"resource":"agents/codex:mac1","session_id":"codex:mac1","heartbeat_at":"2026-12-25T10:00:00Z",
+   "status":{"state":"working","machine":"Mac","results":{"prs":["https://github.com/memrohq/memro/pull/411","https://github.com/memrohq/memro/pull/400"]},
+             "conflicts":[{"with":"claude-code:win1","files":[{"path":"memro/server/a.go","lines":"3-9"}]}]}},
+  {"resource":"memro/server/b.go","session_id":"codex:mac1"},
+  {"resource":"memro/server/a.go","session_id":"codex:mac1"}]}`))
+	if err != nil || len(d.Agents) != 1 {
+		t.Fatalf("parse: %+v %v", d, err)
+	}
+	a := d.Agents[0]
+	if a.Files != 2 || a.Held[0] != "memro/server/a.go" || len(a.Conflicts) != 1 || a.Conflicts[0].With != "claude-code:win1" {
+		t.Fatalf("agent = %+v", a)
+	}
+	if out := renderFiles(d.Agents, 100); !strings.Contains(out, "memro/server/b.go") {
+		t.Fatalf("files tab: %q", out)
+	}
+	if out := renderConflicts(d.Agents, 100); !strings.Contains(out, "codex:mac1 ↔ claude-code:win1") || !strings.Contains(out, "memro/server/a.go") {
+		t.Fatalf("conflicts tab: %q", out)
+	}
+	if got := prToOpen(&a); got != "https://github.com/memrohq/memro/pull/411" {
+		t.Fatalf("newest PR = %q", got)
+	}
+	for _, bad := range []string{"https://evil.example/pull/1", "https://github.com/x/y/pull/1;rm -rf", "javascript:alert(1)"} {
+		if got := prToOpen(&boardAgent{PRs: []string{bad}}); got != "" {
+			t.Fatalf("opened %q", bad)
+		}
+	}
+	idle := []boardAgent{{Session: "s", State: "working"}}
+	if !newlyWaiting(idle, []boardAgent{{Session: "s", State: "waiting_for_you"}}) || newlyWaiting([]boardAgent{{Session: "s", State: "waiting_for_you"}}, []boardAgent{{Session: "s", State: "waiting_for_you"}}) {
+		t.Fatal("bell only when an agent starts waiting")
+	}
+}
