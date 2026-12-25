@@ -61,9 +61,12 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool, audit f
 		tenant           uuid.UUID
 	}
 	// url is only trusted from a memory the GitHub connector wrote: any caller
-	// can put a GitHub link in a memory's metadata.
+	// can put a GitHub link in a memory's metadata. Only the connector sets
+	// source_item (<repo id>#<number> for GitHub), and it survives disconnecting
+	// with "keep memories", which clears connection_id.
 	rows, err := tx.Query(ctx, `SELECT m.id::text, m.content,
-			CASE WHEN cc.provider = 'github' THEN COALESCE(m.metadata->>'url', '') ELSE '' END, a.user_id, m.tenant_id
+			CASE WHEN cc.provider = 'github' OR (m.connection_id IS NULL AND m.source_item ~ '^[0-9]+#[0-9]+$')
+				THEN COALESCE(m.metadata->>'url', '') ELSE '' END, a.user_id, m.tenant_id
 		FROM memories m JOIN agent_identities a ON a.id = m.agent_id
 		LEFT JOIN connector_connections cc ON cc.id = m.connection_id
 		WHERE m.project_id IS NULL AND m.team_id IS NULL AND m.memory_type <> 'profile'`)

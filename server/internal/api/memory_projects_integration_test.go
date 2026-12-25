@@ -65,6 +65,11 @@ func TestBackfillMemoryProjects(t *testing.T) {
 	if _, err := e.st.Pool.Exec(ctx, `UPDATE memories SET connection_id = $2, metadata = '{"repo":"memrohq/memro","url":"https://github.com/memrohq/memro/issues/5"}' WHERE id = $1`, issue, conn); err != nil {
 		t.Fatal(err)
 	}
+	// Disconnected with "keep memories": connection_id is cleared, source_item stays.
+	kept := e.remember(a, "Fix the checkout total", "episodic")
+	if _, err := e.st.Pool.Exec(ctx, `UPDATE memories SET source_item = '123#7', metadata = '{"url":"https://github.com/acme/bainup/pull/7"}' WHERE id = $1`, kept); err != nil {
+		t.Fatal(err)
+	}
 	// A GitHub link any caller could add is not the connector: the text rule applies (two projects, so global).
 	if _, err := e.st.Pool.Exec(ctx, `UPDATE memories SET metadata = '{"url":"https://github.com/acme/bainup/issues/9"}' WHERE id = $1`, forged); err != nil {
 		t.Fatal(err)
@@ -104,7 +109,7 @@ func TestBackfillMemoryProjects(t *testing.T) {
 		t.Fatalf("apply = %v", applied)
 	}
 	for mem, want := range map[string]string{textMemro: memro, textBainup: bainup, issue: memro, both: "", profile: "", lookalike: "",
-		alias: legacy, dotted: "", elsewhere: "", forged: ""} {
+		alias: legacy, dotted: "", elsewhere: "", forged: "", kept: bainup} {
 		if got := projectOf(mem); got != want {
 			t.Errorf("memory %s project = %q, want %q", mem, got, want)
 		}
