@@ -8,6 +8,7 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 - **An old branch in your main folder no longer causes false conflict warnings** (`memro-cli`): once a worktree branch was pushed with `git push -u`, its changes were measured from whatever the main folder had checked out. An old branch there made everything merged since look like that agent's work, up to 100 files on the board, and warned other agents about files it never touched.
+- **Another session's message is no longer shown as your agent's task** (`memro-cli`): the board keeps the task you gave it, and a sentence in such a message can't be saved as one of your rules.
 - **Renamed and moved functions now warn the other branch** (`memro-cli`): the old name and path never reached the server, so a branch still calling a renamed or moved function got no semantic conflict warning. Moving a Go file inside its package stays quiet.
 - **Semantic conflict benchmark**: `bench/coordination/semantic.mjs` reports precision and recall per type of change, and CI fails below 90% recall or above 5% false positives ([#292](https://github.com/memrohq/memro/issues/292)).
 - **Raise a person's memory cap in the admin panel**: each person's page has a "Memories per agent" field (blank for the server default, 0 for no limit). Admins can change their own; every change is audited ([#270](https://github.com/memrohq/memro/issues/270)).

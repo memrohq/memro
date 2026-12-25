@@ -983,7 +983,8 @@ const isRule = (sentence) => {
 /** The prompt's rule sentences ("never…", "always…", "don't use…"), each with the sentence after it, which usually says why. */
 // Text in a prompt that the user didn't write: notices and reports the tool
 // injects (a subagent's findings once became a "rule"), and pasted documents.
-const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/g; // closing tags can carry an id too
+const NOT_TYPED = /<(system-reminder|task-notification|agent-message|pasted_content)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>|(?:^|\n)\s*<cross-session-message\b[\s\S]*$/g; // closing tags can carry an id too;
+// another session's message comes with a note after it, so all of it goes
 
 // A long prompt is mostly pasted material (a bug report, a thread, a doc) that the
 // hook can't tell from typed text, and pasting one once saved 17 of its sentences
