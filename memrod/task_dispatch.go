@@ -630,6 +630,15 @@ func (d taskCoordinator) completedWork(ctx context.Context, t coordinatedTask, b
 		}
 		return fmt.Errorf("%w: %s", errTaskVerification, note["summary"])
 	}
+	// With a task verifier key (#361) this verification is trusted, so a
+	// review:none task can auto-approve. Without one it stays self-reported:
+	// a person approves. The worker's own key can't send a trusted one.
+	if key := os.Getenv("MEMROD_VERIFIER_KEY"); key != "" {
+		verifier := &memro{api: d.m.api, key: key, client: d.m.client}
+		if err := verifier.call(ctx, "/coordination/tasks/"+t.ID+"/verify", map[string]any{"attempt_id": d.attemptID, "verification": verification}, d.workerSession, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "memrod: trusted verification for task %s failed, a person will approve it: %v\n", t.ID, err)
+		}
+	}
 	result := map[string]any{"branch": branch, "commit": commit, "pr_url": nil,
 		"tests": map[string]string{"command": "", "status": "not_run", "summary": "Agent-reported test results are display-only."}, "summary": "Agent completed the task.", "verification": verification}
 	if err := d.transition(ctx, t, "review_required", "agent completed work and it was committed", result); err != nil {

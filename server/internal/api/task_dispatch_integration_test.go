@@ -892,3 +892,63 @@ func TestVerificationFailuresReachNeedsAttentionAtDefaultLimit(t *testing.T) {
 		t.Fatalf("verification_failed event count=%d, want 2", failures)
 	}
 }
+
+// #361: a verification sent with a task verifier key is trusted, so a
+// review:none task auto-approves; the worker's own key can't use it.
+func TestTrustedVerifierKeyAutoApprovesReviewNone(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
+	team, owner := e.newTeam()
+	code, b := e.do(nil, "", "POST", "/api-keys", j(map[string]any{"name": "dispatcher verifier", "team_id": team, "task_verifier": true}),
+		map[string]string{"Authorization": "Bearer " + owner.session})
+	e.must(200, code, b, "create verifier key")
+	var vk struct{ Key string }
+	_ = json.Unmarshal(b, &vk)
+
+	status, body := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "trusted verification", "brief": "a verifier key verifies", "review": "none", "assignee": "any:codex",
+	})
+	e.must(201, status, body, "create task")
+	var task taskView
+	_ = json.Unmarshal(body, &task)
+	registerTaskWorker(e, owner.key, "trust-host", "trust-host", 1)
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{
+		"machine": "trust-host", "session": "codex:worker", "idempotency_key": "trust-1",
+	})
+	e.must(200, status, body, "claim task")
+	_ = json.Unmarshal(body, &task)
+	attempt := task.Attempt.AttemptID
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
+	e.must(200, status, body, "start task")
+	verification := map[string]any{
+		"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"src/app.go"},
+		"tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "ok"}, "verified_by": "memrod@trust-host", "at": "2026-12-25T00:00:00Z",
+	}
+	// The worker's own key can't verify.
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/verify", map[string]any{"attempt_id": attempt, "verification": verification})
+	e.must(403, status, body, "worker key cannot verify")
+	// The verifier key can, for the current attempt only.
+	status, body = taskCall(e, vk.Key, "memrod:verifier", "POST", "/coordination/tasks/"+task.ID+"/verify", map[string]any{"attempt_id": "att_stale", "verification": verification})
+	e.must(409, status, body, "stale attempt")
+	status, body = taskCall(e, vk.Key, "memrod:verifier", "POST", "/coordination/tasks/"+task.ID+"/verify", map[string]any{"attempt_id": attempt, "verification": verification})
+	e.must(200, status, body, "trusted verification")
+
+	// The worker moves to review with its own (self-reported) report: the trusted one stays, and review:none approves.
+	verification["verified_by"] = "memrod@worker-controlled"
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{
+		"to": "review_required", "attempt_id": attempt, "result": map[string]any{"commit": "abc123", "verification": verification},
+	})
+	e.must(200, status, body, "submit for review")
+	var got struct {
+		State  string `json:"state"`
+		Result struct {
+			Verification struct {
+				SelfReported bool   `json:"self_reported"`
+				VerifiedBy   string `json:"verified_by"`
+			} `json:"verification"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(body, &got)
+	if got.State != "approved" || got.Result.Verification.SelfReported || got.Result.Verification.VerifiedBy != "memrod@trust-host" {
+		t.Fatalf("trusted verification did not auto-approve: %s", body)
+	}
+}

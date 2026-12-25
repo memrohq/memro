@@ -921,7 +921,24 @@ verification returns the task to `running` and records a redacted note; review
 surfaces show dispatcher verification. The claiming worker submits verification
 using the same authenticated credential and worker session as its claim.
 Hosted workers may renew their signed token for the same workspace.
-With `review: none`, approval follows successful verification automatically
+A verification the worker submits with its own credential is kept for the
+reviewer but marked `self_reported`: it never approves, lands or exports by
+itself, so a person approves. To let `review: none` tasks approve
+automatically, a person creates a **task verifier key**
+(`POST /api-keys {"name": "...", "task_verifier": true}`, from a signed-in
+session) and gives it to the dispatcher as `MEMROD_VERIFIER_KEY`. The
+dispatcher then sends its verification with that key:
+
+```json
+POST /coordination/tasks/{id}/verify
+{"attempt_id":"att_7f3c","verification":{"commit":"…","base":"…","is_descendant":true,"diff_files":["…"],"tests":{"command":"go test ./...","status":"passed","exit_code":0},"verified_by":"memrod@host-a","at":"2026-12-25T00:00:00Z"}}
+```
+
+It applies only to the current attempt (`409 stale_attempt` otherwise), only
+while the task is `running` or `changes_requested`, and only to that commit: a
+worker's later self-reported report can't replace it, and a new commit needs a
+new verification. Any other key gets `403`.
+With `review: none`, approval follows a trusted verification automatically
 and is audited. Both automatic and human approvals bind the current attempt
 to its verified commit.
 
