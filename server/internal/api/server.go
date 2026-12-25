@@ -65,6 +65,7 @@ type Server struct {
 	otpLimiter          *RateLimiter // sign-in codes requested per email
 	verifyLimiter       *RateLimiter // code guesses per requester IP
 	identityLimiter     *RateLimiter // agents registered per client address
+	pairLimiter         *RateLimiter // QR pairing codes per person and redeems per address (#352)
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
 
@@ -157,6 +158,7 @@ func NewServer(d Deps) *Server {
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
 		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),
+		pairLimiter:         NewRateLimiter(pairsPerHour, time.Hour),
 		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
@@ -201,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 	public("DELETE /auth/logout", s.logout)
 	public("POST /auth/device/code", s.deviceCode)
 	public("POST /auth/device/token", s.deviceToken)
+	public("POST /auth/pair/redeem", s.redeemPairToken)
 	public("GET /connectors/{provider}/callback", s.connectorCallback)
 	public("POST /connectors/slack/events", s.slackEvents)
 	public("POST /connectors/github/webhook", s.githubWebhook)
@@ -292,6 +295,8 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /me/digest", s.meDigest)
 	protected("GET /auth/device", s.deviceInfo)
 	protected("POST /auth/device/approve", s.deviceApprove)
+	protected("POST /auth/pair", s.createPairToken)
+	protected("POST /auth/pair/status", s.pairTokenStatus)
 	protected("GET /api-keys", s.listAPIKeys)
 	protected("POST /api-keys", s.createAPIKey)
 	protected("DELETE /api-keys/{id}", s.revokeAPIKey)
