@@ -38,20 +38,39 @@ func (s *Server) normalizeCoordinationResource(ctx context.Context, scopeKey, re
 // credential (API key or signing key), else the dashboard.
 func coordinationSession(r *http.Request, agent Agent, fromBody string) string {
 	if fromBody != "" {
-		return store.NormalizeCoordinationSession(fromBody)
+		return qualifyBareSession(store.NormalizeCoordinationSession(fromBody), agent)
 	}
 	if h := r.Header.Get("X-Session-Id"); h != "" {
-		return store.NormalizeCoordinationSession(h)
+		return qualifyBareSession(store.NormalizeCoordinationSession(h), agent)
 	}
+	return store.NormalizeCoordinationSession(credentialSession(agent))
+}
+
+// credentialSession names the credential a request authenticated with.
+func credentialSession(agent Agent) string {
 	switch {
 	case agent.Via == "api_key" && agent.KeyID != nil:
-		return store.NormalizeCoordinationSession("key:" + agent.KeyID.String())
+		return "key:" + agent.KeyID.String()
 	case agent.Via == "signature" && agent.SigningKey != "":
-		return store.NormalizeCoordinationSession("sig:" + agent.SigningKey)
+		return "sig:" + agent.SigningKey
 	case agent.Via == "session":
-		return store.NormalizeCoordinationSession("dashboard")
+		return "dashboard"
 	}
-	return store.NormalizeCoordinationSession(store.DefaultCoordinationSession)
+	return store.DefaultCoordinationSession
+}
+
+// bareToolSessions are tool names older MCP clients send with no session ID.
+var bareToolSessions = map[string]bool{"codex": true, "claude": true, "claude-code": true, "cursor": true, "gemini": true,
+	"gemini-cli": true, "opencode": true, "antigravity": true, "windsurf": true, "vscode": true, "copilot": true, "hermes": true, "mcp": true}
+
+// qualifyBareSession gives a bare tool name the credential it came with, so
+// every old client on an account no longer shares one holder called "codex"
+// (#277); IDs that already carry their own part are left as they are.
+func qualifyBareSession(session string, agent Agent) string {
+	if !bareToolSessions[strings.ToLower(session)] {
+		return session
+	}
+	return strings.ToLower(session) + ":" + credentialSession(agent)
 }
 
 // coordinationScope is who sees each other's claims: the agents of a
