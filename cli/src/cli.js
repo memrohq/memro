@@ -21,6 +21,7 @@ import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
+import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
@@ -43,8 +44,9 @@ Usage
                              add the hooks that save the rules you state, show them
                              to every agent and warn when an edit breaks one
   npx memro-cli connect      Sign in and add Memro to Claude Code, Codex, Cursor,
-                             Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf
-                             and Claude Desktop
+                             Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop
+  npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
+                             Set up another machine over SSH using your SSH config
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -154,7 +156,7 @@ Options
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
+  const opts = { command: null, clients: null, yes: false, api: null, apiExplicit: false, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
@@ -177,6 +179,14 @@ export function parseArgs(argv) {
       opts.urgent = true;
     } else if (a === "--email" && opts.command === "login") {
       opts.email = argv[++i];
+    } else if (a === "--ssh" && opts.command === "connect") {
+      opts.sshHost = argv[++i];
+      if (!opts.sshHost || opts.sshHost.startsWith("-")) throw new Error("--ssh needs a host or user@host");
+    } else if (a === "--agent" && opts.command === "connect") {
+      opts.sshAgent = argv[++i];
+      if (!opts.sshAgent || opts.sshAgent.startsWith("-")) throw new Error("--agent needs an agent name");
+    } else if (a === "--dry-run" && opts.command === "connect") {
+      opts.sshDryRun = true;
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
@@ -207,11 +217,14 @@ export function parseArgs(argv) {
       if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
     } else if (a === "--staging") {
       opts.api = ENVIRONMENTS.staging;
+      opts.apiExplicit = true;
     } else if (a === "--local") {
       opts.api = ENVIRONMENTS.local;
+      opts.apiExplicit = true;
     } else if (a === "--api") {
       opts.api = argv[++i];
       if (!opts.api || opts.api.startsWith("-")) throw new Error("--api needs a URL, e.g. --api https://memro.example.com");
+      opts.apiExplicit = true;
     } else if (a === "--config" && opts.command === "ssh") {
       opts.sshConfig = true;
     } else if (a === "--proxy" && opts.command === "ssh") {
@@ -236,6 +249,7 @@ export function parseArgs(argv) {
   if (projectFlag && scopeFlagValue === "user") {
     throw new Error('Conflicting scope arguments: cannot combine "--project" with "--scope user".');
   }
+  if (opts.sshDryRun && !opts.sshHost) throw new Error("--dry-run needs `connect --ssh <host>`.");
 
   opts.scopeExplicit = projectFlag || Boolean(scopeFlagValue);
   opts.scope = projectFlag ? "project" : (scopeFlagValue || "user");
@@ -658,6 +672,11 @@ function enableLocalCoordination() {
 }
 
 async function connect(opts) {
+  if (opts.sshHost) {
+    const { api: savedAPI } = account(opts, { keyOptional: true });
+    const api = opts.apiExplicit ? opts.api : savedAPI;
+    return connectSSH(opts, { api, token: personToken(api), requestFn: request });
+  }
   ui.intro("Memro connect", host(opts.api));
   ui.gap();
 
