@@ -40,6 +40,8 @@ func (s *Server) registerDevice(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to register device")
 		return
 	}
+	// A registered phone receives agents' task text, so record who added it. Never the token.
+	s.auditChange(r, agentFrom(r), "device.push.register", nil, nil, map[string]any{"platform": req.Platform}, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -114,6 +116,7 @@ func (s *Server) unregisterDevice(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to remove device")
 		return
 	}
+	s.audit(r, agentFrom(r), "device.push.unregister", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
