@@ -1587,6 +1587,15 @@ test("statedRules captures only one short standalone rule sentence", () => {
   assert.deepEqual(statedRules(`Always use tabs. ${"x".repeat(300)}`), []);
 });
 
+test("statedRules skips an instruction for this one time, and keeps rules that say once", () => {
+  for (const p of ["Use the Bash tool to run exactly this once, and never retry or use another tool: mkdir C:/tmp/x", "Never touch the tests in this session.", "For this task, always answer in French."]) {
+    assert.deepEqual(statedRules(p), [], p);
+  }
+  for (const p of ["Always call init() exactly once.", "Never retry a payment more than once.", "Never commit to main in this repo."]) {
+    assert.deepEqual(statedRules(p), [p]);
+  }
+});
+
 test("a rule stated in a prompt goes into .memro/rules.md, and later prompts are shown it", async () => {
   const dir = fs.mkdtempSync(path.join(TEST_DIR, "rules-"));
   const repo = P(dir, dir);
