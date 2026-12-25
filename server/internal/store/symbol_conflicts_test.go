@@ -133,3 +133,25 @@ func TestSymbolConflictsStrongestOnceAndStableOrder(t *testing.T) {
 		t.Fatalf("unexpected ordering or duplicates: %+v", got)
 	}
 }
+
+// #291: schema, route and env contracts match by their namespaced name, at high
+// severity, though a caller can't name the migration or route file.
+func TestContractConflictsMatchByName(t *testing.T) {
+	for _, tc := range []struct{ change, use string }{
+		{`{"name":"column:users.email","kind":"column","file":"server/migrations/0080.sql","contract_changed":true,"changes":["renamed to email_address"]}`, `{"name":"column:users.email"}`},
+		{`{"name":"route:/coordination/tasks/graph","kind":"route","file":"server/internal/api/server.go","contract_changed":true,"changes":["GET removed"]}`, `{"name":"route:/coordination/tasks/graph"}`},
+		{`{"name":"env:MEMORY_SOFT_CAP","kind":"env","file":"server/config/config.go","contract_changed":true,"changes":["renamed to MEMORY_CAP_PER_AGENT"]}`, `{"name":"env:MEMORY_SOFT_CAP"}`},
+	} {
+		got := SymbolConflicts(symbolScope, []Lease{symbolLease("dev", "a", tc.change, ""), symbolLease("other", "b", "", tc.use)}, nil, nil)
+		if len(got) != 1 || got[0].Severity != "high" || got[0].ChangedBy != "dev" || got[0].UsedBy != "other" || len(got[0].Changes) != 1 {
+			t.Fatalf("%s: %+v", tc.use, got)
+		}
+		if !strings.Contains(got[0].Notice(), got[0].Changes[0]) {
+			t.Fatalf("notice doesn't say how the contract changed: %q", got[0].Notice())
+		}
+	}
+	// A plain code symbol with no file still matches only at low severity.
+	if got := SymbolConflicts(symbolScope, []Lease{symbolLease("dev", "a", changeLogin, ""), symbolLease("other", "b", "", `{"name":"login"}`)}, nil, nil); len(got) != 1 || got[0].Severity != "low" {
+		t.Fatalf("code symbol without a file: %+v", got)
+	}
+}
