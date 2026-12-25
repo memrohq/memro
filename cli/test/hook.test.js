@@ -2239,3 +2239,23 @@ test("shellFiles never claims files from message text or task commands (#271)", 
   // A fragment with a quote, & or | is never a file name.
   assert.deepEqual(shellFiles(`echo x > "memro/'"`), []);
 });
+
+test("an urgent message stops the next tool call once; normal messages wait for the prompt (#366)", async () => {
+  const session = "claude-code:0c4a11e5";
+  const input = { hook_event_name: "PreToolUse", session_id: "0c4a11e5-0000-4000-8000-000000000001", cwd: TEST_DIR, tool_name: "Read", tool_input: { file_path: "a.js" } };
+  serve((route) => route === "/coordination/active"
+    ? { claims: [], intents: [
+      { id: "urg1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "URGENT: stop, don't touch config.ts" },
+      { id: "norm1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "fyi, tests are green" },
+    ] }
+    : { granted: true });
+  const blocked = await run(input, cfg, "claude-code");
+  const out = blocked?.hookSpecificOutput;
+  assert.equal(out?.permissionDecision, "deny");
+  assert.match(out.permissionDecisionReason, /URGENT message via Memro/);
+  assert.match(out.permissionDecisionReason, /from codex:boss: URGENT: stop, don't touch config\.ts/);
+  assert.doesNotMatch(out.permissionDecisionReason, /fyi, tests are green/, "a normal message isn't shown at a tool call");
+  // The next tool call goes ahead: the urgent message was read, and checks are throttled.
+  const next = await run(input, cfg, "claude-code");
+  assert.notEqual(next?.hookSpecificOutput?.permissionDecision, "deny");
+});

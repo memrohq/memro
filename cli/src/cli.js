@@ -67,9 +67,10 @@ Usage
                              holder; advisory only lets others know
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
-  npx memro-cli send <agent> <message>
+  npx memro-cli send <agent> <message> [--urgent]
                              Message an agent (a name from \`agents\`); Claude Code
-                             and Codex read it at the next prompt, tool call or stop
+                             and Codex read it at the next prompt, tool call or stop;
+                             --urgent stops its next tool call so it reads it first
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -153,6 +154,8 @@ export function parseArgs(argv) {
       opts.yes = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
+    } else if (a === "--urgent" && opts.command === "send") {
+      opts.urgent = true;
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
@@ -949,8 +952,9 @@ async function unclaimResource(opts) {
 
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
-  const message = words.join(" ").trim();
-  if (!to || !message) throw new Error("Usage: npx memro-cli send <agent> <message>  (names from `npx memro-cli agents`)");
+  // An urgent message stops the agent at its next tool call (#366).
+  const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
+  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/intent", {
     method: "POST",
