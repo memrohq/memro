@@ -52,6 +52,10 @@ Usage
                              No account and no network: agents on this machine see
                              each other, are warned before editing the same file and
                              can message each other; upgrade later with connect
+  npx memro-cli remember "<fact>"
+                             Keep a fact for this project (on this machine when offline)
+  npx memro-cli recall <query>
+                             What Memro remembers about it
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -246,7 +250,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -378,7 +382,7 @@ export function checkURL(url, what) {
   throw new Error(`The ${what} URL must use https:// (plain http is only allowed for localhost): ${url}`);
 }
 
-const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent"]);
+const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent", "/search", "/memory"]);
 const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
 
 /** The local coordinator for an offline machine, started if it isn't running. */
@@ -1560,6 +1564,31 @@ async function timeline(opts) {
   }
 }
 
+/** memro remember "<fact>": keep a fact for this project, in the account, or on
+ * this machine when it is offline (#364). */
+async function remember(opts) {
+  const content = opts.args.join(" ").trim();
+  if (!content) throw new Error('Usage: npx memro-cli remember "<a fact worth keeping>"');
+  const { api, key } = account(opts);
+  const project = repoIdentity(process.cwd());
+  const res = await request(api, "/memory", { method: "POST", key, json: { content, memory_type: "semantic", ...(project && { project_id: project }) } });
+  if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
+  console.log(offline() ? "Remembered on this machine." : "Remembered.");
+}
+
+/** memro recall <query>: what Memro remembers about it, this project's and global. */
+async function recall(opts) {
+  const query = opts.args.join(" ").trim();
+  if (!query) throw new Error("Usage: npx memro-cli recall <what you want to know>");
+  const { api, key } = account(opts);
+  const project = repoIdentity(process.cwd());
+  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(project && { project_id: project }) })}`, { key });
+  if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
+  const results = res.data?.results || [];
+  if (!results.length) return console.log("Nothing remembered about that yet.");
+  for (const m of results) console.log(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}  ${m.content}`);
+}
+
 /** memro summary [--since 12h]: what every agent did in a period (#294). */
 async function summary(opts) {
   const since = opts.since || "24h";
@@ -1694,6 +1723,8 @@ export async function main(argv) {
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
     case "summary": return summary(opts);
+    case "remember": return remember(opts);
+    case "recall": return recall(opts);
     case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });

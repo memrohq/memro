@@ -29,7 +29,7 @@ const { serve } = await import("../src/local.js");
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 // Asynchronous: the coordinator runs in this process and must keep answering.
 const run = (env, ...args) => new Promise((resolve) => {
-  const child = spawn(process.execPath, [cli, ...args], { env });
+  const child = spawn(process.execPath, [cli, ...args], { env, cwd: env.MEMRO_TEST_CWD || process.cwd() });
   let stdout = "", stderr = "";
   child.stdout.on("data", (d) => { stdout += d; });
   child.stderr.on("data", (d) => { stderr += d; });
@@ -54,7 +54,7 @@ test("offline: agents see each other, are warned on the same file and can messag
   git("add", "."); git("commit", "-qm", "init");
   git("remote", "add", "origin", "https://github.com/acme/shop.git"); // names the repo; never fetched
   const other = repo; // same checkout: the second edit is refused, naming the holder
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, MEMRO_TEST_CWD: repo }; // the CLI runs inside the project
 
   await handle({ hook_event_name: "UserPromptSubmit", session_id: "aaaa1111-0000", cwd: repo, prompt: "Fix the cart total" }, cfg, "claude-code");
   await handle({ hook_event_name: "UserPromptSubmit", session_id: "bbbb2222-0000", cwd: other, prompt: "Add a discount" }, cfg, "claude-code");
@@ -75,6 +75,18 @@ test("offline: agents see each other, are warned on the same file and can messag
   const board = await run(env, "agents");
   assert.equal(board.status, 0, board.stderr);
   for (const s of ["claude-code:aaaa1111", "claude-code:bbbb2222", "codex:cccc3333"]) assert.match(board.stdout, new RegExp(s));
+
+  // Memory stays on this machine: remember, recall, and the fact shows up when
+  // an agent first edits the file it names.
+  const kept = await run(env, "remember", "shop/src/tax.js rounds every total to whole cents");
+  assert.equal(kept.status, 0, kept.stderr + kept.stdout);
+  assert.match(kept.stdout, /on this machine/);
+  const found = await run(env, "recall", "tax rounding");
+  assert.match(found.stdout, /rounds every total to whole cents/);
+  fs.writeFileSync(path.join(repo, "src", "tax.js"), "export const tax = 0;\n");
+  const note = JSON.stringify(await handle({ hook_event_name: "PreToolUse", session_id: "cccc3333-0000", cwd: repo, tool_name: "Edit",
+    tool_input: { file_path: path.join(repo, "src", "tax.js"), old_string: "0", new_string: "1" } }, cfg, "claude-code"));
+  assert.match(note, /whole cents/, "the remembered fact is shown on the first edit of that file");
 
   const doctor = await run(env, "doctor");
   assert.match(doctor.stdout, /offline only/);
