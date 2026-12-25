@@ -431,6 +431,7 @@ test("tool calls after a stop keep status working and deduplicate identical acti
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "ship it" }), cfg);
   await handle(ev("Stop"), cfg);
+  await nextMs();
   const tool = ev("PreToolUse", { tool_name: "Bash", tool_input: { command: "go test ./..." } });
   await handle(tool, cfg);
   await handle(tool, cfg);
