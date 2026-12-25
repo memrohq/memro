@@ -11,6 +11,10 @@ import { memroHome } from "./home.js";
 
 const LIMIT = 200;
 const kinds = new Set(["function", "method", "class", "type", "interface", "constant"]);
+// Schema, route and env contracts (#291) have namespaced names, not identifiers.
+const contractKinds = new Set(["column", "table", "route", "env"]);
+const contractName = name => typeof name === "string" && Buffer.byteLength(name) <= 160 &&
+  /^(?:column|table|route|env):[\w./{}:-]+$/.test(name) && !/(?:memro_sk_|github_pat_|gh[pousr]_)/i.test(name);
 const oid = id => typeof id === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id);
 const nameOK = name => typeof name === "string" && Buffer.byteLength(name) <= 120 &&
   /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(name) && !/^(?:memro_sk_|github_pat_|gh[pousr]_)/i.test(name);
@@ -27,16 +31,18 @@ export function projectSymbols(changed, used) {
   const definitions = new Map(), uses = new Map();
   for (const r of changed) {
     const file = relative(r?.file);
-    if (!file || !nameOK(r.name) || !kinds.has(r.kind)) continue;
+    const contract = contractKinds.has(r?.kind) && contractName(r?.name);
+    if (!file || !(contract || (nameOK(r.name) && kinds.has(r.kind)))) continue;
     const key = JSON.stringify([file, r.kind, r.name]);
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
     if (!prior || flag === true || prior.contract_changed === null) {
-      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag });
+      const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4) : null;
+      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(changes?.length && { changes }) });
     }
   }
   for (const r of used) {
-    if (!nameOK(r?.name)) continue;
+    if (!nameOK(r?.name) && !(contractKinds.has(r?.kind) && contractName(r?.name))) continue;
     const file = relative(r.defined_in);
     uses.set(JSON.stringify([file, r.name]), { name: r.name, ...(file && { file }) });
   }
