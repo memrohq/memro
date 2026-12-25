@@ -7,9 +7,45 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
-## [v0.1.12] - 2026-12-23
+## [v0.1.12] - 2026-12-25
 
-This release includes `memro-cli` 0.1.18.
+This release includes `memro-cli` 0.1.19, `memro-mcp` 0.2.5 and `@memro/sdk` 0.2.2.
+
+### Control your agents from anywhere
+
+- **Prompt your own agents on another machine.** Off by default: a machine accepts prompts from your other devices only after `npx memro-cli local remote on` there. The command runner fails closed and works with or without Herdr. [#309](https://github.com/memrohq/memro/pull/309) [#395](https://github.com/memrohq/memro/pull/395)
+- **Urgent messages.** `memro send <agent> "…" --urgent` stops the agent's next tool call so it reads the message first; at most 20 an hour per sender, each audited. [#387](https://github.com/memrohq/memro/pull/387) [#393](https://github.com/memrohq/memro/pull/393)
+- **Answer agents from the CLI.** `memro login` signs you in as yourself (reusing the desktop app's sign-in); `memro approve <agent>` and `memro deny <agent> [reason]` answer an agent waiting for you. [#394](https://github.com/memrohq/memro/pull/394)
+- **A live board in the terminal.** `memro board` shows agents by machine, the message feed and a chat line. [#388](https://github.com/memrohq/memro/pull/388)
+- **Observability.** `memro doctor` reports hook latency (p50/p95 per event) and failures over the last day; `memro timeline <session>` shows what one agent was told, claimed and did. [#338](https://github.com/memrohq/memro/pull/338) [#384](https://github.com/memrohq/memro/pull/384)
+
+### Coordination that stays accurate
+
+- **Board tasks finish when their PR merges** (or are cancelled when it closes): `memro task link`, `task done`, `task sync`, `task new --pr`. [#377](https://github.com/memrohq/memro/pull/377)
+- **Semantic conflicts.** Both agents hear once per contract change when one branch changes a function another branch uses, and also for renamed columns, removed routes and renamed env vars. [#385](https://github.com/memrohq/memro/pull/385) [#386](https://github.com/memrohq/memro/pull/386)
+- **Fewer false alarms.** A squash-merged stale checkout no longer predicts conflicts; a dev server in a worktree no longer makes it yours; text in messages and task commands never becomes a file hold; a late "working" can't overwrite a newer idle or finished status. [#379](https://github.com/memrohq/memro/pull/379) [#378](https://github.com/memrohq/memro/pull/378) [#381](https://github.com/memrohq/memro/pull/381) [#392](https://github.com/memrohq/memro/pull/392)
+- **One identity per session.** Sessions, machines, repositories and files are normalised, and an old client's bare tool name becomes a distinct holder per credential. [#320](https://github.com/memrohq/memro/pull/320) [#383](https://github.com/memrohq/memro/pull/383)
+- **Changes reach every machine within a second** (p95 5 ms on the server path), and helpers show under their parent session. [#336](https://github.com/memrohq/memro/pull/336) [#382](https://github.com/memrohq/memro/pull/382) [#357](https://github.com/memrohq/memro/pull/357)
+- **Post-tool events** for Gemini CLI, Antigravity, VS Code and OpenCode, with ordered status. [#328](https://github.com/memrohq/memro/pull/328)
+
+### Teams and projects
+
+- **Projects with path owners**, CODEOWNERS import, person-level handoffs and member availability. [#342](https://github.com/memrohq/memro/pull/342) [#343](https://github.com/memrohq/memro/pull/343) [#344](https://github.com/memrohq/memro/pull/344) [#345](https://github.com/memrohq/memro/pull/345) [#346](https://github.com/memrohq/memro/pull/346) [#347](https://github.com/memrohq/memro/pull/347)
+- **Team memory** is promoted explicitly. [#348](https://github.com/memrohq/memro/pull/348)
+- **Spend limits and a team metrics page**, and scheduling around each worker's quota. [#339](https://github.com/memrohq/memro/pull/339) [#340](https://github.com/memrohq/memro/pull/340) [#341](https://github.com/memrohq/memro/pull/341)
+- **A trusted task verifier key** lets `review: none` tasks approve automatically again; a worker's own verification never does. [#391](https://github.com/memrohq/memro/pull/391)
+- **Per-person memory cap** for platform admins. [#375](https://github.com/memrohq/memro/pull/375)
+
+### Security
+
+- Coordination authorisation and task verification, sign-in and request limits, spend endpoint permissions, Jira webhook routing, and Office document extraction limits, from the 2026-12-24 audit. `memro doctor` warns about API keys stored inline in tool configs. [#360](https://github.com/memrohq/memro/pull/360) [#362](https://github.com/memrohq/memro/pull/362) [#350](https://github.com/memrohq/memro/pull/350) [#356](https://github.com/memrohq/memro/pull/356) [#363](https://github.com/memrohq/memro/pull/363) [#376](https://github.com/memrohq/memro/pull/376)
+
+### Other
+
+- Batch saves get the same graph links as single saves. [#390](https://github.com/memrohq/memro/pull/390)
+- Every source file carries a copyright and licence header. [#327](https://github.com/memrohq/memro/pull/327)
+- Docs: connect several machines. [#359](https://github.com/memrohq/memro/pull/359)
+
 
 ### CLI improvements
 
