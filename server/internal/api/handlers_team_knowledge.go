@@ -82,6 +82,11 @@ func (s *Server) shareMemoryToTeam(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusForbidden, "Profile memories cannot be shared with a team")
 		return
 	}
+	// Skills are instructions teammates' agents will follow, so an agent's key
+	// may not share one, only its person signed in (#371).
+	if old.IsSkill() && !s.humanSession(w, a) {
+		return
+	}
 	role, scope, err := s.store.TeamAccess(r.Context(), teamID, *a.UserID)
 	if err != nil {
 		taskInternalError(w, "Failed to check team membership", err)

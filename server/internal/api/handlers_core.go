@@ -924,6 +924,9 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		// The new version replaces the old in place: same project (ADR 0044), team and topics.
 		ProjectID: old.ProjectID, TeamID: old.TeamID, Topics: old.Topics,
 	}
+	if old.IsSkill() {
+		m.TeamID = nil // an edited skill is personal until a person shares it again
+	}
 	if err := req.memoryDates.apply(m, old); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return

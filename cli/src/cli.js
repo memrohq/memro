@@ -24,8 +24,9 @@ import { sshCommand } from "./ssh.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
-import { answer, login, personToken } from "./person.js";
+import { answer, askLine, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
+import { skillsCommand } from "./skills.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -102,6 +103,11 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli skills       List your agent skills; \`skills sync\` installs them in
+                             Claude Code, Codex and Hermes (--team: your team's too)
+  npx memro-cli skills add <name|folder>
+                             Save a skill's SKILL.md so your other tools get it
+  npx memro-cli skills share <name> --reason "<why>" | remove <name>
   npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
                              Finish a board task by hand (or cancel it); task link
                              <id> <pr-url> finishes it automatically when the PR
@@ -184,6 +190,8 @@ export function parseArgs(argv) {
       opts.hooks = false;
     } else if (a === "--env-key") {
       opts.envKey = true;
+    } else if (a.startsWith("--") && opts.command === "skills" && ["--team", "--project", "--reason"].includes(a)) {
+      opts.args.push(a);
     } else if (a === "--project") {
       projectFlag = true;
     } else if (a === "--scope") {
@@ -226,7 +234,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "skills"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1605,6 +1613,11 @@ export async function main(argv) {
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);
+    case "skills": {
+      const { api, key } = account(opts);
+      return skillsCommand(opts.args, { request: (route, options) => request(api, route, options), key, person: personToken(api),
+        project: projectOf(process.cwd()), ask: interactive() ? askLine : null });
+    }
     case "land": return land(opts);
     case "local": return local(opts);
     case "ssh": return sshCommand(opts, { api: opts.api, token: await workspaceSSHSession(opts) });
