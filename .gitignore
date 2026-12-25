@@ -63,3 +63,7 @@ bench/cf/cache/
 bench/cf/.bin/
 bench/locomo/runs/*/*
 !bench/locomo/runs/*/REPORT.md
+
+# Built memrod binary (go build in memrod/)
+/memrod/memrod
+/memrod/memrod.exe
