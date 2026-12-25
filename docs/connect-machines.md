@@ -31,6 +31,14 @@ npx memro-cli local on
 
 Claims between agents on that machine then take milliseconds, and only a summary syncs to Memro. Agents on other machines still see which files are held. Run `npx memro-cli local share off` if you don't want what each agent is working on to sync, only the file names.
 
+Claude Code and Codex agents show a notice when a task on the board is assigned to them, or to any agent of their tool on this machine. To let them start it when they finish their turn, run:
+
+```sh
+npx memro-cli local tasks on
+```
+
+It is off until you turn it on. An agent starts at most one task after each of your prompts, only a task from your own account, and none if it has just asked you a question. The agent keeps its usual permissions.
+
 To let yourself prompt this machine's agents, and answer Claude Code's permission prompts, from your other devices, run:
 
 ```sh

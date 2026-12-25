@@ -1,0 +1,135 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import { beforeEach, test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import "../test-support/workspace-env.js";
+
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-task-pickup-"));
+process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
+delete process.env.MEMRO_HOOKS_DIR;
+const { forgetLocalCoordinator, handle } = await import("../src/hook.js");
+const cwd = path.join(HOME, "memro");
+const cfg = { api: "https://api.test", apiKey: "k" };
+const A = "claude-code:aaaaaaaa", B = "claude-code:bbbbbbbb";
+const settings = (extra) => fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false, ...extra }));
+let tasks, leases, puts, listed;
+
+beforeEach(() => {
+  for (const dir of [".memro", "memro"]) {
+    fs.rmSync(path.join(HOME, dir), { recursive: true, force: true });
+    fs.mkdirSync(path.join(HOME, dir), { recursive: true });
+  }
+  settings({ start_tasks: true });
+  forgetLocalCoordinator();
+  [tasks, leases, puts, listed] = [[], new Map(), [], 0];
+  globalThis.fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    const id = pathname.match(/tasks\/(tsk_\w+)$/)?.[1];
+    if (pathname === "/auth/whoami") return Response.json({ user_id: "me" });
+    if (pathname === "/coordination/tasks") { listed++; return Response.json({ tasks: structuredClone(tasks) }); }
+    if (id && init.method === "PUT") {
+      const task = tasks.find((item) => item.id === id);
+      if (task.state !== "ready") return new Response("", { status: 409 });
+      puts.push([id, body.assignee]);
+      return Response.json(Object.assign(task, body));
+    }
+    if (id) return Response.json(tasks.find((item) => item.id === id));
+    if (pathname === "/coordination/claim" && body.resource.startsWith("tasks/")) {
+      const granted = !leases.has(body.resource) || leases.get(body.resource) === body.session_id;
+      if (granted) leases.set(body.resource, body.session_id);
+      return Response.json({ granted });
+    }
+    return Response.json({ granted: true, claims: [], intents: [] });
+  };
+});
+test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 }));
+
+const task = (extra = {}) => ({ id: "tsk_1", state: "ready", title: "Fix login", repo: "memro", brief: "Make it work", paths: ["cli/src"], assignee: A, machine: null,
+  created_by: { kind: "agent", user_id: "me" }, ...extra });
+const event = (name, session = A, extra = {}, tool = "claude-code") => handle({ hook_event_name: name, session_id: session.split(":")[1] + "-1111-2222-3333-444444444444", cwd,
+  last_assistant_message: "Done.", ...extra }, cfg, tool);
+const any = (extra) => task({ assignee: "any:claude", machine: os.hostname(), ...extra });
+
+test("an agent that finishes its turn starts its task once", async () => {
+  tasks = [task()];
+  const out = await event("Stop");
+  assert.equal(out.decision, "block");
+  for (const part of ["tsk_1", "Fix login", "Make it work", "cli/src"]) assert.ok(out.reason.includes(part), part);
+  assert.equal(await event("Stop", A, { stop_hook_active: true }), null, "one task per prompt");
+  assert.notEqual((await event("Stop"))?.decision, "block", "never the same task twice");
+});
+
+test("without the opt-in it only shows a notice, once", async () => {
+  for (const start_tasks of [undefined, false, "yes"]) {
+    settings({ start_tasks });
+    tasks = [task({ id: "tsk_" + String(start_tasks) })];
+    const out = await event("Stop");
+    assert.equal(out.decision, undefined);
+    assert.match(out.systemMessage, /next task waiting.*Fix login/);
+    assert.equal(await event("Stop"), null);
+  }
+});
+
+test("a teammate's task never starts by itself", async () => {
+  for (const created_by of [{ kind: "human", user_id: "teammate" }, { kind: "agent" }, undefined]) {
+    tasks = [task({ created_by })];
+    assert.notEqual((await event("Stop"))?.decision, "block");
+  }
+});
+
+test("an agent that just asked the person something waits", async () => {
+  tasks = [task()];
+  for (const last_assistant_message of ["Should I merge it?", "Want me to **deploy?**", "\u3088\u308d\u3057\u3044\u3067\u3059\u304b\uff1f"]) {
+    assert.notEqual((await event("Stop", A, { last_assistant_message }))?.decision, "block", last_assistant_message);
+  }
+  assert.equal((await event("Stop")).decision, "block", "it starts after the answer");
+});
+
+test("tasks for another window, machine, tool or repo are left alone", async () => {
+  tasks = [task({ assignee: B }), task({ machine: "elsewhere" }), any({ machine: "elsewhere" }), any({ machine: null }), any({ assignee: "any:codex" }),
+    any({ repo: "memro-cloud" }), task({ state: "claimed" }), task({ assignee: "" }), task({ id: "../x" })];
+  assert.equal(await event("Stop"), null);
+});
+
+test("two idle agents racing for one open task: exactly one starts it", async () => {
+  for (let i = 0; i < 5; i++) {
+    tasks = [any({ id: "tsk_race" + i })];
+    puts = [];
+    const started = (await Promise.all([event("Stop", A), event("Stop", B)])).filter((out) => out?.decision === "block");
+    assert.equal(started.length, 1);
+    assert.equal(puts.length, 1);
+    assert.ok([A, B].includes(tasks[0].assignee), "the board shows who has it");
+  }
+});
+
+test("a task a worker took first is not started", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT") tasks[0].state = "claimed";
+    return real(url, init);
+  };
+  assert.notEqual((await event("Stop"))?.decision, "block");
+});
+
+test("a busy agent hears about a waiting task at a tool call, checked once a minute", async () => {
+  tasks = [task()];
+  const tool = { tool_name: "Read", tool_input: { file_path: "a" }, tool_response: {} };
+  assert.match((await event("PostToolUse", A, tool)).hookSpecificOutput.additionalContext, /next task waiting.*Fix login/);
+  const before = listed;
+  assert.ok(!JSON.stringify(await event("PostToolUse", A, tool) ?? "").includes("next task"));
+  assert.equal(listed, before);
+});
+
+test("Codex picks up its tasks too, and other tools are left alone", async () => {
+  tasks = [any({ assignee: "any:codex" })];
+  assert.equal((await event("Stop", "codex:cccccccc", {}, "codex")).decision, "block");
+  const before = listed;
+  await event("Stop", "cursor:dddddddd", {}, "cursor");
+  assert.equal(listed, before);
+});
