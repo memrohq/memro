@@ -283,6 +283,7 @@ type AdminUserDetail struct {
 	AdminUser
 	Suspended       *time.Time        `json:"suspended_at"`
 	SuspendedReason *string           `json:"suspended_reason"`
+	MemoryCap       *int              `json:"memory_cap"` // per agent; null is the server default, 0 unlimited
 	AgentList       []AdminAgent      `json:"agent_list"`
 	Keys            []AdminKey        `json:"keys"`
 	SignIns         []time.Time       `json:"sign_ins"`
@@ -292,11 +293,11 @@ type AdminUserDetail struct {
 
 func (s *Store) AdminUserDetail(ctx context.Context, id uuid.UUID) (*AdminUserDetail, error) {
 	var d AdminUserDetail
-	err := s.Pool.QueryRow(ctx, `SELECT u.id, u.email, u.created_at, u.suspended_at, u.suspended_reason,
+	err := s.Pool.QueryRow(ctx, `SELECT u.id, u.email, u.created_at, u.suspended_at, u.suspended_reason, u.memory_cap,
 			(SELECT MAX(created_at) FROM sessions se WHERE se.user_id = u.id),
 			EXISTS (SELECT 1 FROM platform_admins p WHERE p.user_id = u.id)
 		FROM users u WHERE u.id = $1`, id).
-		Scan(&d.ID, &d.Email, &d.CreatedAt, &d.Suspended, &d.SuspendedReason, &d.LastSignIn, &d.Staff)
+		Scan(&d.ID, &d.Email, &d.CreatedAt, &d.Suspended, &d.SuspendedReason, &d.MemoryCap, &d.LastSignIn, &d.Staff)
 	if p, err := nilIfNoRows(&d, err); p == nil || err != nil {
 		return nil, err
 	}

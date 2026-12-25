@@ -591,6 +591,35 @@ function Actions({ apiBase, auth, notify, base, suspended, confirmText, kind, si
   );
 }
 
+/** The person's memories-per-agent cap: blank is the server default, 0 no limit. */
+function MemoryCap({ apiBase, auth, notify, id, cap, onChanged }) {
+  const saved = cap == null ? "" : String(cap);
+  const [value, setValue] = useState(saved);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setValue(saved), [saved]);
+  const save = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const limit = value === "" ? null : Number(value);
+      await api(apiBase, `/admin/users/${id}/memory-cap`, { method: "POST", auth, json: { memory_cap: limit } });
+      notify(limit === null ? "Back to the server default" : limit === 0 ? "No memory limit" : `Limit set to ${num(limit)} memories per agent`);
+      onChanged();
+    } catch (err) { notify("Couldn't change the limit", err.message, true); }
+    finally { setBusy(false); }
+  };
+  return (
+    <form onSubmit={save}>
+      <Field label="Memories per agent" hint="Blank uses the server default; 0 is no limit. Applies to each of their own agents.">
+        <div className="flex items-center gap-2">
+          <input type="number" min="0" max="2147483647" step="1" className="input" value={value} onChange={(e) => setValue(e.target.value)} placeholder="Server default" />
+          <button className="btn-secondary h-9" disabled={busy || value === saved}>{busy ? "Saving…" : "Save"}</button>
+        </div>
+      </Field>
+    </form>
+  );
+}
+
 function UserDrawer({ apiBase, auth, notify, id, me, onClose, onChanged }) {
   const [d, setD] = useState(null);
   const load = useCallback(() => {
@@ -613,6 +642,7 @@ function UserDrawer({ apiBase, auth, notify, id, me, onClose, onChanged }) {
               confirmText={d.email} signOut onChanged={() => { load(); onChanged(); }} onDeleted={() => { onChanged(); onClose(); }} />
           )}
           {d.staff && id !== me && <p className="text-[12px] text-subtle">Remove their staff rights to suspend or delete them.</p>}
+          <MemoryCap apiBase={apiBase} auth={auth} notify={notify} id={id} cap={d.memory_cap} onChanged={load} />
           <PlanSection apiBase={apiBase} auth={auth} notify={notify} subject={`user:${id}`} />
           <Section title="Organisations">{d.orgs.length ? <Rows items={d.orgs} render={(o) => <p>{o.name} <span className="text-subtle">· {o.role}</span></p>} /> : null}</Section>
           <Section title="Agents">{d.agent_list.length ? <Rows items={d.agent_list} render={(a) => (

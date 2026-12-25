@@ -16,7 +16,7 @@ import { canonicalJson, executeRemoteCommand, pendingApproval, waitForApproval }
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-approval-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 delete process.env.MEMRO_HOOKS_DIR;
-test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 }));
+test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
 
 const key = "memro_sk_test";
 const sign = ({ signature: _, ...command }) => ({ ...command, signature: createHmac("sha256", key).update(canonicalJson(command)).digest("hex") });
