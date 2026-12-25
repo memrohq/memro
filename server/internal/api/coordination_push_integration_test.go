@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 func openMachineStream(t *testing.T, e *env, key, machine, cursor string, repoIDs ...string) (*http.Response, *bufio.Reader, int64) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	streamURL := e.srv.URL + "/coordination/machines/stream?machine_id=" + machine
 	if len(repoIDs) > 0 && repoIDs[0] != "" {
@@ -138,5 +139,41 @@ func TestProjectMachineCoordinationStreamUsesProjectScope(t *testing.T) {
 	e.must(http.StatusOK, status, body, "claim in project scope")
 	if got := nextMachineStreamID(t, reader); got <= cursor {
 		t.Fatalf("project push cursor %d did not advance from %d", got, cursor)
+	}
+}
+
+// #276: a change made on one machine reaches another machine's stream within
+// 1 second at p95. This measures the server path (write, durable cursor,
+// notify, SSE delivery) against Postgres; network distance comes on top.
+func TestMachineCoordinationStreamDeliversWithinASecondAtP95(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("machine-latency"))
+	key := e.createKey(session)
+	for _, machine := range []string{"machine-a", "machine-b"} {
+		code, body := e.do(nil, "", http.MethodPost, "/coordination/sync", j(map[string]any{"machine_id": machine, "leases": []any{}}), bearer(key))
+		e.must(http.StatusOK, code, body, "register "+machine)
+	}
+	resp, reader, cursor := openMachineStream(t, e, key, "machine-a", "")
+	defer resp.Body.Close()
+	const samples = 100
+	latencies := make([]time.Duration, 0, samples)
+	for i := 0; i < samples; i++ {
+		start := time.Now()
+		code, body := e.do(nil, "", http.MethodPost, "/coordination/claim", j(map[string]any{
+			"resource": fmt.Sprintf("shop/latency-%03d.js", i), "intent": "status change on machine B", "session_id": "session-b",
+		}), bearer(key))
+		e.must(http.StatusOK, code, body, "claim from machine B")
+		next := nextMachineStreamID(t, reader)
+		latencies = append(latencies, time.Since(start))
+		if next <= cursor {
+			t.Fatalf("cursor %d did not advance from %d", next, cursor)
+		}
+		cursor = next
+	}
+	sort.Slice(latencies, func(a, b int) bool { return latencies[a] < latencies[b] })
+	p50, p95 := latencies[samples/2], latencies[samples*95/100]
+	t.Logf("machine push latency over %d changes: p50 %v, p95 %v, max %v", samples, p50, p95, latencies[samples-1])
+	if p95 >= time.Second {
+		t.Fatalf("p95 push latency %v, want under 1s", p95)
 	}
 }
