@@ -50,6 +50,16 @@ type boardMessage struct {
 type boardData struct {
 	Agents   []boardAgent
 	Messages []boardMessage
+	Inbox    []boardInboxItem // what's waiting on you (#293); empty on servers without it
+}
+
+type boardInboxItem struct {
+	Kind        string `json:"kind"`
+	Session     string `json:"session"`
+	Machine     string `json:"machine"`
+	Detail      string `json:"detail"`
+	OtherPerson string `json:"other_person"`
+	Resource    string `json:"resource"`
 }
 
 // parseBoard reads /coordination/active: agent status leases become rows, file
@@ -370,8 +380,43 @@ func (b boardModel) load() tea.Cmd {
 			return boardLoaded{err: err}
 		}
 		d, err := parseBoard(raw)
+		if err == nil {
+			var inbox struct {
+				Items []boardInboxItem `json:"items"`
+			}
+			// An older server has no inbox: the board still works without it.
+			if b.m.call(ctx, "/coordination/inbox", nil, "", &inbox) == nil {
+				d.Inbox = inbox.Items
+			}
+		}
 		return boardLoaded{data: d, err: err}
 	}
+}
+
+// renderInbox lists what's waiting on you, approvals first (the server's order).
+func renderInbox(items []boardInboxItem, width int) string {
+	if len(items) == 0 {
+		return styleDim.Render("Nothing is waiting for you.")
+	}
+	label := map[string]string{"approval": "wants approval", "question": "is waiting for you", "person_conflict": "overlaps with",
+		"conflict": "may conflict", "tests_failed": "has failing tests"}
+	var b strings.Builder
+	for _, it := range items {
+		what := cmp(label[it.Kind], it.Kind)
+		if it.Kind == "person_conflict" && it.OtherPerson != "" {
+			what += " " + it.OtherPerson + "'s agent"
+		}
+		head := stateStyle("waiting").Render(boardClip(it.Session, 32)) + " " + what
+		if it.Machine != "" {
+			head += styleDim.Render(" · " + it.Machine)
+		}
+		b.WriteString(boardClip(head, width+20) + "\n")
+		if detail := cmp(it.Detail, it.Resource); detail != "" {
+			b.WriteString("    " + boardClip(detail, width-4) + "\n")
+		}
+	}
+	b.WriteString(styleDim.Render("\nApprove or deny on the Agents tab: pick the agent, then a or d."))
+	return b.String()
 }
 
 func (b boardModel) Init() tea.Cmd { return tea.Batch(b.load(), b.watch()) }
@@ -524,7 +569,7 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return b, tea.Quit
 		case "tab":
-			b.tab = (b.tab + 1) % 5
+			b.tab = (b.tab + 1) % 6
 		case "1":
 			b.tab = 0
 		case "2":
@@ -535,6 +580,8 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b.tab = 3
 		case "5":
 			b.tab = 4
+		case "6", "i":
+			b.tab = 5
 		case "esc":
 			b.lines = nil
 		case "o":
@@ -631,7 +678,11 @@ func (b boardModel) View() string {
 	if width <= 0 {
 		width = 100
 	}
-	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts"}
+	inbox := "6 Inbox"
+	if n := len(b.data.Inbox); n > 0 {
+		inbox = fmt.Sprintf("6 Inbox (%d)", n)
+	}
+	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts", inbox}
 	var head []string
 	for i, t := range tabs {
 		if i == b.tab {
@@ -664,10 +715,12 @@ func (b boardModel) View() string {
 		body = renderFiles(b.data.Agents, width)
 	case 4:
 		body = renderConflicts(b.data.Agents, width)
+	case 5:
+		body = renderInbox(b.data.Inbox, width)
 	case 2:
 		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
 	}
-	help := styleDim.Render("Tab or 1-5 switch · ↑↓ pick · a approve · d deny · m message · u urgent · o open PR · t timeline · q quit")
+	help := styleDim.Render("Tab or 1-6 switch · i inbox · ↑↓ pick · a approve · d deny · m message · u urgent · o open PR · t timeline · q quit")
 	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
 }
 

@@ -201,3 +201,44 @@ func TestBoardFollowsTheStreamAndFallsBackToPolling(t *testing.T) {
 		t.Fatalf("header should say polling: %q", v)
 	}
 }
+
+func TestBoardInboxTab(t *testing.T) {
+	hasInbox := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/coordination/active":
+			w.Write([]byte(`{"claims":[],"intents":[]}`))
+		case "/coordination/inbox":
+			if !hasInbox {
+				http.NotFound(w, r)
+				return
+			}
+			w.Write([]byte(`{"items":[{"kind":"approval","session":"claude-code:win","machine":"WIN-PC","detail":"Bash: npm test"},
+				{"kind":"person_conflict","session":"codex:mac","other_person":"bob@example.com","detail":"Both change server/auth.go"},
+				{"kind":"tests_failed","session":"gemini:linux","detail":"go test ./..."}]}`))
+		}
+	}))
+	defer srv.Close()
+	b := boardModel{m: &memro{api: srv.URL, key: "k", client: srv.Client()}}
+	msg := b.load()().(boardLoaded)
+	if msg.err != nil || len(msg.data.Inbox) != 3 {
+		t.Fatalf("load = %+v", msg)
+	}
+	out := renderInbox(msg.data.Inbox, 120)
+	for _, want := range []string{"claude-code:win wants approval", "Bash: npm test", "overlaps with bob@example.com's agent", "has failing tests"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inbox missing %q:\n%s", want, out)
+		}
+	}
+	b.data, b.tab = msg.data, 5
+	if v := b.View(); !strings.Contains(v, "6 Inbox (3)") {
+		t.Fatalf("tab label: %q", v)
+	}
+	hasInbox = false
+	if msg := b.load()().(boardLoaded); msg.err != nil || len(msg.data.Inbox) != 0 {
+		t.Fatalf("an older server without an inbox must still load: %+v", msg)
+	}
+	if !strings.Contains(renderInbox(nil, 80), "Nothing is waiting") {
+		t.Fatal("empty inbox text")
+	}
+}
