@@ -155,7 +155,9 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if a.UserID != nil && *a.UserID == id {
+	// The guard stops staff locking themselves out. A memory cap can't do that,
+	// and an admin's own agents reach the cap too (#270).
+	if a.UserID != nil && *a.UserID == id && r.PathValue("action") != "memory-cap" {
 		httpError(w, http.StatusConflict, "You can't do this to your own account")
 		return
 	}
