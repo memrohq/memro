@@ -53,18 +53,6 @@ type Lease struct {
 	Status         json.RawMessage `json:"status,omitempty"`
 }
 
-// UpdateLeaseStatus stores the v1 agent status without changing the legacy intent label.
-func (s *Store) UpdateLeaseStatus(ctx context.Context, scopeKey, agentID, sessionID, resource string, status json.RawMessage) error {
-	if len(status) == 0 || !json.Valid(status) {
-		return nil
-	}
-	sessionID = sessionOrDefault(sessionID)
-	resource = NormalizeResource(resource)
-	_, err := s.Pool.Exec(ctx, `UPDATE coordination_leases SET status=$5::jsonb, heartbeat_at=NOW()
-		WHERE scope_key=$1 AND holder_agent_id=$2 AND holder_session=$3 AND resource=$4 AND released_at IS NULL AND expires_at>NOW()`, scopeKey, agentID, sessionID, resource, string(status))
-	return err
-}
-
 type Intent struct {
 	ID        uuid.UUID `json:"id"`
 	ScopeKey  string    `json:"scope_key"`
@@ -95,6 +83,8 @@ type ClaimResult struct {
 	HolderMode     string `json:"holder_mode,omitempty"`
 	HandoffSummary string `json:"handoff_summary,omitempty"`
 	HandoffFrom    string `json:"handoff_from,omitempty"`
+	// Ignored means a newer status was already recorded, so nothing changed.
+	Ignored bool `json:"ignored,omitempty"`
 	// Elsewhere is who holds it on other machines (advisory, ADR 0038).
 	Elsewhere []Presence `json:"elsewhere,omitempty"`
 }
@@ -312,14 +302,21 @@ func clampTTL(ttl time.Duration) time.Duration {
 
 // ClaimLease attempts to atomically acquire or extend a lease.
 func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, repoIDs ...string) (*ClaimResult, error) {
-	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, nil, repoIDs...)
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, nil, ttl, nil, repoIDs...)
 }
 
 func (s *Store) ClaimLeaseForUser(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
-	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, userID, repoIDs...)
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, nil, ttl, userID, repoIDs...)
 }
 
-func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
+// ClaimAgentStatus claims an agent's card and stores its v1 status in the same
+// transaction. A status older than the recorded one changes nothing: hooks are
+// separate processes, so a tool's "working" can arrive after the turn ended.
+func (s *Store) ClaimAgentStatus(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, status json.RawMessage, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, status, ttl, userID, repoIDs...)
+}
+
+func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, status json.RawMessage, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
 	repoID := ""
 	if len(repoIDs) > 0 {
 		repoID = NormalizeRepoID(repoIDs[0])
@@ -331,6 +328,11 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	ttl = clampTTL(ttl)
 	sessionID = sessionOrDefault(sessionID)
 	folders := containingFolders(resource)
+	var newStatus *string // nil keeps the recorded status
+	if len(status) > 0 {
+		text := string(status)
+		newStatus = &text
+	}
 
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -351,7 +353,7 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	b.Queue(`UPDATE coordination_leases
 		SET released_at = NOW(), release_status = 'expired'
 		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at <= NOW()`, scopeKey, resource)
-	b.Queue(`SELECT id, holder_agent_id, holder_session, intent, expires_at
+	b.Queue(`SELECT id, holder_agent_id, holder_session, intent, expires_at, status
 		FROM coordination_leases
 		WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL
 		FOR UPDATE`, scopeKey, resource)
@@ -386,6 +388,7 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		holderSession string
 		intent        string
 		expiresAt     time.Time
+		status        json.RawMessage
 	}
 	var ov struct {
 		holder, session, intent, resource string
@@ -409,7 +412,7 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			return err
 		},
 		func() error {
-			errExisting = br.QueryRow().Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt)
+			errExisting = br.QueryRow().Scan(&existing.id, &existing.holderAgentID, &existing.holderSession, &existing.intent, &existing.expiresAt, &existing.status)
 			return nil
 		},
 		func() error {
@@ -440,12 +443,20 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			// Re-claiming your own active lease extends it (idempotent). Another
 			// session of the same agent (say Cursor and Claude Code on one
 			// account) is a different holder and is denied below.
+			if staleStatus(existing.status, status, time.Now()) {
+				if err := tx.Commit(ctx); err != nil {
+					return nil, err
+				}
+				metrics.CoordinationClaims.WithLabelValues("granted").Inc()
+				return &ClaimResult{Granted: true, Ignored: true, LeaseID: &existing.id, ExpiresAt: &existing.expiresAt}, nil
+			}
 			var newExpires time.Time
 			if err := tx.QueryRow(ctx, `UPDATE coordination_leases
 				SET expires_at = NOW() + $2, heartbeat_at = NOW(),
 					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END,
-					repo_id = CASE WHEN $4 != '' THEN $4 ELSE repo_id END
-				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent, repoID).Scan(&newExpires); err != nil {
+					repo_id = CASE WHEN $4 != '' THEN $4 ELSE repo_id END,
+					status = COALESCE($5::jsonb, status)
+				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent, repoID, newStatus).Scan(&newExpires); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(ctx); err != nil {
@@ -497,6 +508,26 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 		return nil, errShared
 	}
 
+	// A released or expired card still knows when its session last changed. A
+	// late tool must not bring a finished session back to life.
+	if newStatus != nil {
+		var last json.RawMessage
+		err := tx.QueryRow(ctx, `SELECT status FROM coordination_leases
+			WHERE scope_key = $1 AND resource = $2 AND holder_agent_id = $3 AND holder_session = $4
+				AND released_at > NOW() - INTERVAL '7 days'
+			ORDER BY released_at DESC LIMIT 1`, scopeKey, resource, agentID, sessionID).Scan(&last)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if staleStatus(last, status, time.Now()) {
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			metrics.CoordinationClaims.WithLabelValues("granted").Inc()
+			return &ClaimResult{Granted: true, Ignored: true}, nil
+		}
+	}
+
 	// No active lease: pass on the last handoff note for this resource.
 	var handoffSummary, handoffFrom string
 	if errHandoff == nil {
@@ -515,11 +546,11 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	leaseID := uuid.New()
 	var expiresAt time.Time
 	err = tx.QueryRow(ctx, `INSERT INTO coordination_leases 
-		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, repo_id)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7, $8)
+		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, repo_id, status)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7, $8, COALESCE($9::jsonb, '{}'::jsonb))
 		ON CONFLICT (scope_key, resource) WHERE released_at IS NULL DO NOTHING
 		RETURNING expires_at`,
-		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl, repoID).Scan(&expiresAt)
+		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl, repoID, newStatus).Scan(&expiresAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "23505") {

@@ -119,3 +119,17 @@ Doctor creates a unique 30-second `agents/doctor:<uuid>` lease through the
 configured write path, verifies the same session, host and lifecycle fields
 from the account API, and releases it even on a failed read. Both CLI views
 exclude probes. The check carries no task text, user files or command output.
+
+### Event order
+
+Hooks run as separate processes, so a tool's `working` can arrive after the
+turn ended. `status.event_at_ms` is when the event happened. The hook, the
+local coordinator and `POST /coordination/claim` ignore a status older than
+the recorded one for the same session and machine, including after its lease was
+released or expired. At the same instant, a turn that ended beats `working`.
+The server answers such a claim with `granted: true, ignored: true` and
+changes nothing. Statuses without a stamp keep arrival order. So does one
+recorded more than five minutes ahead of the server, because that clock was wrong.
+
+Machine syncs replace the machine's whole snapshot, which its coordinator has
+already ordered. They are not compared again on the server.
