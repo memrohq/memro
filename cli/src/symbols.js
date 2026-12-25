@@ -10,6 +10,7 @@ import { execFile } from "./child.js";
 import { debugFailure } from "./conflicts.js";
 import { memroHome } from "./home.js";
 import { references, usedInTree } from "./symbol-uses.js";
+import { contractChanges, contractUses } from "./contracts.js";
 
 const MAX_FILE = 256 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -483,6 +484,8 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     const rows = mode === "used"
       ? await usedInTree({ files, tree, read, parsers, deadline })
       : await definitions(run, files, parsers, deadline);
+    // Schema, route and env contracts come from the same diff (#291).
+    rows.push(...(mode === "used" ? contractUses(files) : contractChanges(files)));
     check(deadline);
     if (parsers === symbolParsers) {
       const tmp = cache + "." + randomUUID();
