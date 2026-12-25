@@ -18,6 +18,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/memrohq/memro/server/internal/metrics"
 )
 
 var (
@@ -1514,7 +1516,8 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 	}
 	// A recovery can be the first request after a process restart. Check
 	// the persisted lease here rather than depending on a prior GET.
-	if err = s.expireTaskLeaseTx(ctx, tx, scope, id); err != nil {
+	lost, err := s.expireTaskLeaseTx(ctx, tx, scope, id)
+	if err != nil {
 		return nil, err
 	}
 	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
@@ -1526,6 +1529,12 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 	}
 	if current != attemptID {
 		return nil, ErrTaskStaleAttempt
+	}
+	// Recovery time runs from the heartbeat gap that lost this attempt, if any.
+	var lostAt *time.Time
+	if err = tx.QueryRow(ctx, `SELECT max(occurred_at) FROM coordination_task_events
+		WHERE task_id=$1 AND attempt_id=$2 AND event_type='heartbeat_gap'`, id, current).Scan(&lostAt); err != nil {
+		return nil, err
 	}
 	old := t.State
 	switch action {
@@ -1610,6 +1619,12 @@ func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, n
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	if lost {
+		metrics.CoordinationTasksLost.Inc()
+	}
+	if lostAt != nil {
+		metrics.CoordinationTaskRecovery.Observe(time.Since(*lostAt).Seconds())
+	}
 	return updated, nil
 }
 
@@ -1622,15 +1637,23 @@ func (s *Store) expireTaskLease(ctx context.Context, scope, id string) error {
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
 		return err
 	}
-	if err = s.expireTaskLeaseTx(ctx, tx, scope, id); err != nil {
+	lost, err := s.expireTaskLeaseTx(ctx, tx, scope, id)
+	if err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if lost {
+		metrics.CoordinationTasksLost.Inc()
+	}
+	return nil
 }
 
 // The caller holds the task advisory lock. Use the database clock after
 // acquiring it, since the transaction may have waited behind a heartbeat.
-func (s *Store) expireTaskLeaseTx(ctx context.Context, tx pgx.Tx, scope, id string) error {
+// It reports whether it expired an attempt, for the caller to count once committed.
+func (s *Store) expireTaskLeaseTx(ctx context.Context, tx pgx.Tx, scope, id string) (bool, error) {
 	var state, attemptID string
 	var expires time.Time
 	err := tx.QueryRow(ctx, `SELECT t.state,a.id,a.lease_expires_at FROM coordination_tasks t
@@ -1638,22 +1661,22 @@ func (s *Store) expireTaskLeaseTx(ctx context.Context, tx pgx.Tx, scope, id stri
 		WHERE t.scope_key=$1 AND t.id=$2 AND a.status='current'
 		AND a.lease_expires_at<=statement_timestamp() FOR UPDATE OF t,a`, scope, id).Scan(&state, &attemptID, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	from, to := state, "needs_attention"
 	if !legalTaskTransition(from, to) {
-		return nil
+		return false, nil
 	}
 	if _, err = tx.Exec(ctx, `UPDATE coordination_task_attempts SET status='expired' WHERE id=$1`, attemptID); err != nil {
-		return err
+		return false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$2,updated_at=NOW() WHERE id=$1`, id, to); err != nil {
-		return err
+		return false, err
 	}
-	return s.appendTaskEvent(ctx, tx, id, scope, "heartbeat_gap", &attemptID, TaskActor{Kind: "system"}, &from, &to, "lease expired at "+expires.UTC().Format(time.RFC3339)+"; worker may still be running")
+	return true, s.appendTaskEvent(ctx, tx, id, scope, "heartbeat_gap", &attemptID, TaskActor{Kind: "system"}, &from, &to, "lease expired at "+expires.UTC().Format(time.RFC3339)+"; worker may still be running")
 }
 
 func (s *Store) blockDependentsTx(ctx context.Context, tx pgx.Tx, scope, id, reason string) error {
