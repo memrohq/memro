@@ -14,15 +14,20 @@ import (
 // It disappears everywhere once the agent's status changes, so answering on
 // any device clears it on all of them.
 type InboxItem struct {
-	ID       string          `json:"id"`
-	Kind     string          `json:"kind"` // approval, question, conflict, tests_failed
-	Session  string          `json:"session"`
-	Machine  string          `json:"machine,omitempty"`
-	Task     string          `json:"task,omitempty"`
-	Detail   string          `json:"detail,omitempty"`
-	Since    string          `json:"since,omitempty"`
-	Approval *InboxApproval  `json:"approval,omitempty"`
-	Remote   json.RawMessage `json:"remote,omitempty"` // run fields for /coordination/commands (#268)
+	ID             string          `json:"id"`
+	Kind           string          `json:"kind"` // approval, question, conflict, person_conflict, tests_failed
+	Session        string          `json:"session"`
+	OtherSession   string          `json:"other_session,omitempty"`
+	OtherPerson    string          `json:"other_person,omitempty"`
+	Resource       string          `json:"resource,omitempty"`
+	Machine        string          `json:"machine,omitempty"`
+	Task           string          `json:"task,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	SuggestedOrder string          `json:"suggested_order,omitempty"`
+	Suggestions    []string        `json:"suggestions,omitempty"`
+	Since          string          `json:"since,omitempty"`
+	Approval       *InboxApproval  `json:"approval,omitempty"`
+	Remote         json.RawMessage `json:"remote,omitempty"` // run fields for /coordination/commands (#268)
 }
 
 type InboxApproval struct {
@@ -34,7 +39,7 @@ type InboxApproval struct {
 
 // InboxItems lists what agents' status leases are waiting on, approvals first,
 // then the oldest first.
-func InboxItems(leases []Lease) []InboxItem {
+func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxItem {
 	items := []InboxItem{}
 	for _, l := range leases {
 		session, ok := strings.CutPrefix(l.Resource, "agents/")
@@ -110,7 +115,14 @@ func InboxItems(leases []Lease) []InboxItem {
 			add("tests_failed", t.Command)
 		}
 	}
-	rank := map[string]int{"approval": 0, "question": 1, "conflict": 2, "tests_failed": 3}
+	for _, notice := range personNotices {
+		items = append(items, InboxItem{
+			ID: notice.ID, Kind: "person_conflict", Session: notice.Session, OtherSession: notice.OtherSession,
+			OtherPerson: notice.OtherPerson, Resource: notice.Resource, Detail: notice.Message,
+			SuggestedOrder: notice.SuggestedOrder, Suggestions: notice.Suggestions, Since: notice.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	rank := map[string]int{"approval": 0, "question": 1, "person_conflict": 2, "conflict": 3, "tests_failed": 4}
 	sort.SliceStable(items, func(i, j int) bool {
 		if rank[items[i].Kind] != rank[items[j].Kind] {
 			return rank[items[i].Kind] < rank[items[j].Kind]

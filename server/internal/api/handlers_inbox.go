@@ -25,6 +25,14 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to load the inbox")
 		return
 	}
+	var personNotices []store.PersonConflictNotice
+	if agent.UserID != nil && agent.RunClaims == nil {
+		personNotices, err = s.store.CoordinationPersonConflictNotices(r.Context(), scopeKey, *agent.UserID, 100)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to load the inbox")
+			return
+		}
+	}
 	if agent.RunClaims != nil {
 		visible := leases[:0]
 		for _, l := range leases {
@@ -34,7 +42,7 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 		}
 		leases = visible
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": store.InboxItems(leases)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": store.InboxItems(leases, personNotices...)})
 }
 
 var clockTime = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)

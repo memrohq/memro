@@ -184,7 +184,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		lastSync[scope] = last
 		wasOffline[scope] = req.Reconnected || !found || time.Since(last) > store.PresenceFresh
 	}
-	if err := s.store.ReplacePresenceInScopes(r.Context(), teamScope, req.MachineID, rowsByScope, projectScopes); err != nil {
+	if err := s.store.ReplacePresenceInScopes(r.Context(), teamScope, req.MachineID, rowsByScope, projectScopes, agent.UserID); err != nil {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return

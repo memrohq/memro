@@ -680,7 +680,14 @@ waiting for you), `conflict` (a predicted overlap) and `tests_failed`. Approvals
 come first, then the oldest. An item disappears once the agent's status
 changes, so an answer from any device clears it everywhere.
 
-→ `{"items": [{"id", "kind", "session", "machine", "task", "detail", "since", "approval"?, "remote"?}]}`
+When a cross-person conflict is confirmed, both involved people also receive a
+`person_conflict` item with the other person's email, sessions, resource,
+suggested merge order and options to wait, coordinate, split or rebase. These
+notices are deduplicated across machines and remain for seven days. The same
+`person-conflict-notified` event is available in the coordination event feed
+for team chat integrations.
+
+→ `{"items": [{"id", "kind", "session", "machine", "task", "detail", "since", "approval"?, "remote"?, "other_person"?, "other_session"?, "resource"?, "suggested_order"?, "suggestions"?}]}`
 
 ### 🔒 `PUT /devices/quiet-hours`
 
