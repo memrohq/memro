@@ -40,7 +40,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var err error
-	if len(os.Args) == 2 && os.Args[1] == "status" {
+	if len(os.Args) == 2 && os.Args[1] == "board" {
+		var m *memro
+		if m, err = loadConfig(); err == nil {
+			err = runBoard(ctx, m, os.Stdout)
+		}
+	} else if len(os.Args) == 2 && os.Args[1] == "status" {
 		var l limits
 		if l, err = readLimits(); err == nil {
 			err = localScheduler(l).status(os.Stdout)
