@@ -35,6 +35,54 @@ const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
 
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
+// Remembered facts on a machine with no account (#364), kept in this one file.
+const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
+const MAX_MEMORIES = 5000;
+const words = (text) => new Set(String(text).toLowerCase().split(/[^a-z0-9_]+/).filter((w) => w.length > 1));
+
+/** A small keyword memory that answers like the cloud's POST /memory and
+ * GET /search, so the hooks and the CLI use it unchanged when offline.
+ * shortcut: keyword overlap, not embeddings; fine for one machine's notes,
+ * revisit if offline users keep thousands of memories. */
+export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
+  let items = [];
+  try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* none yet */ }
+  if (!Array.isArray(items)) items = [];
+  const save = () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file + ".tmp", JSON.stringify(items), { mode: 0o600 });
+    fs.renameSync(file + ".tmp", file);
+  };
+  return {
+    remember({ content, memory_type: type = "semantic", project_id: project = "" }) {
+      const text = typeof content === "string" ? content.trim() : "";
+      if (!text) return [400, "content is required"];
+      const item = { id: crypto.randomUUID(), content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
+        project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
+      items = [...items, item].slice(-MAX_MEMORIES);
+      save();
+      return [200, { id: item.id }];
+    },
+    search({ query = "", limit = "10", project_id: project = "" }) {
+      const q = words(query);
+      if (!q.size) return [200, { results: [] }];
+      const results = items
+        // This project's memories and global ones, never another project's (ADR 0044).
+        .filter((m) => !m.project_id || !project || m.project_id === project)
+        .map((m) => {
+          const have = words(m.content);
+          let hit = 0;
+          for (const w of q) if (have.has(w)) hit++;
+          return { ...m, similarity: hit / q.size };
+        })
+        .filter((m) => m.similarity > 0)
+        .sort((a, b) => b.similarity - a.similarity || b.created_at.localeCompare(a.created_at))
+        .slice(0, Math.min(Math.max(Number(limit) || 10, 1), 50));
+      return [200, { results }];
+    },
+  };
+}
+
 // Claims survive a restart: saved shortly after each change and on shutdown.
 const stateFile = () => path.join(memroHome(), ".memro", "local-state.json");
 export function readLocal() {
@@ -410,6 +458,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
 
   let openRequests = 0;
   let pendingRestart = false;
+  // Offline only: with an account, memory lives in the cloud.
+  const memory = cloud ? null : createLocalMemory();
+  const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
   const server = http.createServer(async (req, res) => {
     openRequests++;
     res.once("close", () => {
@@ -435,7 +486,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
       conflictMonitor?.changed({ session });
       return send(200, { accepted: true });
     }
-    const route = c.routes[`${req.method} ${url.pathname}`];
+    const route = c.routes[`${req.method} ${url.pathname}`] || memoryRoutes[`${req.method} ${url.pathname}`];
     if (!route) return send(404, "Not served by the local coordinator");
     let body = {};
     if (req.method === "POST") {
@@ -443,7 +494,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
       for await (const chunk of req) raw += chunk;
       try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
     }
-    const [code, out] = route(body);
+    const [code, out] = route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
     send(code, out);
   });
   await new Promise((resolve, reject) => {

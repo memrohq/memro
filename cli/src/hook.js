@@ -431,7 +431,7 @@ export function loadConfig(env = process.env) {
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
 // Offline (no account), messages stay local too, and nothing else is sent anywhere.
-const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent"]);
+const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent", "/search", "/memory"]);
 const sessionRepoIDs = new Map();
 const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);

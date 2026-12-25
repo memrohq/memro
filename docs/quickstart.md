@@ -38,7 +38,9 @@ This adds only the hooks, pointed at a coordinator on this machine. With no
 account and nothing sent anywhere, agents on this machine see each other
 (`npx memro-cli agents`), the second agent to edit a file in the same checkout
 is told who holds it, and `npx memro-cli send <agent> "…"` messages work.
-Memory, other machines and teammates need an account: run
+`npx memro-cli remember "<fact>"` keeps a fact on this machine,
+`npx memro-cli recall <query>` finds it, and an agent sees the facts about a
+file the first time it edits it. Other machines and teammates need an account: run
 `npx memro-cli disconnect`, then `npx memro-cli connect`, when you want them.
 
 ## Use Memro from code (5 minutes)

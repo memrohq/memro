@@ -418,3 +418,20 @@ test("the coordinator says which session changed, skips events, and notices othe
   c.syncPayload("m1").done({ presence: [{ ...teammate, status: { ...teammate.status, changed_files: [{ path: "repo/b.js", lines: ["1-1"] }] } }] });
   assert.equal(seen.length, 4, "a remote agent's new files rescan again");
 });
+
+test("offline memory keeps this project's and global facts, never another project's", async () => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
+  let t = Date.parse("2026-12-25T10:00:00Z");
+  const mem = createLocalMemory({ file, now: () => (t += 1000) });
+  mem.remember({ content: "deploys go out on Tuesdays", project_id: "shop" });
+  mem.remember({ content: "deploys need a second reviewer", project_id: "bank" });
+  mem.remember({ content: "prefer small deploys", project_id: "" });
+  assert.equal(mem.remember({ content: "  " })[0], 400);
+  const [, { results }] = mem.search({ query: "deploys tuesdays", project_id: "shop" });
+  assert.deepEqual(results.map((m) => m.content), ["deploys go out on Tuesdays", "prefer small deploys"]);
+  assert.equal(results[0].similarity, 1);
+  // It survives a restart.
+  const [, again] = createLocalMemory({ file }).search({ query: "reviewer", project_id: "bank" });
+  assert.equal(again.results[0].content, "deploys need a second reviewer");
+});
