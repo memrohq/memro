@@ -73,8 +73,20 @@ function describe(session, { status: claim, files, holdHost }) {
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
     changed: unique(changed), files: unique(files), results: status.results || {}, symbols: symbolSummary(status),
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
-    reported: !!claim?.resource,
+    reported: !!claim?.resource, quota: status.quota,
   };
+}
+
+// "85% of weekly limit used · resets in 2d", so work can move before a limit (#296).
+export function quotaLine(quota, now = Date.now()) {
+  const used = Number(quota?.used_percent);
+  if (!Number.isFinite(used)) return "";
+  const minutes = Number(quota.window_minutes);
+  const window = minutes === 10080 ? "weekly" : minutes === 1440 ? "daily" : minutes > 0 && minutes % 60 === 0 ? minutes / 60 + "-hour" : "";
+  const resets = date(quota.resets_at);
+  const left = resets && resets > now ? Math.ceil((resets - now) / 3600_000) : 0;
+  return [`${Math.round(used)}% of ${window ? window + " " : ""}limit used${used >= 100 ? " (limit reached)" : ""}`,
+    left && "resets in " + (left < 48 ? left + "h" : Math.round(left / 24) + "d")].filter(Boolean).join(" · ");
 }
 
 function groups(rows, machines) {
@@ -149,6 +161,8 @@ function renderAgent(a, now) {
   const prs = unique(list(a.results.prs).filter(prUrl)).filter((url) => !event || url !== last.url);
   if (prs.length) lines.push("PRs  " + prs.join(", "));
   if (event) lines.push("PR " + last.action + " " + last.url);
+  const quota = quotaLine(a.quota, now);
+  if (quota) lines.push("Quota  " + quota);
   const tests = a.results.tests;
   const command = commandPreview(tests?.command);
   if (command || typeof tests?.ok === "boolean") {
