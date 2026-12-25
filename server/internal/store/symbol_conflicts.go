@@ -6,6 +6,7 @@ package store
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -21,6 +22,10 @@ type SymbolConflict struct {
 	ChangedBranch string `json:"changed_branch"`
 	UsedBy        string `json:"used_by"`
 	UsedBranch    string `json:"used_branch"`
+	// How the definition's contract changed (signature, removed, renamed, ...)
+	// and the caller's file, for the notice both agents get (#290).
+	Changes []string `json:"changes,omitempty"`
+	UsedIn  string   `json:"used_in,omitempty"`
 }
 
 type changedSymbol struct {
@@ -57,7 +62,10 @@ type symbolCard struct {
 func SymbolConflicts(scope string, active []Lease, presence []Presence, history []Lease) []SymbolConflict {
 	cards := liveSymbolCards(scope, active, presence, history)
 	type symbolKey struct{ repo, name string }
-	type definition struct{ session, file string }
+	type definition struct {
+		session, file string
+		changes       []string
+	}
 	index := make(map[symbolKey][]definition)
 	for session, card := range cards {
 		for _, d := range card.Definitions {
@@ -71,13 +79,22 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				continue
 			}
 			key := symbolKey{card.Repo, name}
-			index[key] = append(index[key], definition{session, file})
+			changes := d.Changes
+			if len(changes) == 0 {
+				changes = []string{"contract changed"}
+			}
+			index[key] = append(index[key], definition{session, file, changes})
 		}
 	}
 
 	// Multiple references (including unresolved ones) to the same changed
 	// definition produce one warning per pair, at the strongest observed rank.
 	type match struct{ changed, used, name, file string }
+	type matchDetail struct {
+		changes []string
+		usedIn  string
+	}
+	details := make(map[match]matchDetail)
 	const (
 		low = iota + 1
 		medium
@@ -120,6 +137,10 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				}
 				key := match{d.session, session, u.Name, d.file}
 				ranks[key] = max(ranks[key], rank)
+				// Cards come from a map: keep the same caller file whatever the order.
+				if prev, ok := details[key]; !ok || callerFile < prev.usedIn {
+					details[key] = matchDetail{d.changes, callerFile}
+				}
 			}
 		}
 	}
@@ -130,6 +151,7 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 			Severity: severity[rank], Repo: source.Repo,
 			Symbol: k.name, DefinedIn: k.file, ChangedBy: k.changed, ChangedBranch: source.Branch,
 			UsedBy: k.used, UsedBranch: caller.Branch,
+			Changes: details[k].changes, UsedIn: details[k].usedIn,
 		})
 	}
 	slices.SortFunc(out, func(a, b SymbolConflict) int {
@@ -218,4 +240,28 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 		add(l.HolderSession, "", l.Status)
 	}
 	return cards
+}
+
+// Signature identifies one contract change meeting one use: a new change to
+// the same symbol is a new signature, so it is announced again (#290).
+func (c SymbolConflict) Signature() string {
+	changes := slices.Clone(c.Changes)
+	slices.Sort(changes)
+	return "symbol:" + c.Repo + "/" + c.DefinedIn + "#" + c.Symbol + "@" + c.ChangedBranch + ">" + c.UsedBranch + "|" + strings.Join(changes, ",")
+}
+
+// Notice is the one message both agents get about a symbol conflict.
+func (c SymbolConflict) Notice() string {
+	where := c.DefinedIn
+	if where == "" {
+		where = "its definition"
+	}
+	used := c.UsedIn
+	if used == "" {
+		used = "its callers"
+	}
+	return fmt.Sprintf("Memro: %s (%s) changed %s in %s (%s); %s (%s) uses it in %s. "+
+		"Coordinate before either lands: the user of %s should rebase after %s lands, or %s should keep the old signature.",
+		c.ChangedBy, c.ChangedBranch, c.Symbol, where, strings.Join(c.Changes, ", "), c.UsedBy, c.UsedBranch, used,
+		c.Symbol, c.ChangedBranch, c.ChangedBy)
 }

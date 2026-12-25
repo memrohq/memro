@@ -264,6 +264,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 					s.pushIfWaiting(scope, item.Resource, item.Intent)
 				} else {
 					s.pushIfStatus(scope, item.Resource, item.Status)
+					go s.notifySymbolConflicts(scope, agent.ID, strings.TrimPrefix(item.Resource, "agents/"), item.Status)
 				}
 			}
 		}

@@ -121,6 +121,42 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 	return true, nil
 }
 
+// NotifySymbolConflict sends both agents of a symbol conflict one inbox
+// message, once per contract change (#290): the key is the conflict's
+// signature and the two sessions, and unlike NotifyConflictPair it never
+// repeats on a timer. A new change to the symbol is a new signature.
+func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID string, c SymbolConflict) (bool, error) {
+	pair := []string{c.ChangedBy, c.UsedBy}
+	sort.Strings(pair)
+	sum := sha256.Sum256([]byte(strings.Join(append(pair, c.Signature()), "\x00")))
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `INSERT INTO coordination_conflict_notices (scope_key, pair_key, notified_at)
+		VALUES ($1, $2, NOW()) ON CONFLICT (scope_key, pair_key) DO NOTHING`, scopeKey, hex.EncodeToString(sum[:]))
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	message := c.Notice()
+	for _, to := range [][2]string{{c.ChangedBy, c.UsedBy}, {c.UsedBy, c.ChangedBy}} {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
+			(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+			VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+			uuid.New(), scopeKey, "inbox/"+to[0], agentID, to[1], message); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
+		VALUES ($1, $2, $3, 'server', 'symbol-conflict-notified', $4, $5, $6)`,
+		scopeKey, agentID, c.ChangedBy, c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, c.UsedBy, strings.Join(c.Changes, ", ")); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
 // CoordinationEvents lists a scope's events since a time, newest first.
 func (s *Store) CoordinationEvents(ctx context.Context, scopeKey string, since time.Time, limit int) ([]CoordinationEvent, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT id, session, tool, outcome, resource, holder, detail, created_at, repo_id
