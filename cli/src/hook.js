@@ -249,15 +249,45 @@ export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const stamp = raw?.memro_event_at_ms;
   const input = mapped && { ...mapped, memro_event_at_ms:
     Number.isSafeInteger(stamp) && stamp > 0 && stamp <= received ? stamp : received };
+  if (input?.hook_event_name === "PermissionRequest") input.memro_approval = cfg ? await offerApproval(input, tool) : null;
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
   if (!input || !cfg) return reply;
   const session = sessionOf(input, tool);
+  if (input.memro_approval) return remoteAnswer(input, cfg, tool, session);
   return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
     active: () => call(cfg, "/coordination/active", undefined, session, 300),
     publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }
+
+/** What another device may answer, when this machine's user allowed that. Only
+ * Claude Code shows its own prompt while the hook waits; Codex would hold the
+ * prompt back from the person sitting here. */
+async function offerApproval(input, tool) {
+  if (tool !== "claude-code") return null;
+  try {
+    const local = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8"));
+    if (local.remote_control !== true || local.enabled === false || local.share_intents === false) return null;
+    return (await import("./remote-runner.js")).pendingApproval(input, redactTask);
+  } catch { return null; }
+}
+
+/** Wait beside the local prompt for a remote answer. No answer means no
+ * decision: the local prompt stays, and nothing is approved by default. */
+async function remoteAnswer(input, cfg, tool, session) {
+  const pending = input.memro_approval;
+  const current = () => { const s = readState(session); return s.request_id === pending.request_id && !s.status_failed; };
+  if (!current()) return null;
+  const { waitForApproval } = await import("./remote-runner.js");
+  const answer = await waitForApproval(pending, { key: cfg.apiKey, session, current, waitMs: APPROVAL_WAIT_MS });
+  if (!answer && !current()) return null; // answered here, or another prompt replaced it
+  await postStatus(cfg, session, answer ? "working" : "waiting_for_you", readState(session).repo, readTask(session), input.cwd, tool,
+    { fastEvent: true, approval: null }).catch(() => {});
+  return answer && { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: answer === "approve" ? { behavior: "allow" }
+    : { behavior: "deny", message: "The user denied this from another device." } } };
+}
+const APPROVAL_WAIT_MS = Number(process.env.MEMRO_APPROVAL_WAIT_MS) || 570_000; // under the 600 s hook timeout
 
 /** This window as a lease holder: two windows are two holders. Every window's
  * MCP tools share the bare tool id (the MCP URL's ?session_id=<tool>). */
@@ -603,6 +633,10 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
   const parentSession = herdrParentSession(session, workspace);
+  // A pending permission prompt stays on the card until the agent moves on.
+  const pending = details.approval !== undefined ? details.approval
+    : state === "waiting_for_you" && previous.request_id ? previous : null;
+  const { request_id, action_digest, approval } = shareIntents && pending || {};
   const status = {
     v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
     ...(parentSession ? { parent_session: parentSession } : {}),
@@ -615,6 +649,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
+    ...(request_id ? { request_id, action_digest, approval } : {}),
   };
   if (previous.last_pr) {
     status.results.last_pr = previous.last_pr;
@@ -643,7 +678,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
@@ -1448,6 +1483,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
+      approval: input.memro_approval,
       workspaceFor,
     });
     // An approval hook is observational. Never decide a request or consume

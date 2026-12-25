@@ -3,9 +3,9 @@
 
 // Runs the account's remote commands for this machine's agents (ADR 0050, 0051).
 // It fails closed: a command that can't be verified never reaches an agent.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { memroHome } from "./home.js";
@@ -157,13 +157,70 @@ export async function executeRemoteCommand(command, { machineId, runs, run = exe
   if (command.action === "approve" || command.action === "deny") {
     if (!validString(command.request_id) || !validString(command.action_digest)) return rejected("incomplete approval identity");
     if (!own && !(Array.isArray(target.delegates) && target.delegates.includes(command.sender_id))) return rejected("approval delegation unavailable");
-    return rejected("approval adapter unavailable");
+    // One pending request, by ID and exact action. A changed request needs a new answer.
+    if (target.request_id !== command.request_id || target.action_digest !== command.action_digest) return rejected("that permission prompt is no longer waiting");
+    return answerApproval(command);
   }
   if (command.action === "stop") return rejected("stop adapter unavailable");
   if (command.action !== "prompt" || !validString(command.text)) return rejected("unsupported or incomplete action");
   const { workspace } = target;
   const adapter = workspace?.verified === true && validString(workspace.id) && Object.hasOwn(ADAPTERS, workspace.kind) && ADAPTERS[workspace.kind];
   return (adapter && adapter(target, command.text, { run, has })) || leaveInInbox(command, target, account);
+}
+
+const REQUEST_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const approvalFile = (id) => path.join(memroHome(), ".memro", "approvals", `${id}.json`);
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** A permission prompt as the board shows it, or null when it must be answered
+ * at the machine because the board couldn't show it properly. */
+export function pendingApproval({ tool_name: tool, tool_input: input }, redact = (text) => text) {
+  // These ask the person something; allow or deny isn't an answer to them.
+  if (!validString(tool) || ["AskUserQuestion", "ExitPlanMode"].includes(tool)) return null;
+  const args = input && typeof input === "object" ? input : {};
+  const only = (...names) => Object.keys(args).every((name) => names.includes(name));
+  // A file edit shows its file, like the board does. Unusual options, such as
+  // turning off the sandbox, show the whole input.
+  const text = validString(args.command) && only("command", "description", "timeout", "run_in_background") ? args.command
+    : validString(args.file_path) && ["Edit", "MultiEdit", "Read", "Write"].includes(tool) ? args.file_path : canonicalJson(args);
+  // Invisible or text-reversing characters could make it look like something else.
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/.test(text)) return null;
+  const summary = redact(text).trim();
+  if (!summary || summary.length > 1000) return null;
+  return { request_id: randomUUID(), action_digest: createHash("sha256").update(canonicalJson({ tool, input: args })).digest("hex"),
+    approval: { tool: tool.slice(0, 120), summary } };
+}
+
+// Hand the signed command to the hook waiting at the prompt. Taking the file
+// is how the hook accepts it, so exactly one side ends up with it.
+async function answerApproval(command, waitMs = 5000) {
+  if (!REQUEST_ID.test(command.request_id)) return rejected("unknown permission prompt");
+  const file = approvalFile(command.request_id);
+  try {
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await fs.writeFile(`${file}.tmp`, JSON.stringify(command), { mode: 0o600 });
+    await fs.rename(`${file}.tmp`, file);
+  } catch { return rejected("could not reach the permission prompt"); }
+  const taken = { status: "applied", reason: `${command.action} given to the permission prompt; an answer already given at the machine wins` };
+  for (const end = Date.now() + waitMs; Date.now() < end; await pause(100)) if (!existsSync(file)) return taken;
+  try { await fs.unlink(file); } catch (error) { if (error.code === "ENOENT") return taken; }
+  return rejected("that permission prompt is no longer waiting");
+}
+
+/** Wait at a permission prompt for a signed answer: "approve", "deny" or null.
+ * `current` says whether this is still the prompt the board shows. */
+export async function waitForApproval(pending, { key, session, current, waitMs, everyMs = 300 }) {
+  const file = approvalFile(pending.request_id);
+  for (const end = Date.now() + waitMs; Date.now() < end && current(); await pause(everyMs)) {
+    const mine = `${file}.taken`;
+    try { await fs.rename(file, mine); } catch { continue; }
+    let command = null;
+    try { command = JSON.parse(await fs.readFile(mine, "utf8")); } catch { /* not an answer */ }
+    await fs.rm(mine, { force: true }).catch(() => {});
+    if (verifyCommandSignature(command, key) && live(command, Date.now()) && ["approve", "deny"].includes(command.action) && command.session_id === session
+        && command.request_id === pending.request_id && command.action_digest === pending.action_digest) return command.action;
+  }
+  return null;
 }
 
 async function request(api, key, route, { method = "GET", body, fetchImpl = fetch } = {}) {
