@@ -8,6 +8,7 @@ Memro connects to leading agent development environments and MCP clients with ze
 - [Cursor Integration Guide](cursor.md): Configuration and verification steps for Cursor Composer and Chat.
 - [OpenAI Codex Integration Guide](codex.md): Setup and verification steps for OpenAI Codex CLI and agents.
 - [GitHub Copilot Integration Guide](github-copilot.md): MCP config, instruction files and verification steps for Copilot in VS Code.
+- [Hermes Agent Integration Guide](hermes.md): One-step setup, shared memory, and running your coding agents from chat.
 
 ## One-Command Setup
 

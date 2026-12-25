@@ -57,6 +57,9 @@ memro = "memro.integrations.hermes:register"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"memro.integrations" = ["hermes_skill/SKILL.md"]
+
 [tool.black]
 line-length = 100
 target-version = ["py38", "py39", "py310", "py311"]

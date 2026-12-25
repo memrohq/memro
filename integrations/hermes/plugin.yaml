@@ -7,3 +7,12 @@ python_dependencies:
   - "memro>=0.2.4,<0.3"
 requires_env:
   - MEMRO_API_KEY
+optional_env:
+  - MEMRO_BASE_URL
+  - MEMRO_PERSON_SESSION
+provides_hooks:
+  - pre_tool_call
+  - subagent_start
+  - subagent_stop
+  - on_session_end
+  - on_session_finalize
