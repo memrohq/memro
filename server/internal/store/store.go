@@ -600,6 +600,20 @@ func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUI
 		ORDER BY created_at DESC LIMIT $4`, agentID, tenantID, repo, limit))
 }
 
+// ListSkills returns the skills an agent saved (domain.SkillSource), and those
+// its team shares, newest first, up to limit.
+func (s *Store) ListSkills(ctx context.Context, agentID string, tenantID uuid.UUID, team *domain.TeamScope, limit int) ([]domain.Memory, error) {
+	args := []any{agentID, tenantID, domain.SkillSource}
+	owner := "(m.agent_id = $1 AND m.tenant_id = $2)"
+	if team != nil {
+		owner = "(" + owner + " OR (" + team.SharedSQL("m.", &args) + "))"
+	}
+	args = append(args, limit)
+	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories m
+		WHERE `+owner+` AND metadata->>'source' = $3
+		ORDER BY created_at DESC LIMIT $`+fmt.Sprint(len(args)), args...))
+}
+
 // ListMemoriesAsOf returns what the agent knew at asOf: memories created by
 // then that were still live, whether they are live now or were archived (by a
 // delete or an update) later. Purged memories are gone from both tables.

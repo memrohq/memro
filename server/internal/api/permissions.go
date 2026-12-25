@@ -56,7 +56,7 @@ func (a Agent) teamCan(perm string) bool {
 // person may write there, except profile memories, which stay personal. The
 // team's policy then decides at read time who sees it (ADR 0045 §3).
 func (a Agent) teamFor(m *domain.Memory) *uuid.UUID {
-	if !a.teamCan(permMemoryWrite) || m.MemoryType == domain.Profile {
+	if !a.teamCan(permMemoryWrite) || m.MemoryType == domain.Profile || m.IsSkill() {
 		return nil
 	}
 	id := a.Team.ID
