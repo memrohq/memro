@@ -1,7 +1,8 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { execFile, execFileSync, spawnSync } from "./child.js";
+import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,10 @@ Usage
                              Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
+  npx memro-cli connect --offline
+                             No account and no network: agents on this machine see
+                             each other, are warned before editing the same file and
+                             can message each other; upgrade later with connect
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -177,6 +182,8 @@ export function parseArgs(argv) {
       opts.instructions = false;
     } else if (a === "--urgent" && opts.command === "send") {
       opts.urgent = true;
+    } else if (a === "--offline" && (opts.command === "connect" || opts.command === "init")) {
+      opts.offline = true;
     } else if (a === "--email" && opts.command === "login") {
       opts.email = argv[++i];
     } else if (a === "--ssh" && opts.command === "connect") {
@@ -371,7 +378,53 @@ export function checkURL(url, what) {
   throw new Error(`The ${what} URL must use https:// (plain http is only allowed for localhost): ${url}`);
 }
 
+const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent"]);
+const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
+
+/** The local coordinator for an offline machine, started if it isn't running. */
+async function offlineCoordinator() {
+  const reach = async () => {
+    const { port, token } = readLocal();
+    if (!port || !token) return null;
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
+    return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
+  };
+  let target = await reach();
+  if (!target) {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./local.js", import.meta.url))], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    for (let i = 0; i < 20 && !target; i++) {
+      await new Promise((done) => setTimeout(done, 100));
+      target = await reach();
+    }
+  }
+  return target;
+}
+
+/** Offline: coordination routes come from this machine; anything that needs an
+ * account says so instead of reaching the network. Sign-in routes still work,
+ * so `memro connect` can upgrade the machine. */
+async function offlineRequest(route, method, json) {
+  if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
+    return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
+  }
+  const target = await offlineCoordinator();
+  if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Try again, or run `npx memro-cli doctor`." } };
+  const res = await fetch(target.url + route, {
+    method,
+    headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+    body: json ? JSON.stringify(json) : undefined,
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => null);
+  if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
+  let data = null;
+  try { data = await res.json(); } catch { /* empty or text */ }
+  return { ok: res.ok, status: res.status, data };
+}
+
 async function request(api, route, { method = "GET", json, key } = {}) {
+  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
@@ -671,6 +724,34 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
+/** `connect --offline` (#364): the hooks only, pointed at this machine's
+ * coordinator. No account, no key, no MCP server, nothing sent anywhere. */
+function connectOffline(opts, { targets, scope, cwd }) {
+  const existing = loadCredentials();
+  if (existing?.api_key) {
+    ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
+    ui.line("Keep the account, or run `npx memro-cli disconnect` first.");
+    return ui.outro("Nothing changed.");
+  }
+  saveCredentials({ mode: "local" });
+  enableLocalCoordination();
+  const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
+  let ok = 0;
+  for (const c of targets.filter((t) => HOOK_TARGETS[t.id])) {
+    try {
+      const file = installHooks({ scope, cwd, tool: c.id });
+      ok++;
+      ui.ok(c.name.padEnd(width), `${formatPath(file, scope, cwd)}  claims, warnings and messages on this machine`);
+    } catch (err) {
+      ui.fail(c.name.padEnd(width), err.message);
+    }
+  }
+  ui.gap();
+  ui.line(ui.c.dim("Offline: no account, and nothing leaves this machine. `memro agents` and `memro send` work here."));
+  ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
+  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool with hooks was selected.");
+}
+
 async function connect(opts) {
   if (opts.sshHost) {
     const { api: savedAPI } = account(opts, { keyOptional: true });
@@ -718,6 +799,7 @@ async function connect(opts) {
   const targets = await chooseTargets(opts, cwd);
   if (!targets) return ui.cancelled();
   if (targets.length === 0 && !opts.yes) return ui.cancelled("No tools selected. Nothing changed.");
+  if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
   let creds = null;
   const providedKey = opts.key || process.env.MEMRO_API_KEY;
@@ -881,6 +963,7 @@ async function status(opts) {
 /** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in. */
 function account(opts, { keyOptional = false } = {}) {
   const creds = loadCredentials();
+  if (offline(creds)) return { api: opts.api, key: "" }; // request() answers from this machine
   const key = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
   if (!key && !keyOptional) throw new Error("Not connected. Run `npx memro-cli connect`.");
   return { api: creds?.api_url || opts.api, key };
@@ -1387,7 +1470,12 @@ async function doctor(opts) {
   ui.gap();
 
   const creds = loadCredentials();
-  if (creds) {
+  if (offline(creds)) {
+    const target = await offlineCoordinator();
+    ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
+    (target ? ui.ok : ui.fail)("Local coordinator", target ? target.url : "not running; it starts with the next agent hook");
+    ui.gap();
+  } else if (creds) {
     const who = await request(creds.api_url, "/auth/whoami", { key: creds.api_key }).catch((err) => ({ error: err.message }));
     const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run \`npx memro-cli connect\``);
     ui.line(`Signed in  ${ui.c.dim(`agent ${creds.agent_id.slice(0, 12)}… · ${host(creds.api_url)} ·`)} ${state}`);
@@ -1397,7 +1485,7 @@ async function doctor(opts) {
   ui.gap();
 
   const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  const board = await probeBoard({ api: creds?.api_url || opts.api, key: boardKey,
+  const board = offline(creds) ? { skipped: true, message: "not used offline" } : await probeBoard({ api: creds?.api_url || opts.api, key: boardKey,
     local: boardKey === creds?.api_key ? readLocal() : {} });
   const boardFailed = !board.skipped && !board.ok;
   if (board.skipped) ui.warn("Account board  " + board.message);

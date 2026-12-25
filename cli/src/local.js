@@ -99,6 +99,9 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   let history = Array.isArray(initial.history) ? initial.history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500) : [];
   let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
   let remote = { presence: [], intents: [], project_repo_ids: [] };
+  // Messages between this machine's agents when it has no account (#364). With
+  // an account the hooks send them to the cloud, which returns them in remote.
+  let localIntents = [];
   let dirty = true;
   let revision = 0;
   let syncMode = "batch";
@@ -244,7 +247,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
       ...(p.status ? { status: p.status } : {}),
     }));
-    return [200, { claims: [...local, ...finished, ...others], intents: remote.intents }];
+    localIntents = localIntents.filter((m) => Date.parse(m.expires_at) > now());
+    return [200, { claims: [...local, ...finished, ...others], intents: [...remote.intents, ...localIntents] }];
   }
 
   function addEvents({ events: list = [] }) {
@@ -310,7 +314,17 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     };
   }
 
+  function intent({ resource, intent: text, session_id: from = "", ttl_seconds: ttl = 7200 }) {
+    if (typeof resource !== "string" || !resource || typeof text !== "string" || !text.trim()) return [400, "resource and intent are required"];
+    const at = now();
+    const message = { id: crypto.randomUUID(), resource, intent: text.slice(0, 2000), session_id: String(from).slice(0, 200),
+      created_at: new Date(at).toISOString(), expires_at: new Date(at + Math.min(Math.max(Number(ttl) || 7200, 60), 86400) * 1000).toISOString() };
+    localIntents = [...localIntents, message].slice(-500);
+    return [200, message];
+  }
+
   const routes = {
+    "POST /coordination/intent": intent,
     "POST /coordination/claim": claim,
     "POST /coordination/release": release,
     "POST /coordination/handoff": handoff,
