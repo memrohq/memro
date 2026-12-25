@@ -31,13 +31,13 @@ npx memro-cli local on
 
 Claims between agents on that machine then take milliseconds, and only a summary syncs to Memro. Agents on other machines still see which files are held. Run `npx memro-cli local share off` if you don't want what each agent is working on to sync, only the file names.
 
-To let yourself prompt this machine's agents from your other devices, run:
+To let yourself prompt this machine's agents, and answer Claude Code's permission prompts, from your other devices, run:
 
 ```sh
 npx memro-cli local remote on
 ```
 
-It is off until you turn it on, and only prompts sent from your own signed-in account are accepted, not a teammate's. A prompt reaches the agent directly in a verified herdr, Orca or T3 Code window. Anywhere else it waits in the agent's inbox, and the agent sees it at its next prompt, tool call or stop. Approving, denying and stopping from another device are not available yet. Run `npx memro-cli local remote off` to turn it off.
+It is off until you turn it on, and only prompts sent from your own signed-in account are accepted, not a teammate's. A prompt reaches the agent directly in a verified herdr, Orca or T3 Code window. Anywhere else it waits in the agent's inbox, and the agent sees it at its next prompt, tool call or stop. When Claude Code asks for permission, the prompt still shows on this machine, and you can approve or deny it from another device for up to about 10 minutes. The first answer wins; with no answer, the prompt simply stays. An action too long to show in full, a question or a plan has to be answered at the machine. Codex's prompts can't be answered remotely, and neither can agents be stopped, yet. Run `npx memro-cli local remote off` to turn it off.
 
 ## A team
 

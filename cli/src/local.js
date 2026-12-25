@@ -262,7 +262,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   /** This machine's live runs, as the remote command runner checks them. */
   function controllableRuns(machine, owner) {
     return live().filter(isRun).map((l) => ({ ...runCard(l, owner), machine_id: machine, state: l.status.state,
-      workspace: l.status.workspace, session_name: l.intent.match(/\[herdr (\S+) \S+\]/)?.[1] }));
+      workspace: l.status.workspace, request_id: l.status.request_id, action_digest: l.status.action_digest, session_name: l.intent.match(/\[herdr (\S+) \S+\]/)?.[1] }));
   }
 
   /** `owner` is set only while this machine accepts remote prompts. */
