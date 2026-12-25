@@ -52,7 +52,8 @@ const serve = (reply) => {
 const fileClaims = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource && !c.body.resource.startsWith("agents/"));
 
 beforeEach(() => {
-  fs.rmSync(HOME, { recursive: true, force: true });
+  // Retry: on Windows a file still being closed makes this fail with ENOTEMPTY.
+  fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   fs.mkdirSync(HOME, { recursive: true });
   fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
   fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
@@ -1449,8 +1450,12 @@ test("active checkout switches immediately and stays through reads, prompts and 
   git("worktree", "add", "-qb", "topic", wt);
   fs.writeFileSync(path.join(wt, "only-here.js"), "hello");
   serve(inbox([]));
+  // Each event gets its own millisecond: on a tie, idle beats a later "working",
+  // and on a fast machine the command after Stop could share its stamp.
+  let stamp = 0;
   const send = async (event) => {
-    await run({ cwd: root, session_id: "tracking", status_only: true, ...event }, cfg, "codex");
+    stamp = Math.max(Date.now(), stamp + 1);
+    await run({ cwd: root, session_id: "tracking", status_only: true, memro_event_at_ms: stamp, ...event }, cfg, "codex");
     return calls.filter((c) => c.body?.status).at(-1).body.status;
   };
   const command = (cmd, workdir) => send({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { cmd, workdir } });
