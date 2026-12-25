@@ -25,6 +25,7 @@ import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
+import { summaryLines } from "./summary.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -60,6 +61,8 @@ Usage
                              message feed, and a chat line to message an agent
   npx memro-cli timeline <session>
                              What one agent was told, claimed, warned about and did
+  npx memro-cli summary [--since 12h]
+                             What every agent did: PRs, tests, tasks, conflicts, cost
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
@@ -221,6 +224,8 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--since" && opts.command === "summary") {
+      opts.since = argv[++i];
     } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny"].includes(opts.command)) {
       opts.args.push(a);
     } else {
@@ -1435,8 +1440,8 @@ async function timeline(opts) {
   const session = opts.args[0];
   if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
   const { api, key } = account(opts);
-  const data = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
-  if (data?.error || data?.message && !data?.timeline) throw new Error(data.error || data.message);
+  const { ok, status, data } = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
   const entries = data?.timeline || [];
   if (!entries.length) console.log(`No timeline entries for ${session}.`);
   for (const e of entries) {
@@ -1446,6 +1451,16 @@ async function timeline(opts) {
   for (const m of data?.machines || []) {
     console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
   }
+}
+
+/** memro summary [--since 12h]: what every agent did in a period (#294). */
+async function summary(opts) {
+  const since = opts.since || "24h";
+  const { api, key } = account(opts);
+  const { ok, status, data } = await request(api, `/coordination/summary?since=${encodeURIComponent(since)}`, { key });
+  if (status === 404) throw new Error("This Memro server doesn't have summaries yet. Update it, then try again.");
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
+  for (const line of summaryLines(data, since)) console.log(/^\S/.test(line) ? ui.c.bold(line) : line);
 }
 
 async function disconnect(opts) {
@@ -1571,6 +1586,7 @@ export async function main(argv) {
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
+    case "summary": return summary(opts);
     case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
