@@ -4,9 +4,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -143,6 +145,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.pushIfStatus(scopeKey, req.Resource, req.Status)
+			go s.notifySymbolConflicts(scopeKey, agent.ID, sessionID, req.Status)
 		}
 		if len(req.Status) == 0 {
 			s.pushIfWaiting(scopeKey, req.Resource, req.Intent)
@@ -646,4 +649,38 @@ func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent
 	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, map[string]any{"granted": true, "mode": mode, "resource": resource, "holders": others})
 	return true
+}
+
+// notifySymbolConflicts tells both agents, once per contract change, about the
+// symbol conflicts that involve session (#290). Only a status that publishes
+// symbols can create one, so other status updates skip the queries. It runs
+// after the response, so status updates stay fast.
+func (s *Server) notifySymbolConflicts(scope, agentID, session string, status json.RawMessage) {
+	if !bytes.Contains(status, []byte(`"changed_symbols"`)) && !bytes.Contains(status, []byte(`"used_symbols"`)) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	active, _, err := s.store.ActiveCoordination(ctx, scope, "")
+	if err != nil {
+		return
+	}
+	presence, err := s.store.FreshPresence(ctx, scope, "")
+	if err != nil {
+		return
+	}
+	history, err := s.store.RecentAgentLeases(ctx, scope)
+	if err != nil {
+		return
+	}
+	for _, c := range store.SymbolConflicts(scope, active, presence, history) {
+		if c.ChangedBy != session && c.UsedBy != session {
+			continue
+		}
+		if sent, err := s.store.NotifySymbolConflict(ctx, scope, agentID, c); err != nil {
+			slog.Warn("symbol conflict notice", "err", err)
+		} else if sent {
+			s.changed(scope)
+		}
+	}
 }
