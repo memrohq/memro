@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"context"
 	tea "github.com/charmbracelet/bubbletea"
+	"time"
 )
 
 const boardFixture = `{
@@ -158,5 +160,44 @@ func TestBoardFilesConflictsAndPRs(t *testing.T) {
 	idle := []boardAgent{{Session: "s", State: "working"}}
 	if !newlyWaiting(idle, []boardAgent{{Session: "s", State: "waiting_for_you"}}) || newlyWaiting([]boardAgent{{Session: "s", State: "waiting_for_you"}}, []boardAgent{{Session: "s", State: "waiting_for_you"}}) {
 		t.Fatal("bell only when an agent starts waiting")
+	}
+}
+
+func TestBoardFollowsTheStreamAndFallsBackToPolling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/coordination/stream" || r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("event: ready\ndata: {}\n\nevent: change\ndata: {}\n\n"))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan streamEvent, 1)
+	go streamChanges(ctx, &memro{api: srv.URL, key: "k"}, events)
+
+	sawUp, sawDown := false, false
+	for deadline := time.After(5 * time.Second); !(sawUp && sawDown); {
+		select {
+		case e := <-events:
+			sawUp, sawDown = sawUp || e.up, sawDown || (sawUp && !e.up)
+		case <-deadline:
+			t.Fatalf("stream events: up=%v down=%v", sawUp, sawDown)
+		}
+	}
+
+	b := boardModel{events: events}
+	m, cmd := b.Update(streamEvent{up: true})
+	if !m.(boardModel).live || cmd == nil {
+		t.Fatal("a stream change should mark the board live and reload")
+	}
+	m, _ = m.(boardModel).Update(streamEvent{up: false})
+	if m.(boardModel).live {
+		t.Fatal("a dropped stream should fall back to polling")
+	}
+	if v := m.(boardModel).View(); !strings.Contains(v, "polling") {
+		t.Fatalf("header should say polling: %q", v)
 	}
 }
