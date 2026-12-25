@@ -540,6 +540,20 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Batch saves link like single saves (ADR 0023, #125), within one overall
+	// budget so a large batch can't hold the request; any past it stay unlinked.
+	if s.cfg.GraphWriteEdges || s.cfg.MemoryUpdateDetection {
+		linkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		for _, m := range memories {
+			if linkCtx.Err() != nil {
+				break
+			}
+			s.engine.LinkOnSave(linkCtx, m, engine.LinkerConfig{
+				Enabled: true, UpdatesOnly: !s.cfg.GraphWriteEdges, Timeout: 200 * time.Millisecond, MaxTags: 5, MaxCandidates: 8,
+			})
+		}
+		cancel()
+	}
 	for _, m := range memories {
 		s.indexer.Enqueue(m.ID, m.AgentID, m.TenantID, m.Content)
 	}
