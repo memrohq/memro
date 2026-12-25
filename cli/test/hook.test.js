@@ -1285,6 +1285,13 @@ test("an MCP hold retries a failed status report under the same session and tags
   }
 });
 
+// The hook clamps future stamps to its start time, and on a tie idle beats a
+// later "working". Wait for the clock to move on instead of inventing stamps.
+const nextMs = async (after = Date.now()) => {
+  while (Date.now() <= after) await new Promise((resolve) => setTimeout(resolve, 1));
+  return Date.now();
+};
+
 test("the status names the task from the prompt, and keeps it after the turn", async () => {
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "\n  Add   discount support to total()\nmore detail" }), cfg);
@@ -1298,6 +1305,7 @@ test("the status names the task from the prompt, and keeps it after the turn", a
 
   // A prompt that is only a background-task notice keeps the task.
   serve(inbox([]));
+  await nextMs();
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
   assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
 });
@@ -1454,7 +1462,7 @@ test("active checkout switches immediately and stays through reads, prompts and 
   // and on a fast machine the command after Stop could share its stamp.
   let stamp = 0;
   const send = async (event) => {
-    stamp = Math.max(Date.now(), stamp + 1);
+    stamp = await nextMs(stamp);
     await run({ cwd: root, session_id: "tracking", status_only: true, memro_event_at_ms: stamp, ...event }, cfg, "codex");
     return calls.filter((c) => c.body?.status).at(-1).body.status;
   };

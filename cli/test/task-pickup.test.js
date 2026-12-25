@@ -47,7 +47,7 @@ beforeEach(() => {
     return Response.json({ granted: true, claims: [], intents: [] });
   };
 });
-test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 }));
+test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
 
 const task = (extra = {}) => ({ id: "tsk_1", state: "ready", title: "Fix login", repo: "memro", brief: "Make it work", paths: ["cli/src"], assignee: A, machine: null,
   created_by: { kind: "agent", user_id: "me" }, ...extra });

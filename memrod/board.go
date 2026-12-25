@@ -153,13 +153,13 @@ func stateStyle(state string) lipgloss.Style {
 }
 
 // renderAgents lists agents grouped by machine, one line each.
-func renderAgents(agents []boardAgent, width int) string {
+func renderAgents(agents []boardAgent, width, sel int) string {
 	if len(agents) == 0 {
 		return styleDim.Render("No agents are reporting. Run `npx memro-cli connect` on a machine.")
 	}
 	var b strings.Builder
 	machine := ""
-	for _, a := range agents {
+	for i, a := range agents {
 		if a.Machine != machine {
 			machine = a.Machine
 			b.WriteString("\n" + styleTitle.Render(boardClip(machine, width)) + "\n")
@@ -176,7 +176,11 @@ func renderAgents(agents []boardAgent, width int) string {
 			}
 		}
 		state := fmt.Sprintf("%-15s", boardClip(strings.ReplaceAll(a.State, "_", " "), 15))
-		line := fmt.Sprintf("  %s %s  %s%s", stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
+		mark := " "
+		if i == sel {
+			mark = "›"
+		}
+		line := fmt.Sprintf("%s %s %s  %s%s", mark, stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
 		b.WriteString(boardClip(line, width+20) + "\n")
 	}
 	return b.String()
@@ -202,6 +206,22 @@ func renderFeed(messages []boardMessage, width, limit int) string {
 	return b.String()
 }
 
+// personToken is the signed-in person's session for api, as `memro login` or
+// the desktop app saved it: approvals must come from a person, not a key.
+func personToken(api string) string {
+	if t := os.Getenv("MEMRO_HUMAN_SESSION_TOKEN"); t != "" {
+		return t
+	}
+	for _, f := range []string{"session.json", "desktop-workspace-session.json"} {
+		var s struct{ API, Token string }
+		if b, err := os.ReadFile(memroDir(f)); err == nil && json.Unmarshal(b, &s) == nil &&
+			s.Token != "" && strings.TrimRight(s.API, "/") == strings.TrimRight(api, "/") {
+			return s.Token
+		}
+	}
+	return ""
+}
+
 // parseChat reads "@agent message" from the chat line.
 func parseChat(line string) (to, text string, ok bool) {
 	line = strings.TrimSpace(line)
@@ -218,6 +238,7 @@ type boardModel struct {
 	data    boardData
 	err     error
 	tab     int
+	sel     int
 	width   int
 	height  int
 	chat    string
@@ -296,20 +317,60 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return b, nil
 		}
-		switch msg.String() {
+		var picked *boardAgent
+		if b.sel < len(b.data.Agents) {
+			picked = &b.data.Agents[b.sel]
+		}
+		switch key := msg.String(); key {
 		case "q", "ctrl+c":
 			return b, tea.Quit
 		case "tab":
 			b.tab = (b.tab + 1) % 3
-		case "1", "a":
+		case "1":
 			b.tab = 0
-		case "2", "f":
+		case "2":
 			b.tab = 1
-		case "3", "c":
+		case "3":
 			b.tab = 2
+		case "up", "k":
+			b.sel = max(b.sel-1, 0)
+		case "down", "j":
+			b.sel = min(b.sel+1, max(len(b.data.Agents)-1, 0))
+		case "m", "u":
+			if b.tab == 0 && picked != nil {
+				b.tab, b.chat = 2, "@"+picked.Session+" "
+				if key == "u" {
+					b.chat += "URGENT: " // the prefix `memro send --urgent` uses
+				}
+			}
+		case "a", "d":
+			if b.tab != 0 || picked == nil {
+				break
+			}
+			if !strings.HasPrefix(picked.State, "waiting") {
+				b.notice = picked.Session + " isn't waiting for you."
+				break
+			}
+			token := personToken(b.m.api)
+			if token == "" {
+				b.notice = "Sign in first: npx memro-cli login"
+				break
+			}
+			// The exact words memrod accepts as yes and no, like memro approve/deny.
+			return b, b.answer(token, picked.Session, map[string]string{"a": "yes", "d": "no"}[key])
 		}
 	}
 	return b, nil
+}
+
+func (b boardModel) answer(token, to, verdict string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		person := &memro{api: b.m.api, key: token, client: b.m.client}
+		err := person.call(ctx, "/coordination/intent", map[string]any{"resource": "inbox/" + to, "intent": verdict, "session_id": "user", "ttl_seconds": 7200}, "cli-person", nil)
+		return chatSent{to: to, err: err}
+	}
 }
 
 func (b boardModel) send(to, text string) tea.Cmd {
@@ -342,13 +403,13 @@ func (b boardModel) View() string {
 	var body string
 	switch b.tab {
 	case 0:
-		body = renderAgents(b.data.Agents, width)
+		body = renderAgents(b.data.Agents, width, b.sel) + "\n" + styleDim.Render(b.notice)
 	case 1:
 		body = renderFeed(b.data.Messages, width, 30)
 	case 2:
 		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
 	}
-	help := styleDim.Render("Tab or 1-3 switch · q quit")
+	help := styleDim.Render("Tab or 1-3 switch · ↑↓ pick · a approve · d deny · m message · u urgent · q quit")
 	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
 }
 
@@ -366,7 +427,7 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120))
+		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120, -1))
 		return err
 	}
 	_, err := tea.NewProgram(boardModel{m: m}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()

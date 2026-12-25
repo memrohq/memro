@@ -160,4 +160,4 @@ test("memro-cli local remote changes only its own setting", async () => {
   await assert.rejects(cli("remote", "maybe"));
 });
 
-test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 }));
+test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));

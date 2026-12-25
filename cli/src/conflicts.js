@@ -553,14 +553,15 @@ async function landedOnTarget(cwd, ref, target, path, deadline) {
 }
 
 async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
-  const target = targetBranch(cwd, deadline);
-  if (!target) return [];
-  const [a, b] = await Promise.all([left, right].map(({ ref, branch }) =>
-    ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || target, conflicts, deadline)));
+  const primary = targetBranch(cwd, deadline);
+  if (!primary) return [];
+  const targets = await Promise.all([left, right].map(({ ref }) => splitTarget(cwd, ref, primary, deadline)));
+  const [a, b] = await Promise.all([left, right].map(({ ref, branch }, i) =>
+    ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || targets[i], conflicts, deadline)));
   const overlaps = rangeOverlaps(a.files, b.files);
   const landed = new Set();
-  await Promise.all(conflicts.flatMap((path) => [left, right].map(async ({ ref }) => {
-    if (await landedOnTarget(cwd, ref, target, path, deadline)) landed.add(path);
+  await Promise.all(conflicts.flatMap((path) => [left, right].map(async ({ ref }, i) => {
+    if (await landedOnTarget(cwd, ref, targets[i], path, deadline)) landed.add(path);
   })));
   return conflicts.flatMap((path) => {
     const first = a.files.find((item) => item.path === path);
@@ -616,6 +617,20 @@ function targetBranch(cwd, deadline) {
   } catch {
     return local;
   }
+}
+
+/** `primary`, or origin's default branch when `ref` split off from that later:
+ * an old feature branch left in the primary checkout is not what it was cut from. */
+async function splitTarget(cwd, ref, primary, deadline) {
+  if (/^(?:origin\/)?(?:main|master)$/.test(primary)) return primary;
+  const git = (...args) => runAsync(cwd, args, { deadline }).catch((error) => {
+    if (error.code === "MEMRO_SCAN_BUDGET") throw error;
+    return "";
+  });
+  const fallback = await git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") || "origin/main";
+  const [here, there] = await Promise.all([primary, fallback].map((target) => git("merge-base", target, ref)));
+  if (!there || here === there) return primary;
+  return !here || await git("rev-list", "--topo-order", "--max-count=1", here, there) === there ? fallback : primary;
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
