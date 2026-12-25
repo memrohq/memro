@@ -477,7 +477,7 @@ class MemroMemoryProvider(MemoryProvider):
 def register(ctx: Any) -> None:
     """Hermes entry point (`hermes_agent.memory_providers`): a new provider per load."""
     ctx.register_memory_provider(MemroMemoryProvider())
-    HermesBoard(get_secret).register(ctx)
+    HermesBoard(get_secret, home=_hermes_home).register(ctx)
     if hasattr(ctx, "register_command"):
         ctx.register_command("memro", hermes_tasks.PersonCommand(get_secret, _save_secret, _hermes_home),
                              description="Your coding agents: what they do, approve, answer",

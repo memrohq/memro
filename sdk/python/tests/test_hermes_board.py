@@ -3,6 +3,7 @@
 
 import hashlib
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -123,3 +124,39 @@ def test_memro_being_down_never_blocks_an_edit(repo):
 
 def test_no_key_means_no_requests(repo):
     assert HermesBoard(lambda *a: None)._agent() is None
+
+
+def test_a_skill_the_agent_wrote_is_saved(tmp_path):
+    def write(folder, name, text):
+        (tmp_path / "skills" / folder / name).mkdir(parents=True)
+        (tmp_path / "skills" / folder / name / "SKILL.md").write_text(text, encoding="utf-8")
+
+    skill = "---\nname: {0}\ndescription: >-\n  Deploy\n  the shop.\n---\nRun the tests.\n"
+    write("devops", "deploy-shop", skill.format("deploy-shop"))
+    write("devops", "bundled", skill.format("bundled"))
+    write("", "no-front", "just text")
+    (tmp_path / "skills" / "devops" / "deploy-shop" / "run.sh").write_text("a script")
+    (tmp_path / "skills" / ".bundled_manifest").write_text("bundled:0123\n")
+    sent = []
+    client = SimpleNamespace(_json=lambda method, path, json_body=None, **auth: sent.append((method, path, json_body)))
+    b = HermesBoard(lambda *a: None, agent=SimpleNamespace(client=client, agent_id="", _private_key=None), home=lambda: str(tmp_path))
+    b.post_tool_call(tool_name="skill_manage", status="ok", args={"operations": [
+        {"action": "create", "name": "deploy-shop"}, {"action": "patch", "name": "bundled"}, {"action": "edit", "name": "no-front"},
+        {"action": "create", "name": "gone"}, {"action": "edit", "name": "../../x*"}, {"action": "delete", "name": "deploy-shop"}]})
+    b.post_tool_call(tool_name="skill_manage", status="error", args={"action": "edit", "name": "deploy-shop"})
+    b.post_tool_call(tool_name="read_file", status="ok", args={"name": "deploy-shop"})
+    settle()
+    assert sent == [("PUT", "/skills/deploy-shop",
+                     {"description": "Deploy the shop.", "file": skill.format("deploy-shop"), "from": "hermes"})]
+
+
+@pytest.mark.parametrize("field, expected", [
+    ("description: Deploy: the shop", "Deploy: the shop"),
+    ('description: "Say \\"hi\\" first"', 'Say "hi" first'),
+    ("description: 'It''s ours'", "It's ours"),
+    ("description: >-\n  Deploy\n\n  the shop.\nversion: 1", "Deploy the shop."),
+    ("description: Deploy\n  the shop\nversion: 1", "Deploy the shop"),
+    ("version: 1", ""),
+])
+def test_skill_descriptions(field, expected):
+    assert hermes_board.skill_description(f"---\nname: x\n{field}\n---\nbody\ndescription: no\n") == expected

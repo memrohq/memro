@@ -12,12 +12,16 @@ hooks instead, which fire for the parent and every subagent:
   another agent in this checkout: wait a little, then tell the model to do
   something else first. In another checkout: go ahead, git merges those.
 - on_session_end (every turn's end) / on_session_finalize: let go of the files.
+- post_tool_call: a skill the agent wrote is saved, so `memro-cli skills sync`
+  can install it in the other tools. Its text only, never its scripts.
 
 Files are named <repo>/<path in repo>, exactly as Memro's hooks for Claude Code
 and Codex name them, so they all see each other's claims. Memro being slow or
 unreachable never blocks an edit.
 """
+import glob
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -115,6 +119,49 @@ def edited_files(tool: str, args: Dict[str, Any]) -> List[str]:
     return sorted(set(files))  # one order for everyone, so two agents can't wait on each other
 
 
+def written_skills(tool: str, args: Dict[str, Any]) -> List[str]:
+    """The skills whose SKILL.md a Hermes tool call may have written."""
+    if tool != "skill_manage":
+        return []
+    calls = args.get("operations") if isinstance(args.get("operations"), list) else [args]
+    names = [str(c.get("name") or args.get("name") or "").split("/")[-1] for c in calls
+             if isinstance(c, dict) and c.get("action") in ("create", "edit", "patch")]
+    return sorted({n for n in names if re.match(r"^[a-z0-9][a-z0-9._-]*$", n)})
+
+
+def read_skill(skills: str, name: str) -> Optional[Dict[str, str]]:
+    """A skill the agent wrote: {description, file}. None for one that came with Hermes."""
+    try:
+        with open(os.path.join(skills, ".bundled_manifest"), encoding="utf-8") as f:
+            if any(line.split(":")[0].strip() == name for line in f):
+                return None
+    except OSError:
+        pass
+    found = glob.glob(os.path.join(glob.escape(skills), name, "SKILL.md")) + \
+        glob.glob(os.path.join(glob.escape(skills), "*", name, "SKILL.md"))
+    if not found:
+        return None
+    with open(found[0], encoding="utf-8") as f:
+        text = f.read()
+    description = skill_description(text)
+    return {"description": description, "file": text} if description else None
+
+
+def skill_description(text: str) -> str:
+    """The description in a SKILL.md's frontmatter: plain, quoted or folded. As the CLI reads it (skills.js)."""
+    front = re.match(r"^\ufeff?---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", text, re.S)
+    found = re.search(r"^description:(.*(?:\n(?:[ \t]+\S.*|[ \t]*$))*)", front.group(1), re.M) if front else None
+    if not found:
+        return ""
+    value = " ".join(re.sub(r"^\s*[|>][+-]?\d?[ \t]*\n", "", found.group(1)).split())
+    if len(value) > 1 and value[0] == value[-1] == '"':
+        try:
+            return str(json.loads(value))
+        except ValueError:
+            return value[1:-1]
+    return value[1:-1].replace("''", "'") if len(value) > 1 and value[0] == value[-1] == "'" else value
+
+
 def git_folder(cwd: str) -> str:
     """The checkout `cwd` is in; "" outside git."""
     folder = os.path.abspath(cwd) if cwd else ""
@@ -159,7 +206,9 @@ def _is_selected() -> bool:
 
 class HermesBoard:
     def __init__(self, get_secret: Callable[..., Optional[str]], agent: Optional[Agent] = None,
-                 sleep: Callable[[float], Any] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
+                 sleep: Callable[[float], Any] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                 home: Callable[[], str] = lambda: "") -> None:
+        self._home = home
         self._get_secret, self._given, self._sleep, self._clock = get_secret, agent, sleep, clock
         self._selected: Optional[bool] = None
 
@@ -167,7 +216,8 @@ class HermesBoard:
         add = getattr(ctx, "register_hook", None)
         if add is None:  # a Hermes without plugin hooks: memory still works
             return
-        for name in ("pre_tool_call", "subagent_start", "subagent_stop", "on_session_end", "on_session_finalize"):
+        for name in ("pre_tool_call", "subagent_start", "subagent_stop", "on_session_end", "on_session_finalize",
+                     "post_tool_call"):
             add(name, self._guarded(getattr(self, name)))
 
     @staticmethod
@@ -273,6 +323,20 @@ class HermesBoard:
         return (f"Memro: {resource} is being changed by {holder}, so this edit was not made. It frees up soon after that "
                 "agent stops editing it. Do the rest of your task first, then read the file again (it may have changed) "
                 "and retry. Don't write it through the terminal instead.")
+
+    # Skills
+
+    def post_tool_call(self, tool_name: str = "", args: Optional[Dict[str, Any]] = None, status: Optional[str] = None,
+                       **_: Any) -> None:
+        names = written_skills(tool_name, args or {}) if status in (None, "ok") else []
+        agent = self._agent() if names else None
+        if agent is None:
+            return
+        for name in names:
+            skill = read_skill(os.path.join(self._home(), "skills"), name)
+            if skill:
+                self._later(agent.client._json, "PUT", f"/skills/{name}", json_body={**skill, "from": "hermes"},
+                            agent_id=agent.agent_id, private_key=agent._private_key)
 
     def _let_go(self, session_id: str) -> None:
         with _lock:

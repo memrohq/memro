@@ -22,6 +22,26 @@ Self-hosting: set `MEMRO_BASE_URL` in `~/.hermes/.env` before the setup.
 
 Subagents and scheduled jobs read memory but don't write it.
 
+## Share skills
+
+When Hermes writes or improves a skill, its `SKILL.md` is saved to your Memro account. Install your skills in Claude Code, Codex and Hermes:
+
+```bash
+npx memro-cli skills              # what you have
+npx memro-cli skills sync         # install or update them on this computer
+npx memro-cli skills add <name>   # send a skill you wrote in Claude Code or Codex
+npx memro-cli skills remove <name>
+```
+
+A skill is instructions an agent will follow, so:
+
+- Only the name, description and text travel. Scripts stay where they are, and an installed copy can't allow tools, add hooks or run a command by being loaded.
+- A skill you have yourself, or changed after installing it, is never overwritten. Skills that look like they hold a secret are refused.
+- Skills are yours alone until you share one: `npx memro-cli login`, then `npx memro-cli skills share <name> --reason "<why>"` in the project it is for. An agent's API key can't share. A later change is yours again until you share it again.
+- Teammates connected with a team key see it in `skills` and install it with `skills sync --team`.
+
+Skills that come with Hermes aren't saved. If you turned on Hermes' approval step for skill writes, a skill you approve there is saved the next time Hermes edits it, or with `skills add`.
+
 ## Run your coding agents from chat
 
 > Fix the login bug in shop and have Codex review it
