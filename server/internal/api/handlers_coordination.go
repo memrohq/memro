@@ -141,7 +141,14 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	result, err := s.store.ClaimLeaseForUser(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, agent.UserID, req.RepoID)
+	hasStatus := strings.HasPrefix(req.Resource, "agents/") && len(req.Status) > 0
+	var result *store.ClaimResult
+	var err error
+	if hasStatus {
+		result, err = s.store.ClaimAgentStatus(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, req.Status, ttl, agent.UserID, req.RepoID)
+	} else {
+		result, err = s.store.ClaimLeaseForUser(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, agent.UserID, req.RepoID)
+	}
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to claim lease: "+err.Error())
 		return
@@ -157,12 +164,8 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 	if !result.Granted && !req.HookProbe {
 		s.blockedClaim(r, scopeKey, agent.ID, sessionID, req.Resource, result.HolderSession, result.HolderMode)
 	}
-	if result.Granted {
-		if strings.HasPrefix(req.Resource, "agents/") && len(req.Status) > 0 {
-			if err := s.store.UpdateLeaseStatus(r.Context(), scopeKey, agent.ID, sessionID, req.Resource, req.Status); err != nil {
-				httpError(w, http.StatusInternalServerError, "Failed to update agent status")
-				return
-			}
+	if result.Granted && !result.Ignored {
+		if hasStatus {
 			s.pushIfStatus(scopeKey, req.Resource, req.Status)
 			go s.notifySymbolConflicts(scopeKey, agent.ID, sessionID, req.Status)
 		}

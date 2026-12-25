@@ -36,13 +36,10 @@ func TestSymbolConflictsPostgres(t *testing.T) {
 			scope := CoordinationScopeKey(uuid.New(), nil, "")
 			const session = "codex:provider"
 			const resource = "agents/" + session
-			claim, err := s.ClaimLease(ctx, scope, resource, "provider", session, "working", time.Minute)
+			definition := symbolLease(session, "feature", tc.definition, "")
+			claim, err := s.ClaimAgentStatus(ctx, scope, resource, "provider", session, "working", definition.Status, time.Minute, nil)
 			if err != nil || !claim.Granted {
 				t.Fatalf("claim: %+v, %v", claim, err)
-			}
-			definition := symbolLease(session, "feature", tc.definition, "")
-			if err := s.UpdateLeaseStatus(ctx, scope, "provider", session, resource, definition.Status); err != nil {
-				t.Fatal(err)
 			}
 
 			// A second machine syncs via its local coordinator. A same-name

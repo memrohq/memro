@@ -343,6 +343,7 @@ func lifecycleStatusJSON(raw []byte) []byte {
 		V          any    `json:"v,omitempty"`
 		State      string `json:"state,omitempty"`
 		StateSince string `json:"state_since,omitempty"`
+		EventAtMS  any    `json:"event_at_ms,omitempty"`
 		Tool       string `json:"tool,omitempty"`
 		Machine    string `json:"machine,omitempty"`
 		Platform   string `json:"platform,omitempty"`

@@ -897,10 +897,7 @@ func TestCoordination_AgentStatusLeaseAndSevenDayHistory(t *testing.T) {
 	ctx := context.Background()
 	scope := "agent:status-" + uuid.NewString()
 	status := json.RawMessage(`{"v":1,"state":"finished","state_since":"2026-01-01T00:00:00Z","summary":"done","results":{"files_changed":2}}`)
-	if _, err := e.st.ClaimLease(ctx, scope, "agents/codex:session", "agent", "codex:session", "finished · repo — task", time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.UpdateLeaseStatus(ctx, scope, "agent", "codex:session", "agents/codex:session", status); err != nil {
+	if _, err := e.st.ClaimAgentStatus(ctx, scope, "agents/codex:session", "agent", "codex:session", "finished · repo — task", status, time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	leases, _, err := e.st.ActiveCoordination(ctx, scope, "agents")
@@ -1067,5 +1064,30 @@ func TestRepeatedAgentMessageRefreshesButPersonMessagesAlwaysArrive(t *testing.T
 	}
 	if later, err := e.st.LogIntent(ctx, scope, inbox, "agent-1", "memro-conflicts", "conflict in a.go", time.Hour, false); err != nil || later.ID == first.ID {
 		t.Fatalf("a repeat after the window = (%v, %v), want a new message", later, err)
+	}
+}
+
+// The hook posts to the claim route, so an ignored status must look granted.
+func TestCoordination_LateStatusOverHTTPIsGrantedButIgnored(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	e.register(a)
+	at := time.Now().Add(-time.Minute).UnixMilli()
+	claim := func(state string, stamp int64) map[string]any {
+		code, raw := e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{"resource": "agents/codex:late", "session_id": "codex:late", "intent": state,
+			"status": map[string]any{"v": 1, "state": state, "machine": "studio", "event_at_ms": stamp}}), nil)
+		b := map[string]any{}
+		_ = json.Unmarshal(raw, &b)
+		if code != 200 || b["granted"] != true {
+			t.Fatalf("claim %s: %d %v", state, code, b)
+		}
+		return b
+	}
+	claim("idle", at)
+	if b := claim("working", at-1); b["ignored"] != true {
+		t.Fatalf("late claim = %v", b)
+	}
+	if b := claim("working", at+1); b["ignored"] != nil {
+		t.Fatalf("next turn = %v", b)
 	}
 }
