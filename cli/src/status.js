@@ -12,6 +12,15 @@ import { memroHome } from "./home.js";
 
 export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
+// Compare only stamps from the same session and machine. Older clients have
+// no stamp and keep their existing arrival-order semantics.
+export function staleStatus(current, incoming) {
+  if (!Number.isSafeInteger(current?.event_at_ms) || !Number.isSafeInteger(incoming?.event_at_ms)
+      || current.machine && incoming.machine && current.machine !== incoming.machine) return false;
+  if (incoming.event_at_ms !== current.event_at_ms) return incoming.event_at_ms < current.event_at_ms;
+  return incoming.state === "working" && ["idle", "finished", "stopped", "crashed"].includes(current.state);
+}
+
 export function readState(session) {
   try { return JSON.parse(fs.readFileSync(stateFile(session), "utf8")); }
   catch { return { state: "", at: 0, conflicts: [] }; }

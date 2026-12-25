@@ -274,6 +274,30 @@ test("one reflog query covers a multi-ref push, ignoring missing refs and a newe
   assert.deepEqual(probes, ["rev-parse", "log", "rev-parse", "log"]);
 });
 
+test("a reported push result settles every ref, while an unknown one waits for the reflog", async () => {
+  const cases = [
+    ["reported", { exit_code: 0, tool_response: "pushed" }, true],
+    ["failed", { exit_code: 1, tool_response: "rejected" }, false],
+    ["unknown", { result_unknown: true }, true],
+  ];
+  for (const [name, result, owned] of cases) {
+    const refs = [name + "/one", name + "/two"];
+    const push = { tool: "opencode", session: "opencode:owner" };
+    await check("git push origin " + refs.join(" "), push);
+    await check("git push origin " + refs.join(" "), { ...push, post: result });
+    const force = () => check("git push -f origin " + refs.join(" "), { claims: [] });
+    // Only a definite success counts before the reflog has moved.
+    if (name === "reported") {
+      for (const ref of refs) assert.match(text(await force()), new RegExp("opencode:owner.*" + ref));
+      continue;
+    }
+    for (const ref of refs) git(repo, "update-ref", "--create-reflog", "-m", "update by push", "refs/remotes/origin/" + ref, "HEAD");
+    const warning = text(await force());
+    // After a known failure, a later push by someone else is not this session's.
+    for (const ref of refs) assert.equal(new RegExp("opencode:owner.*" + ref).test(warning), owned, name + " " + ref);
+  }
+});
+
 test("push evidence travels by opaque intent only for the same repository with sharing enabled", async () => {
   const source = "codex:publisher";
   const recipient = "codex:recipient";

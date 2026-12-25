@@ -38,12 +38,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { symbolStatus } from "./symbol-status.js";
-import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, stateFile, writeState } from "./status.js";
+import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
-import { observePR, ownedPRs, prIntent, prNotices } from "./pr-events.js";
+import { observePR, ownedPRs, prIntent, prNotices, usesPRSnapshots } from "./pr-events.js";
 import { installingHooks, readHookVersion } from "./hook-version.js";
 
 const CLAUDE_EDITS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -103,11 +103,19 @@ const editInput = (args) => ({ ...(toolDir(args) && { workdir: toolDir(args) }),
 export const ADAPTERS = {
   "gemini-cli": {
     in(raw) {
-      const event = { SessionStart: "SessionStart", BeforeTool: "PreToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
+      const event = { SessionStart: "SessionStart", BeforeTool: "PreToolUse", AfterTool: "PostToolUse", BeforeAgent: "UserPromptSubmit", AfterAgent: "Stop", SessionEnd: "SessionEnd", Notification: "Notification" }[raw.hook_event_name];
       if (!event) return null;
       const args = asObject(raw.tool_input);
       const tool = raw.tool_name === "run_shell_command" ? "Bash" : ["write_file", "replace"].includes(raw.tool_name) ? "Edit" : raw.tool_name;
-      return { ...raw, hook_event_name: event, tool_name: tool, tool_input: tool === "Bash" ? { command: args.command, workdir: toolDir(args) } : tool === "Edit" ? editInput(args) : args };
+      // Gemini has no structured exit code. A missing or unfamiliar footer
+      // cannot establish success, even if the command produced output.
+      const response = raw.tool_response;
+      const exit = [response?.llmContent, response?.returnDisplay].filter(v => typeof v === "string")
+        .map(text => text.match(/^Exit Code:[ \t]*(-?\d+)[ \t]*$/im)?.[1]).find(v => v != null);
+      const failed = !!(raw.is_error || response?.error);
+      return { ...raw, hook_event_name: event, tool_name: tool, is_error: failed,
+        exit_code: exit, result_unknown: event === "PostToolUse" && exit == null && !failed,
+        tool_input: tool === "Bash" ? { command: args.command, workdir: toolDir(args) } : tool === "Edit" ? editInput(args) : args };
     },
     out(event, r) {
       if (!r) return null;
@@ -121,21 +129,36 @@ export const ADAPTERS = {
   },
   antigravity: {
     in(raw) {
-      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", Stop: "Stop" }[raw.hookEventName];
+      const event = { SessionStart: "SessionStart", PreInvocation: "UserPromptSubmit", PreToolUse: "PreToolUse", PostToolUse: "PostToolUse", Stop: "Stop" }[raw.hookEventName];
       if (!event || !raw.conversationId || (event === "Stop" && raw.fullyIdle === false)) return null;
+      const args = asObject(raw.toolCall?.args ?? raw.toolCall?.arguments ?? raw.toolCall?.input);
+      const name = raw.toolCall?.name;
+      const edit = ["write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name);
+      const shell = name === "run_command";
+      const input = edit ? editInput({ ...args, file_path: first(args.TargetFile, args.file_path) })
+        : shell ? { command: args.CommandLine, workdir: args.Cwd } : args;
       return { hook_event_name: event, session_id: raw.conversationId, cwd: first(raw.cwd, raw.workspacePaths?.[0]),
-        prompt: first(raw.lastUserInput), tool_name: raw.toolCall?.name,
-        tool_input: asObject(raw.toolCall?.args ?? raw.toolCall?.arguments ?? raw.toolCall?.input), status_only: true };
+        prompt: first(raw.lastUserInput), tool_name: edit ? "Edit" : shell ? "Bash" : name,
+        tool_input: input, tool_response: raw.result, is_error: !!raw.error,
+        result_unknown: event === "PostToolUse" && raw.result == null && !raw.error,
+        status_only: !name || (edit && !input.file_path) };
     },
     out(event, reply) {
+      const h = reply?.hookSpecificOutput;
+      if (event === "PreToolUse" && h?.permissionDecision === "deny") return { decision: "deny", reason: h.permissionDecisionReason };
       if (event === "Stop" || event === "PreToolUse") return { decision: "allow" };
+      if (event === "PostToolUse") return {};
       if (reply?.inbox) return { injectSteps: [{ systemMessage: { systemMessage: reply.inbox } }] };
       return null;
     },
   },
   vscode: {
     in(raw) {
-      return raw.session_id && !raw.parent_agent_id ? { ...raw, status_only: true } : null;
+      if (!raw.session_id || raw.parent_agent_id) return null;
+      const args = asObject(raw.tool_input);
+      const edit = ["Write", "Edit"].includes(raw.tool_name);
+      return { ...raw, tool_input: edit ? editInput(args) : args,
+        status_only: raw.hook_event_name === "Stop" };
     },
   },
   windsurf: {
@@ -220,8 +243,12 @@ const LATE = Symbol("late");
 
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
 export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
+  const received = Date.now();
   const adapter = ADAPTERS[tool];
-  const input = adapter ? adapter.in(raw) : raw;
+  const mapped = adapter ? adapter.in(raw) : raw;
+  const stamp = raw?.memro_event_at_ms;
+  const input = mapped && { ...mapped, memro_event_at_ms:
+    Number.isSafeInteger(stamp) && stamp > 0 && stamp <= received ? stamp : received };
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
@@ -497,6 +524,8 @@ function writeTask(session, task) {
 async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
   const now = Date.now();
   const previous = readState(session);
+  const event_at_ms = details.eventAt ?? now;
+  if (staleStatus(previous, { event_at_ms, state })) return;
   const stateSince = previous.state === state && previous.state_since ? previous.state_since : new Date(now).toISOString();
   let shareIntents = true;
   let localEnabled = true;
@@ -575,7 +604,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     : (state === "working" && conflicts.length ? "conflict" : null);
   const parentSession = herdrParentSession(session, workspace);
   const status = {
-    v: 1, state, state_since: stateSince, waiting_reason: waitingReason,
+    v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
     ...(parentSession ? { parent_session: parentSession } : {}),
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
@@ -594,7 +623,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       status.now_at = new Date(now).toISOString();
     }
   }
-  const safeStatus = shareIntents ? status : { v: 1, state, state_since: stateSince, tool,
+  const safeStatus = shareIntents ? status : { v: 1, state, event_at_ms, state_since: stateSince, tool,
     machine: status.machine, platform: status.platform, hook: status.hook,
     ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
@@ -612,6 +641,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const label = tagged(legacyState + (shareIntents ? " \u00b7 " + repoName + (legacyTask ? " \u2014 " + legacyTask : "") : ""),
     shareIntents && checkout, shareIntents && "memro-branch:" + encodeURIComponent(branch),
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
+  // A newer stop may have finished while Git or workspace probes were running.
+  if (staleStatus(readState(session), status)) return;
   writeState(session, { ...previous, ...status, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
@@ -629,7 +660,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   } catch (error) {
     // A locally cached card does not prove the coordinator received it.
     const current = readState(session);
-    if (current.at === now) writeState(session, { ...current, status_failed: true });
+    if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: true });
     throw error;
   }
 }
@@ -739,7 +770,7 @@ function testStatus(input, previous) {
   const failed = input.is_error === true || input.error != null || result.is_error === true
     || result.success === false || (code != null && Number(code) !== 0);
   const pending = result.session_id != null && code == null;
-  const passed = input.hook_event_name === "PostToolUse" && !pending ? !failed : null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 
@@ -1340,10 +1371,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   reportTo = cfg;
   const session = sessionOf(input, tool);
   const event = input.hook_event_name;
+  const eventAt = input.memro_event_at_ms ?? Date.now();
+  if (input.memro_event_at_ms == null) input = { ...input, memro_event_at_ms: eventAt };
 
   // Only a verified mutation can create a broadcast. The local coordinator
   // carries the structured status. Broadcast intents use the existing cloud inbox.
-  if (event === "PostToolUse" || ["cursor", "gemini-cli", "opencode", "antigravity"].includes(tool)) {
+  if (event === "PostToolUse" || usesPRSnapshots(tool)) {
     let sharing = true;
     try { sharing = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).share_intents !== false; }
     catch (err) { sharing = err.code === "ENOENT"; }
@@ -1376,7 +1409,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const currentTask = readTask(session);
     const summary = lastMessageOf(input, tool);
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
-      await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true }).catch(() => {});
+      await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
     await releaseFiles(cfg, session, { all: true });
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
@@ -1411,7 +1444,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       : [];
     const shared = shareActivity(cfg, session, said);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
-      newPrompt: Boolean(typed),
+      eventAt, newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
       summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
@@ -1547,6 +1580,8 @@ export function toolCheckouts(input, tool, last = {}) {
 
 async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const last = readState(session);
+  const eventAt = input.memro_event_at_ms;
+  if (staleStatus(last, { event_at_ms: eventAt, state: "working" })) return;
   const previousTask = readTask(session);
   const task = exposedTaskOf(input) || previousTask || last.task || "";
   if (task && task !== previousTask) writeTask(session, task);
@@ -1567,7 +1602,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   // A hook is a short-lived process. Finish the bounded claim before returning,
   // including when a test or PR completes after the first working claim.
   try {
-    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { now, test, workspaceFor, roots, switched });
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched });
   } catch {
     log({ tool, session, outcome: "status-unavailable" }, true);
   }
@@ -2250,8 +2285,11 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
         if (cfg) {
           await coordination.runCloudConflictWorker({ cwd, session, cfg });
           // A detached scan may finish after an approval, stop or session end.
-          if (readState(session).state === "working") {
-            await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool).catch(() => {});
+          const current = readState(session);
+          if (current.state === "working") {
+            // A detached refresh belongs to the original work, not a new turn.
+            await postStatus(cfg, session, "working", repoOf(cwd), readTask(session), cwd, tool,
+              { eventAt: current.event_at_ms }).catch(() => {});
           }
         }
       } catch (error) {
@@ -2260,7 +2298,11 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
         if (lockFile) fs.rmSync(lockFile, { force: true });
       }
     } else {
-      const out = await run(JSON.parse(text), loadConfig(), process.argv[2] || "claude-code");
+      const raw = JSON.parse(text);
+      // For native adapters the hook process is our earliest clock. Reading
+      // stdin or loading modules may take longer for one event than the next.
+      raw.memro_event_at_ms ??= Math.trunc(performance.timeOrigin);
+      const out = await run(raw, loadConfig(), process.argv[2] || "claude-code");
       if (out) stdout.write(JSON.stringify(out) + "\n");
     }
   } catch {

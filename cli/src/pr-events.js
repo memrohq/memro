@@ -10,7 +10,8 @@ import { shellCommand, gitCommandSegments } from "./conflicts.js";
 const LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*\b/;
 const PREFIX = "inbox/memro-pr/";
 const hash = (text) => createHash("sha256").update(text).digest("hex").slice(0, 24);
-const PRE_ONLY = new Set(["cursor", "opencode", "gemini-cli", "antigravity"]);
+const SNAPSHOT_FALLBACK = new Set(["cursor", "opencode", "gemini-cli", "antigravity"]);
+export const usesPRSnapshots = (tool) => SNAPSHOT_FALLBACK.has(tool);
 
 function mutation(input) {
   const args = input.tool_input || {};
@@ -64,14 +65,15 @@ function event({ action, push }, url, revision) {
   return { action, url, id, ...(push && { push: true }) };
 }
 
-// Pre-only integrations compare two snapshots around a relevant operation.
+// Older registrations can lack post hooks. Discard their pending snapshot
+// when a definitive result arrives, including failures.
 // A prompt or ordinary tool with no pending mutation never runs gh.
 export function observePR(input, tool, session, run) {
   const type = input.hook_event_name;
-  const beforeOnly = PRE_ONLY.has(tool);
+  const beforeOnly = usesPRSnapshots(tool) && (type !== "PostToolUse" || input.result_unknown);
   if (!beforeOnly && type !== "PostToolUse") return null;
   if (beforeOnly) {
-    if (!["PreToolUse", "Stop", "UserPromptSubmit"].includes(type)) return null;
+    if (!["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"].includes(type)) return null;
     const state = readState(session);
     const pending = state.pending_pr;
     const next = type === "PreToolUse" && mutation(input);
@@ -88,6 +90,10 @@ export function observePR(input, tool, session, run) {
     return event(pending.change, after.url, after.revision);
   }
 
+  if (usesPRSnapshots(tool)) {
+    const state = readState(session);
+    if (state.pending_pr) writeState(session, { ...state, pending_pr: null });
+  }
   const change = mutation(input);
   if (!change) return null;
   const result = input.tool_response ?? input.tool_result ?? input.output;

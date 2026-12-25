@@ -15,6 +15,9 @@ export default {
     await ctx.tool.hook("execute.before", (event) =>
       MemroPlugin.beforeTool(directory, event.sessionID, event.tool, event.input));
 
+    await ctx.tool.hook("execute.after", (event) =>
+      MemroPlugin.afterTool(directory, event.sessionID, event.tool, event.input, event.result, event.error));
+
     const controller = new AbortController();
     const types = ["session.created", "session.idle", "session.deleted"];
     void (async () => {

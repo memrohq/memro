@@ -18,6 +18,8 @@ checks the destination. An inbox message cannot wake a plain terminal by itself.
 Remote control needs a separate authenticated command runner. These hooks do
 not apply remote approvals, denials or stops.
 
+Run `memro connect` again to register new events on an existing installation.
+
 With gh means the hook needs a later event and a changed GitHub CLI snapshot.
 The fixture supplies that snapshot locally. It never signs in to GitHub.
 
@@ -51,14 +53,14 @@ Patch headers identify the edited files. A shell script can hide writes.
 
 ## Gemini CLI
 
-Pre-only. The hook sees the command before it runs. It cannot report the test result.
+AfterTool reports shell output. Without an error or a readable Exit Code line, the test outcome stays unknown. PRs can require a changed gh snapshot.
 
 | Guarantee | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Status | Yes | Yes | Not run on PRs |
 | File claims | Yes | Yes | Not run on PRs |
 | Conflict warnings | Yes | Yes | Not run on PRs |
-| PR events | With gh | With gh | Not run on PRs |
+| PR events | Yes | Yes | Not run on PRs |
 | Git warnings | Yes | Yes | Not run on PRs |
 | Wake | Verified pane | Verified pane | Not run on PRs |
 | Remote control | No | No | Not run on PRs |
@@ -79,43 +81,43 @@ Pre-only. The hook sees planned writes and shell commands, without their results
 
 ## OpenCode
 
-Pre-only. The plugin can refuse a conflicting edit but cannot observe the result of the command.
+The plugin must be enabled. The V1 and V2 fixtures cover shell completion events.
 
 | Guarantee | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Status | Yes | Yes | Not run on PRs |
 | File claims | Yes | Yes | Not run on PRs |
 | Conflict warnings | Yes | Yes | Not run on PRs |
-| PR events | With gh | With gh | Not run on PRs |
+| PR events | Yes | Yes | Not run on PRs |
 | Git warnings | Yes | Yes | Not run on PRs |
 | Wake | Verified pane | Verified pane | Not run on PRs |
 | Remote control | No | No | Not run on PRs |
 
 ## Antigravity
 
-Pre-only. Tool activity updates status. The tested write does not claim a file, and the command cannot confirm PRs. Git advice arrives at the next prompt.
+Git advice arrives at the next prompt. Older versions may omit command output.
 
 | Guarantee | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Status | Yes | Yes | Not run on PRs |
-| File claims | No | No | Not run on PRs |
-| Conflict warnings | No | No | Not run on PRs |
-| PR events | No | No | Not run on PRs |
+| File claims | Yes | Yes | Not run on PRs |
+| Conflict warnings | Yes | Yes | Not run on PRs |
+| PR events | Yes | Yes | Not run on PRs |
 | Git warnings | Next prompt | Next prompt | Not run on PRs |
 | Wake | Verified pane | Verified pane | Not run on PRs |
 | Remote control | No | No | Not run on PRs |
 
 ## VS Code Copilot
 
-Lifecycle-only. Prompts and stops update status. No tool events reach the hook.
+The PascalCase compatibility hooks use Claude-style Write and Edit events. Nested sessions with a parent agent ID are excluded.
 
 | Guarantee | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Status | Yes | Yes | Not run on PRs |
-| File claims | No | No | Not run on PRs |
-| Conflict warnings | No | No | Not run on PRs |
-| PR events | No | No | Not run on PRs |
-| Git warnings | No | No | Not run on PRs |
+| File claims | Yes | Yes | Not run on PRs |
+| Conflict warnings | Yes | Yes | Not run on PRs |
+| PR events | Yes | Yes | Not run on PRs |
+| Git warnings | Yes | Yes | Not run on PRs |
 | Wake | Verified pane | Verified pane | Not run on PRs |
 | Remote control | No | No | Not run on PRs |
 
