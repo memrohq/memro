@@ -5,6 +5,7 @@ package api_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -175,5 +176,51 @@ func TestMachineCoordinationStreamDeliversWithinASecondAtP95(t *testing.T) {
 	t.Logf("machine push latency over %d changes: p50 %v, p95 %v, max %v", samples, p50, p95, latencies[samples-1])
 	if p95 >= time.Second {
 		t.Fatalf("p95 push latency %v, want under 1s", p95)
+	}
+}
+
+// #277: a bare tool name from an old MCP client is qualified with its
+// credential, so two clients on one account are two holders, not one "codex".
+func TestBareToolSessionsAreQualifiedByCredential(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("bare-session"))
+	first, second := e.createKey(session), e.createKey(session)
+	for i, key := range []string{first, second} {
+		code, body := e.do(nil, "", http.MethodPost, "/coordination/claim", j(map[string]any{
+			"resource": fmt.Sprintf("shop/bare-%d.js", i), "intent": "old MCP client", "session_id": "codex",
+		}), bearer(key))
+		e.must(http.StatusOK, code, body, "claim with a bare tool name")
+	}
+	code, body := e.do(nil, "", http.MethodGet, "/coordination/active", nil, bearer(first))
+	e.must(http.StatusOK, code, body, "active")
+	var active struct {
+		Claims []struct {
+			Resource  string `json:"resource"`
+			SessionID string `json:"session_id"`
+		} `json:"claims"`
+	}
+	if err := json.Unmarshal(body, &active); err != nil {
+		t.Fatal(err)
+	}
+	holders := map[string]bool{}
+	for _, c := range active.Claims {
+		if !strings.HasPrefix(c.Resource, "shop/bare-") {
+			continue
+		}
+		if c.SessionID == "codex" || !strings.HasPrefix(c.SessionID, "codex:key:") {
+			t.Fatalf("bare session stored as %q, want codex:key:<id>", c.SessionID)
+		}
+		holders[c.SessionID] = true
+	}
+	if len(holders) != 2 {
+		t.Fatalf("two keys sending bare \"codex\" became %d holders, want 2: %s", len(holders), body)
+	}
+	// IDs that already name their session are untouched.
+	code, body = e.do(nil, "", http.MethodPost, "/coordination/claim", j(map[string]any{
+		"resource": "shop/full.js", "intent": "hook client", "session_id": "codex:019b",
+	}), bearer(first))
+	e.must(http.StatusOK, code, body, "claim with a full session")
+	if code, body = e.do(nil, "", http.MethodGet, "/coordination/active", nil, bearer(first)); !strings.Contains(string(body), `"codex:019b"`) {
+		t.Fatalf("full session changed (%d): %s", code, body)
 	}
 }
