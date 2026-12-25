@@ -520,11 +520,11 @@ function saveCredentials(creds) {
   writeCredentials(file, creds);
 }
 
-/** The saved credentials. A key still in the file moves to the keychain (#284). */
+/** The saved credentials, with the key read from the keychain when it is there.
+ * Only `memro connect` moves a key into the keychain (#284): other programs
+ * that read credentials.json (the desktop app) must not lose it under them. */
 function loadCredentials() {
-  const creds = readCredentials(CREDENTIALS());
-  if (creds?.api_key && creds.api_key_store !== KEYCHAIN && keychain()) saveCredentials(creds);
-  return creds;
+  return readCredentials(CREDENTIALS());
 }
 
 export async function workspaceSSHSession(opts, { file = SSH_SESSION(), requestFn = request, prompt = promptText, environment = process.env } = {}) {
@@ -865,7 +865,14 @@ async function connect(opts) {
       // Anything else (an outage, a rate limit) says nothing about the key;
       // signing in again would mint a second one.
       else if (!who.ok) throw new Error(`Memro API returned ${who.status}. Try again in a moment.`);
-      else ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+      else {
+        ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+        // A key saved before #284 moves out of the file into the keychain.
+        if (creds.api_key_store !== KEYCHAIN && keychain()) {
+          saveCredentials(creds);
+          if (readCredentials(CREDENTIALS(), false)?.api_key_store === KEYCHAIN) ui.info("Moved your Memro key into the system keychain");
+        }
+      }
     } else {
       creds = null;
     }
