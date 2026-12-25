@@ -44,6 +44,7 @@ import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
+import { readCredentials } from "./keychain.js";
 import { observePR, ownedPRs, prIntent, prNotices, usesPRSnapshots } from "./pr-events.js";
 import { installingHooks, readHookVersion } from "./hook-version.js";
 
@@ -417,8 +418,7 @@ export { orcaTerminal } from "./workspace.js";
 
 /** The saved key and API: $MEMRO_API_KEY / $MEMRO_API_URL, else memro connect's credentials. */
 export function loadConfig(env = process.env) {
-  let creds = {};
-  try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), env.MEMRO_API_KEY ? false : undefined) || {};
   // `memro connect --offline` (#364): no account, everything stays on this machine.
   if (!env.MEMRO_API_KEY && creds.mode === "local") return { api: "", apiKey: "", localOnly: true };
   const apiKey = env.MEMRO_API_KEY || creds.api_key;

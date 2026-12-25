@@ -29,6 +29,7 @@ import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { deviceApprovalQR } from "./qr.js";
+import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, writeCredentials } from "./keychain.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -516,12 +517,14 @@ async function deviceLogin(api, { noQR = false } = {}) {
 function saveCredentials(creds) {
   const file = CREDENTIALS();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(creds, null, 2) + "\n", { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  writeCredentials(file, creds);
 }
 
+/** The saved credentials, with the key read from the keychain when it is there.
+ * Only `memro connect` moves a key into the keychain (#284): other programs
+ * that read credentials.json (the desktop app) must not lose it under them. */
 function loadCredentials() {
-  try { return JSON.parse(fs.readFileSync(CREDENTIALS(), "utf8")); } catch { return null; }
+  return readCredentials(CREDENTIALS());
 }
 
 export async function workspaceSSHSession(opts, { file = SSH_SESSION(), requestFn = request, prompt = promptText, environment = process.env } = {}) {
@@ -862,7 +865,14 @@ async function connect(opts) {
       // Anything else (an outage, a rate limit) says nothing about the key;
       // signing in again would mint a second one.
       else if (!who.ok) throw new Error(`Memro API returned ${who.status}. Try again in a moment.`);
-      else ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+      else {
+        ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+        // A key saved before #284 moves out of the file into the keychain.
+        if (creds.api_key_store !== KEYCHAIN && keychain()) {
+          saveCredentials(creds);
+          if (readCredentials(CREDENTIALS(), false)?.api_key_store === KEYCHAIN) ui.info("Moved your Memro key into the system keychain");
+        }
+      }
     } else {
       creds = null;
     }
@@ -1522,6 +1532,7 @@ async function doctor(opts) {
     const who = await request(creds.api_url, "/auth/whoami", { key: creds.api_key }).catch((err) => ({ error: err.message }));
     const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run \`npx memro-cli connect\``);
     ui.line(`Signed in  ${ui.c.dim(`agent ${creds.agent_id.slice(0, 12)}… · ${host(creds.api_url)} ·`)} ${state}`);
+    ui.line(`Key kept  ${ui.c.dim(keyStorage(CREDENTIALS()) === KEYCHAIN ? "in the system keychain" : "in ~/.memro/credentials.json (no system keychain here)")}`);
   } else {
     ui.line(`Signed in  ${ui.c.dim("no saved key in ~/.memro/credentials.json")}`);
   }
@@ -1658,7 +1669,7 @@ async function disconnect(opts) {
     }
   }
   if (scope === "user" && !opts.clients && fs.existsSync(CREDENTIALS())) {
-    fs.rmSync(CREDENTIALS());
+    removeCredentials(CREDENTIALS());
     console.log("  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
   }
 }

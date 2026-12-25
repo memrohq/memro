@@ -20,6 +20,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { readCredentials } from "./keychain.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
@@ -787,8 +788,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
 
 /** The cloud key memro connect saved, like the hook's loadConfig. */
 export function cloudConfig(env = process.env) {
-  let creds = {};
-  try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), env.MEMRO_API_KEY ? false : undefined) || {};
   const apiKey = env.MEMRO_API_KEY || creds.api_key;
   const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
   return apiKey ? { api, apiKey } : null;

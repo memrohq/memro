@@ -26,7 +26,13 @@ function apiKey() {
   if (process.env.CLAUDE_PLUGIN_OPTION_API_KEY) return process.env.CLAUDE_PLUGIN_OPTION_API_KEY;
   if (process.env.MEMRO_API_KEY) return process.env.MEMRO_API_KEY;
   try {
-    return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8")).api_key;
+    const creds = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".memro", "credentials.json"), "utf8"));
+    if (creds.api_key || creds.api_key_store !== "keychain") return creds.api_key;
+    // memro-cli keeps the key in the OS keychain (#284).
+    const account = String(creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
+    const [cmd, args] = process.platform === "darwin" ? ["security", ["find-generic-password", "-s", "memro", "-a", account, "-w"]]
+      : ["secret-tool", ["lookup", "service", "memro", "account", account]];
+    return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).trim() || null;
   } catch {
     return null;
   }
