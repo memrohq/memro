@@ -11,7 +11,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed 
 import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, readLocal } from "./local.js";
-import { installedMemrod, run } from "./run.js";
+import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
@@ -49,6 +49,8 @@ Usage
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli board         A live board in the terminal: agents by machine, the
+                             message feed, and a chat line to message an agent
   npx memro-cli timeline <session>
                              What one agent was told, claimed, warned about and did
   npx memro-cli plan <paths...>
@@ -1528,6 +1530,7 @@ export async function main(argv) {
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
+    case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
