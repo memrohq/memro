@@ -15,7 +15,7 @@ process.env.MEMRO_TASK_CHECK_MS = "60";
 delete process.env.MEMRO_HOOKS_DIR;
 const { serve, startRemoteRunner } = await import("../src/local.js");
 const { writeState } = await import("../src/status.js");
-test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 }));
+test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
 
 const session = "codex:0123abcd4567";
 const settings = (extra) => {
