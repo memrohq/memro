@@ -24,13 +24,14 @@ test("login signs in with an emailed code and saves a private session", async ()
   });
   assert.deepEqual(calls, [[`${API}/auth/login`, { email: "you@memro.test" }], [`${API}/auth/verify`, { email: "you@memro.test", code: "123456" }]]);
   const file = path.join(home, ".memro", "session.json");
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600); // Windows has no POSIX modes
   assert.equal(personToken(API, {}), "person-token");
   assert.equal(personToken("https://other.test", {}), "", "a session is only used for its own server");
   fs.rmSync(file);
 });
 
 test("the desktop app's session for the same server is reused", () => {
+  fs.rmSync(path.join(home, ".memro", "session.json"), { force: true }); // independent of the login test
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
   fs.writeFileSync(path.join(home, ".memro", "desktop-workspace-session.json"), JSON.stringify({ api: API + "/", token: "desktop-token" }));
   assert.equal(personToken(API, {}), "desktop-token");
