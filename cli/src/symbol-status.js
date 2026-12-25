@@ -37,8 +37,14 @@ export function projectSymbols(changed, used) {
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
     if (!prior || flag === true || prior.contract_changed === null) {
-      const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4) : null;
-      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(changes?.length && { changes }) });
+      // Callers on another branch still use the old name and path, so the
+      // server needs both to match a rename or a move (#292).
+      const oldName = !contract && nameOK(r.previous_name) && r.previous_name !== r.name ? r.previous_name : "";
+      const oldFile = contract ? "" : relative(r.previous_file);
+      const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4)
+        : oldName ? ["renamed to " + r.name] : [];
+      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(changes.length && { changes }),
+        ...(oldName && { previous_name: oldName }), ...(oldFile && oldFile !== file && { previous_file: oldFile }) });
     }
   }
   for (const r of used) {
@@ -54,7 +60,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v1", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v2", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {

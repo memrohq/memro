@@ -229,6 +229,27 @@ jobs:
           name: coordination-v3-fake-worktrees
           path: bench/runs/coordination/ci-worktrees-v3/results.jsonl
 
+  coordination-semantic:
+    name: Semantic conflicts (precision and recall)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: npm ci
+        working-directory: cli
+      - run: node bench/coordination/semantic.mjs --check --out bench/runs/coordination/ci-semantic/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coordination-semantic
+          path: bench/runs/coordination/ci-semantic/results.json
+
   dashboard:
     name: Dashboard
     runs-on: ubuntu-latest
