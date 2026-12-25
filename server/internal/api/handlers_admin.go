@@ -359,3 +359,25 @@ func (s *Server) forgetSuspension() {
 	s.susp = nil
 	s.suspMu.Unlock()
 }
+
+// POST /admin/memory-projects/backfill?apply=true — give existing memories a
+// project where that is certain (ADR 0044 step 8). Without apply=true it is a
+// dry run that reports what it would assign and writes nothing.
+func (s *Server) adminBackfillMemoryProjects(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.requirePlatformAdmin(w, r, a) {
+		return
+	}
+	apply := r.URL.Query().Get("apply") == "true"
+	report, err := s.store.BackfillMemoryProjects(r.Context(), !apply)
+	if err != nil {
+		slog.Error("memory project backfill", "err", err)
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if apply {
+		s.auditChange(r, a, "memory.project_backfill", nil, nil, map[string]int{
+			"from_source": report.FromSource, "from_text": report.FromText, "edges_dropped": report.EdgesDropped}, "")
+	}
+	writeJSON(w, http.StatusOK, report)
+}
