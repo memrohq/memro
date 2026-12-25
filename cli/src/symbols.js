@@ -330,7 +330,9 @@ function compare(file, previous, before, after) {
     old.delete(key(from));
     const changes = [];
     if (row.name !== from.name) changes.push("renamed");
-    if (previous !== file) changes.push("moved");
+    // Go callers import the package, so a file moved inside it breaks none of them.
+    const samePackage = file.endsWith(".go") && path.posix.dirname(file) === path.posix.dirname(previous);
+    if (previous !== file && !samePackage) changes.push("moved");
     if (row.exported !== from.exported) changes.push(row.exported ? "exported" : "unexported");
     for (const [field, reason] of comparisons) if (row[field] !== from[field]) changes.push(reason);
     if (!changes.length && row.body !== from.body) changes.push("body");

@@ -1,0 +1,709 @@
+{
+  "summary": {
+    "conflicts": 28,
+    "quiet": 34,
+    "high": {
+      "caught": 28,
+      "false_alarms": 0,
+      "recall": 1,
+      "false_positive_rate": 0,
+      "precision": 1
+    },
+    "any": {
+      "caught": 28,
+      "false_alarms": 0,
+      "recall": 1,
+      "false_positive_rate": 0,
+      "precision": 1
+    }
+  },
+  "types": [
+    {
+      "type": "signature change + new caller",
+      "conflict": true,
+      "cases": 4,
+      "high": 4,
+      "any": 4
+    },
+    {
+      "type": "rename + new import",
+      "conflict": true,
+      "cases": 4,
+      "high": 4,
+      "any": 4
+    },
+    {
+      "type": "removed export + new caller",
+      "conflict": true,
+      "cases": 4,
+      "high": 4,
+      "any": 4
+    },
+    {
+      "type": "deleted file + new caller",
+      "conflict": true,
+      "cases": 4,
+      "high": 4,
+      "any": 4
+    },
+    {
+      "type": "moved file + new caller",
+      "conflict": true,
+      "cases": 4,
+      "high": 4,
+      "any": 4
+    },
+    {
+      "type": "body-only change",
+      "conflict": false,
+      "cases": 4,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "same name in another package",
+      "conflict": false,
+      "cases": 4,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "other symbol of a changed file",
+      "conflict": false,
+      "cases": 4,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "name only in a comment or string",
+      "conflict": false,
+      "cases": 4,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "unrelated edits",
+      "conflict": false,
+      "cases": 4,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "file moved inside its package",
+      "conflict": false,
+      "cases": 1,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "column rename + query",
+      "conflict": true,
+      "cases": 3,
+      "high": 3,
+      "any": 3
+    },
+    {
+      "type": "query on another column",
+      "conflict": false,
+      "cases": 3,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "same column in another table",
+      "conflict": false,
+      "cases": 3,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "route removed + client",
+      "conflict": true,
+      "cases": 2,
+      "high": 2,
+      "any": 2
+    },
+    {
+      "type": "client of another route",
+      "conflict": false,
+      "cases": 2,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "route moved in its file",
+      "conflict": false,
+      "cases": 2,
+      "high": 0,
+      "any": 0
+    },
+    {
+      "type": "env var renamed + read",
+      "conflict": true,
+      "cases": 3,
+      "high": 3,
+      "any": 3
+    },
+    {
+      "type": "read of another env var",
+      "conflict": false,
+      "cases": 3,
+      "high": 0,
+      "any": 0
+    }
+  ],
+  "results": [
+    {
+      "id": "signature change + new caller/js",
+      "type": "signature change + new caller",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "rename + new import/js",
+      "type": "rename + new import",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "removed export + new caller/js",
+      "type": "removed export + new caller",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "deleted file + new caller/js",
+      "type": "deleted file + new caller",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "moved file + new caller/js",
+      "type": "moved file + new caller",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "body-only change/js",
+      "type": "body-only change",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same name in another package/js",
+      "type": "same name in another package",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "other symbol of a changed file/js",
+      "type": "other symbol of a changed file",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "name only in a comment or string/js",
+      "type": "name only in a comment or string",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "unrelated edits/js",
+      "type": "unrelated edits",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "signature change + new caller/ts",
+      "type": "signature change + new caller",
+      "lang": "ts",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "rename + new import/ts",
+      "type": "rename + new import",
+      "lang": "ts",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "removed export + new caller/ts",
+      "type": "removed export + new caller",
+      "lang": "ts",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "deleted file + new caller/ts",
+      "type": "deleted file + new caller",
+      "lang": "ts",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "moved file + new caller/ts",
+      "type": "moved file + new caller",
+      "lang": "ts",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "body-only change/ts",
+      "type": "body-only change",
+      "lang": "ts",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same name in another package/ts",
+      "type": "same name in another package",
+      "lang": "ts",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "other symbol of a changed file/ts",
+      "type": "other symbol of a changed file",
+      "lang": "ts",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "name only in a comment or string/ts",
+      "type": "name only in a comment or string",
+      "lang": "ts",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "unrelated edits/ts",
+      "type": "unrelated edits",
+      "lang": "ts",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "signature change + new caller/py",
+      "type": "signature change + new caller",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "rename + new import/py",
+      "type": "rename + new import",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "removed export + new caller/py",
+      "type": "removed export + new caller",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "deleted file + new caller/py",
+      "type": "deleted file + new caller",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "moved file + new caller/py",
+      "type": "moved file + new caller",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high total"
+      ]
+    },
+    {
+      "id": "body-only change/py",
+      "type": "body-only change",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same name in another package/py",
+      "type": "same name in another package",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "other symbol of a changed file/py",
+      "type": "other symbol of a changed file",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "name only in a comment or string/py",
+      "type": "name only in a comment or string",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "unrelated edits/py",
+      "type": "unrelated edits",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "signature change + new caller/go",
+      "type": "signature change + new caller",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high Total"
+      ]
+    },
+    {
+      "id": "rename + new import/go",
+      "type": "rename + new import",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high Total"
+      ]
+    },
+    {
+      "id": "removed export + new caller/go",
+      "type": "removed export + new caller",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high Total"
+      ]
+    },
+    {
+      "id": "deleted file + new caller/go",
+      "type": "deleted file + new caller",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high Total"
+      ]
+    },
+    {
+      "id": "moved file + new caller/go",
+      "type": "moved file + new caller",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high Total"
+      ]
+    },
+    {
+      "id": "body-only change/go",
+      "type": "body-only change",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same name in another package/go",
+      "type": "same name in another package",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "other symbol of a changed file/go",
+      "type": "other symbol of a changed file",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "name only in a comment or string/go",
+      "type": "name only in a comment or string",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "unrelated edits/go",
+      "type": "unrelated edits",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "file moved inside its package/go",
+      "type": "file moved inside its package",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "column rename + query/go",
+      "type": "column rename + query",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high column:users.email"
+      ]
+    },
+    {
+      "id": "column rename + query/py",
+      "type": "column rename + query",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high column:users.email"
+      ]
+    },
+    {
+      "id": "column rename + query/js",
+      "type": "column rename + query",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high column:users.email"
+      ]
+    },
+    {
+      "id": "query on another column/go",
+      "type": "query on another column",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "query on another column/py",
+      "type": "query on another column",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "query on another column/js",
+      "type": "query on another column",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same column in another table/go",
+      "type": "same column in another table",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same column in another table/py",
+      "type": "same column in another table",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "same column in another table/js",
+      "type": "same column in another table",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "route removed + client/js",
+      "type": "route removed + client",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high route:/orders/recent"
+      ]
+    },
+    {
+      "id": "client of another route/js",
+      "type": "client of another route",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "route moved in its file/js",
+      "type": "route moved in its file",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "route removed + client/go",
+      "type": "route removed + client",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high route:/orders/recent"
+      ]
+    },
+    {
+      "id": "client of another route/go",
+      "type": "client of another route",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "route moved in its file/go",
+      "type": "route moved in its file",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "env var renamed + read/js",
+      "type": "env var renamed + read",
+      "lang": "js",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high env:SHOP_LIMIT"
+      ]
+    },
+    {
+      "id": "read of another env var/js",
+      "type": "read of another env var",
+      "lang": "js",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "env var renamed + read/py",
+      "type": "env var renamed + read",
+      "lang": "py",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high env:SHOP_LIMIT"
+      ]
+    },
+    {
+      "id": "read of another env var/py",
+      "type": "read of another env var",
+      "lang": "py",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    },
+    {
+      "id": "env var renamed + read/go",
+      "type": "env var renamed + read",
+      "lang": "go",
+      "conflict": true,
+      "severity": "high",
+      "warnings": [
+        "high env:SHOP_LIMIT"
+      ]
+    },
+    {
+      "id": "read of another env var/go",
+      "type": "read of another env var",
+      "lang": "go",
+      "conflict": false,
+      "severity": null,
+      "warnings": []
+    }
+  ]
+}
