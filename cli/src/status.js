@@ -88,9 +88,28 @@ function targets(branch, configured, worktrees, originHead, upstream) {
   // but never prefer a feature branch's own published tip.
   const defaultRef = originHead.trim() || "origin/main";
   const tracksDefault = upstream.trim() === defaultRef && defaultRef !== "origin/" + branch;
-  return [...new Set([configured.trim(), tracksDefault && defaultRef, primary !== branch && primary,
-    defaultRef, "origin/main", "main", upstream.trim()].filter(Boolean))];
+  const refs = (...list) => [...new Set(list.filter(Boolean))];
+  return {
+    certain: refs(configured.trim(), tracksDefault && defaultRef),
+    // `git push -u` replaces the tracked base with the branch's own copy, so
+    // which of these it was cut from has to be worked out.
+    likely: refs(primary !== branch && primary, defaultRef, "origin/main", branch !== "main" && "main"),
+    fallback: refs("main", upstream.trim()),
+  };
 }
+
+/** The first certain base, else the likely one this branch split off from last:
+ * an old branch left in the primary checkout would make everything merged
+ * since look like this branch's work. `bases` are the merge bases by ref. */
+function pickBase({ certain, likely, fallback }, bases) {
+  const found = (refs) => refs.map((ref) => bases.get(ref)).filter(Boolean);
+  const sure = found(certain)[0];
+  if (sure) return [sure];
+  const close = [...new Set(found(likely))];
+  return close.length ? close : found(fallback).slice(0, 1);
+}
+// Every merge base is an ancestor of HEAD: children come first, so the newest split is on top.
+const NEWEST = ["rev-list", "--topo-order", "--max-count=1"];
 
 /** Return only repo-relative paths and changed line ranges, never diff content. */
 export function changedRanges(cwd) {
@@ -108,11 +127,9 @@ export function changedRanges(cwd) {
   const candidates = targets(branch, configured, git("worktree", "list", "--porcelain"),
     git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"),
     git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"));
-  let mergeBase = "";
-  for (const target of candidates) {
-    mergeBase = git("merge-base", target, "HEAD").trim();
-    if (mergeBase) break;
-  }
+  const bases = new Map(Object.values(candidates).flat().map((ref) => [ref, git("merge-base", ref, "HEAD").trim()]));
+  const picked = pickBase(candidates, bases);
+  const mergeBase = picked.length > 1 ? git(...NEWEST, ...picked).trim() || picked[0] : picked[0];
   if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
   const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
@@ -205,8 +222,10 @@ async function computeChangedRangesAsync(root, head) {
   ]);
   const candidates = targets(branch, configuredRaw, worktrees, originHeadRaw, upstreamRaw);
   const revision = await head || "HEAD";
-  const bases = await Promise.all(candidates.map((base) => git("merge-base", base, revision)));
-  const mergeBase = bases.map((b) => b.trim()).find(Boolean);
+  const refs = [...new Set(Object.values(candidates).flat())];
+  const found = await Promise.all(refs.map((ref) => git("merge-base", ref, revision)));
+  const picked = pickBase(candidates, new Map(refs.map((ref, i) => [ref, found[i].trim()])));
+  const mergeBase = picked.length > 1 ? (await git(...NEWEST, ...picked)).trim() || picked[0] : picked[0];
   if (!mergeBase) return empty;
   const [diff, untracked] = await Promise.all([
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),

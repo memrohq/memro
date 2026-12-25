@@ -98,6 +98,20 @@ test("changedRanges excludes edits inherited from a stacked parent branch in syn
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("unpushed commits on the default branch itself are still its changes", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro main ahead "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  git("init", "-b", "main");
+  git("remote", "add", "origin", "https://example.test/org/repo.git");
+  git("commit", "--allow-empty", "-m", "base");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  fs.writeFileSync(path.join(dir, "ahead.txt"), "ahead\n");
+  git("add", "."); git("commit", "-m", "not pushed yet");
+  assert.deepEqual(changedRanges(dir), [{ path: "repo/ahead.txt", lines: ["1-1"] }]);
+  assert.deepEqual(await changedRangesAsync(dir), changedRanges(dir));
+});
+
 test("a linked worktree tracking the default branch excludes history missing from the primary checkout", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro base "));
   const primary = path.join(root, "primary");
@@ -126,6 +140,18 @@ test("a linked worktree tracking the default branch excludes history missing fro
     git("-C", linked, "commit", "-m", "topic change");
     git("update-ref", "refs/remotes/origin/topic", "topic");
     git("-C", linked, "branch", "--set-upstream-to=origin/topic");
-    assert.ok(changedRanges(cwd).some((f) => f.path === "repo/probe.txt"));
+    // Only them: the old branch in the primary checkout is not topic's base.
+    assert.deepEqual(changedRanges(cwd), expected);
+    assert.deepEqual(await changedRangesAsync(cwd), expected);
+
+    // A branch cut from the primary checkout's own branch still starts there.
+    git("commit", "--allow-empty", "-m", "newer work on old-fix");
+    fs.writeFileSync(path.join(primary, "parent.txt"), "parent\n");
+    git("add", "."); git("commit", "-m", "parent work");
+    const child = path.join(root, "child");
+    git("worktree", "add", "-b", "child", child);
+    fs.writeFileSync(path.join(child, "child.txt"), "child");
+    assert.deepEqual(changedRanges(child), [{ path: "repo/child.txt", lines: ["1-1"] }]);
+    assert.deepEqual(await changedRangesAsync(child), changedRanges(child));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
