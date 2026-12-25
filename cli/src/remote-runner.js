@@ -1,16 +1,28 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Runs the account's remote commands for this machine's agents (ADR 0050, 0051).
+// It fails closed: a command that can't be verified never reaches an agent.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { execFile } from "./child.js";
+import { execFileSync } from "./child.js";
+import { onPath } from "./clients.js";
+import { herdrAgent, listHerdr, orcaCli, runOrca, sameHerdrProcess, t3Installed } from "./workspace.js";
 
-// Keep all provisional S1 route names here so they can be replaced in one place.
 export const REMOTE_RUNNER_ROUTES = Object.freeze({
   poll: (machineId) => `/coordination/commands?machine_id=${encodeURIComponent(machineId)}`,
   receipt: "/coordination/commands/receipt",
+  inbox: "/coordination/intent",
 });
 
-// S1 signs this exact representation. Object keys sort recursively; array order stays intact.
+// The server accepts at most 15 minutes. Finished IDs are kept far longer, so
+// a wrong clock can't make a redelivered command look new.
+const KEEP_FINISHED_MS = 24 * 3600_000;
+const UNCERTAIN = "outcome unknown: the runner stopped or lost contact while acting; the command was not retried";
+
+// The server signs this exact form: sorted keys, no escaping of < > & or U+2028.
 export function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map((item) => item === undefined ? "null" : canonicalJson(item)).join(",")}]`;
@@ -18,14 +30,20 @@ export function canonicalJson(value) {
 }
 
 const validString = (value) => typeof value === "string" && value.length > 0;
+const machineName = (value) => validString(value) ? value.trim().toLowerCase() : "";
 const defaultJournalPath = () => path.join(memroHome(), ".memro", "remote-command-journal.json");
+const rejected = (reason) => ({ status: "rejected", reason });
+const failed = (reason) => ({ status: "failed", reason });
 
 async function readJournal(file) {
   try {
     const data = JSON.parse(await fs.readFile(file, "utf8"));
-    return data && typeof data === "object" && data.commands && typeof data.commands === "object" ? data : { commands: {} };
+    if (!data?.commands || typeof data.commands !== "object" || Array.isArray(data.commands)) throw new Error("unexpected contents");
+    // No prototype: an ID such as __proto__ must be journaled like any other.
+    return { commands: Object.assign(Object.create(null), data.commands) };
   } catch (error) {
-    if (error.code === "ENOENT") return { commands: {} };
+    if (error.code === "ENOENT") return { commands: Object.create(null) };
+    // Without the journal a command could run twice, so don't start over.
     throw new Error(`remote command journal unavailable: ${error.message}`);
   }
 }
@@ -38,57 +56,113 @@ async function writeJournal(file, journal) {
   catch (error) { await fs.rm(temp, { force: true }).catch(() => {}); throw error; }
 }
 
-export function verifyCommandSignature(command, secret, now = Date.now()) {
-  if (!command || !validString(secret) || !validString(command.signature) || (typeof command.expires_at !== "number" && typeof command.expires_at !== "string")) return false;
-  const expiry = typeof command.expires_at === "number" ? command.expires_at : Date.parse(command.expires_at);
-  if (!Number.isFinite(expiry) || expiry <= now) return false;
+/** The runner's own API key is the HMAC secret. */
+export function verifyCommandSignature(command, key) {
+  if (!command || !validString(key) || !validString(command.signature)) return false;
   const { signature, ...signed } = command;
-  let encoded;
-  try { encoded = canonicalJson(signed); } catch { return false; }
-  const expected = createHmac("sha256", secret).update(encoded).digest("hex");
-  const supplied = signature.replace(/^sha256=/, "");
-  if (!/^[a-f0-9]{64}$/i.test(supplied)) return false;
-  return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(supplied, "hex"));
+  if (!/^[a-f0-9]{64}$/i.test(signature)) return false;
+  const expected = createHmac("sha256", key).update(canonicalJson(signed)).digest();
+  return timingSafeEqual(expected, Buffer.from(signature, "hex"));
 }
 
-function runHerdr(args, run = execFile) {
-  return new Promise((resolve, reject) => run("herdr", args, { encoding: "utf8", timeout: 15000, windowsHide: true }, (error, stdout) => {
-    if (error) reject(error);
-    else resolve(String(stdout || ""));
-  }));
+const live = (command, at) => Number.isSafeInteger(command.expires_at) && command.expires_at > at;
+
+// An adapter must not read the text as an option or as keystrokes. Anything
+// else still reaches the agent, through its inbox.
+const plainText = (text, controls = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/) => !text.startsWith("-") && !controls.test(text);
+
+// Whether a failed launch certainly sent nothing: the program never started,
+// or herdr refused the target before typing.
+function notIssued(error) {
+  if (["ENOENT", "EACCES", "EINVAL"].includes(error.code)) return true;
+  return /"code"\s*:\s*"(?:agent_blocked|agent_not_found|server_not_running)"/.test(String(error.stderr || ""));
 }
 
-function parseJson(output) {
-  const parsed = JSON.parse(output);
-  return parsed?.result ?? parsed;
-}
+// Each adapter returns null when it can't verify the target. Only then does
+// the prompt go to the inbox: after a submission, a second route could
+// deliver it twice.
+const ADAPTERS = {
+  herdr(target, text, { run, has }) {
+    if (!has("herdr") || !plainText(text)) return null;
+    const where = ["--session", target.session_name || "default"];
+    let agents;
+    try { agents = listHerdr(run, where, 15_000); } catch { return null; }
+    const { id } = target.workspace;
+    let agent = herdrAgent(agents, target.session_id);
+    if (!agent) try { agent = sameHerdrProcess(agents, target.session_id, target.workspace, run, where); } catch { return null; }
+    if (agent ? agent.pane_id !== id : agents.some((row) => row.pane_id === id && row.agent_session)) {
+      return rejected("herdr target identity changed");
+    }
+    if (!agent || !["idle", "done"].includes(agent.agent_status)) return null;
+    return submit("herdr", () => run("herdr", [...where, "agent", "prompt", id, text],
+      { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", windowsHide: true, timeout: 15_000 }));
+  },
+  t3(target, text, { run, has }) {
+    const bin = has("t3") ? "t3" : t3Installed();
+    if (!bin || target.state !== "idle" || !plainText(text)) return null;
+    return submit("T3 Code", () => run(bin, ["thread", "send", target.workspace.id, text], { stdio: "ignore", timeout: 30_000 }));
+  },
+  orca(target, text, { run, has }) {
+    const bin = orcaCli(has);
+    // orca.cmd runs through cmd.exe, which would interpret remote text. Orca
+    // types the text, so a line break would also submit it early.
+    if (!bin || /\.(?:cmd|bat)$/i.test(bin) || target.state !== "idle" || !plainText(text, /[\x00-\x1f\x7f-\x9f]/)) return null;
+    return submit("Orca", () => runOrca(run, bin, target.workspace,
+      ["terminal", "send", "--terminal", target.workspace.id, "--text", text, "--enter"], { stdio: "ignore", timeout: 30_000 }));
+  },
+};
 
-/** Execute only a locally verified opted-in target. All adapters fail closed. */
-export async function executeRemoteCommand(command, { machineId, runs, runHerdrCli = runHerdr }) {
-  if (!command || !validString(machineId) || !Array.isArray(runs)) return { status: "rejected", reason: "runner identity unavailable" };
-  if (command.machine_id !== machineId) return { status: "rejected", reason: "command targets another machine" };
-  if (!validString(command.run_id) || !validString(command.agent_id) || !validString(command.session_id) || !validString(command.generation)) return { status: "rejected", reason: "incomplete target identity" };
-  const target = runs.find((item) => item.run_id === command.run_id && item.agent_id === command.agent_id && item.session_id === command.session_id && item.generation === command.generation);
-  if (!target || target.machine_id !== machineId || target.team_control !== true) return { status: "rejected", reason: "run is not opted in on this machine" };
-  if (command.action === "approve" || command.action === "deny") {
-    if (!validString(command.request_id) || !validString(command.action_digest) || !Array.isArray(target.delegates) || !target.delegates.includes(command.sender_id)) return { status: "rejected", reason: "approval delegation unavailable" };
-    return { status: "rejected", reason: "approval adapter unavailable" };
-  }
-  if (command.action === "stop") return { status: "rejected", reason: "stop adapter unavailable" };
-  if (command.action !== "prompt" || !validString(command.text)) return { status: "rejected", reason: "unsupported or incomplete action" };
-  const workspace = target.workspace;
-  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !validString(workspace.id) || !validString(target.pane_id)) return { status: "rejected", reason: "verified herdr target unavailable" };
+function submit(name, send) {
   try {
-    const output = await runHerdrCli(["agent", "list", ...(target.session_name ? ["--session", target.session_name] : []), "--json"]);
-    const agents = parseJson(output);
-    const found = (Array.isArray(agents) ? agents : agents.agents || []).find((agent) => agent.pane_id === target.pane_id);
-    const session = found?.agent_session?.value ?? found?.agent_session?.id ?? found?.session_id;
-    if (!found || session !== target.session_id || (found.generation && found.generation !== target.generation)) return { status: "rejected", reason: "herdr target identity changed" };
-    await runHerdrCli(["agent", "prompt", target.pane_id, command.text, ...(target.session_name ? ["--session", target.session_name] : [])]);
-    return { status: "applied", reason: "herdr accepted prompt" };
+    send();
+    return { status: "applied", reason: `${name} accepted the prompt` };
   } catch (error) {
-    return { status: "rejected", reason: `herdr failed: ${error.message}` };
+    // Don't pass on error.message: it repeats the command line, prompt included.
+    return notIssued(error) ? null : failed(`${name} did not confirm the prompt; ${UNCERTAIN}`);
   }
+}
+
+// Works in any terminal: the agent's hook shows the message when it next acts.
+async function leaveInInbox(command, target, { api, key, fetchImpl, clock = Date.now }) {
+  const ttl = Math.floor((command.expires_at - clock()) / 1000);
+  if (ttl < 1) return rejected("command expired before delivery");
+  const own = command.sender_id === target.owner_id;
+  try {
+    await request(api, key, REMOTE_RUNNER_ROUTES.inbox, { method: "POST", fetchImpl, body: {
+      resource: `inbox/${command.session_id}`, session_id: own ? "user" : "teammate", ttl_seconds: ttl,
+      intent: own ? command.text : `From a teammate allowed to prompt this run: ${command.text}`,
+    } });
+  } catch (error) {
+    return error.status >= 400 && error.status < 500 ? rejected(`inbox refused the prompt (${error.status})`)
+      : failed(`the inbox did not confirm the prompt; ${UNCERTAIN}`);
+  }
+  // Stored is not the same as accepted by the agent, and the server already
+  // shows the command as delivered. So this outcome sends no receipt.
+  return { status: "delivered", reason: "waiting in the agent's inbox" };
+}
+
+/** Act on a command whose signature and expiry were already checked. */
+export async function executeRemoteCommand(command, { machineId, runs, run = execFileSync, has = onPath, ...account }) {
+  const machine = machineName(machineId);
+  if (!command || !machine || !Array.isArray(runs)) return rejected("runner identity unavailable");
+  if (machineName(command.machine_id) !== machine) return rejected("command targets another machine");
+  if (!["run_id", "agent_id", "session_id", "generation", "sender_id"].every((field) => validString(command[field]))) return rejected("incomplete target identity");
+  const target = runs.find((item) => ["run_id", "agent_id", "session_id", "generation"].every((field) => item[field] === command[field]));
+  if (!target || machineName(target.machine_id) !== machine || (target.attempt_id || "") !== (command.attempt_id || "")) return rejected("run is not active on this machine");
+  if (!validString(target.owner_id)) return rejected("run owner is unknown");
+  // People control their own runs. Team control only opens a run to others.
+  const own = command.sender_id === target.owner_id;
+  if (!own && target.team_control !== true) return rejected("run is not opted in to team control");
+  if (command.action === "approve" || command.action === "deny") {
+    if (!validString(command.request_id) || !validString(command.action_digest)) return rejected("incomplete approval identity");
+    if (!own && !(Array.isArray(target.delegates) && target.delegates.includes(command.sender_id))) return rejected("approval delegation unavailable");
+    return rejected("approval adapter unavailable");
+  }
+  if (command.action === "stop") return rejected("stop adapter unavailable");
+  if (command.action !== "prompt" || !validString(command.text)) return rejected("unsupported or incomplete action");
+  const { workspace } = target;
+  const adapter = workspace?.verified === true && validString(workspace.id) && Object.hasOwn(ADAPTERS, workspace.kind) && ADAPTERS[workspace.kind];
+  return (adapter && adapter(target, command.text, { run, has })) || leaveInInbox(command, target, account);
 }
 
 async function request(api, key, route, { method = "GET", body, fetchImpl = fetch } = {}) {
@@ -96,71 +170,89 @@ async function request(api, key, route, { method = "GET", body, fetchImpl = fetc
     method,
     headers: { Authorization: `Bearer ${key}`, ...(body ? { "Content-Type": "application/json" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(30_000),
   });
-  if (!response.ok) throw new Error(`remote-control API returned ${response.status}`);
-  if (response.status === 204) return {};
-  return response.json();
+  if (!response.ok) throw Object.assign(new Error(`remote-control API returned ${response.status}`), { status: response.status });
+  return method === "GET" ? response.json() : null;
 }
 
-async function postReceipt(api, key, receipt, fetchImpl) {
-  await request(api, key, REMOTE_RUNNER_ROUTES.receipt, { method: "POST", body: receipt, fetchImpl });
+// The journal has one writer. A poll that is still running answers for the next.
+const polling = new Map();
+
+export function pollRemoteCommands(options) {
+  const { api, key, machineId, runs, journalPath = defaultJournalPath() } = options;
+  if (![api, key, machineId, journalPath].every(validString) || !Array.isArray(runs)) return Promise.reject(new Error("remote runner configuration incomplete"));
+  if (!polling.has(journalPath)) {
+    polling.set(journalPath, poll({ ...options, journalPath }).finally(() => polling.delete(journalPath)));
+  }
+  return polling.get(journalPath);
 }
 
-export async function pollRemoteCommands({ api, key, secret, machineId, runs, fetchImpl = fetch, runHerdrCli, now = Date.now(), journalPath = defaultJournalPath() }) {
-  if (!validString(api) || !validString(key) || !validString(secret) || !validString(machineId) || !Array.isArray(runs) || !validString(journalPath)) throw new Error("remote runner configuration incomplete");
+async function poll({ api, key, machineId, runs, fetchImpl = fetch, run, has, now = Date.now, journalPath }) {
+  const clock = typeof now === "function" ? now : () => now;
   const journal = await readJournal(journalPath);
-  const receipts = [];
+  const { commands } = journal;
+  const save = () => writeJournal(journalPath, journal);
 
-  // Anything left without a confirmed receipt predates this poll (or a crash). It is never replayed.
-  for (const [commandId, entry] of Object.entries(journal.commands)) {
-    if (entry.receipt) continue;
-    const receipt = { command_id: commandId, status: "rejected", reason: "uncertain outcome after runner restart; command was not retried" };
-    await postReceipt(api, key, receipt, fetchImpl);
-    journal.commands[commandId] = { ...entry, receipt: true, receipt_result: receipt };
-    await writeJournal(journalPath, journal);
-    receipts.push(receipt);
+  // Report a journaled outcome. If this fails, the next poll tries again.
+  const report = async (id) => {
+    const entry = commands[id];
+    const receipt = { command_id: id, ...(entry.outcome ||= failed(UNCERTAIN)) };
+    if (receipt.status !== "delivered") {
+      try {
+        await request(api, key, REMOTE_RUNNER_ROUTES.receipt, { method: "POST", body: receipt, fetchImpl });
+        entry.confirmed = true;
+      } catch (error) {
+        // The server no longer knows this command, or will never take this
+        // receipt. Asking again can't change that.
+        if ([400, 404, 409, 410, 422].includes(error.status)) entry.confirmed = true;
+      }
+    }
+    await save().catch(() => { /* The ID is already on disk, so it can't run again. */ });
+    return receipt;
+  };
+
+  const receipts = [];
+  const reported = new Set();
+  for (const [id, entry] of Object.entries(commands)) {
+    const finished = entry.confirmed || entry.outcome?.status === "delivered";
+    if (!finished) {
+      receipts.push(await report(id));
+      reported.add(id);
+    } else if (entry.expires_at + KEEP_FINISHED_MS < clock()) delete commands[id];
   }
 
   const payload = await request(api, key, REMOTE_RUNNER_ROUTES.poll(machineId), { fetchImpl });
-  if (!Array.isArray(payload.commands)) throw new Error("command response missing commands");
+  if (!Array.isArray(payload?.commands)) throw new Error("command response missing commands");
   for (const command of payload.commands) {
-    const commandId = command?.command_id;
-    if (!validString(commandId)) {
-      const receipt = { command_id: null, status: "rejected", reason: "malformed command missing command_id" };
-      try { await postReceipt(api, key, receipt, fetchImpl); } catch { /* No ID exists for a correlated retry; continue with other commands. */ }
-      receipts.push(receipt);
+    const id = command?.command_id;
+    if (!validString(id)) {
+      receipts.push({ command_id: null, ...rejected("malformed command missing command_id") });
       continue;
     }
-    if (journal.commands[commandId]) {
-      const entry = journal.commands[commandId];
-      let receipt = entry.receipt_result;
-      if (!entry.receipt) {
-        receipt = { command_id: commandId, status: "rejected", reason: "uncertain outcome after runner restart; command was not retried" };
-        try {
-          await postReceipt(api, key, receipt, fetchImpl);
-          journal.commands[commandId] = { ...entry, receipt: true, receipt_result: receipt };
-          await writeJournal(journalPath, journal);
-        } catch { /* Leave it pending so a later poll reports uncertainty again. */ }
-      } else {
-        try { await postReceipt(api, key, receipt, fetchImpl); } catch { /* Existing journal entry prevents replay. */ }
-      }
-      receipts.push(receipt || { command_id: commandId, status: "rejected", reason: "journaled command was not replayed" });
+    // Never journal or answer for an unverified command: either would let a
+    // forgery use up the real command's ID.
+    if (!verifyCommandSignature(command, key)) {
+      receipts.push({ command_id: id, ...rejected("invalid signature") });
       continue;
     }
-
-    // Claim the ID durably before validating or acting: malformed/expired IDs cannot be replayed.
-    journal.commands[commandId] = { receipt: false, started_at: new Date(now).toISOString() };
-    await writeJournal(journalPath, journal);
-    let result;
-    if (!verifyCommandSignature(command, secret, now)) result = { status: "rejected", reason: "invalid signature or expired command" };
-    else result = await executeRemoteCommand(command, { machineId, runs, runHerdrCli });
-    const receipt = { command_id: commandId, status: result.status, reason: result.reason };
-    try {
-      await postReceipt(api, key, receipt, fetchImpl);
-      journal.commands[commandId] = { receipt: true, receipt_result: receipt, started_at: journal.commands[commandId].started_at };
-      await writeJournal(journalPath, journal);
-    } catch { /* Leave the ID journaled without a receipt; it is uncertain on the next poll. */ }
-    receipts.push(receipt);
+    if (Object.hasOwn(commands, id)) {
+      if (!reported.has(id)) receipts.push(await report(id));
+      continue;
+    }
+    // The server expires these itself.
+    if (!live(command, clock())) {
+      receipts.push({ command_id: id, ...rejected("expired command") });
+      continue;
+    }
+    // On disk before acting, so a crash from here on can't lead to a replay.
+    commands[id] = { started_at: new Date(clock()).toISOString(), expires_at: command.expires_at };
+    await save();
+    commands[id].outcome = live(command, clock())
+      ? await executeRemoteCommand(command, { machineId, runs, run, has, api, key, fetchImpl, clock })
+      : rejected("command expired before delivery");
+    await save().catch(() => {});
+    receipts.push(await report(id));
   }
   return receipts;
 }
