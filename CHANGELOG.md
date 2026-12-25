@@ -7,6 +7,8 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- **One-off instructions no longer become rules** (`memro-cli` hooks): a prompt such as "run exactly this once, and never retry" or "for this task, always…" is no longer saved to `.memro/rules.md`.
+
 ## [v0.1.12] - 2026-12-25
 
 This release includes `memro-cli` 0.1.19, `memro-mcp` 0.2.5 and `@memro/sdk` 0.2.2.

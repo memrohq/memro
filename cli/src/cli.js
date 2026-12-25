@@ -89,8 +89,9 @@ Usage
                              Whether an agent that finishes its turn starts its
                              next assigned task (off by default; it shows a notice)
   npx memro-cli local remote on|off
-                             Whether you can prompt this machine's agents from your
-                             other devices (off by default; teammates never can)
+                             Whether you can prompt this machine's agents, and answer
+                             Claude Code's permission prompts, from your other
+                             devices (off by default; teammates never can)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -1531,8 +1532,8 @@ async function local(opts) {
     // As above: the coordinator reads this when it starts.
     if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
     ui.line(remote === "on"
-      ? "You can now prompt this machine's agents from your other devices. Teammates can't."
-      : "This machine no longer accepts prompts from your other devices.");
+      ? "You can now prompt this machine's agents, and approve or deny Claude Code's permission prompts, from your other devices. Teammates can't."
+      : "This machine no longer accepts prompts or approvals from your other devices.");
     if (remote === "on" && !settings.enabled) ui.line(ui.c.dim("It needs local coordination: npx memro-cli local on"));
     return;
   }
@@ -1554,7 +1555,7 @@ async function local(opts) {
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
   ui.line(ui.c.dim(`Start assigned tasks: ${settings.start_tasks === true ? "on" : "off (npx memro-cli local tasks on)"}`));
-  ui.line(ui.c.dim(`Prompts from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
+  ui.line(ui.c.dim(`Prompts and approvals from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
