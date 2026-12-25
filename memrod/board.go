@@ -4,15 +4,16 @@
 package main
 
 // memrod board: a live terminal view of the account's agents, the message
-// feed and a chat line (#367). It polls the board every two seconds.
-// shortcut: polling, not the coordination stream (#276); switch when the
-// stream client lands in memrod.
+// feed and a chat line (#367). It reloads on each change the coordination
+// stream reports, and polls every two seconds while the stream is down.
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -340,7 +341,9 @@ type boardModel struct {
 	notice  string
 	updated time.Time
 	loaded  bool
-	lines   []string // the selected agent's timeline, after t
+	live    bool             // the coordination stream is connected
+	events  chan streamEvent // changes from the stream; nil in tests
+	lines   []string         // the selected agent's timeline, after t
 }
 
 type boardLoaded struct {
@@ -371,7 +374,79 @@ func (b boardModel) load() tea.Cmd {
 	}
 }
 
-func (b boardModel) Init() tea.Cmd { return b.load() }
+func (b boardModel) Init() tea.Cmd { return tea.Batch(b.load(), b.watch()) }
+
+// streamEvent says the stream reported a change (up) or dropped (not up).
+type streamEvent struct{ up bool }
+
+// watch waits for the next stream event; without a stream it does nothing.
+func (b boardModel) watch() tea.Cmd {
+	if b.events == nil {
+		return nil
+	}
+	return func() tea.Msg { return <-b.events }
+}
+
+// streamChanges follows /coordination/stream and reports each ready or change
+// event, reconnecting with backoff (2 s doubling to 30 s) until ctx ends.
+func streamChanges(ctx context.Context, m *memro, out chan streamEvent) {
+	send := func(e streamEvent) {
+		select { // keep only the latest: one reload covers several changes
+		case out <- e:
+		default:
+			select {
+			case <-out:
+			default:
+			}
+			select {
+			case out <- e:
+			default:
+			}
+		}
+	}
+	client := &http.Client{} // no timeout: the stream stays open
+	wait := 2 * time.Second
+	for ctx.Err() == nil {
+		if followStream(ctx, client, m, func() { wait = 2 * time.Second; send(streamEvent{up: true}) }) {
+			send(streamEvent{up: false})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 30*time.Second)
+	}
+}
+
+// followStream reads one stream connection, calling changed on each event. It
+// reports whether it was connected, so a drop can be shown.
+func followStream(ctx context.Context, client *http.Client, m *memro, changed func()) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.api+"/coordination/stream", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+m.key)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("X-Session-Id", "memrod-board")
+	res, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return false
+	}
+	lines := bufio.NewScanner(res.Body)
+	connected := false
+	for lines.Scan() {
+		if line := lines.Text(); line == "event: ready" || line == "event: change" {
+			connected = true
+			changed()
+		}
+	}
+	return connected
+}
 
 func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -386,7 +461,18 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b.data, b.updated, b.loaded = msg.data, time.Now(), true
 			b.sel = min(b.sel, max(len(b.data.Agents)-1, 0))
 		}
-		return b, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return boardTick{} })
+		// The stream reloads on every change; the tick is the fallback.
+		every := 2 * time.Second
+		if b.live {
+			every = 15 * time.Second
+		}
+		return b, tea.Tick(every, func(time.Time) tea.Msg { return boardTick{} })
+	case streamEvent:
+		b.live = msg.up
+		if msg.up {
+			return b, tea.Batch(b.load(), b.watch())
+		}
+		return b, b.watch()
 	case boardTick:
 		return b, b.load()
 	case timelineLoaded:
@@ -554,7 +640,11 @@ func (b boardModel) View() string {
 			head = append(head, styleTab.Render(t))
 		}
 	}
-	status := styleDim.Render("updated " + b.updated.Format("15:04:05"))
+	mode := "polling"
+	if b.live {
+		mode = "live"
+	}
+	status := styleDim.Render(mode + " · updated " + b.updated.Format("15:04:05"))
 	if b.err != nil {
 		status = styleWaiting.Render("can't reach Memro: " + boardClip(b.err.Error(), 60))
 	}
@@ -598,7 +688,11 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120, -1))
 		return err
 	}
-	_, err := tea.NewProgram(boardModel{m: m}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	events := make(chan streamEvent, 1)
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go streamChanges(streamCtx, m, events)
+	_, err := tea.NewProgram(boardModel{m: m, events: events}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }
 
