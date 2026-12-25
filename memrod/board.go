@@ -1,0 +1,374 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package main
+
+// memrod board: a live terminal view of the account's agents, the message
+// feed and a chat line (#367). It polls the board every two seconds.
+// shortcut: polling, not the coordination stream (#276); switch when the
+// stream client lands in memrod.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/term"
+)
+
+type boardAgent struct {
+	Session, Machine, State, Task, Branch, Now string
+	Files                                      int
+	Since                                      time.Time
+}
+
+type boardMessage struct {
+	At         time.Time
+	From, To   string
+	Text       string
+	FromPerson bool
+}
+
+type boardData struct {
+	Agents   []boardAgent
+	Messages []boardMessage
+}
+
+// parseBoard reads /coordination/active: agent status leases become rows, file
+// holds count toward their holder, and inbox intents become the feed.
+func parseBoard(raw []byte) (boardData, error) {
+	var active struct {
+		Claims []struct {
+			Resource  string          `json:"resource"`
+			Session   string          `json:"session_id"`
+			Machine   string          `json:"machine"`
+			Heartbeat time.Time       `json:"heartbeat_at"`
+			Status    json.RawMessage `json:"status"`
+		} `json:"claims"`
+		Intents []struct {
+			Resource   string    `json:"resource"`
+			From       string    `json:"session_id"`
+			Text       string    `json:"intent"`
+			Created    time.Time `json:"created_at"`
+			FromPerson bool      `json:"from_person"`
+		} `json:"intents"`
+	}
+	if err := json.Unmarshal(raw, &active); err != nil {
+		return boardData{}, err
+	}
+	agents := map[string]*boardAgent{}
+	files := map[string]int{}
+	for _, c := range active.Claims {
+		if !strings.HasPrefix(c.Resource, "agents/") {
+			files[c.Session]++
+			continue
+		}
+		var fields map[string]any
+		_ = json.Unmarshal(c.Status, &fields)
+		get := func(k string) string { v, _ := fields[k].(string); return v }
+		a := boardAgent{Session: c.Session, Machine: cmp(get("machine"), c.Machine, "this account"), State: cmp(get("state"), "working"),
+			Task: get("task"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
+		if prev := agents[c.Session]; prev == nil || a.Since.After(prev.Since) {
+			agents[c.Session] = &a
+		}
+	}
+	var out boardData
+	for session, a := range agents {
+		a.Files = files[session]
+		if a.State == "finished" || a.State == "stopped" || a.State == "crashed" {
+			continue
+		}
+		out.Agents = append(out.Agents, *a)
+	}
+	// Waiting for you first, then by machine and session.
+	rank := func(s string) int {
+		if strings.HasPrefix(s, "waiting") {
+			return 0
+		}
+		return 1
+	}
+	sort.Slice(out.Agents, func(i, j int) bool {
+		a, b := out.Agents[i], out.Agents[j]
+		if rank(a.State) != rank(b.State) {
+			return rank(a.State) < rank(b.State)
+		}
+		if a.Machine != b.Machine {
+			return a.Machine < b.Machine
+		}
+		return a.Session < b.Session
+	})
+	for _, m := range active.Intents {
+		to, ok := strings.CutPrefix(m.Resource, "inbox/")
+		if !ok {
+			continue
+		}
+		out.Messages = append(out.Messages, boardMessage{At: m.Created, From: m.From, To: to, Text: m.Text, FromPerson: m.FromPerson})
+	}
+	sort.Slice(out.Messages, func(i, j int) bool { return out.Messages[i].At.After(out.Messages[j].At) })
+	return out, nil
+}
+
+// clean removes control characters: board text comes from other agents.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func boardClip(s string, n int) string {
+	s = clean(s)
+	if n <= 1 || len([]rune(s)) <= n {
+		return s
+	}
+	return string([]rune(s)[:n-1]) + "…"
+}
+
+var (
+	styleTitle   = lipgloss.NewStyle().Bold(true)
+	styleDim     = lipgloss.NewStyle().Faint(true)
+	styleWaiting = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true)
+	styleWorking = lipgloss.NewStyle().Foreground(lipgloss.Color("78"))
+	styleTab     = lipgloss.NewStyle().Padding(0, 1)
+	styleActive  = styleTab.Reverse(true)
+)
+
+func stateStyle(state string) lipgloss.Style {
+	switch {
+	case strings.HasPrefix(state, "waiting"):
+		return styleWaiting
+	case state == "working":
+		return styleWorking
+	}
+	return styleDim
+}
+
+// renderAgents lists agents grouped by machine, one line each.
+func renderAgents(agents []boardAgent, width int) string {
+	if len(agents) == 0 {
+		return styleDim.Render("No agents are reporting. Run `npx memro-cli connect` on a machine.")
+	}
+	var b strings.Builder
+	machine := ""
+	for _, a := range agents {
+		if a.Machine != machine {
+			machine = a.Machine
+			b.WriteString("\n" + styleTitle.Render(boardClip(machine, width)) + "\n")
+		}
+		detail := cmp(a.Now, a.Task)
+		if a.Branch != "" {
+			detail = a.Branch + " · " + detail
+		}
+		held := ""
+		if a.Files > 0 {
+			held = fmt.Sprintf(" · %d file", a.Files)
+			if a.Files > 1 {
+				held += "s"
+			}
+		}
+		state := fmt.Sprintf("%-15s", boardClip(strings.ReplaceAll(a.State, "_", " "), 15))
+		line := fmt.Sprintf("  %s %s  %s%s", stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
+		b.WriteString(boardClip(line, width+20) + "\n")
+	}
+	return b.String()
+}
+
+// renderFeed lists the newest messages first.
+func renderFeed(messages []boardMessage, width, limit int) string {
+	if len(messages) == 0 {
+		return styleDim.Render("No messages in the last two hours.")
+	}
+	var b strings.Builder
+	for i, m := range messages {
+		if i == limit {
+			break
+		}
+		from := m.From
+		if m.FromPerson {
+			from = "you (app)"
+		}
+		head := styleDim.Render(m.At.Local().Format("15:04")) + " " + boardClip(from, 24) + " → " + boardClip(m.To, 24)
+		b.WriteString(head + "\n    " + boardClip(m.Text, width-4) + "\n")
+	}
+	return b.String()
+}
+
+// parseChat reads "@agent message" from the chat line.
+func parseChat(line string) (to, text string, ok bool) {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "@") {
+		return "", "", false
+	}
+	to, text, ok = strings.Cut(line[1:], " ")
+	text = strings.TrimSpace(text)
+	return to, text, ok && to != "" && text != ""
+}
+
+type boardModel struct {
+	m       *memro
+	data    boardData
+	err     error
+	tab     int
+	width   int
+	height  int
+	chat    string
+	notice  string
+	updated time.Time
+}
+
+type boardLoaded struct {
+	data boardData
+	err  error
+}
+type boardTick struct{}
+type chatSent struct {
+	to  string
+	err error
+}
+
+func (b boardModel) load() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var raw json.RawMessage
+		if err := b.m.call(ctx, "/coordination/active", nil, "", &raw); err != nil {
+			return boardLoaded{err: err}
+		}
+		d, err := parseBoard(raw)
+		return boardLoaded{data: d, err: err}
+	}
+}
+
+func (b boardModel) Init() tea.Cmd { return b.load() }
+
+func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		b.width, b.height = msg.Width, msg.Height
+	case boardLoaded:
+		b.err = msg.err
+		if msg.err == nil {
+			b.data, b.updated = msg.data, time.Now()
+		}
+		return b, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return boardTick{} })
+	case boardTick:
+		return b, b.load()
+	case chatSent:
+		b.notice = "Sent to " + msg.to + "."
+		if msg.err != nil {
+			b.notice = "Couldn't send: " + msg.err.Error()
+		}
+	case tea.KeyMsg:
+		if b.tab == 2 {
+			switch msg.Type {
+			case tea.KeyEsc:
+				b.tab = 0
+			case tea.KeyEnter:
+				to, text, ok := parseChat(b.chat)
+				if !ok {
+					b.notice = "Type @agent and a message, for example: @codex:019b rebase onto main"
+					return b, nil
+				}
+				b.chat = ""
+				return b, b.send(to, text)
+			case tea.KeyBackspace:
+				if r := []rune(b.chat); len(r) > 0 {
+					b.chat = string(r[:len(r)-1])
+				}
+			case tea.KeyTab:
+				b.tab = 0
+			case tea.KeyRunes, tea.KeySpace:
+				b.chat += string(msg.Runes)
+				if msg.Type == tea.KeySpace {
+					b.chat += " "
+				}
+			case tea.KeyCtrlC:
+				return b, tea.Quit
+			}
+			return b, nil
+		}
+		switch msg.String() {
+		case "q", "ctrl+c":
+			return b, tea.Quit
+		case "tab":
+			b.tab = (b.tab + 1) % 3
+		case "1", "a":
+			b.tab = 0
+		case "2", "f":
+			b.tab = 1
+		case "3", "c":
+			b.tab = 2
+		}
+	}
+	return b, nil
+}
+
+func (b boardModel) send(to, text string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := b.m.call(ctx, "/coordination/intent", map[string]any{"resource": "inbox/" + to, "intent": text, "session_id": "user", "ttl_seconds": 7200}, "", nil)
+		return chatSent{to: to, err: err}
+	}
+}
+
+func (b boardModel) View() string {
+	width := b.width
+	if width <= 0 {
+		width = 100
+	}
+	tabs := []string{"1 Agents", "2 Feed", "3 Chat"}
+	var head []string
+	for i, t := range tabs {
+		if i == b.tab {
+			head = append(head, styleActive.Render(t))
+		} else {
+			head = append(head, styleTab.Render(t))
+		}
+	}
+	status := styleDim.Render("updated " + b.updated.Format("15:04:05"))
+	if b.err != nil {
+		status = styleWaiting.Render("can't reach Memro: " + boardClip(b.err.Error(), 60))
+	}
+	var body string
+	switch b.tab {
+	case 0:
+		body = renderAgents(b.data.Agents, width)
+	case 1:
+		body = renderFeed(b.data.Messages, width, 30)
+	case 2:
+		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
+	}
+	help := styleDim.Render("Tab or 1-3 switch · q quit")
+	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
+}
+
+// runBoard starts the live board, or prints the agents once when output isn't
+// a terminal (a pipe, CI, NO_COLOR scripts).
+func runBoard(ctx context.Context, m *memro, out io.Writer) error {
+	if f, ok := out.(*os.File); !ok || !term.IsTerminal(int(f.Fd())) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var raw json.RawMessage
+		if err := m.call(ctx, "/coordination/active", nil, "", &raw); err != nil {
+			return err
+		}
+		d, err := parseBoard(raw)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120))
+		return err
+	}
+	_, err := tea.NewProgram(boardModel{m: m}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	return err
+}
