@@ -382,7 +382,7 @@ test("share_intents off publishes only lifecycle fields and a state-only legacy 
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
   const claim = calls.find((c) => c.route === "/coordination/claim").body;
-  assert.deepEqual(Object.keys(claim.status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(claim.status).sort(), ["event_at_ms", "hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(claim.intent, "working");
   assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
 });
@@ -718,7 +718,7 @@ test("Antigravity publishes working then idle without ending while background wo
   assert.deepEqual(statuses.map(({ body }) => body.status.state), ["idle", "working", "idle"]);
 });
 
-test("Antigravity gets inbox messages as an injected step, and its tool calls only report status", async () => {
+test("Antigravity gets inbox messages as an injected step, and ignores edits without a file path", async () => {
   const base = { conversationId: "7d1c0e2a-0000-4000-8000-000000000001", cwd: TEST_DIR, lastUserInput: "Ship it" };
   const session = "antigravity:7d1c0e2a";
   serve((route) => route === "/coordination/active"
@@ -1522,6 +1522,7 @@ test("installers: Gemini nests with ms timeouts, Cursor is flat with a version, 
   const g = JSON.parse(fs.readFileSync(installHooks({ tool: "gemini-cli" }), "utf8"));
   assert.equal(g.hooks.BeforeTool[0].matcher, "write_file|replace|run_shell_command");
   assert.equal(g.hooks.BeforeTool[0].hooks[0].timeout, 90000);
+  assert.equal(g.hooks.AfterTool[0].matcher, "run_shell_command");
   assert.match(g.hooks.AfterAgent[0].hooks[0].command, /memro-hook\.mjs" gemini-cli$/);
   const cfile = installHooks({ tool: "cursor" });
   const c = JSON.parse(fs.readFileSync(cfile, "utf8"));

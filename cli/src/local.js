@@ -24,7 +24,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
-import { readState, setConflicts as persistConflicts } from "./status.js";
+import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -84,8 +84,8 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
 // Keep version and platform visible without publishing tasks or checkout data.
-function lifecycleStatus({ v, state, state_since, tool, machine, platform, hook, parent_session }) {
-  return { v, state, state_since, tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown",
+function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, platform, hook, parent_session }) {
+  return { v, state, state_since, ...(Number.isSafeInteger(event_at_ms) && { event_at_ms }), tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown",
     ...(parent_session ? { parent_session } : {}) };
 }
 
@@ -129,7 +129,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     for (const l of [...leases.values()]) {
       if (l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid)) {
         const at = now();
-        const status = { ...l.status, state: "crashed", state_since: iso(at), waiting_reason: null,
+        const status = { ...l.status, state: "crashed", event_at_ms: at, state_since: iso(at), waiting_reason: null,
           summary: l.status.summary || "Agent process exited unexpectedly." };
         history = [...history.filter((item) => item.resource !== l.resource), { resource: l.resource, session: l.session,
           since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
@@ -156,6 +156,12 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ...(l.status ? { status: l.status } : {}),
   });
 
+  function staleAgent(resource, session, status, lease) {
+    if (!resource.startsWith("agents/") || !status) return false;
+    const prior = lease || history.find((h) => h.resource === resource && h.session === session);
+    return staleStatus(prior?.status, status);
+  }
+
   function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", parent_session: parentSession = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
@@ -175,6 +181,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const expires = t + Math.max(1, Math.min(Number(ttl) || 900, 7200)) * 1000;
     let l = alive(leases.get(resource));
     const fresh = !l;
+    // A delayed tool must not renew a lease, replace its label or revive history.
+    if (staleAgent(resource, session, status, l)) return [200, { granted: true, ignored: true }];
     if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "", parent_session: parentSession || l.parent_session || "" });
     else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, parent_session: parentSession, created: t, heartbeat: t, expires }));
     // A hook may be a child of a short-lived shell or conflict worker. Only
@@ -300,6 +308,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function adopt({ resource, session, intent = "", expires, status, repo_id }) {
     resource = normalize(resource);
     if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
+    if (staleAgent(resource, session, status)) return false;
     add({ id: crypto.randomUUID(), resource, session, intent, status, repo_id, created: now(), heartbeat: now(), expires });
     changed(session);
     return true;
@@ -422,7 +431,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     cloud,
     fetchImpl,
     async endSession(session, claim) {
-      const status = { ...(claim.status || {}), state: "finished", state_since: new Date().toISOString(), ended_how: "terminal closed" };
+      const status = { ...(claim.status || {}), state: "finished", event_at_ms: Date.now(), state_since: new Date().toISOString(), ended_how: "terminal closed" };
       c.routes["POST /coordination/claim"]({ resource: claim.resource, session_id: session, repo_id: claim.repo_id || "",
         intent: "finished · terminal closed", status, ttl_seconds: 7200 });
       const claims = c.routes["GET /coordination/active"]({})[1].claims;

@@ -76,11 +76,13 @@ const tools = [
     promptOutput(out) { assert.match(out?.injectSteps?.[0]?.systemMessage?.systemMessage || "", /Messages the user sent you from the Memro app/); },
   },
   {
+    pre: (s, cwd, file) => ({ hook_event_name: "PreToolUse", session_id: s, cwd,
+      tool_name: file.endsWith("held.js") ? "Edit" : "Write", tool_input: { file_path: file } }),
     id: "vscode", start: (s, cwd) => ({ hook_event_name: "SessionStart", session_id: s, cwd }),
     prompt: (s, cwd) => ({ hook_event_name: "UserPromptSubmit", session_id: s, cwd, prompt: "check the conformance fixture" }),
     stop: (s, cwd) => ({ hook_event_name: "Stop", session_id: s, cwd }),
     end: (s, cwd) => ({ hook_event_name: "SessionEnd", session_id: s, cwd }),
-    promptOutput(out) { assert.equal(out, null); },
+    promptOutput(out) { assert.match(out?.hookSpecificOutput?.additionalContext || "", /conformance note/); },
   },
   {
     id: "windsurf",
@@ -99,9 +101,10 @@ function shell(tool, session, cwd, command, output) {
   const raw = { session_id: session, cwd, tool_input: { command } };
   switch (tool) {
     case "cursor": return { cwd, conversation_id: session, hook_event_name: "beforeShellExecution", command };
-    case "gemini-cli": return { ...raw, hook_event_name: "BeforeTool", tool_name: "run_shell_command" };
-    case "antigravity": return { cwd, conversationId: session, hookEventName: "PreToolUse",
-      toolCall: { name: "run_command", args: { CommandLine: command } } };
+    case "gemini-cli": return { ...raw, hook_event_name: post ? "AfterTool" : "BeforeTool", tool_name: "run_shell_command",
+      tool_response: post ? { llmContent: output + "\nExit Code: 0", returnDisplay: output } : undefined };
+    case "antigravity": return { cwd, conversationId: session, hookEventName: post ? "PostToolUse" : "PreToolUse",
+      toolCall: { id: "call1", name: "run_command", args: { CommandLine: command } }, result: output, error: "" };
     default: return { ...raw, hook_event_name: post ? "PostToolUse" : "PreToolUse",
       tool_name: "Bash", tool_response: output, exit_code: post ? 0 : undefined };
   }
@@ -255,6 +258,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       assert.ok(found, `${adapter.id} publishes an agent status lease`);
       const status = found.body.status;
       assert.equal(status.v, 1);
+      assert.ok(Number.isSafeInteger(status.event_at_ms), "status carries the event time");
       for (const key of ["state", "state_since", "tool", "machine", "platform", "repo", "branch", "checkout", "workspace", "task", "now", "now_at", "results", "conflicts", "changed_files"]) {
         assert.ok(Object.hasOwn(status, key), `${adapter.id} status v1 has ${key}`);
       }
@@ -290,7 +294,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       const conflict = await send(adapter.pre(session, cwd, path.join(cwd, "src", "held.js")));
       const refusal = conflict?.hookSpecificOutput?.permissionDecisionReason || conflict?.deny || conflict?.reason || conflict?.agent_message;
       result.conflict_warnings = !!refusal?.includes(peer) && refusal.includes("held.js");
-      assert.equal(result.file_claims, id !== "antigravity", "file claim distinct from agent status");
+      assert.ok(result.file_claims, "file claim distinct from agent status");
       assert.equal(result.conflict_warnings, result.file_claims, "held edit names the other session and file");
 
       const git = (...args) => execFileSync("git", args, { cwd, stdio: "ignore", timeout: 5000 });
@@ -306,7 +310,8 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       const announcements = () => requests.filter(r => r.path === "/coordination/intent" && r.body.resource?.startsWith("inbox/memro-pr/"));
       assert.equal(announcements().length, 0, "a command alone cannot announce a PR");
       const testCommand = "node --test test/example.test.js";
-      const hasPost = plugin ? !!plugin["tool.execute.after"] : !!events.PostToolUse;
+      const hasPost = plugin ? !!plugin["tool.execute.after"] : !!(events.PostToolUse || events.AfterTool);
+      if (id !== "cursor") assert.ok(hasPost, "shell completion registered");
       if (!hasPost) {
         // A pre-only adapter can still verify a mutation on its next event.
         // Supply the second gh view snapshot only in this temporary installation.
@@ -317,19 +322,59 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
           export const execFileSync = (bin, args, opts) => bin === "gh" && args[1] === "view"
             ? JSON.stringify({ url: "${PR}", state: "OPEN", headRefOid: "abc" }) : run(bin, args, opts);`);
         await send(shell(id, session, cwd, testCommand));
+      } else if (plugin) {
+        // Exercise the installed V1 and V2 entrypoints with their native shapes.
+        const v2 = await import(pathToFileURL(path.join(path.dirname(settings), "memro-coordination", "index.js")));
+        const handlers = {};
+        const dispose = await v2.default.setup({ location: { directory: cwd }, session: { hook() {} },
+          tool: { hook(name, callback) { handlers[name] = callback; } }, event: { subscribe: async function* () {} } });
+        const saved = process.env;
+        try {
+          process.env = env;
+          await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: create } }, { output: PR, metadata: { exit: 0 } });
+          await handlers["execute.after"]({ tool: "bash", sessionID: session, input: { command: testCommand },
+            status: "completed", result: { content: [], metadata: { exit: 0 } } });
+        } finally { process.env = saved; dispose(); }
       } else {
         await send(shell(id, session, cwd, create, PR));
         await send(shell(id, session, cwd, testCommand, "passed"));
       }
       const after = statusClaim("working").body.status.results;
-      if (id !== "antigravity") assert.match(after.tests.command, /^node --test/);
+      assert.match(after.tests.command, /^node --test/);
       assert.equal(after.tests?.ok ?? null, hasPost ? true : null);
       result.pr_events = announcements().length === 1 && announcements()[0].body.intent === "opened " + PR && after.prs.includes(PR);
-      assert.equal(result.pr_events, id !== "antigravity", "verified broadcast plus a board link");
+      assert.ok(result.pr_events, "verified broadcast plus a board link");
+      if (id === "gemini-cli") {
+        const event = shell(id, session, cwd, "npm test", "");
+        event.tool_response = { llmContent: "No exit information", returnDisplay: "Completed" };
+        await send(event);
+        const unknown = statusClaim("working").body.status.results.tests;
+        assert.equal(unknown.command, "npm test");
+        assert.equal(unknown.ok, null);
+        event.tool_response.error = "Tool failed";
+        await send(event);
+        assert.equal(statusClaim("working").body.status.results.tests.ok, false);
+      }
     }
 
     await send(adapter.stop(session, cwd));
-    statusClaim("idle");
+    const idle = statusClaim("idle");
+    // Deliver an earlier callback after idle. Exercise the installed OpenCode
+    // plugin clock before spawn, and the native event mappings for other tools.
+    if (plugin) {
+      const saved = process.env;
+      const clock = t.mock.method(Date, "now", () => promptStatus.event_at_ms);
+      try {
+        process.env = env;
+        await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: "npm test" } },
+          { output: "passed", metadata: { exit: 0 } });
+      } finally { process.env = saved; clock.mock.restore(); }
+    } else {
+      const late = !adapter.pre ? adapter.prompt(session, cwd)
+        : shell(id, session, cwd, "npm test", id === "cursor" ? undefined : "passed");
+      await send({ ...late, memro_event_at_ms: promptStatus.event_at_ms });
+    }
+    assert.equal(statusClaim("idle"), idle, "late event cannot replace the idle claim");
     result.wake = await wake(api, claims.get("agents/" + to), session, cwd);
     assert.ok(result.wake, "wake targets the verified idle session");
     if (adapter.end) {

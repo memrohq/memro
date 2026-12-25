@@ -161,6 +161,8 @@ async function trackPushes(ctx, targets, state) {
   const pushes = state.pushes ||= {};
   for (const target of targets) target.key = hash(target.remote + "\n" + target.name);
   if (post) {
+    // The tool reported a result, so the reflog no longer has to settle it.
+    if (state.tracking) for (const { key } of targets) delete state.tracking[key];
     const output = input.tool_response ?? input.tool_result ?? input.output ?? "";
     if (!succeeded(input) || /everything.up.to.date/i.test(JSON.stringify(output))) return;
     for (const { key, deleting } of targets) {
@@ -264,7 +266,7 @@ async function inspect(input, opts) {
   });
   for (const operation of commands(input, opts)) {
     const { cwd, op, args } = operation;
-    if (post && !["stash", "push"].includes(op)) continue;
+    if (post && (input.result_unknown || !["stash", "push"].includes(op))) continue;
     if (Date.now() >= deadline) { timedOut(); break; }
     const git = (...args) => probe(opts.execFile ?? execFile, cwd, deadline, args);
     const [common, top, branch] = (await git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--abbrev-ref", "HEAD") || "").split("\n");

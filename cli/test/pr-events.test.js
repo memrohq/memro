@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 import { observePR, ownedPRs, prIntent, prNotices } from "../src/pr-events.js";
-import { handle, run, flushReports } from "../src/hook.js";
+import { ADAPTERS, handle, run, flushReports } from "../src/hook.js";
 import { installHooks } from "../src/clients.js";
 
 const url = "https://github.com/example/repo/pull/42";
@@ -80,7 +80,37 @@ test("owned results follow verified creates, pushes and merges only, newest firs
   assert.deepEqual(list, [6, 12, 11, 10, 9, 8, 7, 5, 4, 3].map(link));
 });
 
-test("pre-only adapters compare actual changes once without polling ordinary hooks", (t) => {
+test("Gemini exit information is optional and free-form display text cannot imply success", () => {
+  const response = (tool_response) => ADAPTERS["gemini-cli"].in({
+    hook_event_name: "AfterTool", tool_name: "run_shell_command", tool_input: { command: "npm test" }, tool_response,
+  });
+  assert.equal(response({ llmContent: "ok", returnDisplay: "Exit Code: 0" }).exit_code, "0");
+  assert.equal(response({ llmContent: "Exit Code: -1" }).exit_code, "-1");
+  for (const llmContent of ["", "Exit Code: unknown", "maybe Exit Code: 0", [{ text: "done" }]]) {
+    assert.equal(response({ llmContent }).result_unknown, true);
+  }
+  assert.equal(response({ error: "interrupted" }).is_error, true);
+});
+
+test("post-tool failures cancel pending PRs even if a link appears in the error", (t) => {
+  const cwd = isolate(t);
+  const command = "gh pr create";
+  for (const [tool, raw] of Object.entries({
+    "gemini-cli": { hook_event_name: "AfterTool", tool_name: "run_shell_command", tool_input: { command },
+      tool_response: { llmContent: url + "\nExit Code: 1" } },
+    antigravity: { hookEventName: "PostToolUse", conversationId: "failed", toolCall: { name: "run_command", args: { CommandLine: command } }, result: url, error: "failed" },
+    vscode: { hook_event_name: "PostToolUse", session_id: "failed", tool_name: "Bash", tool_input: { command }, tool_response: url, is_error: true },
+    opencode: { ...post(command, url), exit_code: 1 },
+  })) {
+    const before = { ...post(command), cwd, hook_event_name: "PreToolUse" };
+    const after = ADAPTERS[tool]?.in({ ...raw, cwd }) || { ...raw, cwd };
+    assert.equal(observePR(before, tool, tool, () => ""), null);
+    assert.equal(observePR(after, tool, tool, view("OPEN", "2")), null, tool);
+    assert.equal(observePR({ cwd, hook_event_name: "Stop" }, tool, tool, view("OPEN", "2")), null, tool);
+  }
+});
+
+test("registrations without results compare actual changes once without polling ordinary hooks", (t) => {
   const cwd = isolate(t);
   for (const tool of ["cursor", "opencode", "gemini-cli", "antigravity"]) {
     const before = { ...post("gh pr edit 42"), cwd, hook_event_name: "PreToolUse" };
@@ -128,7 +158,7 @@ test("installed hook publishes once, shares board links, and delivers at prompt 
   assert.deepEqual(claims[0].status.results.prs, [url]);
   assert.equal(claims[0].status.results.last_pr.action, "opened");
   assert.equal(claims[0].status.now, "PR opened " + url);
-  for (const tool of ["cursor", "vscode", "windsurf"]) {
+  for (const tool of ["cursor", "windsurf"]) {
     const fields = tool === "cursor" ? { hook_event_name: "beforeSubmitPrompt", conversation_id: "viewer01" }
       : tool === "windsurf" ? { agent_action_name: "pre_user_prompt", trajectory_id: "viewer01" }
       : { hook_event_name: "UserPromptSubmit", session_id: "viewer01" };
@@ -136,7 +166,7 @@ test("installed hook publishes once, shares board links, and delivers at prompt 
   }
   const standard = { hook_event_name: "UserPromptSubmit", session_id: "peer1234", prompt: "Continue" };
   for (const [tool, fields] of Object.entries({
-    "claude-code": standard, codex: standard, opencode: standard,
+    "claude-code": standard, codex: standard, opencode: standard, vscode: standard,
     "gemini-cli": { ...standard, hook_event_name: "BeforeAgent" },
     antigravity: { hookEventName: "PreInvocation", conversationId: "peer1234", lastUserInput: "Continue" },
   })) {

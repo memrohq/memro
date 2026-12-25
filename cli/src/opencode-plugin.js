@@ -19,6 +19,8 @@ const NODE = "node"; // `memro connect` puts this machine's Node here
 
 /** Run the hook with a Claude Code-shaped event; its reply, or null on any failure. */
 function hook(event) {
+  // Stamp the event before process startup can reorder two callbacks.
+  event.memro_event_at_ms = Date.now();
   return new Promise((done) => {
     try {
       const child = spawn(fs.existsSync(NODE) ? NODE : "node", [HOOK, "opencode"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
@@ -61,6 +63,14 @@ async function beforeTool(directory, sessionID, tool, args, client) {
   if (r?.hookSpecificOutput?.permissionDecision === "deny") throw new Error(r.hookSpecificOutput.permissionDecisionReason);
 }
 
+async function afterTool(directory, sessionID, tool, args, result, error) {
+  const call = toolEvent(tool, args);
+  if (!sessionID || !call?.tool_input.command || call.tool_name === "apply_patch") return;
+  await hook({ hook_event_name: "PostToolUse", session_id: sessionID, cwd: directory, ...call,
+    tool_response: result?.output ?? result?.content, exit_code: result?.metadata?.exit,
+    is_error: !!error || !!result?.error });
+}
+
 async function submit(directory, sessionID, prompt) {
   if (!sessionID) return "";
   const result = await hook({ hook_event_name: "UserPromptSubmit", session_id: sessionID, cwd: directory, prompt });
@@ -80,6 +90,7 @@ async function lifecycleEvent(directory, event, info) {
 // OpenCode V1 loads the exported function as a plugin.
 export const MemroPlugin = async ({ directory, client }) => ({
   "tool.execute.before": (input, output) => beforeTool(directory, input.sessionID, input.tool, output.args, client),
+  "tool.execute.after": (input, output) => afterTool(directory, input.sessionID, input.tool, input.args, output),
   "chat.message": async (input, output) => {
     const prompt = (output.parts || []).filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text).join("\n");
     const text = await submit(directory, input.sessionID, prompt);
@@ -91,4 +102,4 @@ export const MemroPlugin = async ({ directory, client }) => ({
 });
 
 // The V2 entrypoint reuses the same transport and event handlers.
-Object.assign(MemroPlugin, { toolEvent, beforeTool, submit, lifecycleEvent });
+Object.assign(MemroPlugin, { toolEvent, beforeTool, afterTool, submit, lifecycleEvent });

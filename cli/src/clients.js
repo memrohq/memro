@@ -395,7 +395,7 @@ export const HOOK_TARGETS = {
   },
   "gemini-cli": {
     file: (scope, cwd) => path.join(scope === "project" ? cwd : home(), ".gemini", "settings.json"),
-    events: { SessionStart: null, BeforeTool: "write_file|replace|run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
+    events: { SessionStart: null, BeforeTool: "write_file|replace|run_shell_command", AfterTool: "run_shell_command", BeforeAgent: null, AfterAgent: null, Notification: null, SessionEnd: null },
     reporting: ["BeforeAgent", "AfterAgent", "SessionEnd"],
     msTimeouts: true,
   },
@@ -409,7 +409,7 @@ export const HOOK_TARGETS = {
   antigravity: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".agents") : path.join(home(), ".gemini", "config"), "hooks.json"),
     named: "memro-coordination",
-    events: { SessionStart: null, PreInvocation: null, PreToolUse: null, Stop: null },
+    events: { SessionStart: null, PreInvocation: null, PreToolUse: null, PostToolUse: null, Stop: null },
     reporting: ["PreInvocation", "Stop"],
   },
   opencode: {
@@ -418,7 +418,8 @@ export const HOOK_TARGETS = {
   vscode: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".github") : copilotHome(), "hooks", "memro.json"),
     versioned: true,
-    events: { SessionStart: null, UserPromptSubmit: null, Stop: null, SessionEnd: null },
+    // PascalCase compatibility aliases use snake_case fields and Claude-style names.
+    events: { SessionStart: null, UserPromptSubmit: null, PreToolUse: null, PostToolUse: null, Stop: null, SessionEnd: null },
     reporting: ["UserPromptSubmit", "Stop", "SessionEnd"],
   },
   windsurf: {
