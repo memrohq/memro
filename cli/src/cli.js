@@ -478,7 +478,7 @@ async function deviceLogin(api, { noQR = false } = {}) {
 
   ui.info("Sign in to Memro");
   ui.line(`Your code: ${ui.c.bold(user_code)}`);
-  const qr = deviceApprovalQR(verification_uri_complete, { columns: process.stdout.columns || 0, noQR });
+  const qr = await deviceApprovalQR(verification_uri_complete, { columns: process.stdout.columns || 0, noQR });
   if (qr.qr) process.stdout.write(qr.qr.endsWith("\n") ? qr.qr : `${qr.qr}\n`);
   else if (qr.reason === "narrow") ui.line(ui.c.dim("Terminal too narrow for QR; use the approval link below."));
   ui.line(ui.c.dim(`Approval link: ${verification_uri_complete}`));
