@@ -605,6 +605,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
+  const quota = details.quota || previous.quota || null;
   // Old prs caches mixed arbitrary tool output with real mutations.
   const prs = previous.owned_prs || [];
   delete previous.prs;
@@ -650,6 +651,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     summary: String(details.summary || previous.summary || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
     ...(request_id ? { request_id, action_digest, approval } : {}),
+    ...(quota ? { quota } : {}),
   };
   if (previous.last_pr) {
     status.results.last_pr = previous.last_pr;
@@ -659,7 +661,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     }
   }
   const safeStatus = shareIntents ? status : { v: 1, state, event_at_ms, state_since: stateSince, tool,
-    machine: status.machine, platform: status.platform, hook: status.hook,
+    machine: status.machine, platform: status.platform, hook: status.hook, ...(quota ? { quota } : {}),
     ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
@@ -683,7 +685,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
     changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
-    test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
+    test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
       resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
@@ -761,6 +763,7 @@ function sayOnce(session, text) {
 }
 
 /** The agent's newest message to the user, from its transcript. */
+const toolQuota = (input, tool) => tool === "codex" ? codexQuota(input.transcript_path || input.rollout_path || input.session_log_path) : null;
 const transcriptText = (input, tool) => lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool);
 
 /** One line for a tool call: what it ran, edited, read or searched. Never its output. */
@@ -1430,6 +1433,32 @@ export function lastAssistantText(file, tool = "claude-code") {
   return "";
 }
 
+/** The most-used rate-limit window from the newest Codex token_count event, or
+ * null: { used_percent, window_minutes, resets_at }. Codex writes these to its
+ * session file; the board shows them so work can move before a limit (#296). */
+export function codexQuota(file) {
+  try {
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(Math.min(size, 256 * 1024));
+    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    fs.closeSync(fd);
+    for (const line of buf.toString("utf8").split("\n").reverse()) {
+      if (!line.includes('"rate_limits"')) continue;
+      try {
+        const limits = JSON.parse(line).payload?.rate_limits;
+        const windows = [limits?.primary, limits?.secondary].filter((w) => Number.isFinite(w?.used_percent));
+        if (!windows.length) continue;
+        const w = windows.reduce((a, b) => (b.used_percent > a.used_percent ? b : a));
+        return { used_percent: Math.min(100, Math.max(0, w.used_percent)),
+          ...(Number.isFinite(w.window_minutes) ? { window_minutes: w.window_minutes } : {}),
+          ...(Number.isFinite(w.resets_at) ? { resets_at: new Date(w.resets_at * 1000).toISOString() } : {}) };
+      } catch { /* a line cut at the start of the buffer */ }
+    }
+  } catch { /* no session file */ }
+  return null;
+}
+
 /** A note when this checkout is BEHIND or more commits behind its upstream (as
  * of the last fetch), once a session: agents otherwise build on old code. */
 const BEHIND = 10;
@@ -1551,6 +1580,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
       approval: input.memro_approval,
       workspaceFor,
+      quota: toolQuota(input, tool),
     });
     // An approval hook is observational. Never decide a request or consume
     // messages on an event that cannot inject them into the model context.
@@ -1712,7 +1742,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   // A hook is a short-lived process. Finish the bounded claim before returning,
   // including when a test or PR completes after the first working claim.
   try {
-    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched });
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched, quota: toolQuota(input, tool) });
   } catch {
     log({ tool, session, outcome: "status-unavailable" }, true);
   }
