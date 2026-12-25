@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -572,6 +573,16 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
+	// An urgent message stops the recipient's next tool call (#366): limit how
+	// many one sender can send, and audit each one.
+	if strings.HasPrefix(req.Resource, "inbox/") && strings.HasPrefix(req.Intent, "URGENT: ") {
+		sender := agent.ID + ":" + coordinationSession(r, agent, req.SessionID)
+		if !s.urgentLimiter.Allow(sender) {
+			httpError(w, http.StatusTooManyRequests, fmt.Sprintf("At most %d urgent messages an hour; send this one without --urgent", urgentMessagesPerHour))
+			return
+		}
+		s.audit(r, agent, "coordination.urgent_message", &req.Resource)
+	}
 
 	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
 	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session", req.RepoID)
@@ -706,3 +717,6 @@ func (s *Server) notifySymbolConflicts(scope, agentID, session string, status js
 		}
 	}
 }
+
+// urgentMessagesPerHour caps urgent messages from one sender (#366).
+const urgentMessagesPerHour = 20
