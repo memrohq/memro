@@ -331,7 +331,12 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(projectRepoIDs)
 	sort.Strings(denied)
-	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents,
+	commandsQueued, err := s.store.CommandsQueued(r.Context(), teamScope, req.MachineID)
+	if err != nil {
+		// The sync itself worked. The next one asks again.
+		slog.Error("check queued commands", "err", err)
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents, "commands_queued": commandsQueued,
 		"project_repo_ids": projectRepoIDs, "denied_repo_ids": denied})
 }
 

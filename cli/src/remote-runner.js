@@ -5,11 +5,12 @@
 // It fails closed: a command that can't be verified never reaches an agent.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { memroHome } from "./home.js";
 import { execFileSync } from "./child.js";
-import { onPath } from "./clients.js";
-import { herdrAgent, listHerdr, orcaCli, runOrca, sameHerdrProcess, t3Installed } from "./workspace.js";
+import { herdrAgent, listHerdr, onPath, orcaCli, runOrca, sameHerdrProcess, t3Installed } from "./workspace.js";
 
 export const REMOTE_RUNNER_ROUTES = Object.freeze({
   poll: (machineId) => `/coordination/commands?machine_id=${encodeURIComponent(machineId)}`,
@@ -255,4 +256,21 @@ async function poll({ api, key, machineId, runs, fetchImpl = fetch, run, has, no
     receipts.push(await report(id));
   }
   return receipts;
+}
+
+/** One poll for the local coordinator, which starts this file as a separate
+ * process: a terminal app can take seconds to answer, and hooks can't wait.
+ * Exit code 0 means nothing is left to report. The key arrives on stdin, so
+ * it never shows in a process list. */
+export async function main(stdin = process.stdin) {
+  let text = "";
+  for await (const chunk of stdin) text += chunk;
+  const options = JSON.parse(text);
+  await pollRemoteCommands(options);
+  const { commands } = await readJournal(options.journalPath || defaultJournalPath());
+  return Object.values(commands).every((entry) => entry.confirmed || entry.outcome?.status === "delivered") ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  main().then((code) => { process.exitCode = code; }, () => { process.exitCode = 1; });
 }

@@ -254,7 +254,19 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   }
 
   /** The batch for the cloud, and what to do with its answer. */
-  function syncPayload(machine) {
+  // An agent's lease lasts as long as its run, so the lease ID names the run
+  // and its generation. Prompting a run that ended finds no match (ADR 0050).
+  const runCard = (l, owner) => ({ agent_id: owner.agent_id, owner_id: owner.owner_id, run_id: l.id, generation: l.id, session_id: l.session });
+  const isRun = (l) => l.resource === "agents/" + l.session && l.status?.state && !["finished", "stopped", "crashed"].includes(l.status.state);
+
+  /** This machine's live runs, as the remote command runner checks them. */
+  function controllableRuns(machine, owner) {
+    return live().filter(isRun).map((l) => ({ ...runCard(l, owner), machine_id: machine, state: l.status.state,
+      workspace: l.status.workspace, session_name: l.intent.match(/\[herdr (\S+) \S+\]/)?.[1] }));
+  }
+
+  /** `owner` is set only while this machine accepts remote prompts. */
+  function syncPayload(machine, owner = null) {
     trimHistory();
     const changed = dirty;
     const sentRevision = revision;
@@ -274,7 +286,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         resource: l.resource, session: l.session, since: iso(l.created),
         repo_id: l.repo_id || "", sync_mode: syncMode, ...(l.parent_session ? { parent_session: l.parent_session } : {}),
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
-        ...(l.status ? { status: shareIntents ? l.status : lifecycleStatus(l.status) } : {}),
+        ...(l.status ? { status: { ...(shareIntents ? l.status : lifecycleStatus(l.status)), ...(owner && isRun(l) ? runCard(l, owner) : {}) } } : {}),
       })),
       history: history.map((h) => ({ resource: h.resource, session: h.session, since: h.since, intent: shareIntents ? h.intent : h.status?.state,
         repo_id: h.repo_id, sync_mode: syncMode, status: shareIntents || !h.status ? h.status : lifecycleStatus(h.status) })),
@@ -321,7 +333,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     syncMode = mode;
     changed(null);
   };
-  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
+  return { routes, syncPayload, controllableRuns, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
     projectRepoIDs: () => remote.project_repo_ids || [] };
 }
 
@@ -353,7 +365,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch, restart = null,
-  onSyncReject = (message) => console.warn("memro local: " + message) } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -457,6 +469,30 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let retryDelay = SYNC_FAST_MS;
   let offline = Array.isArray(saved.leases) && saved.leases.length > 0;
   let inFlight = false;
+  // Remote prompts are off until this machine's user turns them on. The owner
+  // comes from the server, for the same key that signs and pulls commands.
+  let owner = null;
+  let runnerDue = true; // once at start: a command may have been cut off
+  let runnerRetryAt = 0;
+  let runnerBusy = false;
+  const findOwner = async () => {
+    try {
+      const res = await fetchImpl(`${cloud.api}/auth/whoami`, { headers: { Authorization: `Bearer ${cloud.apiKey}` }, signal: AbortSignal.timeout(5000) });
+      const who = res.ok ? await res.json() : null;
+      if (who?.auth === "api_key" && who.agent_id && who.user_id) owner = { agent_id: who.agent_id, owner_id: who.user_id };
+    } catch { /* offline: ask again before the next sync */ }
+  };
+  const runCommands = async () => {
+    if (!owner || !runnerDue || runnerBusy || closing || Date.now() < runnerRetryAt) return;
+    runnerBusy = true;
+    runnerDue = false;
+    const ok = await startRunner({ api: cloud.api, key: cloud.apiKey, machineId: machine, runs: c.controllableRuns(machine, owner) });
+    if (!ok) {
+      runnerDue = true;
+      runnerRetryAt = Date.now() + SYNC_IDLE_MS;
+    }
+    runnerBusy = false;
+  };
   let forcePending = false;
   let closing = false;
   const streamTasks = new Map();
@@ -474,7 +510,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     if (!forcePending && c.isDirty() && last && now - last < minimum) return;
     forcePending = false;
     inFlight = true;
-    const { payload, done, discardEvents } = c.syncPayload(machine);
+    if (settings.remote_control === true && !owner) await findOwner();
+    const { payload, done, discardEvents } = c.syncPayload(machine, owner);
     payload.sync_mode = mode;
     payload.reconnected = offline;
     let rejectedEventsStatus = null;
@@ -496,6 +533,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
       if (res.ok) {
         const answer = await res.json();
         done(answer);
+        if (answer?.commands_queued) runnerDue = true;
+        void runCommands();
         lastSync = { status: res.status, reason: rejectedEventsStatus == null ? "" : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events succeeded` };
         offline = false;
         last = Date.now();
@@ -623,6 +662,19 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   }
   tick();
   return { server, coordinator: c, port: boundPort, token, machine, tick, checkForUpdate, close: () => close() };
+}
+
+/** Run one command poll in its own process. Resolves to whether it finished with nothing left to report. */
+export function startRemoteRunner(options) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(process.execPath, [fileURLToPath(new URL("./remote-runner.js", import.meta.url))], { stdio: ["pipe", "ignore", "ignore"] });
+      child.once("error", () => resolve(false));
+      child.once("close", (code) => resolve(code === 0));
+      child.stdin.on("error", () => {}); // it exited early; close reports that
+      child.stdin.end(JSON.stringify(options));
+    } catch { resolve(false); }
+  });
 }
 
 /** The checkout tag ("<folder>@<host>") on a claim's intent, as the hook writes it. */

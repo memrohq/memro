@@ -66,6 +66,15 @@ func (s *Store) MachineSyncAgent(ctx context.Context, scope, machine string) (ag
 	return agentID, runnerKeyID, err == nil, err
 }
 
+// CommandsQueued reports whether a machine has commands it has not pulled yet,
+// so its coordinator only starts the runner when there is work.
+func (s *Store) CommandsQueued(ctx context.Context, scope, machine string) (bool, error) {
+	var queued bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM coordination_commands
+		WHERE scope_key=$1 AND machine_id=$2 AND status='queued' AND expires_at>NOW())`, scope, normalizeCommandMachine(machine)).Scan(&queued)
+	return queued, err
+}
+
 // BindMachineRunner keeps command credentials separate from the machine's
 // presence rows, which remain shared with the local coordinator protocol.
 func (s *Store) BindMachineRunner(ctx context.Context, scope, machine, agentID string, runnerKeyID uuid.UUID) error {

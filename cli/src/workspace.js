@@ -40,6 +40,13 @@ export function orcaCli(has) {
   return has ? "" : name;
 }
 
+/** An executable called `cmd` on PATH (checked on disk, nothing is run). */
+export function onPath(cmd) {
+  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  return (process.env.PATH || "").split(path.delimiter).filter(Boolean)
+    .some((dir) => exts.some((ext) => fs.existsSync(path.join(dir, cmd + ext))));
+}
+
 // `npx t3` installs T3 without putting it on PATH. Use its newest version.
 export const t3Installed = () => {
   const dir = path.join(memroHome(), ".t3", "runtime", "versions");
