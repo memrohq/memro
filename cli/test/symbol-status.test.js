@@ -34,19 +34,29 @@ function fixture(t) {
   return { home, hooks, prefs };
 }
 
-test("projection keeps only names, kinds, contract flags and relative definition paths", () => {
+test("projection keeps only names (old and new), kinds, contract flags and relative definition paths", () => {
   const fn = { name: "login", file: "auth\\login.ts", kind: "function", contract_changed: false,
-    body: "never copy source", previous_name: "old", owner: "Class", parameters: "private arguments" };
+    previous_file: "C:\\user\\login.ts", body: "never copy source", previous_name: "old", owner: "Class", parameters: "private arguments" };
   const use = { name: "login", file: "caller.ts", defined_in: "auth/login.ts", line: 200, spec: "secret comment" };
   const result = projectSymbols([fn, { ...fn, contract_changed: true }, { ...fn, name: "bad()" },
     ...["C:\\user\\x", "c:/user/x", "\\\\host\\share", "/tmp/file", "../escape", "a/../b", "folder\ncode"]
       .map(file => ({ ...fn, file }))], [use, use, { name: "other", file: "caller.ts" },
       { name: "fallback", defined_in: "C:/work/file" }, { name: "bad()" }]);
   assert.deepEqual(result, {
-    changed_symbols: [{ name: "login", kind: "function", file: "auth/login.ts", contract_changed: true }],
+    changed_symbols: [{ name: "login", kind: "function", file: "auth/login.ts", contract_changed: true,
+      changes: ["renamed to login"], previous_name: "old" }],
     used_symbols: [{ name: "login", file: "auth/login.ts" }, { name: "other" }, { name: "fallback" }],
     changed_symbols_dropped: 0, used_symbols_dropped: 0,
   });
+});
+
+test("a rename or move keeps the old name and path that other branches still use (#292)", () => {
+  const row = { name: "grandTotal", kind: "function", file: "src/money.js", contract_changed: true };
+  const only = (extra) => projectSymbols([{ ...row, ...extra }], []).changed_symbols[0];
+  const renamed = only({ previous_name: "total", previous_file: "src/price.js" });
+  assert.deepEqual(renamed, { ...row, changes: ["renamed to grandTotal"], previous_name: "total", previous_file: "src/price.js" });
+  assert.deepEqual(only(renamed), renamed, "unchanged when read back from the cache");
+  assert.deepEqual(only({ previous_name: "ghp_abcdefghijklmnopqrstu", previous_file: "/home/me/price.js" }), row, "secrets and absolute paths stay out");
 });
 
 test("independent caps count unique symbols dropped, including uses repeated on many lines", () => {
@@ -76,7 +86,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v1", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v2", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
