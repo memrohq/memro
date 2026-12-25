@@ -4,6 +4,8 @@
 package api
 
 import (
+	"github.com/memrohq/memro/server/internal/store"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -369,15 +371,14 @@ func (s *Server) adminBackfillMemoryProjects(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	apply := r.URL.Query().Get("apply") == "true"
-	report, err := s.store.BackfillMemoryProjects(r.Context(), !apply)
+	report, err := s.store.BackfillMemoryProjects(r.Context(), !apply, func(done store.ProjectBackfill) store.AuditRecord {
+		return s.auditRecord(r, a, "memory.project_backfill", nil, nil, map[string]int{
+			"from_source": done.FromSource, "from_text": done.FromText, "edges_dropped": done.EdgesDropped}, "")
+	})
 	if err != nil {
 		slog.Error("memory project backfill", "err", err)
 		httpError(w, http.StatusInternalServerError, "Database error")
 		return
-	}
-	if apply {
-		s.auditChange(r, a, "memory.project_backfill", nil, nil, map[string]int{
-			"from_source": report.FromSource, "from_text": report.FromText, "edges_dropped": report.EdgesDropped}, "")
 	}
 	writeJSON(w, http.StatusOK, report)
 }

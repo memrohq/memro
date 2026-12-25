@@ -45,7 +45,9 @@ func githubProjectID(fullName string) string {
 // takes that one. Profile and team memories stay as they are, nothing is
 // guessed, and `updates` links that end up crossing two projects are dropped.
 // A dry run reports the same numbers and writes nothing.
-func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (ProjectBackfill, error) {
+// When applying, audit (if set) is called with the counts and its row is written
+// in the same transaction, so an applied backfill always has its audit event.
+func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool, audit func(ProjectBackfill) AuditRecord) (ProjectBackfill, error) {
 	out := ProjectBackfill{DryRun: dryRun, Samples: []ProjectBackfillSample{}}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -56,9 +58,17 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 	type candidate struct {
 		id, content, url string
 		user             *uuid.UUID
+		tenant           uuid.UUID
 	}
-	rows, err := tx.Query(ctx, `SELECT m.id::text, m.content, COALESCE(m.metadata->>'url', ''), a.user_id
+	// url is only trusted from a memory the GitHub connector wrote: any caller
+	// can put a GitHub link in a memory's metadata. Only the connector sets
+	// source_item (<repo id>#<number> for GitHub), and it survives disconnecting
+	// with "keep memories", which clears connection_id.
+	rows, err := tx.Query(ctx, `SELECT m.id::text, m.content,
+			CASE WHEN cc.provider = 'github' OR (m.connection_id IS NULL AND m.source_item ~ '^[0-9]+#[0-9]+$')
+				THEN COALESCE(m.metadata->>'url', '') ELSE '' END, a.user_id, m.tenant_id
 		FROM memories m JOIN agent_identities a ON a.id = m.agent_id
+		LEFT JOIN connector_connections cc ON cc.id = m.connection_id
 		WHERE m.project_id IS NULL AND m.team_id IS NULL AND m.memory_type <> 'profile'`)
 	if err != nil {
 		return out, err
@@ -66,7 +76,7 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 	var cands []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.content, &c.url, &c.user); err != nil {
+		if err := rows.Scan(&c.id, &c.content, &c.url, &c.user, &c.tenant); err != nil {
 			rows.Close()
 			return out, err
 		}
@@ -82,14 +92,18 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 		id    string
 		names []*regexp.Regexp
 	}
-	known := map[uuid.UUID][]project{}
-	projectsOf := func(user uuid.UUID) ([]project, error) {
-		if p, ok := known[user]; ok {
+	known := map[[2]uuid.UUID][]project{}
+	projectsOf := func(user, tenant uuid.UUID) ([]project, error) {
+		key := [2]uuid.UUID{user, tenant}
+		if p, ok := known[key]; ok {
 			return p, nil
 		}
-		rows, err := tx.Query(ctx, `SELECT DISTINCT p.repo_id, p.canonical_repo, p.aliases FROM coordination_projects p
+		// Only the memory's own tenant: a project in another organisation must
+		// never claim this one's memories. alias_names holds the names (aliases
+		// holds repository identity hashes).
+		rows, err := tx.Query(ctx, `SELECT DISTINCT p.repo_id, p.canonical_repo, p.alias_names FROM coordination_projects p
 			LEFT JOIN coordination_project_members pm ON pm.tenant_id = p.tenant_id AND pm.repo_id = p.repo_id
-			WHERE p.owner_user_id = $1 OR pm.user_id = $1`, user)
+			WHERE p.tenant_id = $2 AND (p.owner_user_id = $1 OR pm.user_id = $1)`, user, tenant)
 		if err != nil {
 			return nil, err
 		}
@@ -109,17 +123,22 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 					continue // too short to name a project unambiguously
 				}
 				seen[name] = true
-				p.names = append(p.names, regexp.MustCompile(`(?i)(^|[^a-z0-9_.-])`+regexp.QuoteMeta(name)+`($|[^a-z0-9_-])`))
+				// A period ends the name only at the end of a sentence: "alpha." names
+				// alpha, "alpha.backend" doesn't.
+				p.names = append(p.names, regexp.MustCompile(`(?i)(^|[^a-z0-9_.-])`+regexp.QuoteMeta(name)+`($|[^a-z0-9_.-]|\.($|[^a-z0-9_-]))`))
 			}
 			list = append(list, p)
 		}
-		known[user] = list
+		known[key] = list
 		return list, rows.Err()
 	}
 
-	assign := func(c candidate, projectID, rule string) error {
-		if _, err := tx.Exec(ctx, `UPDATE memories SET project_id = $2 WHERE id = $1::uuid AND project_id IS NULL`, c.id, projectID); err != nil {
-			return err
+	// assign reports false when the memory got a project meanwhile (a team
+	// promotion, an overlapping run): only real changes are counted.
+	assign := func(c candidate, projectID, rule string) (bool, error) {
+		tag, err := tx.Exec(ctx, `UPDATE memories SET project_id = $2 WHERE id = $1::uuid AND project_id IS NULL`, c.id, projectID)
+		if err != nil || tag.RowsAffected() == 0 {
+			return false, err
 		}
 		if len(out.Samples) < 20 {
 			excerpt := []rune(strings.Join(strings.Fields(c.content), " "))
@@ -128,28 +147,32 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 			}
 			out.Samples = append(out.Samples, ProjectBackfillSample{MemoryID: c.id, ProjectID: projectID, Rule: rule, Excerpt: string(excerpt)})
 		}
-		return nil
+		return true, nil
 	}
 	for _, c := range cands {
 		if m := githubRepoURL.FindStringSubmatch(c.url); m != nil {
-			if err := assign(c, githubProjectID(m[1]), "source"); err != nil {
+			changed, err := assign(c, githubProjectID(m[1]), "source")
+			if err != nil {
 				return out, err
 			}
-			out.FromSource++
+			if changed {
+				out.FromSource++
+			}
 			continue
 		}
 		if c.user == nil {
 			continue
 		}
-		list, err := projectsOf(*c.user)
+		list, err := projectsOf(*c.user, c.tenant)
 		if err != nil {
 			return out, err
 		}
-		var match []string
+		// Distinct project IDs: one repository registered in two teams is one project.
+		match := map[string]bool{}
 		for _, p := range list {
 			for _, re := range p.names {
 				if re.MatchString(c.content) {
-					match = append(match, p.id)
+					match[p.id] = true
 					break
 				}
 			}
@@ -157,10 +180,16 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 		switch len(match) {
 		case 0:
 		case 1:
-			if err := assign(c, match[0], "text"); err != nil {
+			var id string
+			for id = range match {
+			}
+			changed, err := assign(c, id, "text")
+			if err != nil {
 				return out, err
 			}
-			out.FromText++
+			if changed {
+				out.FromText++
+			}
 		default:
 			out.Ambiguous++
 		}
@@ -175,6 +204,11 @@ func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool) (Projec
 	out.EdgesDropped = int(tag.RowsAffected())
 	if dryRun {
 		return out, nil // the deferred rollback discards every change
+	}
+	if audit != nil {
+		if _, err := tx.Exec(ctx, auditInsert, audit(out).args()...); err != nil {
+			return out, err // no audit row, no backfill
+		}
 	}
 	return out, tx.Commit(ctx)
 }
