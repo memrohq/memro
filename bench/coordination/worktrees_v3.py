@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Deterministic fake-agent benchmark for parallel worktrees.
 
 The fake agents make four registered changes in one worktree each. In the

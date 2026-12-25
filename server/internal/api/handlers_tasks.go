@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -86,6 +89,9 @@ func taskSession(r *http.Request, a Agent) string {
 // authenticated credential before using it to identify a task worker.
 func taskWorker(r *http.Request, a Agent) store.TaskWorkerIdentity {
 	w := store.TaskWorkerIdentity{Session: safeTaskText(taskSession(r, a))}
+	if a.UserID != nil {
+		w.UserID = a.UserID.String()
+	}
 	switch {
 	case a.RunClaims != nil:
 		w.Principal = "workspace:" + a.RunClaims.WorkspaceID
@@ -147,6 +153,9 @@ func sanitizeTaskResult(v *store.TaskResult) {
 	v.Tests.Command = safeTaskText(v.Tests.Command)
 	v.Tests.Summary = safeTaskText(v.Tests.Summary)
 	if v.Verification != nil {
+		// Worker-provided verification is retained for the reviewer, but it is
+		// advisory and cannot be used for automatic approval or landing.
+		v.Verification.SelfReported = true
 		v.Verification.Commit = safeTaskText(v.Verification.Commit)
 		v.Verification.Base = safeTaskText(v.Verification.Base)
 		v.Verification.VerifiedBy = safeTaskText(v.Verification.VerifiedBy)
@@ -170,7 +179,7 @@ func (s *Server) humanSession(w http.ResponseWriter, a Agent) bool {
 	if a.Via == "session" && a.UserID != nil {
 		return true
 	}
-	writeJSON(w, http.StatusForbidden, map[string]string{"error": "human_session_required"})
+	writeRedactedJSON(w, http.StatusForbidden, map[string]string{"error": "human_session_required"})
 	return false
 }
 func (s *Server) taskReviewer(a Agent, t *store.Task) bool {
@@ -203,7 +212,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 			taskInternalError(w, "Failed to list tasks", err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"tasks": tasks})
+		writeRedactedJSON(w, 200, map[string]any{"tasks": tasks})
 		return
 	}
 	if !s.taskWriteAllowed(w, a) {
@@ -225,7 +234,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		Requires       store.TaskRequirements `json:"requires"`
 		TestCommand    *string                `json:"test_command"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Brief) == "" {
+	if err := decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Brief) == "" {
 		httpError(w, 400, "repo, title, and brief are required")
 		return
 	}
@@ -293,7 +302,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	// A task that runs after another one continues it; it doesn't duplicate it.
 	overlaps = slices.DeleteFunc(overlaps, func(o store.TaskOverlap) bool { return o.Kind == "task" && slices.Contains(req.After, o.ID) })
 	if len(overlaps) > 0 && !req.AllowDuplicate {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "possible duplicate work", "overlaps": overlaps})
+		writeRedactedJSON(w, http.StatusConflict, map[string]any{"error": "possible duplicate work", "overlaps": overlaps})
 		return
 	}
 	task := store.Task{ScopeKey: scope, TeamID: teamID(a), CreatedBy: createdBy, Repo: req.Repo, Paths: req.Paths, Title: strings.TrimSpace(req.Title), Brief: req.Brief, After: req.After, Base: req.Base, Machine: req.Machine, Assignee: req.Assignee, Reviewer: req.Reviewer, Review: req.Review, RetryPolicy: req.RetryPolicy, Requires: req.Requires, TestCommand: req.TestCommand}
@@ -304,7 +313,7 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	var cycle *store.TaskDependencyCycleError
 	if errors.As(err, &cycle) {
-		writeJSON(w, 400, map[string]any{"error": "dependency_cycle", "path": cycle.Path})
+		writeRedactedJSON(w, 400, map[string]any{"error": "dependency_cycle", "path": cycle.Path})
 		return
 	}
 	if errors.Is(err, store.ErrTaskNotFound) {
@@ -319,8 +328,66 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	if req.AllowDuplicate {
 		t.Overlaps = overlaps
 	}
-	writeJSON(w, 201, t)
+	writeRedactedJSON(w, 201, t)
 }
+
+// POST /coordination/tasks/{id}/finish {"state":"completed"|"cancelled",
+// "pr_url","merge_commit","note"}: finishes a task no dispatcher worker holds,
+// such as an interactive agent's task whose PR merged or closed (#324).
+func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
+		return
+	}
+	id, err := taskID(r)
+	if err != nil {
+		httpError(w, 400, "Invalid task id")
+		return
+	}
+	var req struct {
+		State       string `json:"state"`
+		PRURL       string `json:"pr_url"`
+		MergeCommit string `json:"merge_commit"`
+		Note        string `json:"note"`
+	}
+	if err = decodeRedactedJSON(body(r), &req); err != nil || (req.State != "completed" && req.State != "cancelled") {
+		httpError(w, 400, `state must be "completed" or "cancelled"`)
+		return
+	}
+	req.PRURL = strings.TrimSpace(req.PRURL)
+	if req.PRURL != "" && !taskPRURL.MatchString(req.PRURL) {
+		httpError(w, 400, "pr_url must be a GitHub pull request URL")
+		return
+	}
+	req.MergeCommit = strings.TrimSpace(req.MergeCommit)
+	if req.MergeCommit != "" && !taskCommitSHA.MatchString(req.MergeCommit) {
+		httpError(w, 400, "merge_commit must be a commit SHA")
+		return
+	}
+	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)))
+	if errors.Is(err, store.ErrTaskNotFound) {
+		httpError(w, 404, "Task not found")
+		return
+	}
+	if errors.Is(err, store.ErrTaskTransition) {
+		httpError(w, 409, err.Error())
+		return
+	}
+	if err != nil {
+		taskInternalError(w, "Failed to finish task", err)
+		return
+	}
+	s.changed(t.ScopeKey)
+	writeRedactedJSON(w, 200, t)
+}
+
+var (
+	taskPRURL     = regexp.MustCompile(`^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$`)
+	taskCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+)
 
 func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -335,7 +402,7 @@ func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request
 		Title string   `json:"title"`
 		Paths []string `json:"paths"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" {
+	if err := decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" {
 		httpError(w, http.StatusBadRequest, "repo and title are required")
 		return
 	}
@@ -349,7 +416,7 @@ func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request
 		taskInternalError(w, "Failed to check for overlapping work", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"overlaps": overlaps})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"overlaps": overlaps})
 }
 func teamID(a Agent) *uuid.UUID {
 	if a.Team == nil {
@@ -380,7 +447,7 @@ func (s *Server) coordinationTaskGet(w http.ResponseWriter, r *http.Request) {
 		taskInternalError(w, "Failed to read task", err)
 		return
 	}
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -401,7 +468,7 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 		Kind           string `json:"kind"`
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Machine) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Machine) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
 		httpError(w, 400, "machine and idempotency_key are required")
 		return
 	}
@@ -437,7 +504,7 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, store.ErrTaskNotCapable) {
-		writeJSON(w, 409, map[string]string{"error": "not_capable"})
+		writeRedactedJSON(w, 409, map[string]string{"error": "not_capable"})
 		return
 	}
 	if errors.Is(err, store.ErrTaskNotFound) {
@@ -449,7 +516,7 @@ func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.changed(scope)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskHeartbeat(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -475,7 +542,7 @@ func (s *Server) coordinationTaskHeartbeat(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.changed(t.ScopeKey)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -497,7 +564,7 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		MainCommit string            `json:"main_commit"`
 		Result     *store.TaskResult `json:"result"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || req.To == "" {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || req.To == "" {
 		httpError(w, 400, "to is required")
 		return
 	}
@@ -561,7 +628,7 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		s.changed(scope)
-		writeJSON(w, 200, updated)
+		writeRedactedJSON(w, 200, updated)
 		return
 	}
 	actor := taskActor(a, worker.Session)
@@ -584,7 +651,7 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.changed(scope)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -604,7 +671,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 		Text      string `json:"text"`
 		Kind      string `json:"kind"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || req.AttemptID == "" || strings.TrimSpace(req.Text) == "" {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == "" || strings.TrimSpace(req.Text) == "" {
 		httpError(w, 400, "attempt_id and text are required")
 		return
 	}
@@ -624,7 +691,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.changed(scope)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -646,7 +713,7 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 		Answer    string `json:"answer"`
 		AttemptID string `json:"attempt_id"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" || strings.TrimSpace(req.AttemptID) == "" {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" || strings.TrimSpace(req.AttemptID) == "" {
 		httpError(w, 400, "answer and attempt_id are required")
 		return
 	}
@@ -655,7 +722,7 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 	scope := coordinationScope(a)
 	t, err := s.store.AnswerTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Answer, actor)
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
+		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
 	}
 	if errors.Is(err, store.ErrTaskTransition) {
@@ -671,7 +738,7 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(t.ScopeKey)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -694,7 +761,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		AttemptID string `json:"attempt_id"`
 		Note      string `json:"note"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || (req.Decision != "approve" && req.Decision != "changes") {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || (req.Decision != "approve" && req.Decision != "changes") {
 		httpError(w, 400, "decision must be approve or changes")
 		return
 	}
@@ -719,7 +786,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	}
 	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, ""))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
+		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
 	}
 	if errors.Is(err, store.ErrTaskTransition) {
@@ -731,7 +798,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(scope)
-	writeJSON(w, 200, updated)
+	writeRedactedJSON(w, 200, updated)
 }
 func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -754,7 +821,7 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 		AttemptID *string `json:"attempt_id"`
 		Note      string  `json:"note"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || req.AttemptID == nil || (req.Action != "cancel" && strings.TrimSpace(*req.AttemptID) == "") {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == nil || (req.Action != "cancel" && strings.TrimSpace(*req.AttemptID) == "") {
 		httpError(w, 400, "attempt_id is required for recovery")
 		return
 	}
@@ -762,7 +829,7 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 	scope := coordinationScope(a)
 	t, err := s.store.RecoverTask(r.Context(), scope, id, req.Action, *req.AttemptID, req.Note, taskActor(a, ""))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		writeJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
+		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
 	}
 	if errors.Is(err, store.ErrTaskRetryLimit) {
@@ -782,7 +849,7 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.changed(scope)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 func tCurrentAttempt(s *Server, r *http.Request, scope, id string) any {
 	t, err := s.store.GetTask(r.Context(), scope, id)
@@ -813,7 +880,7 @@ func (s *Server) coordinationTaskEvents(w http.ResponseWriter, r *http.Request) 
 		taskInternalError(w, "Failed to list task events", err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"events": events, "next": nil})
+	writeRedactedJSON(w, 200, map[string]any{"events": events, "next": nil})
 }
 
 func (s *Server) coordinationTaskGraph(w http.ResponseWriter, r *http.Request) {
@@ -829,7 +896,7 @@ func (s *Server) coordinationTaskGraph(w http.ResponseWriter, r *http.Request) {
 		taskInternalError(w, "Failed to read task graph", err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"nodes": nodes, "edges": edges})
+	writeRedactedJSON(w, 200, map[string]any{"nodes": nodes, "edges": edges})
 }
 
 func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) {
@@ -849,9 +916,87 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		After    *[]string               `json:"after"`
 		Requires *store.TaskRequirements `json:"requires"`
 		Paths    *[]string               `json:"paths"`
+		Assignee *string                 `json:"assignee"`
+		Machine  json.RawMessage         `json:"machine"`
+		PRURL    *string                 `json:"pr_url"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || (req.After == nil && req.Requires == nil && req.Paths == nil) {
-		httpError(w, 400, "after, requires, or paths are required")
+	if err = decodeRedactedJSON(body(r), &req); err != nil {
+		httpError(w, 400, "invalid task update")
+		return
+	}
+	if req.PRURL != nil {
+		// Linking a PR lets the task finish when the PR merges or closes (#324).
+		if req.Assignee != nil || len(req.Machine) > 0 || req.After != nil || req.Requires != nil || req.Paths != nil {
+			httpError(w, 400, "pr_url cannot be combined with other task updates")
+			return
+		}
+		url := strings.TrimSpace(*req.PRURL)
+		if !taskPRURL.MatchString(url) {
+			httpError(w, 400, "pr_url must be a GitHub pull request URL")
+			return
+		}
+		t, err := s.store.LinkTaskPR(r.Context(), coordinationScope(a), id, url, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "Task not found")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to link pull request", err)
+			return
+		}
+		s.changed(t.ScopeKey)
+		writeRedactedJSON(w, 200, t)
+		return
+	}
+	assignmentUpdate := req.Assignee != nil || len(req.Machine) > 0
+	dependencyUpdate := req.After != nil || req.Requires != nil || req.Paths != nil
+	if assignmentUpdate && dependencyUpdate {
+		httpError(w, 400, "assignment fields cannot be combined with dependency or path updates")
+		return
+	}
+	if assignmentUpdate {
+		if req.Assignee == nil && len(req.Machine) == 0 {
+			httpError(w, 400, "assignee or machine is required")
+			return
+		}
+		if req.Assignee != nil {
+			assignee := safeTaskText(strings.TrimSpace(*req.Assignee))
+			if assignee == "" {
+				httpError(w, 400, "assignee must be non-empty")
+				return
+			}
+			req.Assignee = &assignee
+		}
+		machineSet := len(req.Machine) > 0
+		var machine *string
+		if machineSet && string(req.Machine) != "null" {
+			var value string
+			if json.Unmarshal(req.Machine, &value) != nil || strings.TrimSpace(value) == "" {
+				httpError(w, 400, "machine must be a non-empty string or null")
+				return
+			}
+			value = safeTaskText(strings.TrimSpace(value))
+			machine = &value
+		}
+		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, machineSet, machine, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "Task not found")
+			return
+		}
+		if errors.Is(err, store.ErrTaskTransition) {
+			httpError(w, 409, "Only queued or ready tasks can be assigned")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to assign task", err)
+			return
+		}
+		s.changed(t.ScopeKey)
+		writeRedactedJSON(w, 200, t)
+		return
+	}
+	if !dependencyUpdate {
+		httpError(w, 400, "after, requires, paths, assignee, or machine are required")
 		return
 	}
 	if req.After != nil {
@@ -872,7 +1017,7 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 	t, err := s.store.UpdateTaskDependencies(r.Context(), coordinationScope(a), id, req.After, req.Requires, req.Paths, taskActor(a, taskSession(r, a)))
 	var cycle *store.TaskDependencyCycleError
 	if errors.As(err, &cycle) {
-		writeJSON(w, 400, map[string]any{"error": "dependency_cycle", "path": cycle.Path})
+		writeRedactedJSON(w, 400, map[string]any{"error": "dependency_cycle", "path": cycle.Path})
 		return
 	}
 	if errors.Is(err, store.ErrTaskNotFound) {
@@ -888,7 +1033,7 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(t.ScopeKey)
-	writeJSON(w, 200, t)
+	writeRedactedJSON(w, 200, t)
 }
 
 func (s *Server) coordinationWorkerRegister(w http.ResponseWriter, r *http.Request) {
@@ -900,7 +1045,7 @@ func (s *Server) coordinationWorkerRegister(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var worker store.CoordinationWorker
-	if err := decodeJSON(body(r), &worker); err != nil || strings.TrimSpace(worker.WorkerID) == "" || strings.TrimSpace(worker.Machine) == "" || worker.SlotsFree < 0 {
+	if err := decodeRedactedJSON(body(r), &worker); err != nil || strings.TrimSpace(worker.WorkerID) == "" || strings.TrimSpace(worker.Machine) == "" || worker.SlotsFree < 0 {
 		httpError(w, 400, "worker_id, machine, and non-negative slots_free are required")
 		return
 	}
@@ -926,7 +1071,7 @@ func (s *Server) coordinationWorkerRegister(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.changed(coordinationScope(a))
-	writeJSON(w, 200, worker)
+	writeRedactedJSON(w, 200, worker)
 }
 func (s *Server) coordinationWorkersList(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -941,7 +1086,7 @@ func (s *Server) coordinationWorkersList(w http.ResponseWriter, r *http.Request)
 		taskInternalError(w, "Failed to list workers", err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"workers": workers})
+	writeRedactedJSON(w, 200, map[string]any{"workers": workers})
 }
 
 func (s *Server) coordinationTaskLand(w http.ResponseWriter, r *http.Request) {
@@ -960,7 +1105,7 @@ func (s *Server) coordinationTaskLand(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AttemptID string `json:"attempt_id"`
 	}
-	if err = decodeJSON(body(r), &req); err != nil || req.AttemptID == "" {
+	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == "" {
 		httpError(w, 400, "attempt_id is required")
 		return
 	}
@@ -972,7 +1117,7 @@ func (s *Server) coordinationTaskLand(w http.ResponseWriter, r *http.Request) {
 	token := base64.RawURLEncoding.EncodeToString(raw)
 	expires, err := s.store.BeginTaskLanding(r.Context(), coordinationScope(a), id, req.AttemptID, taskWorker(r, a), token)
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		writeJSON(w, 409, map[string]string{"error": "stale_attempt"})
+		writeRedactedJSON(w, 409, map[string]string{"error": "stale_attempt"})
 		return
 	}
 	if errors.Is(err, store.ErrTaskExportForbidden) {
@@ -999,7 +1144,7 @@ func (s *Server) coordinationTaskBundle(w http.ResponseWriter, r *http.Request) 
 	}
 	attemptID := r.PathValue("attempt_id")
 	if s.taskBundles == nil {
-		writeJSON(w, 501, map[string]string{"error": "not_available"})
+		writeRedactedJSON(w, 501, map[string]string{"error": "not_available"})
 		return
 	}
 	const prefix = "Bearer "
@@ -1013,7 +1158,7 @@ func (s *Server) coordinationTaskBundle(w http.ResponseWriter, r *http.Request) 
 	// current attempt. A valid token used against the wrong attempt gets 409.
 	_, rangeToExport, err := s.store.ConsumeTaskExportToken(r.Context(), id, attemptID, token)
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
-		writeJSON(w, 409, map[string]string{"error": "stale_attempt"})
+		writeRedactedJSON(w, 409, map[string]string{"error": "stale_attempt"})
 		return
 	}
 	if errors.Is(err, store.ErrTaskExportForbidden) || errors.Is(err, store.ErrTaskExportToken) {

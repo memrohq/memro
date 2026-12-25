@@ -1,26 +1,29 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { execFile, execFileSync, spawnSync } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
+import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess } from "./workspace.js";
 
-import { CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, readLocal } from "./local.js";
 import { installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
-import { rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
+import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
+import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
-import { landTestCommand } from "./landtest.js";
-import { landDone } from "./landdone.js";
-import { taskCommand } from "./tasks.js";
+import { landTestCommand, runLandChecks } from "./landtest.js";
+import { landDone, landCheckContext } from "./landdone.js";
+import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -46,11 +49,16 @@ Usage
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli timeline <session>
+                             What one agent was told, claimed, warned about and did
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
                              Free a file an agent left held (a closed or crashed
                              window), by its name in \`agents\`, e.g. memro/README.md
+  npx memro-cli allow [folder] [--minutes N]
+                             Approve git writes by other agents into a worktree a
+                             live agent owns, for 10 minutes (when Memro blocked one)
   npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]
                              Hold a shared resource your agents and teammates use,
                              such as port/3000@laptop, migration/0054 or
@@ -59,9 +67,10 @@ Usage
                              holder; advisory only lets others know
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
-  npx memro-cli send <agent> <message>
+  npx memro-cli send <agent> <message> [--urgent]
                              Message an agent (a name from \`agents\`); Claude Code
-                             and Codex read it at the next prompt, tool call or stop
+                             and Codex read it at the next prompt, tool call or stop;
+                             --urgent stops its next tool call so it reads it first
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -74,6 +83,10 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
+                             Finish a board task by hand (or cancel it); task link
+                             <id> <pr-url> finishes it automatically when the PR
+                             merges or closes, which task sync, new and check notice
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -86,7 +99,8 @@ Usage
                              [--reviewer <session>] [--machine <hostname|workspace:id>]
                              [--test <command>] [--requires-tool codex|claude]
                              [--requires-repo <repo>] [--requires-can-commit]
-  npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--anyway]
+  npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--machine <name>] [--anyway]
+  npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
@@ -100,8 +114,8 @@ Usage
                              checkout's branch and fast-forward it, one agent at
                              a time, showing what landed before you; use --base
                              <branch> for a stacked PR base, and --test "<cmd>"
-                             (or .memro/land-test) to land only if the tests
-                             pass on the combined result; --done also removes
+                             (or .memro/land-test) for tests after project checks
+                             on the combined result. --done also removes
                              the clean landed worktree and its local branch
 
 Options
@@ -140,6 +154,8 @@ export function parseArgs(argv) {
       opts.yes = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
+    } else if (a === "--urgent" && opts.command === "send") {
+      opts.urgent = true;
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
@@ -187,7 +203,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -236,7 +252,7 @@ export function taskListText(result) {
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -249,7 +265,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
       options.allow_duplicate = true;
       continue;
     }
-    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee"] : ["--paths", "--repo", "--brief"];
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine", "--pr"] : ["--paths", "--repo", "--brief"];
     if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -257,14 +273,25 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     else if (name === "--repo") options.repo = value;
     else if (name === "--brief") options.brief = value;
     else if (name === "--assignee") options.assignee = value;
+    else if (name === "--machine") options.machine = value;
+    else if (name === "--pr") options.pr = value;
   }
   options.repo ||= repoIdentity(cwd);
   if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
   options.paths = normalizeTaskPaths(options.paths, options.repo);
   if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
+  if (options.pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(options.pr)) throw new Error("--pr needs a GitHub pull request URL");
+  // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
+  try {
+    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState });
+    for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
+  } catch {
+    // Best effort: without gh or the network the check still runs.
+  }
   const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
   if (verb === "new" && options.assignee) body.assignee = options.assignee;
+  if (verb === "new" && options.machine) body.machine = options.machine;
   if (verb === "new" && options.allow_duplicate) body.allow_duplicate = true;
   const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
   const response = await fetchImpl(`${api}${route}`, {
@@ -285,6 +312,12 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     const lines = overlapLines(data?.overlaps || []);
     out(lines.length ? lines.join("\n") : "No overlapping work found.");
   } else {
+    if (options.pr && data?.id) {
+      const linked = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(data.id)}`, {
+        method: "PUT", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ pr_url: options.pr }),
+      });
+      if (!linked.ok) out(`Created the task, but couldn't link ${options.pr}; run \`memro task link ${data.id} ${options.pr}\`.`);
+    }
     const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
     out(lines.join("\n"));
   }
@@ -302,6 +335,13 @@ export function checkURL(url, what) {
 }
 
 async function request(api, route, { method = "GET", json, key } = {}) {
+  const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    json = { ...json, repo_id: repoID, repo_name: repoOf(process.cwd()) };
+  }
   let res;
   try {
     res = await fetch(api + route, {
@@ -816,6 +856,12 @@ export function agentRows(claims, local = readState, now = Date.now()) {
     const item = row(session);
     if (!agent) {
       if (!item.files.includes(c.resource)) item.files.push(c.resource);
+      const host = claimMachine(c);
+      const at = Date.parse(c.heartbeat_at || c.created_at) || 0;
+      if (host && (!item.holdHost || at > item.holdAt)) {
+        item.holdHost = host;
+        item.holdAt = at;
+      }
       continue;
     }
     const stamp = Date.parse(c.heartbeat_at || c.created_at) || 0;
@@ -827,6 +873,7 @@ export function agentRows(claims, local = readState, now = Date.now()) {
     if (item.status || !/^[\w-]+:[\w-]+$/.test(session)) continue;
     // This is local evidence, never a claim of successful cloud delivery.
     // Only display lifecycle data, even when the cached task is visible.
+    if (item.holdHost && item.holdHost.toLowerCase() !== os.hostname().toLowerCase()) continue;
     const { at, status } = local(session);
     if (status?.v !== 1 || status.machine !== os.hostname() || !Number.isFinite(at)
         || now < at || now - at > 60_000 || !["idle", "working", "waiting_for_you"].includes(status.state)) continue;
@@ -905,8 +952,9 @@ async function unclaimResource(opts) {
 
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
-  const message = words.join(" ").trim();
-  if (!to || !message) throw new Error("Usage: npx memro-cli send <agent> <message>  (names from `npx memro-cli agents`)");
+  // An urgent message stops the agent at its next tool call (#366).
+  const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
+  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/intent", {
     method: "POST",
@@ -1075,8 +1123,6 @@ async function land(opts) {
   // main moved during the tests (a direct commit), try again on the new main
   // (ADR 0047 §6), a few times, before giving up.
   const attempts = Number(process.env.MEMRO_LAND_ATTEMPTS ?? 3);
-  const landTest = landTestCommand(mainDir, opts.test);
-  const testCmd = landTest?.command;
   let changedFiles = [];
   for (let attempt = 1; ; attempt++) {
     const base = git("merge-base", branch, target);
@@ -1107,8 +1153,18 @@ async function land(opts) {
       return console.log("Keep both their change and yours in each file, `git add` it, run `git -c core.editor=true rebase --continue`, " +
         "run the tests, then run `land` again.");
     }
-    // Git merging cleanly doesn't mean the changes work together: run the tests
-    // on the rebased branch, which is exactly what main will become.
+    // Read the gate from main again on each retry. Run it on the rebased tree.
+    const failure = runLandChecks(mainDir, top);
+    if (failure) {
+      process.exitCode = 1;
+      await request(api, "/coordination/release", { method: "POST", key, json: { lease_id: r.lease_id, resource, session_id: session } }).catch(() => {});
+      console.log(`Check ${failure.command} failed on ${branch} combined with ${target} (${failure.reason}).`);
+      if (failure.output) console.log(failure.output);
+      console.log(landCheckContext({ top, target, base, output: failure.output, handoff: r.handoff_summary }));
+      return console.log("Nothing landed. Fix the rebased branch, commit and run `land` again.");
+    }
+    const landTest = landTestCommand(mainDir, opts.test);
+    const testCmd = landTest?.command;
     if (testCmd) {
       console.log(`Testing ${branch} on top of ${target}: ${testCmd}`);
       console.log(`memro land: testing with ${testCmd} (from ${landTest.source})`);
@@ -1195,51 +1251,54 @@ async function agentStatus(api, key, to) {
 }
 
 function promptHerdr(status, to, run, has) {
-  const m = herdrOf(status?.reason).match(/^herdr (\S+) (\S+)@(.+)$/);
-  if (!m) return { woke: false, reason: "this agent has no Herdr workspace" };
-  if (!status.reason.startsWith("idle")) return { woke: false, reason: "the agent is not idle" };
-  const workspace = status.status?.workspace;
-  if (!workspace || workspace.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== m[2]) {
+  const reason = status?.reason || "";
+  const tag = herdrOf(reason).match(/^herdr (\S+) (\S+)@(.+)$/);
+  const meta = status?.status;
+  const workspace = meta?.workspace;
+  // Older hooks only published a checkout and sometimes an inherited pane.
+  // Require a full sortable-ID hash and a typed live match for these leases.
+  const legacy = !meta?.v && !workspace && !appOf(reason) && /^[\w-]+:[a-f0-9]{12}$/.test(to);
+  const host = tag?.[3] || (legacy && whereOf(reason).match(/@([^@]+)$/)?.[1]);
+  if (!host) return { woke: false, reason: "this agent has no Herdr workspace" };
+  if (!/^idle\b/.test(reason) || (meta?.state && meta.state !== "idle")) return { woke: false, reason: "the agent is not idle" };
+  if ((meta?.machine && meta.machine !== host) || (status.session_id && status.session_id !== to)
+      || (!legacy && (workspace?.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== tag[2]))) {
     return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
   }
   if (!has("herdr")) return { woke: false, reason: "the Herdr CLI is not installed here" };
-  const sessionPrefix = (to.split(":")[1] || "").toLowerCase();
-  if (sessionPrefix.length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
-  const promptVerified = (where) => {
-    const { result } = JSON.parse(run("herdr", [...where, "agent", "list"], { encoding: "utf8", timeout: 15_000 }) || "{}");
-    let matches = (result?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, to));
-    if ((matches.length !== 1 || matches[0]?.pane_id !== workspace.id) && workspace.source === "codex_ancestry") {
-      // A Codex hook can prove its Herdr pane through foreground_cwd and its
-      // process ancestry even when Herdr has no native session ID to list.
-      const checkoutTag = status.status?.checkout || whereOf(status.reason);
-      const split = checkoutTag.lastIndexOf("@");
-      const cwd = split > 0 && checkoutTag.slice(split + 1) === m[3] ? checkoutTag.slice(0, split) : "";
-      const samePath = (a, b) => {
-        if (!a || !b) return false;
-        const real = (value) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
-        return real(a) === real(b);
-      };
-      matches = cwd ? (result?.agents || []).filter((a) => a.pane_id === workspace.id
-        && String(a.agent || "").toLowerCase() === "codex" && samePath(a.foreground_cwd, cwd)) : [];
-    }
-    if (matches.length !== 1 || !matches[0].pane_id || matches[0].pane_id !== workspace.id) return false;
-    run("herdr", [...where, "agent", "prompt", matches[0].pane_id, WAKE], { stdio: "ignore", timeout: 15_000 });
-    return true;
+  if ((to.split(":")[1] || "").length < 8) return { woke: false, reason: "the target has no verifiable agent session ID" };
+  const lookup = (where) => {
+    const agents = listHerdr(run, where, 15000);
+    const agent = herdrAgent(agents, to) || (workspace && sameHerdrProcess(agents, to, workspace, run, where));
+    if (!agent || (agent.agent_status && agent.agent_status !== "idle")) return null;
+    if (legacy && !agent.agent) return null;
+    if (tag && agent.pane_id !== tag[2]) return null;
+    return agent.pane_id;
   };
+  const refused = { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
   try {
-    if (m[3] === os.hostname()) {
-      return promptVerified(["--session", m[1]])
-        ? { woke: true, reason: "" }
-        : { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    let where = ["--session", tag?.[1] || "default"];
+    if (host !== os.hostname()) {
+      const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 5000,
+      }));
+      const routes = [];
+      for (const machine of machines) {
+        if (machine.enabled === false || !(machine.id || machine.label)) continue;
+        const route = ["--machine", machine.id || machine.label];
+        try {
+          if (lookup(route)) routes.push(route);
+        } catch { /* unavailable profile */ }
+      }
+      if (routes.length !== 1) return refused;
+      where = routes[0];
     }
-    const machines = JSON.parse(run("herdr", ["machine", "list", "--json"], { encoding: "utf8", timeout: 5_000 }) || "[]");
-    for (const machine of machines.filter((x) => x.enabled !== false)) {
-      const where = ["--machine", machine.id || machine.label];
-      try {
-        if (promptVerified(where)) return { woke: true, reason: "" };
-      } catch { /* that machine is offline or has an older herdr: try the next */ }
-    }
-    return { woke: false, reason: "Herdr could not verify a unique agent_session and matching workspace ID" };
+    // Recheck the selected remote after scanning. Never retry an uncertain
+    // submission on another machine, even if the SSH response was lost.
+    const pane = lookup(where);
+    if (!pane) return refused;
+    run("herdr", [...where, "agent", "prompt", pane, WAKE], { stdio: "ignore", windowsHide: true, timeout: 15000 });
+    return { woke: true, reason: "" };
   } catch {
     return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
   }
@@ -1311,6 +1370,15 @@ async function doctor(opts) {
   if (boardFailed) process.exitCode = 1;
   ui.gap();
 
+  const health = readHookHealth();
+  if (health.rows.length || health.overBudget || health.failed) {
+    ui.line("Hooks on this machine, last 24 h");
+    for (const r of health.rows) ui.line(ui.c.dim(`  ${r.event.padEnd(18)} ${String(r.count).padStart(5)} runs · p50 ${r.p50} ms · p95 ${r.p95} ms`));
+    const trouble = [health.overBudget && `${health.overBudget} over budget`, health.failed && `${health.failed} failed`].filter(Boolean).join(" · ");
+    if (trouble) ui.warn(`  ${trouble} (see ~/.memro/hooks/log.jsonl)`);
+    ui.gap();
+  }
+
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
   const rows = await diagnose(clients, { cwd, inProject });
   if (!rows.length) {
@@ -1340,6 +1408,33 @@ async function doctor(opts) {
       : boardFailed ? "Account board needs attention." : "No errors found in configured integrations.",
     "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
+}
+
+function readHookHealth() {
+  const file = path.join(memroHome(), ".memro", "hooks", "log.jsonl");
+  const lines = [];
+  for (const f of [`${file}.1`, file]) {
+    try { lines.push(...fs.readFileSync(f, "utf8").split("\n")); } catch { /* no log yet */ }
+  }
+  return hookHealth(lines);
+}
+
+/** memro timeline <session>: what one agent was told, claimed, warned about and did (#283). */
+async function timeline(opts) {
+  const session = opts.args[0];
+  if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
+  const { api, key } = account(opts);
+  const data = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (data?.error || data?.message && !data?.timeline) throw new Error(data.error || data.message);
+  const entries = data?.timeline || [];
+  if (!entries.length) console.log(`No timeline entries for ${session}.`);
+  for (const e of entries) {
+    const when = new Date(e.at).toLocaleString();
+    console.log(`${when}  ${e.kind}${e.outcome ? ` · ${e.outcome}` : ""}${e.resource ? ` · ${e.resource}` : ""}${e.detail ? `  ${e.detail}` : ""}`);
+  }
+  for (const m of data?.machines || []) {
+    console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
+  }
 }
 
 async function disconnect(opts) {
@@ -1386,8 +1481,8 @@ async function local(opts) {
     fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: action === "on" }, null, 2) + "\n", { mode: 0o600 });
     if (action === "on") {
       // Tools connected before this version have the hook but not the coordinator.
-      fs.mkdirSync(path.dirname(HOOK_FILE()), { recursive: true });
-      fs.copyFileSync(new URL("./local.js", import.meta.url), path.join(path.dirname(HOOK_FILE()), "memro-local.mjs"));
+      const hooks = path.dirname(HOOK_FILE());
+      if (!fs.existsSync(path.join(hooks, "memro-local.mjs"))) installHookFiles(hooks);
       ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
       ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
     } else {
@@ -1430,6 +1525,7 @@ async function local(opts) {
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command !== "disconnect") autoUpdateHooks();
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);
@@ -1438,9 +1534,18 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "machines":
     case "agents": return agents(opts);
+    case "timeline": return timeline(opts);
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
+    case "allow": {
+      const minutes = opts.args.includes("--minutes") ? Number(opts.args[opts.args.indexOf("--minutes") + 1]) : 10;
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 120) throw new Error("--minutes must be between 1 and 120");
+      const dir = opts.args.find((a, i) => !a.startsWith("--") && opts.args[i - 1] !== "--minutes") || process.cwd();
+      const { root, until } = coordinationAllowWorktree(dir, minutes);
+      console.log(`Other sessions may change ${root} until ${until.toLocaleTimeString()}.`);
+      return;
+    }
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package engine
 
 import (
@@ -136,11 +139,13 @@ func factSlots(s string) []factSlot {
 
 var (
 	// "deploys moved to tuesdays", "memro moved its data from mongodb to postgres"
-	reChange = regexp.MustCompile(`^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
+	reChange    = regexp.MustCompile(`^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
+	reChangeRaw = regexp.MustCompile(`(?i)^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
 	// "the team offsite is in lisbon", "deploys happen on fridays"
-	reWhereWhen  = regexp.MustCompile(`^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
-	reTimeWord   = regexp.MustCompile(`\b(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|mornings?|afternoons?|evenings?|nights?|daily|weekly|monthly|january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}(:\d\d)?\s*(am|pm))\b`)
-	reProperName = regexp.MustCompile(`\b[A-Z][a-z]`)
+	reWhereWhen    = regexp.MustCompile(`^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
+	reWhereWhenRaw = regexp.MustCompile(`(?i)^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
+	reTimeWord     = regexp.MustCompile(`\b(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|mornings?|afternoons?|evenings?|nights?|daily|weekly|monthly|january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}(:\d\d)?\s*(am|pm))\b`)
+	reProperName   = regexp.MustCompile(`\b[A-Z][a-z]`)
 	// "invoice 1042", "order #77", "PR 57", "#12"
 	reIdentifier = regexp.MustCompile(`(?:\b(?:invoice|order|ticket|issue|pr|case|ref|id|no)\s*#?|#)\s*\d+`)
 	// "the cluster endpoint is db-old.internal:5432"
@@ -175,13 +180,18 @@ func changeReplaces(changeRaw, otherRaw string) bool {
 		reEndpoint.MatchString(m[2]) && reEndpoint.MatchString(strings.TrimRight(to, ".")) {
 		return true
 	}
-	loc := reWhereWhen.FindStringSubmatchIndex(other)
-	if loc == nil || normSubject(other[loc[2]:loc[3]]) != subj {
+	otherRaw = strings.TrimSpace(otherRaw)
+	loc := reWhereWhenRaw.FindStringSubmatchIndex(otherRaw)
+	if loc == nil || normSubject(cleanText(otherRaw[loc[2]:loc[3]])) != subj {
 		return false
 	}
-	// cleanText only lowercases and trims, so offsets map back to the raw text.
-	otherVal := strings.TrimSpace(strings.TrimSpace(otherRaw)[loc[1]:])
-	toRaw := strings.TrimSpace(strings.TrimSpace(changeRaw)[strings.LastIndex(change, to):])
+	changeRaw = strings.TrimSpace(changeRaw)
+	changeLoc := reChangeRaw.FindStringSubmatchIndex(changeRaw)
+	if changeLoc == nil {
+		return false
+	}
+	otherVal := strings.TrimSpace(otherRaw[loc[1]:])
+	toRaw := strings.TrimSpace(changeRaw[changeLoc[6]:changeLoc[7]])
 	if tA, tB := reTimeWord.MatchString(to), reTimeWord.MatchString(strings.ToLower(otherVal)); tA || tB {
 		return tA && tB
 	}
@@ -277,6 +287,9 @@ var reDurationOrNumber = regexp.MustCompile(`\b(\d+(?:\.\d+)?)\s*(years?|months?
 
 // DetectContradiction returns a 0..1 likelihood that a and b contradict.
 func DetectContradiction(a, b string) float32 {
+	if hasDecisionParagraph(a) || hasDecisionParagraph(b) {
+		return 0 // Saved prose can produce a possible update rather than a supersession.
+	}
 	return DetectContradictionWithIntent(a, b, false)
 }
 

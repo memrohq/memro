@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * ed25519 signing for Memro agents that own their key (tweetnacl: pure JS,
  * works in Node.js, Deno, Bun and browsers). Agents that use an API key do

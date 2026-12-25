@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Memro coordination for OpenCode: runs the same hook as Claude Code and Codex
 // (~/.memro/hooks/memro-hook.mjs, from memro-cli's src/hook.js) on OpenCode's
 // plugin events. `memro connect` copies it to OpenCode's plugins folder.
@@ -40,16 +43,21 @@ function hook(event) {
 
 /** OpenCode's tool call as the hook sees it, or null for tools it ignores. */
 function toolEvent(tool, args = {}) {
-  if (tool === "bash") return { tool_name: "Bash", tool_input: { command: args.command, ...(args.workdir && { workdir: args.workdir }) } };
+  if (/^(bash|powershell|pwsh|shell)$/i.test(tool)) return { tool_name: tool === "bash" ? "Bash" : tool,
+    tool_input: { command: args.command ?? args.script ?? args.cmd, ...(args.workdir && { workdir: args.workdir }) } };
   if (tool === "patch" || tool === "apply_patch") return { tool_name: "apply_patch", tool_input: { command: args.patchText || args.patch || "" } };
   if (["edit", "write", "multiedit"].includes(tool)) return { tool_name: "Edit", tool_input: { file_path: args.filePath || args.file_path || args.path } };
   return null;
 }
 
-async function beforeTool(directory, sessionID, tool, args) {
+async function beforeTool(directory, sessionID, tool, args, client) {
   if (!sessionID) return;
   const call = toolEvent(tool, args) ?? { tool_name: tool, status_only: true };
   const r = await hook({ hook_event_name: "PreToolUse", session_id: sessionID, cwd: directory, ...call });
+  if (r?.gitWarning) {
+    try { Promise.resolve(client?.tui?.showToast?.({ body: { message: r.gitWarning, variant: "warning" } })).catch(() => {}); }
+    catch { /* The next prompt also carries the warning. */ }
+  }
   if (r?.hookSpecificOutput?.permissionDecision === "deny") throw new Error(r.hookSpecificOutput.permissionDecisionReason);
 }
 
@@ -70,8 +78,8 @@ async function lifecycleEvent(directory, event, info) {
 }
 
 // OpenCode V1 loads the exported function as a plugin.
-export const MemroPlugin = async ({ directory }) => ({
-  "tool.execute.before": (input, output) => beforeTool(directory, input.sessionID, input.tool, output.args),
+export const MemroPlugin = async ({ directory, client }) => ({
+  "tool.execute.before": (input, output) => beforeTool(directory, input.sessionID, input.tool, output.args, client),
   "chat.message": async (input, output) => {
     const prompt = (output.parts || []).filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text).join("\n");
     const text = await submit(directory, input.sessionID, prompt);

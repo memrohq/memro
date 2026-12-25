@@ -1,11 +1,17 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -32,6 +38,7 @@ const (
 type Lease struct {
 	ID             uuid.UUID       `json:"id"`
 	ScopeKey       string          `json:"scope_key"`
+	RepoID         string          `json:"repo_id,omitempty"`
 	Resource       string          `json:"resource"`
 	HolderAgentID  string          `json:"holder_agent_id"`
 	HolderSession  string          `json:"holder_session"`
@@ -61,6 +68,7 @@ func (s *Store) UpdateLeaseStatus(ctx context.Context, scopeKey, agentID, sessio
 type Intent struct {
 	ID        uuid.UUID `json:"id"`
 	ScopeKey  string    `json:"scope_key"`
+	RepoID    string    `json:"repo_id,omitempty"`
 	Resource  string    `json:"resource"`
 	AgentID   string    `json:"agent_id"`
 	Session   string    `json:"session"`
@@ -103,16 +111,149 @@ type CheckResult struct {
 // ("./src//a.go" -> "src/a.go"). URLs and plain names are kept as given.
 func NormalizeResource(r string) string {
 	r = strings.TrimSpace(r)
-	if r == "" || strings.Contains(r, "://") || !strings.Contains(r, "/") {
+	if r == "" || strings.Contains(r, "://") || (!strings.Contains(r, "/") && !strings.Contains(r, "\\")) {
 		return r
 	}
+	r = strings.ReplaceAll(r, "\\", "/")
+	if len(r) >= 2 && r[1] == ':' && ((r[0] >= 'A' && r[0] <= 'Z') || (r[0] >= 'a' && r[0] <= 'z')) {
+		r = strings.ToLower(r[:1]) + r[1:]
+	}
 	return path.Clean(r)
+}
+
+// NormalizeMachineID and NormalizeRepoID make equivalent OS/URL spellings
+// share one key while leaving opaque machine IDs intact.
+func NormalizeMachineID(id string) string { return strings.ToLower(strings.TrimSpace(id)) }
+func NormalizeRepoID(id string) string {
+	id = strings.TrimSpace(id)
+	lower := strings.ToLower(id)
+	if len(lower) == 64 {
+		if _, err := hex.DecodeString(lower); err == nil {
+			return lower
+		}
+	}
+	host, repoPath := repositoryLocation(id)
+	if host == "" || repoPath == "" {
+		return lower
+	}
+	repoPath = strings.Trim(repoPath, "/")
+	repoPath = strings.TrimSuffix(strings.ToLower(repoPath), ".git")
+	if len(strings.Split(repoPath, "/")) < 2 {
+		return lower
+	}
+	identity := strings.ToLower(host) + "/" + repoPath
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+func repositoryLocation(id string) (host, repoPath string) {
+	if at := strings.LastIndex(id, "@"); at >= 0 {
+		if colon := strings.Index(id[at+1:], ":"); colon >= 0 {
+			host, repoPath = id[at+1:at+1+colon], id[at+2+colon:]
+		}
+	}
+	if host == "" {
+		if parsed, err := url.Parse(id); err == nil && parsed.Hostname() != "" {
+			host, repoPath = parsed.Hostname(), parsed.EscapedPath()
+		}
+	}
+	return host, repoPath
+}
+
+// NormalizeResourceForRepo stores file resources as <repo>/<path>. Repository
+// URLs or an explicitly known repo name let us remove the owner component.
+// Opaque hashes alone are ambiguous, so unknown names leave paths unchanged.
+// Typed resources such as agents/ and inbox/ are left untouched.
+func NormalizeResourceForRepo(resource, repoID string, repoNames ...string) string {
+	resource = NormalizeResource(resource)
+	if resource == "" || strings.HasPrefix(resource, "agents/") || strings.HasPrefix(resource, "inbox/") || strings.HasPrefix(resource, "plans/") {
+		return resource
+	}
+	_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
+	repoPath = strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")
+	repoName := path.Base(repoPath)
+	if repoPath != "" {
+		if len(resource) > len(repoPath) && strings.EqualFold(resource[:len(repoPath)], repoPath) && resource[len(repoPath)] == '/' {
+			return NormalizeResource(repoName + resource[len(repoPath):])
+		}
+		if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+			return resource
+		}
+	}
+	// Hashes cannot reveal a repository name. Only remove an owner prefix when
+	// the caller or a stored presence row identifies the next segment as the
+	// repo name; segment count alone confuses owner/repo/path with repo/deep/path.
+	if isRepoHash(repoID) && len(repoNames) > 0 {
+		repoName := strings.Trim(strings.TrimSpace(repoNames[0]), "/")
+		if repoName != "" {
+			if len(resource) > len(repoName) && strings.EqualFold(resource[:len(repoName)], repoName) && resource[len(repoName)] == '/' {
+				return resource
+			}
+			parts := strings.Split(resource, "/")
+			if len(parts) >= 3 && strings.EqualFold(parts[1], repoName) {
+				return NormalizeResource(strings.Join(parts[1:], "/"))
+			}
+		}
+	}
+	return resource
+}
+
+// CoordinationRepoName resolves the canonical first path segment already
+// associated with an opaque repo hash in this scope. Unknown hashes stay
+// unresolved so callers can preserve canonical repo/path names.
+func (s *Store) CoordinationRepoName(ctx context.Context, scopeKey, repoID string) (string, error) {
+	if !isRepoHash(strings.TrimSpace(repoID)) {
+		_, repoPath := repositoryLocation(strings.TrimSpace(repoID))
+		return path.Base(strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")), nil
+	}
+	repoID = NormalizeRepoID(repoID)
+	var resource string
+	err := s.Pool.QueryRow(ctx, `SELECT resource FROM coordination_presence
+		WHERE scope_key=$1 AND repo_id=$2 AND resource !~ '^(agents|inbox|plans)/'
+		ORDER BY updated_at DESC LIMIT 1`, scopeKey, repoID).Scan(&resource)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.Split(resource, "/")[0], nil
+}
+
+func isRepoHash(repoID string) bool {
+	repoID = strings.TrimSpace(repoID)
+	if len(repoID) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(repoID)
+	return err == nil
+}
+
+// ResourcesOverlap reports whether two normalized file resources refer to
+// overlapping paths. URLs and typed resources only match exactly.
+func ResourcesOverlap(a, b string) bool {
+	a, b = NormalizeResource(a), NormalizeResource(b)
+	if a == b {
+		return true
+	}
+	if strings.Contains(a, "://") || strings.Contains(b, "://") || strings.HasPrefix(a, "agents/") || strings.HasPrefix(b, "agents/") {
+		return false
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 // DefaultCoordinationSession is the session used when a caller names none.
 const DefaultCoordinationSession = "default"
 
 func sessionOrDefault(s string) string {
+	return NormalizeCoordinationSession(s)
+}
+
+// NormalizeCoordinationSession keeps caller-supplied IDs stable while
+// removing surrounding whitespace and supplying the legacy default only when
+// no session was provided. Bare tool names remain valid for old MCP clients.
+func NormalizeCoordinationSession(s string) string {
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return DefaultCoordinationSession
 	}
@@ -170,7 +311,19 @@ func clampTTL(ttl time.Duration) time.Duration {
 }
 
 // ClaimLease attempts to atomically acquire or extend a lease.
-func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration) (*ClaimResult, error) {
+func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, repoIDs ...string) (*ClaimResult, error) {
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, nil, repoIDs...)
+}
+
+func (s *Store) ClaimLeaseForUser(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
+	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, userID, repoIDs...)
+}
+
+func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, userID *uuid.UUID, repoIDs ...string) (*ClaimResult, error) {
+	repoID := ""
+	if len(repoIDs) > 0 {
+		repoID = NormalizeRepoID(repoIDs[0])
+	}
 	resource = NormalizeResource(resource)
 	if resource == "" {
 		return nil, fmt.Errorf("resource is required")
@@ -290,8 +443,9 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 			var newExpires time.Time
 			if err := tx.QueryRow(ctx, `UPDATE coordination_leases
 				SET expires_at = NOW() + $2, heartbeat_at = NOW(),
-					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END
-				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent).Scan(&newExpires); err != nil {
+					intent = CASE WHEN $3 != '' THEN $3 ELSE intent END,
+					repo_id = CASE WHEN $4 != '' THEN $4 ELSE repo_id END
+				WHERE id = $1 RETURNING expires_at`, existing.id, ttl, intent, repoID).Scan(&newExpires); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(ctx); err != nil {
@@ -346,7 +500,8 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	// No active lease: pass on the last handoff note for this resource.
 	var handoffSummary, handoffFrom string
 	if errHandoff == nil {
-		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID) {
+		targetedToUser := userID != nil && prevHandoffTo != nil && *prevHandoffTo == "person:"+userID.String()
+		if prevHandoffSummary != nil && (prevHandoffTo == nil || *prevHandoffTo == "" || *prevHandoffTo == agentID || targetedToUser) {
 			handoffSummary = *prevHandoffSummary
 			if prevHolder != nil {
 				handoffFrom = *prevHolder
@@ -360,11 +515,11 @@ func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	leaseID := uuid.New()
 	var expiresAt time.Time
 	err = tx.QueryRow(ctx, `INSERT INTO coordination_leases 
-		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7)
+		(id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, repo_id)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW(), NOW() + $7, $8)
 		ON CONFLICT (scope_key, resource) WHERE released_at IS NULL DO NOTHING
 		RETURNING expires_at`,
-		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl).Scan(&expiresAt)
+		leaseID, scopeKey, resource, agentID, sessionID, intent, ttl, repoID).Scan(&expiresAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "23505") {
@@ -624,12 +779,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	var leaseRows pgx.Rows
 	var err error
 	if resourcePrefix != "" {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+		leaseRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 			FROM coordination_leases 
 			WHERE scope_key = $1 AND released_at IS NULL AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -643,7 +798,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	for leaseRows.Next() {
 		var l Lease
 		if err := leaseRows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent,
-			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+			&l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status, &l.RepoID); err != nil {
 			return nil, nil, err
 		}
 		leases = append(leases, l)
@@ -654,12 +809,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 	var intentRows pgx.Rows
 	if resourcePrefix != "" {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, '')
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, '')
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -672,7 +827,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	intents := []Intent{}
 	for intentRows.Next() {
 		var it Intent
-		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode); err != nil {
+		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode, &it.RepoID); err != nil {
 			return nil, nil, err
 		}
 		intents = append(intents, it)
@@ -686,7 +841,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 // RecentAgentLeases returns live agent cards and terminal cards retained for seven days.
 func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status
+	rows, err := s.Pool.Query(ctx, `SELECT id, scope_key, resource, holder_agent_id, holder_session, intent, created_at, heartbeat_at, expires_at, released_at, release_status, handoff_summary, handoff_to, status, repo_id
 		FROM coordination_leases
 		WHERE scope_key=$1 AND resource LIKE 'agents/%' AND (released_at IS NULL OR released_at > NOW() - INTERVAL '7 days')
 		ORDER BY COALESCE(released_at, heartbeat_at) DESC`, scopeKey)
@@ -697,7 +852,7 @@ func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease
 	out := []Lease{}
 	for rows.Next() {
 		var l Lease
-		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status); err != nil {
+		if err := rows.Scan(&l.ID, &l.ScopeKey, &l.Resource, &l.HolderAgentID, &l.HolderSession, &l.Intent, &l.CreatedAt, &l.HeartbeatAt, &l.ExpiresAt, &l.ReleasedAt, &l.ReleaseStatus, &l.HandoffSummary, &l.HandoffTo, &l.Status, &l.RepoID); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
@@ -706,7 +861,11 @@ func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease
 }
 
 // LogIntent records a soft, non-blocking intent.
-func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool) (*Intent, error) {
+func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool, repoIDs ...string) (*Intent, error) {
+	repoID := ""
+	if len(repoIDs) > 0 {
+		repoID = NormalizeRepoID(repoIDs[0])
+	}
 	sessionID = sessionOrDefault(sessionID)
 	resource = NormalizeResource(resource)
 	if resource == "" {
@@ -719,13 +878,13 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	// inbox. A person's messages always go in: two "yes" answer two prompts.
 	if !fromPerson && sessionID != "user" {
 		var same Intent
-		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6)
+		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6), repo_id=CASE WHEN $8 != '' THEN $8 ELSE repo_id END
 			WHERE id = (SELECT id FROM coordination_intents
 				WHERE scope_key = $1 AND (resource COLLATE "C") = $2 AND session = $3 AND intent = $4 AND agent_id = $5
 				  AND created_at > NOW() - $7::interval AND expires_at > NOW()
 				ORDER BY created_at DESC LIMIT 1)
 			RETURNING id, created_at, expires_at`,
-			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String()).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
+			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String(), repoID).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
 		if err == nil {
 			same.ScopeKey, same.Resource, same.AgentID, same.Session, same.Intent = scopeKey, resource, agentID, sessionID, intent
 			return &same, nil
@@ -737,16 +896,17 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
-		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8)
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, repo_id)
+		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8, $9)
 		RETURNING created_at, expires_at`,
-		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson).Scan(&createdAt, &expiresAt)
+		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson, repoID).Scan(&createdAt, &expiresAt)
 	if err != nil {
 		return nil, err
 	}
 	return &Intent{
 		ID:         id,
 		ScopeKey:   scopeKey,
+		RepoID:     repoID,
 		Resource:   resource,
 		AgentID:    agentID,
 		Session:    sessionID,

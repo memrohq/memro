@@ -1,5 +1,8 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import crypto from "node:crypto";
-import { execFileSync } from "./child.js";
+import { execFile, execFileSync } from "./child.js";
 import { memroHome } from "./home.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -112,7 +115,7 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
 }
 
 /** Pull explicit repo paths from a task prompt for an immediate first-pass check. */
-export function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
+export async function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
   // Keep the edit clause in "Fix a.dart (see b.go for context)".
   const candidates = String(prompt || "").split(/[;\n()]|\.\s+|,?\s+(?=(?:and )?(?:edit|fix|change|update)\s)|,\s+(?=for context)|\band (?=(?:see|read|use) )/i)
     .filter((part) => !/\b(?:for context|as context|context only|for reference|context:)/i.test(part))
@@ -124,8 +127,9 @@ export function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
   if (!fs.existsSync(path.join(root, ".git"))) root = path.resolve(cwd);
   const branches = new Set();
   try {
-    const refs = execFileSync("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
-      { cwd: root, encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"] });
+    const refs = await new Promise((resolve) => execFile("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
+      { cwd: root, encoding: "utf8", timeout: 500, killSignal: "SIGTERM", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+      (_error, stdout) => resolve(String(stdout || ""))));
     for (const ref of refs.trim().split(/\r?\n/)) {
       branches.add(ref.replace(/^refs\/(heads|remotes)\//, ""));
       if (ref.startsWith("refs/remotes/")) branches.add(ref.replace(/^refs\/remotes\/[^/]+\//, ""));

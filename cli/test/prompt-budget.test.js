@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -23,11 +26,15 @@ for (const [tool, input] of Object.entries(prompts)) {
   test(tool + " clears the prompt timer and fails open when offline", async (t) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "memro offline "));
     const home = process.env.MEMRO_HOME;
+    const conflictScan = process.env.MEMRO_DISABLE_CONFLICT_SCAN;
     process.env.MEMRO_HOME = cwd;
+    process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
     t.after(() => {
       if (home === undefined) delete process.env.MEMRO_HOME;
       else process.env.MEMRO_HOME = home;
-      fs.rmSync(cwd, { recursive: true, force: true });
+      if (conflictScan === undefined) delete process.env.MEMRO_DISABLE_CONFLICT_SCAN;
+      else process.env.MEMRO_DISABLE_CONFLICT_SCAN = conflictScan;
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     });
     fs.mkdirSync(path.join(cwd, ".memro"));
     fs.writeFileSync(path.join(cwd, ".memro", "local.json"), '{"enabled":false}');
@@ -39,7 +46,7 @@ for (const [tool, input] of Object.entries(prompts)) {
     const cleared = t.mock.method(globalThis, "clearTimeout");
     const result = await run({ ...input, cwd }, { api: "https://example.invalid" }, tool, budget);
     await flushReports();
-    const timer = timers.mock.calls.find((call) => call.arguments[1] === budget)?.result;
+    const timer = timers.mock.calls.find((call) => call.arguments[1] === Math.floor(budget * 0.8))?.result;
     assert.ok(timer && cleared.mock.calls.some((call) => call.arguments[0] === timer));
     assert.equal(result?.decision, undefined);
     assert.equal(result?.permission, undefined);

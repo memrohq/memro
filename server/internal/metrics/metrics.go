@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package metrics defines the Prometheus metrics exposed on /metrics. Names
 // match the Rust backend so existing dashboards keep working.
 package metrics
@@ -29,12 +32,14 @@ var (
 	HTTPRequestSeconds      = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "memro_http_request_duration_seconds", Help: "HTTP request latency", Buckets: prometheus.DefBuckets,
 	}, []string{"route", "status"})
-	CoordinationClaims      = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_coordination_claims_total", Help: "Total coordination claims by outcome"}, []string{"outcome"})
-	CoordinationExpirations = counter("memro_coordination_expirations_total", "Total expired coordination leases reaped")
-	CoordinationHandoffs    = counter("memro_coordination_handoffs_total", "Total coordination task handoffs")
-	GraphEdgesCreated       = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_edges_created_total", Help: "Total graph edges created by relation type"}, []string{"type"})
-	GraphExpansionErrors    = counter("memro_graph_expansion_errors_total", "Total graph expansion queries that failed or timed out")
-	GraphExpansionApplied   = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_expansion_applied_total", Help: "Search graph expansions applied by mode"}, []string{"mode"})
+	CoordinationClaims       = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_coordination_claims_total", Help: "Total coordination claims by outcome"}, []string{"outcome"})
+	CoordinationHookEvents   = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_coordination_hook_events_total", Help: "Coordination hook events received by outcome"}, []string{"outcome"})
+	CoordinationMachineSyncs = counter("memro_coordination_machine_syncs_total", "Machine presence syncs accepted")
+	CoordinationExpirations  = counter("memro_coordination_expirations_total", "Total expired coordination leases reaped")
+	CoordinationHandoffs     = counter("memro_coordination_handoffs_total", "Total coordination task handoffs")
+	GraphEdgesCreated        = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_edges_created_total", Help: "Total graph edges created by relation type"}, []string{"type"})
+	GraphExpansionErrors     = counter("memro_graph_expansion_errors_total", "Total graph expansion queries that failed or timed out")
+	GraphExpansionApplied    = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_expansion_applied_total", Help: "Search graph expansions applied by mode"}, []string{"mode"})
 )
 
 func counter(name, help string) prometheus.Counter {

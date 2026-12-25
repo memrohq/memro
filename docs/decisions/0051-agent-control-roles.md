@@ -50,3 +50,16 @@ exact action before confirmation. A device token, an agent key and
 context, never as a way to start a new turn or answer an approval.
 Recheck membership at dispatch without relying on the ordinary membership
 cache. Record refusals too.
+
+## S1 server implementation
+
+The command queue is scoped to the caller's account or team. The session
+creates commands only after the current run identity, generation, machine,
+owner, team-control opt-in, project sharing and per-run approval delegation
+have been checked. The runner polls only for the machine registered to its
+agent identity. Use one API key per machine; that bearer key is also the
+runner's HMAC-SHA256 key and is never persisted in the command queue or audit
+log. The receipt route accepts the runner protocol's `applied` or `rejected`
+status and makes repeated receipts idempotent. Audit transition metadata
+contains command and target IDs, action, machine, status and reason, never
+prompt text or secrets.

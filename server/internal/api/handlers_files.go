@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -191,11 +194,12 @@ func (s *Server) memoryFromFile(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		m := &domain.Memory{ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: content, MemoryType: memType,
 			Visibility: vis, CreatedAt: now, DocumentDate: now, LastAccessedAt: now, Confidence: 1, FileID: &fileID}
-		if !s.saveMemory(w, r, a, m, "memory.from_file") {
+		saved, ok := s.saveMemory(w, r, a, m, "memory.from_file")
+		if !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"memory_id": m.ID.String(), "memory_ids": []string{m.ID.String()},
-			"file_id": req.FileID, "content": content, "chunks": 1})
+		writeJSON(w, http.StatusOK, map[string]any{"memory_id": saved.ID.String(), "memory_ids": []string{saved.ID.String()},
+			"file_id": req.FileID, "content": saved.Content, "chunks": 1})
 		return
 	}
 	mems, ok := s.storeChunks(w, r, a, f, content, memType, vis, "memory.from_file")
@@ -305,10 +309,11 @@ func (s *Server) uploadImage(w http.ResponseWriter, r *http.Request) {
 	m := &domain.Memory{ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: "[IMAGE ANALYSIS] " + desc,
 		MemoryType: domain.Episodic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
 		IsAtomic: true, Confidence: 1, FileID: &id, AssetURL: &asset}
-	if !s.saveMemory(w, r, a, m, "memory.image_upload") {
+	saved, ok := s.saveMemory(w, r, a, m, "memory.image_upload")
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, m)
+	writeJSON(w, http.StatusOK, saved)
 }
 
 // POST /upload/document — store a document (PDF, Word, PowerPoint, Excel or

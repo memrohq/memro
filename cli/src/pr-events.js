@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // PR activity is data, never an instruction. Only canonical GitHub links,
 // a fixed action and a revision fingerprint cross the inbox boundary.
 import { createHash } from "node:crypto";
@@ -50,9 +53,15 @@ function view(change, cwd, run) {
   } catch { return null; }
 }
 
-function event(action, url, revision) {
+// Metadata edits still generate notices but do not establish ownership.
+export function ownedPRs(previous = [], change) {
+  if (!change || !(change.push || change.action === "opened" || change.action === "merged")) return previous;
+  return [...new Set([change.url, ...previous])].slice(0, 10);
+}
+
+function event({ action, push }, url, revision) {
   const id = hash([action, url, action === "updated" ? revision : ""].join("/"));
-  return { action, url, id };
+  return { action, url, id, ...(push && { push: true }) };
 }
 
 // Pre-only integrations compare two snapshots around a relevant operation.
@@ -76,7 +85,7 @@ export function observePR(input, tool, session, run) {
     if (action === "opened" && (pending.before || after.state !== "OPEN")) return null;
     if (action !== "opened" && pending.before?.url !== after.url) return null;
     if (action === "merged" && after.state !== "MERGED") return null;
-    return event(action, after.url, after.revision);
+    return event(pending.change, after.url, after.revision);
   }
 
   const change = mutation(input);
@@ -89,16 +98,16 @@ export function observePR(input, tool, session, run) {
     || (code != null && Number(code) !== 0) || (result?.session_id && code == null)) return null;
   if (result == null && code == null) return null;
   const link = output.match(LINK)?.[0];
-  if (change.action === "opened" && link) return event("opened", link);
+  if (change.action === "opened" && link) return event(change, link);
   if (change.action === "opened" && code == null) return null;
   if (change.push && /everything.up.to.date/i.test(output)) return null;
   const row = view(change, input.cwd, run);
   if (row) {
     if (change.action === "merged" ? row.state !== "MERGED" : row.state !== "OPEN") return null;
-    return event(change.action, row.url, row.revision);
+    return event(change, row.url, row.revision);
   }
   if (!link || change.push || (change.action === "merged" && !result?.merged && !/\bmerged\b/i.test(output))) return null;
-  return event(change.action, link, input.tool_use_id || input.call_id || hash(output));
+  return event(change, link, input.tool_use_id || input.call_id || hash(output));
 }
 
 export function prIntent(change, session) {

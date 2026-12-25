@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package extract
 
 import (
@@ -14,7 +17,8 @@ import (
 )
 
 // Limits that keep a hostile file (e.g. a zip bomb) from exhausting memory.
-var maxXMLPartBytes = 64 << 20 // decompressed size of one XML part (a var so tests can lower it)
+var maxXMLPartBytes = 64 << 20      // decompressed size of one XML part (a var so tests can lower it)
+var maxXMLDocumentBytes = 128 << 20 // total decompressed XML per PPTX/XLSX document
 
 const maxExtractedText = 4 << 20 // characters of text returned
 
@@ -93,17 +97,31 @@ func openZip(data []byte) (*zip.Reader, error) {
 }
 
 func readPart(f *zip.File) ([]byte, error) {
+	return readPartWithBudget(f, nil)
+}
+
+func readPartWithBudget(f *zip.File, remaining *int) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, int64(maxXMLPartBytes)+1))
+	limit := maxXMLPartBytes
+	if remaining != nil && *remaining < limit {
+		limit = *remaining
+	}
+	b, err := io.ReadAll(io.LimitReader(rc, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(b) > maxXMLPartBytes {
 		return nil, errors.New("document part is too large")
+	}
+	if remaining != nil {
+		if len(b) > *remaining {
+			return nil, errors.New("document exceeds total decompressed size limit")
+		}
+		*remaining -= len(b)
 	}
 	return b, nil
 }
@@ -203,8 +221,9 @@ func PptxText(data []byte) (string, error) {
 	}
 	sort.Slice(slides, func(i, j int) bool { return slides[i].n < slides[j].n })
 	var sb strings.Builder
+	remaining := maxXMLDocumentBytes
 	for _, s := range slides {
-		part, err := readPart(s.f)
+		part, err := readPartWithBudget(s.f, &remaining)
 		if err != nil {
 			return "", err
 		}
@@ -226,8 +245,9 @@ func XlsxText(data []byte) (string, error) {
 		return "", err
 	}
 	var shared []string
+	remaining := maxXMLDocumentBytes
 	if f := findPart(zr, "xl/sharedStrings.xml"); f != nil {
-		part, err := readPart(f)
+		part, err := readPartWithBudget(f, &remaining)
 		if err != nil {
 			return "", err
 		}
@@ -253,7 +273,7 @@ func XlsxText(data []byte) (string, error) {
 	sort.Slice(sheets, func(i, j int) bool { return sheets[i].n < sheets[j].n })
 	var sb strings.Builder
 	for _, s := range sheets {
-		part, err := readPart(s.f)
+		part, err := readPartWithBudget(s.f, &remaining)
 		if err != nil {
 			return "", err
 		}

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -113,6 +116,17 @@ func TestWorkspaceRunTokenRouteAndResourceScope(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			if got := workspaceRunRequestAllowed(req, []byte(tc.body), &claims); got != tc.allow {
 				t.Fatalf("run token allowed=%v, want %v", got, tc.allow)
+			}
+		})
+	}
+}
+
+func TestWorkspaceRunTokenRejectsUnsafeResourcePaths(t *testing.T) {
+	_, _, claims := signedWorkspaceRunToken(t, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
+	for _, resource := range []string{"memro/../other/file.go", "memro/a/../../other/file.go", `memro\\..\\other\\file.go`} {
+		t.Run(resource, func(t *testing.T) {
+			if workspaceRunResourceAllowed(resource, &claims) {
+				t.Fatalf("unsafe workspace resource %q was allowed", resource)
 			}
 		})
 	}

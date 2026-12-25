@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package extract
 
 import (
@@ -103,6 +106,43 @@ func TestDocxZipBombIsBounded(t *testing.T) {
 	huge := `<w:document ` + wNS + `><w:body><w:p><w:r><w:t>` + strings.Repeat("a", maxXMLPartBytes+10) + `</w:t></w:r></w:p></w:body></w:document>`
 	if _, err := DocxText(zipOf(t, map[string]string{"word/document.xml": huge})); err == nil {
 		t.Error("oversized part accepted")
+	}
+}
+
+func TestPptxTotalDecompressedBytesAreBounded(t *testing.T) {
+	old := maxXMLDocumentBytes
+	maxXMLDocumentBytes = 150
+	defer func() { maxXMLDocumentBytes = old }()
+
+	a := `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`
+	slide := `<p:sld ` + a + `><a:p><a:r><a:t>` + strings.Repeat("x", 30) + `</a:t></a:r></a:p></p:sld>`
+	if len(slide) >= maxXMLDocumentBytes {
+		t.Fatalf("test slide part is %d bytes, must be below document cap", len(slide))
+	}
+	deck := zipOf(t, map[string]string{
+		"ppt/slides/slide1.xml": slide,
+		"ppt/slides/slide2.xml": slide,
+	})
+	if _, err := PptxText(deck); err == nil {
+		t.Fatal("presentation with parts exceeding the total decompressed budget was accepted")
+	}
+}
+
+func TestXlsxTotalDecompressedBytesAreBounded(t *testing.T) {
+	old := maxXMLDocumentBytes
+	maxXMLDocumentBytes = 150
+	defer func() { maxXMLDocumentBytes = old }()
+
+	sheet := `<worksheet><sheetData><row><c><v>` + strings.Repeat("7", 30) + `</v></c></row></sheetData></worksheet>`
+	if len(sheet) >= maxXMLDocumentBytes {
+		t.Fatalf("test sheet part is %d bytes, must be below document cap", len(sheet))
+	}
+	book := zipOf(t, map[string]string{
+		"xl/worksheets/sheet1.xml": sheet,
+		"xl/worksheets/sheet2.xml": sheet,
+	})
+	if _, err := XlsxText(book); err == nil {
+		t.Fatal("workbook with parts exceeding the total decompressed budget was accepted")
 	}
 }
 

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
@@ -19,7 +22,8 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -38,9 +42,10 @@ let calls;
 const serve = (reply) => {
   calls = [];
   globalThis.fetch = async (url, init) => {
-    const route = url.slice(cfg.api.length);
+    const parsed = new URL(url);
+    const route = parsed.pathname + (parsed.pathname.startsWith("/coordination/") ? "" : parsed.search);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body, headers: init.headers || {} });
+    calls.push({ route, query: parsed.searchParams, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };
@@ -60,10 +65,23 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   execFileSync("git", ["init", "-q"], { cwd: repo });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
   assert.equal(resourceFor("src/cli.js", repo), "memro/src/cli.js");
+  assert.equal(repoName(repo), "memro");
   // Write may target a folder that doesn't exist yet.
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
   assert.equal(resourceFor(outside), P(outside));
+});
+
+test("async repository names match the sync helper with and without a remote", async () => {
+  const remoteRepo = path.join(TEST_DIR, "async-remote-repo");
+  fs.mkdirSync(remoteRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: remoteRepo });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: remoteRepo });
+  assert.equal(await repoOfAsync(remoteRepo), repoOf(remoteRepo));
+
+  const plain = path.join(TEST_DIR, "plain-folder", "nested");
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(await repoOfAsync(plain), repoOf(plain));
 });
 
 test("locate preserves Git's prefix through Windows 8.3 paths and POSIX symlinks", (t) => {
@@ -134,6 +152,7 @@ test("an edit claims the file for this window and passes when granted", async ()
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
   assert.equal(fileClaims()[0].route, "/coordination/claim");
   assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.repo_name, repoName(TEST_DIR));
   assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });
@@ -363,7 +382,7 @@ test("share_intents off publishes only lifecycle fields and a state-only legacy 
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "Secret repo task /private/path" }), cfg);
   const claim = calls.find((c) => c.route === "/coordination/claim").body;
-  assert.deepEqual(Object.keys(claim.status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(claim.status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(claim.intent, "working");
   assert.doesNotMatch(JSON.stringify(claim), /Secret|private/);
 });
@@ -506,24 +525,23 @@ test("herdr status uses the pane matching this agent_session id", () => {
   assert.equal(herdrPaneForSession("codex:ambiguid", env, ambiguous), "");
 });
 
-test("Codex without HERDR env resolves its pane by foreground cwd and process ancestry", () => {
+test("Codex without HERDR env uses the native session before any process lookup", () => {
   const calls = [];
   const session = "codex:abcdef99";
   const run = (bin, args, options) => {
     calls.push({ bin, args, options });
-    if (bin === "ps") return args[1] === "501" ? "501 502 node\n" : "502 1 Codex\n";
     return JSON.stringify({ result: { agents: [
       { agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR, agent_session: { value: "abcdef99-9999" } },
       { agent: "codex", pane_id: "w1:p3", foreground_cwd: "/other/project" },
       { agent: "claude", pane_id: "w1:p4", foreground_cwd: TEST_DIR },
     ] } });
   };
-  const first = herdrPaneForCodex(session, TEST_DIR, { env: {}, run, pid: 501, now: 1000 });
-  assert.deepEqual(first.workspace, { kind: "herdr", id: "w1:p2", verified: true, source: "codex_ancestry" });
-  assert.deepEqual(calls.map((call) => call.bin), ["ps", "ps", "herdr"]);
-  assert.deepEqual(calls[2].args, ["agent", "list"]);
+  const first = herdrPaneForCodex(session, TEST_DIR, { env: {}, run, parent: 501, now: 1000 });
+  assert.deepEqual(first.workspace, { kind: "herdr", id: "w1:p2", verified: true });
+  assert.deepEqual(calls.map((call) => call.bin), ["herdr"]);
+  assert.deepEqual(calls[0].args, ["agent", "list"]);
   assert.ok(calls.reduce((total, call) => total + call.options.timeout, 0) <= 180);
-  const cached = herdrPaneForCodex(session, TEST_DIR, { env: {}, run: () => assert.fail("cache should avoid subprocesses"), pid: 501, now: 1500, cached: first.cache });
+  const cached = herdrPaneForCodex(session, TEST_DIR, { env: {}, run: () => assert.fail("cache should avoid subprocesses"), parent: 501, now: 1500, cached: first.cache });
   assert.equal(cached.workspace.id, "w1:p2");
 });
 
@@ -533,13 +551,13 @@ test("Codex Herdr fallback fails open on missing ancestry, ambiguity, or Herdr e
     { agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR },
     { agent: "codex", pane_id: "w1:p3", foreground_cwd: TEST_DIR },
   ] } });
-  const ancestry = "501 502 node\n502 1 Codex\n";
+  const ancestry = "502";
   const resolve = (json = list, ps = ancestry) => herdrPaneForCodex(session, TEST_DIR, {
-    env: {}, pid: 501, now: 1000,
-    run: (bin, args) => { if (bin === "ps") return args[1] === "501" ? ps.split("\n")[0] : ps.split("\n")[1] || ""; if (json instanceof Error) throw json; return json; },
+    env: {}, parent: 501, now: 1000,
+    run: (bin, args) => { if (bin === "ps") return ps; if (json instanceof Error) throw json; return json; },
   }).workspace;
   assert.deepEqual(resolve(), { kind: "unknown", id: null, verified: false }, "ambiguous same-folder panes are not trusted");
-  assert.deepEqual(resolve(JSON.stringify({ result: { agents: [{ agent: "codex", pane_id: "w1:p2", foreground_cwd: TEST_DIR }] } }), "501 1 node\n"),
+  assert.deepEqual(resolve(JSON.stringify({ result: { agents: [{ agent: "codex", pane_id: "w1:p2", terminal_id: "term", foreground_pid: 502, foreground_cwd: TEST_DIR }] } }), "1"),
     { kind: "unknown", id: null, verified: false }, "the hook must descend from Codex");
   assert.deepEqual(resolve(new Error("herdr unavailable")), { kind: "unknown", id: null, verified: false });
 });
@@ -1233,11 +1251,37 @@ test("Memro's MCP coordination calls get this window as their holder; other MCP 
   serve(() => assert.fail("no call expected"));
   const mcp = (tool_name, tool_input) => ({ hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: "/w", tool_name, tool_input });
   const out = await handle(mcp("mcp__memro__claim_task", { resource: "memro/cli", intent: "x" }), cfg);
-  assert.deepEqual(out.hookSpecificOutput.updatedInput, { resource: "memro/cli", intent: "x", holder_session: "claude-code:abcdef12" });
+  assert.deepEqual(out.hookSpecificOutput.updatedInput, { resource: "memro/cli", intent: "x [memro-machine:" + os.hostname() + "]", holder_session: "claude-code:abcdef12" });
   assert.equal(out.hookSpecificOutput.permissionDecision, "allow");
   assert.equal((await handle(mcp("mcp__memro__release_task", { resource: "r" }), cfg, "codex")).hookSpecificOutput.updatedInput.holder_session, "codex:abcdef12");
   assert.equal(await handle(mcp("mcp__memro__recall", { query: "q" }), cfg), null);
   assert.equal(await handle(mcp("mcp__other__claim_task", {}), cfg), null);
+});
+
+test("an MCP hold retries a failed status report under the same session and tags only the host", async () => {
+  for (const tool of ["codex", "claude-code"]) {
+    let posts = 0;
+    const session_id = "01923456-789a-7bcd-8123-123456789abc";
+    const base = { session_id, hook_event_name: "PreToolUse", cwd: TEST_DIR };
+    const expected = sessionOf(base, tool);
+    serve((route, body) => {
+      if (body?.status) {
+        assert.equal(body.resource, "agents/" + expected);
+        if (++posts === 1) throw Error("offline");
+      }
+      return { granted: true, claims: [], intents: [] };
+    });
+    await handle({ ...base, tool_name: "Read", tool_input: { file_path: "a" } }, cfg, tool);
+    const claim = { ...base, tool_name: "mcp__memro__claim_task", tool_input: { resource: "repo/a", intent: "work" } };
+    const updated = (await handle(claim, cfg, tool)).hookSpecificOutput.updatedInput;
+    assert.equal(updated.holder_session, expected);
+    assert.equal(updated.intent, "work [memro-machine:" + os.hostname() + "]");
+    assert.equal(whereOf(updated.intent), "");
+    assert.equal(posts, 2);
+    const again = (await handle({ ...claim, tool_input: updated }, cfg, tool)).hookSpecificOutput.updatedInput;
+    assert.deepEqual(again, updated);
+    assert.equal(posts, 2, "successful reports stay coalesced");
+  }
 });
 
 test("the status names the task from the prompt, and keeps it after the turn", async () => {
@@ -1255,6 +1299,30 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "<task-notification>\n<task-id>b1</task-id>\n</task-notification>" }), cfg);
   assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
+});
+
+test("the status propagates MEMRO_PARENT_SESSION", async () => {
+  const previous = process.env.MEMRO_PARENT_SESSION;
+  process.env.MEMRO_PARENT_SESSION = "codex:parent-session";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit", { prompt: "Run helper task" }), cfg);
+    const claim = calls.find((c) => c.route === "/coordination/claim").body;
+    assert.equal(claim.parent_session, "codex:parent-session");
+    assert.equal(claim.status.parent_session, "codex:parent-session");
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_PARENT_SESSION;
+    else process.env.MEMRO_PARENT_SESSION = previous;
+  }
+});
+
+test("Herdr primary stays parentless and a second session links to its real session id", () => {
+  const pane = { kind: "herdr", id: "w1:p13", verified: true };
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "main", HERDR_PANE_ID: "w1:p13" };
+  writeState("codex:primary-session", { session: "codex:primary-session", state: "working", at: Date.now(), workspace: pane });
+  assert.equal(herdrParentSession("codex:primary-session", pane, env), "");
+  assert.equal(herdrParentSession("codex:helper-session", { ...pane, verified: false }, env), "codex:primary-session");
+  assert.equal(herdrParentSession("codex:self", null, { MEMRO_PARENT_SESSION: "codex:self" }), "");
 });
 
 test("a later user prompt replaces the status task and redacts credentials", async () => {
@@ -2155,4 +2223,39 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
   calls.length = 0;
   await handle({ hook_event_name: "SessionEnd", session_id: "plan0000", cwd: "/w", reason: "exit" }, cfg);
   assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
+});
+
+test("shellFiles never claims files from message text or task commands (#271)", () => {
+  // Strings seen on the Windows board, which became junk file holds.
+  for (const command of [
+    `npx memro-cli send claude-code:abc "Please confirm on a live OpenCode before merging. Don't read it > now & | ok"`,
+    `npx -y memro-cli@0.1.18 send codex:1 'it can't read it > memro/t'`,
+    "npx memro-cli task show tsk_172962fc892b41a4b5921199b95b383b",
+    `herdr agent prompt w1:p13 "write the result > out.txt and rm old.txt"`,
+    `gh pr comment 12 --body "see a > b and rm c"`,
+  ]) assert.deepEqual(shellFiles(command), [], command);
+  // Writes before the message command still count.
+  assert.deepEqual(shellFiles(`echo done > notes.md && npx memro-cli send x "moved > here"`), ["notes.md"]);
+  // A fragment with a quote, & or | is never a file name.
+  assert.deepEqual(shellFiles(`echo x > "memro/'"`), []);
+});
+
+test("an urgent message stops the next tool call once; normal messages wait for the prompt (#366)", async () => {
+  const session = "claude-code:0c4a11e5";
+  const input = { hook_event_name: "PreToolUse", session_id: "0c4a11e5-0000-4000-8000-000000000001", cwd: TEST_DIR, tool_name: "Read", tool_input: { file_path: "a.js" } };
+  serve((route) => route === "/coordination/active"
+    ? { claims: [], intents: [
+      { id: "urg1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "URGENT: stop, don't touch config.ts" },
+      { id: "norm1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "fyi, tests are green" },
+    ] }
+    : { granted: true });
+  const blocked = await run(input, cfg, "claude-code");
+  const out = blocked?.hookSpecificOutput;
+  assert.equal(out?.permissionDecision, "deny");
+  assert.match(out.permissionDecisionReason, /URGENT message via Memro/);
+  assert.match(out.permissionDecisionReason, /from codex:boss: URGENT: stop, don't touch config\.ts/);
+  assert.doesNotMatch(out.permissionDecisionReason, /fyi, tests are green/, "a normal message isn't shown at a tool call");
+  // The next tool call goes ahead: the urgent message was read, and checks are throttled.
+  const next = await run(input, cfg, "claude-code");
+  assert.notEqual(next?.hookSpecificOutput?.permissionDecision, "deny");
 });

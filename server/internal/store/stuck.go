@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
@@ -13,13 +16,14 @@ import (
 
 // Stuck is advice, never a change to a lease, task or agent state.
 type Stuck struct {
-	Kind       string     `json:"kind"`
-	Sessions   []string   `json:"sessions"`
-	Waits      []WaitEdge `json:"waits,omitempty"`
-	Tasks      []string   `json:"tasks,omitempty"`
-	Since      time.Time  `json:"since"`
-	NeedsHuman bool       `json:"needs_human,omitempty"`
-	Message    string     `json:"message"`
+	Kind          string     `json:"kind"`
+	Sessions      []string   `json:"sessions"`
+	Waits         []WaitEdge `json:"waits,omitempty"`
+	Tasks         []string   `json:"tasks,omitempty"`
+	Since         time.Time  `json:"since"`
+	NeedsHuman    bool       `json:"needs_human,omitempty"`
+	Message       string     `json:"message"`
+	WaitingReason string     `json:"waiting_reason,omitempty"`
 }
 
 type WaitEdge struct {
@@ -130,8 +134,7 @@ func detectStuck(now time.Time, leases []Lease, presence []Presence, intents []I
 			shared[i.Resource] = append(shared[i.Resource], hold{i.Session, i.Resource, false, i.CreatedAt})
 		}
 	}
-	edges := map[WaitEdge]time.Time{}
-	graph := map[string][]string{}
+	edges := map[WaitEdge]pendingWait{}
 	for _, e := range events {
 		if e.Holder == "" || (e.Outcome != "waiting" && e.Outcome != "deny" && e.Outcome != "claim-blocked") {
 			continue
@@ -149,34 +152,19 @@ func detectStuck(now time.Time, leases []Lease, presence []Presence, intents []I
 				continue
 			}
 			edge := WaitEdge{e.Session, h.session, h.resource, h.local}
-			edges[edge] = h.since
-			graph[e.Session] = append(graph[e.Session], h.session)
-		}
-	}
-	out := []Stuck{}
-	byWaiter := map[string][]WaitEdge{}
-	for e := range edges {
-		byWaiter[e.Waiter] = append(byWaiter[e.Waiter], e)
-	}
-	for _, group := range cycles(graph) {
-		item := Stuck{Kind: "wait_cycle", Sessions: group}
-		for _, v := range group {
-			for _, e := range byWaiter[v] {
-				if _, inside := slices.BinarySearch(group, e.Holder); inside {
-					item.Waits = append(item.Waits, e)
-					if edges[e].After(item.Since) {
-						item.Since = edges[e]
-					}
-					delete(edges, e)
-				}
+			if previous, ok := edges[edge]; !ok || e.At.Before(previous.since) {
+				edges[edge] = pendingWait{held: h.since, since: e.At}
 			}
 		}
-		out = append(out, holdAdvice(item))
 	}
-	for e := range edges {
+	out := waitFindings(edges, tasks)
+	for e, wait := range edges {
 		st := states[e.Holder]
 		if (st.State == "idle" || st.State == "waiting_for_you") && !st.Since.IsZero() && now.Sub(st.Since) >= idle {
 			out = append(out, holdAdvice(Stuck{Kind: "idle_hold", Sessions: []string{e.Waiter, e.Holder}, Waits: []WaitEdge{e}, Since: st.Since}))
+		} else if !wait.since.IsZero() && now.Sub(wait.since) >= longWait {
+			out = append(out, Stuck{Kind: "long_wait", Sessions: []string{e.Waiter, e.Holder}, Waits: []WaitEdge{e}, Since: wait.since,
+				Message: fmt.Sprintf("%s has waited at least one minute for %s held by %s. Ask a person to review the wait.", e.Waiter, e.Resource, e.Holder)})
 		}
 	}
 

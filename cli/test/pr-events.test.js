@@ -1,10 +1,13 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
-import { observePR, prIntent, prNotices } from "../src/pr-events.js";
+import { observePR, ownedPRs, prIntent, prNotices } from "../src/pr-events.js";
 import { handle, run, flushReports } from "../src/hook.js";
 import { installHooks } from "../src/clients.js";
 
@@ -58,6 +61,25 @@ test("successful mutations produce canonical events and distinct revisions, read
   assert.equal(observePR({ ...post("", { html_url: url }), tool_name: "mcp__github__create_pull_request" }, "codex", "a").url, url);
 });
 
+test("owned results follow verified creates, pushes and merges only, newest first", () => {
+  const seen = "https://github.com/example/unrelated/pull/22";
+  const apply = (previous, cmd, output, lookup) =>
+    ownedPRs(previous, observePR(post(cmd, output), "codex", "sender", lookup));
+  assert.deepEqual(apply([], "gh pr view 22", seen), []);
+  assert.deepEqual(apply([], "echo " + seen, seen), []);
+  assert.deepEqual(apply([], "gh pr edit 42", "ok", view("OPEN", "1")), []);
+  assert.deepEqual(apply([], "git push", "Everything up-to-date", view("OPEN", "2")), []);
+  assert.deepEqual(apply([], "git push", "done"), []);
+  assert.deepEqual(apply([], "git push origin topic", "done", view("OPEN", "3")), [url]);
+  assert.deepEqual(apply([], "gh pr merge 42", "done", view("MERGED", "4")), [url]);
+  let list = [];
+  const link = (n) => "https://github.com/example/repo/pull/" + n;
+  for (let n = 1; n <= 12; n++) list = apply(list, "gh pr create", link(n));
+  assert.deepEqual(list, [12, 11, 10, 9, 8, 7, 6, 5, 4, 3].map(link));
+  list = apply(list, "gh pr merge 6", "Merged " + link(6));
+  assert.deepEqual(list, [6, 12, 11, 10, 9, 8, 7, 5, 4, 3].map(link));
+});
+
 test("pre-only adapters compare actual changes once without polling ordinary hooks", (t) => {
   const cwd = isolate(t);
   for (const tool of ["cursor", "opencode", "gemini-cli", "antigravity"]) {
@@ -65,6 +87,10 @@ test("pre-only adapters compare actual changes once without polling ordinary hoo
     assert.equal(observePR(before, tool, tool, view("OPEN", "1")), null);
     assert.equal(observePR({ cwd, hook_event_name: "Stop" }, tool, tool, view("OPEN", "2")).action, "updated");
     assert.equal(observePR({ cwd, hook_event_name: "Stop" }, tool, tool, () => assert.fail()), null);
+    const push = { ...before, tool_input: { cmd: "git push" } };
+    observePR(push, tool, tool, view("OPEN", "1"));
+    const change = observePR({ cwd, hook_event_name: "Stop" }, tool, tool, view("OPEN", "2"));
+    assert.deepEqual(ownedPRs([], change), [url], tool);
     observePR(before, tool, tool, view("OPEN", "2"));
     assert.equal(observePR({ cwd, hook_event_name: "Stop" }, tool, tool, view("OPEN", "2")), null);
   }

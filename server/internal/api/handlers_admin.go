@@ -1,7 +1,12 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -142,7 +147,7 @@ func (s *Server) adminTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /admin/users/{id}/{action}: suspend {"reason"}, unsuspend, sign-out,
-// revoke-keys. DELETE /admin/users/{id} {"confirm": email} deletes the person
+// revoke-keys, memory-cap {"memory_cap": n|null}. DELETE /admin/users/{id} {"confirm": email} deletes the person
 // with their own agents' memories and files.
 func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 	a, id, ok := s.adminID(w, r)
@@ -167,7 +172,10 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusConflict, "Remove their staff rights first")
 		return
 	}
-	var req struct{ Reason, Confirm string }
+	var req struct {
+		Reason, Confirm string
+		MemoryCap       json.RawMessage `json:"memory_cap"`
+	}
 	_ = decodeJSON(body(r), &req)
 	result := map[string]any{}
 	switch action {
@@ -177,6 +185,20 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 	case "unsuspend":
 		_, err = s.store.SetSuspended(ctx, "user", id, false, "")
 		s.forgetSuspension()
+	case "memory-cap":
+		// null restores the server default; 0 is unlimited.
+		var limit *int
+		if len(req.MemoryCap) == 0 || json.Unmarshal(req.MemoryCap, &limit) != nil || (limit != nil && *limit < 0) {
+			httpError(w, http.StatusBadRequest, "memory_cap must be a whole number of memories per agent (0 for unlimited), or null for the server default")
+			return
+		}
+		err = s.store.SetUserMemoryCap(ctx, id, limit)
+		result["memory_cap"] = limit
+		if limit == nil {
+			req.Reason = "memory cap reset to the server default"
+		} else {
+			req.Reason = fmt.Sprintf("memory cap set to %d per agent", *limit)
+		}
 	case "sign-out":
 		result["sessions"], err = s.store.DeleteSessions(ctx, id)
 	case "revoke-keys":

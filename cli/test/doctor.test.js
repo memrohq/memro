@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -17,7 +20,7 @@ process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
 const { findClient, hookSettingsFile, installHooks } = await import("../src/clients.js");
-const { checkServer, readServer, diagnose } = await import("../src/doctor.js");
+const { checkServer, readServer, diagnose, probeBoard } = await import("../src/doctor.js");
 const { installInstructions } = await import("../src/instructions.js");
 
 const URL_ = "https://mcp.memro.co/mcp";
@@ -64,6 +67,14 @@ test("the project config wins over the global one, and its key is what gets chec
   const [globalRow] = await diagnose([claude], { cwd: HOME, inProject: false, check });
   assert.equal(globalRow.scope, "user");
   assert.equal(globalRow.tools, 25);
+});
+
+test("doctor warns when a client config contains an inline API key without exposing it", async () => {
+  const inlineKey = "memro_sk_inline_secret_for_test";
+  claude.add({ mcpUrl: URL_, apiKey: inlineKey }, { scope: "project", cwd: PROJECT });
+  const [row] = await diagnose([claude], { cwd: PROJECT, inProject: true, check: async () => ({ ok: true, tools: 25 }) });
+  assert.match(row.keySource, /inline in config.*--env-key/);
+  assert.doesNotMatch(row.keySource, new RegExp(inlineKey));
 });
 
 const trustProject = () => {
@@ -198,6 +209,23 @@ test("doctor flags a server whose remember drops the project (memories would be 
   assert.match(row.problem, /keeps no project memory/);
 });
 
+test("doctor includes the local coordinator's last sync status when its board probe fails", async () => {
+  const calls = [];
+  const result = await probeBoard({
+    api: URL_, key: GOOD, local: { enabled: true, port: 47817, token: "local-token" },
+    fetchImpl: async (url, init) => {
+      calls.push([url, init.headers.Authorization]);
+      if (url.endsWith("/coordination/status")) {
+        return { ok: true, json: async () => ({ last_sync: { status: 400, reason: "events rejected; retry without events succeeded" } }) };
+      }
+      return { ok: false, status: 400 };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /Last local sync: HTTP 400 · events rejected; retry without events succeeded/);
+  assert.ok(calls.some(([url, auth]) => url.endsWith("/coordination/status") && auth === "Bearer local-token"));
+});
+
 test("the hook adds the project to exactly the MCP tools that take one", async () => {
   const { MEMRO_MEMORY } = await import("../src/hook.js");
   const server = fs.readFileSync(new URL("../../mcp/src/memro_mcp/server.py", import.meta.url), "utf8");
@@ -205,4 +233,25 @@ test("the hook adds the project to exactly the MCP tools that take one", async (
   const hookTools = MEMRO_MEMORY.source.match(/\(([^)]*)\)/)[1].split("|").sort();
   assert.deepEqual(hookTools, mcpTools);
   assert.match(server, /\["project_id"\] = PROJECT_PROP/, "the field the hook fills is the one the server reads");
+});
+
+test("hookHealth reports per-event p50/p95 and problems from the last day (#283)", async () => {
+  const { hookHealth } = await import("../src/doctor.js");
+  const now = Date.parse("2026-12-25T12:00:00Z");
+  const at = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const lines = [
+    ...[10, 20, 30, 40, 900].map((ms, i) => JSON.stringify({ t: at(i + 1), event: "PreToolUse", outcome: "hook-done", ms })),
+    ...[100, 200].map((ms, i) => JSON.stringify({ t: at(i + 1), event: "UserPromptSubmit", outcome: "hook-done", ms })),
+    JSON.stringify({ t: at(3), outcome: "prompt-over-budget" }),
+    JSON.stringify({ t: at(4), outcome: "PreToolUse-failed" }),
+    JSON.stringify({ t: at(60 * 30), event: "PreToolUse", outcome: "hook-done", ms: 5 }), // older than a day
+    "not json",
+  ];
+  const { rows, overBudget, failed } = hookHealth(lines, { now });
+  assert.deepEqual(rows, [
+    { event: "PreToolUse", count: 5, p50: 30, p95: 900 },
+    { event: "UserPromptSubmit", count: 2, p50: 200, p95: 200 },
+  ]);
+  assert.equal(overBudget, 1);
+  assert.equal(failed, 1);
 });

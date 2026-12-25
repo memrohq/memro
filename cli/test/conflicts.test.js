@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "../src/child.js";
@@ -7,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-import { changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
+import { allowWorktree, allowedWorktrees, changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
 import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
 
@@ -383,8 +386,8 @@ test("inherited main changes belong to neither agent, even if they edit the same
     notify: (notice) => notices.push(notice) });
   assert.deepEqual((await scan("agent-b")).conflicts, []);
   assert.deepEqual((await scan("agent-a")).conflicts, []);
-  assert.match(staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
-  assert.equal(staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
+  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
+  assert.equal(await staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
   fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM main\nRUN setup\nCMD fresh\n");
   assert.deepEqual((await scan("agent-b")).conflicts, [], "the fresh branch only changed line three");
   assert.deepEqual(notices, []);
@@ -724,19 +727,83 @@ test("a worktree hears once when main changed files it changes too, and not for 
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "stale-home-"));
   try {
     const a = worktrees["agent-a"].dir;
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
     fs.writeFileSync(path.join(repo, "src", "service.go"), "package main\n\nfunc Start() {\n  println(\"main\")\n}\n");
     git(repo, "commit", "-qam", "unrelated change on main");
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
     fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main-image\nRUN setup\nCMD start\n");
     git(repo, "commit", "-qam", "main changes the Dockerfile");
-    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
-    assert.equal(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
     git(repo, "commit", "-q", "--allow-empty", "-m", "main moves again");
-    assert.match(staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
-    assert.equal(staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
+    assert.equal(await staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
   }
+});
+
+test("worktree ownership follows file holds, not a background process's folder (#358)", () => {
+  const root = path.join(TEMP, "owned-by-editor");
+  fs.mkdirSync(root);
+  git(root, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(root, "index.html"), "<p>x</p>\n");
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "base");
+  const dir = path.join(TEMP, "owned-by-editor-wt");
+  git(root, "worktree", "add", "-q", "-b", "site", dir);
+  const checkout = `${dir.replace(/\\/g, "/")}@${os.hostname()}`;
+  const status = (session) => ({ resource: `agents/${session}`, session_id: session, reason: JSON.stringify({ branch: "site", checkout, repo_id: "r" }) });
+  const hold = (session) => ({ resource: "site/index.html", session_id: session, reason: `editing [${checkout}]` });
+  // Claude only started a preview server there: it reports that folder but holds nothing.
+  // Codex edited the files and holds them, so Codex may commit its own branch.
+  const claims = [status("claude:preview"), status("codex:editor"), hold("codex:editor")];
+  assert.equal(ownedWorktreeWrite({ command: "git add -A && git commit -m site", cwd: dir, sessionId: "codex:editor", claims }), null);
+  // The preview session, which edited nothing, is still kept out of Codex's work.
+  assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "claude:preview", claims })?.owner, "codex:editor");
+  // Nobody holds files: the reported folder still decides, as before.
+  assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "codex:editor", claims: [status("claude:preview")] })?.owner, "claude:preview");
+  // A person's approval opens the worktree to other sessions until it expires.
+  const prev = process.env.MEMRO_HOOKS_DIR;
+  process.env.MEMRO_HOOKS_DIR = path.join(TEMP, "allow-hooks");
+  try {
+    const now = Date.now();
+    allowWorktree(dir, 10, now);
+    const allowed = allowedWorktrees(now + 60_000);
+    assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "claude:preview", claims, allowed }), null);
+    assert.equal(allowedWorktrees(now + 11 * 60_000).size, 0, "approval expires");
+  } finally {
+    if (prev === undefined) delete process.env.MEMRO_HOOKS_DIR; else process.env.MEMRO_HOOKS_DIR = prev;
+  }
+});
+
+test("a squash-merged stale checkout predicts no conflict; a real new edit on it still does (#334)", async () => {
+  const repo = path.join(TEMP, "squash-stale");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  const write = (dir, text) => fs.writeFileSync(path.join(dir, "guard.js"), `${text}\n`);
+  write(repo, "const mode = 'base';");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "base");
+  const stale = path.join(TEMP, "squash-stale-old");
+  git(repo, "worktree", "add", "-q", "-b", "old-feature", stale);
+  write(stale, "const mode = 'feature';");
+  git(stale, "commit", "-qam", "feature");
+  // main squash-merges the feature (same content, new commit), then rewrites the line again.
+  write(repo, "const mode = 'feature';");
+  git(repo, "commit", "-qam", "Squash: feature");
+  write(repo, "const mode = 'rewritten on main';");
+  git(repo, "commit", "-qam", "main moves on");
+  const fresh = path.join(TEMP, "squash-stale-new");
+  git(repo, "worktree", "add", "-q", "-b", "new-work", fresh);
+  write(fresh, "const mode = 'new work';");
+  git(fresh, "commit", "-qam", "new work");
+  const agent = (dir, branch) => ({ session: branch, branch, checkout: `${dir.replace(/\\/g, "/")}@${os.hostname()}`, repo_id: "r" });
+  const pair = () => predictLocalPair({ cwd: stale, first: agent(stale, "old-feature"), second: agent(fresh, "new-work"), repo: "repo", deadline: Date.now() + 20_000 });
+  assert.deepEqual(await pair(), [], "the stale checkout's only change already landed on main");
+  write(stale, "const mode = 'a new edit on the stale branch';");
+  const real = await pair();
+  assert.equal(real?.length, 1, "a real new edit on the stale checkout still warns");
+  assert.equal(real[0].path, "repo/guard.js");
 });

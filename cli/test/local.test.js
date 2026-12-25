@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -45,7 +48,7 @@ test("local claim waits sync with the actual holder and exclude hook probes", ()
   claim({ resource: "repo/src/file", session_id: "b", hook_probe: true });
   claim({ resource: "repo/src/file", session_id: "c" });
   assert.deepEqual(c.syncPayload("m1").payload.events,
-    [{ session: "c", tool: "claim", outcome: "deny", resource: "repo/src/file", holder: "a" }]);
+    [{ session: "c", tool: "claim", outcome: "deny", resource: "repo/src/file", holder: "a", repo_id: "" }]);
 });
 
 test("the local active list returns the same structured status object as the cloud", () => {
@@ -108,6 +111,26 @@ test("the local coordinator marks a dead working agent crashed and retains its c
   assert.equal(c.syncPayload("m1").payload.history[0].status.state, "crashed");
 });
 
+test("private version reports survive active sync, release and crash", () => {
+  for (const state of ["working", "finished", "crashed"]) {
+    let alive = true;
+    const c = createCoordinator({ shareIntents: false, isProcessAlive: () => alive });
+    const agent = { resource: "agents/codex:s", session_id: "codex:s" };
+    const hook = "1.2.3+0123456789ab";
+    call(c, "POST /coordination/claim", { ...agent, process_pid: 321, status: {
+      v: 1, platform: "windows", hook, task: "private", state: state === "crashed" ? "working" : state,
+    } });
+    if (state === "finished") call(c, "POST /coordination/release", agent);
+    if (state === "crashed") alive = false;
+    const { leases, history } = c.syncPayload("m").payload;
+    const [{ status }] = state === "working" ? leases : history;
+    assert.equal(status.state, state);
+    assert.equal(status.platform, "windows");
+    assert.equal(status.hook, hook);
+    assert.equal("task" in status, false);
+  }
+});
+
 test("release and handoff free the file, and the next claimer gets the note", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
@@ -142,6 +165,20 @@ test("sync sends what this machine holds and takes back other machines' work", (
   assert.deepEqual(b.elsewhere, [{ holder_session: "codex:9", resource: "r/b.js", intent: "refactor [/other@laptop]", machine: "m2" }]);
 });
 
+test("sync preserves a helper's parent session", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "agents/helper", session_id: "helper", parent_session: "parent", status: { state: "working", parent_session: "parent" } });
+  assert.equal(c.syncPayload("m1").payload.leases[0].parent_session, "parent");
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].parent_session, "parent");
+});
+
+test("sync announces every project repo used by active leases, history and events", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "memro/a.js", session_id: "s1", repo_id: "repo-a" });
+  call(c, "POST /coordination/events", { events: [{ session: "s1", outcome: "warn", repo_id: "repo-b" }] });
+  assert.deepEqual(c.syncPayload("machine").payload.project_ids.sort(), ["repo-a", "repo-b"]);
+});
+
 test("with share_intents off, only the checkout tag leaves the machine", () => {
   const c = createCoordinator({ shareIntents: false });
   call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "fixing the secret launch bug [/w@mac]" });
@@ -151,9 +188,9 @@ test("with share_intents off, only the checkout tag leaves the machine", () => {
 test("with share_intents off, synced agent status contains only lifecycle fields", () => {
   const c = createCoordinator({ shareIntents: false });
   call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
-    status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
+    parent_session: "parent", status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", parent_session: "parent", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
   const status = c.syncPayload("m").payload.leases[0].status;
-  assert.deepEqual(Object.keys(status).sort(), ["machine", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "parent_session", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(JSON.stringify(status).includes("private"), false);
 });
 
@@ -243,6 +280,56 @@ test("offline sync backs off without dropping the queued local claims", async ()
   } finally {
     s.close();
   }
+});
+
+test("a 4xx sync retries once without events, drops the rejected batch, and reports why", async () => {
+  const attempts = [];
+  const rejected = [];
+  const s = await serve({
+    port: 0,
+    cloud: { api: "https://api.test", apiKey: "memro_sk_test" },
+    onSyncReject: (message) => rejected.push(message),
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      attempts.push(payload);
+      return payload.events.length
+        ? { ok: false, status: 400 }
+        : { ok: true, status: 200, json: async () => ({ presence: [], intents: [] }) };
+    },
+  });
+  try {
+    call(s.coordinator, "POST /coordination/claim", { resource: "repo/visible.js", session_id: "s1" });
+    call(s.coordinator, "POST /coordination/events", { events: [{ outcome: "future-event", detail: "private event text" }] });
+    await s.tick(true);
+    for (let i = 0; i < 20 && !attempts.some((payload) => payload.events.length); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const withEvents = attempts.findIndex((payload) => payload.events.length > 0);
+    assert.ok(withEvents >= 0, "the first request sends its queued event");
+    for (let i = 0; i < 80 && !attempts.slice(withEvents + 1).some((payload) => payload.events.length === 0); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const retry = attempts.slice(withEvents + 1).find((payload) => payload.events.length === 0);
+    assert.ok(retry, `retry without events missing: events=${JSON.stringify(attempts.map((payload) => payload.events.length))}, rejections=${JSON.stringify(rejected)}`);
+    assert.ok(retry.leases.some((lease) => lease.resource === "repo/visible.js"), "claims remain in the retry");
+    assert.equal(s.coordinator.snapshot().events.length, 0, "the rejected event batch is not retried later");
+    assert.deepEqual(rejected, ["sync HTTP 400 rejected its event batch; retrying once without events"]);
+    const status = await fetch(`http://127.0.0.1:${s.port}/coordination/status`, { headers: { Authorization: `Bearer ${s.token}` } }).then((r) => r.json());
+    assert.equal(status.last_sync.status, 200);
+    assert.match(status.last_sync.reason, /HTTP 400; retry without events succeeded/);
+    assert.doesNotMatch(status.last_sync.reason, /private event text/);
+  } finally {
+    s.close();
+  }
+});
+
+test("discarding a rejected sync batch keeps events queued after the request began", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/events", { events: [{ outcome: "warn", detail: "old" }] });
+  const batch = c.syncPayload("machine");
+  call(c, "POST /coordination/events", { events: [{ outcome: "warn", detail: "new" }] });
+  batch.discardEvents();
+  assert.deepEqual(c.snapshot().events.map((event) => event.detail), ["new"]);
 });
 
 test("claims survive a restart of the coordinator", async () => {

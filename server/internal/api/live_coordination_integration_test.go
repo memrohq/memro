@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 import (
@@ -41,10 +44,15 @@ func TestCoordinationEventsRecordAndList(t *testing.T) {
 	code, b := e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{
 		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "deny", "resource": "shop/./cart.js", "holder": "codex:bb"},
 		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "git-deny", "detail": "git stash"},
+		{"session": "claude-code:aa", "tool": "claude-code", "outcome": "future-client-event", "detail": "must be skipped"},
 	}}), nil)
-	e.must(204, code, b, "post events")
-	code, b = e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{{"outcome": "exploded"}}}), nil)
-	e.must(400, code, b, "unknown outcome")
+	e.must(200, code, b, "post events")
+	var postResult struct {
+		SkippedEvents int `json:"skipped_events"`
+	}
+	if err := json.Unmarshal(b, &postResult); err != nil || postResult.SkippedEvents != 1 {
+		t.Fatalf("post result = %s, err=%v; want one skipped event", b, err)
+	}
 	code, b = e.do(&a, "v2", "POST", "/coordination/events", j(map[string]any{"events": []map[string]any{}}), nil)
 	e.must(400, code, b, "no events")
 
@@ -143,8 +151,53 @@ func TestOfflineSyncOverlapNotifiesBothSessions(t *testing.T) {
 			}},
 		}), nil)
 	}
-	code, body := syncMachine("machine-a", "session-a", "shop/cart.js", false)
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-a", "changed": true,
+		"leases":  []map[string]any{{"session": "session-a", "resource": "shop/cart.js", "repo_id": "stable-shop-id", "sync_mode": "fast", "intent": "editing cart"}},
+		"history": []map[string]any{{"resource": "agents/finished-session", "session": "finished-session", "since": time.Now().UTC().Add(-time.Minute), "intent": "finished · task done", "status": map[string]any{"v": 1, "state": "finished", "state_since": time.Now().UTC().Add(-time.Minute)}}},
+		"events":  []map[string]any{{"session": "session-a", "outcome": "future-client-event", "detail": "must be skipped"}},
+	}), nil)
 	e.must(200, code, body, "first machine sync")
+	var firstSync struct {
+		SkippedEvents int `json:"skipped_events"`
+	}
+	if err := json.Unmarshal(body, &firstSync); err != nil || firstSync.SkippedEvents != 1 {
+		t.Fatalf("first sync = %s, err=%v; unknown event must not block presence", body, err)
+	}
+	code, body = e.do(&a, "v2", "GET", "/coordination/active", nil, nil)
+	e.must(200, code, body, "active after sync with unknown event")
+	var activeAfterFirst map[string]any
+	if err := json.Unmarshal(body, &activeAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+	claims, _ := activeAfterFirst["claims"].([]any)
+	foundMachine := false
+	for _, raw := range claims {
+		claim, _ := raw.(map[string]any)
+		if claim["machine"] == "machine-a" && claim["resource"] == "shop/cart.js" {
+			foundMachine = true
+		}
+	}
+	if !foundMachine {
+		t.Fatalf("sync with an unknown event did not apply leases: %s", body)
+	}
+	code, body = e.do(&a, "v2", "GET", "/coordination/board", nil, nil)
+	e.must(200, code, body, "board after sync with unknown event")
+	var board struct {
+		Leases []store.Lease `json:"leases"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	foundHistory := false
+	for _, lease := range board.Leases {
+		if lease.HolderSession == "finished-session" && lease.ReleasedAt != nil {
+			foundHistory = true
+		}
+	}
+	if !foundHistory {
+		t.Fatalf("sync with an unknown event did not apply history: %s", body)
+	}
 	// Establish a recent heartbeat for B, then tell the server it went offline
 	// before reconnecting with an overlapping local claim.
 	code, body = e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{"machine_id": "machine-b", "leases": []any{}}), nil)
@@ -152,7 +205,8 @@ func TestOfflineSyncOverlapNotifiesBothSessions(t *testing.T) {
 	code, body = syncMachine("machine-b", "session-b", "shop/cart.js", true)
 	e.must(200, code, body, "reconnecting machine sync")
 	var syncResult struct {
-		Presence []store.Presence `json:"presence"`
+		Presence      []store.Presence `json:"presence"`
+		SkippedEvents int              `json:"skipped_events"`
 	}
 	if err := json.Unmarshal(body, &syncResult); err != nil {
 		t.Fatal(err)
@@ -365,6 +419,102 @@ func TestCoordinationSyncAcrossMachines(t *testing.T) {
 	e.must(400, code, b, "sync without machine_id")
 }
 
+func TestCoordinationResourceCanonicalizationAcrossEntryPoints(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	repoID := store.NormalizeRepoID("https://github.com/memrohq/memro.git")
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-a",
+		"leases": []map[string]any{
+			{"resource": "memro/cli/a.js", "repo_id": repoID, "session": "local-a", "intent": "edit"},
+			{"resource": "memro/cli/a/b.js", "repo_id": repoID, "session": "local-nested", "intent": "edit"},
+			{"resource": `memro\\cli\\b.js`, "repo_id": repoID, "session": "local-b", "intent": "edit"},
+			{"resource": "memro/cli/legacy.js", "repo_id": repoID, "session": "local-c", "intent": "edit"},
+		},
+	}), nil)
+	e.must(200, code, body, "sync canonical paths")
+	// Simulate a row written by the old path normalizer; readers still need to
+	// canonicalize it while the next full sync replaces it.
+	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE coordination_presence SET resource=$1 WHERE scope_key=$2 AND machine_id=$3 AND session=$4`,
+		"memrohq/memro/cli/legacy.js", store.CoordinationScopeKey(uuid.Nil, nil, a.id), "machine-a", "local-c"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, session string }{
+		{"memrohq/memro/cli/a.js", "cloud-a"},
+		{"memro/cli/a/b.js", "cloud-nested"},
+		{"memro/cli/b.js", "cloud-b"},
+		{"memrohq/memro/cli/legacy.js", "cloud-c"},
+	} {
+		code, body = e.do(&a, "v2", "POST", "/coordination/claim", j(map[string]any{
+			"resource": tc.path, "repo_id": repoID, "session_id": tc.session, "intent": "edit",
+		}), nil)
+		e.must(200, code, body, "claim normalized path "+tc.path)
+		var result struct {
+			Granted   bool             `json:"granted"`
+			Elsewhere []store.Presence `json:"elsewhere"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		if !result.Granted || len(result.Elsewhere) == 0 || result.Elsewhere[0].Machine != "machine-a" {
+			t.Fatalf("claim %q should be granted with machine-a conflict, got %s", tc.path, body)
+		}
+	}
+	var canonical string
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT resource FROM coordination_leases
+		WHERE scope_key=$1 AND holder_session='cloud-nested' AND released_at IS NULL`, store.CoordinationScopeKey(uuid.Nil, nil, a.id)).Scan(&canonical); err != nil {
+		t.Fatal(err)
+	}
+	if canonical != "memro/cli/a/b.js" {
+		t.Fatalf("hook claim path = %q, want canonical repo/path", canonical)
+	}
+}
+
+func TestCoordinationBoardShowsSymbolConflictsAcrossSessions(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	if err := e.st.CreateIdentity(context.Background(), a.id, nil, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	code, body := e.do(&a, "v2", "POST", "/coordination/sync", j(map[string]any{
+		"machine_id": "machine-symbols",
+		"leases": []map[string]any{
+			{
+				"resource": "agents/contract-writer", "session": "contract-writer", "repo_id": "repo-hash",
+				"status": map[string]any{
+					"state": "working", "repo": "memro", "branch": "contract-change",
+					"changed_files":   []map[string]any{{"path": "api/login.ts"}},
+					"changed_symbols": []map[string]any{{"name": "login", "file": "api/login.ts", "contract_changed": true}},
+				},
+			},
+			{
+				"resource": "agents/new-caller", "session": "new-caller", "repo_id": "repo-hash",
+				"status": map[string]any{
+					"state": "working", "repo": "memro", "branch": "new-caller",
+					"changed_files": []map[string]any{{"path": "api/client.ts"}},
+					"used_symbols":  []map[string]any{{"name": "login", "file": "api/login.ts", "new_use": true, "used_in": "api/client.ts"}},
+				},
+			},
+		},
+	}), nil)
+	e.must(200, code, body, "sync symbol status")
+	code, body = e.do(&a, "v2", "GET", "/coordination/board", nil, nil)
+	e.must(200, code, body, "board symbol conflicts")
+	var board struct {
+		SymbolConflicts []store.SymbolConflict `json:"symbol_conflicts"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	if len(board.SymbolConflicts) != 1 || board.SymbolConflicts[0].Symbol != "login" ||
+		board.SymbolConflicts[0].ChangedBy != "contract-writer" || board.SymbolConflicts[0].UsedBy != "new-caller" {
+		t.Fatalf("board should expose the contract/caller conflict across sessions: %+v; body=%s", board.SymbolConflicts, body)
+	}
+}
+
 func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 	e := setup(t)
 	a, other := newAgent(t), newAgent(t)
@@ -416,6 +566,21 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 	}
 	code, b = e.do(&a, "v2", "POST", "/coordination/activity", line, nil)
 	e.must(403, code, b, "activity after sharing is off")
+}
+
+func TestWatchOnlyTeamViewerCannotChangeActivitySettings(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	viewer := e.person("viewer", team)
+
+	code, body := humanTaskCall(e, viewer.session, team, "PUT", "/coordination/settings", map[string]any{"share_activity": true})
+	e.must(403, code, body, "watch-only viewer cannot change activity settings")
+
+	code, body = humanTaskCall(e, owner.session, team, "GET", "/coordination/settings", nil)
+	e.must(200, code, body, "read activity settings after rejected update")
+	if !strings.Contains(string(body), `"share_activity":false`) {
+		t.Fatalf("rejected update changed the team setting: %s", body)
+	}
 }
 
 const maxActivityTextForTest = 2000

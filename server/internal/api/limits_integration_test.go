@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 import (
@@ -275,5 +278,67 @@ func TestTrialPlan(t *testing.T) {
 	e.must(200, code, body, "staff whoami")
 	if !strings.Contains(string(body), `"platform_admin":true`) {
 		t.Fatalf("staff whoami = %s", body)
+	}
+}
+
+// A platform admin can raise (or lower) one person's per-agent memory cap;
+// clearing it restores the server default, and nobody else is affected.
+func TestAdminUserMemoryCapOverride(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.MemorySoftCap = 2 })
+	_, staff := e.signIn("staff")
+	e.makePlatformAdmin(staff)
+	_, user := e.signIn("heavy")
+	_, other := e.signIn("other")
+	code, body := e.do(nil, "", "GET", "/auth/whoami", nil, bearer(user))
+	e.must(200, code, body, "whoami")
+	var who struct {
+		UserID string `json:"user_id"`
+	}
+	_ = json.Unmarshal(body, &who)
+	capURL := "/admin/users/" + who.UserID + "/memory-cap"
+	n := 0
+	write := func(sess string) int {
+		n++
+		c, _ := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": fmt.Sprintf("memory no %06d", n)}), bearer(sess))
+		return c
+	}
+	setCap := func(sess string, v any) (int, []byte) {
+		return e.do(nil, "", "POST", capURL, j(map[string]any{"memory_cap": v}), bearer(sess))
+	}
+
+	if c1, c2, c3 := write(user), write(user), write(user); c1 != 200 || c2 != 200 || c3 != 403 {
+		t.Fatalf("default cap: %d %d %d", c1, c2, c3)
+	}
+	code, body = setCap(user, 10)
+	e.must(403, code, body, "a person cannot raise their own cap")
+	code, body = e.do(nil, "", "POST", capURL, j(map[string]any{}), bearer(staff))
+	e.must(400, code, body, "memory_cap is required")
+	code, body = setCap(staff, -1)
+	e.must(400, code, body, "negative cap")
+
+	code, body = setCap(staff, 4)
+	e.must(200, code, body, "raise cap")
+	if c3, c4, c5 := write(user), write(user), write(user); c3 != 200 || c4 != 200 || c5 != 403 {
+		t.Fatalf("raised cap: %d %d %d", c3, c4, c5)
+	}
+	code, body = e.do(nil, "", "GET", "/usage", nil, bearer(user))
+	e.must(200, code, body, "usage")
+	if !strings.Contains(string(body), `"memory_limit":4`) {
+		t.Fatalf("usage should report the raised limit: %s", body)
+	}
+	// Someone else keeps the server default.
+	if o1, o2, o3 := write(other), write(other), write(other); o1 != 200 || o2 != 200 || o3 != 403 {
+		t.Fatalf("other person's cap changed: %d %d %d", o1, o2, o3)
+	}
+
+	code, body = setCap(staff, nil)
+	e.must(200, code, body, "reset cap")
+	if c := write(user); c != 403 {
+		t.Fatalf("after reset the default cap (2) should apply again, got %d", c)
+	}
+	code, body = setCap(staff, 0)
+	e.must(200, code, body, "unlimited")
+	if c := write(user); c != 200 {
+		t.Fatalf("0 should mean unlimited, got %d", c)
 	}
 }

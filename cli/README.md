@@ -163,6 +163,40 @@ once as `<file>.memro-backup`. Restart the tool afterwards.
 
 ---
 
+## Checks before landing
+
+After each rebase, `memro land` checks the combined worktree before tests.
+The main checkout's root files select the checks. All detected languages run.
+
+| Configuration | Check |
+| --- | --- |
+| `tsconfig.json` | `tsc --noEmit` |
+| `go.mod` | `go build ./...` followed by `go vet ./...` |
+| `pyrightconfig.json` or `[tool.pyright]` in `pyproject.toml` | `pyright` |
+| `mypy.ini`, `.mypy.ini`, `[mypy]` in `setup.cfg` or `[tool.mypy]` in `pyproject.toml` | `mypy .` when Pyright is unconfigured |
+
+In the main checkout's `.memro/land-test`, keep the test command on line
+one or leave that line blank for detection. One or more `check:` lines
+below it replace the detected checks. For example, a nested project can use
+
+```text
+npm test
+check: npm run typecheck
+check: go -C server vet ./...
+```
+
+`--test` overrides only the test command. Checks run even without tests.
+If an automatically detected checker is missing, land names it and skips it.
+Install the tool or add a `check:` line to require it. A missing explicit
+checker, a failed check or a timeout stops the landing and releases the queue.
+Each check has 120 seconds at most.
+Set `MEMRO_LAND_CHECK_SECONDS` to a smaller positive value to shorten it.
+
+On failure the CLI reports compiler diagnostics and looks for matching files
+and symbols in up to five recent local fast-forwards since the branches split.
+These matches are clues. When local history is unavailable, the CLI labels
+any previous handoff as unverified.
+
 ## Configuration Scope vs. Memory Identity
 
 > **Important**: Using `--project` changes where the MCP integration and instructions are configured (in the current directory rather than your user home folder). However, **memories are tied to your Agent ID and API key**, not the project directory.

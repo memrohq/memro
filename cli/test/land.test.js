@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
@@ -324,5 +327,58 @@ test("when git itself can't write (a sandbox), land says why and how to fix it, 
     assert.ok(r.calls.some((c) => c.route === "/coordination/release"), "the landing lease is freed");
   } finally {
     execFileSync("chmod", ["-R", "u+w", objects]);
+  }
+});
+
+// Both edits compile against the base. Git merges them without a textual conflict.
+test("a Go signature change blocks old callers before tests and names both branches", async (t) => {
+  try { execFileSync("go", ["version"], { timeout: 5000 }); }
+  catch { return t.skip("Go is unavailable"); }
+  const repo = path.join(TEST_DIR, "go signature");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(repo, "go.mod"), "module example.test/combined\n\ngo 1.20\n");
+  fs.writeFileSync(path.join(repo, "api.go"), "package combined\nfunc Greet(name string) {}\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-qm", "base");
+  const api = repo + "-api", caller = repo + "-caller";
+  git(repo, "worktree", "add", "-q", "-b", "change-signature", api);
+  git(repo, "worktree", "add", "-q", "-b", "old-callers", caller);
+  fs.writeFileSync(path.join(api, "api.go"), "package combined\nfunc Greet(name, title string) {}\n");
+  git(api, "commit", "-qam", "new signature");
+  fs.writeFileSync(path.join(caller, "caller.go"), 'package combined\nfunc Call() { Greet("world") }\n');
+  git(caller, "add", "caller.go");
+  git(caller, "commit", "-qm", "add caller");
+  execFileSync("go", ["build", "./..."], { cwd: caller, timeout: 10000 });
+  const first = await land(api, { args: ["--test", "node --version"] });
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.out, /go build \.\/\.\.\.[\s\S]*go vet \.\/\.\.\.[\s\S]*Testing change-signature/);
+  const before = git(repo, "rev-parse", "HEAD");
+  const second = await land(caller, { args: ["--test", "node --version", "--done"] });
+  assert.equal(second.code, 1, second.out);
+  assert.match(second.out, /failed on old-callers combined with main/);
+  assert.match(second.out, /caller\.go:2/);
+  assert.match(second.out, /Recent landing change-signature changed api\.go \(Greet\)/, second.out);
+  assert.doesNotMatch(second.out, /Testing old-callers|checking with go vet/);
+  assert.ok(second.calls.some((c) => c.route === "/coordination/release"));
+  assert.ok(!second.calls.some((c) => c.route === "/coordination/handoff"));
+  assert.equal(git(repo, "rev-parse", "HEAD"), before);
+  assert.equal(git(caller, "rev-parse", "HEAD^"), before);
+});
+
+test("only main selects checks, even with --test or no test command", async () => {
+  const repo = setupClean("override");
+  const branch = repo + "-a";
+  for (const dir of [repo, branch]) fs.mkdirSync(path.join(dir, ".memro"));
+  fs.writeFileSync(path.join(repo, ".memro", "land-test"), '\ncheck: node -e "process.exit(3)"\n');
+  fs.writeFileSync(path.join(branch, ".memro", "land-test"), "\ncheck: node --version\n");
+  git(branch, "add", "-A");
+  git(branch, "commit", "-qm", "try to weaken check");
+  for (const args of [[], ["--test", "node --version"]]) {
+    const result = await land(branch, { args });
+    assert.equal(result.code, 1, result.out);
+    assert.match(result.out, /failed on a combined with main \(exit 3\)/);
+    assert.doesNotMatch(result.out, /Testing a|No tests ran/);
+    assert.equal(git(repo, "log", "-1", "--format=%s"), "base");
   }
 });

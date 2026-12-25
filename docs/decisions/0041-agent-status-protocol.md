@@ -27,6 +27,64 @@ Workspace identity is adapter-neutral: `herdr`, `orca`, `t3`, `terminal`,
 a verified session match; without one, the message stays in the inbox for the
 next prompt or stop event.
 
+### Herdr discovery and wake
+
+On Windows, macOS and Linux the hook can query Herdr even when the agent
+filters out `HERDR_*`. It matches one native session using the same short ID
+as the inbox, including hashed Codex and OpenCode IDs. The lookup has a
+180 ms budget. A failed lookup leaves the inbox usable. An older lease with
+only a checkout can be resolved at send time for a 12-digit hash if the
+live agent type and session agree.
+
+For Codex without a native ID, the hook needs a unique terminal, matching
+directory and a foreground PID that launched the hook. POSIX shell wrappers
+can be checked with a bounded parent lookup. Windows supports a direct
+parent. An unrecognized wrapper, missing process data or multiple candidates
+leaves the message queued. Directory and inherited pane alone cannot prove
+identity. Before prompting, the sender rechecks the native identity or the
+recorded terminal, PID and directory. A conflicting native ID always wins
+over process evidence and prevents the wake.
+
+Remote wake needs an enabled Herdr machine profile and one matching route.
+The sender rechecks the selected machine and never retries a failed prompt
+on a second machine. Herdr lists and prompts in separate operations, so a
+pane can still close between them. Only a generic wake goes to the terminal.
+The message stays in the addressed session's inbox. A client needs working
+coordination hooks and a Herdr identity for immediate wake. Clients with
+only MCP access cannot publish a pane automatically.
+
+## Committed symbols (2026-12-24)
+
+Status v1 optionally carries two lists alongside `changed_files`. They use
+the same sharing preference and selected merge base. They describe committed
+work at the sampled HEAD. Staged, unstaged and untracked edits can appear in
+`changed_files` before they appear in either symbol list.
+
+- `changed_symbols` contains `name`, `kind`, `file` and `contract_changed`.
+  The flag is true for a contract change, false for a body-only edit and null
+  when only a Git hunk header identified the symbol.
+- `used_symbols` contains `name` and, when resolved, `file` for the definition.
+  An unresolved reference carries just its name. The caller path is excluded.
+
+Paths are relative to the repository root with forward slashes. The sender
+allows only these fields. It excludes source, signatures, arguments, diffs
+and local checkout paths. Repeated references to one name and definition
+file count once. Definitions are distinct by name, kind and file. A known
+contract change wins when several definitions share that identity.
+
+Each list retains at most 200 distinct entries. `changed_symbols_dropped`
+and `used_symbols_dropped` count additional distinct entries independently.
+With `share_intents: false`, neither the lists nor the counts are sent,
+including coordinator history. Older clients can ignore all four fields.
+
+A hook reads a bounded cache keyed by the merge base and head commit IDs.
+On a miss a working agent schedules a detached local worker. The worker has
+a shared 1.5-second budget for both scans and never renews a status lease.
+The hook sends its status immediately without symbol fields. The next normal
+refresh includes a ready result. Missing fields mean unavailable or private,
+while empty lists mean the scan found no symbols. The board shows the counts
+of reported entries, known contract changes and any omitted entries.
+
 ## Alternatives considered
 
 - Continue parsing the legacy status string: rejected because delimiters and

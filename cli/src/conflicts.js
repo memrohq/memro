@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -111,7 +114,7 @@ function runAsync(cwd, args, { deadline, timeout = 10_000, ...options } = {}) {
   const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
   if (remaining <= 0) return Promise.reject(Object.assign(new Error("conflict scan budget exhausted"), { code: "MEMRO_SCAN_BUDGET" }));
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
+    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), killSignal: "SIGTERM", maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
       if (error) {
         error.gitOperation = args.slice(0, 3).join(" ");
         reject(error);
@@ -244,8 +247,23 @@ export function gitWriteTargets(command = "", cwd = process.cwd()) {
   return out;
 }
 
-// Git reports real paths (macOS /var is /private/var), so resolve symlinks before comparing.
-const realDir = (dir) => { try { return fs.realpathSync.native(dir); } catch { return dir; } };
+// Git records physical paths (on macOS /var is /private/var). A moved
+// worktree can be missing several components. Resolve its nearest surviving
+// ancestor and keep the missing tail so sibling checkouts remain distinct.
+function realDir(dir) {
+  let current = dir;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return current === dir ? real : path.join(real, path.relative(current, dir));
+    } catch (err) {
+      if (!path.isAbsolute(dir) || (err.code !== "ENOENT" && err.code !== "ENOTDIR")) return dir;
+      const parent = path.dirname(current);
+      if (parent === current) return dir;
+      current = parent;
+    }
+  }
+}
 export const normalizedCheckout = (value = "") => {
   const text = String(value);
   const at = text.lastIndexOf("@");
@@ -275,14 +293,54 @@ export function endedSessions(claims) {
   return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
 }
 
-/** Return the live owner of any worktree a git write would mutate. */
-export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
+// Where a file hold was taken: the last "[<checkout>]" tag of its reason, as
+// hook.js whereOf reads it (kept here to avoid an import cycle).
+const heldIn = (reason = "") => [...(String(reason).match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)]
+  .map((m) => m[1]).find((t) => !/^(herdr|t3|orca) /.test(t) && !/^memro-(branch|files|machine):/.test(t)) || "";
+
+const allowFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "allow-worktree.json");
+
+/** Worktrees a person approved for other sessions' git writes, until each approval expires. */
+export function allowedWorktrees(now = Date.now()) {
+  try {
+    return new Set(Object.entries(JSON.parse(fs.readFileSync(allowFile(), "utf8"))).filter(([, until]) => until > now).map(([checkout]) => checkout));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Let other sessions' git writes into the worktree at dir for `minutes` (memro allow). */
+export function allowWorktree(dir, minutes = 10, now = Date.now()) {
+  const root = gitTop(dir);
+  if (!root) throw new Error(`${dir} is not inside a git worktree`);
+  const checkout = normalizedCheckout(checkoutTag(root));
+  let all = {};
+  try { all = JSON.parse(fs.readFileSync(allowFile(), "utf8")); } catch { /* first approval */ }
+  for (const [k, until] of Object.entries(all)) if (until <= now) delete all[k];
+  all[checkout] = now + minutes * 60_000;
+  fs.mkdirSync(path.dirname(allowFile()), { recursive: true });
+  fs.writeFileSync(allowFile(), JSON.stringify(all));
+  return { root, until: new Date(all[checkout]) };
+}
+
+/** Return the live owner of any worktree a git write would mutate. A session
+ * whose only trace in a worktree is its reported folder (a dev server or
+ * watcher it started there) doesn't keep out the session that holds the files
+ * it edited there (#358). */
+export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false, allowed = new Set() }) {
   if (approved) return null;
   const ended = endedSessions(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
     const here = normalizedCheckout(checkoutTag(root));
+    if (allowed.has(here)) continue;
+    const editors = new Set(claims.filter((c) => !String(c.resource || "").startsWith("agents/") && c.session_id && !ended.has(c.session_id)
+      && heldIn(c.reason) && normalizedCheckout(heldIn(c.reason)) === here).map((c) => c.session_id));
+    // The writer holds files here and nobody else does: it is the one editing
+    // this worktree, whoever else reports the folder. Holds never add an owner;
+    // shared checkouts keep their finer per-file checks.
+    if (editors.has(sessionId) && editors.size === 1) continue;
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
@@ -487,16 +545,36 @@ async function ownDiff(cwd, ref, target, paths, deadline) {
   return { base, files: parseDiffRanges(diff) };
 }
 
+// A side's version of a file that once existed on the target branch has
+// already landed there (a squash merge leaves no shared commit), so it is not
+// that side's own change. Looks back at most 300 commits per path (#334).
+async function landedOnTarget(cwd, ref, target, path, deadline) {
+  try {
+    const [blob, log] = await Promise.all([
+      runAsync(cwd, ["rev-parse", "--verify", "--quiet", `${ref}:${path}`], { deadline }),
+      runAsync(cwd, ["log", "--raw", "--no-abbrev", "--format=", "-n", "300", target, "--", path], { deadline }),
+    ]);
+    return Boolean(blob) && log.split("\n").some((line) => line.split(/\s+/)[3] === blob);
+  } catch (error) {
+    if (error.code === "MEMRO_SCAN_BUDGET") throw error;
+    return false;
+  }
+}
+
 async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
   const target = targetBranch(cwd, deadline);
   if (!target) return [];
   const [a, b] = await Promise.all([left, right].map(({ ref, branch }) =>
     ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || target, conflicts, deadline)));
   const overlaps = rangeOverlaps(a.files, b.files);
+  const landed = new Set();
+  await Promise.all(conflicts.flatMap((path) => [left, right].map(async ({ ref }) => {
+    if (await landedOnTarget(cwd, ref, target, path, deadline)) landed.add(path);
+  })));
   return conflicts.flatMap((path) => {
     const first = a.files.find((item) => item.path === path);
     const second = b.files.find((item) => item.path === path);
-    if (!first || !second) return [];
+    if (!first || !second || landed.has(path)) return [];
     const overlap = overlaps.find((item) => item.path === path);
     // Git can conflict on adjacent edits. Only trust that fallback when
     // neither side has inherited changes from a newer target.
@@ -534,33 +612,49 @@ function branchFor(agent, cwd, deadline) {
 }
 
 // The primary worktree is the landing target used by memro land.
+// The primary branch, or its origin copy when that is newer: a primary
+// checkout left behind would make main's own history look like branch edits.
 function targetBranch(cwd, deadline) {
-  return primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  const local = primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  if (!local) return "";
+  try {
+    const remote = `origin/${local}`;
+    run(cwd, ["rev-parse", "--verify", "--quiet", `refs/remotes/${remote}`], { deadline });
+    run(cwd, ["merge-base", "--is-ancestor", local, remote], { deadline });
+    return remote;
+  } catch {
+    return local;
+  }
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
  * lands on moved since this branch split off, and changed files this branch
  * changes too. Said once per new tip of that branch; "" otherwise. Git merging
  * cleanly later wouldn't mean the two changes still fit together. */
-export function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
+export async function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
   const deadline = Date.now() + budgetMs;
   try {
-    const top = gitTop(cwd, deadline);
+    const top = await runAsync(cwd, ["rev-parse", "--show-toplevel"], { deadline });
     if (!top) return "";
-    const branch = branchAt(top, deadline);
-    const target = configuredBase(top, branch, deadline) || targetBranch(top, deadline);
+    const branch = await runAsync(top, ["symbolic-ref", "--quiet", "--short", "HEAD"], { deadline }).catch(() => "");
+    const target = (branch && await runAsync(top, ["config", "--get", `branch.${branch}.memro.base`], { deadline }).catch(() => ""))
+      || primaryBranch(await runAsync(top, ["worktree", "list", "--porcelain"], { deadline }).catch(() => ""));
     if (!target || target === branch) return "";
-    const tip = run(top, ["rev-parse", target], { deadline });
+    const tip = await runAsync(top, ["rev-parse", target], { deadline });
     const state = readState(session);
     if (state.stale_base_tip === tip) return "";
-    const base = run(top, ["merge-base", "HEAD", target], { deadline });
+    const base = await runAsync(top, ["merge-base", "HEAD", target], { deadline });
     if (base === tip) return "";
-    const theirs = run(top, ["diff", "--name-only", base, target], { deadline }).split("\n").filter(Boolean);
-    const mine = new Set(run(top, ["diff", "--name-only", base], { deadline }).split("\n").filter(Boolean));
+    const [theirsText, mineText] = await Promise.all([
+      runAsync(top, ["diff", "--name-only", base, target], { deadline }),
+      runAsync(top, ["diff", "--name-only", base], { deadline }),
+    ]);
+    const theirs = theirsText.split("\n").filter(Boolean);
+    const mine = new Set(mineText.split("\n").filter(Boolean));
     const both = theirs.filter((f) => mine.has(f));
     if (!both.length) return "";
     writeState(session, { ...readState(session), stale_base_tip: tip });
-    const commits = run(top, ["rev-list", "--count", `${base}..${target}`], { deadline });
+    const commits = await runAsync(top, ["rev-list", "--count", `${base}..${target}`], { deadline });
     const shown = both.slice(0, 5).join(", ") + (both.length > 5 ? ` and ${both.length - 5} more` : "");
     return `Memro: ${target} moved ${commits} commit${commits === "1" ? "" : "s"} since this branch split off and changed files you're changing too: ${shown}. ` +
       `Rebase now (\`git rebase ${target}\`) and rerun the tests, rather than finding out at landing.`;
@@ -828,6 +922,7 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
   return {
     changed,
     scanNow: run,
+    isRunning: () => running,
     stop() { stopped = true; if (pending) timers.clearTimeout(pending); timers.clearInterval(interval); },
   };
 }
@@ -1084,7 +1179,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -1092,11 +1187,11 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = [conflictAdvice(session, notices), staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
+  const advice = [conflictAdvice(session, notices), staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
   const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
   const cwd = input.cwd || process.cwd();
-  const paths = pathsMentionedInPrompt(task, input.cwd);
+  const paths = await pathsMentionedInPrompt(task, input.cwd);
   const repoID = planRepoKey("", cwd);
   // The task names files: publish them as this agent's plan (inferred) so others
   // see it before anyone edits, instead of asking the agent to run a command.
@@ -1137,13 +1232,15 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
   if (!cfg || !session) return null;
   if (command && gitWriteTargets(command, input.cwd).length && process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE !== "1") {
     const claims = await activeClaims(cfg, session);
-    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims });
+    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims, allowed: allowedWorktrees() });
     if (owner) {
       const permissionDecision = tool === "claude-code" ? "ask" : "deny";
+      const root = gitTop(input.cwd) || input.cwd;
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision,
         permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
           + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
-          + " needs the user's approval before another session can change this worktree." } };
+          + " needs the user's approval before another session can change this worktree."
+          + (permissionDecision === "deny" ? " Ask the user; to approve, they run: npx memro-cli allow \"" + root + "\" (allows it for 10 minutes), then retry." : "") } };
     }
   }
   return null;
@@ -1154,8 +1251,13 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
  * Returns whether it was recorded. Never slows the prompt by more than ~0.5 s. */
 export async function publishInferredPlan({ cfg, session, repoID, paths, cwd }) {
   const key = crypto.createHash("sha256").update(`${repoID}\0${session}`).digest("hex").slice(0, 24);
+  const [branch, top] = await Promise.all([
+    runAsync(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 500 }).catch(() => ""),
+    runAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: 500 }).catch(() => ""),
+  ]);
+  const checkout = top ? `${top.replace(/\\/g, "/")}@${os.hostname()}` : "";
   const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session, ttl_seconds: 7200,
-    intent: encodePlan({ paths, branch: branchAt(cwd), checkout: checkoutTag(cwd), inferred: true }) });
+    intent: encodePlan({ paths, branch, checkout, inferred: true }) });
   const local = localSettings();
   const targets = [
     local.enabled && local.port && local.token ? [`http://127.0.0.1:${local.port}`, local.token] : null,

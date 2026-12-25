@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -112,6 +115,33 @@ test("file-only evidence stays distinct from board status and never exposes cach
   assert.doesNotMatch(renderAgents(rows, now), /private/);
   assert.match(renderMachines(rows, now, current), /^No machine/);
   assert.match(renderAgents(agentRows([row], () => ({})), now), /no recent hook status/);
+});
+
+test("a file hold reports its machine without inventing a status or exposing its intent", () => {
+  const host = "builder.example";
+  const base = { resource: "repo/x", session_id: "codex:a" };
+  for (const evidence of [
+    { machine: host },
+    { status: { machine: host, task: "private" } },
+    { intent: "private [memro-machine:builder.example]" },
+    { reason: "private [c:\\repo@builder.example]" },
+    { reason: "private [C:/repo@builder.example]" },
+    { reason: "private [/Users/dev/repo@builder.example]" },
+    { reason: "private [/home/dev/repo@builder.example]" },
+  ]) {
+    const rows = agentRows([{ ...base, ...evidence }], () => assert.fail("remote hold"), now);
+    const view = renderAgents(rows, now);
+    assert.match(view, /^builder\.example/);
+    assert.match(view, /no recent hook status/);
+    assert.doesNotMatch(view, /private|working|crashed/);
+    assert.match(renderMachines(rows, now, current), /^No machine/);
+  }
+  const older = { ...base, machine: "old", heartbeat_at: new Date(now - 5000).toISOString() };
+  const recent = { ...base, machine: host, heartbeat_at: new Date(now).toISOString() };
+  for (const pair of [[older, recent], [recent, older]]) {
+    assert.match(renderAgents(agentRows(pair), now), /^builder\.example/);
+    assert.match(renderAgents(agentRows([...pair, lease("codex:a")]), now), /^box /);
+  }
 });
 
 test("commands query one account snapshot and omit plans, probes and expired rows", async (t) => {

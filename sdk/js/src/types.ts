@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 export type MemoryType = 'episodic' | 'semantic' | 'procedural' | 'profile';
 export type Visibility = 'private' | 'shared' | 'public';
 export type SearchMode = 'hybrid' | 'semantic' | 'keyword';

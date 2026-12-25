@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Server-side multi-agent coordination tests for MCP tools.
 
 Tests atomic leases, expiry, heartbeats, handoffs, and scope isolation between
@@ -10,6 +13,16 @@ from types import SimpleNamespace
 os.environ["MCP_TRANSPORT"] = "sse"
 
 import memro_mcp.server as srv
+
+
+def test_mcp_transport_session_overrides_legacy_bare_tool_name():
+    params = {"session_id": ["claude-code"]}
+    first = srv._coordination_session({"headers": [(b"mcp-session-id", b"window-1")]}, params)
+    second = srv._coordination_session({"headers": [(b"mcp-session-id", b"window-2")]}, params)
+    assert first == "mcp:window-1"
+    assert second == "mcp:window-2"
+    assert first != second
+    assert srv._coordination_session({"headers": []}, params) == "claude-code"
 
 
 class CoordinationScope:

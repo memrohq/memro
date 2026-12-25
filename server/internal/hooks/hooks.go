@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package hooks delivers webhook notifications. Delivery refuses private,
 // loopback and link-local addresses so tenants cannot use webhooks to reach
 // internal services such as the cloud metadata server.

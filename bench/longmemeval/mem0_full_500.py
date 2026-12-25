@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Mem0 OSS raw-turn LongMemEval-500 retrieval, with resumable local artifacts.
 
 Only local FastEmbed/Qdrant are used. ``infer=False`` keeps the provider LLM

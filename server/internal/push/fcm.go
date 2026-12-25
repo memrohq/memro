@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package push sends phone notifications through Firebase Cloud Messaging
 // (HTTP v1), which reaches Android directly and iPhones through APNs.
 package push

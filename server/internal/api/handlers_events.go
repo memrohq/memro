@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -18,13 +21,27 @@ var eventOutcomes = map[string]bool{
 
 const maxEventsPerPost = 50
 
+func knownCoordinationEvents(events []store.CoordinationEvent) ([]store.CoordinationEvent, int) {
+	known := make([]store.CoordinationEvent, 0, len(events))
+	skipped := 0
+	for _, event := range events {
+		if !eventOutcomes[event.Outcome] {
+			skipped++
+			continue
+		}
+		known = append(known, event)
+	}
+	return known, skipped
+}
+
 // POST /coordination/events: hooks report refusals, waits and warnings, so
 // every machine's conflicts show in the apps, not only the one they happened on.
 func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		RepoID string                    `json:"repo_id"`
 		Events []store.CoordinationEvent `json:"events"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -36,12 +53,10 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 	if !s.coordWriteAllowed(w, agent) {
 		return
 	}
+	known, skipped := knownCoordinationEvents(req.Events)
+	req.Events = known
 	for i := range req.Events {
 		e := &req.Events[i]
-		if !eventOutcomes[e.Outcome] {
-			httpError(w, http.StatusBadRequest, "unknown outcome "+strconv.Quote(e.Outcome))
-			return
-		}
 		e.Session = coordinationSession(r, agent, e.Session)
 		if e.TaskID != nil && !strings.HasPrefix(*e.TaskID, "tsk_") {
 			httpError(w, http.StatusBadRequest, "invalid task_id")
@@ -62,17 +77,43 @@ func (s *Server) coordinationEventsPost(w http.ResponseWriter, r *http.Request) 
 			*f = safeTaskText(*f)
 		}
 	}
-	scopeKey := coordinationScope(agent)
-	if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, req.Events); err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to record events")
-		return
+	eventsByScope := map[string][]store.CoordinationEvent{}
+	for i := range req.Events {
+		e := &req.Events[i]
+		if e.RepoID == "" {
+			e.RepoID = req.RepoID
+		}
+		scope, project, ok := s.coordinationProjectScope(w, r, agent, e.RepoID)
+		if !ok {
+			return
+		}
+		if project != nil {
+			e.Resource = normalizeProjectResource(e.Resource, e.RepoID, "", project)
+			e.RepoID = project.RepoID
+		}
+		eventsByScope[scope] = append(eventsByScope[scope], *e)
 	}
-	s.changed(scopeKey)
-	w.WriteHeader(http.StatusNoContent)
+	for scopeKey, events := range eventsByScope {
+		if len(events) > 0 {
+			if err := s.store.AddCoordinationEvents(r.Context(), scopeKey, agent.ID, events); err != nil {
+				httpError(w, http.StatusInternalServerError, "Failed to record events")
+				return
+			}
+			s.changed(scopeKey)
+		}
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]int{"skipped_events": skipped})
 }
 
 // GET /coordination/events?since=<RFC 3339>&limit=: newest first; the last 24 h by default.
 func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskReadAllowed(w, a) {
+		return
+	}
 	since := time.Now().Add(-24 * time.Hour)
 	if v := r.URL.Query().Get("since"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
@@ -91,10 +132,19 @@ func (s *Server) coordinationEventsList(w http.ResponseWriter, r *http.Request) 
 		}
 		limit = min(n, 2000)
 	}
-	events, err := s.store.CoordinationEvents(r.Context(), coordinationScope(agentFrom(r)), since, limit)
+	scopeKey, project, ok := s.coordinationProjectScope(w, r, a, r.URL.Query().Get("repo_id"))
+	if !ok {
+		return
+	}
+	events, err := s.store.CoordinationEvents(r.Context(), scopeKey, since, limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to list events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	if project != nil && !project.ShareIntents {
+		for i := range events {
+			events[i].Detail = ""
+		}
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"events": events})
 }

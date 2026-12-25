@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -112,24 +115,123 @@ function verifyOrca(session, env, run, cwd, workspace) {
   return verified;
 }
 
+// Inherited pane IDs can refer to the parent agent. The native session is
+// authoritative, including when the hook runs in a different working directory.
+const agentNames = {
+  "claude-code": ["claude", "claude-code"], "gemini-cli": ["gemini", "gemini-cli"],
+  vscode: ["copilot", "vscode"], cursor: ["cursor", "cursor-agent"],
+};
+const agentKind = (agent) => String(agent.agent || agent.kind || agent.agent_kind || "").toLowerCase();
+const nativeId = (agent) => typeof agent.agent_session === "string" ? agent.agent_session
+  : agent.agent_session?.value || agent.agent_session_id || agent.session_id;
+export function herdrAgent(agents, session) {
+  const [tool, id] = session.split(":");
+  if (!id || id.length < 8) return null;
+  const matches = agents.filter((a) => sessionMatches(nativeId(a), session));
+  if (matches.length !== 1 || !matches[0].pane_id) return null;
+  if (agents.filter((a) => a.pane_id === matches[0].pane_id).length !== 1) return null;
+  const kind = agentKind(matches[0]);
+  if (kind && !(agentNames[tool] || [tool]).includes(kind)) return null;
+  return matches[0];
+}
+
+export function listHerdr(run, where, timeout = 180) {
+  const data = JSON.parse(run("herdr", [...where, "agent", "list"], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout, maxBuffer: 256 * 1024,
+  }));
+  return data.result?.agents || data.agents || [];
+}
+
+// Compare paths in the target's syntax, independently of the sender's OS.
+function sameDirectory(left, right) {
+  if (!left || !right) return false;
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(right);
+  const api = windows ? path.win32 : path.posix;
+  const normalize = (s) => {
+    const dir = api.resolve(s);
+    return windows ? dir.toLowerCase() : dir;
+  };
+  return api.isAbsolute(left) && api.isAbsolute(right) && normalize(left) === normalize(right);
+}
+
+function foreground(agent, run, where, timeout) {
+  if (agent.foreground_pid && agent.foreground_cwd) return { pid: agent.foreground_pid, cwd: agent.foreground_cwd };
+  const data = JSON.parse(run("herdr", [...where, "pane", "process-info", "--pane", agent.pane_id], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout, maxBuffer: 256 * 1024,
+  }));
+  const info = data.result?.process_info;
+  if (info?.pane_id !== agent.pane_id || info.foreground_processes?.length !== 1) return null;
+  return info.foreground_processes[0];
+}
+
+// Direct parent works without a process utility. When a POSIX shell wraps
+// the hook, walk only its parents, within the same overall lookup deadline.
+function hasParent(target, parent, platform, run, deadline) {
+  for (let i = 0; i < 6 && Number.isSafeInteger(parent) && parent > 1; i++) {
+    if (target === parent) return true;
+    const remaining = Math.floor(deadline - performance.now());
+    if (platform === "win32" || remaining <= 0) break;
+    const row = run("ps", ["-p", String(parent), "-o", "ppid=,comm="], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: Math.min(30, remaining), maxBuffer: 128,
+    }).trim().match(/^(\d+)\s+(.+)$/);
+    // Never walk past another agent and bind a child to its parent's pane.
+    if (!row || !/^(?:sh|bash|zsh|dash|fish|pwsh)$/.test(path.posix.basename(row[2]))) return false;
+    parent = Number(row[1]);
+  }
+  return false;
+}
+
+const unidentifiedCodex = (a) => agentKind(a) === "codex" && a.pane_id && a.terminal_id && !nativeId(a) && !a.agent_session;
+export function sameHerdrProcess(agents, session, workspace, run, where) {
+  if (!session.startsWith("codex:") || workspace.source !== "codex_ancestry" ||
+      !workspace.terminal_id || !Number.isSafeInteger(workspace.pid) || workspace.pid <= 1 ||
+      agents.some((a) => sessionMatches(nativeId(a), session))) return null;
+  const rows = agents.filter((a) => a.pane_id === workspace.id);
+  const agent = rows[0];
+  if (rows.length !== 1 || !unidentifiedCodex(agent) || agent.terminal_id !== workspace.terminal_id) return null;
+  const proc = foreground(agent, run, where, 5000);
+  return proc?.pid === workspace.pid && sameDirectory(proc.cwd, workspace.cwd) ? agent : null;
+}
+
+export function discoverHerdr(session, cwd, {
+  env = process.env, run = execFileSync, parent = process.ppid, platform = process.platform,
+  now = Date.now(), cached = null, onUnavailable,
+} = {}) {
+  const key = [session, env.HERDR_SESSION || "default", cwd].join("\n");
+  if (cached?.key === key && cached.until > now) return { workspace: cached.workspace, cache: cached };
+  const result = (workspace) => ({ workspace, cache: { key, workspace, until: now + (workspace.verified ? 10000 : 1000) } });
+  const unknown = () => result({ kind: "unknown", id: null, verified: false });
+  try {
+    const deadline = performance.now() + 180;
+    const where = (env.HERDR_SESSION || env.HERDR_ENV === "1") ? ["--session", env.HERDR_SESSION || "default"] : [];
+    const agents = listHerdr(run, where);
+    const match = herdrAgent(agents, session);
+    if (match) return result({ kind: "herdr", id: match.pane_id, verified: true });
+    if (!session.startsWith("codex:") || agents.some((a) => sessionMatches(nativeId(a), session))) return unknown();
+    const candidates = agents.filter((a) => unidentifiedCodex(a) && sameDirectory(a.foreground_cwd || a.cwd, cwd));
+    if (candidates.length !== 1) return unknown();
+    const agent = candidates[0];
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return unknown();
+    const proc = foreground(agent, run, where, Math.min(80, remaining));
+    if (!sameDirectory(proc?.cwd, cwd) || !hasParent(proc.pid, parent, platform, run, deadline)) return unknown();
+    return result({ kind: "herdr", id: agent.pane_id, verified: true, source: "codex_ancestry",
+      terminal_id: agent.terminal_id, pid: proc.pid, cwd });
+  } catch (error) {
+    if (error.code !== "ENOENT" && !cached?.unavailable) onUnavailable?.();
+    const failed = unknown();
+    failed.cache.unavailable = true;
+    return failed;
+  }
+}
+
 /** One adapter table owns workspace detection across terminal tools. */
 export const WORKSPACE_ADAPTERS = [
-  { kind: "herdr", detect(session, env, run) {
+  { kind: "herdr", detect(session, env, run, cwd) {
     if (env.HERDR_ENV !== "1") return null;
-    const id = sessionPart(session);
-    const cacheKey = `${env.HERDR_SESSION || "default"}:${id}`;
-    const cached = herdrCache.get(cacheKey);
-    if (cached && cached.until > Date.now()) return cached.workspace;
-    let matches = [];
-    try {
-      const raw = run("herdr", ["--session", env.HERDR_SESSION || "default", "agent", "list"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 500, maxBuffer: 256 * 1024 });
-      const parsed = JSON.parse(raw || "{}");
-      matches = (parsed?.result?.agents || parsed?.agents || []).filter((a) => sessionMatches(a.agent_session?.value, session));
-    } catch { /* unverified means inbox only */ }
-    const unique = matches.length === 1;
-    const workspace = { kind: "herdr", id: unique ? matches[0].pane_id || null : env.HERDR_PANE_ID || null, verified: unique && !!matches[0].pane_id };
-    herdrCache.set(cacheKey, { workspace, until: Date.now() + 1000 });
-    return workspace;
+    const resolved = discoverHerdr(session, cwd, { env, run, cached: herdrCache.get(session) });
+    herdrCache.set(session, resolved.cache);
+    return resolved.workspace.verified ? resolved.workspace : { kind: "herdr", id: env.HERDR_PANE_ID || null, verified: false };
   } },
   { kind: "orca", detect(session, env, run, cwd) {
     if (!env.ORCA_TERMINAL_HANDLE) return null;

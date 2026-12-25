@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package store contains all Postgres queries used by the API.
 package store
 
@@ -393,32 +396,34 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id uuid.UUID, agentID string) 
 // --- Device-code login ---------------------------------------------------------------
 
 type DeviceCode struct {
-	UserCode   string
-	ClientName string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	ApprovedAt *time.Time
-	ConsumedAt *time.Time
-	AgentID    *string
-	TenantID   *uuid.UUID
-	TeamID     *uuid.UUID // the team the key will act in (ADR 0045), when chosen
+	UserCode         string
+	ClientName       string
+	RequestIP        string
+	RequestUserAgent string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	ApprovedAt       *time.Time
+	ConsumedAt       *time.Time
+	AgentID          *string
+	TenantID         *uuid.UUID
+	TeamID           *uuid.UUID // the team the key will act in (ADR 0045), when chosen
 }
 
-func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName string, expires time.Time) error {
+func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName, requestIP, requestUserAgent string, expires time.Time) error {
 	_, err := s.Pool.Exec(ctx, `DELETE FROM device_codes WHERE expires_at < NOW() - INTERVAL '1 day'`)
 	if err != nil {
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, expires_at)
-		VALUES ($1, $2, $3, $4)`, deviceHash, userCode, clientName, expires)
+	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, request_ip, request_user_agent, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`, deviceHash, userCode, clientName, requestIP, requestUserAgent, expires)
 	return err
 }
 
 func (s *Store) DeviceCodeByUserCode(ctx context.Context, userCode string) (*DeviceCode, error) {
 	var d DeviceCode
-	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
+	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, request_ip, request_user_agent, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
 		FROM device_codes WHERE user_code = $1`, userCode).
-		Scan(&d.UserCode, &d.ClientName, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
+		Scan(&d.UserCode, &d.ClientName, &d.RequestIP, &d.RequestUserAgent, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
 	return nilIfNoRows(&d, err)
 }
 
@@ -877,19 +882,19 @@ func (s *Store) RecordMany(ctx context.Context, recs []AuditRecord) error {
 // ArchiveMemory moves one of the agent's memories into memory_archive, so it
 // leaves every search and listing but can be restored. It returns the archived
 // row and the memory's file, if any.
-func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
-	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, reason)
+func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
+	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, archivedBy, reason)
 }
 
-func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
+func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
 	// Delete first: of two concurrent archives (or updates) only one gets the row.
 	var row json.RawMessage
 	var fileID *uuid.UUID
 	err := db.QueryRow(ctx, `WITH d AS (DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING *)
 		INSERT INTO memory_archive (id, tenant_id, agent_id, memory, archived_by, reason)
-		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $2, NULLIF($4,'') FROM d
+		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $5, NULLIF($4,'') FROM d
 		ON CONFLICT (id) DO UPDATE SET memory = EXCLUDED.memory, archived_at = NOW(), reason = EXCLUDED.reason
-		RETURNING memory, (memory->>'file_id')::uuid`, id, agentID, tenantID, reason).Scan(&row, &fileID)
+		RETURNING memory, (memory->>'file_id')::uuid`, id, agentID, tenantID, reason, archivedBy).Scan(&row, &fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -907,7 +912,7 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, reason)
+		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
 		}
@@ -931,20 +936,46 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 	}
 	defer tx.Rollback(ctx)
 	var row json.RawMessage
-	err = tx.QueryRow(ctx, `DELETE FROM memory_archive WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING memory`,
-		id, agentID, tenantID).Scan(&row)
+	var archivedBy string
+	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive
+		WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 FOR UPDATE`, id, agentID, tenantID).Scan(&row, &archivedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	// The row is put back column for column; columns added later get their defaults.
-	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, $1)`, row); err != nil {
-		return nil, err
+	// A team owner or admin may archive a teammate's memory, but the memory's
+	// owner cannot undo that moderation action.
+	if archivedBy != agentID {
+		return nil, nil
 	}
 	var m domain.Memory
 	if err := json.Unmarshal(row, &m); err != nil {
+		return nil, err
+	}
+	if m.TeamID != nil {
+		var member bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM tenant_members tm
+			JOIN agent_identities ai ON ai.user_id=tm.user_id
+			WHERE tm.tenant_id=$1 AND ai.id=$2 AND ai.tenant_id=$3
+		)`, *m.TeamID, agentID, tenantID).Scan(&member); err != nil {
+			return nil, err
+		}
+		if !member {
+			m.TeamID = nil
+			row, err = json.Marshal(&m)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM memory_archive WHERE id=$1 AND agent_id=$2 AND tenant_id=$3`, id, agentID, tenantID); err != nil {
+		return nil, err
+	}
+	// The row is put back column for column; columns added later get their defaults.
+	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, $1)`, row); err != nil {
 		return nil, err
 	}
 	return &m, tx.Commit(ctx)

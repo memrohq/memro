@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 // End-to-end tests against a real Postgres with pgvector. They are skipped
@@ -720,10 +723,11 @@ func (e *env) dashboardSession(email string) (agent, string) {
 }
 
 func TestDeviceLoginAndAPIKeys(t *testing.T) {
-	e := setup(t)
+	e := setup(t, func(d *api.Deps) { d.Config.TrustProxyHeaders = true })
 	a, session := e.dashboardSession(fmt.Sprintf("dev-%d@example.com", time.Now().UnixNano()))
 
-	code, body := e.do(nil, "", "POST", "/auth/device/code", j(map[string]string{"client_name": "memro connect (test)"}), nil)
+	deviceHeaders := map[string]string{"User-Agent": "Memro CLI test", "X-Real-IP": "192.0.2.45"}
+	code, body := e.do(nil, "", "POST", "/auth/device/code", j(map[string]string{"client_name": "memro connect (test)"}), deviceHeaders)
 	e.must(200, code, body, "device code")
 	var dc struct {
 		DeviceCode string `json:"device_code"`
@@ -735,6 +739,15 @@ func TestDeviceLoginAndAPIKeys(t *testing.T) {
 		t.Fatalf("device code response: %s", body)
 	}
 
+	code, body = e.do(nil, "", "POST", "/auth/device/code", j(map[string]string{"client_name": "second CLI flow"}), deviceHeaders)
+	e.must(200, code, body, "second device code")
+	var secondFlow struct {
+		DeviceCode string `json:"device_code"`
+	}
+	if err := json.Unmarshal(body, &secondFlow); err != nil || secondFlow.DeviceCode == "" {
+		t.Fatalf("second flow: %s (err %v)", body, err)
+	}
+
 	code, body = e.do(nil, "", "POST", "/auth/device/token", j(map[string]string{"device_code": dc.DeviceCode}), nil)
 	if code != 400 || !strings.Contains(string(body), "authorization_pending") {
 		t.Fatalf("expected pending, got %d %s", code, body)
@@ -742,11 +755,16 @@ func TestDeviceLoginAndAPIKeys(t *testing.T) {
 
 	code, body = e.do(nil, "", "GET", "/auth/device?user_code="+dc.UserCode, nil, bearer(session))
 	e.must(200, code, body, "device info")
-	if !strings.Contains(string(body), "memro connect (test)") || !strings.Contains(string(body), `"pending"`) {
+	if !strings.Contains(string(body), "memro connect (test)") || !strings.Contains(string(body), `"pending"`) ||
+		!strings.Contains(string(body), `"request_ip":"192.0.2.45"`) || !strings.Contains(string(body), `"request_user_agent":"Memro CLI test"`) {
 		t.Fatalf("device info: %s", body)
 	}
 	code, body = e.do(nil, "", "POST", "/auth/device/approve", j(map[string]string{"user_code": strings.ToLower(dc.UserCode)}), bearer(session))
 	e.must(200, code, body, "approve")
+	code, body = e.do(nil, "", "POST", "/auth/device/token", j(map[string]string{"device_code": secondFlow.DeviceCode}), nil)
+	if code != 400 || !strings.Contains(string(body), "authorization_pending") {
+		t.Fatalf("approving one flow affected another: %d %s", code, body)
+	}
 
 	code, body = e.do(nil, "", "POST", "/auth/device/token", j(map[string]string{"device_code": dc.DeviceCode}), nil)
 	e.must(200, code, body, "token exchange")
@@ -903,6 +921,37 @@ func TestOTPAttemptLimitHoldsUnderConcurrency(t *testing.T) {
 	}
 	code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "123456"}), nil)
 	e.must(429, code, body, "right code after the limit")
+}
+
+func TestOTPGuessesFromOneIPDoNotExhaustAnotherCallersBudget(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.TrustProxyHeaders = true })
+	const otp = "135790"
+	email := e.userWithCode(otp)
+	for range 4 {
+		code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "000000"}), map[string]string{"X-Real-IP": "192.0.2.10"})
+		e.must(401, code, body, "attacker guess")
+	}
+	code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": otp}), map[string]string{"X-Real-IP": "192.0.2.20"})
+	e.must(200, code, body, "legitimate caller remains within their IP budget")
+}
+
+func TestOTPCapAppliesAcrossIPsAndNewCodeResetsLockout(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.TrustProxyHeaders = true })
+	const firstOTP = "246810"
+	email := e.userWithCode(firstOTP)
+	for i := range 5 {
+		code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": "000000"}), map[string]string{"X-Real-IP": fmt.Sprintf("192.0.2.%d", i+1)})
+		e.must(401, code, body, "wrong OTP from a distinct IP")
+	}
+	code, body := e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": firstOTP}), map[string]string{"X-Real-IP": "192.0.2.20"})
+	e.must(429, code, body, "wrong guesses from many IPs exhaust the code")
+
+	const secondOTP = "975310"
+	if err := e.st.SetUserOTP(context.Background(), email, uuid.Nil, auth.HashOTP(email, secondOTP), time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	code, body = e.do(nil, "", "POST", "/auth/verify", j(map[string]string{"email": email, "code": secondOTP}), map[string]string{"X-Real-IP": "192.0.2.30"})
+	e.must(200, code, body, "new OTP resets the per-code lockout")
 }
 
 func TestOTPIsSingleUse(t *testing.T) {
@@ -1270,6 +1319,18 @@ func TestLegacyV1Signatures(t *testing.T) {
 	// Accepted once
 	code, b = eEnabled.do(nil, "", "GET", "/usage", nil, h2)
 	eEnabled.must(200, code, b, "v1 accepted when enabled")
+
+	// Hex case is not part of the signature identity; changing it must not
+	// allow a second use of the same legacy signature.
+	h2Upper := map[string]string{
+		"X-Agent-Id": agentEnabled.id, "X-Timestamp": ts2,
+		"X-Signature": strings.ToUpper(sig2),
+	}
+	code, b = eEnabled.do(nil, "", "GET", "/usage", nil, h2Upper)
+	eEnabled.must(401, code, b, "uppercase v1 replay")
+	if !strings.Contains(string(b), "Request already used") {
+		t.Fatalf("expected canonical v1 replay rejection, got %s", b)
+	}
 
 	// Replay -> 401
 	code, b = eEnabled.do(nil, "", "GET", "/usage", nil, h2)

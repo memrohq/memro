@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Accuracy against answer-prompt tokens per question, one row per judged run.
 
     python tokens.py runs/full-ctx-100 runs/arm-memro-100 runs/budget-2000-100
