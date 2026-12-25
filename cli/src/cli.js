@@ -28,6 +28,7 @@ import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
+import { deviceApprovalQR } from "./qr.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -56,6 +57,7 @@ Usage
                              Keep a fact for this project (on this machine when offline)
   npx memro-cli recall <query>
                              What Memro remembers about it
+                             --no-qr prints the approval link without a QR code
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -203,6 +205,8 @@ export function parseArgs(argv) {
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
     } else if (a === "--no-hooks") {
       opts.hooks = false;
+    } else if (a === "--no-qr" && opts.command === "connect") {
+      opts.noQR = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
     } else if (a === "--project") {
@@ -464,16 +468,21 @@ function openBrowser(url) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** RFC 8628 device login: returns { api_key, agent_id, api_url, mcp_url }. */
-async function deviceLogin(api) {
-  const client_name = `memro connect on ${os.hostname().replace(/\.local$/, "")}`;
+async function deviceLogin(api, { noQR = false } = {}) {
+  const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
+  const hostname = os.hostname().replace(/\.local$/, "").slice(0, 38);
+  const client_name = `Memro CLI (${platform}) on ${hostname}`.slice(0, 60);
   const start = await request(api, "/auth/device/code", { method: "POST", json: { client_name } });
   if (!start.ok) throw new Error(`Couldn't start sign-in: ${start.data?.message || start.status}`);
   const { device_code, user_code, verification_uri_complete, expires_in, interval } = start.data;
 
   ui.info("Sign in to Memro");
   ui.line(`Your code: ${ui.c.bold(user_code)}`);
-  ui.line(ui.c.dim(`Opening ${verification_uri_complete}`));
-  ui.line(ui.c.dim("Approve it there. If the browser didn't open, visit the link."));
+  const qr = deviceApprovalQR(verification_uri_complete, { columns: process.stdout.columns || 0, noQR });
+  if (qr.qr) process.stdout.write(qr.qr.endsWith("\n") ? qr.qr : `${qr.qr}\n`);
+  else if (qr.reason === "narrow") ui.line(ui.c.dim("Terminal too narrow for QR; use the approval link below."));
+  ui.line(ui.c.dim(`Approval link: ${verification_uri_complete}`));
+  ui.line(ui.c.dim("Approve it in the browser. The code is still required to confirm."));
   openBrowser(verification_uri_complete);
 
   const deadline = Date.now() + (expires_in || 600) * 1000;
@@ -858,7 +867,7 @@ async function connect(opts) {
       creds = null;
     }
     if (!creds) {
-      const res = await deviceLogin(opts.api);
+      const res = await deviceLogin(opts.api, { noQR: opts.noQR });
       creds = { api_url: opts.api, mcp_url: res.mcp_url, agent_id: res.agent_id, api_key: res.api_key };
       saveCredentials(creds);
     }

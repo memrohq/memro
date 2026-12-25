@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { Panel, Icon, PageHeader, formatDate } from "../components/ui";
 import { api, connectFlags, mcpUrl } from "../lib/api";
+import { deviceRequestDetails } from "../lib/device-request";
 
 const KEY = "<your API key>";
 
@@ -66,6 +67,7 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
 
   const status = approved ? "approved" : info?.status;
   const isConfirmed = confirmCode.trim().toUpperCase() === (code || "").trim().toUpperCase();
+  const details = info ? deviceRequestDetails(info) : [];
 
   return (
     <Panel title="Connect a device" bodyClass="p-5">
@@ -102,10 +104,12 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-panel border border-line rounded-xl text-[12.5px]">
-            <div>
-              <span className="text-subtle block text-[11px] uppercase tracking-wider font-medium">Created</span>
-              <span className="text-ink font-mono mt-0.5 block">{info.created_at ? formatDate(info.created_at) : "Just now"}</span>
-            </div>
+            {details.map((detail) => (
+              <div key={detail.label}>
+                <span className="text-subtle block text-[11px] uppercase tracking-wider font-medium">{detail.label}</span>
+                <span className="text-ink font-mono mt-0.5 block">{detail.label === "Started" ? formatDate(detail.value) : detail.value}</span>
+              </div>
+            ))}
             <div>
               <span className="text-subtle block text-[11px] uppercase tracking-wider font-medium">Expires</span>
               <span className="text-ink font-mono mt-0.5 block">{info.expires_at ? formatDate(info.expires_at) : "—"}</span>
