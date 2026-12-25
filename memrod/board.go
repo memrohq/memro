@@ -33,7 +33,44 @@ type boardAgent struct {
 	Since                                      time.Time
 	Held, PRs                                  []string // held file paths; PRs it opened, pushed or merged, newest first
 	holds                                      []boardHold
+	Quota                                      *boardQuota // the tool\'s usage limit, when it reports one (#296)
 	Conflicts                                  []boardConflict
+}
+
+// boardQuota is a tool's usage limit as the hooks publish it (Codex today).
+type boardQuota struct {
+	UsedPercent   *float64 `json:"used_percent"`
+	WindowMinutes float64  `json:"window_minutes"`
+	ResetsAt      string   `json:"resets_at"`
+}
+
+// quotaLine says "85% of weekly limit used · resets in 2d", like memro agents.
+func quotaLine(q *boardQuota, now time.Time) string {
+	if q == nil || q.UsedPercent == nil {
+		return ""
+	}
+	window := ""
+	switch m := int(q.WindowMinutes); {
+	case m == 10080:
+		window = "weekly "
+	case m == 1440:
+		window = "daily "
+	case m > 0 && m%60 == 0:
+		window = fmt.Sprintf("%d-hour ", m/60)
+	}
+	line := fmt.Sprintf("%d%% of %slimit used", int(*q.UsedPercent+0.5), window)
+	if *q.UsedPercent >= 100 {
+		line += " (limit reached)"
+	}
+	if at, err := time.Parse(time.RFC3339, q.ResetsAt); err == nil && at.After(now) {
+		h := int(at.Sub(now).Hours() + 0.999)
+		if h < 48 {
+			line += fmt.Sprintf(" · resets in %dh", h)
+		} else {
+			line += fmt.Sprintf(" · resets in %dd", int(float64(h)/24+0.5))
+		}
+	}
+	return line
 }
 
 // boardHold is one file hold, with what releasing it needs (the cloud takes the
@@ -105,6 +142,7 @@ func parseBoard(raw []byte) (boardData, error) {
 		a := boardAgent{Session: c.Session, Machine: cmp(get("machine"), c.Machine, "this account"), State: cmp(get("state"), "working"),
 			Task: get("task"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
 		var extra struct {
+			Quota   *boardQuota `json:"quota"`
 			Results struct {
 				PRs []string `json:"prs"`
 			} `json:"results"`
@@ -116,7 +154,7 @@ func parseBoard(raw []byte) (boardData, error) {
 			} `json:"conflicts"`
 		}
 		_ = json.Unmarshal(c.Status, &extra)
-		a.PRs = extra.Results.PRs
+		a.PRs, a.Quota = extra.Results.PRs, extra.Quota
 		for _, k := range extra.Conflicts {
 			bc := boardConflict{With: k.With}
 			for _, f := range k.Files {
@@ -230,6 +268,12 @@ func renderAgents(agents []boardAgent, width, sel int) string {
 		mark := " "
 		if i == sel {
 			mark = "›"
+		}
+		if q := quotaLine(a.Quota, time.Now()); q != "" {
+			if *a.Quota.UsedPercent >= 90 { // close to the limit: time to move the work
+				q = styleWaiting.Render(q)
+			}
+			held += " · " + q
 		}
 		line := fmt.Sprintf("%s %s %s  %s%s", mark, stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
 		b.WriteString(boardClip(line, width+20) + "\n")
