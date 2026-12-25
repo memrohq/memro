@@ -155,6 +155,23 @@ The CLI never sees your email or session. It follows the OAuth device flow
 
 Use the same flow to connect your own CLI or desktop app.
 
+## Pairing a phone by QR code
+
+The mobile app signs in by scanning a QR code on a screen where you're
+already signed in (the desktop app or the dashboard), with no email code.
+The phone never shows a code for someone else to approve.
+
+1. The signed-in screen calls `POST /auth/pair` (session only, at most 20 an
+   hour) and shows the returned `token` as a QR code. It expires after two
+   minutes and works once. The server keeps only its hash.
+2. The phone sends `POST /auth/pair/redeem {"token", "device_name"}` and gets
+   its own session (`token`, `user_id`, `email`), never a copy of the
+   screen's. Redeem attempts are limited to 20 an hour per address.
+3. The screen polls `POST /auth/pair/status {"token"}` until `used` is true,
+   then shows "Phone connected" with `device_name`.
+
+Both steps are audited (`device.pair_create`, `device.pair`).
+
 ## Dashboard sign-in
 
 `POST /auth/login {"email"}` emails a 6-digit code (valid 15 minutes; at
