@@ -40,8 +40,10 @@ account and nothing sent anywhere, agents on this machine see each other
 is told who holds it, and `npx memro-cli send <agent> "…"` messages work.
 `npx memro-cli remember "<fact>"` keeps a fact on this machine,
 `npx memro-cli recall <query>` finds it, and an agent sees the facts about a
-file the first time it edits it. Other machines and teammates need an account: run
-`npx memro-cli disconnect`, then `npx memro-cli connect`, when you want them.
+file the first time it edits it. Other machines and teammates need an account:
+run `npx memro-cli connect` when you want them. It signs you in, moves what this
+machine remembered into your account (keeping each fact's project and date),
+and starts syncing this machine's agents.
 
 ## Use Memro from code (5 minutes)
 

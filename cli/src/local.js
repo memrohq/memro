@@ -36,7 +36,7 @@ const MAX_EVENTS = 1000;
 
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
-const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
+export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
 const MAX_MEMORIES = 5000;
 const words = (text) => new Set(String(text).toLowerCase().split(/[^a-z0-9_]+/).filter((w) => w.length > 1));
 

@@ -11,7 +11,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed 
 
 import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
-import { localFile, readLocal } from "./local.js";
+import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
@@ -728,6 +728,34 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
+/** Moving an offline machine to an account (#364): upload what it remembered,
+ * keeping each fact's project and date, then set the file aside so it is never
+ * sent twice, and stop the coordinator so the next hook restarts it syncing to
+ * the account. Claims and statuses sync on their own once it runs again;
+ * messages expire within hours, so they stay behind. */
+export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
+  let memories = [];
+  try { memories = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* nothing remembered offline */ }
+  if (!Array.isArray(memories)) memories = [];
+  let moved = 0;
+  for (let i = 0; i < memories.length; i += 500) {
+    const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
+      content: m.content, memory_type: m.memory_type || "semantic",
+      ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
+      ...(m.created_at ? { document_date: m.created_at } : {}),
+      metadata: { source: "offline" },
+    }));
+    if (!items.length) continue;
+    const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
+    if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
+    moved += items.length;
+  }
+  if (memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
+  if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
+  out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
+  return moved;
+}
+
 /** `connect --offline` (#364): the hooks only, pointed at this machine's
  * coordinator. No account, no key, no MCP server, nothing sent anywhere. */
 function connectOffline(opts, { targets, scope, cwd }) {
@@ -806,6 +834,7 @@ async function connect(opts) {
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
   let creds = null;
+  const wasOffline = offline(loadCredentials());
   const providedKey = opts.key || process.env.MEMRO_API_KEY;
   if (providedKey) {
     const who = await request(opts.api, "/auth/whoami", { key: providedKey });
@@ -835,6 +864,7 @@ async function connect(opts) {
     }
   }
   enableLocalCoordination();
+  if (wasOffline && creds?.api_key) await importOffline(creds);
   ui.gap();
   ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
