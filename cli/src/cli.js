@@ -24,6 +24,7 @@ import { sshCommand } from "./ssh.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
+import { answer, login, personToken } from "./person.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -49,6 +50,12 @@ Usage
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
+                             and review from the CLI; reuses the desktop app's sign-in
+  npx memro-cli approve <agent>
+                             Allow what an agent is waiting for you to approve
+  npx memro-cli deny <agent> [reason]
+                             Refuse it; the reason goes to the agent as its instruction
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
   npx memro-cli timeline <session>
@@ -158,6 +165,8 @@ export function parseArgs(argv) {
       opts.instructions = false;
     } else if (a === "--urgent" && opts.command === "send") {
       opts.urgent = true;
+    } else if (a === "--email" && opts.command === "login") {
+      opts.email = argv[++i];
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
@@ -205,7 +214,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -839,10 +848,10 @@ async function status(opts) {
 }
 
 /** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in. */
-function account(opts) {
+function account(opts, { keyOptional = false } = {}) {
   const creds = loadCredentials();
   const key = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  if (!key) throw new Error("Not connected. Run `npx memro-cli connect`.");
+  if (!key && !keyOptional) throw new Error("Not connected. Run `npx memro-cli connect`.");
   return { api: creds?.api_url || opts.api, key };
 }
 
@@ -1531,6 +1540,9 @@ export async function main(argv) {
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
     case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
+    case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
+    case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
+    case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
@@ -1556,7 +1568,7 @@ export async function main(argv) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, out: (value) => {
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });
