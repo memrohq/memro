@@ -1130,7 +1130,10 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 	}
 	if result == nil {
 		result = t.Result
-	} else if result.Verification == nil && t.Result != nil {
+	} else if t.Result != nil && t.Result.Verification != nil && (result.Verification == nil ||
+		(!t.Result.Verification.SelfReported && t.Result.Verification.Commit == result.Commit)) {
+		// A trusted verification (#361) of this commit stays; a worker's own
+		// report can't replace it. A new commit needs a new verification.
 		result.Verification = t.Result.Verification
 	}
 	raw, _ := json.Marshal(result)
@@ -1353,6 +1356,53 @@ func (s *Store) LinkTaskPR(ctx context.Context, scope, id, prURL string, actor T
 		return nil, ErrTaskNotFound
 	}
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "pr_linked", nil, actor, nil, nil, prURL); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+// RecordTrustedVerification stores a verification submitted with a task
+// verifier key (#361) on the task's current attempt. Unlike a worker's own
+// report it is not self-reported, so a review:none task can auto-approve.
+func (s *Store) RecordTrustedVerification(ctx context.Context, scope, id, attemptID string, v TaskVerification, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if attemptID == "" || current != attemptID {
+		return nil, ErrTaskStaleAttempt
+	}
+	if t.State != "running" && t.State != "changes_requested" {
+		return nil, fmt.Errorf("%w: a task in %s can't be verified", ErrTaskTransition, t.State)
+	}
+	if !validTaskVerifier(v.VerifiedBy) {
+		return nil, fmt.Errorf("%w: unknown verifier", ErrTaskTransition)
+	}
+	v.SelfReported = false
+	result := t.Result
+	if result == nil {
+		result = &TaskResult{}
+	}
+	result.Verification = &v
+	raw, _ := json.Marshal(result)
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET result=$3,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, raw); err != nil {
+		return nil, err
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "verified", &attemptID, actor, nil, nil, v.Tests.Summary); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

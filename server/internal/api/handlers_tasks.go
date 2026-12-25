@@ -389,6 +389,59 @@ var (
 	taskCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 )
 
+// POST /coordination/tasks/{id}/verify {"attempt_id","verification"}: a task
+// verifier key (#361) records a trusted verification of the current attempt.
+// Workers use their own keys, which can't, so a worker can't verify itself.
+func (s *Server) coordinationTaskVerify(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if a.Via != "api_key" || a.KeyID == nil {
+		httpError(w, http.StatusForbidden, "Only a task verifier key can verify tasks")
+		return
+	}
+	if verifier, err := s.store.IsTaskVerifierKey(r.Context(), *a.KeyID); err != nil {
+		taskInternalError(w, "Failed to check the key", err)
+		return
+	} else if !verifier {
+		httpError(w, http.StatusForbidden, "Only a task verifier key can verify tasks")
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
+		return
+	}
+	id, err := taskID(r)
+	if err != nil {
+		httpError(w, 400, "Invalid task id")
+		return
+	}
+	var req struct {
+		AttemptID    string                  `json:"attempt_id"`
+		Verification *store.TaskVerification `json:"verification"`
+	}
+	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == "" || req.Verification == nil {
+		httpError(w, 400, "attempt_id and verification are required")
+		return
+	}
+	result := &store.TaskResult{Verification: req.Verification}
+	sanitizeTaskResult(result) // cleans the text fields; the store clears self_reported
+	t, err := s.store.RecordTrustedVerification(r.Context(), coordinationScope(a), id, req.AttemptID, *result.Verification, taskActor(a, taskSession(r, a)))
+	switch {
+	case errors.Is(err, store.ErrTaskNotFound):
+		httpError(w, 404, "Task not found")
+	case errors.Is(err, store.ErrTaskStaleAttempt):
+		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt"})
+	case errors.Is(err, store.ErrTaskTransition):
+		httpError(w, 409, err.Error())
+	case err != nil:
+		taskInternalError(w, "Failed to verify task", err)
+	default:
+		s.changed(t.ScopeKey)
+		writeRedactedJSON(w, 200, t)
+	}
+}
+
 func (s *Server) coordinationTaskOverlaps(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {

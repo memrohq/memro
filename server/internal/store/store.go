@@ -276,6 +276,19 @@ type APIKey struct {
 	TeamID *uuid.UUID `json:"team_id"`
 }
 
+// MarkTaskVerifierKey lets key id submit trusted task verifications (#361).
+func (s *Store) MarkTaskVerifierKey(ctx context.Context, id uuid.UUID) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE api_keys SET task_verifier = TRUE WHERE id = $1`, id)
+	return err
+}
+
+// IsTaskVerifierKey reports whether an unrevoked key id may verify tasks.
+func (s *Store) IsTaskVerifierKey(ctx context.Context, id uuid.UUID) (bool, error) {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM api_keys WHERE id = $1 AND task_verifier AND revoked_at IS NULL)`, id).Scan(&ok)
+	return ok, err
+}
+
 func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentID, name, prefix, hash string) error {
 	_, err := s.Pool.Exec(ctx, `INSERT INTO api_keys (id, tenant_id, agent_id, name, prefix, key_hash)
 		VALUES ($1, $2, $3, $4, $5, $6)`, id, tenantID, agentID, name, prefix, hash)
