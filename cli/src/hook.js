@@ -419,6 +419,8 @@ export { orcaTerminal } from "./workspace.js";
 export function loadConfig(env = process.env) {
   let creds = {};
   try { creds = JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "credentials.json"), "utf8")); } catch { /* none */ }
+  // `memro connect --offline` (#364): no account, everything stays on this machine.
+  if (!env.MEMRO_API_KEY && creds.mode === "local") return { api: "", apiKey: "", localOnly: true };
   const apiKey = env.MEMRO_API_KEY || creds.api_key;
   const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
   return apiKey ? { api, apiKey } : null;
@@ -428,6 +430,8 @@ export function loadConfig(env = process.env) {
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
+// Offline (no account), messages stay local too, and nothing else is sent anywhere.
+const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent"]);
 const sessionRepoIDs = new Map();
 const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
@@ -435,8 +439,9 @@ let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
 
 /** The local coordinator when `memro local on` enabled it, started on demand. */
-async function localCoordinator() {
-  if (localTarget !== undefined) return localTarget;
+async function localCoordinator(force = false) {
+  // Offline (force), a miss is retried on the next call: there is no cloud to use instead.
+  if (localTarget !== undefined && (localTarget || !force)) return localTarget;
   const settingsFile = path.join(memroHome(), ".memro", "local.json");
   const settings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
   let local = settings();
@@ -448,11 +453,11 @@ async function localCoordinator() {
     fs.writeFileSync(settingsFile, JSON.stringify(local, null, 2) + "\n", { mode: 0o600 });
     process.stderr.write("Memro local-first sync is on by default; run npx memro-cli local off to opt out.\n");
   }
-  if (!local.enabled) return (localTarget = null);
+  if (!local.enabled && !force) return (localTarget = null);
   const reach = async () => {
     const { port, token } = settings();
     if (!port || !token) return null;
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(150) }).catch(() => null);
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
     return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
   };
   let t = await reach();
@@ -478,6 +483,19 @@ async function localCoordinator() {
 }
 
 async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS, method = json ? "POST" : "GET") {
+  if (cfg?.localOnly) {
+    // Never fall back to the network: unserved routes fail like being offline.
+    const local = OFFLINE_ROUTES.has(route.split("?")[0]) ? await localCoordinator(true) : null;
+    if (!local) throw Object.assign(new Error(`${route}: offline`), { status: 0 });
+    const res = await fetch(local.url + route, {
+      method,
+      headers: { Authorization: `Bearer ${local.token}`, ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}), ...(session ? { "X-Session-Id": session } : {}) },
+      body: json ? JSON.stringify(json) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
+    return res.status === 204 ? null : res.json();
+  }
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
   const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
   let scopedRoute = route;
