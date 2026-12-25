@@ -434,36 +434,27 @@ export function rangeOverlaps(first = [], second = []) {
   return files.slice(0, MAX_FILES);
 }
 
-function snapshotFromIndex(cwd, deadline) {
-  const head = run(cwd, ["rev-parse", "HEAD"], { deadline });
+/** The checkout as a commit no branch points to: staged, unstaged and
+ * untracked work. It uses a private copy of the index. Git stopped at a
+ * timeout leaves its lock behind, and a lock on the real index would block
+ * the user's next commit. The copy keeps Git's record of unchanged files, so
+ * only changed ones are read. */
+export async function snapshotWorktree(cwd, deadline) {
   const index = path.join(os.tmpdir(), `memro-conflict-index-${process.pid}-${crypto.randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: index };
+  const [head, headTree, top, source] = (await runAsync(cwd, ["rev-parse", "HEAD", "HEAD^{tree}", "--show-toplevel", "--git-path", "index"], { deadline })).split(/\r?\n/);
   try {
-    run(cwd, ["read-tree", head], { env, deadline });
-    run(cwd, ["add", "-A", "--", "."], { env, deadline });
-    const tree = run(cwd, ["write-tree"], { env, deadline });
-    const ref = run(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
+    try { fs.copyFileSync(path.resolve(cwd, source), index); }
+    catch { await runAsync(top, ["read-tree", head], { env, deadline }); }
+    await runAsync(top, ["add", "-A", "--", "."], { env, deadline });
+    const tree = await runAsync(top, ["write-tree"], { env, deadline });
+    if (tree === headTree) return { ref: head, owned: false };
+    const ref = await runAsync(top, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
     return { ref, owned: true };
   } finally {
     fs.rmSync(index, { force: true });
     fs.rmSync(`${index}.lock`, { force: true });
   }
-}
-
-async function snapshotWorktree(cwd, deadline) {
-  const untracked = await runAsync(cwd, ["ls-files", "--others", "--exclude-standard"], { deadline });
-  if (!untracked) {
-    try {
-      const ref = await runAsync(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "stash", "create", "Memro conflict snapshot"],
-        { deadline });
-      if (ref) return { ref, owned: true };
-      return { ref: await runAsync(cwd, ["rev-parse", "HEAD"], { deadline }), owned: false };
-    } catch (error) {
-      if (error.code === "MEMRO_SCAN_BUDGET" || Date.now() >= deadline) throw error;
-      // A slow stash snapshot can fall back to the explicit temporary-index path.
-    }
-  }
-  return snapshotFromIndex(cwd, deadline);
 }
 
 function conflictFiles(cwd, left, right, deadline) {
