@@ -182,6 +182,52 @@ def test_builtin_memory_writes_are_mirrored_by_target():
     assert agent.saved[1][2]["metadata"]["kind"] == "memory-replace"
 
 
+def test_a_fact_saved_during_a_turn_is_not_stored_again_as_the_turn():
+    agent = FakeAgent()
+    provider = MemroMemoryProvider(agent=agent)
+    provider.initialize("session-1", agent_context="primary")
+    provider.on_turn_start(1, "Remember that Ana prefers short answers")
+    provider.on_memory_write("add", "user", "Ana prefers short answers.")
+    provider.sync_turn("Remember that Ana prefers short answers", "Saved.")
+    provider.on_turn_start(2, "Which port does the API use?")
+    provider.sync_turn("Which port does the API use?", "8081.")
+    provider.on_turn_start(3, "x")
+    provider.on_memory_write("add", "user", "Ana prefers short answers.")
+    provider.sync_turn("Ana prefers short answers. Now move the billing service to Go and update its deploy script.", "Done.")
+    wait_for(provider)
+    kinds = sorted(entry[1] for entry in agent.saved)
+    assert kinds == ["episodic", "episodic", "profile", "profile"]
+    assert not any("Saved." in entry[0] for entry in agent.saved)
+
+
+def test_an_edited_fact_replaces_its_memory():
+    agent = FakeAgent()
+    updates = []
+    agent.update_memory = lambda *args: updates.append(args)
+    agent.recall = lambda query, **kwargs: [SimpleNamespace(memory_id="m1", content="The API uses port 8080")]
+    provider = MemroMemoryProvider(agent=agent)
+    provider.initialize("session-1", agent_context="primary")
+    provider.on_memory_write("replace", "memory", "The API uses port 8081.", {"previous_content": "The API uses port 8080."})
+    provider.on_memory_write("replace", "memory", "Deploys are on Tuesday.", {"previous_content": "Deploys are on Monday."})
+    wait_for(provider)
+    assert updates == [("m1", "The API uses port 8081.", "edited in Hermes' MEMORY.md")]
+    assert [entry[0] for entry in agent.saved] == ["Deploys are on Tuesday."]
+
+
+def test_the_repo_rules_are_in_the_system_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(hermes, "session_cwd", lambda: "")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".memro").mkdir()
+    (tmp_path / ".memro" / "rules.md").write_text("# Rules\n\n- never edit generated files\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    provider = MemroMemoryProvider(agent=FakeAgent())
+    provider.initialize("session-1", cwd=str(tmp_path / "src"))
+    assert "- never edit generated files" in provider.system_prompt_block()
+    elsewhere = MemroMemoryProvider(agent=FakeAgent())
+    elsewhere.initialize("session-2")
+    assert "rules.md" not in elsewhere.system_prompt_block()
+
+
 def test_tools_return_json_and_send_to_target_inbox():
     agent = FakeAgent()
     provider = MemroMemoryProvider(agent=agent)

@@ -373,6 +373,7 @@ class Agent:
         session_id: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         mode: Optional[str] = None,
+        **fields: Any,
     ) -> "ClaimContext":
         """Claim a resource for multi-agent coordination.
         Can be used as a context manager:
@@ -381,10 +382,12 @@ class Agent:
         Or accessed as a dict:
             res = agent.claim("src/auth.go")
             if res["granted"]: ...
+
+        fields: status, repo_id, repo_name and hook_probe, as MemroClient.coordination_claim takes them.
         """
         raw = self.client.coordination_claim(
             self.agent_id, self._private_key, resource, intent=intent, session_id=session_id, ttl_seconds=ttl_seconds,
-            mode=mode,
+            mode=mode, **fields,
         )
         return ClaimContext(self, resource, raw, ttl_seconds)
 
@@ -406,9 +409,12 @@ class Agent:
         lease_id: Optional[str] = None,
         status: str = "completed",
         session_id: Optional[str] = None,
+        repo_id: Optional[str] = None,
+        repo_name: Optional[str] = None,
     ) -> dict:
         return self.client.coordination_release(
-            self.agent_id, self._private_key, resource=resource, lease_id=lease_id, status=status, session_id=session_id
+            self.agent_id, self._private_key, resource=resource, lease_id=lease_id, status=status, session_id=session_id,
+            repo_id=repo_id, repo_name=repo_name,
         )
 
     def handoff(

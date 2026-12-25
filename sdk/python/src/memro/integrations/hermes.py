@@ -7,9 +7,9 @@ Memro as a memory provider for Nous Research's Hermes Agent.
 Install it next to Hermes and pick it as the memory provider:
 
     pip install memro
-    hermes memory setup memro        # asks for MEMRO_API_KEY (memro_sk_...)
+    hermes memory setup memro        # approve a code in the browser; no key to paste
 
-or set it by hand in ~/.hermes/config.yaml (key in ~/.hermes/.env):
+or set it by hand in ~/.hermes/config.yaml (MEMRO_API_KEY in ~/.hermes/.env):
 
     memory:
       provider: memro
@@ -28,17 +28,23 @@ What it does, alongside Hermes' own MEMORY.md / USER.md:
 - Gives the model four tools: memro_recall, memro_remember, memro_agents and
   memro_send.
 
-Only primary sessions write: subagents, cron jobs and flushes read only.
+- Shows parallel subagents on the board under their parent, and has every
+  Hermes agent claim a file before editing it (hermes_board.py).
+- Shows the model the repo's rules (.memro/rules.md) when it works in a repo.
+
+Only primary sessions write memories: subagents, cron jobs and flushes read only.
 """
 import json
 import logging
 import os
+import re
 import threading
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from ..agent import Agent
 from ..client import MemroClient
+from .hermes_board import HermesBoard, git_folder, read_rules, session_cwd
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +70,7 @@ STATUS_TTL = 7200        # the server's maximum; shutdown clears it sooner
 MESSAGE_TTL = 7200
 RECALL_LIMIT = 6
 RECALL_WAIT = 2.0        # seconds prefetch waits for this turn's recall
+SAME_FACT = 0.6          # share of a message's words that a saved fact must cover to stand for it
 TURN_CHARS = 1500        # of each side of an exchange that is saved
 
 TOOLS: List[Dict[str, Any]] = [
@@ -118,6 +125,17 @@ TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+def _words(text: str) -> List[str]:
+    return re.findall(r"\w+", str(text or "").lower())
+
+
+def _said_in(message: str, facts: List[str]) -> bool:
+    """Whether the message says little more than facts already saved this turn."""
+    said = [w for w in _words(message) if len(w) > 2]
+    saved = {w for f in facts for w in _words(f)}
+    return bool(said) and bool(saved) and sum(w in saved for w in said) >= SAME_FACT * len(said)
+
+
 def _clip(text: str, n: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[: n - 1] + "…"
@@ -134,6 +152,8 @@ class MemroMemoryProvider(MemoryProvider):
         self.session = ""
         self._writes = True
         self._repo = "hermes"
+        self._cwd = ""
+        self._facts: List[str] = []  # saved as facts during the current turn
         self._task = ""
         self._lock = threading.Lock()
         self._ready = threading.Event()
@@ -151,13 +171,29 @@ class MemroMemoryProvider(MemoryProvider):
         return self._agent is not None or bool(get_secret(ENV_KEY))
 
     def unavailable_reason(self) -> str:
-        return f"Set {ENV_KEY} (memro_sk_...): run `npx memro-cli connect` or create a key at app.memro.co."
+        return "Run `hermes memory setup memro` to sign in to Memro."
+
+    def post_setup(self, hermes_home: str, config: Dict[str, Any]) -> None:
+        """`hermes memory setup memro`: sign in through the browser, then turn Memro on."""
+        from hermes_cli.config import load_config, save_config, save_env_value
+
+        from .hermes_setup import run_setup
+
+        def activate() -> None:
+            # A fresh read: sign-in waits on a person, and saving the config read
+            # before it would undo anything changed meanwhile.
+            fresh = load_config()
+            if not isinstance(fresh.get("memory"), dict):
+                fresh["memory"] = {}
+            fresh["memory"]["provider"] = self.name
+            save_config(fresh)
+
+        run_setup(get_secret, save_env_value, activate)
 
     def get_config_schema(self) -> List[Dict[str, Any]]:
         return [{
             "key": "api_key",
-            "description": "Memro API key (memro_sk_...). `npx memro-cli connect` saves one in "
-                           "~/.memro/credentials.json; or create one at app.memro.co.",
+            "description": "Memro API key (memro_sk_...). `hermes memory setup memro` signs in and saves one.",
             "secret": True,
             "required": True,
             "env_var": ENV_KEY,
@@ -165,6 +201,12 @@ class MemroMemoryProvider(MemoryProvider):
         }]
 
     def system_prompt_block(self) -> str:
+        rules = read_rules(self._cwd)
+        return self._about() + ("\n\nRules for AI agents in this repo (.memro/rules.md):\n" +
+                                "\n".join(f"- {r}" for r in rules) if rules else "")
+
+    @staticmethod
+    def _about() -> str:
         return (
             "Memro is your long-term memory, shared with the user's other coding agents and machines. "
             "Relevant memories and messages from other agents appear in <memro_memory> before a turn. "
@@ -177,7 +219,7 @@ class MemroMemoryProvider(MemoryProvider):
         self.session = f"hermes:{session_id or 'default'}"
         # Subagents, cron runs and flushes only read: the primary session speaks for the user.
         self._writes = kwargs.get("agent_context", "primary") == "primary"
-        cwd = kwargs.get("cwd") or ""
+        cwd = self._cwd = kwargs.get("cwd") or git_folder(session_cwd())
         self._repo = os.path.basename(os.path.normpath(cwd)) if cwd else "hermes"
         if self._agent is None:
             self._api_key = get_secret(ENV_KEY)
@@ -196,6 +238,7 @@ class MemroMemoryProvider(MemoryProvider):
             self._task = _clip(message.split("\n", 1)[0], 80)
         with self._lock:
             self._block = ""
+            self._facts = []
         self._ready.clear()
         self._background(self._fetch, message or "")
         self._background(self._status, "working")
@@ -215,7 +258,10 @@ class MemroMemoryProvider(MemoryProvider):
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   messages: Optional[List[Dict[str, Any]]] = None,
                   turn_author: Optional[Dict[str, Any]] = None) -> None:
-        if self._writes and (user_content or "").strip():
+        with self._lock:
+            facts = list(self._facts)
+        # "Remember that…" was already saved as the fact itself: don't store it twice.
+        if self._writes and (user_content or "").strip() and not _said_in(user_content, facts):
             text = f"User: {_clip(user_content, TURN_CHARS)}\nAssistant: {_clip(assistant_content, TURN_CHARS)}"
             self._background(self._save, text, "episodic", {"source": "hermes", "kind": "turn"})
         self._background(self._status, "idle")
@@ -223,10 +269,15 @@ class MemroMemoryProvider(MemoryProvider):
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[Dict[str, Any]] = None) -> None:
         """Hermes saved to MEMORY.md or USER.md: keep the same fact in Memro."""
-        if not self._writes or action not in ("add", "replace") or not (content or "").strip():
+        content = (content or "").strip()
+        if not self._writes or action not in ("add", "replace") or not content:
             return
+        with self._lock:
+            self._facts.append(content)
         kind = "profile" if target == "user" else "semantic"
-        self._background(self._save, content.strip(), kind, {"source": "hermes", "kind": f"{target}-{action}"})
+        source = {"source": "hermes", "kind": f"{target}-{action}", "file": "USER.md" if target == "user" else "MEMORY.md"}
+        previous = str((metadata or {}).get("previous_content") or "").strip() if action == "replace" else ""
+        self._background(self._mirror, content, kind, source, previous)
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         self._background(self._status, "idle")
@@ -283,6 +334,8 @@ class MemroMemoryProvider(MemoryProvider):
                 return {"error": "type must be semantic, profile, procedural or episodic"}
             m = agent.remember(content, type=kind,
                                session_id=self.session, metadata={"source": "hermes"})
+            with self._lock:
+                self._facts.append(content)
             return {"saved": m.id, "type": m.memory_type}
         if name == "memro_agents":
             return {"you": self.session, "agents": self._board(agent.active())}
@@ -377,6 +430,15 @@ class MemroMemoryProvider(MemoryProvider):
     def _save(self, content: str, kind: str, metadata: Dict[str, Any]) -> None:
         self._need().remember(content, type=kind, session_id=self.session, metadata=metadata)
 
+    def _mirror(self, content: str, kind: str, metadata: Dict[str, Any], previous: str) -> None:
+        """Save a fact; an edited one replaces the memory it was saved as."""
+        if previous:
+            for r in self._need().recall(previous, limit=5, type=kind):
+                if _words(r.content) == _words(previous):
+                    self._need().update_memory(r.memory_id, content, f"edited in Hermes' {metadata['file']}")
+                    return
+        self._save(content, kind, metadata)
+
     def _status(self, state: str) -> None:
         if not self._writes:
             return
@@ -390,3 +452,4 @@ class MemroMemoryProvider(MemoryProvider):
 def register(ctx: Any) -> None:
     """Hermes entry point (`hermes_agent.memory_providers`): a new provider per load."""
     ctx.register_memory_provider(MemroMemoryProvider())
+    HermesBoard(get_secret).register(ctx)

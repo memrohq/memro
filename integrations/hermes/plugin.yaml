@@ -1,0 +1,9 @@
+name: memro
+version: "0.1.0"
+description: Long-term memory shared with Claude Code, Codex and Cursor, plus messages between your agents.
+author: Memro
+homepage: https://memro.co
+python_dependencies:
+  - "memro>=0.2.4,<0.3"
+requires_env:
+  - MEMRO_API_KEY

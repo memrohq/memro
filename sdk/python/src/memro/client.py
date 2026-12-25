@@ -458,8 +458,20 @@ class MemroClient:
         session_id: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         mode: Optional[str] = None,
+        status: Optional[Dict[str, Any]] = None,
+        repo_id: Optional[str] = None,
+        repo_name: Optional[str] = None,
+        hook_probe: bool = False,
     ) -> dict:
         body: Dict[str, Any] = {"resource": resource, "intent": intent}
+        if status:  # the agent status protocol (ADR 0041), on agents/<session> claims
+            body["status"] = status
+        if repo_id:
+            body["repo_id"] = repo_id
+        if repo_name:
+            body["repo_name"] = repo_name
+        if hook_probe:  # a refusal may be advisory: the caller reports real waits itself
+            body["hook_probe"] = True
         if session_id:
             body["session_id"] = session_id
         if ttl_seconds:
@@ -496,6 +508,8 @@ class MemroClient:
         lease_id: Optional[str] = None,
         status: str = "completed",
         session_id: Optional[str] = None,
+        repo_id: Optional[str] = None,
+        repo_name: Optional[str] = None,
     ) -> dict:
         body: Dict[str, Any] = {"status": status}
         if session_id:
@@ -504,6 +518,10 @@ class MemroClient:
             body["resource"] = resource
         if lease_id:
             body["lease_id"] = lease_id
+        if repo_id:  # the same repo the claim named
+            body["repo_id"] = repo_id
+        if repo_name:
+            body["repo_name"] = repo_name
         return self._json("POST", "/coordination/release", json_body=body, agent_id=agent_id, private_key=private_key)
 
     def coordination_handoff(
