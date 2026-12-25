@@ -163,9 +163,15 @@ export async function executeRemoteCommand(command, { machineId, runs, run = exe
   }
   if (command.action === "stop") return rejected("stop adapter unavailable");
   if (command.action !== "prompt" || !validString(command.text)) return rejected("unsupported or incomplete action");
+  return deliverToWindow(target, command.text, { run, has }) || leaveInInbox(command, target, account);
+}
+
+/** Submit a prompt in the agent's own window, or null when that window can't
+ * be verified. An outcome that isn't null or rejected may have reached it. */
+export function deliverToWindow(target, text, { run = execFileSync, has = onPath } = {}) {
   const { workspace } = target;
   const adapter = workspace?.verified === true && validString(workspace.id) && Object.hasOwn(ADAPTERS, workspace.kind) && ADAPTERS[workspace.kind];
-  return (adapter && adapter(target, command.text, { run, has })) || leaveInInbox(command, target, account);
+  return adapter ? adapter(target, text, { run, has }) : null;
 }
 
 const REQUEST_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
