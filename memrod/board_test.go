@@ -4,8 +4,15 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 const boardFixture = `{
@@ -42,7 +49,7 @@ func TestParseBoardOrdersWaitingFirstAndCountsHolds(t *testing.T) {
 	if len(d.Messages) != 2 || d.Messages[0].Text != "go ahead" || !d.Messages[0].FromPerson {
 		t.Fatalf("messages = %+v, want newest first and only inbox ones", d.Messages)
 	}
-	out := renderAgents(d.Agents, 120)
+	out := renderAgents(d.Agents, 120, -1)
 	for _, want := range []string{"Windows", "Mac", "claude-code:win1", "waiting for you", "fix/jira · running tests", "2 files"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("agents view missing %q:\n%s", want, out)
@@ -72,7 +79,50 @@ func TestParseChat(t *testing.T) {
 }
 
 func TestEmptyBoardSaysHowToConnect(t *testing.T) {
-	if out := renderAgents(nil, 80); !strings.Contains(out, "npx memro-cli connect") {
+	if out := renderAgents(nil, 80, -1); !strings.Contains(out, "npx memro-cli connect") {
 		t.Fatalf("empty board = %q", out)
+	}
+}
+
+func TestBoardKeysAnswerTheWaitingAgentAsThePerson(t *testing.T) {
+	var got struct{ auth, resource, intent string }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got.auth, got.resource, got.intent = r.Header.Get("Authorization"), body["resource"].(string), body["intent"].(string)
+		w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	home := t.TempDir()
+	t.Setenv("MEMRO_HOME", home)
+	t.Setenv("MEMRO_HUMAN_SESSION_TOKEN", "")
+	os.MkdirAll(filepath.Join(home, ".memro"), 0o700)
+	os.WriteFile(filepath.Join(home, ".memro", "session.json"), []byte(`{"api":"`+srv.URL+`/","token":"person-1"}`), 0o600)
+
+	b := boardModel{m: &memro{api: srv.URL, key: "agent-key", client: srv.Client()},
+		data: boardData{Agents: []boardAgent{{Session: "claude-code:win", State: "waiting_for_you"}, {Session: "codex:mac", State: "working"}}}}
+	press := func(b boardModel, k string) (boardModel, tea.Cmd) {
+		m, cmd := b.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		return m.(boardModel), cmd
+	}
+	b2, cmd := press(b, "a")
+	if cmd == nil {
+		t.Fatalf("approve sent nothing: %q", b2.notice)
+	}
+	cmd()
+	if got.auth != "Bearer person-1" || got.resource != "inbox/claude-code:win" || got.intent != "yes" {
+		t.Fatalf("approve sent %+v", got)
+	}
+	b.sel = 1
+	if b2, cmd := press(b, "d"); cmd != nil || !strings.Contains(b2.notice, "isn't waiting") {
+		t.Fatalf("deny on a working agent: %q", b2.notice)
+	}
+	if b2, _ := press(b, "u"); b2.tab != 2 || b2.chat != "@codex:mac URGENT: " {
+		t.Fatalf("urgent: tab %d chat %q", b2.tab, b2.chat)
+	}
+	os.Remove(filepath.Join(home, ".memro", "session.json"))
+	b.sel = 0
+	if b2, cmd := press(b, "a"); cmd != nil || !strings.Contains(b2.notice, "memro-cli login") {
+		t.Fatalf("approve without a sign-in: %q", b2.notice)
 	}
 }
