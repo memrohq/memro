@@ -288,6 +288,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /admin/tenants/{id}/{action}", s.adminTenantAction)
 	protected("DELETE /admin/tenants/{id}", s.adminTenantAction)
 	protected("GET /admin/activity", s.adminActivity)
+	protected("POST /admin/memory-projects/backfill", s.adminBackfillMemoryProjects)
 	protected("POST /hooks", s.registerHook)
 	protected("GET /hooks/{event_type}", s.getHooks)
 	protected("DELETE /hooks", s.deleteHook)

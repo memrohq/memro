@@ -124,3 +124,10 @@ Steps 1–7 shipped together (migration 0053); step 8 is a follow-up.
 7. Scope save-time linking and `Evolve`.
 8. Backfill job (with a dry run to review first) and the dashboard's list of
    unassigned project-named memories.
+
+   The backfill shipped as `POST /admin/memory-projects/backfill` (platform
+   admins only). Without `?apply=true` it is a dry run: it reports how many
+   memories each rule would assign, how many name two or more projects and stay
+   global, how many `updates` links between projects it would drop, and up to 20
+   samples, and it writes nothing. Run it once dry, review the samples, then
+   apply. The dashboard list waits until the dashboard is worked on again.
