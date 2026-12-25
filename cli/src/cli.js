@@ -86,8 +86,8 @@ Usage
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
   npx memro-cli local tasks on|off
-                             Whether an agent that finishes its turn starts its
-                             next assigned task (off by default; it shows a notice)
+                             Whether an agent that is idle or finishes its turn
+                             starts its next assigned task (off by default; it shows a notice)
   npx memro-cli local remote on|off
                              Whether you can prompt this machine's agents, and answer
                              Claude Code's permission prompts, from your other
@@ -1520,7 +1520,7 @@ async function local(opts) {
     fs.mkdirSync(path.dirname(localFile()), { recursive: true });
     fs.writeFileSync(localFile(), JSON.stringify({ ...settings, start_tasks: tasks === "on" }, null, 2) + "\n", { mode: 0o600 });
     ui.line(tasks === "on"
-      ? "When an agent here finishes its turn, it starts its next task from your own account. Teammates' tasks only show a notice."
+      ? "An agent here that is idle or finishes its turn starts its next task from your own account. Teammates' tasks only show a notice."
       : "Agents here only show a notice when a task is assigned to them.");
     return;
   }

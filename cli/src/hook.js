@@ -39,6 +39,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
+import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText } from "./task-pickup.js";
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
@@ -1231,7 +1232,6 @@ function unread(intents, session) {
 }
 
 // Messages come from other agents: strip control characters (terminal escapes) before showing them.
-const terminalText = (text) => String(text).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
 const messageLines = (msgs) => msgs.map((m) => `- from ${fromPerson(m) ? "you (Memro app)" : terminalText(m.session_id)}: ${terminalText(m.intent)}`).join("\n");
 // Claude Code and Codex also show the person a notice when messages are handed to the agent.
 const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"].includes(tool)
@@ -1264,49 +1264,20 @@ const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
 
-// Tasks on the board for this window (#311): assigned to it by name, or to any
-// agent of its tool on this machine, in the repo it works in.
-const TASK_CHECK_MS = Number(process.env.MEMRO_TASK_CHECK_MS) || 60_000;
-const TASK_TOOLS = { "claude-code": "claude", codex: "codex" };
-async function assignedTasks(cfg, session, tool, repo) {
-  if (!TASK_TOOLS[tool]) return [];
-  const here = os.hostname().toLowerCase();
-  const name = (value) => String(value || "").split("/").pop().toLowerCase();
-  const data = await call(cfg, "/coordination/tasks?state=ready", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  return (data?.tasks || []).filter((task) => /^tsk_\w+$/.test(task.id) && task.state === "ready" && (task.assignee === session
-    ? !task.machine || task.machine.toLowerCase() === here
-    : task.assignee === "any:" + TASK_TOOLS[tool] && task.machine?.toLowerCase() === here && name(task.repo) === name(repo)));
-}
+// Tasks on the board for this window (#311).
+const assignedTasks = async (cfg, session, tool, repo) => !TASK_TOOLS[tool] ? [] : tasksFor(
+  (await call(cfg, "/coordination/tasks?state=ready", undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks, session, tool, repo);
 
 /** One line per task this window hasn't been told about, or "". */
 const taskNotice = (tasks, session) => tasks.filter((task) => firstSighting(session, "task-notice " + task.id)).slice(0, 3)
   .map((task) => `Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`).join("\n");
 
-/** The task this window starts now that its turn is over, or null. Only when
- * the machine's user turned that on, and only for tasks from their own account:
- * a teammate's task text must not start work here. */
+/** The task this window starts now that its turn is over, or null. */
 async function nextTask(cfg, session, tasks, lastMessage) {
-  try { if (JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).start_tasks !== true) return null; }
-  catch { return null; }
-  // The agent just asked the person something: wait for them.
-  if (!tasks.length || /[?\uff1f][\s*_`"')\]]*$/.test(String(lastMessage || "").trim())) return null;
+  writeState(session, { ...readState(session), asked: asksPerson(lastMessage) });
+  if (!tasks.length || !startsTasks()) return null;
   const me = await call(cfg, "/auth/whoami", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  if (!me?.user_id) return null;
-  for (const task of tasks.filter((item) => item.created_by?.user_id === me.user_id)) {
-    if (!firstSighting(session, "task-start " + task.id)) continue;
-    if (task.assignee === session) return task;
-    // Open to several agents: the lease lets one of them put its name on the
-    // task, and the server refuses that once a worker has claimed it.
-    try {
-      const lease = await call(cfg, "/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
-      if (lease?.granted !== true) continue;
-      const now = await call(cfg, "/coordination/tasks/" + task.id, undefined, session);
-      if (now?.state !== "ready" || now.assignee !== task.assignee) continue;
-      await call(cfg, "/coordination/tasks/" + task.id, { assignee: session }, session, TIMEOUT_MS, "PUT");
-      return task;
-    } catch { /* taken, or Memro is unreachable: the next agent or turn tries again */ }
-  }
-  return null;
+  return takeTask({ session, tasks, userId: me?.user_id, api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
 }
 
 /** A busy agent hears about a waiting task at a tool call, checked once a minute. */
@@ -1317,14 +1288,6 @@ async function waitingTasks(cfg, session, tool, cwd) {
   fs.writeFileSync(file, "");
   return taskNotice(await assignedTasks(cfg, session, tool, await repoOfAsync(cwd)), session);
 }
-
-const startTask = (task, session) => [
-  `Memro: your next assigned task (you are ${session}). The user turned on starting assigned tasks on this machine; this one comes from their own account.`,
-  `Task ${task.id}: ${terminalText(task.title)}`, `Repo: ${terminalText(task.repo)}`,
-  task.paths?.length && `Paths: ${task.paths.map(terminalText).join(", ")}`,
-  `Brief: ${terminalText(task.brief).slice(0, 6000)}`,
-  "Start it now, under the same rules and permissions as before. If it doesn't fit this checkout or needs a decision, say so and stop.",
-].filter(Boolean).join("\n");
 
 /** Release this session's file leases, and its status too when `all`. */
 async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
@@ -1452,18 +1415,6 @@ async function behindAsync(cwd, session) {
     "Tell the user before building on it; pull only if they agree (other agents may share this checkout).";
 }
 
-// Handoff notes this window has already been shown, as "<resource> <note>".
-const notesFile = (session) => path.join(memroHome(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
-function firstSighting(session, key) {
-  let seen = [];
-  try { seen = JSON.parse(fs.readFileSync(notesFile(session), "utf8")); } catch { /* none yet */ }
-  if (seen.includes(key)) return false;
-  try {
-    fs.mkdirSync(path.dirname(notesFile(session)), { recursive: true });
-    fs.writeFileSync(notesFile(session), JSON.stringify([...seen, key].slice(-200)));
-  } catch { /* shown again next time */ }
-  return true;
-}
 
 /** What to print for one hook event: a hook response, or null to stay silent. */
 export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
@@ -1528,6 +1479,11 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   const notice = event === "Notification" &&
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
   const compacting = event === "SessionStart" && input.source === "compact";
+  if (event === "UserPromptSubmit") {
+    const task = isTaskPrompt(first(input.prompt, input.user_prompt));
+    if (task) input = { ...input, is_wake: true };
+    writeState(session, { ...readState(session), auto_task: task, asked: false });
+  }
   if (STATES[event] && !notice && !compacting) {
     const statusCwd = path.resolve(input.cwd || process.cwd());
     const cachedStatus = readState(session);

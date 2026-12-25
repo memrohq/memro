@@ -25,6 +25,7 @@ import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
+import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -261,7 +262,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
 
   /** This machine's live runs, as the remote command runner checks them. */
   function controllableRuns(machine, owner) {
-    return live().filter(isRun).map((l) => ({ ...runCard(l, owner), machine_id: machine, state: l.status.state,
+    return live().filter(isRun).map((l) => ({ ...runCard(l, owner), machine_id: machine, state: l.status.state, repo: l.status.repo,
       workspace: l.status.workspace, request_id: l.status.request_id, action_digest: l.status.action_digest, session_name: l.intent.match(/\[herdr (\S+) \S+\]/)?.[1] }));
   }
 
@@ -493,6 +494,16 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     }
     runnerBusy = false;
   };
+  // Agents that were already idle when a task was assigned to them (#311).
+  let wakeBusy = false;
+  const wakeAgents = async () => {
+    if (!cloud || closing || wakeBusy || !startsTasks()) return;
+    const runs = c.controllableRuns(machine, {}).filter((run) => run.state === "idle" && run.workspace?.verified === true);
+    if (!runs.length) return;
+    wakeBusy = true;
+    await startRunner({ api: cloud.api, key: cloud.apiKey, local: { url: `http://127.0.0.1:${boundPort}`, token }, runs }, "./task-pickup.js");
+    wakeBusy = false;
+  };
   let forcePending = false;
   let closing = false;
   const streamTasks = new Map();
@@ -630,12 +641,15 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let updateTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
   timer.unref?.();
+  const wakeTimer = setInterval(wakeAgents, TASK_CHECK_MS);
+  wakeTimer.unref?.();
   function close(after) {
     if (closing) return;
     // Do not retire the only owner of queued events or leases on a failed save.
     if (!save() && after) return;
     closing = true;
     clearInterval(timer);
+    clearInterval(wakeTimer);
     clearInterval(updateTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
@@ -665,10 +679,10 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
 }
 
 /** Run one command poll in its own process. Resolves to whether it finished with nothing left to report. */
-export function startRemoteRunner(options) {
+export function startRemoteRunner(options, script = "./remote-runner.js") {
   return new Promise((resolve) => {
     try {
-      const child = spawn(process.execPath, [fileURLToPath(new URL("./remote-runner.js", import.meta.url))], { stdio: ["pipe", "ignore", "ignore"] });
+      const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url))], { stdio: ["pipe", "ignore", "ignore"] });
       child.once("error", () => resolve(false));
       child.once("close", (code) => resolve(code === 0));
       child.stdin.on("error", () => {}); // it exited early; close reports that

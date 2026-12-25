@@ -12,6 +12,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-task-pickup-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 delete process.env.MEMRO_HOOKS_DIR;
 const { forgetLocalCoordinator, handle } = await import("../src/hook.js");
+const { startTask, wakeIdle } = await import("../src/task-pickup.js");
 const cwd = path.join(HOME, "memro");
 const cfg = { api: "https://api.test", apiKey: "k" };
 const A = "claude-code:aaaaaaaa", B = "claude-code:bbbbbbbb";
@@ -99,6 +100,7 @@ test("tasks for another window, machine, tool or repo are left alone", async () 
 test("two idle agents racing for one open task: exactly one starts it", async () => {
   for (let i = 0; i < 5; i++) {
     tasks = [any({ id: "tsk_race" + i })];
+    for (const session of [A, B]) await event("UserPromptSubmit", session, { prompt: "carry on" });
     puts = [];
     const started = (await Promise.all([event("Stop", A), event("Stop", B)])).filter((out) => out?.decision === "block");
     assert.equal(started.length, 1);
@@ -132,4 +134,76 @@ test("Codex picks up its tasks too, and other tools are left alone", async () =>
   const before = listed;
   await event("Stop", "cursor:dddddddd", {}, "cursor");
   assert.equal(listed, before);
+});
+
+const pane = { workspace: { kind: "herdr", id: "w1:p2", verified: true }, repo: "memro", state: "idle" };
+/** One wake-up check, a while after the agent's last turn. */
+async function wake({ runs = [{ ...pane, session_id: A }], later = 61_000, status = "idle", exec = () => "" } = {}) {
+  const prompts = [];
+  const run = (bin, args) => {
+    if (args.includes("list")) return JSON.stringify({ result: { agents: runs.map((r) => ({ pane_id: r.workspace.id, agent: "claude", agent_status: status, agent_session: { value: r.session_id } })) } });
+    prompts.push(args);
+    return exec();
+  };
+  const woken = await wakeIdle({ api: cfg.api, key: "k", runs, now: () => Date.now() + later, has: (name) => name === "herdr", run });
+  return { woken, prompts };
+}
+
+test("an idle agent is woken for a task assigned later, once", async () => {
+  await event("Stop");
+  tasks = [any()];
+  assert.deepEqual((await wake({ later: 0 })).woken, [], "the turn only just ended");
+  const { woken, prompts } = await wake();
+  assert.deepEqual(woken, [{ session: A, task: "tsk_1" }]);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].at(-1).includes("Make it work"));
+  assert.equal(tasks[0].assignee, A);
+  tasks.push(task({ id: "tsk_2" }));
+  assert.deepEqual((await wake()).prompts, [], "one task after each prompt from the person");
+});
+
+test("an idle agent is left alone when it asked something, lacks the opt-in or the task is a teammate's", async () => {
+  tasks = [];
+  await event("Stop", A, { last_assistant_message: "Which one do you want?" });
+  tasks = [task()];
+  assert.deepEqual((await wake()).prompts, []);
+  await event("UserPromptSubmit", A, { prompt: "the first" });
+  assert.deepEqual((await wake()).prompts, [], "it is working");
+  tasks = [];
+  await event("Stop");
+  tasks = [task({ created_by: { user_id: "teammate" } })];
+  assert.deepEqual((await wake()).prompts, []);
+  tasks = [task()];
+  settings({ start_tasks: false });
+  assert.deepEqual((await wake()).prompts, []);
+});
+
+test("a window that can't take the prompt gives a shared task back", async () => {
+  await event("Stop");
+  tasks = [any()];
+  assert.deepEqual((await wake({ status: "working" })).woken, []);
+  assert.equal(tasks[0].assignee, "any:claude");
+  const before = puts.length;
+  await wake();
+  assert.equal(puts.length, before, "it isn't taken and returned every minute");
+  assert.equal((await event("Stop")).decision, "block", "the agent can still start it itself");
+});
+
+test("a prompt that may have arrived is not sent again", async () => {
+  await event("Stop");
+  tasks = [task()];
+  const exec = () => { throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }); };
+  assert.equal((await wake({ exec })).woken.length, 1);
+  assert.deepEqual((await wake()).prompts, []);
+});
+
+test("a task prompt isn't taken for the person's words", async () => {
+  fs.mkdirSync(path.join(cwd, ".git"));
+  const prompt = startTask(task({ brief: "Never use tabs in this repo. Always run the linter first." }), A);
+  await event("UserPromptSubmit", A, { prompt });
+  assert.ok(!fs.existsSync(path.join(cwd, ".memro", "rules.md")), "no standing rules from a task");
+  tasks = [task({ id: "tsk_next" })];
+  assert.notEqual((await event("Stop"))?.decision, "block", "a woken agent doesn't chain on");
+  await event("UserPromptSubmit", A, { prompt: "thanks, carry on" });
+  assert.equal((await event("Stop")).decision, "block");
 });

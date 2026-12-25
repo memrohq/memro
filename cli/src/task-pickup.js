@@ -1,0 +1,140 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// How an agent gets its next assigned task (#311): from its hook when a turn
+// ends, or from the local coordinator when it was already idle. Off unless
+// this machine's user ran `memro-cli local tasks on`.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { memroHome } from "./home.js";
+import { deliverToWindow } from "./remote-runner.js";
+import { readState, writeState } from "./status.js";
+
+export const TASK_CHECK_MS = Number(process.env.MEMRO_TASK_CHECK_MS) || 60_000;
+export const TASK_TOOLS = { "claude-code": "claude", codex: "codex" };
+
+// Handoff notes this window has already been shown, as "<resource> <note>".
+export const notesFile = (session) => path.join(memroHome(), ".memro", "hooks", `notes-${session.replace(/[^\w-]/g, "_")}.json`);
+export function firstSighting(session, key) {
+  let seen = [];
+  try { seen = JSON.parse(fs.readFileSync(notesFile(session), "utf8")); } catch { /* none yet */ }
+  if (seen.includes(key)) return false;
+  try {
+    fs.mkdirSync(path.dirname(notesFile(session)), { recursive: true });
+    fs.writeFileSync(notesFile(session), JSON.stringify([...seen, key].slice(-200)));
+  } catch { /* shown again next time */ }
+  return true;
+}
+const sighted = (session, key) => { try { return JSON.parse(fs.readFileSync(notesFile(session), "utf8")).includes(key); } catch { return false; } };
+
+// Text from other agents: strip control characters (terminal escapes) before showing it.
+export const terminalText = (text) => String(text).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+
+export function startsTasks() {
+  try { return JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).start_tasks === true; }
+  catch { return false; }
+}
+
+/** The ready tasks this window may take: assigned to it by name, or to any
+ * agent of its tool on this machine, in the repo it works in. */
+export function tasksFor(tasks, session, tool, repo) {
+  const here = os.hostname().toLowerCase();
+  const name = (value) => String(value || "").split("/").pop().toLowerCase();
+  return !TASK_TOOLS[tool] ? [] : (tasks || []).filter((task) => /^tsk_\w+$/.test(task.id) && task.state === "ready" && (task.assignee === session
+    ? !task.machine || task.machine.toLowerCase() === here
+    : task.assignee === "any:" + TASK_TOOLS[tool] && task.machine?.toLowerCase() === here && name(task.repo) === name(repo)));
+}
+
+/** Whether the agent's last message leaves the person with a question. */
+export const asksPerson = (message) => /[?\uff1f][\s*_`"')\]]*$/.test(String(message || "").trim());
+
+/** Start this window's next task, or return null. Only a task from the
+ * machine owner's own account: a teammate's text must not start work here.
+ * `api(route, json, method)` calls Memro; `deliver` returns false when the
+ * agent certainly didn't get the task. */
+export async function takeTask({ api, session, tasks, userId, deliver = () => true }) {
+  const state = readState(session);
+  // One task after each prompt from the person, so nothing runs on unattended.
+  if (!userId || state.auto_task || state.asked) return null;
+  for (const task of tasks.filter((item) => item.created_by?.user_id === userId)) {
+    if (sighted(session, "task-start " + task.id)) continue;
+    const route = "/coordination/tasks/" + task.id;
+    const open = task.assignee !== session;
+    try {
+      if (open) {
+        // Open to several agents: the lease lets one of them put its name on
+        // the task, and the server refuses that once a worker has claimed it.
+        const lease = await api("/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
+        if (lease?.granted !== true) continue;
+        const now = await api(route);
+        if (now?.state !== "ready" || now.assignee !== task.assignee) continue;
+        await api(route, { assignee: session }, "PUT");
+      }
+    } catch { continue; /* taken, or Memro is unreachable: the next agent or turn tries again */ }
+    if (await deliver(task) === false) {
+      if (open) await api(route, { assignee: task.assignee }, "PUT").catch(() => {});
+      return null;
+    }
+    firstSighting(session, "task-start " + task.id);
+    writeState(session, { ...readState(session), auto_task: true });
+    return task;
+  }
+  return null;
+}
+
+const OPENING = "Memro: your next assigned task (";
+/** A prompt this module sent: the agent's work, not something the person typed. */
+export const isTaskPrompt = (prompt) => String(prompt || "").startsWith(OPENING);
+
+export const startTask = (task, session) => [
+  `${OPENING}you are ${session}). The user turned on starting assigned tasks on this machine; this one comes from their own account.`,
+  `Task ${task.id}: ${terminalText(task.title)}`, `Repo: ${terminalText(task.repo)}`,
+  task.paths?.length && `Paths: ${task.paths.map(terminalText).join(", ")}`,
+  `Brief: ${terminalText(task.brief).slice(0, 6000)}`,
+  "Start it now, under the same rules and permissions as before. If it doesn't fit this checkout or needs a decision, say so and stop.",
+].filter(Boolean).join("\n");
+
+/** Give idle agents their waiting task in a window that can be verified. The
+ * rest see the notice at their next prompt. */
+export async function wakeIdle({ api: base, key, local, runs, now = Date.now, fetchImpl = fetch, ...programs }) {
+  const waiting = runs.filter((run) => {
+    const state = readState(run.session_id);
+    // A minute of quiet keeps this apart from the check at the turn's end.
+    return state.state === "idle" && state.asked === false && !state.auto_task && now() - state.at >= 60_000;
+  });
+  if (!waiting.length || !startsTasks()) return [];
+  const apiFor = (session) => async (route, json, method = json ? "POST" : "GET") => {
+    // Hooks take the same lease from the local coordinator.
+    const target = local && route === "/coordination/claim" ? local : { url: base, token: key };
+    const response = await fetchImpl(target.url.replace(/\/+$/, "") + route, { method, signal: AbortSignal.timeout(15_000),
+      headers: { Authorization: `Bearer ${target.token}`, "X-Session-Id": session, ...(json ? { "Content-Type": "application/json" } : {}) },
+      ...(json ? { body: JSON.stringify(json) } : {}) });
+    if (!response.ok) throw new Error(`${route}: ${response.status}`);
+    return response.json();
+  };
+  const api = apiFor(waiting[0].session_id);
+  const { tasks } = await api("/coordination/tasks?state=ready");
+  const matches = waiting.map((run) => [run, tasksFor(tasks, run.session_id, run.session_id.split(":")[0], run.repo)
+    .filter((task) => !sighted(run.session_id, "task-wake " + task.id))]).filter(([, mine]) => mine.length);
+  if (!matches.length) return [];
+  const { user_id: userId } = await api("/auth/whoami");
+  const woken = [];
+  for (const [run, mine] of matches) {
+    const session = run.session_id;
+    const task = await takeTask({ api: apiFor(session), session, tasks: mine, userId, deliver(next) {
+      firstSighting(session, "task-wake " + next.id); // one try each
+      const sent = deliverToWindow(run, startTask(next, session), programs);
+      return Boolean(sent) && sent.status !== "rejected"; // unconfirmed counts as sent, or it could start twice
+    } });
+    if (task) woken.push({ session, task: task.id });
+  }
+  return woken;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  let text = "";
+  for await (const chunk of process.stdin) text += chunk;
+  try { await wakeIdle(JSON.parse(text)); } catch { process.exitCode = 1; }
+}
