@@ -934,9 +934,13 @@ const GENERIC = /^(?:any|anything|the|a|an|this|that|these|those|it|them|tools?|
 // as a rule"), and a question asks rather than decides: quoting a bug report
 // about rule capture once saved three of its sentences as rules.
 const QUOTED_WORDS = /"[^"\n]*"|“[^”\n]*”/g;
+// "Run exactly this once, and never retry" is about the task at hand. Four such test
+// prompts became rules that told every later agent to run a command. "Exactly once"
+// alone isn't enough: "always call init exactly once" is a rule.
+const ONE_OFF = /\bthis (?:once|one time|time only)\b|\b(?:for|in|during) this (?:task|turn|session|run|prompt|conversation|chat)\b/i;
 const isRule = (sentence) => {
   const x = sentence.replace(QUOTED_WORDS, "");
-  if (/\?\s*$/.test(x)) return false;
+  if (/\?\s*$/.test(x) || ONE_OFF.test(x)) return false;
   const banned = x.match(DONT_USE);
   return STANDING.test(x) || (!!banned && !GENERIC.test(banned[1].replace(/^[`']/, "")));
 };
