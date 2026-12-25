@@ -54,6 +54,7 @@ for (const [tool, input] of Object.entries(prompts)) {
       assert.match(result.hookSpecificOutput.additionalContext, /Never deploy on Fridays/);
     }
     const events = fs.readFileSync(path.join(cwd, ".memro", "hooks", "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-    assert.deepEqual(events.filter((e) => e.tool === tool).map((e) => e.outcome), ["prompt-failed"]);
+    // A developer may have herdr installed but not running, which logs its own line.
+    assert.deepEqual(events.filter((e) => e.tool === tool && e.outcome !== "herdr-unavailable").map((e) => e.outcome), ["prompt-failed"]);
   });
 }

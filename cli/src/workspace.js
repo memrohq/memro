@@ -7,6 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "./child.js";
 import { readState, writeState } from "./status.js";
+import { memroHome } from "./home.js";
 
 const sessionPart = (value = "") => String(value).split(":").at(-1).toLowerCase();
 const herdrCache = new Map();
@@ -38,6 +39,15 @@ export function orcaCli(has) {
   if (process.platform === "darwin" && fs.existsSync(bundled)) return bundled;
   return has ? "" : name;
 }
+
+// `npx t3` installs T3 without putting it on PATH. Use its newest version.
+export const t3Installed = () => {
+  const dir = path.join(memroHome(), ".t3", "runtime", "versions");
+  let versions = [];
+  try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
+  const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
+  return exe || "";
+};
 
 // Terminal handles are scoped to the issuing server. terminal show/send
 // both accept --environment, including the id from --host runtime:<id>.
