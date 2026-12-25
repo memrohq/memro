@@ -51,6 +51,9 @@ test("connect over SSH approves a device code and sends it only through ssh stdi
   assert.match(remote[0][2].input, /device-secret/);
   assert.doesNotMatch(remote[0][1].join(" "), /device-secret|ABCD-EFGH|person-session-secret/);
   assert.match(remote[0][2].input, /credentials\.json/);
+  // The saved api_url is exactly the --api the remote connect gets, so it reuses the key.
+  assert.match(remote[0][2].input, /"api":"https:\/\/api\.test"/);
+  assert.match(remote[0][2].input, /api_url:p\.api,/);
   assert.doesNotMatch(remote[0][2].input, /child_process|npx/);
   assert.deepEqual(remote[1][1], ["builder@buildbox", "npx --yes memro-cli connect --yes --api https://api.test --client claude-code"]);
   assert.doesNotMatch(remote[1][1].join(" "), /device-secret|ABCD-EFGH|person-session-secret/);

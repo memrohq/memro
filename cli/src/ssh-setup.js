@@ -57,7 +57,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   }
   if(!result)throw new Error("Device sign-in timed out. Run memro connect --ssh again.");
   const dir=path.join(os.homedir(),".memro");fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  const file=path.join(dir,"credentials.json");fs.writeFileSync(file,JSON.stringify({api_url:result.api_url||p.api,mcp_url:result.mcp_url,agent_id:result.agent_id,api_key:result.api_key},null,2)+"\\n",{mode:0o600});
+  const file=path.join(dir,"credentials.json");fs.writeFileSync(file,JSON.stringify({api_url:p.api,mcp_url:result.mcp_url,agent_id:result.agent_id,api_key:result.api_key},null,2)+"\\n",{mode:0o600});
   if(process.platform!=="win32"){fs.chmodSync(dir,0o700);fs.chmodSync(file,0o600);}
   console.log("Memro device credentials saved with owner-only permissions.");
 })().catch(error=>{console.error("Memro remote setup failed: "+error.message);process.exitCode=1;});
@@ -80,7 +80,9 @@ export async function connectSSH(opts, { api, token, requestFn, spawnSyncFn = sp
   const approved = await requestFn(api, "/auth/device/approve", { method: "POST", key: token, json: { user_code: started.data.user_code } });
   if (!approved.ok) throw new Error(`Couldn't approve remote sign-in: ${approved.data?.message || approved.status}`);
 
-  const input = remoteSetupScript({ api, deviceCode: started.data.device_code, client });
+  // The remote connect reuses these credentials only when api_url matches its
+  // --api exactly, so both use the same cleaned URL (not the server's BaseURL).
+  const input = remoteSetupScript({ api: safeAPI, deviceCode: started.data.device_code, client });
   const result = spawnSyncFn("ssh", [target, "node --version && node -"], {
     input, encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 10 * 60 * 1000,
     stdio: ["pipe", "inherit", "inherit"],
