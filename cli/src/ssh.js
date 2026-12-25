@@ -157,7 +157,7 @@ export async function sshCommand(opts, { api, token }) {
     if (!host) throw new Error("SSH proxy needs a memro-<workspace-id> host");
     return runProxy(api, token, host);
   }
-  const data = await apiRequest(api, key, "/workspaces");
+  const data = await apiRequest(api, token, "/workspaces");
   const workspaces = Array.isArray(data) ? data : (Array.isArray(data.workspaces) ? data.workspaces : []);
   if (opts.sshConfig) {
     const directory = path.join(os.homedir(), ".memro", "ssh");
