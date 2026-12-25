@@ -104,8 +104,30 @@ func TestRemoteCommandQueueLifecycleAndMachineSignature(t *testing.T) {
 	code, body = e.do(nil, "", "POST", "/coordination/commands", j(changed), commandBearer(session))
 	e.must(409, code, body, "reject command ID payload reuse")
 
+	// The machine's sync tells its coordinator when to start the runner.
+	queued := func(m string) bool {
+		t.Helper()
+		code, body := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{
+			"machine_id": m,
+			"leases":     []map[string]any{{"resource": "agents/" + runSession, "session": runSession, "repo_id": "project-one", "status": status}},
+		}), commandBearer(key))
+		e.must(200, code, body, "sync")
+		var answer struct {
+			CommandsQueued bool `json:"commands_queued"`
+		}
+		if err := json.Unmarshal(body, &answer); err != nil {
+			t.Fatal(err)
+		}
+		return answer.CommandsQueued
+	}
+	if !queued(machine) || queued("another-machine") {
+		t.Fatal("only the target machine should hear about the queued command")
+	}
 	code, body = e.do(nil, "", "GET", "/coordination/commands?machine_id="+machine, nil, commandBearer(key))
 	e.must(200, code, body, "poll command")
+	if queued(machine) {
+		t.Fatal("a pulled command is still reported as queued")
+	}
 	var poll struct {
 		Commands []map[string]any `json:"commands"`
 	}

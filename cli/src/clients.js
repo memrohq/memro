@@ -10,6 +10,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { onPath } from "./workspace.js";
+
+export { onPath };
 import { expectedHookVersion, hookSource, hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 
 export const SERVER_NAME = "memro";
@@ -137,12 +140,6 @@ function jsonClient({
 
 const exists = (...p) => fs.existsSync(path.join(...p));
 
-/** An executable called `cmd` on PATH (checked on disk, nothing is run). */
-export function onPath(cmd) {
-  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
-  return (process.env.PATH || "").split(path.delimiter).filter(Boolean)
-    .some((dir) => exts.some((ext) => fs.existsSync(path.join(dir, cmd + ext))));
-}
 
 /** A desktop app is installed: its app bundle or program folder exists, or
  * its command is on PATH. A leftover settings folder does not count. */
@@ -437,6 +434,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 export const HOOK_MODULES = Object.freeze([
   "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "contracts.js",
+  "remote-runner.js",
 ]);
 
 // Name the owner inside the directory so two stale-lock cleaners cannot

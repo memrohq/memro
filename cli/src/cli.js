@@ -78,6 +78,9 @@ Usage
                              milliseconds and only a summary syncs to Memro
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
+  npx memro-cli local remote on|off
+                             Whether you can prompt this machine's agents from your
+                             other devices (off by default; teammates never can)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -1498,7 +1501,20 @@ async function local(opts) {
       : "Only file names and folders leave this machine now; what each agent is doing stays here.");
     return;
   }
-  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
+  if (action === "remote") {
+    const remote = opts.args[1];
+    if (remote !== "on" && remote !== "off") throw new Error("Usage: npx memro-cli local remote on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, remote_control: remote === "on" }, null, 2) + "\n", { mode: 0o600 });
+    // As above: the coordinator reads this when it starts.
+    if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+    ui.line(remote === "on"
+      ? "You can now prompt this machine's agents from your other devices. Teammates can't."
+      : "This machine no longer accepts prompts from your other devices.");
+    if (remote === "on" && !settings.enabled) ui.line(ui.c.dim("It needs local coordination: npx memro-cli local on"));
+    return;
+  }
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off|remote on|off");
   let running = false;
   let syncMode = "batch";
   if (settings.port) {
@@ -1515,6 +1531,7 @@ async function local(opts) {
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
+  ui.line(ui.c.dim(`Prompts from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
