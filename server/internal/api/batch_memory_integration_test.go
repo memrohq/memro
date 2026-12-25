@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -259,5 +260,39 @@ func TestBatchMemoryCopyAtomicity(t *testing.T) {
 		got.Source != m.Source || got.AuthorType != m.AuthorType || len(got.Topics) != 1 ||
 		got.Topics[0] != "test" || string(got.Metadata) != string(m.Metadata) {
 		t.Fatalf("batch fields did not round-trip: %+v", got)
+	}
+}
+
+// #125: batch saves get the same save-time links as single saves (ADR 0023).
+func TestBatchSaveCreatesUpdateEdges(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	e.register(a)
+	code, b := e.do(&a, "v2", "POST", "/memory", j(map[string]any{
+		"content": "I lived in that apartment for 6 months", "memory_type": "episodic", "event_date": "2023-01-10T10:00:00Z",
+	}), nil)
+	e.must(200, code, b, "remember older statement")
+	var old struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(b, &old)
+	code, b = e.do(&a, "v2", "POST", "/memories/batch", j([]map[string]any{{
+		"content": "I lived in that apartment for 2 years", "memory_type": "episodic", "event_date": "2023-08-20T14:00:00Z",
+	}}), nil)
+	e.must(200, code, b, "batch with the newer statement")
+	var resp struct {
+		IDs []string `json:"ids"`
+	}
+	_ = json.Unmarshal(b, &resp)
+	if len(resp.IDs) != 1 {
+		t.Fatalf("batch ids = %v", resp.IDs)
+	}
+	var edges int
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM memory_relations
+		WHERE source_memory_id = $1 AND target_memory_id = $2 AND relation_type = 'updates'`, resp.IDs[0], old.ID).Scan(&edges); err != nil {
+		t.Fatal(err)
+	}
+	if edges != 1 {
+		t.Fatalf("batch save made %d update edges to the older memory, want 1", edges)
 	}
 }
