@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -6,6 +9,7 @@ import path from "node:path";
 
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-claim-test-"));
 const { main } = await import("../src/cli.js");
+const { repoIdentity, repoOf } = await import("../src/hook.js");
 
 /** Run the CLI against a fake API that answers `reply` to the claim route. */
 async function cli(args, reply = {}, status = 200) {
@@ -31,7 +35,8 @@ test("claim sends the mode, the holder and the time, and names who else holds it
   const r = await cli(["claim", "deploy/staging", "--shared", "--minutes", "30", "--reason", "smoke tests"],
     { granted: true, holders: [{ session: "codex:1", mode: "shared" }] });
   assert.deepEqual(r.calls[0], { route: "/coordination/claim", body: {
-    resource: "deploy/staging", mode: "shared", session_id: "deploy-bot", intent: "smoke tests", ttl_seconds: 1800 } });
+    resource: "deploy/staging", mode: "shared", session_id: "deploy-bot", intent: "smoke tests", ttl_seconds: 1800,
+    repo_id: repoIdentity(process.cwd()), repo_name: repoOf(process.cwd()) } });
   assert.match(r.out, /Claimed deploy\/staging \(shared\) for 30 minutes\. Also holding it: codex:1 \(shared\)/);
 });
 
@@ -44,7 +49,8 @@ test("a refused claim exits 2 and says who holds it", async () => {
 
 test("unclaim releases as the same holder", async () => {
   const r = await cli(["unclaim", "deploy/staging"], { released: true });
-  assert.deepEqual(r.calls[0], { route: "/coordination/release", body: { resource: "deploy/staging", session_id: "deploy-bot" } });
+  assert.deepEqual(r.calls[0], { route: "/coordination/release", body: { resource: "deploy/staging", session_id: "deploy-bot",
+    repo_id: repoIdentity(process.cwd()), repo_name: repoOf(process.cwd()) } });
   assert.match(r.out, /Released deploy\/staging/);
   assert.match((await cli(["unclaim", "x"], { message: "not found" }, 404)).out, /You don't hold x/);
 });

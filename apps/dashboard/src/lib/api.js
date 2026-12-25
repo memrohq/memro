@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * The dashboard talks to the Memro API with the session token from email
  * sign-in. It never holds an agent's private key: tools use API keys, and
@@ -6,9 +9,9 @@
 export const authHeaders = ({ sessionToken }) => (sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {});
 
 /** fetch wrapper that throws an Error carrying the server's message. */
-export async function api(baseUrl, path, { method = "GET", auth, json, form } = {}) {
+export async function api(baseUrl, path, { method = "GET", auth, json, form, headers: extraHeaders } = {}) {
   const body = json !== undefined ? JSON.stringify(json) : form;
-  const headers = { ...(auth ? authHeaders(auth) : {}) };
+  const headers = { ...(auth ? authHeaders(auth) : {}), ...(extraHeaders || {}) };
   if (json !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${baseUrl}${path}`, { method, headers, body });
   if (!res.ok) {

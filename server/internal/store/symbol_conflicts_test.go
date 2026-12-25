@@ -1,8 +1,11 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
 	"encoding/json"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -126,7 +129,7 @@ func TestSymbolConflictsStrongestOnceAndStableOrder(t *testing.T) {
 	d := symbolLease("existing", "d", "", `{"name":"login","file":"auth/login.ts","used_in":"api/session.ts","new_use":false}`)
 	got := SymbolConflicts(symbolScope, []Lease{a, b, c, d}, nil, nil)
 	if len(got) != 3 || got[0].Severity != "high" || got[0].DefinedIn != "auth/login.ts" || got[1].Severity != "medium" || got[2].Severity != "low" ||
-		!slices.Equal(got, SymbolConflicts(symbolScope, []Lease{c, d, b, a}, nil, nil)) {
+		!reflect.DeepEqual(got, SymbolConflicts(symbolScope, []Lease{c, d, b, a}, nil, nil)) {
 		t.Fatalf("unexpected ordering or duplicates: %+v", got)
 	}
 }

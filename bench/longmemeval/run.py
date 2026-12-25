@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """LongMemEval_S on Memro: ingest each question's chat history into a fresh
 agent, retrieve with Memro's hybrid search, and answer with an LLM.
 

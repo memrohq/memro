@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // PR activity is data, never an instruction. Only canonical GitHub links,
 // a fixed action and a revision fingerprint cross the inbox boundary.
 import { createHash } from "node:crypto";

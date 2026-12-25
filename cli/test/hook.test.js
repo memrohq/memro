@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
@@ -19,7 +22,8 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -38,9 +42,10 @@ let calls;
 const serve = (reply) => {
   calls = [];
   globalThis.fetch = async (url, init) => {
-    const route = url.slice(cfg.api.length);
+    const parsed = new URL(url);
+    const route = parsed.pathname + (parsed.pathname.startsWith("/coordination/") ? "" : parsed.search);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ route, body, headers: init.headers || {} });
+    calls.push({ route, query: parsed.searchParams, body, headers: init.headers || {} });
     return { ok: true, json: async () => reply(route, body) };
   };
 };
@@ -60,6 +65,7 @@ test("resourceFor names a file by its repo's origin, so worktrees and clones agr
   execFileSync("git", ["init", "-q"], { cwd: repo });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:memrohq/memro.git"], { cwd: repo });
   assert.equal(resourceFor("src/cli.js", repo), "memro/src/cli.js");
+  assert.equal(repoName(repo), "memro");
   // Write may target a folder that doesn't exist yet.
   assert.equal(resourceFor(path.join(repo, "new", "deep", "a.go")), "memro/new/deep/a.go");
   const outside = path.join(TEST_DIR, "loose.txt");
@@ -146,6 +152,7 @@ test("an edit claims the file for this window and passes when granted", async ()
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
   assert.equal(fileClaims()[0].route, "/coordination/claim");
   assert.equal(fileClaims()[0].body.resource, A);
+  assert.equal(fileClaims()[0].body.repo_name, repoName(TEST_DIR));
   assert.equal(fileClaims()[0].body.session_id, "claude-code:abcdef12");
   assert.equal(sessionOf({ session_id: "abcdef123456" }), "claude-code:abcdef12");
 });
@@ -1294,6 +1301,30 @@ test("the status names the task from the prompt, and keeps it after the turn", a
   assert.equal(calls.find((c) => c.route === "/coordination/claim").body.status.task, "Add discount support to total()");
 });
 
+test("the status propagates MEMRO_PARENT_SESSION", async () => {
+  const previous = process.env.MEMRO_PARENT_SESSION;
+  process.env.MEMRO_PARENT_SESSION = "codex:parent-session";
+  try {
+    serve(inbox([]));
+    await handle(ev("UserPromptSubmit", { prompt: "Run helper task" }), cfg);
+    const claim = calls.find((c) => c.route === "/coordination/claim").body;
+    assert.equal(claim.parent_session, "codex:parent-session");
+    assert.equal(claim.status.parent_session, "codex:parent-session");
+  } finally {
+    if (previous === undefined) delete process.env.MEMRO_PARENT_SESSION;
+    else process.env.MEMRO_PARENT_SESSION = previous;
+  }
+});
+
+test("Herdr primary stays parentless and a second session links to its real session id", () => {
+  const pane = { kind: "herdr", id: "w1:p13", verified: true };
+  const env = { HERDR_ENV: "1", HERDR_SESSION: "main", HERDR_PANE_ID: "w1:p13" };
+  writeState("codex:primary-session", { session: "codex:primary-session", state: "working", at: Date.now(), workspace: pane });
+  assert.equal(herdrParentSession("codex:primary-session", pane, env), "");
+  assert.equal(herdrParentSession("codex:helper-session", { ...pane, verified: false }, env), "codex:primary-session");
+  assert.equal(herdrParentSession("codex:self", null, { MEMRO_PARENT_SESSION: "codex:self" }), "");
+});
+
 test("a later user prompt replaces the status task and redacts credentials", async () => {
   serve(inbox([]));
   await handle(ev("UserPromptSubmit", { prompt: "First task" }), cfg);
@@ -2193,4 +2224,39 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
   calls.length = 0;
   await handle({ hook_event_name: "SessionEnd", session_id: "plan0000", cwd: "/w", reason: "exit" }, cfg);
   assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
+});
+
+test("shellFiles never claims files from message text or task commands (#271)", () => {
+  // Strings seen on the Windows board, which became junk file holds.
+  for (const command of [
+    `npx memro-cli send claude-code:abc "Please confirm on a live OpenCode before merging. Don't read it > now & | ok"`,
+    `npx -y memro-cli@0.1.18 send codex:1 'it can't read it > memro/t'`,
+    "npx memro-cli task show tsk_172962fc892b41a4b5921199b95b383b",
+    `herdr agent prompt w1:p13 "write the result > out.txt and rm old.txt"`,
+    `gh pr comment 12 --body "see a > b and rm c"`,
+  ]) assert.deepEqual(shellFiles(command), [], command);
+  // Writes before the message command still count.
+  assert.deepEqual(shellFiles(`echo done > notes.md && npx memro-cli send x "moved > here"`), ["notes.md"]);
+  // A fragment with a quote, & or | is never a file name.
+  assert.deepEqual(shellFiles(`echo x > "memro/'"`), []);
+});
+
+test("an urgent message stops the next tool call once; normal messages wait for the prompt (#366)", async () => {
+  const session = "claude-code:0c4a11e5";
+  const input = { hook_event_name: "PreToolUse", session_id: "0c4a11e5-0000-4000-8000-000000000001", cwd: TEST_DIR, tool_name: "Read", tool_input: { file_path: "a.js" } };
+  serve((route) => route === "/coordination/active"
+    ? { claims: [], intents: [
+      { id: "urg1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "URGENT: stop, don't touch config.ts" },
+      { id: "norm1", resource: `inbox/${session}`, session_id: "codex:boss", intent: "fyi, tests are green" },
+    ] }
+    : { granted: true });
+  const blocked = await run(input, cfg, "claude-code");
+  const out = blocked?.hookSpecificOutput;
+  assert.equal(out?.permissionDecision, "deny");
+  assert.match(out.permissionDecisionReason, /URGENT message via Memro/);
+  assert.match(out.permissionDecisionReason, /from codex:boss: URGENT: stop, don't touch config\.ts/);
+  assert.doesNotMatch(out.permissionDecisionReason, /fyi, tests are green/, "a normal message isn't shown at a tool call");
+  // The next tool call goes ahead: the urgent message was read, and checks are throttled.
+  const next = await run(input, cfg, "claude-code");
+  assert.notEqual(next?.hookSpecificOutput?.permissionDecision, "deny");
 });

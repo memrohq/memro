@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """
 Supermemory-style enhancements for Memro MCP Server
 Implements: temporal reasoning, knowledge chains, atomic memory generation
@@ -84,8 +87,8 @@ def get_supermemory_tools():
         Tool(
             name="get_memory_chain",
             description=(
-                "Get the knowledge chain for a memory, showing how it evolved. "
-                "Returns updates (state changes), extends (refinements), and derives (inferences)."
+                "Get a memory and its recorded links, including updates, possible updates, "
+                "associations, or consolidation links. The related list can be empty."
             ),
             inputSchema={
                 "type": "object",
@@ -101,9 +104,9 @@ def get_supermemory_tools():
         Tool(
             name="find_contradictions",
             description=(
-                "Summarize contradictions the memory engine has found: how many beliefs were "
-                "updated by newer memories and how many are still unresolved. Use mee_resolve "
-                "to settle a specific pair."
+                "Count recorded updates and unresolved possible updates. Returns the memory IDs "
+                "for up to 20 possible updates. Use mee_resolve to compare a pair. A possible "
+                "update keeps both memories visible. This tool does not scan for new contradictions."
             ),
             inputSchema={"type": "object", "properties": {}},
         ),
@@ -143,7 +146,10 @@ def get_supermemory_tools():
         ),
         Tool(
             name="mee_reason",
-            description="Trigger the Memory Evolution Engine to reason about a specific query using its internal knowledge graph.",
+            description=(
+                "Retrieve the best memory for a question. For why/how questions, follow recorded "
+                "outgoing links when available. A graph path supplies context but does not prove causation."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -154,7 +160,7 @@ def get_supermemory_tools():
         ),
         Tool(
             name="mee_resolve",
-            description="Resolve a detected conflict between two memories using evidence-based scoring.",
+            description="Compare two memories by recency, access and confidence. Returns a recommendation without changing either memory.",
             inputSchema={
                 "type": "object",
                 "properties": {

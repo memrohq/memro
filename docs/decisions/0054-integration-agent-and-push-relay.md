@@ -1,5 +1,5 @@
 # 0054. Integration agent, merge queue and push relay
-Date: 2026-12-24 · Status: Proposed · Builds on 0046, 0047, 0048, 0050, 0051, 0053
+Date: 2026-12-24 · Status: Accepted · Builds on 0046, 0047, 0048, 0050, 0051, 0053
 
 ## Context
 
@@ -52,7 +52,7 @@ GitHub credential exposes it to repository code. Arrival order ignores dependenc
 Independent stacks can proceed while a person resolves a conflict. Repeated
 rebases cost CI time and can invalidate reviews.
 
-## Open questions
+## Decisions on the open questions (accepted 2026-12-24)
 
-- Which branch prefixes may the runner publish without asking each time?
-- Should the first release resolve additive list conflicts or only suggest the patch?
+- **Branch prefixes published without asking:** `codex/*`, `fix/*` and `feat/*`. Any other branch, and any force push or history rewrite, needs a person's explicit approval each time.
+- **Conflict resolution in the first release:** resolve only additive list conflicts automatically, where both sides add distinct entries to the same list (for example `HOOK_MODULES` in `cli/src/clients.js`) and the result keeps every entry from both. Rerun the affected tests after resolving. Any other conflict is shown to a reviewer as a suggested patch and is never committed automatically.

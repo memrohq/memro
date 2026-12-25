@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Per-session, local-only status state shared by the hook and the parallel
 // conflict detector. Only the small, sanitized v1 status object is published.
 import fs from "node:fs";

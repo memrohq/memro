@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package domain holds the core types shared across the backend. JSON field
 // names match the wire format the SDKs and MCP server already use.
 package domain

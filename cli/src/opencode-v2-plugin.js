@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Discovered as an OpenCode V2 plugin directory. V1 loads ../memro.js.
 import { MemroPlugin } from "../memro.js";
 

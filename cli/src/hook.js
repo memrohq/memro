@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Claude Code and Codex hook that claims every file before the agent edits it,
 // so coordination no longer depends on the model remembering to call
 // claim_task (memro ADR 0019). `memro connect` copies this file to
@@ -210,11 +213,16 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
   const late = new Promise((done) => { timer = setTimeout(() => done(LATE), Math.max(1, Math.floor(budgetMs * 0.8))); });
   // Start after arming the deadline. Several legacy sync probes can block the
   // event loop briefly; their configured child-process timeouts remain the cap.
+  const started = Date.now();
   const full = Promise.resolve().then(() => handle(input, cfg, tool));
   let outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-over-budget" : `${input.hook_event_name || "hook"}-over-budget`;
   try {
     const out = await Promise.race([full, late]);
-    if (out !== LATE) return out;
+    if (out !== LATE) {
+      // How long each event took, for `memro doctor` (#283).
+      log({ tool, event: input.hook_event_name || "hook", outcome: "hook-done", ms: Date.now() - started }, true);
+      return out;
+    }
   } catch {
     outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-failed" : `${input.hook_event_name || "hook"}-failed`;
   } finally {
@@ -234,7 +242,7 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
 const LATE = Symbol("late");
 
 /** Run one hook event for `tool`: its native input in, its native reply out (or null). */
-export async function run(raw, cfg, tool, budgetMs) {
+export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const received = Date.now();
   const adapter = ADAPTERS[tool];
   const mapped = adapter ? adapter.in(raw) : raw;
@@ -246,7 +254,7 @@ export async function run(raw, cfg, tool, budgetMs) {
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
   if (!input || !cfg) return reply;
   const session = sessionOf(input, tool);
-  return gitGuard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
+  return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
     active: () => call(cfg, "/coordination/active", undefined, session, 300),
     publish: (body) => call(cfg, "/coordination/intent", body, session, 300) });
 }
@@ -389,6 +397,8 @@ export function loadConfig(env = process.env) {
 // What the local coordinator (memro-local.mjs, ADR 0038) answers; everything
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
+const sessionRepoIDs = new Map();
+const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
@@ -438,14 +448,24 @@ async function localCoordinator() {
 
 async function call(cfg, route, json, session = json?.session_id, timeoutMs = TIMEOUT_MS) {
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
-  const send = () => fetch((local ? local.url : cfg.api) + route, {
+  const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
+  let scopedRoute = route;
+  let scopedJSON = json;
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    scopedRoute += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
+    if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
+  }
+  const send = () => fetch((local ? local.url : cfg.api) + scopedRoute, {
     method: json ? "POST" : "GET",
     headers: {
       Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
       ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}),
       ...(session ? { "X-Session-Id": session } : {}),
     },
-    body: json ? JSON.stringify(json) : undefined,
+    body: scopedJSON ? JSON.stringify(scopedJSON) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
   // A burst can make the local coordinator drop a connection; retrying is cheap
@@ -548,6 +568,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoName = (sameRoot && previous.repo) || (!roots.length && repo) || await repoOfAsync(cwd);
   const checkout = sameRoot ? previous.checkout || "" : fastEvent ? await checkoutOfAsync(cwd) : checkoutOf(cwd);
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
+  sessionRepoIDs.set(session, repoId);
+  sessionRepoNames.set(session, repoName);
   const changed = snapshot.files;
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
@@ -580,8 +602,10 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const conflicts = sameRoot ? previous.conflicts || [] : [];
   const waitingReason = state === "waiting_for_you" ? (details.waiting_reason || previous.waiting_reason || "question")
     : (state === "working" && conflicts.length ? "conflict" : null);
+  const parentSession = herdrParentSession(session, workspace);
   const status = {
     v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
+    ...(parentSession ? { parent_session: parentSession } : {}),
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
@@ -600,7 +624,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     }
   }
   const safeStatus = shareIntents ? status : { v: 1, state, event_at_ms, state_since: stateSince, tool,
-    machine: status.machine, platform: status.platform, hook: status.hook };
+    machine: status.machine, platform: status.platform, hook: status.hook,
+    ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
   // changedRanges already covers uncommitted and unpushed paths relative to
   // the selected merge-base, so reuse it for the legacy tag instead of doing
@@ -618,7 +643,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
@@ -626,7 +651,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     test: tests, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
-      resource: "agents/" + session, session_id: session, repo_id: repoId,
+      resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
       intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
       ...taskContext(),
     });
@@ -638,6 +663,32 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: true });
     throw error;
   }
+}
+
+// MEMRO_PARENT_SESSION is a per-child launcher contract; do not export it
+// globally. Ignore it when it names this session. In Herdr, a child can
+// inherit its pane ID; link it to the already-published primary session in
+// that verified pane. A pane's primary agent never parents itself.
+export function herdrParentSession(session, workspace, env = process.env) {
+  const explicit = String(env.MEMRO_PARENT_SESSION || "").trim().slice(0, 160);
+  if (explicit) return explicit === session ? "" : explicit;
+  if (workspace?.kind === "herdr" && workspace.verified) return "";
+  const pane = env.HERDR_ENV === "1" ? String(env.HERDR_PANE_ID || "") : "";
+  if (!pane) return "";
+  let files = [];
+  try { files = fs.readdirSync(path.dirname(stateFile(session))).filter((name) => /^state-.*\.json$/.test(name)); }
+  catch { return ""; }
+  const now = Date.now();
+  for (const name of files) {
+    try {
+      const candidate = JSON.parse(fs.readFileSync(path.join(path.dirname(stateFile(session)), name), "utf8"));
+      if (!candidate.session || candidate.session === session || candidate.workspace?.kind !== "herdr" ||
+          candidate.workspace.id !== pane || candidate.workspace.verified !== true ||
+          !["working", "idle", "waiting_for_you"].includes(candidate.state) || now - Number(candidate.at || 0) > 2 * 60 * 60 * 1000) continue;
+      return String(candidate.session).slice(0, 160);
+    } catch { /* another hook may be writing its state */ }
+  }
+  return "";
 }
 
 // Agents took "shop/src/cart.js" for a different file than their src/cart.js.
@@ -791,6 +842,26 @@ export function repoIdentity(cwd = process.cwd()) {
   repoPath = repoPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "").toLowerCase();
   if (!host || !repoPath || repoPath.split("/").length < 2) return "";
   return createHash("sha256").update(host.toLowerCase() + "/" + repoPath).digest("hex");
+}
+
+/** The final path segment of the origin repo, matching `<repo>/<path>` claims. */
+export function repoName(cwd = process.cwd()) {
+  const remote = git(cwd, "remote", "get-url", "origin");
+  if (!remote) return path.basename(repoOf(cwd)).toLowerCase();
+  try {
+    let repoPath = "";
+    if (/^[^/]+@[^:]+:.+/.test(remote)) {
+      repoPath = remote.match(/^[^@]+@[^:]+:(.+)$/)?.[1] || "";
+    } else {
+      const parsed = new URL(remote);
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return path.basename(repoOf(cwd)).toLowerCase();
+      repoPath = parsed.pathname;
+    }
+    const name = repoPath.replace(/^\/+|\/+$/g, "").split("/").at(-1)?.replace(/\.git$/i, "").toLowerCase();
+    return name || path.basename(repoOf(cwd)).toLowerCase();
+  } catch {
+    return path.basename(repoOf(cwd)).toLowerCase();
+  }
 }
 
 const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, ".memro", "project"), "utf8").trim(); } catch { return ""; } };
@@ -1137,6 +1208,19 @@ const formatMessages = (msgs, session) => {
   ].filter(Boolean).join("\n\n");
 };
 
+// Urgent messages start with "URGENT: " (memro send --urgent). A tool call
+// checks for them at most every URGENT_CHECK_MS, so tool calls stay fast.
+const URGENT = /^URGENT: /;
+const URGENT_CHECK_MS = Number(process.env.MEMRO_URGENT_CHECK_MS) || 5000;
+async function urgentMessages(cfg, session, now = Date.now()) {
+  const state = readState(session);
+  if (now - Number(state.urgent_checked_at || 0) < URGENT_CHECK_MS) return [];
+  writeState(session, { ...state, urgent_checked_at: now });
+  const active = await call(cfg, "/coordination/active", undefined, session).catch(() => null);
+  const urgent = (active?.intents || []).filter((m) => URGENT.test(String(m.intent || "")));
+  return unread(urgent, session); // marks them read, so each stops one call only
+}
+
 const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
@@ -1286,7 +1370,6 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
-
   const event = input.hook_event_name;
   const eventAt = input.memro_event_at_ms ?? Date.now();
   if (input.memro_event_at_ms == null) input = { ...input, memro_event_at_ms: eventAt };
@@ -1547,7 +1630,14 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   // A window from before this hook has a task file but no state file yet.
   await refreshToolStatus(input, cfg, session, tool, activityStep(input, tool), workspaceFor);
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
+  // They can't block a call either, so their urgent messages arrive at the next prompt.
   if (input.status_only) return null;
+  // An urgent message (#366) stops this one tool call so the agent reads it first.
+  const urgent = await urgentMessages(cfg, session);
+  if (urgent.length) {
+    return deny(`URGENT ${urgent.length > 1 ? "messages" : "message"} via Memro (you are ${session}). Read before you continue; ` +
+      `then retry this step or change course:\n${messageLines(urgent)}\nTo reply: npx memro-cli send <from> "<reply>" --from ${session}`);
+  }
   if (MEMRO_MEMORY.test(input.tool_name || "")) {
     // The MCP server can't see the folder, so the hook names the project: recall
     // then finds this project's and global memories, never another project's.
@@ -1672,6 +1762,11 @@ const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|res
  * (shellWritesAfter). */
 export function shellFiles(command = "") {
   const files = [];
+  // Commands that carry free text (a message, a task brief, a PR comment) write
+  // no files, and their text can hold quotes, > & | and newlines that would read
+  // as writes. Ignore everything from the first one on (#271).
+  const message = command.search(MESSAGE_COMMANDS);
+  if (message >= 0) command = command.slice(0, message);
   // PowerShell here-strings can contain arbitrary source, including nested
   // quotes, redirection operators and commands. Keep the outer redirects.
   command = command.replace(/@(["'])[ \t]*\r?\n[\s\S]*?^\1@/gm, '""');
@@ -1708,8 +1803,11 @@ export function shellFiles(command = "") {
   }
   return files
     .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
-    .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
+    // Quote marks, & | or a newline left in a name mean a fragment of quoted text,
+    // not a file this reader can name.
+    .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`'"&|\n\r]/.test(f));
 }
+const MESSAGE_COMMANDS = /(?:^|[\s;&|(])(?:(?:npx\s+(?:-y\s+)?)?memro(?:-cli)?(?:@\S+)?\s+(?:send|task|claim|unclaim|plan|rules)\b|herdr\s+agent\s+prompt\b|gh\s+(?:issue|pr)\s+(?:comment|create|edit|review)\b)/;
 // Options whose value is the next word, not a file.
 const VALUE_OPTS = { touch: ["-d", "-t", "-r"], cp: ["-t", "-S"], mv: ["-t", "-S"], ln: ["-t", "-S"] };
 const tilde = (p) => (p === "~" || /^~[\\/]/.test(p) ? path.join(os.homedir(), p.slice(1)) : p);
@@ -2103,9 +2201,14 @@ export const flushReports = () => Promise.allSettled(reports.splice(0));
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout } = locate(file, cwd);
+  const repoID = repoIdentity(cwd);
+  const name = repoName(cwd);
+  sessionRepoIDs.set(session, repoID);
+  sessionRepoNames.set(session, name);
   const claim = () => call(cfg, "/coordination/claim", {
     resource,
-    repo_id: repoIdentity(cwd),
+    repo_id: repoID,
+    repo_name: name,
     session_id: session,
     intent: tagged(`${TOOLS[tool].name} editing ${path.basename(file)}`, checkout),
     hook_probe: true, // Only this hook knows whether a refusal really blocks the edit.

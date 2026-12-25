@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 import (
@@ -808,7 +811,7 @@ func TestCoordination_FolderAndFileClaimsOverlap(t *testing.T) {
 	if r := claim("memro/bench", "claude-code"); !r.Granted {
 		t.Fatalf("folder claim should be granted: %+v", r)
 	}
-	if r := claim("memro/bench/longmemeval/run.py", "antigravity"); r.Granted || r.HolderResource != "memro/bench" || r.HolderSession != "claude-code" {
+	if r := claim("memro/bench/longmemeval/run.py", "antigravity"); r.Granted || r.HolderResource != "memro/bench" || !strings.HasPrefix(r.HolderSession, "claude-code:") {
 		t.Fatalf("a file inside a claimed folder must be denied, naming the folder: %+v", r)
 	}
 	if c := check("./memro/bench//longmemeval/run.py", "antigravity"); c.Decision != "block" {

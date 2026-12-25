@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """recall with token_budget packs the best memories that fit, minus superseded and duplicate ones."""
 import json
 import os

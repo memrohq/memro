@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -207,7 +210,23 @@ func (s *Server) memoryLimitFor(r *http.Request, a Agent) int {
 	if l, err := s.tenantLimits(r.Context(), a.TenantID); err == nil && l != nil {
 		return 0
 	}
+	if limit, ok := s.memoryCapOverride(r, a); ok {
+		return limit
+	}
 	return s.quota.SoftLimit(r.Context(), a.TenantID, a.ID)
+}
+
+// memoryCapOverride is the per-agent cap a platform admin set for the agent's
+// person, if any (0 is unlimited). A failed lookup keeps the server default.
+func (s *Server) memoryCapOverride(r *http.Request, a Agent) (int, bool) {
+	if a.UserID == nil {
+		return 0, false
+	}
+	limit, err := s.store.UserMemoryCap(r.Context(), *a.UserID)
+	if err != nil || limit == nil {
+		return 0, false
+	}
+	return *limit, true
 }
 
 // GET /tenant/{id}/limits — the plan and how much of it is used. Members and

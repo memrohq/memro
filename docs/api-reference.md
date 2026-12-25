@@ -52,6 +52,24 @@ passes 80% of it.
 
 ## Memories
 
+### Explicitly share a personal memory with a team
+
+Personal memories remain private by default. A team member with `memory.write`
+can opt one of their own non-profile memories into a team project with
+`POST /teams/{team_id}/memories/{id}/promote`:
+
+```json
+{
+  "project_id": "github.com/acme/shop",
+  "reason": "This is the team's approved refund rule."
+}
+```
+
+The team's current sharing policy must already include that project (or one of
+the memory's topics in topics mode). The memory keeps its author and ID, and
+the reason is stored with it and in the audit event. Other members' agents can
+then find it through the existing team-aware search and memory list.
+
 ### 🔒 `POST /memory`
 
 | Field | Type | |
@@ -648,6 +666,18 @@ List active leases and intents in the calling agent's scope. Optional query para
 
 → `{"leases": [...], "intents": [...]}`
 
+Coordination requests and synced rows with a registered `repo_id` use that
+project's scope and require project membership. Requests and rows without
+`repo_id` remain in the team scope.
+
+### 🔒 `POST /coordination/sync`
+
+Replace this machine's team and project presence snapshots. The request may
+include `project_ids`, and each lease, history card, or event may carry its own
+`repo_id`. Rows for registered projects the caller cannot access are skipped;
+the successful response includes their canonical IDs in `denied_repo_ids` so
+the rest of the machine's team and authorized project presence can still sync.
+
 ### 🔒 `POST /coordination/intent`
 
 Declare a soft, non-blocking intention for a resource without acquiring a lease.
@@ -660,6 +690,79 @@ Declare a soft, non-blocking intention for a resource without acquiring a lease.
 }
 ```
 → `{"logged": true}`
+
+### 🔒 Project path ownership
+
+`GET /coordination/projects/{repo_id}/ownership` lists explicit path owners for
+a registered project. Add `?resource=<canonical-repo/path>` to resolve the
+most-specific matching path prefix:
+
+```json
+{"resource":"memro/cli/private/a.go","owner":{"path_prefix":"cli/private","owner_user_id":"...","updated_at":"..."}}
+```
+
+Team owners and admins set or remove a prefix with `PUT` or `DELETE` on the
+same route. `PUT` takes `{"resource":"memro/cli","owner_user_id":"<team user UUID>"}`;
+`DELETE` takes `{"resource":"memro/cli"}`. The owner must belong to the team
+and have access to the project. A deeper prefix takes precedence over its
+parent. Project members can read the map; other team members cannot.
+
+Path-owner lookups omit owners who no longer have project access.
+
+Team owners and admins can preview and apply one of the repository's supported
+CODEOWNERS files at `POST /coordination/projects/{repo_id}/ownership/import/preview`
+and `POST /coordination/projects/{repo_id}/ownership/import/apply`. Both take
+`{"source":".github/CODEOWNERS","content":"..."}`; apply also requires the
+`preview_hash` returned by preview. The importer matches exact member emails
+and GitHub logins from active GitHub connections, and requires project access.
+Unmapped owners and unsupported patterns are returned in the preview and do
+not reject other valid rules. Only root-anchored literal paths and directory
+prefixes (for example, `/Makefile` or `/docs/`) are supported; unanchored
+patterns, glob, negation and character-class patterns are reported as
+unsupported. If a later broader rule would override an earlier narrower rule
+under GitHub's last-match-wins behavior, the narrower rule is reported as
+shadowed because Memro gives narrower prefixes precedence. Since the ownership
+map stores one owner per prefix, rules resolving to multiple members are also
+reported as unsupported. Apply upserts mapped prefixes and leaves other
+explicit ownership entries unchanged.
+
+### 🔒 Project person handoff
+
+`POST /coordination/projects/{repo_id}/handoffs` reassigns the caller's queued
+or ready tasks and hands off their active holds to another project member.
+The request requires a summary; `to_user_id` is optional and defaults to the
+path owner who owns the most matching paths in the person's tasks and holds.
+Team owners and admins may pass `from_user_id` to hand off another person's
+work. The response records the task and hold counts.
+
+```json
+{"to_user_id":"<optional project member UUID>","summary":"Finish the CLI path and keep the coverage."}
+```
+
+`GET /coordination/projects/{repo_id}/handoffs` returns durable notifications
+for the authenticated receiver. The notice keeps the handoff summary after a
+reconnect. Running tasks stay with their current worker.
+
+### 🔒 Project member availability
+
+Each project member sets their own timezone, weekly local working hours and
+away status with `PUT /coordination/projects/{repo_id}/availability`:
+
+```json
+{
+  "timezone": "America/Los_Angeles",
+  "working_hours": {"monday":[{"start":"09:00","end":"17:00"}]},
+  "away": true,
+  "away_until": "2026-12-30T17:00:00Z",
+  "away_message": "Back next week"
+}
+```
+
+Use `away:false` to clear away status. `GET` on the same route lets project
+members see saved schedules and away status. Path-owner lookups include the
+owner's availability when it has been set. Default handoff suggestions skip
+members who are currently away; they do not skip people outside their working
+hours.
 
 ### 🔒 `POST /coordination/tasks`
 
@@ -732,6 +835,49 @@ refreshes the worker lease.
 ### 🔒 `GET /coordination/workers`
 
 Lists currently leased workers in the caller's team or owner scope.
+
+### 🔒 `PUT /coordination/spend/limits`
+
+Sets a hard spend cap by organisation, person, or project, with a warning
+threshold. `period` is `day`, `project`, or `run`; personal limits default to
+the signed-in user. Organisation and project limits in a team require policy
+management permission.
+
+```json
+{"kind":"org","period":"day","cap_usd":25,"warning_percent":80}
+```
+
+### 🔒 `POST /coordination/spend/check` and `POST /coordination/spend/report`
+
+Check a run's estimate before it starts, then report incremental cost with a
+unique `event_id`. The API returns HTTP 402 when a hard cap blocks more work;
+replayed report IDs do not add spend twice.
+
+```json
+{"event_id":"usage-17","run_id":"run-17","project":"atlas","task_id":"tsk_123","amount_usd":0.18}
+```
+
+### 🔒 `GET /coordination/spend/today`
+
+Returns today's spend totals by agent, person, project, and task in the caller's
+team or owner scope.
+
+### 🔒 `POST /coordination/workers/budget`
+
+Reports a worker's remaining quota and most recently completed task's cost and
+duration. A report at or below 15% quota drains the worker: new claims are
+disabled and its queued or ready tasks return to `any:<tool>` for another
+matching worker. Replayed task history reports are deduplicated by worker and
+task ID.
+
+```json
+{"worker_id":"wkr_1","machine":"subal-mbp","session":"codex:dispatch-17","tool":"codex","slots_free":2,"remaining_quota_percent":12,"last_task_id":"tsk_123","last_task_type":"bugfix","last_task_cost_usd":0.18,"last_task_duration_ms":42000,"last_task_outcome":"success"}
+```
+
+### 🔒 `GET /coordination/workers/budget`
+
+Returns the latest budget and drain state for workers in the caller's team or
+owner scope.
 
 Hosted workspace workers use a short-lived, workspace/task scoped
 `coordination:workspace-dispatch` token. It permits claim, heartbeat, question,

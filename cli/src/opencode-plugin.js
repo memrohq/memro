@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Memro coordination for OpenCode: runs the same hook as Claude Code and Codex
 // (~/.memro/hooks/memro-hook.mjs, from memro-cli's src/hook.js) on OpenCode's
 // plugin events. `memro connect` copies it to OpenCode's plugins folder.

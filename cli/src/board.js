@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Read-only views of reconciled agentRows. No process probes, Git calls or
 // age-based state transitions: a quiet terminal can still be alive.
 import fs from "node:fs";

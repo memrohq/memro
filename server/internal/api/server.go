@@ -1,9 +1,13 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package api is the HTTP layer: routing, middleware and handlers.
 package api
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -51,12 +55,14 @@ type Server struct {
 	quota    extension.QuotaPolicy
 	extra    map[string]http.Handler
 
-	connectors   *connectors.Manager
-	ipLimiter    *RateLimiter
-	agentLimiter *RateLimiter
+	connectors     *connectors.Manager
+	ipLimiter      *RateLimiter
+	agentLimiter   *RateLimiter
+	sessionLimiter *RateLimiter
 	// coordinationLimiter caps one key's coordination calls across all its sessions.
 	coordinationLimiter *RateLimiter
 	otpLimiter          *RateLimiter // sign-in codes requested per email
+	verifyLimiter       *RateLimiter // code guesses per requester IP
 	identityLimiter     *RateLimiter // agents registered per client address
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
@@ -145,8 +151,10 @@ func NewServer(d Deps) *Server {
 		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
+		sessionLimiter:      NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		coordinationLimiter: NewRateLimiter(d.Config.RateLimitMax*coordinationSessionsPerKey, d.Config.RateLimitWindow),
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
+		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),
 		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
@@ -205,6 +213,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /identity/{id}/keys", s.addAgentKey)
 	protected("DELETE /identity/{id}/keys/{key}", s.revokeAgentKey)
 	protected("POST /memory", s.createMemory)
+	protected("POST /teams/{team_id}/memories/{id}/promote", s.shareMemoryToTeam)
 	protected("POST /memories/batch", s.createMemoriesBatch)
 	protected("GET /memory/agent/{agent_id}", s.listMemories)
 	protected("DELETE /memory/{id}", s.deleteMemory)
@@ -306,8 +315,24 @@ func (s *Server) Handler() http.Handler {
 	protected("PUT /coordination/settings", s.coordinationSettingsPut)
 	protected("POST /coordination/activity", s.coordinationActivityPost)
 	protected("GET /coordination/activity", s.coordinationActivityList)
+	protected("GET /coordination/timeline", s.coordinationTimeline)
 	protected("GET /coordination/stream", s.coordinationStream)
+	protected("GET /coordination/machines/stream", s.coordinationMachineStream)
 	protected("POST /coordination/sync", s.coordinationSync)
+	protected("PUT /coordination/projects/{repo_id}", s.coordinationProject)
+	protected("PUT /coordination/projects/{repo_id}/members/{user_id}", s.coordinationProjectMember)
+	protected("DELETE /coordination/projects/{repo_id}/members/{user_id}", s.coordinationProjectMember)
+	protected("GET /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
+	protected("PUT /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
+	protected("DELETE /coordination/projects/{repo_id}/ownership", s.coordinationOwnership)
+	protected("POST /coordination/projects/{repo_id}/ownership/import/{action}", s.coordinationOwnershipCodeownersImport)
+	protected("GET /coordination/projects/{repo_id}/availability", s.coordinationProjectAvailability)
+	protected("PUT /coordination/projects/{repo_id}/availability", s.coordinationProjectAvailability)
+	protected("GET /coordination/projects/{repo_id}/handoffs", s.coordinationPersonHandoff)
+	protected("POST /coordination/projects/{repo_id}/handoffs", s.coordinationPersonHandoff)
+	protected("POST /coordination/commands", s.coordinationCommandCreate)
+	protected("GET /coordination/commands", s.coordinationCommandPoll)
+	protected("POST /coordination/commands/receipt", s.coordinationCommandReceipt)
 	protected("GET /coordination/tasks", s.coordinationTasks)
 	protected("POST /coordination/tasks", s.coordinationTasks)
 	protected("POST /coordination/tasks/overlaps", s.coordinationTaskOverlaps)
@@ -322,10 +347,18 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
 	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
 	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
+	protected("POST /coordination/tasks/{id}/finish", s.coordinationTaskFinish)
 	protected("GET /coordination/tasks/{id}/events", s.coordinationTaskEvents)
 	public("GET /coordination/tasks/{id}/attempts/{attempt_id}/bundle", s.coordinationTaskBundle)
 	protected("POST /coordination/workers", s.coordinationWorkerRegister)
 	protected("GET /coordination/workers", s.coordinationWorkersList)
+	protected("GET /coordination/spend/limits", s.coordinationSpendLimits)
+	protected("PUT /coordination/spend/limits", s.coordinationSpendLimits)
+	protected("GET /coordination/spend/today", s.coordinationSpendToday)
+	protected("POST /coordination/spend/check", s.coordinationSpendCheck)
+	protected("POST /coordination/spend/report", s.coordinationSpendReport)
+	protected("POST /coordination/workers/budget", s.coordinationWorkerBudget)
+	protected("GET /coordination/workers/budget", s.coordinationWorkerBudgets)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
 
@@ -419,7 +452,7 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			httpError(w, http.StatusForbidden, "A recovery key can only manage the agent's keys")
 			return
 		}
-		key := agent.ID + ":" + r.URL.Path
+		key := agentRateLimitKey(agent.ID, r.Pattern, "")
 		if strings.HasPrefix(r.URL.Path, "/coordination/") {
 			// Every agent on a key claims on every edit, so each session gets its
 			// own allowance; the key as a whole is capped at coordinationSessionsPerKey times that.
@@ -427,9 +460,9 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				SessionID string `json:"session_id"`
 			}
 			_ = json.Unmarshal(raw, &req)
-			sessionKey := key + ":" + coordinationSession(r, agent, req.SessionID)
-			if !s.agentLimiter.Allow(sessionKey) {
-				writeRateLimit(w, s.agentLimiter, sessionKey)
+			sessionKey := agentRateLimitKey(agent.ID, r.Pattern, coordinationSession(r, agent, req.SessionID))
+			if !s.sessionLimiter.AllowSession(sessionKey) {
+				writeRateLimit(w, s.sessionLimiter, sessionKey)
 				metrics.RateLimitHits.Inc()
 				httpError(w, http.StatusTooManyRequests, "Rate limit exceeded for this endpoint")
 				return
@@ -872,10 +905,12 @@ func (s *Server) clientIP(r *http.Request) string {
 
 // RateLimiter is a fixed-window counter per key.
 type RateLimiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	hits   map[string]*window
+	mu         sync.Mutex
+	max        int
+	maxEntries int
+	window     time.Duration
+	nextSweep  time.Time
+	hits       map[string]*window
 }
 
 type window struct {
@@ -884,7 +919,19 @@ type window struct {
 }
 
 func NewRateLimiter(max int, w time.Duration) *RateLimiter {
-	return &RateLimiter{max: max, window: w, hits: map[string]*window{}}
+	return &RateLimiter{max: max, maxEntries: 50_000, window: w, hits: map[string]*window{}}
+}
+
+func agentRateLimitKey(agentID, routePattern, session string) string {
+	key := agentID + ":" + routePattern
+	if session == "" {
+		return key
+	}
+	if len(session) > 128 {
+		sum := sha256.Sum256([]byte(session))
+		session = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return key + ":" + session
 }
 
 func writeRateLimit(w http.ResponseWriter, limiter *RateLimiter, key string) {
@@ -910,18 +957,37 @@ func (l *RateLimiter) RetryAfter(key string) time.Duration {
 }
 
 func (l *RateLimiter) Allow(key string) bool {
+	return l.allow(key, false)
+}
+
+// AllowSession applies the session-level limit while capacity is available.
+// A new session key is allowed without tracking when the shared map is full;
+// callers must still apply their separate agent-wide limiter.
+func (l *RateLimiter) AllowSession(key string) bool {
+	return l.allow(key, true)
+}
+
+func (l *RateLimiter) allow(key string, skipWhenFull bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	if len(l.hits) > 50_000 {
-		for k, w := range l.hits {
-			if now.Sub(w.start) >= l.window {
-				delete(l.hits, k)
-			}
-		}
-	}
 	w, ok := l.hits[key]
-	if !ok || now.Sub(w.start) >= l.window {
+	if !ok {
+		if len(l.hits) >= l.maxEntries && !now.Before(l.nextSweep) {
+			for k, entry := range l.hits {
+				if now.Sub(entry.start) >= l.window {
+					delete(l.hits, k)
+				}
+			}
+			l.nextSweep = now.Add(time.Second)
+		}
+		if len(l.hits) >= l.maxEntries {
+			return skipWhenFull
+		}
+		l.hits[key] = &window{start: now, count: 1}
+		return true
+	}
+	if now.Sub(w.start) >= l.window {
 		l.hits[key] = &window{start: now, count: 1}
 		return true
 	}

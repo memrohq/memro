@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
@@ -50,6 +53,7 @@ type TaskWorker struct {
 type TaskWorkerIdentity struct {
 	Session   string
 	Principal string
+	UserID    string
 }
 type TaskAttempt struct {
 	AttemptID      string     `json:"attempt_id"`
@@ -100,6 +104,7 @@ type TaskVerification struct {
 	Tests        TaskTestResult `json:"tests"`
 	VerifiedBy   string         `json:"verified_by"`
 	At           time.Time      `json:"at"`
+	SelfReported bool           `json:"self_reported,omitempty"`
 }
 type TaskRequirements struct {
 	Tool      *string  `json:"tool"`
@@ -704,7 +709,7 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	if t.State != "ready" || (t.Machine != nil && *t.Machine != machine) {
 		return nil, ErrTaskClaimConflict
 	}
-	if !taskAssigneeEligible(t.Assignee, session, kind) {
+	if !taskAssigneeEligible(t.Assignee, session, kind, worker.UserID) {
 		return nil, ErrTaskClaimConflict
 	}
 	var workerID string
@@ -742,9 +747,12 @@ func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker
 	}
 	return s.GetTask(ctx, scope, id)
 }
-func taskAssigneeEligible(assignee, session, kind string) bool {
+func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 	if assignee == "" {
 		return false
+	}
+	if strings.HasPrefix(assignee, "person:") {
+		return strings.TrimPrefix(assignee, "person:") == userID && userID != ""
 	}
 	if !strings.HasPrefix(assignee, "any:") {
 		return assignee == session
@@ -899,7 +907,7 @@ func checkTaskApproval(ctx context.Context, tx pgx.Tx, t *Task, worker *TaskWork
 	err := tx.QueryRow(ctx, `SELECT session,worker_principal FROM coordination_task_attempts
 		WHERE id=$1 AND task_id=$2 AND status='completed' AND approved_commit=$3
 		AND worker_principal IS NOT NULL`, t.CurrentAttempt, t.ID, t.Result.Verification.Commit).Scan(&owner.Session, &owner.Principal)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && worker != nil && *worker != owner) {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && worker != nil && (worker.Session != owner.Session || worker.Principal != owner.Principal)) {
 		return ErrTaskExportForbidden
 	}
 	return err
@@ -1184,7 +1192,7 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 			return nil, err
 		}
 	}
-	autoApprove := to == "review_required" && t.Review == "none"
+	autoApprove := to == "review_required" && t.Review == "none" && !result.Verification.SelfReported
 	if to == "approved" || autoApprove {
 		approver := deref(actor.UserID)
 		if autoApprove {
@@ -1320,6 +1328,115 @@ func (s *Store) AnswerTaskQuestion(ctx context.Context, scope, id, attemptID, an
 		return nil, ErrTaskStaleAttempt
 	}
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "answered", nullable(current), actor, &from, &to, answer); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+// LinkTaskPR records the pull request that carries a task's work, so the task
+// can finish when the PR merges or closes (#324).
+func (s *Store) LinkTaskPR(ctx context.Context, scope, id, prURL string, actor TaskActor) (*Task, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE coordination_tasks SET result=jsonb_set(CASE WHEN jsonb_typeof(result)='object' THEN result ELSE '{}'::jsonb END,'{pr_url}',to_jsonb($3::text)),updated_at=NOW()
+		WHERE scope_key=$1 AND id=$2`, scope, id, prURL)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrTaskNotFound
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, "pr_linked", nil, actor, nil, nil, prURL); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, scope, id)
+}
+
+// FinishTask completes or cancels a task worked outside the dispatcher, such
+// as an interactive agent's task whose PR merged or closed (#324). A task with
+// a dispatcher attempt in flight keeps the attempt lifecycle, so this only
+// moves tasks no worker holds. Finishing again in the same state is a no-op.
+func (s *Store) FinishTask(ctx context.Context, scope, id, to, prURL, commit, note string, actor TaskActor) (*Task, error) {
+	if to != "completed" && to != "cancelled" {
+		return nil, fmt.Errorf("%w: finish to %s", ErrTaskTransition, to)
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task-scope:'||$1,0))`, scope); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('task:'||$1||':'||$2,0))`, scope, id); err != nil {
+		return nil, err
+	}
+	t, _, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.State == to {
+		return t, nil
+	}
+	switch t.State {
+	case "queued", "ready", "blocked", "needs_attention":
+	default:
+		return nil, fmt.Errorf("%w: a task in %s is finished by its worker or recovered by a person", ErrTaskTransition, t.State)
+	}
+	result := t.Result
+	if result == nil {
+		result = &TaskResult{}
+	}
+	if prURL != "" {
+		result.PRURL = &prURL
+	}
+	if commit != "" {
+		result.Commit = commit
+	}
+	raw, _ := json.Marshal(result)
+	from := t.State
+	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET state=$3,result=$4,updated_at=NOW() WHERE id=$1 AND scope_key=$2`, id, scope, to, raw); err != nil {
+		return nil, err
+	}
+	eventType := "cancelled"
+	if to == "completed" {
+		eventType = "landed"
+	}
+	if note == "" && prURL != "" {
+		note = prURL
+		if commit != "" {
+			note += " @ " + commit
+		}
+	}
+	if err = s.appendTaskEvent(ctx, tx, id, scope, eventType, nil, actor, &from, &to, note); err != nil {
+		return nil, err
+	}
+	if to == "completed" {
+		// Dependents waiting on this task become ready, based on the merge commit when known.
+		if _, err = tx.Exec(ctx, `WITH ready AS (
+			UPDATE coordination_tasks SET state='ready',base=COALESCE(NULLIF($2,''),base),updated_at=NOW()
+			WHERE scope_key=$1 AND state='queued' AND after_tasks @> to_jsonb(ARRAY[$3]::text[])
+			AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(after_tasks) AS deps(dep)
+				LEFT JOIN coordination_tasks p ON p.id=deps.dep AND p.scope_key=coordination_tasks.scope_key
+				WHERE deps.dep LIKE 'pr:%' OR p.id IS NULL OR p.state<>'completed')
+			RETURNING id,scope_key)
+			INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,actor,from_state,to_state,note)
+			SELECT 'evt_'||replace(gen_random_uuid()::text,'-',''),id,scope_key,'system','state_changed','{"kind":"system"}'::jsonb,'queued','ready','dependencies completed' FROM ready`, scope, commit, id); err != nil {
+			return nil, err
+		}
+	} else if err = s.blockDependentsTx(ctx, tx, scope, id, "dependency cancelled"); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

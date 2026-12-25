@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Committed symbols for semantic conflict prediction. Parsers are local and
 // synchronous. Only the projected changes below may leave this module.
 import fs from "node:fs";

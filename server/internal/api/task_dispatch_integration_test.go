@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 import (
@@ -430,7 +433,7 @@ func TestTaskRecoveryHumanBoundaryFencingAndRetry(t *testing.T) {
 }
 
 func TestTaskClaimIsOnlyReadyTransition(t *testing.T) {
-	e := setup(t)
+	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
 	team, owner := e.newTeam()
 	status, b := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "personal", "brief": "approval boundary", "review": "none", "assignee": "any:codex"})
 	e.must(201, status, b, "review none task")
@@ -454,11 +457,31 @@ func TestTaskClaimIsOnlyReadyTransition(t *testing.T) {
 	if err := json.Unmarshal(b, &task); err != nil {
 		t.Fatal(err)
 	}
-	if task.State != "approved" {
-		t.Fatalf("review none state %q, want approved", task.State)
+	if task.State != "review_required" {
+		t.Fatalf("worker verification moved review=none task to %q, want review_required", task.State)
+	}
+	var reviewed struct {
+		Result struct {
+			Verification struct {
+				SelfReported bool `json:"self_reported"`
+			} `json:"verification"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(b, &reviewed); err != nil || !reviewed.Result.Verification.SelfReported {
+		t.Fatalf("worker verification was not labelled self-reported: %s (err %v)", b, err)
+	}
+	var approvedCommit *string
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT approved_commit FROM coordination_task_attempts WHERE id=$1`, attempt).Scan(&approvedCommit); err != nil || approvedCommit != nil {
+		t.Fatalf("self-reported verification set approved_commit=%v, err=%v", approvedCommit, err)
 	}
 	status, b = taskCall(e, owner.key, "codex:auto", "POST", "/coordination/tasks/"+task.ID+"/land", map[string]any{"attempt_id": attempt})
-	e.must(200, status, b, "automatic approval binds the verified commit")
+	e.must(403, status, b, "self-reported verification cannot authorize landing")
+	status, b = taskCall(e, owner.key, "codex:auto", "GET", "/coordination/tasks/"+task.ID+"/attempts/"+attempt+"/bundle", nil)
+	e.must(403, status, b, "self-reported verification cannot authorize export")
+	status, b = humanTaskCall(e, owner.session, team, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"decision": "approve", "attempt_id": attempt})
+	e.must(200, status, b, "person approval authorizes the reported result")
+	status, b = taskCall(e, owner.key, "codex:auto", "POST", "/coordination/tasks/"+task.ID+"/land", map[string]any{"attempt_id": attempt})
+	e.must(200, status, b, "person-approved result can land")
 	status, b = taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "cancel dependency", "brief": "block dependent on cancel", "assignee": "any:codex"})
 	e.must(201, status, b, "create cancel dependency")
 	var cancelledParent taskView
@@ -541,6 +564,57 @@ func TestTaskDependencyCycleAndCapabilityRegistry(t *testing.T) {
 	}
 	status, b = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+a.ID+"/claim", map[string]any{"machine": "host-cap", "session": "codex:worker", "idempotency_key": "cap-2"})
 	e.must(200, status, b, "capable claim")
+}
+
+func TestWorkerCannotSelfAssertDispatcherVerification(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.TaskBundles = taskBundleFixture{} })
+	_, owner := e.newTeam()
+	status, body := taskCall(e, owner.key, "codex:create", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "verification boundary check", "brief": "worker verification must be trusted", "review": "none", "assignee": "any:codex",
+	})
+	e.must(201, status, body, "create task")
+	var task taskView
+	if err := json.Unmarshal(body, &task); err != nil {
+		t.Fatal(err)
+	}
+	registerTaskWorker(e, owner.key, "verify-host", "verify-host", 1)
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/claim", map[string]any{
+		"machine": "verify-host", "session": "codex:worker", "idempotency_key": "verify-1",
+	})
+	e.must(200, status, body, "claim task")
+	if err := json.Unmarshal(body, &task); err != nil {
+		t.Fatal(err)
+	}
+	attempt := task.Attempt.AttemptID
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
+	e.must(200, status, body, "start task")
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{
+		"to": "review_required", "attempt_id": attempt,
+		"result": map[string]any{"commit": "fake-commit", "verification": map[string]any{
+			"commit": "fake-commit", "base": "base", "is_descendant": true, "diff_files": []string{"src/app.go"},
+			"tests":       map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0},
+			"verified_by": "memrod@worker-controlled", "at": "2026-12-25T00:00:00Z",
+		}},
+	})
+	e.must(200, status, body, "worker verification is advisory")
+	var returned struct {
+		State  string `json:"state"`
+		Result struct {
+			Verification struct {
+				SelfReported bool `json:"self_reported"`
+			} `json:"verification"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &returned); err != nil {
+		t.Fatal(err)
+	}
+	if returned.State != "review_required" || !returned.Result.Verification.SelfReported {
+		t.Fatalf("self-reported verification response = %s", body)
+	}
+	status, body = taskCall(e, owner.key, "codex:worker", "POST", "/coordination/tasks/"+task.ID+"/land", map[string]any{"attempt_id": attempt})
+	e.must(403, status, body, "self-reported verification cannot authorize landing")
+	status, body = taskCall(e, owner.key, "codex:worker", "GET", "/coordination/tasks/"+task.ID+"/attempts/"+attempt+"/bundle", nil)
+	e.must(403, status, body, "self-reported verification cannot authorize export")
 }
 
 func verifiedReviewTask(t *testing.T, e *env, key string, reviewer *string) taskView {

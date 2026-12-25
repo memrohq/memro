@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Multi-agent collision benchmark: do agents working on one repo at the same
 time lose each other's work, and does Memro coordination stop it?
 

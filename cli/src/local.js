@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Memro's local coordinator (memro ADR 0038): holds this machine's file claims
 // in memory on 127.0.0.1, so agents on one machine coordinate in milliseconds
 // and never touch the cloud per edit. Every few seconds it syncs one batch to
@@ -81,8 +84,9 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
 // Keep version and platform visible without publishing tasks or checkout data.
-function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, platform, hook }) {
-  return { v, state, state_since, ...(Number.isSafeInteger(event_at_ms) && { event_at_ms }), tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown" };
+function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, platform, hook, parent_session }) {
+  return { v, state, state_since, ...(Number.isSafeInteger(event_at_ms) && { event_at_ms }), tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown",
+    ...(parent_session ? { parent_session } : {}) };
 }
 
 export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
@@ -93,7 +97,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const handoffs = new Map(); // resource → { summary, from }
   let history = Array.isArray(initial.history) ? initial.history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500) : [];
   let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
-  let remote = { presence: [], intents: [] };
+  let remote = { presence: [], intents: [], project_repo_ids: [] };
   let dirty = true;
   let revision = 0;
   let syncMode = "batch";
@@ -148,6 +152,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const asClaim = (l) => ({
     lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
+    ...(l.parent_session ? { parent_session: l.parent_session } : {}),
     ...(l.status ? { status: l.status } : {}),
   });
 
@@ -157,7 +162,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return staleStatus(prior?.status, status);
   }
 
-  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
+  function claim({ resource, hook_probe: hookProbe = false, repo_id: repoID = "", parent_session: parentSession = "", intent = "", status = null, process_pid: pid = 0, hook_parent_pid: parent, session_id: session = "default", ttl_seconds: ttl = 900 }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const t = now();
@@ -166,7 +171,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       // A hook probe may still go ahead in a different checkout. The
       // hook reports its own waits, including when it starts polling.
       if (!hookProbe && !/^(agents|plans)\//.test(resource)) {
-        addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session }] });
+        addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session, repo_id: repoID }] });
       }
       return [200, {
         granted: false, holder: "local", holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
@@ -178,8 +183,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const fresh = !l;
     // A delayed tool must not renew a lease, replace its label or revive history.
     if (staleAgent(resource, session, status, l)) return [200, { granted: true, ignored: true }];
-    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "" });
-    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, created: t, heartbeat: t, expires }));
+    if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "", parent_session: parentSession || l.parent_session || "" });
+    else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, parent_session: parentSession, created: t, heartbeat: t, expires }));
     // A hook may be a child of a short-lived shell or conflict worker. Only
     // trust its parent after separate events have observed the same process.
     if (parent !== undefined && !pid && resource.startsWith("agents/")) {
@@ -234,6 +239,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
+      ...(p.parent_session ? { parent_session: p.parent_session } : {}),
       created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
       ...(p.status ? { status: p.status } : {}),
     }));
@@ -254,12 +260,19 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const sentRevision = revision;
     const sent = events;
     let eventsDiscarded = false;
+    const liveLeases = live();
+    const projectIDs = [...new Set([
+      ...liveLeases.map((lease) => lease.repo_id),
+      ...history.map((item) => item.repo_id),
+      ...sent.map((event) => event.repo_id),
+    ].filter(Boolean))].slice(0, 100);
     const payload = {
       machine_id: machine,
       changed,
-      leases: live().map((l) => ({
+      project_ids: projectIDs,
+      leases: liveLeases.map((l) => ({
         resource: l.resource, session: l.session, since: iso(l.created),
-        repo_id: l.repo_id || "", sync_mode: syncMode,
+        repo_id: l.repo_id || "", sync_mode: syncMode, ...(l.parent_session ? { parent_session: l.parent_session } : {}),
         intent: shareIntents ? l.intent : (l.resource.startsWith("agents/") && l.status ? l.status.state : (l.intent.match(TAGS)?.[0] || "").trim()),
         ...(l.status ? { status: shareIntents ? l.status : lifecycleStatus(l.status) } : {}),
       })),
@@ -277,7 +290,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         if (!eventsDiscarded) events = events.slice(payload.events.length);
         if (changed && sentRevision === revision) dirty = false;
         const before = agentsFingerprint(remote.presence);
-        remote = { presence: answer?.presence || [], intents: answer?.intents || [] };
+        remote = { presence: answer?.presence || [], intents: answer?.intents || [], project_repo_ids: answer?.project_repo_ids || [] };
         // Another machine's agent (a teammate's too) changed its files or state: rescan this machine's agents against it.
         if (agentsFingerprint(remote.presence) !== before) onChange(undefined);
       },
@@ -308,7 +321,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     syncMode = mode;
     changed(null);
   };
-  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode };
+  return { routes, syncPayload, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
+    projectRepoIDs: () => remote.project_repo_ids || [] };
 }
 
 /** Fast sync is based on repository identity, never checkout path. A peer
@@ -445,8 +459,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   let inFlight = false;
   let forcePending = false;
   let closing = false;
-  let streamTask = null;
-  let streamController = null;
+  const streamTasks = new Map();
+  const streamControllers = new Map();
+  const streamCursors = new Map();
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -488,8 +503,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
         retryDelay = SYNC_FAST_MS;
         const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
         c.setSyncMode(nextMode);
-        if (nextMode === "fast") ensureStream();
-        else streamController?.abort();
+        if (nextMode === "fast") ensureStreams();
+        else for (const controller of streamControllers.values()) controller.abort();
       } else {
         lastSync = { status: res.status, reason: rejectedEventsStatus == null
           ? "sync request was rejected"
@@ -517,13 +532,21 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
-  const streamChanges = async () => {
+  const streamChanges = async (repoID) => {
+    const streamKey = repoID || "team";
     while (!closing && cloud && c.syncMode() === "fast") {
+      const desired = new Set(["", ...c.projectRepoIDs()]);
+      if (!desired.has(repoID)) break;
       const controller = new AbortController();
-      streamController = controller;
+      streamControllers.set(streamKey, controller);
       try {
-        const response = await fetchImpl(cloud.api + "/coordination/stream", {
-          headers: { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine },
+        const query = new URLSearchParams({ machine_id: machine });
+        if (repoID) query.set("repo_id", repoID);
+        const cursor = streamCursors.get(streamKey);
+        const headers = { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine };
+        if (cursor) headers["Last-Event-ID"] = cursor;
+        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, {
+          headers,
           signal: controller.signal,
         });
         if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
@@ -538,22 +561,32 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
           while ((boundary = pending.indexOf("\n\n")) >= 0) {
             const block = pending.slice(0, boundary);
             pending = pending.slice(boundary + 2);
-            if (block.split("\n").some((line) => line === "event: change")) tick(true);
+            const lines = block.split("\n");
+            const id = lines.find((line) => line.startsWith("id: "))?.slice(4).trim();
+            if (id) streamCursors.set(streamKey, id);
+            if (lines.some((line) => line === "event: change" || line === "event: coordination")) tick(true);
           }
         }
       } catch { /* reconnect while another machine is active */ }
       finally {
-        if (streamController === controller) streamController = null;
+        if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
       }
-      if (!closing && c.syncMode() === "fast") await wait(500);
+      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) await wait(500);
     }
   };
-  function ensureStream() {
-    if (streamTask || !cloud || closing) return;
-    streamTask = streamChanges().finally(() => {
-      streamTask = null;
-      if (!closing && c.syncMode() === "fast") ensureStream();
-    });
+  function ensureStreams() {
+    if (!cloud || closing) return;
+    const desired = new Set(["", ...c.projectRepoIDs()]);
+    for (const [repoID, controller] of streamControllers) if (!desired.has(repoID === "team" ? "" : repoID)) controller.abort();
+    for (const repoID of desired) {
+      const streamKey = repoID || "team";
+      if (streamTasks.has(streamKey)) continue;
+      const task = streamChanges(repoID).finally(() => {
+        streamTasks.delete(streamKey);
+        if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) ensureStreams();
+      });
+      streamTasks.set(streamKey, task);
+    }
   }
   let updateTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
@@ -565,7 +598,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     closing = true;
     clearInterval(timer);
     clearInterval(updateTimer);
-    streamController?.abort();
+    for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
     server.close(after);
     server.closeIdleConnections?.();
@@ -610,7 +643,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
   for (const cl of claims) {
     if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
     const expires = Date.parse(cl.expires_at);
-    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id })) continue;
+    if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id, parent_session: cl.parent_session })) continue;
     adopted++;
     await fetchImpl(`${cloud.api}/coordination/release`, {
       method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },

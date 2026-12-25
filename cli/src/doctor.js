@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // `memro doctor`: for each tool, which Memro config it uses (project or
 // global), where its key comes from, and whether the server accepts that key
 // and lists its tools. It reads config files and talks to the Memro MCP server
@@ -90,7 +93,7 @@ function codexHooksNeedReview(configFile, scope, cwd) {
   });
 }
 
-const keySource = (auth) => (auth.env ? `$${auth.env}` : auth.key ? "in the file" : "none");
+const keySource = (auth) => (auth.env ? `$${auth.env}` : auth.key ? "inline in config · use --env-key" : "none");
 
 function readJSONQuiet(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -292,4 +295,31 @@ export async function probeBoard({ api, key, local = {}, fetchImpl = fetch,
     } catch { /* Board diagnostics still stand without the local sync detail. */ }
   }
   return { ok: !!confirmed && !cleanupFailed, message: message + syncNote + (cleanupFailed ? " Cleanup unconfirmed. The short lease will expire." : "") };
+}
+
+/** This machine's hook health over the last `hours`, from ~/.memro/hooks/log.jsonl
+ * lines (#283): per event, how many ran and their p50/p95 milliseconds, plus
+ * how many went over budget or failed. */
+export function hookHealth(lines, { now = Date.now(), hours = 24 } = {}) {
+  const since = now - hours * 3_600_000;
+  const events = new Map();
+  let overBudget = 0, failed = 0;
+  for (const line of lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    const at = Date.parse(e.t || e.at || "");
+    if (!(at >= since)) continue;
+    if (e.outcome === "hook-done" && Number.isFinite(e.ms)) {
+      const list = events.get(e.event) || [];
+      list.push(e.ms);
+      events.set(e.event, list);
+    } else if (/over-budget$/.test(e.outcome || "")) overBudget++;
+    else if (/-failed$/.test(e.outcome || "")) failed++;
+  }
+  const pct = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
+  const rows = [...events].map(([event, ms]) => {
+    ms.sort((a, b) => a - b);
+    return { event, count: ms.length, p50: pct(ms, 0.5), p95: pct(ms, 0.95) };
+  }).sort((a, b) => b.count - a.count);
+  return { rows, overBudget, failed };
 }

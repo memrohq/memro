@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * Low-level HTTP client for the Memro API. One method per endpoint; most
  * code should use `Agent`, which keeps the credentials.

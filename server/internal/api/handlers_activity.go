@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -20,26 +23,34 @@ func (s *Server) coordinationSettingsGet(w http.ResponseWriter, r *http.Request)
 		httpError(w, http.StatusInternalServerError, "Failed to read settings")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"share_activity": on})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"share_activity": on})
 }
 
 // PUT /coordination/settings {"share_activity": bool}: off also deletes the
 // activity already shared.
 func (s *Server) coordinationSettingsPut(w http.ResponseWriter, r *http.Request) {
+	agent, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if agent.Team != nil && !agent.teamCan(permPolicyManage) {
+		httpError(w, http.StatusForbidden, "Your role in this team cannot manage activity settings")
+		return
+	}
 	var req struct {
 		ShareActivity *bool `json:"share_activity"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil || req.ShareActivity == nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil || req.ShareActivity == nil {
 		httpError(w, http.StatusBadRequest, "share_activity (true or false) is required")
 		return
 	}
-	scopeKey := coordinationScope(agentFrom(r))
+	scopeKey := coordinationScope(agent)
 	if err := s.store.SetShareActivity(r.Context(), scopeKey, *req.ShareActivity); err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to save settings")
 		return
 	}
 	s.changed(scopeKey)
-	writeJSON(w, http.StatusOK, map[string]any{"share_activity": *req.ShareActivity})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"share_activity": *req.ShareActivity})
 }
 
 // POST /coordination/activity {"activity": [{"session", "kind", "text"}]}:
@@ -49,7 +60,7 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Activity []store.Activity `json:"activity"`
 	}
-	if err := decodeJSON(body(r), &req); err != nil {
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
 		return
 	}
@@ -108,5 +119,5 @@ func (s *Server) coordinationActivityList(w http.ResponseWriter, r *http.Request
 		httpError(w, http.StatusInternalServerError, "Failed to list activity")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"activity": items})
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"activity": items})
 }

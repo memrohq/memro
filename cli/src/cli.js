@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { execFile, execFileSync, spawnSync } from "./child.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,16 +14,16 @@ import { localFile, readLocal } from "./local.js";
 import { installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
-import { rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { taskCommand } from "./tasks.js";
+import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -46,11 +49,16 @@ Usage
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli timeline <session>
+                             What one agent was told, claimed, warned about and did
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
                              Free a file an agent left held (a closed or crashed
                              window), by its name in \`agents\`, e.g. memro/README.md
+  npx memro-cli allow [folder] [--minutes N]
+                             Approve git writes by other agents into a worktree a
+                             live agent owns, for 10 minutes (when Memro blocked one)
   npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]
                              Hold a shared resource your agents and teammates use,
                              such as port/3000@laptop, migration/0054 or
@@ -59,9 +67,10 @@ Usage
                              holder; advisory only lets others know
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
-  npx memro-cli send <agent> <message>
+  npx memro-cli send <agent> <message> [--urgent]
                              Message an agent (a name from \`agents\`); Claude Code
-                             and Codex read it at the next prompt, tool call or stop
+                             and Codex read it at the next prompt, tool call or stop;
+                             --urgent stops its next tool call so it reads it first
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -74,6 +83,10 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
+                             Finish a board task by hand (or cancel it); task link
+                             <id> <pr-url> finishes it automatically when the PR
+                             merges or closes, which task sync, new and check notice
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -141,6 +154,8 @@ export function parseArgs(argv) {
       opts.yes = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
+    } else if (a === "--urgent" && opts.command === "send") {
+      opts.urgent = true;
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
@@ -188,7 +203,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -237,7 +252,7 @@ export function taskListText(result) {
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -250,7 +265,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
       options.allow_duplicate = true;
       continue;
     }
-    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine"] : ["--paths", "--repo", "--brief"];
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine", "--pr"] : ["--paths", "--repo", "--brief"];
     if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -259,12 +274,21 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     else if (name === "--brief") options.brief = value;
     else if (name === "--assignee") options.assignee = value;
     else if (name === "--machine") options.machine = value;
+    else if (name === "--pr") options.pr = value;
   }
   options.repo ||= repoIdentity(cwd);
   if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
   options.paths = normalizeTaskPaths(options.paths, options.repo);
   if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
+  if (options.pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(options.pr)) throw new Error("--pr needs a GitHub pull request URL");
+  // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
+  try {
+    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState });
+    for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
+  } catch {
+    // Best effort: without gh or the network the check still runs.
+  }
   const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
   if (verb === "new" && options.assignee) body.assignee = options.assignee;
   if (verb === "new" && options.machine) body.machine = options.machine;
@@ -288,6 +312,12 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     const lines = overlapLines(data?.overlaps || []);
     out(lines.length ? lines.join("\n") : "No overlapping work found.");
   } else {
+    if (options.pr && data?.id) {
+      const linked = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(data.id)}`, {
+        method: "PUT", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ pr_url: options.pr }),
+      });
+      if (!linked.ok) out(`Created the task, but couldn't link ${options.pr}; run \`memro task link ${data.id} ${options.pr}\`.`);
+    }
     const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
     out(lines.join("\n"));
   }
@@ -305,6 +335,13 @@ export function checkURL(url, what) {
 }
 
 async function request(api, route, { method = "GET", json, key } = {}) {
+  const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
+  if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
+    route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
+  }
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+    json = { ...json, repo_id: repoID, repo_name: repoOf(process.cwd()) };
+  }
   let res;
   try {
     res = await fetch(api + route, {
@@ -915,8 +952,9 @@ async function unclaimResource(opts) {
 
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
-  const message = words.join(" ").trim();
-  if (!to || !message) throw new Error("Usage: npx memro-cli send <agent> <message>  (names from `npx memro-cli agents`)");
+  // An urgent message stops the agent at its next tool call (#366).
+  const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
+  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/intent", {
     method: "POST",
@@ -1332,6 +1370,15 @@ async function doctor(opts) {
   if (boardFailed) process.exitCode = 1;
   ui.gap();
 
+  const health = readHookHealth();
+  if (health.rows.length || health.overBudget || health.failed) {
+    ui.line("Hooks on this machine, last 24 h");
+    for (const r of health.rows) ui.line(ui.c.dim(`  ${r.event.padEnd(18)} ${String(r.count).padStart(5)} runs · p50 ${r.p50} ms · p95 ${r.p95} ms`));
+    const trouble = [health.overBudget && `${health.overBudget} over budget`, health.failed && `${health.failed} failed`].filter(Boolean).join(" · ");
+    if (trouble) ui.warn(`  ${trouble} (see ~/.memro/hooks/log.jsonl)`);
+    ui.gap();
+  }
+
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
   const rows = await diagnose(clients, { cwd, inProject });
   if (!rows.length) {
@@ -1361,6 +1408,33 @@ async function doctor(opts) {
       : boardFailed ? "Account board needs attention." : "No errors found in configured integrations.",
     "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
+}
+
+function readHookHealth() {
+  const file = path.join(memroHome(), ".memro", "hooks", "log.jsonl");
+  const lines = [];
+  for (const f of [`${file}.1`, file]) {
+    try { lines.push(...fs.readFileSync(f, "utf8").split("\n")); } catch { /* no log yet */ }
+  }
+  return hookHealth(lines);
+}
+
+/** memro timeline <session>: what one agent was told, claimed, warned about and did (#283). */
+async function timeline(opts) {
+  const session = opts.args[0];
+  if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
+  const { api, key } = account(opts);
+  const data = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (data?.error || data?.message && !data?.timeline) throw new Error(data.error || data.message);
+  const entries = data?.timeline || [];
+  if (!entries.length) console.log(`No timeline entries for ${session}.`);
+  for (const e of entries) {
+    const when = new Date(e.at).toLocaleString();
+    console.log(`${when}  ${e.kind}${e.outcome ? ` · ${e.outcome}` : ""}${e.resource ? ` · ${e.resource}` : ""}${e.detail ? `  ${e.detail}` : ""}`);
+  }
+  for (const m of data?.machines || []) {
+    console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
+  }
 }
 
 async function disconnect(opts) {
@@ -1460,9 +1534,18 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "machines":
     case "agents": return agents(opts);
+    case "timeline": return timeline(opts);
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
+    case "allow": {
+      const minutes = opts.args.includes("--minutes") ? Number(opts.args[opts.args.indexOf("--minutes") + 1]) : 10;
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 120) throw new Error("--minutes must be between 1 and 120");
+      const dir = opts.args.find((a, i) => !a.startsWith("--") && opts.args[i - 1] !== "--minutes") || process.cwd();
+      const { root, until } = coordinationAllowWorktree(dir, minutes);
+      console.log(`Other sessions may change ${root} until ${until.toLocaleTimeString()}.`);
+      return;
+    }
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);

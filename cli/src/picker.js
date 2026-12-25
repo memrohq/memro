@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Small prompts for the terminal: multi-select, single-select and text. No
 // dependencies; the state logic is pure so it can be tested without a TTY.
 //

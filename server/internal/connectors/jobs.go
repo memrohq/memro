@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package connectors
 
 import (
@@ -20,6 +23,7 @@ const (
 	jobThread  = "thread"  // fetch one Slack thread (key: channel/ts)
 	jobRender  = "render"  // rebuild one Slack item's memories (key: item key)
 	jobItem    = "item"    // fetch one GitHub issue or pull request (key: repo/number)
+	jobDelete  = "delete"  // re-check and remove one Jira issue (key: issue key)
 )
 
 const (

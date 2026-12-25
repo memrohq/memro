@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 // End-to-end tests of the Jira, Linear, Notion, GitLab and Sentry
@@ -109,6 +112,8 @@ type fakeJira struct {
 	refuseRefresh bool            // answer invalid_grant
 	rejectOnce    map[string]bool // access tokens to answer 401 to once
 	searches      []url.Values
+	issueTokens   []string
+	missingIssues map[string]bool
 	n             int
 }
 
@@ -169,7 +174,13 @@ func (f *fakeJira) handler(t *testing.T) http.HandlerFunc {
 				_ = json.NewEncoder(w).Encode(map[string]any{"issues": []any{f.issue("ENG-3")}, "isLast": true})
 			}
 		case strings.HasPrefix(p, "/ex/jira/cloud-1/rest/api/3/issue/"):
-			_ = json.NewEncoder(w).Encode(f.issue(strings.TrimPrefix(p, "/ex/jira/cloud-1/rest/api/3/issue/")))
+			key := strings.TrimPrefix(p, "/ex/jira/cloud-1/rest/api/3/issue/")
+			f.issueTokens = append(f.issueTokens, tok)
+			if f.missingIssues[key] {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(f.issue(key))
 		case strings.HasPrefix(p, "/rest/api/3/search"):
 			t.Errorf("the removed /rest/api/3/search endpoint was called")
 			w.WriteHeader(http.StatusGone)
@@ -268,10 +279,39 @@ func TestJiraConnector(t *testing.T) {
 	if !strings.Contains(e.memoryText(), "Summary of ENG-5") {
 		t.Fatal("webhook issue not stored")
 	}
-	jiraHook(e, secret, "jira:issue_deleted", "ENG-5", "")
-	if strings.Contains(e.memoryText(), "Summary of ENG-5") {
-		t.Fatal("deleted issue still in memory")
+	if code := jiraHook(e, secret, "jira:issue_deleted", "ENG-5", ""); code != 200 {
+		t.Fatalf("delete event without a site id: %d", code)
 	}
+	e.drain()
+	if !strings.Contains(e.memoryText(), "Summary of ENG-5") {
+		t.Fatal("delete event without a site id removed another site's issue")
+	}
+	if code := jiraHook(e, secret, "jira:issue_deleted", "ENG-5", "https://api.atlassian.com/ex/jira/cloud-1/rest/api/3/issue/ENG-5"); code != 200 {
+		t.Fatalf("delete event for an existing issue: %d", code)
+	}
+	e.drain()
+	if !strings.Contains(e.memoryText(), "Summary of ENG-5") {
+		t.Fatal("delete event removed an issue that the connection still fetches")
+	}
+	f.mu.Lock()
+	if f.missingIssues == nil {
+		f.missingIssues = map[string]bool{}
+	}
+	f.missingIssues["ENG-5"] = true
+	f.mu.Unlock()
+	if code := jiraHook(e, secret, "jira:issue_deleted", "ENG-5", "https://api.atlassian.com/ex/jira/cloud-1/rest/api/3/issue/ENG-5"); code != 200 {
+		t.Fatalf("confirmed delete event: %d", code)
+	}
+	e.drain()
+	if strings.Contains(e.memoryText(), "Summary of ENG-5") {
+		t.Fatal("confirmed deleted issue still in memory")
+	}
+	f.mu.Lock()
+	if len(f.issueTokens) == 0 || f.issueTokens[len(f.issueTokens)-1] != f.access {
+		f.mu.Unlock()
+		t.Fatal("delete verification did not use this connection's current token")
+	}
+	f.mu.Unlock()
 
 	// A refused refresh revokes the connection: only a new sign-in helps.
 	f.rejectOnce[f.access] = true

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -5,6 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 import { run } from "../src/hook.js";
+
+// Hook logs and state go to a temporary home, never the developer's real ~/.memro.
+process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-budget-home-"));
 
 const stalledFetch = (_url, { signal } = {}) => new Promise((_resolve, reject) => {
   const abort = () => reject(signal.reason || new Error("stalled request aborted"));

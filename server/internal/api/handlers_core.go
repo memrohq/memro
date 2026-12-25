@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -36,6 +39,13 @@ func (s *Server) audit(r *http.Request, a Agent, action string, resourceID *stri
 // auditChange writes an audit row with who acted, through what, the content
 // before and after, and why (ADR 0032).
 func (s *Server) auditChange(r *http.Request, a Agent, action string, resourceID *string, before, after any, reason string) {
+	if resourceID != nil {
+		clean := redactAuditText(*resourceID)
+		resourceID = &clean
+	}
+	before = redactSecretValue(before)
+	after = redactSecretValue(after)
+	reason = redactAuditText(reason)
 	if err := s.store.Record(r.Context(), s.auditRecord(r, a, action, resourceID, before, after, reason)); err != nil {
 		slog.Error("audit log write failed", "action", action, "err", err)
 	}
@@ -626,7 +636,17 @@ func (s *Server) allowWrite(w http.ResponseWriter, r *http.Request, a Agent, n i
 		httpError(w, http.StatusForbidden, fmt.Sprintf("Unclaimed agents can store up to %d memories. Ask your person to claim this agent to lift the limit.", max)+s.unclaimedCapHint(a))
 		return false
 	}
-	if err := s.quota.AllowMemoryWrite(r.Context(), a.TenantID, a.ID, current, n); err != nil {
+	quotaCurrent := current
+	if limit, ok := s.memoryCapOverride(r, a); ok {
+		if limit > 0 && current+n > limit {
+			httpError(w, http.StatusForbidden, fmt.Sprintf("Memory cap reached (%d/agent). Remove an old memory or ask the account owner to raise the limit.", limit))
+			return false
+		}
+		// The override replaces only the count cap; the policy's other limits
+		// (for example a plan's storage) still apply.
+		quotaCurrent = 0
+	}
+	if err := s.quota.AllowMemoryWrite(r.Context(), a.TenantID, a.ID, quotaCurrent, n); err != nil {
 		if errors.Is(err, extension.ErrQuotaExceeded) {
 			httpError(w, http.StatusForbidden, err.Error())
 		} else {
@@ -783,6 +803,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "Invalid memory ID format")
 		return
 	}
+	archivedBy := a.ID
 	a = s.memoryOwner(r, a, id) // an owner or admin may delete a teammate's shared memory
 	reason := r.URL.Query().Get("reason")
 	purge, _ := strconv.ParseBool(r.URL.Query().Get("purge"))
@@ -795,7 +816,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		ok, fileID, err = s.store.PurgeMemory(r.Context(), id, a.ID, a.TenantID)
 	} else {
 		var row json.RawMessage
-		row, fileID, err = s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, reason)
+		row, fileID, err = s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, archivedBy, reason)
 		if ok = row != nil; ok {
 			var m domain.Memory
 			if json.Unmarshal(row, &m) == nil {
