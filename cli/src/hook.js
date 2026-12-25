@@ -1702,6 +1702,11 @@ const GIT_WIPES = /^(?:git\s+(?:-C\s+\S+\s+)?)(?:stash(?!\s+(?:list|show)\b)|res
  * (shellWritesAfter). */
 export function shellFiles(command = "") {
   const files = [];
+  // Commands that carry free text (a message, a task brief, a PR comment) write
+  // no files, and their text can hold quotes, > & | and newlines that would read
+  // as writes. Ignore everything from the first one on (#271).
+  const message = command.search(MESSAGE_COMMANDS);
+  if (message >= 0) command = command.slice(0, message);
   // PowerShell here-strings can contain arbitrary source, including nested
   // quotes, redirection operators and commands. Keep the outer redirects.
   command = command.replace(/@(["'])[ \t]*\r?\n[\s\S]*?^\1@/gm, '""');
@@ -1738,8 +1743,11 @@ export function shellFiles(command = "") {
   }
   return files
     .map((f) => f.replace(/^(["'])(.*)\1$/, "$2").replace(/[\uE000-\uE005]/g, (c) => UNQUOTED[c]))
-    .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`]/.test(f));
+    // Quote marks, & | or a newline left in a name mean a fragment of quoted text,
+    // not a file this reader can name.
+    .filter((f) => f && !f.startsWith("/dev/") && !/[*?$`'"&|\n\r]/.test(f));
 }
+const MESSAGE_COMMANDS = /(?:^|[\s;&|(])(?:(?:npx\s+(?:-y\s+)?)?memro(?:-cli)?(?:@\S+)?\s+(?:send|task|claim|unclaim|plan|rules)\b|herdr\s+agent\s+prompt\b|gh\s+(?:issue|pr)\s+(?:comment|create|edit|review)\b)/;
 // Options whose value is the next word, not a file.
 const VALUE_OPTS = { touch: ["-d", "-t", "-r"], cp: ["-t", "-S"], mv: ["-t", "-S"], ln: ["-t", "-S"] };
 const tilde = (p) => (p === "~" || /^~[\\/]/.test(p) ? path.join(os.homedir(), p.slice(1)) : p);
