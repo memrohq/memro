@@ -190,11 +190,16 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
   const late = new Promise((done) => { timer = setTimeout(() => done(LATE), Math.max(1, Math.floor(budgetMs * 0.8))); });
   // Start after arming the deadline. Several legacy sync probes can block the
   // event loop briefly; their configured child-process timeouts remain the cap.
+  const started = Date.now();
   const full = Promise.resolve().then(() => handle(input, cfg, tool));
   let outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-over-budget" : `${input.hook_event_name || "hook"}-over-budget`;
   try {
     const out = await Promise.race([full, late]);
-    if (out !== LATE) return out;
+    if (out !== LATE) {
+      // How long each event took, for `memro doctor` (#283).
+      log({ tool, event: input.hook_event_name || "hook", outcome: "hook-done", ms: Date.now() - started }, true);
+      return out;
+    }
   } catch {
     outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-failed" : `${input.hook_event_name || "hook"}-failed`;
   } finally {
