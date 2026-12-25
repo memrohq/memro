@@ -81,6 +81,29 @@ func TestPersonConflictNoticeAppearsOnlyForInvolvedMembers(t *testing.T) {
 			t.Fatalf("%s conflict inbox = %+v", tc.person.email, found)
 		}
 	}
+
+	var ownerNoticeID string
+	for _, item := range inbox(owner) {
+		if item.Kind == "person_conflict" {
+			ownerNoticeID = item.ID
+			break
+		}
+	}
+	if ownerNoticeID == "" {
+		t.Fatal("owner conflict notice missing before dismissal")
+	}
+	code, body = e.do(nil, "", "POST", "/coordination/inbox/"+ownerNoticeID+"/dismiss", nil, bearer(member.key))
+	e.must(404, code, body, "non-recipient cannot dismiss a person notice")
+	code, body = e.do(nil, "", "POST", "/coordination/inbox/"+ownerNoticeID+"/dismiss", nil, bearer(owner.key))
+	e.must(204, code, body, "recipient dismisses a person notice")
+	for _, item := range inbox(owner) {
+		if item.Kind == "person_conflict" && item.ID == ownerNoticeID {
+			t.Fatalf("dismissed notice still appears in owner inbox: %+v", item)
+		}
+	}
+	if code, body := e.do(nil, "", "POST", "/coordination/inbox/"+ownerNoticeID+"/dismiss", nil, bearer(owner.key)); code != 404 {
+		t.Fatalf("repeat dismissal status = %d body=%s, want 404", code, body)
+	}
 	for _, item := range inbox(uninvolved) {
 		if item.Kind == "person_conflict" {
 			t.Fatalf("uninvolved member received a person notice: %+v", item)

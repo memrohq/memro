@@ -689,6 +689,10 @@ for team chat integrations.
 
 → `{"items": [{"id", "kind", "session", "machine", "task", "detail", "since", "approval"?, "remote"?, "other_person"?, "other_session"?, "resource"?, "suggested_order"?, "suggestions"?}]}`
 
+`POST /coordination/inbox/{id}/dismiss` dismisses a person-level conflict item
+for its recipient and returns `204`. Other people and missing or expired items
+receive `404`.
+
 ### 🔒 `PUT /devices/quiet-hours`
 
 `{"token", "start": "22:00", "end": "07:30", "time_zone": "Asia/Kolkata"}`

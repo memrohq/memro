@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
@@ -43,6 +44,30 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 		leases = visible
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": store.InboxItems(leases, personNotices...)})
+}
+
+// POST /coordination/inbox/{id}/dismiss hides one person-level conflict notice.
+func (s *Server) coordinationInboxDismiss(w http.ResponseWriter, r *http.Request) {
+	agent := agentFrom(r)
+	if agent.UserID == nil || agent.RunClaims != nil {
+		http.NotFound(w, r)
+		return
+	}
+	noticeID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	dismissed, err := s.store.DismissCoordinationPersonConflictNotice(r.Context(), noticeID, *agent.UserID)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to dismiss the inbox item")
+		return
+	}
+	if !dismissed {
+		http.NotFound(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 var clockTime = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)

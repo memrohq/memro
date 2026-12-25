@@ -110,7 +110,7 @@ func sessionPerson(ctx context.Context, tx pgx.Tx, scope, session, currentSessio
 	return owner, rows.Err()
 }
 
-// CoordinationPersonConflictNotices returns unexpired notices for this person
+// CoordinationPersonConflictNotices returns visible notices for this person
 // and scope. The route already checks team/project membership before calling.
 func (s *Store) CoordinationPersonConflictNotices(ctx context.Context, scope string, userID uuid.UUID, limit int) ([]PersonConflictNotice, error) {
 	if limit < 1 || limit > 100 {
@@ -118,7 +118,7 @@ func (s *Store) CoordinationPersonConflictNotices(ctx context.Context, scope str
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT n.id,n.session,n.other_session,u.email,n.resource,n.message,n.suggested_order,n.suggestions,n.created_at
 		FROM coordination_person_conflict_notices n JOIN users u ON u.id=n.other_user_id
-		WHERE n.scope_key=$1 AND n.recipient_user_id=$2 AND n.expires_at>NOW()
+		WHERE n.scope_key=$1 AND n.recipient_user_id=$2 AND n.expires_at>NOW() AND n.dismissed_at IS NULL
 		ORDER BY n.created_at DESC,n.id DESC LIMIT $3`, scope, userID, limit)
 	if err != nil {
 		return nil, err
@@ -137,4 +137,17 @@ func (s *Store) CoordinationPersonConflictNotices(ctx context.Context, scope str
 		notices = append(notices, notice)
 	}
 	return notices, rows.Err()
+}
+
+// DismissCoordinationPersonConflictNotice dismisses an inbox item only for its
+// recipient. The boolean deliberately does not distinguish a missing notice
+// from one owned by another person.
+func (s *Store) DismissCoordinationPersonConflictNotice(ctx context.Context, noticeID, userID uuid.UUID) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `UPDATE coordination_person_conflict_notices
+		SET dismissed_at=NOW()
+		WHERE id=$1 AND recipient_user_id=$2 AND dismissed_at IS NULL AND expires_at>NOW()`, noticeID, userID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
