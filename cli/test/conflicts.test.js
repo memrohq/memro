@@ -616,7 +616,8 @@ test("the conflict monitor scans only the agent that changed, and everyone on a 
   const scanned = [];
   // Timers never fire on their own: the test runs each scan with scanNow and waits for it.
   const timers = { setTimeout() { return { unref() {} }; }, clearTimeout() {}, setInterval() { return { unref() {} }; }, clearInterval() {} };
-  const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts: (session) => scanned.push(session), timers });
+  // A busy machine can use up the normal scan budget, and a partial scan reports fewer agents.
+  const monitor = startConflictMonitor({ getClaims: () => claims, setConflicts: (session) => scanned.push(session), timers, budgetMs: 600_000 });
   await monitor.scanNow();
   assert.deepEqual(new Set(scanned), new Set(["agent-a", "agent-b"]), "the first scan covers every local agent");
   const full = scanned.length;

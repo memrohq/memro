@@ -944,6 +944,7 @@ export function startConflictMonitor({
   probeTerminal = probeClosedTerminal,
   endSession = () => {},
   timers = globalThis,
+  budgetMs = DETECT_BUDGET_MS,
 }) {
   // Sessions whose status changed since the last scan; none means scan every local agent.
   let changedSessions = new Set();
@@ -988,7 +989,7 @@ export function startConflictMonitor({
       const cwd = fs.existsSync(agent.checkout.slice(0, at)) ? agent.checkout.slice(0, at) : "";
       if (!cwd) continue;
       currentSession = agent.session;
-      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify });
+      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify, budgetMs });
     }
   };
   const scheduler = createConflictScheduler(scan, { debounceMs, everyMs, timers });
