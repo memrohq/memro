@@ -670,6 +670,25 @@ Coordination requests and synced rows with a registered `repo_id` use that
 project's scope and require project membership. Requests and rows without
 `repo_id` remain in the team scope.
 
+### 🔒 `GET /coordination/inbox`
+
+Everything waiting on the person across machines and tools, built from agents'
+status: `approval` (a permission prompt, with `approval.request_id`,
+`action_digest`, `tool`, `summary` and the `remote` run fields that
+`POST /coordination/commands` needs to approve or deny it), `question` (an agent
+waiting for you), `conflict` (a predicted overlap) and `tests_failed`. Approvals
+come first, then the oldest. An item disappears once the agent's status
+changes, so an answer from any device clears it everywhere.
+
+→ `{"items": [{"id", "kind", "session", "machine", "task", "detail", "since", "approval"?, "remote"?}]}`
+
+### 🔒 `PUT /devices/quiet-hours`
+
+`{"token", "start": "22:00", "end": "07:30", "time_zone": "Asia/Kolkata"}`
+silences push on that phone during the window (it may wrap past midnight).
+Empty `start` and `end` clear it. What arrives meanwhile waits in the inbox.
+`404` when the token isn't registered for this account.
+
 ### 🔒 `POST /coordination/sync`
 
 Replace this machine's team and project presence snapshots. The request may

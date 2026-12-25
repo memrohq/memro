@@ -314,6 +314,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("GET /coordination/board", s.coordinationBoard)
+	protected("GET /coordination/inbox", s.coordinationInbox)
 	protected("POST /coordination/intent", s.coordinationIntent)
 	protected("POST /coordination/conflict-notice", s.coordinationConflictNotice)
 	protected("POST /coordination/events", s.coordinationEventsPost)
@@ -370,6 +371,7 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /coordination/workers/budget", s.coordinationWorkerBudgets)
 	protected("POST /devices", s.registerDevice)
 	protected("DELETE /devices", s.unregisterDevice)
+	protected("PUT /devices/quiet-hours", s.setQuietHours)
 
 	for pattern, h := range s.extra {
 		mux.Handle(pattern, s.chargeIP(h))
