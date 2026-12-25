@@ -128,6 +128,9 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				}
 				rank := high
 				switch {
+				case isContractName(u.Name) && file == "":
+					// Schema, route and env contracts (#291) are matched by their
+					// namespaced name; a caller can't name the migration or table file.
 				case file == "" || d.file == "":
 					rank = low
 				case file != d.file:
@@ -264,4 +267,15 @@ func (c SymbolConflict) Notice() string {
 		"Coordinate before either lands: the user of %s should rebase after %s lands, or %s should keep the old signature.",
 		c.ChangedBy, c.ChangedBranch, c.Symbol, where, strings.Join(c.Changes, ", "), c.UsedBy, c.UsedBranch, used,
 		c.Symbol, c.ChangedBranch, c.ChangedBy)
+}
+
+// isContractName reports a schema, route or env contract (#291), published
+// with a namespaced name instead of a code identifier.
+func isContractName(name string) bool {
+	for _, prefix := range []string{"column:", "table:", "route:", "env:"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
