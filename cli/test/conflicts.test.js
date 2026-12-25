@@ -364,6 +364,27 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   }
 });
 
+test("an old feature branch in the primary checkout doesn't add main's lines to a conflict", async () => {
+  const { repo, worktrees } = setup("old-primary", { multiFile: false });
+  const [a, b] = Object.values(worktrees).map((tree) => tree.dir);
+  // The primary checkout sits on a branch from before main changed line one.
+  git(repo, "branch", "old-fix");
+  const body = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  fs.writeFileSync(path.join(repo, "Dockerfile"), ["changed on main", ...body].join("\n") + "\n");
+  git(repo, "commit", "-qam", "main moves");
+  git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+  for (const dir of [a, b]) {
+    git(dir, "reset", "-q", "--hard", "main");
+    git(dir, "clean", "-qfd");
+    fs.writeFileSync(path.join(dir, "Dockerfile"), ["changed on main", ...body.slice(0, 19), `last line by ${path.basename(dir)}`].join("\n") + "\n");
+    git(dir, "commit", "-qam", "edit the last line");
+  }
+  git(repo, "checkout", "-q", "old-fix");
+  const tag = (dir) => ({ checkout: `${dir}@${os.hostname()}`, branch: "" });
+  const files = await predictLocalPair({ cwd: a, first: tag(a), second: tag(b), root: a, firstRoot: a, secondRoot: b });
+  assert.deepEqual(files.map((f) => [f.path, f.lines]), [["Dockerfile", ["21-21"]]]);
+});
+
 test("inherited main changes belong to neither agent, even if they edit the same file elsewhere", async (t) => {
   const { repo, worktrees } = setup("inherited-main", { multiFile: false, uncommittedSession: "agent-b" });
   const oldHome = process.env.MEMRO_HOME;
