@@ -2224,3 +2224,18 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
   await handle({ hook_event_name: "SessionEnd", session_id: "plan0000", cwd: "/w", reason: "exit" }, cfg);
   assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
 });
+
+test("shellFiles never claims files from message text or task commands (#271)", () => {
+  // Strings seen on the Windows board, which became junk file holds.
+  for (const command of [
+    `npx memro-cli send claude-code:abc "Please confirm on a live OpenCode before merging. Don't read it > now & | ok"`,
+    `npx -y memro-cli@0.1.18 send codex:1 'it can't read it > memro/t'`,
+    "npx memro-cli task show tsk_172962fc892b41a4b5921199b95b383b",
+    `herdr agent prompt w1:p13 "write the result > out.txt and rm old.txt"`,
+    `gh pr comment 12 --body "see a > b and rm c"`,
+  ]) assert.deepEqual(shellFiles(command), [], command);
+  // Writes before the message command still count.
+  assert.deepEqual(shellFiles(`echo done > notes.md && npx memro-cli send x "moved > here"`), ["notes.md"]);
+  // A fragment with a quote, & or | is never a file name.
+  assert.deepEqual(shellFiles(`echo x > "memro/'"`), []);
+});
