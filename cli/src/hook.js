@@ -1177,6 +1177,19 @@ const formatMessages = (msgs, session) => {
   ].filter(Boolean).join("\n\n");
 };
 
+// Urgent messages start with "URGENT: " (memro send --urgent). A tool call
+// checks for them at most every URGENT_CHECK_MS, so tool calls stay fast.
+const URGENT = /^URGENT: /;
+const URGENT_CHECK_MS = Number(process.env.MEMRO_URGENT_CHECK_MS) || 5000;
+async function urgentMessages(cfg, session, now = Date.now()) {
+  const state = readState(session);
+  if (now - Number(state.urgent_checked_at || 0) < URGENT_CHECK_MS) return [];
+  writeState(session, { ...state, urgent_checked_at: now });
+  const active = await call(cfg, "/coordination/active", undefined, session).catch(() => null);
+  const urgent = (active?.intents || []).filter((m) => URGENT.test(String(m.intent || "")));
+  return unread(urgent, session); // marks them read, so each stops one call only
+}
+
 const deny = (reason) => ({
   hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
 });
@@ -1582,7 +1595,14 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   // A window from before this hook has a task file but no state file yet.
   await refreshToolStatus(input, cfg, session, tool, activityStep(input, tool), workspaceFor);
   // Plugins report every tool call for activity; only edits from tools Memro guards claim files.
+  // They can't block a call either, so their urgent messages arrive at the next prompt.
   if (input.status_only) return null;
+  // An urgent message (#366) stops this one tool call so the agent reads it first.
+  const urgent = await urgentMessages(cfg, session);
+  if (urgent.length) {
+    return deny(`URGENT ${urgent.length > 1 ? "messages" : "message"} via Memro (you are ${session}). Read before you continue; ` +
+      `then retry this step or change course:\n${messageLines(urgent)}\nTo reply: npx memro-cli send <from> "<reply>" --from ${session}`);
+  }
   if (MEMRO_MEMORY.test(input.tool_name || "")) {
     // The MCP server can't see the folder, so the hook names the project: recall
     // then finds this project's and global memories, never another project's.
