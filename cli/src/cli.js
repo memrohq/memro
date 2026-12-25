@@ -17,7 +17,7 @@ import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRe
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -49,6 +49,8 @@ Usage
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli timeline <session>
+                             What one agent was told, claimed, warned about and did
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
@@ -198,7 +200,7 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow"].includes(opts.command)) {
+    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1364,6 +1366,15 @@ async function doctor(opts) {
   if (boardFailed) process.exitCode = 1;
   ui.gap();
 
+  const health = readHookHealth();
+  if (health.rows.length || health.overBudget || health.failed) {
+    ui.line("Hooks on this machine, last 24 h");
+    for (const r of health.rows) ui.line(ui.c.dim(`  ${r.event.padEnd(18)} ${String(r.count).padStart(5)} runs · p50 ${r.p50} ms · p95 ${r.p95} ms`));
+    const trouble = [health.overBudget && `${health.overBudget} over budget`, health.failed && `${health.failed} failed`].filter(Boolean).join(" · ");
+    if (trouble) ui.warn(`  ${trouble} (see ~/.memro/hooks/log.jsonl)`);
+    ui.gap();
+  }
+
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
   const rows = await diagnose(clients, { cwd, inProject });
   if (!rows.length) {
@@ -1393,6 +1404,33 @@ async function doctor(opts) {
       : boardFailed ? "Account board needs attention." : "No errors found in configured integrations.",
     "This reads each tool's config and asks the Memro server directly; restart a tool after changing its config or installing Node.",
   );
+}
+
+function readHookHealth() {
+  const file = path.join(memroHome(), ".memro", "hooks", "log.jsonl");
+  const lines = [];
+  for (const f of [`${file}.1`, file]) {
+    try { lines.push(...fs.readFileSync(f, "utf8").split("\n")); } catch { /* no log yet */ }
+  }
+  return hookHealth(lines);
+}
+
+/** memro timeline <session>: what one agent was told, claimed, warned about and did (#283). */
+async function timeline(opts) {
+  const session = opts.args[0];
+  if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
+  const { api, key } = account(opts);
+  const data = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (data?.error || data?.message && !data?.timeline) throw new Error(data.error || data.message);
+  const entries = data?.timeline || [];
+  if (!entries.length) console.log(`No timeline entries for ${session}.`);
+  for (const e of entries) {
+    const when = new Date(e.at).toLocaleString();
+    console.log(`${when}  ${e.kind}${e.outcome ? ` · ${e.outcome}` : ""}${e.resource ? ` · ${e.resource}` : ""}${e.detail ? `  ${e.detail}` : ""}`);
+  }
+  for (const m of data?.machines || []) {
+    console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
+  }
 }
 
 async function disconnect(opts) {
@@ -1492,6 +1530,7 @@ export async function main(argv) {
     case "disconnect": return disconnect(opts);
     case "machines":
     case "agents": return agents(opts);
+    case "timeline": return timeline(opts);
     case "send": return send(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);

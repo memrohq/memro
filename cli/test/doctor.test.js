@@ -234,3 +234,24 @@ test("the hook adds the project to exactly the MCP tools that take one", async (
   assert.deepEqual(hookTools, mcpTools);
   assert.match(server, /\["project_id"\] = PROJECT_PROP/, "the field the hook fills is the one the server reads");
 });
+
+test("hookHealth reports per-event p50/p95 and problems from the last day (#283)", async () => {
+  const { hookHealth } = await import("../src/doctor.js");
+  const now = Date.parse("2026-12-25T12:00:00Z");
+  const at = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const lines = [
+    ...[10, 20, 30, 40, 900].map((ms, i) => JSON.stringify({ t: at(i + 1), event: "PreToolUse", outcome: "hook-done", ms })),
+    ...[100, 200].map((ms, i) => JSON.stringify({ t: at(i + 1), event: "UserPromptSubmit", outcome: "hook-done", ms })),
+    JSON.stringify({ t: at(3), outcome: "prompt-over-budget" }),
+    JSON.stringify({ t: at(4), outcome: "PreToolUse-failed" }),
+    JSON.stringify({ t: at(60 * 30), event: "PreToolUse", outcome: "hook-done", ms: 5 }), // older than a day
+    "not json",
+  ];
+  const { rows, overBudget, failed } = hookHealth(lines, { now });
+  assert.deepEqual(rows, [
+    { event: "PreToolUse", count: 5, p50: 30, p95: 900 },
+    { event: "UserPromptSubmit", count: 2, p50: 200, p95: 200 },
+  ]);
+  assert.equal(overBudget, 1);
+  assert.equal(failed, 1);
+});

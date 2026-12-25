@@ -9,6 +9,9 @@ import path from "node:path";
 import "../test-support/workspace-env.js";
 import { run } from "../src/hook.js";
 
+// Hook logs and state go to a temporary home, never the developer's real ~/.memro.
+process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-budget-home-"));
+
 const stalledFetch = (_url, { signal } = {}) => new Promise((_resolve, reject) => {
   const abort = () => reject(signal.reason || new Error("stalled request aborted"));
   if (signal?.aborted) abort();
