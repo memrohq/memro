@@ -2385,6 +2385,9 @@ async function notifyConflictPair(cfg, session, other, resource, cwd, tool) {
 }
 
 export async function main(stdin = process.stdin, stdout = process.stdout) {
+  // Hooks only read the checkout. A Git call stopped at its timeout must not
+  // leave a lock that blocks the user's own Git.
+  process.env.GIT_OPTIONAL_LOCKS ??= "0";
   let text = "";
   for await (const chunk of stdin) text += chunk;
   try {
