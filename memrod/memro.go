@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,11 +65,15 @@ var localRoutes = map[string]bool{"/coordination/claim": true, "/coordination/re
 // loadConfig reads the key `memro connect` saved, or $MEMRO_API_KEY / $MEMRO_API_URL.
 func loadConfig() (*memro, error) {
 	var creds struct {
-		APIKey string `json:"api_key"`
-		APIURL string `json:"api_url"`
+		APIKey   string `json:"api_key"`
+		APIURL   string `json:"api_url"`
+		KeyStore string `json:"api_key_store"`
 	}
 	if b, err := os.ReadFile(memroDir("credentials.json")); err == nil {
 		_ = json.Unmarshal(b, &creds)
+	}
+	if creds.APIKey == "" && creds.KeyStore == "keychain" && os.Getenv("MEMRO_API_KEY") == "" {
+		creds.APIKey = keychainKey(strings.TrimRight(cmp(creds.APIURL, "https://api.memro.co"), "/"))
 	}
 	key := cmp(os.Getenv("MEMRO_API_KEY"), creds.APIKey)
 	if key == "" {
@@ -75,6 +81,24 @@ func loadConfig() (*memro, error) {
 	}
 	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), creds.APIURL, "https://api.memro.co"), "/")
 	return &memro{api: api, key: key, client: &http.Client{Timeout: 10 * time.Second}}, nil
+}
+
+// keychainKey reads the key memro-cli moved into the OS keychain (#284).
+func keychainKey(account string) string {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("security", "find-generic-password", "-s", "memro", "-a", account, "-w")
+	case "linux":
+		cmd = exec.Command("secret-tool", "lookup", "service", "memro", "account", account)
+	default:
+		return ""
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func cmp(v ...string) string {
