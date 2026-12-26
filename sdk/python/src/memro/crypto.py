@@ -93,6 +93,10 @@ def _leading_zero_bits(digest: bytes) -> int:
     return n
 
 
+# About 256 times the default; the server chooses the difficulty.
+MAX_POW_DIFFICULTY = 28
+
+
 def solve_pow(public_key: str, difficulty: int, timestamp: int = None) -> Tuple[int, str]:
     """
     Proof-of-work for registering an agent (ADR 0013): a nonce whose SHA-256
@@ -100,6 +104,9 @@ def solve_pow(public_key: str, difficulty: int, timestamp: int = None) -> Tuple[
     `difficulty` zero bits. Returns (timestamp, nonce). Difficulty 20 takes
     about a second.
     """
+    if not difficulty <= MAX_POW_DIFFICULTY:
+        raise ValueError(f"memro: the server asks for proof-of-work difficulty {difficulty}, "
+                         f"above the {MAX_POW_DIFFICULTY} this SDK accepts")
     if timestamp is None:
         timestamp = int(time.time())
     base = hashlib.sha256(f"{POW_PREFIX}:{public_key}:{timestamp}:".encode())
