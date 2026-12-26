@@ -479,7 +479,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       res.end(body == null ? "" : typeof body === "string" ? body : JSON.stringify(body));
     };
     const url = new URL(req.url, "http://127.0.0.1");
-    if (url.pathname === "/health") return send(200, { ok: true, machine_id: machine });
+    // The proof shows the hook it reached this coordinator (it holds the token),
+    // not something else that took the port after it stopped.
+    if (url.pathname === "/health") {
+      const nonce = url.searchParams.get("nonce") || "";
+      return send(200, { ok: true, machine_id: machine, ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}) });
+    }
     if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
       return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt(), last_sync: lastSync });
     }

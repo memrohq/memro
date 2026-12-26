@@ -10,6 +10,18 @@ import { execFile, execFileSync } from "./child.js";
 import { createHash } from "node:crypto";
 import { memroHome } from "./home.js";
 
+// Untracked files can be anything a tool or repository put there: count lines only
+// in regular files (not links, pipes or devices), reading at most 1 MB.
+const MAX_UNTRACKED_BYTES = 1 << 20;
+function untrackedLines(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return 0;
+    if (st.size > MAX_UNTRACKED_BYTES) return 1; // still reported as changed, just not read
+    return fs.readFileSync(file, "utf8").split(/\r?\n/).length;
+  } catch { return 0; }
+}
+
 export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
 // Compare only stamps from the same session and machine. Older clients have
@@ -160,8 +172,8 @@ export function changedRanges(cwd) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
-    let count = 0;
-    try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
+    const count = untrackedLines(path.join(top, rel));
+    if (!count) continue;
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
   return out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) }));
@@ -257,8 +269,8 @@ async function computeChangedRangesAsync(root, head) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
-    let count = 0;
-    try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
+    const count = untrackedLines(path.join(top, rel));
+    if (!count) continue;
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
   return { mergeBase, files: out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) })) };

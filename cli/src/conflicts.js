@@ -1113,12 +1113,15 @@ function conflictAdvice(session, notices) {
     const match = PREDICTION.exec(message.intent);
     if (!match) continue;
     const peer = message.session_id === "memro-conflicts" ? match[1] : message.session_id;
-    if (!peer || peer === session || pending.has(peer)) continue;
-    const details = match[2];
-    const files = details.split(/, (?=[^,]+:\d)/).flatMap((part) => {
-      const parsed = part.match(/^(.*?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)/);
+    if (!peer || peer === session || pending.has(peer) || !/^[\w.@-]+(?::[\w.@-]+)*$/.test(peer)) continue;
+    // The message is another agent's text: only well-formed file:lines pairs are
+    // repeated, so nothing else can pass as Memro's own advice.
+    const files = match[2].split(/, (?=[^,]+:\d)/).flatMap((part) => {
+      const parsed = part.match(/^([\w./@+-]{1,300}):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/);
       return parsed ? [{ path: parsed[1], lines: parsed[2].split(",") }] : [];
     });
+    if (!files.length) continue;
+    const details = files.map((f) => `${f.path}:${f.lines.join(",")}`).join(", ");
     pending.set(peer, { signature: conflictSignature(files), details });
   }
   const seen = new Map(state.conflict_advice_seen || []);
