@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +25,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
@@ -63,7 +65,7 @@ func quotaLine(q *boardQuota, now time.Time) string {
 		line += " (limit reached)"
 	}
 	if at, err := time.Parse(time.RFC3339, q.ResetsAt); err == nil && at.After(now) {
-		h := int(at.Sub(now).Hours() + 0.999)
+		h := int(math.Ceil(at.Sub(now).Hours())) // like the CLI's Math.ceil
 		if h < 48 {
 			line += fmt.Sprintf(" · resets in %dh", h)
 		} else {
@@ -253,9 +255,10 @@ func renderAgents(agents []boardAgent, width, sel int) string {
 			machine = a.Machine
 			b.WriteString("\n" + styleTitle.Render(boardClip(machine, width)) + "\n")
 		}
-		detail := cmp(a.Now, a.Task)
+		// Other agents write these: strip control characters before styling.
+		detail := clean(cmp(a.Now, a.Task))
 		if a.Branch != "" {
-			detail = a.Branch + " · " + detail
+			detail = clean(a.Branch) + " · " + detail
 		}
 		held := ""
 		if a.Files > 0 {
@@ -269,14 +272,17 @@ func renderAgents(agents []boardAgent, width, sel int) string {
 		if i == sel {
 			mark = "›"
 		}
-		if q := quotaLine(a.Quota, time.Now()); q != "" {
-			if *a.Quota.UsedPercent >= 90 { // close to the limit: time to move the work
-				q = styleWaiting.Render(q)
-			}
-			held += " · " + q
-		}
+		quota := quotaLine(a.Quota, time.Now())
 		line := fmt.Sprintf("%s %s %s  %s%s", mark, stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
-		b.WriteString(boardClip(line, width+20) + "\n")
+		// Fields are cleaned above (boardClip); the styled row is cut by visible
+		// width, keeping its colour codes intact.
+		b.WriteString(ansi.Truncate(line, width, "…") + "\n")
+		if quota != "" { // its own line, so a long task can't push it off the screen
+			if *a.Quota.UsedPercent >= 90 { // close to the limit: time to move the work
+				quota = styleWaiting.Render(quota)
+			}
+			b.WriteString(ansi.Truncate("    "+quota, width, "…") + "\n")
+		}
 	}
 	return b.String()
 }
@@ -463,13 +469,13 @@ func renderInbox(items []boardInboxItem, width int) string {
 	for _, it := range items {
 		what := cmp(label[it.Kind], it.Kind)
 		if it.Kind == "person_conflict" && it.OtherPerson != "" {
-			what += " " + it.OtherPerson + "'s agent"
+			what += " " + clean(it.OtherPerson) + "'s agent"
 		}
 		head := stateStyle("waiting").Render(boardClip(it.Session, 32)) + " " + what
 		if it.Machine != "" {
-			head += styleDim.Render(" · " + it.Machine)
+			head += styleDim.Render(" · " + clean(it.Machine))
 		}
-		b.WriteString(boardClip(head, width+20) + "\n")
+		b.WriteString(ansi.Truncate(head, width, "…") + "\n")
 		if detail := cmp(it.Detail, it.Resource); detail != "" {
 			b.WriteString("    " + boardClip(detail, width-4) + "\n")
 		}
