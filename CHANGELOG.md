@@ -7,6 +7,46 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.13] - 2026-12-26
+
+This release includes `memro-cli` 0.1.20 and `memro` (Python) 0.2.4. `memro-mcp` and `@memro/sdk` are unchanged.
+
+### Works with no account
+
+- **Offline mode** (`npx memro-cli connect --offline`): agents on one machine coordinate, claim files, message each other and keep memory with no account and no network. Nothing is sent anywhere. [#426](https://github.com/memrohq/memro/pull/426) [#431](https://github.com/memrohq/memro/pull/431)
+- **`memro remember` and `memro recall`** save and find a fact from the terminal, offline or with an account. [#431](https://github.com/memrohq/memro/pull/431)
+- **Moving to an account**: running `npx memro-cli connect` later moves the machine's offline memories into your account and starts syncing. [#432](https://github.com/memrohq/memro/pull/432)
+
+### Teams and security
+
+- **Team rules reach every member's agents**, and recall labels each result as personal or team memory. [#442](https://github.com/memrohq/memro/pull/442)
+- **The API key lives in the OS keychain** (macOS Keychain, Windows Credential Manager, Linux Secret Service) instead of `~/.memro/credentials.json`; running `connect` moves an existing key. [#436](https://github.com/memrohq/memro/pull/436)
+- **Pair a phone by QR code**: `connect` prints a QR code for approving the device, and the server side of phone pairing is in place. [#417](https://github.com/memrohq/memro/pull/417) [#427](https://github.com/memrohq/memro/pull/427)
+- **Adding or removing a phone for push is audited.** [#404](https://github.com/memrohq/memro/pull/404)
+
+### The board
+
+- **An Inbox tab** of what's waiting on you, with quiet hours for push notifications. [#425](https://github.com/memrohq/memro/pull/425) [#433](https://github.com/memrohq/memro/pull/433)
+- **Files and Conflicts tabs**, open PRs, a timeline and a bell. [#422](https://github.com/memrohq/memro/pull/422)
+- **Live updates** from the coordination stream instead of polling. [#430](https://github.com/memrohq/memro/pull/430)
+- **Each agent's usage limit**: Codex's remaining quota, and the account's limits on its own line. [#416](https://github.com/memrohq/memro/pull/416) [#437](https://github.com/memrohq/memro/pull/437) [#438](https://github.com/memrohq/memro/pull/438)
+- **Keys to act on an agent**: approve, deny, message, urgent, and `r` to release its file holds after confirming. [#411](https://github.com/memrohq/memro/pull/411) [#435](https://github.com/memrohq/memro/pull/435)
+
+### Agents and machines
+
+- **Approve or deny a Claude Code permission prompt from another device.** [#399](https://github.com/memrohq/memro/pull/399)
+- **Agents start or announce their next assigned task** when a turn ends (off by default), and an idle agent is woken for a task assigned to it. [#403](https://github.com/memrohq/memro/pull/403) [#409](https://github.com/memrohq/memro/pull/409)
+- **Antigravity**: its hooks are written in the shape it parses, and idle Antigravity agents are woken for Memro messages. [#439](https://github.com/memrohq/memro/pull/439) [#440](https://github.com/memrohq/memro/pull/440)
+- **Set up Memro on another machine over SSH** (`memro ssh`). [#424](https://github.com/memrohq/memro/pull/424) [#410](https://github.com/memrohq/memro/pull/410)
+- **People are notified about coordination conflicts**, and can dismiss them. [#429](https://github.com/memrohq/memro/pull/429)
+- **`memro summary`**: what your agents did in a period; `memro timeline` shows its entries again. [#406](https://github.com/memrohq/memro/pull/406) [#408](https://github.com/memrohq/memro/pull/408)
+- **Coordination metrics**: stale blocks, lost tasks and recovery time. [#402](https://github.com/memrohq/memro/pull/402)
+- **Project memory backfill** (ADR 0044 step 8). [#423](https://github.com/memrohq/memro/pull/423) [#428](https://github.com/memrohq/memro/pull/428)
+- **Conflict snapshots no longer lock the real Git index.** [#419](https://github.com/memrohq/memro/pull/419)
+- **A README that shows how Memro works**, with diagrams. [#443](https://github.com/memrohq/memro/pull/443) [#445](https://github.com/memrohq/memro/pull/445)
+
+### Also in this release
+
 - **An old branch in your main folder no longer causes false conflict warnings** (`memro-cli`): once a worktree branch was pushed with `git push -u`, its changes were measured from whatever the main folder had checked out. An old branch there made everything merged since look like that agent's work, up to 100 files on the board, and warned other agents about files it never touched.
 - **Another session's message is no longer shown as your agent's task** (`memro-cli`): the board keeps the task you gave it, and a sentence in such a message can't be saved as one of your rules.
 - **Hermes Agent: one-step setup** (`memro` for Python): `hermes memory setup memro` signs in through the browser, with no key to paste. `integrations/hermes` is the plugin folder for Hermes' catalog ([#368](https://github.com/memrohq/memro/issues/368)).
