@@ -35,6 +35,28 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   assert.match(lines[0], /Moved 501 offline memories/);
 });
 
+test("a retry after a failed batch sends only what is left, and everything is backed up", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
+  const file = path.join(dir, "local-memory.json");
+  fs.writeFileSync(file, JSON.stringify(Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}`, content: `fact ${i}` }))));
+  const accepted = [];
+  let request = 0;
+  const requestFn = async (api, route, { json }) => {
+    if (++request === 2) return { ok: false, status: 503, data: {} };
+    accepted.push(...json.memories.map((m) => m.content));
+    return { ok: true, status: 201, data: {} };
+  };
+  await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn }), /500 of 1200 moved/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 700);
+  await new Promise((done) => setTimeout(done, 5)); // the backups are named by the millisecond
+  assert.equal(await importOffline(creds, { file, local: {}, out: () => {}, requestFn }), 700);
+  assert.equal(accepted.length, 1200);
+  assert.equal(new Set(accepted).size, 1200, "nothing was sent twice");
+  assert.equal(fs.existsSync(file), false);
+  const backed = fs.readdirSync(dir).flatMap((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+  assert.equal(new Set(backed.map((m) => m.id)).size, 1200);
+});
+
 test("a failed upload keeps the local file for another try", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
   const file = path.join(dir, "local-memory.json");
