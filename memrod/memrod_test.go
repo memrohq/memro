@@ -170,7 +170,7 @@ func fakeCodex() {
 		case "turn/start":
 			emit(map[string]any{"id": m["id"], "result": map[string]any{}})
 			emit(map[string]any{"id": 100, "method": "item/commandExecution/requestApproval", "params": map[string]any{"command": "curl x"}})
-			emit(map[string]any{"id": 101, "method": "mcpServer/elicitation/request", "params": map[string]any{"serverName": "memro"}})
+			emit(map[string]any{"id": 101, "method": "mcpServer/elicitation/request", "params": map[string]any{"serverName": "memro", "_meta": map[string]any{"tool_name": "remember"}}})
 			emit(map[string]any{"id": 102, "method": "item/tool/requestUserInput", "params": map[string]any{}})
 			got := map[float64]string{}
 			for range 3 {
