@@ -62,10 +62,22 @@ func TestFCMSendsAndCachesTokenAndReportsUnregistered(t *testing.T) {
 	if got := last["message"].(map[string]any)["notification"].(map[string]any)["title"]; got != "agent is waiting" {
 		t.Fatalf("title = %v", got)
 	}
+	aps := func() map[string]any {
+		return last["message"].(map[string]any)["apns"].(map[string]any)["payload"].(map[string]any)["aps"].(map[string]any)
+	}
+	if _, ok := aps()["category"]; ok {
+		t.Fatal("a plain wait gets no buttons")
+	}
+	if err := f.Send(ctx, "phone-1", "agent is waiting", "Approve: npm test", map[string]string{"session": "s1", "category": "MEMRO_APPROVAL"}); err != nil {
+		t.Fatal(err)
+	}
+	if aps()["category"] != "MEMRO_APPROVAL" {
+		t.Fatalf("aps = %v, want the approval category", aps())
+	}
 	if err := f.Send(ctx, "phone-gone", "t", "b", nil); !errors.Is(err, ErrUnregistered) {
 		t.Fatalf("removed app: err = %v, want ErrUnregistered", err)
 	}
-	if tokens != 1 || sends != 2 {
+	if tokens != 1 || sends != 3 {
 		t.Fatalf("token requests = %d (want 1, cached), sends = %d", tokens, sends)
 	}
 }

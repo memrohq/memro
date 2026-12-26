@@ -132,11 +132,16 @@ func (f *FCM) Send(ctx context.Context, token, title, body string, data map[stri
 	if err != nil {
 		return err
 	}
+	aps := map[string]string{"sound": "default"}
+	// data["category"] picks the iOS buttons shown on the notification (Approve, Deny).
+	if category := data["category"]; category != "" {
+		aps["category"] = category
+	}
 	msg, _ := json.Marshal(map[string]any{"message": map[string]any{
 		"token":        token,
 		"notification": map[string]string{"title": title, "body": body},
 		"data":         data,
-		"apns":         map[string]any{"payload": map[string]any{"aps": map[string]string{"sound": "default"}}},
+		"apns":         map[string]any{"payload": map[string]any{"aps": aps}},
 	}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.sendURL, bytes.NewReader(msg))
 	if err != nil {

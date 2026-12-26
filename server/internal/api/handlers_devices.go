@@ -151,8 +151,14 @@ func (s *Server) pushIfWaiting(scopeKey, resource, intent string) {
 			slog.Error("push tokens", "err", err)
 			return
 		}
+		data := map[string]string{"session": session}
+		// A `memro run` agent asking to run something ("Approve: …") reads yes or no:
+		// the app offers Approve and Deny on the notification for it.
+		if strings.Contains(what, "Approve: ") {
+			data["category"] = "MEMRO_APPROVAL"
+		}
 		for _, t := range tokens {
-			err := s.push.Send(ctx, t, session+" is waiting for you", what, map[string]string{"session": session})
+			err := s.push.Send(ctx, t, session+" is waiting for you", what, data)
 			if errors.Is(err, push.ErrUnregistered) {
 				_ = s.store.DeletePushDevice(ctx, "", t)
 			} else if err != nil {
