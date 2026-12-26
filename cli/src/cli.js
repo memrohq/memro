@@ -459,11 +459,23 @@ async function request(api, route, { method = "GET", json, key } = {}) {
   return { ok: res.ok, status: res.status, data };
 }
 
+/** The server's approval link, if it's safe to open: https (http only on this computer)
+ * on the API's own site. Otherwise "". */
+export function approvalLink(link, api) {
+  let u, a;
+  try { u = new URL(link); a = new URL(api); } catch { return ""; }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (!(u.protocol === "https:" || (u.protocol === "http:" && local)) || u.username || u.password) return "";
+  const site = (host) => host.split(".").slice(-2).join(".");
+  return site(u.hostname) === site(a.hostname) ? u.href : "";
+}
+
 function openBrowser(url) {
   if (process.env.MEMRO_NO_BROWSER) return;
   const [cmd, args] =
     process.platform === "darwin" ? ["open", [url]]
-    : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]]
+    // Not through cmd.exe, where & | ^ in a URL would run as commands.
+    : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
     : ["xdg-open", [url]];
   execFile(cmd, args, () => { /* if it fails the URL is printed anyway */ });
 }
@@ -478,15 +490,20 @@ async function deviceLogin(api, { noQR = false } = {}) {
   const start = await request(api, "/auth/device/code", { method: "POST", json: { client_name } });
   if (!start.ok) throw new Error(`Couldn't start sign-in: ${start.data?.message || start.status}`);
   const { device_code, user_code, verification_uri_complete, expires_in, interval } = start.data;
+  const link = approvalLink(verification_uri_complete, api);
 
   ui.info("Sign in to Memro");
   ui.line(`Your code: ${ui.c.bold(user_code)}`);
-  const qr = await deviceApprovalQR(verification_uri_complete, { columns: process.stdout.columns || 0, noQR });
-  if (qr.qr) process.stdout.write(qr.qr.endsWith("\n") ? qr.qr : `${qr.qr}\n`);
-  else if (qr.reason === "narrow") ui.line(ui.c.dim("Terminal too narrow for QR; use the approval link below."));
-  ui.line(ui.c.dim(`Approval link: ${verification_uri_complete}`));
-  ui.line(ui.c.dim("Approve it in the browser. The code is still required to confirm."));
-  openBrowser(verification_uri_complete);
+  if (link) {
+    const qr = await deviceApprovalQR(link, { columns: process.stdout.columns || 0, noQR });
+    if (qr.qr) process.stdout.write(qr.qr.endsWith("\n") ? qr.qr : `${qr.qr}\n`);
+    else if (qr.reason === "narrow") ui.line(ui.c.dim("Terminal too narrow for QR; use the approval link below."));
+    ui.line(ui.c.dim(`Approval link: ${link}`));
+    ui.line(ui.c.dim("Approve it in the browser. The code is still required to confirm."));
+    openBrowser(link);
+  } else {
+    ui.line(ui.c.dim(`The server's approval link isn't on ${new URL(api).host}, so it wasn't opened. Approve the code in your Memro dashboard.`));
+  }
 
   const deadline = Date.now() + (expires_in || 600) * 1000;
   let wait = (interval || 3) * 1000;

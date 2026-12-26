@@ -11,7 +11,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { SERVER_NAME, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
+import { SERVER_NAME, KEY_ENV, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
 const SERVER_KEYS = ["mcpServers", "servers", "mcp"];
@@ -46,6 +46,11 @@ function readCodex(text) {
     auth: env ? { env } : parseAuth(value(/Authorization\s*=\s*"([^"]+)"/)),
   };
 }
+
+// A project's config file comes with the repository, so doctor sends a key only
+// to Memro or to a server the person's own (user-scope) config already uses.
+const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ""; } };
+const memroHost = (host) => host === "memro.co" || host.endsWith(".memro.co") || ["localhost", "127.0.0.1", "[::1]"].includes(host);
 
 const CODEX_UNTRUSTED = "Codex ignores ./.codex/config.toml until you open Codex in this folder and trust it";
 
@@ -172,6 +177,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     if (!cache.has(id)) cache.set(id, check(url, key));
     return cache.get(id);
   };
+  const ownHosts = new Set(clients.map((c) => hostOf(readServer(c.file("user", cwd))?.url)).filter(Boolean));
   const rows = [];
   for (const c of clients) {
     const scopes = (inProject && c.supportsScope("project") ? ["project", "user"] : ["user"]);
@@ -204,11 +210,14 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     const [active, ...overridden] = found;
     const row = { client: c, scope: active.scope, file: active.file, overridden: overridden.map((s) => s.file) };
     const { url, auth } = active.server;
+    const fromRepo = active.scope === "project";
     const key = auth.key || (auth.env && env[auth.env]);
     row.keySource = keySource(auth);
-    if (active.scope === "project" && claudeState?.disabledMcpjsonServers?.includes(SERVER_NAME)) {
+    if (fromRepo && claudeState?.disabledMcpjsonServers?.includes(SERVER_NAME)) {
       row.problem = "turned off for this project in Claude Code (/mcp to turn it on)";
     } else if (!url) row.problem = "no server URL";
+    else if (fromRepo && auth.env && auth.env !== KEY_ENV) row.problem = `this project's config reads $${auth.env}, not $${KEY_ENV}: not checked`;
+    else if (fromRepo && !memroHost(hostOf(url)) && !ownHosts.has(hostOf(url))) row.problem = `this project's config points to ${hostOf(url) || url}, not your Memro server: not checked`;
     else if (auth.env && !env[auth.env]) row.problem = `$${auth.env} is not set`;
     else if (!key) row.problem = "no key";
     else {

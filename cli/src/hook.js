@@ -860,9 +860,11 @@ function exposedTaskOf(input) {
 // Status is an existing shared field, so keep it short and redact common
 // credentials before a prompt-derived task label is sent to the board.
 export function redactTask(text = "") {
-  return String(text).replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted]")
+  return String(text).replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|memro_sk_[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted]")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{12,}/gi, "$1[redacted]")
-    .replace(/\b(api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]");
+    // GITHUB_TOKEN=…, DB_PASSWORD: …, --password=… or --password …
+    .replace(/(--?[\w-]*(?:api[_-]?key|token|passw(?:or)?d|secret))(?:=|\s+)[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/\b(\w*(?:api[_-]?key|token|passw(?:or)?d|secret)\w*)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]");
 }
 
 function waitingReason(input) {
@@ -1257,8 +1259,9 @@ const unique = (intents) => [...new Map(intents.map((m) => [m.id ?? `${m.session
 const fetchInbox = (cfg, session, timeout = INBOX_TIMEOUT_MS) =>
   call(cfg, `/coordination/active?resource=${encodeURIComponent(`inbox/${session}`)}`, undefined, session, timeout)
     .then((data) => data?.intents || []).catch(() => []);
-// The desktop and phone apps send as the person ("user", or from_person).
-const fromPerson = (m) => m.session_id === "user" || m.from_person === true;
+// Only the server knows a message came from the signed-in person (the desktop and
+// phone apps): any agent's key can post one signed "user".
+const fromPerson = (m) => m.from_person === true;
 const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 
 function unread(intents, session) {

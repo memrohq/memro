@@ -99,6 +99,10 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
   return [...found.values()].map((row) => ({ ...row, overlaps: [...new Map(row.overlaps.map((x) => [`${x.planned}\0${x.with_path}`, x])).values()] }));
 }
 
+// Session IDs, branches and paths come from other agents' claims: keep them to one plain line.
+const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
+const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
+
 export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
   const notes = [inferred
@@ -106,10 +110,12 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
     ? `Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`
     : "Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
   for (const row of overlaps) {
-    const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
+    const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
+    const who = oneLine(row.session), branch = oneLine(row.branch);
+    const reply = SESSION.test(who) && who.length <= 80 ? ` or coordinate with \`memro send ${who} "<message>"\`` : "";
     const what = row.plan && row.changed ? "has overlapping plans and active edits"
       : row.changed ? "is already changing overlapping files" : "is planning overlapping files";
-    notes.push(`Memro: ${row.session}${row.branch ? ` on ${row.branch}` : ""} ${what}: ${details}. Work on another part first or coordinate with \`memro send ${row.session} \"<message>\"\`.`);
+    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}. Work on another part first${reply}.`);
   }
   return notes.join("\n");
 }
