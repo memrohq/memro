@@ -159,3 +159,19 @@ test('the timeout also covers a response body that stalls after its headers', { 
     clearTimeout(keepAlive);
   }
 });
+
+test('an agent never serialises its private key implicitly', async () => {
+  const { solvePow, MAX_POW_DIFFICULTY } = await import('../dist/esm/index.js');
+  const kp = generateKeypair();
+  const agent = Agent.fromIdentity({ agent_id: kp.publicKey, private_key: kp.privateKey });
+  assert.doesNotMatch(JSON.stringify({ agent }), new RegExp(kp.privateKey));
+  assert.equal(agent.identity().private_key, kp.privateKey);
+  assert.throws(() => solvePow('pk', MAX_POW_DIFFICULTY + 1), /above/);
+});
+
+test('path segments are encoded', async () => {
+  let seen = '';
+  const client = new MemroClient({ apiKey: 'memro_sk_test', baseUrl: 'https://api.example', fetch: async (url) => { seen = url; return new Response('{}', { status: 200 }); } });
+  await client.export('../admin?x=1');
+  assert.equal(new URL(seen).pathname, '/export/..%2Fadmin%3Fx%3D1');
+});

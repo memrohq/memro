@@ -4,6 +4,7 @@
 package memro
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -82,6 +83,8 @@ func (h SignedHeaders) Headers() map[string]string {
 // SignBody makes a legacy v1 signature over timestamp + body only.
 //
 // Deprecated: use SignRequest, which also covers the method, path and query.
+// A v1 signature can be replayed against another endpoint, and servers refuse
+// it unless ALLOW_LEGACY_SIGNATURES is set.
 func SignBody(agentID, privateKeyHex string, body []byte) (SignedHeaders, error) {
 	priv, err := parsePrivateKey(privateKeyHex)
 	if err != nil {
@@ -98,17 +101,37 @@ type PowProof struct {
 	Nonce     string `json:"nonce"`
 }
 
+// MaxPowDifficulty is the most work a server may ask for: 28 bits is about 256
+// times the default and still minutes, not forever.
+const MaxPowDifficulty = 28
+
 // SolvePow finds a nonce whose SHA-256 over
 // "memro-identity-v1:<publicKey>:<timestamp>:<nonce>" starts with difficulty
 // zero bits. Difficulty 20 takes a fraction of a second.
+//
+// Deprecated: use SolvePowContext, which can be cancelled and refuses a
+// difficulty above MaxPowDifficulty.
 func SolvePow(publicKey string, difficulty int) PowProof {
+	p, _ := SolvePowContext(context.Background(), publicKey, min(difficulty, MaxPowDifficulty))
+	return p
+}
+
+// SolvePowContext is SolvePow that stops when ctx ends and refuses a difficulty
+// above MaxPowDifficulty (the server chooses it).
+func SolvePowContext(ctx context.Context, publicKey string, difficulty int) (PowProof, error) {
+	if difficulty > MaxPowDifficulty {
+		return PowProof{}, fmt.Errorf("memro: the server asks for proof-of-work difficulty %d, above the %d this SDK accepts", difficulty, MaxPowDifficulty)
+	}
 	ts := time.Now().Unix()
 	prefix := "memro-identity-v1:" + publicKey + ":" + strconv.FormatInt(ts, 10) + ":"
 	for i := uint64(0); ; i++ {
+		if i%65536 == 0 && ctx.Err() != nil {
+			return PowProof{}, ctx.Err()
+		}
 		nonce := strconv.FormatUint(i, 16)
 		sum := sha256.Sum256([]byte(prefix + nonce))
 		if leadingZeroBits(sum[:]) >= difficulty {
-			return PowProof{Timestamp: ts, Nonce: nonce}
+			return PowProof{Timestamp: ts, Nonce: nonce}, nil
 		}
 	}
 }

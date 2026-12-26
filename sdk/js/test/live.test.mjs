@@ -39,7 +39,7 @@ test('signed agent end to end', { skip: !BASE && 'MEMRO_TEST_BASE_URL not set' }
     assert.equal(await agent.deleteMemory(m.id), false);
 
     // An API key minted by this agent acts as the same agent.
-    const { key } = await agent.client.request('POST', '/api-keys', { json: { name: 'js sdk test' }, signer: { agentId: agent.agentId, privateKey: agent.toJSON().private_key } });
+    const { key } = await agent.client.request('POST', '/api-keys', { json: { name: 'js sdk test' }, signer: { agentId: agent.agentId, privateKey: agent.identity().private_key } });
     const keyed = await Agent.fromApiKey(key, opts);
     assert.equal(keyed.agentId, agent.agentId);
     const auto = await keyed.remember('Deploys happen on Tuesdays');
@@ -49,7 +49,7 @@ test('signed agent end to end', { skip: !BASE && 'MEMRO_TEST_BASE_URL not set' }
     const other = await Agent.create(opts);
     try {
       assert.ok(!(await other.recall('Tuesdays deploys', { mode: 'keyword' })).some((r) => r.content.includes('Tuesdays')));
-      await assert.rejects(other.client.listMemories(agent.agentId, {}, { agentId: other.agentId, privateKey: other.toJSON().private_key }),
+      await assert.rejects(other.client.listMemories(agent.agentId, {}, { agentId: other.agentId, privateKey: other.identity().private_key }),
         (e) => e instanceof MemroError && e.status === 403);
     } finally {
       await other.deleteAgent();

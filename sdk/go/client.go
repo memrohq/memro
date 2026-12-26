@@ -110,6 +110,9 @@ type request struct {
 
 // do sends a request and decodes a JSON response into out (if non-nil). The
 // signature covers the exact path, query string and body sent.
+// maxResponseBytes bounds what one response may hold (an export included).
+const maxResponseBytes = 64 << 20
+
 func (c *Client) do(ctx context.Context, r request, out any) error {
 	if c.apiKey != "" && !strings.HasPrefix(c.apiKey, APIKeyPrefix) {
 		return errors.New("memro: API keys start with memro_sk_; create one with `npx memro-cli connect` or in the dashboard")
@@ -146,10 +149,13 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 		if err != nil {
 			return fmt.Errorf("memro: %s %s: %w", r.method, r.path, err)
 		}
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			return fmt.Errorf("memro: read response: %w", err)
+		}
+		if len(data) > maxResponseBytes {
+			return fmt.Errorf("memro: %s %s: response is larger than %d MiB", r.method, r.path, maxResponseBytes>>20)
 		}
 		if resp.StatusCode < 300 {
 			if out != nil && len(data) > 0 {
@@ -243,7 +249,11 @@ func (c *Client) CreateIdentity(ctx context.Context) (*AgentIdentity, error) {
 	}
 	switch err := c.do(ctx, request{method: http.MethodGet, path: "/identity/pow", noAuth: true}, &pow); {
 	case err == nil:
-		body["pow"] = SolvePow(kp.PublicKey, pow.Difficulty)
+		proof, err := SolvePowContext(ctx, kp.PublicKey, pow.Difficulty)
+		if err != nil {
+			return nil, err
+		}
+		body["pow"] = proof
 	case !IsNotFound(err): // servers older than ADR 0013 have no /identity/pow
 		return nil, err
 	}
@@ -257,7 +267,7 @@ func (c *Client) CreateIdentity(ctx context.Context) (*AgentIdentity, error) {
 
 // DeleteIdentity deletes the agent and all of its memories, files, keys and webhooks.
 func (c *Client) DeleteIdentity(ctx context.Context, agentID string, signer *Signer) error {
-	return c.call(ctx, http.MethodDelete, "/identity/"+agentID, nil, nil, signer, nil)
+	return c.call(ctx, http.MethodDelete, "/identity/"+url.PathEscape(agentID), nil, nil, signer, nil)
 }
 
 // ── Memories ──────────────────────────────────────────────────────────────
@@ -277,12 +287,12 @@ func (c *Client) CreateMemoriesBatch(ctx context.Context, memories []map[string]
 // ListMemories returns an agent's recent memories.
 func (c *Client) ListMemories(ctx context.Context, agentID string, query url.Values, signer *Signer) ([]Memory, error) {
 	var out []Memory
-	return out, c.call(ctx, http.MethodGet, "/memory/agent/"+agentID, query, nil, signer, &out)
+	return out, c.call(ctx, http.MethodGet, "/memory/agent/"+url.PathEscape(agentID), query, nil, signer, &out)
 }
 
 // DeleteMemory deletes a memory; it returns false if the memory does not exist.
 func (c *Client) DeleteMemory(ctx context.Context, memoryID string, signer *Signer) (bool, error) {
-	err := c.call(ctx, http.MethodDelete, "/memory/"+memoryID, nil, nil, signer, nil)
+	err := c.call(ctx, http.MethodDelete, "/memory/"+url.PathEscape(memoryID), nil, nil, signer, nil)
 	if IsNotFound(err) {
 		return false, nil
 	}
@@ -318,7 +328,7 @@ func (c *Client) MemoryHistory(ctx context.Context, memoryID string, signer *Sig
 // Export returns every memory of an agent.
 func (c *Client) Export(ctx context.Context, agentID string, signer *Signer) (*ExportData, error) {
 	var out ExportData
-	return &out, c.call(ctx, http.MethodGet, "/export/"+agentID, nil, nil, signer, &out)
+	return &out, c.call(ctx, http.MethodGet, "/export/"+url.PathEscape(agentID), nil, nil, signer, &out)
 }
 
 // ── Search ────────────────────────────────────────────────────────────────
@@ -358,12 +368,12 @@ func (c *Client) Evolve(ctx context.Context, signer *Signer) (*EvolutionResult, 
 
 func (c *Client) Timeline(ctx context.Context, memoryID string, signer *Signer) (*MemoryTimeline, error) {
 	var out MemoryTimeline
-	return &out, c.call(ctx, http.MethodGet, "/mee/timeline/"+memoryID, nil, nil, signer, &out)
+	return &out, c.call(ctx, http.MethodGet, "/mee/timeline/"+url.PathEscape(memoryID), nil, nil, signer, &out)
 }
 
 func (c *Client) MemoryChain(ctx context.Context, memoryID string, signer *Signer) (*MemoryChain, error) {
 	var out MemoryChain
-	return &out, c.call(ctx, http.MethodGet, "/memory/chain/"+memoryID, nil, nil, signer, &out)
+	return &out, c.call(ctx, http.MethodGet, "/memory/chain/"+url.PathEscape(memoryID), nil, nil, signer, &out)
 }
 
 func (c *Client) AnalyzeConflicts(ctx context.Context, signer *Signer) (*ConflictAnalysis, error) {
@@ -463,7 +473,7 @@ func (c *Client) DeleteWebhook(ctx context.Context, eventType, hookURL string, s
 
 func (c *Client) ListWebhooks(ctx context.Context, eventType string, signer *Signer) ([]string, error) {
 	var out []string
-	return out, c.call(ctx, http.MethodGet, "/hooks/"+eventType, nil, nil, signer, &out)
+	return out, c.call(ctx, http.MethodGet, "/hooks/"+url.PathEscape(eventType), nil, nil, signer, &out)
 }
 
 // CreateAPIKey mints an API key for a self-owned agent (signed requests only;
