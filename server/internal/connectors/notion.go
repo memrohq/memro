@@ -636,7 +636,7 @@ type notionWebhookPayload struct {
 // is set to it, that request is logged for the operator and every other
 // request is refused. After that, only signed events are accepted, and only
 // connections to that workspace that chose the page act on them.
-var notionTokenLogged atomic.Bool
+var notionTokenLoggedAt atomic.Int64
 
 func (m *Manager) NotionWebhook(ctx context.Context, hdr http.Header, body []byte) int {
 	var p notionWebhookPayload
@@ -644,11 +644,12 @@ func (m *Manager) NotionWebhook(ctx context.Context, hdr http.Header, body []byt
 		return http.StatusBadRequest
 	}
 	if m.cfg.NotionWebhookSecret == "" {
-		// Anyone can post here before the secret is set: log only the first request, and
-		// only as a token to compare with the one Notion shows, never to adopt blindly.
+		// Anyone can post here before the secret is set: log a token at most every ten
+		// minutes, and only Notion accepting it makes it the one to configure.
 		if p.VerificationToken != "" && p.Type == "" {
-			if notionTokenLogged.CompareAndSwap(false, true) {
-				slog.Warn("notion webhook verification request: check this token matches the one Notion shows for the subscription, then set NOTION_WEBHOOK_SECRET to it and redeploy (later requests aren't logged)",
+			if now := m.now().Unix(); now-notionTokenLoggedAt.Load() >= 600 {
+				notionTokenLoggedAt.Store(now)
+				slog.Warn("notion webhook verification request: paste this token into Notion's verification form; only once Notion accepts it, set NOTION_WEBHOOK_SECRET to it and redeploy (logged at most every 10 minutes)",
 					"verification_token", p.VerificationToken)
 			}
 			return http.StatusOK

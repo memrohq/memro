@@ -81,8 +81,10 @@ var accessRoutes = []string{"/identity", "/api-keys", "/tenant/", "/admin/", "/a
 // forgetCredentials clears the auth cache after any change to who may sign in.
 func (s *Server) forgetCredentials(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-		if r.Method == http.MethodGet {
+		sw := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(sw, r)
+		// A refused request changed nothing: don't make every instance forget credentials.
+		if r.Method == http.MethodGet || sw.status >= 400 {
 			return
 		}
 		for _, p := range accessRoutes {

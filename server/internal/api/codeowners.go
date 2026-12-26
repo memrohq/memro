@@ -93,6 +93,10 @@ func previewCodeowners(content, source string, project store.CoordinationProject
 		fields := strings.Fields(raw)
 		pattern := fields[0]
 		prefix, valid := codeownersPathPrefix(pattern, project)
+		if valid && len(prefix) > 1024 {
+			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: "path is longer than 1024 characters"})
+			continue
+		}
 		if !valid {
 			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: "pattern is not a supported literal path or directory prefix"})
 			continue

@@ -746,6 +746,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 	s.changed(scope)
 	writeRedactedJSON(w, 200, t)
 }
+
 // taskManaged: in a team, acting on a task (answering it, recovering it) is for its
 // creator or reviewer, or a role that may act on teammates' agents.
 func (s *Server) taskManaged(w http.ResponseWriter, r *http.Request, a Agent, id, perm string) bool {
@@ -753,8 +754,12 @@ func (s *Server) taskManaged(w http.ResponseWriter, r *http.Request, a Agent, id
 		return true
 	}
 	t, err := s.store.GetTask(r.Context(), coordinationScope(a), id)
-	if err != nil {
+	if errors.Is(err, store.ErrTaskNotFound) {
 		httpError(w, 404, "Task not found")
+		return false
+	}
+	if err != nil {
+		taskInternalError(w, "Failed to read task", err)
 		return false
 	}
 	if s.taskReviewer(a, t) || (t.Reviewer != nil && a.UserID != nil && *t.Reviewer == a.UserID.String()) {

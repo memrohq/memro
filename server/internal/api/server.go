@@ -1031,6 +1031,12 @@ func (l *RateLimiter) allow(key string, skipWhenFull bool) bool {
 // itself (an open /metrics describes every route and the cache to anyone).
 func (s *Server) validMetricsToken(r *http.Request) bool {
 	if s.cfg.MetricsToken == "" {
+		// A reverse proxy on the same machine is loopback too: a forwarded request isn't local.
+		for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+			if r.Header.Get(h) != "" {
+				return false
+			}
+		}
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		ip := net.ParseIP(host)
 		return err == nil && ip != nil && ip.IsLoopback()

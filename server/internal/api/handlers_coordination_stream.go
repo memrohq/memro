@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -64,8 +65,13 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	// The lifetime holds even if a slow reader blocks a write or a query is in progress.
+	end := time.Now().Add(maxStreamLifetime)
+	ctx, cancel := context.WithDeadline(r.Context(), end)
+	defer cancel()
+	r = r.WithContext(ctx)
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(end)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")

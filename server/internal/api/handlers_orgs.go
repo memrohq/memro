@@ -186,7 +186,7 @@ func (s *Server) createInvite(r *http.Request, tid uuid.UUID, email, role string
 	emailed := false
 	// Cancelling and inviting again must not become a way to mail any address:
 	// past the daily limits the link is returned to share by hand, not emailed.
-	if s.email.Configured() && s.inviteLimiter.Allow(tid.String()) && s.inviteToLimiter.Allow(strings.ToLower(email)) {
+	if s.email.Configured() && s.inviteToLimiter.Allow(strings.ToLower(email)) && s.inviteLimiter.Allow(tid.String()) {
 		t, _ := s.store.GetTenant(r.Context(), tid)
 		org := "an organisation"
 		if t != nil {

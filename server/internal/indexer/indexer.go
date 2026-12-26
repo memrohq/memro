@@ -7,7 +7,6 @@ package indexer
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -128,7 +127,8 @@ func (ix *Indexer) embed(ctx context.Context, tasks []task) {
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	vecs, err := ix.provider.EmbedBatch(cctx, texts)
-	if err != nil && len(tasks) > 1 && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+	// Only a refusal of the input is split; rate limits and outages wait for backfill.
+	if err != nil && len(tasks) > 1 && embed.Rejected(err) {
 		half := len(tasks) / 2
 		ix.embed(ctx, tasks[:half])
 		ix.embed(ctx, tasks[half:])
