@@ -1686,6 +1686,11 @@ async function remember(opts) {
   const res = await request(api, "/memory", { method: "POST", key, json: { content, memory_type: "semantic", ...(project && { project_id: project }) } });
   if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
   console.log(offline() ? "Remembered on this machine." : "Remembered.");
+  const { stored, limit } = res.data || {};
+  if (offline() && stored >= limit * 0.9) {
+    ui.warn(`This machine keeps ${limit} memories offline and holds ${stored}. Past that, each new one deletes the oldest. ` +
+      "`npx memro-cli connect` moves them to an account.");
+  }
 }
 
 /** memro recall <query>: what Memro remembers about it, this project's and global. */

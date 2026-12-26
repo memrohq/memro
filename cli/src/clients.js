@@ -440,7 +440,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 export const HOOK_MODULES = Object.freeze([
   "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "contracts.js",
-  "remote-runner.js", "task-pickup.js", "keychain.js",
+  "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js",
 ]);
 
 // Name the owner inside the directory so two stale-lock cleaners cannot
