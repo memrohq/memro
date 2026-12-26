@@ -408,6 +408,10 @@ export const HOOK_TARGETS = {
   antigravity: {
     file: (scope, cwd) => path.join(scope === "project" ? path.join(cwd, ".agents") : path.join(home(), ".gemini", "config"), "hooks.json"),
     named: "memro-coordination",
+    // Antigravity lists hook objects directly under each event; the nested
+    // Claude Code shape ({hooks: [...]}) fails its parser ("command hook must
+    // specify 'command'"), which then loads none of the file.
+    typed: true,
     events: { SessionStart: null, PreInvocation: null, PreToolUse: null, PostToolUse: null, Stop: null },
     reporting: ["PreInvocation", "Stop"],
   },
@@ -538,7 +542,9 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
     const timeout = t.msTimeouts ? seconds * 1000 : seconds;
     const entry = t.shellField
       ? { [t.shellField]: command }
-      : t.flat
+      : t.typed
+        ? { type: "command", command, timeout }
+        : t.flat
         ? { command, timeout }
         : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command, timeout }] };
     const groups = events[event] ??= [];
