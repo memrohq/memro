@@ -88,6 +88,18 @@ export function removeCredentials(file, kc) {
   fs.rmSync(file, { force: true });
 }
 
+const trimmed = (url) => String(url).replace(/\/+$/, "");
+export const sameAPI = (a, b) => trimmed(a) === trimmed(b);
+
+/** The server and key for the hooks and the coordinator: $MEMRO_API_KEY / $MEMRO_API_URL,
+ * else what `memro connect` saved. A saved key only goes to the server it was made for. */
+export function accountConfig(creds, env = process.env) {
+  const saved = trimmed(creds?.api_url || "https://api.memro.co");
+  const api = trimmed(env.MEMRO_API_URL || saved);
+  const apiKey = env.MEMRO_API_KEY || (sameAPI(api, saved) ? creds?.api_key : "");
+  return apiKey ? { api, apiKey } : null;
+}
+
 /** Where the saved key lives, for `memro doctor`. */
 export function keyStorage(file, kc = keychain()) {
   const creds = readCredentials(file, false);

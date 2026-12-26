@@ -6,8 +6,11 @@
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-api-flag-"));
@@ -88,4 +91,54 @@ test("board and run refuse a server this machine isn't connected to", async () =
     assert.match(error, /works with the server this machine is connected to, not http:\/\/localhost:8081/);
     assert.deepEqual(calls, []);
   }
+});
+
+test("MEMRO_API_URL names the server for commands and hooks alike, without the saved key", async (t) => {
+  const { loadConfig } = await import("../src/hook.js");
+  const { cloudConfig } = await import("../src/local.js");
+  t.after(() => { delete process.env.MEMRO_API_URL; delete process.env.MEMRO_API_KEY; });
+  process.env.MEMRO_API_URL = "https://memro.example.com/";
+  for (const command of COMMANDS) {
+    const { calls, error } = await cli(...command);
+    assert.deepEqual(calls, [], command[0]);
+    assert.match(error, /No saved key for https:\/\/memro\.example\.com/, command[0]);
+  }
+  assert.equal(loadConfig(), null);
+  assert.equal(cloudConfig(), null);
+
+  process.env.MEMRO_API_KEY = "memro_sk_env";
+  const there = { api: "https://memro.example.com", apiKey: "memro_sk_env" };
+  assert.deepEqual((await cli("agents")).calls, ["https://memro.example.com Bearer memro_sk_env"]);
+  assert.deepEqual(loadConfig(), there);
+  assert.deepEqual(cloudConfig(), there);
+
+  delete process.env.MEMRO_API_KEY;
+  process.env.MEMRO_API_URL = "https://api.memro.co/";
+  assert.deepEqual((await cli("agents")).calls, ["https://api.memro.co Bearer memro_sk_saved"]);
+  assert.deepEqual(loadConfig(), { api: "https://api.memro.co", apiKey: "memro_sk_saved" });
+
+  process.env.MEMRO_API_URL = "https://memro.example.com";
+  save({ mode: "local" });
+  assert.equal(loadConfig().localOnly, true, "an offline machine stays offline");
+  assert.equal((await cli("agents")).calls.some((c) => c.includes("example.com")), false);
+});
+
+test("the Claude Code plugin's session hook sends a saved key only to its own server", async (t) => {
+  const seen = [];
+  const server = http.createServer((req, res) => { seen.push(req.headers.authorization); res.end("{}"); });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => server.close());
+  const here = `http://127.0.0.1:${server.address().port}`;
+  const hook = fileURLToPath(new URL("../../integrations/claude-code/hooks/session-start.mjs", import.meta.url));
+  const start = (env) => new Promise((done) => {
+    const child = spawn(process.execPath, [hook], { env: { ...process.env, ...env }, stdio: ["pipe", "ignore", "ignore"] });
+    child.on("close", done);
+    child.stdin.end(JSON.stringify({ cwd: home, source: "startup" }));
+  });
+  await start({ MEMRO_API_URL: here });
+  assert.deepEqual(seen, [], "the saved key is for api.memro.co");
+  save({ ...SAVED, api_url: here });
+  await start({});
+  assert.ok(seen.length > 0, "a saved self-hosted server is used without the variable");
+  assert.deepEqual([...new Set(seen)], ["Bearer memro_sk_saved"]);
 });

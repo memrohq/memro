@@ -258,6 +258,33 @@ func setup(t *testing.T, reply string) (*fakeMemro, string) {
 	return f, repo
 }
 
+func TestSavedKeyOnlyGoesToItsServer(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MEMRO_HOME", home)
+	t.Setenv("MEMRO_API_KEY", "")
+	if err := os.MkdirAll(filepath.Join(home, ".memro"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	creds := `{"api_url":"https://api.memro.co","api_key":"saved"}`
+	if err := os.WriteFile(filepath.Join(home, ".memro", "credentials.json"), []byte(creds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MEMRO_API_URL", "https://other.example.com")
+	if m, err := loadConfig(); err == nil {
+		t.Fatalf("the saved key would go to %s", m.api)
+	}
+	t.Setenv("MEMRO_API_KEY", "mine")
+	if m, err := loadConfig(); err != nil || m.api != "https://other.example.com" || m.key != "mine" {
+		t.Fatalf("got %+v, %v", m, err)
+	}
+	t.Setenv("MEMRO_API_KEY", "")
+	t.Setenv("MEMRO_API_URL", "https://api.memro.co/")
+	if m, err := loadConfig(); err != nil || m.key != "saved" {
+		t.Fatalf("got %+v, %v", m, err)
+	}
+}
+
 func TestClaudeRunAsksThroughMemro(t *testing.T) {
 	f, _ := setup(t, "yes")
 	t.Setenv("MEMROD_FAKE", "claude") // inherited by the fake CLI only

@@ -31,7 +31,7 @@ import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { deviceApprovalQR } from "./qr.js";
-import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, writeCredentials } from "./keychain.js";
+import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, sameAPI, writeCredentials } from "./keychain.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -742,15 +742,26 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
+function writeAtomic(file, value) {
+  fs.writeFileSync(file + ".tmp", JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(file + ".tmp", file);
+}
+
 /** Moving an offline machine to an account (#364): upload what it remembered,
- * keeping each fact's project and date, then set the file aside so it is never
- * sent twice, and stop the coordinator so the next hook restarts it syncing to
+ * keeping each fact's project and date. Each accepted batch leaves the file at
+ * once, for a backup, so a retry after a failure never sends it twice. Then stop the coordinator so the next hook restarts it syncing to
  * the account. Claims and statuses sync on their own once it runs again;
  * messages expire within hours, so they stay behind. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
   let memories = [];
   try { memories = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* nothing remembered offline */ }
   if (!Array.isArray(memories)) memories = [];
+  const backup = file.replace(/\.json$/, `.imported-${Date.now()}.json`);
+  const setAside = (count) => {
+    writeAtomic(backup, memories.slice(0, count));
+    if (count < memories.length) writeAtomic(file, memories.slice(count));
+    else fs.rmSync(file, { force: true });
+  };
   let moved = 0;
   for (let i = 0; i < memories.length; i += 500) {
     const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
@@ -759,12 +770,12 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       ...(m.created_at ? { document_date: m.created_at } : {}),
       metadata: { source: "offline" },
     }));
-    if (!items.length) continue;
+    if (!items.length) { setAside(i + 500); continue; }
     const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
     if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
     moved += items.length;
+    setAside(i + 500);
   }
-  if (memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
   if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
   out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
   return moved;
@@ -1032,10 +1043,9 @@ async function status(opts) {
   console.log(`Tools:  ${configured.map((c) => c.name).join(", ") || "none"}`);
 }
 
-const sameAPI = (a, b) => a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
-
-/** Whether --api, --local or --staging names a server other than the one this machine is connected to. */
-const otherServer = (opts, creds) => opts.apiExplicit && !(creds?.api_key && sameAPI(creds.api_url || ENVIRONMENTS.prod, opts.api));
+/** Whether --api, --local, --staging or $MEMRO_API_URL names a server other than the one this machine is connected to.
+ * The hooks follow the variable too; an offline machine ignores it, as they do. */
+const otherServer = (opts, creds) => (opts.apiExplicit || (process.env.MEMRO_API_URL && !offline(creds))) && !(creds?.api_key && sameAPI(creds.api_url || ENVIRONMENTS.prod, opts.api));
 
 const noKeyFor = (api) => new Error(`No saved key for ${api}. Pass --key <key>, or run \`npx memro-cli connect --api ${api}\`.`);
 
@@ -1863,7 +1873,8 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 export async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.command !== "disconnect") autoUpdateHooks();
-  if (["board", "run"].includes(opts.command) && otherServer(opts, loadCredentials())) {
+  // memrod reads $MEMRO_API_URL itself, but not the flags.
+  if (["board", "run"].includes(opts.command) && opts.apiExplicit && otherServer(opts, loadCredentials())) {
     throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
       `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use `npx memro-cli agents` with the same flags" : ""}.`);
   }
