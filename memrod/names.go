@@ -197,8 +197,17 @@ func slugOf(task string) string {
 	return cmp(s, "task") + "-" + hex.EncodeToString(b)
 }
 
-// describe says in one line what an agent asks to do: the tool and its target.
+// describe says in one line what an agent is doing: the tool and its target.
 func describe(tool string, input map[string]any) string {
+	return clip(askText(tool, input), 120)
+}
+
+// Terminal escapes (CSI and OSC sequences) and other control characters.
+var controls = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x00-\x1f\x7f-\x9f]`)
+
+// askText is what a permission prompt shows: the whole target, never clipped,
+// because yes approves all of it, and with escapes removed so it reads as it runs.
+func askText(tool string, input map[string]any) string {
 	what := ""
 	for _, k := range []string{"command", "file_path", "path", "url", "pattern"} {
 		if v, ok := input[k]; ok && v != nil && fmt.Sprint(v) != "" {
@@ -208,9 +217,9 @@ func describe(tool string, input map[string]any) string {
 	}
 	s := tool
 	if what != "" {
-		s += " " + spaces.ReplaceAllString(what, " ")
+		s += " " + strings.TrimSpace(spaces.ReplaceAllString(controls.ReplaceAllString(what, " "), " "))
 	}
-	return clip(s, 120)
+	return s
 }
 
 type answer struct {

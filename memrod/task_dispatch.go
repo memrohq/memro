@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -1003,29 +1002,21 @@ func verifyTaskResult(ctx context.Context, root, worktree, base, commit, testCom
 		v.DiffFiles = append(v.DiffFiles, clip(redactTask(name), 2000))
 	}
 
-	command := strings.TrimSpace(testCommand)
-	if command == "" {
-		command = strings.TrimSpace(os.Getenv("MEMRO_LAND_TEST_COMMAND"))
-	}
-	if command == "" {
-		if contents, err := os.ReadFile(filepath.Join(root, ".memro", "land-test")); err == nil {
-			command = strings.TrimSpace(strings.SplitN(string(contents), "\n", 2)[0])
-		}
-	}
-	if command == "" {
-		command = detectedLandTest(root)
+	// This machine decides what runs on it: the task's command (set on the server)
+	// runs only when it is the one this machine would run anyway.
+	command := localLandTest(root)
+	if asked := strings.TrimSpace(testCommand); asked != "" && asked != command {
+		v.Tests.Command = clip(redactTask(asked), 2000)
+		return v, &verificationError{Reason: "test_command_not_allowed", Summary: "The task's test command isn't this machine's: put it in .memro/land-test (or MEMRO_LAND_TEST_COMMAND) to allow it."}
 	}
 	v.Tests.Command = clip(redactTask(command), 2000)
 	if command == "" {
 		return v, nil
 	}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd.exe", "/d", "/s", "/c", command)
-	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-lc", command)
+	cmd, err := sandboxedTest(ctx, command, worktree)
+	if err != nil {
+		return v, &verificationError{Reason: "test_sandbox_unavailable", Summary: err.Error()}
 	}
-	cmd.Dir = worktree
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		v.Tests.Status = "failed"
@@ -1051,6 +1042,19 @@ func verifyTaskResult(ctx context.Context, root, worktree, base, commit, testCom
 
 // Match memro land's .memro/land-test behavior, then use a conservative
 // repository-root detector when no explicit test command exists.
+// localLandTest is the test command this machine runs before landing work.
+func localLandTest(root string) string {
+	if command := strings.TrimSpace(os.Getenv("MEMRO_LAND_TEST_COMMAND")); command != "" {
+		return command
+	}
+	if contents, err := os.ReadFile(filepath.Join(root, ".memro", "land-test")); err == nil {
+		if command := strings.TrimSpace(strings.SplitN(string(contents), "\n", 2)[0]); command != "" {
+			return command
+		}
+	}
+	return detectedLandTest(root)
+}
+
 func detectedLandTest(root string) string {
 	if _, err := os.Stat(filepath.Join(root, "package.json")); err == nil {
 		var pkg struct {
