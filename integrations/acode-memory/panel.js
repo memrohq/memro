@@ -3,7 +3,60 @@
 (() => {
   const id = 'co.memro.memory';
   const commands = acode.require('commands');
-  let session, dialog, pending;
+  let session, dialog, pending, timer;
+  /* shared */
+  const tools = memoryTools();
+  const server = '__SERVER__';
+  const prefix = id + '.v2.';
+  const encode = text => btoa(Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join(''));
+  const storeKey = project => prefix + 'notes.' + project;
+  const linked = project => localStorage.getItem(prefix + 'terminal.' + project) === '1';
+  const readNotes = project => JSON.parse(localStorage.getItem(storeKey(project)) || '[]');
+  function localRequest(project, action, args) {
+    if (linked(project)) return terminalRequest(project, action, args);
+    const notes = readNotes(project);
+    if (action === 'recall') return { results: tools.search(notes, args.query) };
+    const item = tools.note(args.content);
+    if (notes.some(n => tools.normalize(n.content) === tools.normalize(item.content))) return { duplicate: true };
+    localStorage.setItem(storeKey(project), JSON.stringify([...notes, item]));
+    return { saved: true };
+  }
+  async function alpine(command, step = 'Access notes') {
+    const executor = globalThis.Executor;
+    if (!executor?.execute || (globalThis.Terminal?.isInstalled && !await Terminal.isInstalled()))
+      throw Error('Open Acode Terminal and finish Alpine setup first.');
+    try { return await executor.execute("sh -c '" + command + "'", true); }
+    catch (err) {
+      const reason = step === 'Access notes' ? 'Check terminal storage.' :
+        String(err?.message || err).replace(/[A-Za-z0-9+/=]{48,}/g, '[data]').slice(0, 180);
+      throw Error(step + ': ' + reason);
+    }
+  }
+  async function terminalRequest(project, action, args) {
+    if (!tools.valid(project) || !['import', 'remember', 'recall'].includes(action)) throw Error('Invalid local request.');
+    const data = encode(JSON.stringify(args));
+    const out = await alpine('node "$HOME/.memro/acode/memory.cjs" ' + project + ' ' + action + ' ' + data);
+    return JSON.parse(out.trim());
+  }
+  async function enableTerminal(project) {
+    if (!tools.valid(project)) throw Error('Invalid project.');
+    // Only a fixed, bundled helper is installed. Notes are never interpolated as shell syntax.
+    await alpine('node -v', 'Node.js required (apk add nodejs)');
+    const tmp = 'helper-' + crypto.randomUUID() + '.tmp';
+    const cd = 'cd "$HOME/.memro/acode" || exit 1; ';
+    await alpine('umask 077; mkdir -p "$HOME/.memro/acode"', 'Create storage');
+    const data = encode(server);
+    for (let i = 0; i < data.length; i += 3000) {
+      await alpine(cd + 'echo ' + data.slice(i, i + 3000) + ' | base64 -d >> ' + tmp, 'Write helper');
+    }
+    await alpine(cd + 'node --check --input-type=commonjs < ' + tmp + ' && mv ' + tmp + ' memory.cjs', 'Install helper');
+    const notes = readNotes(project);
+    for (const item of notes) await terminalRequest(project, 'import', item);
+    await terminalRequest(project, 'recall', { query: '' });
+    localStorage.setItem(prefix + 'terminal.' + project, '1');
+    localStorage.removeItem(storeKey(project));
+  }
+
 
   // Match repoIdentity in cli/src/hook.js. A pinned .memro/project takes precedence.
   async function projectId(input) {
@@ -37,13 +90,14 @@
   }
 
   function close() {
+    clearTimeout(timer);
     if (pending?.id != null) globalThis.cordova.plugin.http.abort?.(pending.id, () => {}, () => {});
     pending = null;
     dialog?.remove();
     dialog = null;
   }
 
-  function open() {
+  function open(cloud = false) {
     close();
     const panel = dialog = document.createElement('dialog');
     panel.style.cssText = 'width:min(90vw,440px);max-height:80vh;overflow:auto;border:1px solid #535963;border-radius:16px;background:#171b22;color:#f3f5f7;padding:18px;font:15px/1.5 system-ui;margin:auto';
@@ -77,20 +131,38 @@
     function field(label, type = 'text', parent = panel) {
       const input = element(type === 'textarea' ? 'textarea' : 'input', '', element('label', label, parent));
       if (type !== 'textarea') input.type = type;
+      input.parentElement && (input.parentElement.style.display = 'block');
       input.autocomplete = 'off';
       input.spellcheck = false;
       input.style.cssText += ';display:block;box-sizing:border-box;width:100%;padding:10px;background:#101318;border:1px solid #596475;border-radius:8px;font-size:16px';
       return input;
     }
-    button('Close').onclick = close;
+    const exit = button('Close');
+    exit.onclick = close;
     element('h2', 'Memro');
     panel.showModal();
+    if (!session && !cloud) {
+      element('p', 'On this phone. No account required.');
+      const name = field('Local project');
+      name.value = localStorage.getItem(prefix + 'last') || 'personal';
+      button('Open local memory', () => {
+        const project = name.value.trim().toLowerCase();
+        if (!tools.valid(project)) throw Error('Use 1-48 letters or digits, hyphens or underscores. Start with a letter or digit.');
+        localStorage.setItem(prefix + 'last', project);
+        session = { local: true, project, name: project };
+        open();
+      });
+      button('Use Memro Cloud', () => open(true));
+      panel.append(status);
+      return;
+    }
     if (!session) {
+      button('Back to local', () => open());
       element('p', 'Use a dedicated key from app.memro.co. It stays in memory until disconnect or reload.');
       const key = field('Memro API key', 'password');
       const repo = field('host/owner/repo or .memro/project ID');
       repo.placeholder = 'github.com/owner/repo';
-      button('Connect and recall', async () => {
+      button('Connect to Cloud', async () => {
         if (!key.value.trim()) throw Error('Enter your API key.');
         const name = repo.value.trim();
         const project = await projectId(name);
@@ -102,15 +174,39 @@
       panel.append(status);
       return;
     }
-    const { name, project } = session;
+    const { name, project, local } = session;
+    if (local) {
+      const shared = linked(project);
+      element('p', shared ? 'On this phone / Acode Terminal' : 'On this phone / Acode storage');
+      if (shared) {
+        element('p', 'Run in your project folder. Agents receive recent notes and instructions to save decisions automatically.');
+        for (const agent of ['claude', 'opencode']) {
+          const command = 'node ~/.memro/acode/memory.cjs ' + project + ' ' + agent;
+          button('Copy ' + agent + ' command', async () => {
+            await navigator.clipboard.writeText(command);
+            return 'Paste in Acode Terminal to start ' + agent + ' with Memro.';
+          });
+        }
+      } else {
+        element('p', 'Link local agents with Node.js in Acode Terminal. Your model may receive recent notes.');
+        button('Share with terminal agents', async () => {
+          exit.disabled = true;
+          panel.oncancel = e => e.preventDefault();
+          try { await enableTerminal(project); }
+          finally { exit.disabled = false; panel.oncancel = close; }
+          if (dialog === panel) open();
+        });
+      }
+    }
     element('p', name);
-    button('Disconnect / switch project').onclick = () => { session = null; open(); };
-    const query = field('Search project and global memories');
+    button(local ? 'Switch project' : 'Disconnect / switch project', () => { session = null; open(); });
+    const query = field(local ? 'Search notes or leave blank for recent' : 'Search project and global memories');
     const results = document.createElement('section');
-    async function recall() {
+    async function recall(version) {
       results.replaceChildren();
       const params = new URLSearchParams({ query: query.value.trim() || 'project decisions rules and fixes', project_id: project, limit: '6' });
-      const data = await request('/search?' + params);
+      const data = local ? await localRequest(project, 'recall', { query: query.value.trim() }) : await request('/search?' + params);
+      if (version !== revision || dialog !== panel) return;
       const matches = (data.results || []).filter(m => (!m.project_id || m.project_id === project) && m.content);
       for (const m of matches) {
         element('p', m.content, results);
@@ -121,8 +217,25 @@
       }
       return matches.length ? '' : 'No matching memories.';
     }
-    const search = button('Recall', recall);
-    button('Agents', async () => {
+    let revision = 0;
+    function refresh(delay = 0) {
+      const version = ++revision;
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        if (dialog !== panel || version !== revision) return;
+        status.textContent = 'Looking up notes...';
+        try {
+          const message = await recall(version);
+          if (version === revision) status.textContent = message;
+        } catch (err) {
+          if (version === revision) status.textContent = err.message;
+        }
+      }, delay);
+    }
+    query.oninput = () => refresh(300);
+    if (!local) button('Agents', async () => {
+      ++revision;
+      clearTimeout(timer);
       results.replaceChildren();
       const data = await request('/coordination/active');
       const agents = (data.claims || []).filter(c => /^agents\/[\w.:-]+$/.test(c.resource));
@@ -142,18 +255,10 @@
       return agents.length ? 'Active agents across your account' : 'No active agents.';
     });
     panel.append(status, results);
-    const note = field('New project decision · leave out secrets', 'textarea');
-    button('Remember', async () => {
-      const content = note.value.trim();
-      if (!content) throw Error('Write a decision first.');
-      await request('/memory', { content, memory_type: 'semantic', project_id: project });
-      if (note.value.trim() === content) note.value = '';
-      return 'Saved to ' + name;
-    });
-    search.click();
+    refresh();
   }
 
-  acode.setPluginInit(id, () => commands.addCommand({ name: id, description: 'Memro: Project memory', exec: open }));
+  acode.setPluginInit(id, () => commands.addCommand({ name: id, description: 'Memro: Project memory', exec: () => open() }));
   acode.setPluginUnmount(id, () => {
     close();
     session = null;

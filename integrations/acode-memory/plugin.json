@@ -1,7 +1,7 @@
 {
   "id": "co.memro.memory",
   "name": "Memro — Project Memory",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "main": "index.js",
   "icon": "icon.png",
   "readme": "readme.md",

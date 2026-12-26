@@ -1,13 +1,32 @@
 # Memro for Acode
 
-Bring project decisions from your computer to Android. Save a fix from your phone for the next desktop session. Requires a Memro Cloud account and an internet connection.
+Give Claude Code and OpenCode the same local project memory on Android. No Memro login is required. The agents still need their own model access.
 
-1. In Acode, open the command palette and run **Memro: Project memory**.
-2. Create a dedicated API key at https://app.memro.co and enter it in the password field. Use the same account as on desktop.
-3. Enter the Git remote as **github.com/owner/repo**. If the desktop repo has a .memro/project file, use its ID instead. Tap **Connect and recall**.
-4. Search by topic. Results include global memories. Review before using **Copy for chat**, which puts the text on your system clipboard. Nothing is inserted into AI chat automatically.
-5. Add a decision with **Remember**. **Agents** lists your account's active agents. Send queues a message for their next action for up to two hours.
+## First run
 
-The selected project stays fixed even if you change folders. Use **Disconnect / switch project** to clear it and the key. Closing the panel keeps the session until plugin unload. The key is held in memory in Acode's shared runtime. Install only trusted plugins. No files are read. Queries, saved notes and messages go to api.memro.co. Never include secrets.
+1. In Acode choose Settings > Plugins > + > Local and select the plugin ZIP. From Welcome, tap Open Command Palette and search for **Memro: Project memory**.
+2. Choose a short project name such as **shop**. Tap **Open local memory**. Use the same name for both agents. Changing folders does not switch memory projects.
+3. Open Acode Terminal and install Node.js 18 or later with `apk add nodejs` if needed. Install your preferred agent in this Alpine environment.
+4. Tap **Share with terminal agents** in Memro. This moves local notes to `~/.memro/acode/notes/shop/` in Alpine and installs the bundled helper. Other projects stay separate.
+5. Copy either launch command and run it in the corresponding project directory. For the shop example use one of these commands.
 
-For a local install, choose Settings > Plugins > + > LOCAL and select the intact ZIP.
+```sh
+node ~/.memro/acode/memory.cjs shop claude
+node ~/.memro/acode/memory.cjs shop opencode
+```
+
+The launcher configures the local MCP server for that session. Use the launcher each time. It supplies up to eight recent notes and asks the model to recall relevant decisions and save durable fixes automatically. Tool use depends on the model and its permission settings. Review permission prompts. Memro does not record whole chats.
+
+## Try it
+
+Tell one agent “We decided to use integer cents for all prices to avoid rounding errors.” After it saves that decision, start the other agent with the same project name and ask how prices should be stored. Reopen Memro to see recent notes, or type to search. No manual save or search button is required.
+
+Other local stdio MCP clients in this terminal can run `node "$HOME/.memro/acode/memory.cjs" shop` with an absolute script path in JSON. The server exposes **remember** and **recall**. No daemon, listening port or npm dependencies are required for the helper.
+
+## Privacy
+
+Notes are plain text in Acode storage or the linked Alpine environment. Clearing app data or resetting Alpine can erase them. Only use trusted plugins and agents. Your model provider can receive recent notes and tool results. Keep secrets out of memories. Project names separate notes, not access permissions.
+
+## Optional cloud mode
+
+Choose **Switch project** then **Use Memro Cloud**. Enter a dedicated key from https://app.memro.co and your repository (github.com/owner/repo) or pinned .memro/project ID. Cloud search includes global notes. Agents lists active account agents and lets you queue a message for up to two hours. Cloud requests go to api.memro.co. Disconnect or unload to clear the key from memory. Local notes stay separate.
