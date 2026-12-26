@@ -61,7 +61,7 @@ services:
   frontend:
     image: ghcr.io/memrohq/memro-dashboard:${MEMRO_VERSION:-0.1.0}
     ports:
-      - "5173:80"
+      - "5173:8080"
     depends_on:
       backend:
         condition: service_healthy

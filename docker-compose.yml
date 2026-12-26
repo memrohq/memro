@@ -42,7 +42,7 @@ services:
     build:
       context: ./apps/dashboard
     ports:
-      - "5173:80"
+      - "5173:8080"
     depends_on:
       - backend
     restart: unless-stopped

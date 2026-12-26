@@ -214,13 +214,21 @@ Rules:
 
     const escapeRegExp = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    /** Lists what a batch of tool calls will change and asks before doing it. */
+    /** Shows text to approve; what doesn't fit is named as not shown, never dropped silently. */
+    const preview = (text, prefix, max = 30) => {
+        const all = String(text ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').split('\n');
+        const shown = all.slice(0, max).map(l => `${prefix} ${l}`);
+        if (all.length > max) shown.push(`${prefix} … ${all.length - max} more lines not shown`);
+        return shown;
+    };
+
+    /** Lists what a batch of tool calls will change, with the text itself, and asks before doing it. */
     const confirmActions = async (calls) => {
         const lines = [];
         for (const { name, args } of calls) {
-            if (name === 'scaffold') (args.files || []).forEach(f => lines.push(`write  ${f.path}`));
-            if (name === 'multi_edit') (args.edits || []).forEach(e => lines.push(`edit   ${e.path}`));
-            if (name === 'ast_edit') lines.push(`edit   ${args.path} (${args.target})`);
+            if (name === 'scaffold') (args.files || []).forEach(f => lines.push(`write  ${f.path}`, ...preview(f.content, '+')));
+            if (name === 'multi_edit') (args.edits || []).forEach(e => lines.push(`edit   ${e.path}`, ...preview(e.find, '-'), ...preview(e.replace, '+')));
+            if (name === 'ast_edit') lines.push(`edit   ${args.path} (${args.target})`, ...preview(args.new_code, '+'));
             if (name === 'delete') (args.paths || []).forEach(p => lines.push(`DELETE ${p}`));
         }
         if (!lines.length) return false;
