@@ -1599,6 +1599,10 @@ test("statedRules captures only one short standalone rule sentence", () => {
     assert.deepEqual(statedRules(marker), [], marker);
   }
   assert.deepEqual(statedRules(`Always use tabs. ${"x".repeat(300)}`), []);
+  // A request to describe a behaviour isn't a rule about the agent's own behaviour.
+  assert.deepEqual(statedRules("yes also make how it work in cross device cross agent even if your friend is in different location also how we one agent never change work of other"), []);
+  assert.deepEqual(statedRules("Update the docs to explain that agents never share a checkout."), []);
+  assert.deepEqual(statedRules("Always explain how a change was tested."), ["Always explain how a change was tested."]);
 });
 
 test("statedRules skips an instruction for this one time, and keeps rules that say once", () => {

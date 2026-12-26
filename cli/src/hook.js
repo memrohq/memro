@@ -1010,9 +1010,13 @@ const QUOTED_WORDS = /"[^"\n]*"|“[^”\n]*”/g;
 // prompts became rules that told every later agent to run a command. "Exactly once"
 // alone isn't enough: "always call init exactly once" is a rule.
 const ONE_OFF = /\bthis (?:once|one time|time only)\b|\b(?:for|in|during) this (?:task|turn|session|run|prompt|conversation|chat)\b/i;
+// "Make the README show how one agent never changes another's work" describes
+// what something does; the "never" isn't addressed to the agent. That request
+// once became a rule every agent was shown. "Always explain how" is still a rule.
+const DESCRIBING = /\b(?:how|why|whether|explain|explains|show|shows|describe|describes|illustrate|illustrates)\b[^.!?]*\b(?:never|always)\b/i;
 const isRule = (sentence) => {
   const x = sentence.replace(QUOTED_WORDS, "");
-  if (/\?\s*$/.test(x) || ONE_OFF.test(x)) return false;
+  if (/\?\s*$/.test(x) || ONE_OFF.test(x) || DESCRIBING.test(x)) return false;
   const banned = x.match(DONT_USE);
   return STANDING.test(x) || (!!banned && !GENERIC.test(banned[1].replace(/^[`']/, "")));
 };
