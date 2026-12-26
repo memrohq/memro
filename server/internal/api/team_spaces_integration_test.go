@@ -85,7 +85,7 @@ func (e *env) keySave(key, content, project, memType string) {
 	e.must(200, code, b, "save "+content)
 }
 
-type found struct{ Content, Author string }
+type found struct{ Content, Author, Scope string }
 
 func (e *env) keySearch(key, query, project string) []found {
 	e.t.Helper()
