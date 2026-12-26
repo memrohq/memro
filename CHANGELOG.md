@@ -7,6 +7,8 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
+- **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.
 - **An old branch in your main folder no longer causes false conflict warnings** (`memro-cli`): once a worktree branch was pushed with `git push -u`, its changes were measured from whatever the main folder had checked out. An old branch there made everything merged since look like that agent's work, up to 100 files on the board, and warned other agents about files it never touched.
 - **Another session's message is no longer shown as your agent's task** (`memro-cli`): the board keeps the task you gave it, and a sentence in such a message can't be saved as one of your rules.
 - **Hermes Agent: one-step setup** (`memro` for Python): `hermes memory setup memro` signs in through the browser, with no key to paste. `integrations/hermes` is the plugin folder for Hermes' catalog ([#368](https://github.com/memrohq/memro/issues/368)).

@@ -10,7 +10,7 @@ import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hookSettingsFile, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -49,6 +49,7 @@ Usage
                              to every agent and warn when an edit breaks one
   npx memro-cli connect      Sign in and add Memro to Claude Code, Codex, Cursor,
                              Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop
+                             --no-qr prints the approval link without a QR code
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
   npx memro-cli connect --offline
@@ -59,7 +60,6 @@ Usage
                              Keep a fact for this project (on this machine when offline)
   npx memro-cli recall <query>
                              What Memro remembers about it
-                             --no-qr prints the approval link without a QR code
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -993,12 +993,25 @@ async function status(opts) {
     console.log("Not connected. Run `npx memro-cli connect`.");
     return;
   }
+  if (offline(creds) && !opts.key) {
+    // Nothing to check with a server, and offline mode promises not to contact one.
+    const tools = CLIENTS.filter((c) => HOOK_TARGETS[c.id] && c.supportsScope(scope)).filter((c) => {
+      try { return fs.readFileSync(hookSettingsFile(scope, cwd, c.id), "utf8").includes("memro"); } catch { return false; }
+    });
+    console.log("Mode:   offline only (no account, nothing leaves this machine)");
+    console.log(`Scope:  ${scope}`);
+    if (scope === "project") console.log(`Root:   ${cwd}`);
+    console.log(`Tools:  ${tools.map((c) => c.name).join(", ") || "none"}`);
+    return;
+  }
   const apiUrl = creds?.api_url || opts.api;
   const who = await request(apiUrl, "/auth/whoami", { key: activeKey });
   console.log(`API:    ${apiUrl}`);
   console.log(`MCP:    ${creds?.mcp_url || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
   console.log(`Agent:  ${who.data?.agent_id || creds?.agent_id || "unknown"}`);
-  console.log(`Key:    ${who.ok ? "valid" : `not valid (${who.status}) — run \`npx memro-cli connect\``}`);
+  // Only a refusal says the key is bad; an outage or a rate limit says nothing about it.
+  const refused = who.status === 401 || who.status === 403;
+  console.log(`Key:    ${who.ok ? "valid" : refused ? `not valid (${who.status}) — run \`npx memro-cli connect\`` : `couldn't check (the API returned ${who.status}) — try again in a moment`}`);
   console.log(`Scope:  ${scope}`);
   if (scope === "project") {
     console.log(`Root:   ${cwd}`);
@@ -1210,7 +1223,8 @@ async function rules(opts) {
   const local = readRules(process.cwd());
   const repo = repoOf();
   let cfg = null;
-  try { const { api, key } = account(opts); cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
+  // Offline has no key either: asking the account would send this folder's name out.
+  try { const { api, key } = account(opts); if (key) cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
   const older = cfg ? await rulesFor(cfg, repo).catch(() => []) : [];
   const unmoved = older.filter((r) => !local.includes(r.text));
 
@@ -1226,7 +1240,10 @@ async function rules(opts) {
     return;
   }
   if (action === "import") {
-    if (!cfg) account(opts); // throws "Not connected…"
+    if (!cfg) {
+      account(opts); // throws "Not connected…"
+      throw new Error("This machine is offline-only, so there are no account rules to import. Run `npx memro-cli connect` to use an account.");
+    }
     if (!older.length) return console.log("Nothing to import: your Memro account holds no rules for this repo.");
     addRules(process.cwd(), older.map((r) => r.text));
     for (const r of older) {
