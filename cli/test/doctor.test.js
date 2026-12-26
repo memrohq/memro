@@ -49,6 +49,10 @@ test("readServer finds the key, or the variable it comes from, in each format", 
   desktop.add({ mcpUrl: URL_, apiKey: GOOD });
   assert.deepEqual(readServer(desktop.file()), { url: URL_, auth: { key: GOOD } });
 
+  const zed = findClient("zed");
+  zed.add({ mcpUrl: URL_, apiKey: GOOD });
+  assert.deepEqual(readServer(zed.file()), { url: URL_, auth: { key: GOOD } });
+
   assert.equal(readServer(path.join(PROJECT, "missing.json")), null);
 });
 

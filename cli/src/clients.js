@@ -13,6 +13,10 @@ export const MCP_REMOTE_VERSION = "0.15.1";
 
 const home = () => memroHome();
 const appData = () => process.env.APPDATA || path.join(home(), "AppData", "Roaming");
+const xdgConfig = () => process.env.XDG_CONFIG_HOME || path.join(home(), ".config");
+const zedSettings = () => (process.platform === "win32"
+  ? path.join(appData(), "Zed", "settings.json")
+  : path.join(xdgConfig(), "zed", "settings.json"));
 
 /** Per-OS application-support directory (VS Code, Claude Desktop). */
 function appSupport(...parts) {
@@ -284,7 +288,6 @@ const claudeCode = {
 
 export const HOOK_FILE = () => path.join(home(), ".memro", "hooks", "memro-hook.mjs");
 const codexHome = () => process.env.CODEX_HOME || path.join(home(), ".codex");
-const xdgConfig = () => process.env.XDG_CONFIG_HOME || path.join(home(), ".config");
 const opencodeConfig = () => process.env.OPENCODE_CONFIG_DIR || path.join(xdgConfig(), "opencode");
 const opencodeV2 = (v1) => path.join(path.dirname(v1), "memro-coordination", "index.js");
 const copilotHome = () => process.env.COPILOT_HOME || path.join(home(), ".copilot");
@@ -652,6 +655,17 @@ export const CLIENTS = [
       args: ["-y", `mcp-remote@${MCP_REMOTE_VERSION}`, mcpUrl, "--header", "Authorization:${MEMRO_AUTH}"],
       env: { MEMRO_AUTH: `Bearer ${apiKey}` },
     }),
+  }),
+  jsonClient({
+    id: "zed",
+    name: "Zed",
+    aliases: [],
+    supportsScope: (scope) => scope === "user",
+    file: () => zedSettings(),
+    detect: () => fs.existsSync(zedSettings()) || appInstalled({ mac: "Zed", win: "Zed", cmd: "zed", linux: ["/usr/share/zed", "/opt/Zed", "/opt/zed"] }),
+    key: "context_servers",
+    entry: ({ mcpUrl, apiKey }) => ({ source: "custom", url: mcpUrl, headers: bearer(apiKey) }),
+    rules: () => null,
   }),
 ];
 

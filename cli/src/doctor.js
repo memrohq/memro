@@ -11,7 +11,7 @@ import path from "node:path";
 import { SERVER_NAME, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
-const SERVER_KEYS = ["mcpServers", "servers", "mcp"];
+const SERVER_KEYS = ["mcpServers", "servers", "mcp", "context_servers"];
 
 /** The Memro entry in one tool's config file: { url, auth } or null. auth is
  * { key }, { env } (a variable to read the key from) or {} when there is none. */
