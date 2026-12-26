@@ -15,6 +15,11 @@ import (
 	"context"
 	tea "github.com/charmbracelet/bubbletea"
 	"time"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
+	"regexp"
 )
 
 const boardFixture = `{
@@ -322,5 +327,35 @@ func TestBoardShowsTheToolQuota(t *testing.T) {
 	}
 	if out := renderAgents(d.Agents, 200, -1); !strings.Contains(out, "85% of weekly limit used") {
 		t.Fatalf("agents tab: %q", out)
+	}
+}
+
+func TestBoardRowsKeepColoursAndQuotaAndStripControlCharacters(t *testing.T) {
+	used := 95.0
+	agents := []boardAgent{{Session: "codex:mac", Machine: "Mac", State: "working",
+		Task: strings.Repeat("long task ", 30) + "\x1b]0;evil\x07", Quota: &boardQuota{UsedPercent: &used, WindowMinutes: 10080}}}
+	// Tests have no terminal, so lipgloss drops colour: force it on to check
+	// the rows keep their escape codes (clipping used to break them into "[1m").
+	saved := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(saved)
+	out := renderAgents(agents, 80, 0)
+	if !strings.Contains(out, "\x1b[") || regexp.MustCompile(`(^|[^\x1b])\[[0-9;]*m`).MatchString(out) {
+		t.Fatalf("colour codes lost or broken into text: %q", out)
+	}
+	if strings.Contains(out, "\x07") || strings.Contains(out, "]0;evil") {
+		t.Fatalf("control characters from an agent's task reached the screen: %q", out)
+	}
+	if !strings.Contains(out, "95% of weekly limit used") {
+		t.Fatalf("a long task pushed the quota off the screen: %q", out)
+	}
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if w := ansi.StringWidth(line); w > 80 {
+			t.Fatalf("row wider than the terminal (%d): %q", w, line)
+		}
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	if got := quotaLine(&boardQuota{UsedPercent: &used, ResetsAt: now.Add(47*time.Hour + time.Second).Format(time.RFC3339)}, now); !strings.HasSuffix(got, "resets in 2d") {
+		t.Fatalf("47h and 1s should round up to 48h, shown as 2d, like the CLI: %q", got)
 	}
 }
