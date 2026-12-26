@@ -15,7 +15,7 @@
   <text x="76" y="110" font-size="16" font-weight="650" fill="#11121A">Claude Code · Monday</text>
   <text x="60" y="136" font-size="12.5" fill="#5746D5" font-style="italic">“Remember: we deploy on Tuesdays”</text>
   <path d="M300 126 L352 126" fill="none" stroke="#FFFFFF" stroke-width="2" marker-end="url(#w)"/>
-  <text x="326" y="114" font-size="11" fill="#FFFFFF" text-anchor="middle">remember</text>
+  <text x="326" y="116" font-size="10" fill="#FFFFFF" text-anchor="middle">remember</text>
   <rect x="354" y="76" width="268" height="124" rx="12" fill="#FFFFFF"/>
   <text x="374" y="110" font-size="16" font-weight="650" fill="#11121A">Memro saves it</text>
   <text x="374" y="132" font-size="12.5" fill="#585968">• Labels it: fact, decision, how-to…</text>
