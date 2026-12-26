@@ -266,7 +266,7 @@ func claude(ctx context.Context, a driverArgs) (*agentRun, error) {
 				tool, input := str(req["tool_name"]), obj(req["input"])
 				ans := answer{allow: true}
 				if !ownTool(tool) {
-					ans = a.ask(describe(tool, input))
+					ans = a.ask(askText(tool, input))
 				}
 				decision := map[string]any{"behavior": "deny", "message": ans.message}
 				if ans.allow {
@@ -365,9 +365,9 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 			p.control(func() {
 				switch method {
 				case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-					what := describe("Edit", map[string]any{"path": cmp(str(q["reason"]), "files")})
+					what := askText("Edit", map[string]any{"path": cmp(str(q["reason"]), "files")})
 					if strings.Contains(method, "command") {
-						what = describe("Bash", map[string]any{"command": cmp(str(q["command"]), str(q["reason"]))})
+						what = askText("Bash", map[string]any{"command": cmp(str(q["command"]), str(q["reason"]))})
 					}
 					decision := "decline"
 					if a.ask(what).allow {
@@ -377,7 +377,7 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 				case "mcpServer/elicitation/request":
 					ans := answer{allow: true}
 					if q["serverName"] != "memro" {
-						ans = a.ask(describe("MCP "+str(q["serverName"]), map[string]any{"command": cmp(str(obj(q["_meta"])["tool_name"]), str(q["message"]))}))
+						ans = a.ask(askText("MCP "+str(q["serverName"]), map[string]any{"command": cmp(str(obj(q["_meta"])["tool_name"]), str(q["message"]))}))
 					}
 					if ans.allow {
 						reply(m["id"], map[string]any{"action": "accept", "content": map[string]any{}})
