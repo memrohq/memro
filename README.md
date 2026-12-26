@@ -32,15 +32,22 @@ Run more than one coding agent and they work blind. They edit the same file, red
 ## How it works
 
 <p align="center">
-  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook asks the local coordinator before editing a file: Claude Code gets app.ts, Codex is told it is held and waits. The coordinator syncs with the Memro server, which feeds the board and gives every agent its rules, messages and memory on each prompt.">
+  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook claims a file from the local coordinator before editing: Claude Code gets app.ts; Codex is told it is held by Claude Code and waits. The coordinator syncs with the Memro server, which feeds the live board and tells every agent on each prompt who else is working, its rules and its messages.">
 </p>
 
 1. **`memro connect` adds two things to each tool:** hooks that run on every prompt and edit, and an MCP server with `remember` and `recall`.
 2. **Before an agent edits a file, its hook claims it** from a coordinator on your machine. If another agent holds the file in the same checkout, the edit waits; in another worktree it goes ahead with a merge-conflict warning.
 3. **On every prompt, the hook tells the agent** who else is working, which rules apply and any messages for it.
-4. **What one agent learns, every later session can recall**, in any tool, on any machine. Memro Cloud, your own server, or `--offline` for this machine only.
 
-More in [how coordination works](docs/coordination-guarantees.md).
+<p align="center">
+  <img src="docs/assets/memro-memory.svg" width="100%" alt="Claude Code saves 'we deploy on Tuesdays' with remember. Memro labels it, tags its names and dates, and links it to what it replaces, then stores it. The next day Cursor asks when we deploy; recall finds it by meaning and keywords and answers Tuesdays.">
+</p>
+
+4. **Agents save what matters with `remember`** (or you say "remember that…"). Memro labels each memory, tags the names and dates in it, and links a new decision to the one it replaces.
+5. **Any later session, in any tool, finds it with `recall`**: by meaning and by keywords, dated, with replaced decisions marked.
+6. **Some of it arrives without asking:** rules at every prompt, and what Memro knows about a file the first time an agent edits it.
+
+**Runs fully local if you want:** `npx memro-cli connect --offline` keeps claims, messages, rules and memory on your machine, with no account. Offline recall matches keywords; Memro Cloud or your own server add search by meaning and sync across machines. More in [how coordination works](docs/coordination-guarantees.md) and [concepts](docs/concepts.md).
 
 ## Quickstart
 
