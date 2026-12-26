@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
-import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
+import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
 import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
@@ -1129,6 +1129,25 @@ async function unclaimResource(opts) {
   console.log(`Released ${resource}.`);
 }
 
+// Agent tools put their session ID in the shell they run commands in.
+const AGENT_SESSIONS = [["claude-code", "CLAUDE_CODE_SESSION_ID"], ["codex", "CODEX_THREAD_ID"], ["codex", "CODEX_SESSION_ID"]];
+
+/** Who a message is from. An agent that ran `memro send` without --from was once
+ * signed as "user", and the recipient was told to treat it as the person's own prompt. */
+export function senderOf(from, env = process.env) {
+  const agent = AGENT_SESSIONS.find(([, name]) => env[name]);
+  const hosted = /^memro-hosted:[0-9a-f-]{36}$/i.test(env.MEMRO_SESSION_ID || "") ? env.MEMRO_SESSION_ID : "";
+  const own = agent ? `${agent[0]}:${shortSessionId(env[agent[1]], agent[0])}` : hosted;
+  const byAgent = Boolean(own || env.AI_AGENT || env.CLAUDECODE || env.GEMINI_CLI || env.OPENCODE);
+  if (from) {
+    if (byAgent && from.trim().toLowerCase() === "user") throw new Error("An agent can't send as the user. Leave out --from, or pass your own session.");
+    return from;
+  }
+  if (own) return own;
+  if (byAgent) throw new Error('An agent is running this: add --from <your session> (your Memro prompt says "you are …").');
+  return "user";
+}
+
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
   // An urgent message stops the agent at its next tool call (#366).
@@ -1138,7 +1157,7 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const res = await request(api, "/coordination/intent", {
     method: "POST",
     key,
-    json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
+    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
   // The intent is already queued even if the optional wake lookup fails.
