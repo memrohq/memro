@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
@@ -20,6 +20,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 delete process.env.MEMRO_API_KEY;
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // refuse at once instead of waiting in line for the holder
 delete process.env.MEMRO_API_URL;
+for (const dir of ["CODEX_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "COPILOT_HOME"]) delete process.env[dir];
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ mode: "local" }));
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true }));
@@ -94,4 +95,67 @@ test("offline: agents see each other, are warned on the same file and can messag
   assert.match(recall.stderr + recall.stdout, /offline-only/, "account features say so instead of reaching the network");
 
   assert.deepEqual([...new Set(contacted)], ["127.0.0.1"], "only the local coordinator was contacted");
+});
+
+/** Run the CLI with fetch replaced: every host it asks for is recorded, none is reached. */
+async function runRecorded(env, status, ...args) {
+  const log = path.join(home, `contacted-${args.join("-")}-${status}.log`);
+  const guard = path.join(home, "record-fetch.mjs");
+  fs.writeFileSync(log, "");
+  fs.writeFileSync(guard, `import fs from "node:fs";
+globalThis.fetch = async (url) => {
+  fs.appendFileSync(process.env.FETCH_LOG, new URL(String(url)).hostname + "\\n");
+  return new Response("{}", { status: Number(process.env.FETCH_STATUS) });
+};\n`);
+  const result = await run({ ...env, FETCH_LOG: log, FETCH_STATUS: String(status), NODE_OPTIONS: `--import=${pathToFileURL(guard).href}` }, ...args);
+  return { ...result, contacted: fs.readFileSync(log, "utf8").split("\n").filter(Boolean) };
+}
+
+test("offline: status and rules answer from this machine and contact nobody", async () => {
+  const repo = path.join(home, "secret-project");
+  fs.mkdirSync(path.join(repo, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".memro", "rules.md"), "- always run the tests\n");
+  const settings = path.join(home, ".claude", "settings.json");
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  const env = { ...process.env, HOME: home, USERPROFILE: home, MEMRO_TEST_CWD: repo };
+  const { hasHooks, installHooks, removeHooks } = await import("../src/clients.js");
+
+  fs.writeFileSync(settings, JSON.stringify({ permissions: { deny: ["mcp__memro__remember"] } }));
+  const denied = await runRecorded(env, 401, "status");
+  assert.doesNotMatch(denied.stdout, /Claude Code/, "a permission rule that names Memro isn't a hook");
+
+  for (const tool of ["codex", "cursor", "gemini-cli", "antigravity", "opencode"]) {
+    assert.equal(hasHooks({ tool }), false, tool);
+    installHooks({ tool });
+    assert.equal(hasHooks({ tool }), true, tool);
+    removeHooks({ tool });
+    assert.equal(hasHooks({ tool }), false, tool);
+  }
+  installHooks({ tool: "claude-code" });
+
+  const status = await runRecorded(env, 401, "status");
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /offline only/);
+  assert.match(status.stdout, /Tools:.*Claude Code/, "tools set up with hooks only are listed");
+  assert.doesNotMatch(status.stdout, /not valid/);
+  assert.deepEqual(status.contacted, []);
+
+  const rules = await runRecorded(env, 200, "rules");
+  assert.match(rules.stdout, /1\. always run the tests/);
+  assert.deepEqual(rules.contacted, [], "the project's name stays here");
+
+  const imported = await runRecorded(env, 200, "rules", "import");
+  assert.match(imported.stderr + imported.stdout, /offline-only/);
+  assert.deepEqual(imported.contacted, []);
+});
+
+test("status calls a key invalid only when the server refuses it, not when the server is down", async () => {
+  const connected = path.join(home, "connected");
+  fs.mkdirSync(connected, { recursive: true });
+  const env = { ...process.env, HOME: connected, USERPROFILE: connected, MEMRO_API_KEY: "memro_sk_test" };
+  const down = await runRecorded(env, 503, "status", "--local");
+  assert.match(down.stdout, /couldn't check \(the API returned 503\)/);
+  assert.doesNotMatch(down.stdout, /not valid/);
+  const refused = await runRecorded(env, 401, "status", "--local");
+  assert.match(refused.stdout, /not valid \(401\)/);
 });

@@ -8,9 +8,10 @@ import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
-import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
+import { updateNotice } from "./update-check.js";
+import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -19,7 +20,7 @@ import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRe
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, probeBoard, readServer } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -49,6 +50,7 @@ Usage
                              to every agent and warn when an edit breaks one
   npx memro-cli connect      Sign in and add Memro to Claude Code, Codex, Cursor,
                              Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop
+                             --no-qr prints the approval link without a QR code
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
   npx memro-cli connect --offline
@@ -59,7 +61,6 @@ Usage
                              Keep a fact for this project (on this machine when offline)
   npx memro-cli recall <query>
                              What Memro remembers about it
-                             --no-qr prints the approval link without a QR code
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -809,12 +810,14 @@ async function connect(opts) {
   // Ask where to set up unless a flag already said so.
   if (!opts.scopeExplicit && interactive() && !opts.yes && !opts.clients) {
     const here = resolveProjectRoot(process.cwd());
+    const everywhere = machineWideTools(process.cwd()).length > 0;
     const scopeChoice = await pickOne(
       [
         { label: "All my projects", hint: "Adds Memro to your tools globally", summary: "All projects (global)", value: "user" },
         {
           label: "Only this project",
-          hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it" : tilde(here),
+          hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it"
+            : everywhere ? `Adds a separate setup for ${tilde(here)}; Memro stays on for all projects` : tilde(here),
           summary: `This project · ${tilde(here)}`,
           value: "project",
         },
@@ -995,12 +998,25 @@ async function status(opts) {
     console.log("Not connected. Run `npx memro-cli connect`.");
     return;
   }
+  if (offline(creds) && !opts.key) {
+    // Nothing to check with a server, and offline mode promises not to contact one.
+    const tools = CLIENTS.filter((c) => HOOK_TARGETS[c.id] && c.supportsScope(scope)).filter((c) => {
+      try { return hasHooks({ scope, cwd, tool: c.id }); } catch { return false; }
+    });
+    console.log("Mode:   offline only (no account, nothing leaves this machine)");
+    console.log(`Scope:  ${scope}`);
+    if (scope === "project") console.log(`Root:   ${cwd}`);
+    console.log(`Tools:  ${tools.map((c) => c.name).join(", ") || "none"}`);
+    return;
+  }
   const apiUrl = other ? opts.api : creds?.api_url || opts.api;
   const who = await request(apiUrl, "/auth/whoami", { key: activeKey });
   console.log(`API:    ${apiUrl}`);
   console.log(`MCP:    ${(!other && creds?.mcp_url) || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
   console.log(`Agent:  ${who.data?.agent_id || (!other && creds?.agent_id) || "unknown"}`);
-  console.log(`Key:    ${who.ok ? "valid" : `not valid (${who.status}) — run \`npx memro-cli connect\``}`);
+  // Only a refusal says the key is bad; an outage or a rate limit says nothing about it.
+  const refused = who.status === 401 || who.status === 403;
+  console.log(`Key:    ${who.ok ? "valid" : refused ? `not valid (${who.status}) — run \`npx memro-cli connect\`` : `couldn't check (the API returned ${who.status}) — try again in a moment`}`);
   console.log(`Scope:  ${scope}`);
   if (scope === "project") {
     console.log(`Root:   ${cwd}`);
@@ -1144,6 +1160,25 @@ async function unclaimResource(opts) {
   console.log(`Released ${resource}.`);
 }
 
+// Agent tools put their session ID in the shell they run commands in.
+const AGENT_SESSIONS = [["claude-code", "CLAUDE_CODE_SESSION_ID"], ["codex", "CODEX_THREAD_ID"], ["codex", "CODEX_SESSION_ID"]];
+
+/** Who a message is from. An agent that ran `memro send` without --from was once
+ * signed as "user", and the recipient was told to treat it as the person's own prompt. */
+export function senderOf(from, env = process.env) {
+  const agent = AGENT_SESSIONS.find(([, name]) => env[name]);
+  const hosted = /^memro-hosted:[0-9a-f-]{36}$/i.test(env.MEMRO_SESSION_ID || "") ? env.MEMRO_SESSION_ID : "";
+  const own = agent ? `${agent[0]}:${shortSessionId(env[agent[1]], agent[0])}` : hosted;
+  const byAgent = Boolean(own || env.AI_AGENT || env.CLAUDECODE || env.GEMINI_CLI || env.OPENCODE);
+  if (from) {
+    if (byAgent && from.trim().toLowerCase() === "user") throw new Error("An agent can't send as the user. Leave out --from, or pass your own session.");
+    return from;
+  }
+  if (own) return own;
+  if (byAgent) throw new Error('An agent is running this: add --from <your session> (your Memro prompt says "you are …").');
+  return "user";
+}
+
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
   // An urgent message stops the agent at its next tool call (#366).
@@ -1153,7 +1188,7 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const res = await request(api, "/coordination/intent", {
     method: "POST",
     key,
-    json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
+    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
   // The intent is already queued even if the optional wake lookup fails.
@@ -1225,7 +1260,8 @@ async function rules(opts) {
   const local = readRules(process.cwd());
   const repo = repoOf();
   let cfg = null;
-  try { const { api, key } = account(opts); cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
+  // Offline has no key either: asking the account would send this folder's name out.
+  try { const { api, key } = account(opts); if (key) cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
   const older = cfg ? await rulesFor(cfg, repo).catch(() => []) : [];
   const unmoved = older.filter((r) => !local.includes(r.text));
 
@@ -1241,7 +1277,10 @@ async function rules(opts) {
     return;
   }
   if (action === "import") {
-    if (!cfg) account(opts); // throws "Not connected…"
+    if (!cfg) {
+      account(opts); // throws "Not connected…"
+      throw new Error("This machine is offline-only, so there are no account rules to import. Run `npx memro-cli connect` to use an account.");
+    }
     if (!older.length) return console.log("Nothing to import: your Memro account holds no rules for this repo.");
     addRules(process.cwd(), older.map((r) => r.text));
     for (const r of older) {
@@ -1688,9 +1727,26 @@ async function summary(opts) {
   for (const line of summaryLines(data, since)) console.log(/^\S/.test(line) ? ui.c.bold(line) : line);
 }
 
+/** The tools Memro is set up in for this whole machine, not one project. */
+export function machineWideTools(cwd = process.cwd(), clients = CLIENTS) {
+  return clients.filter((c) => c.supportsScope("user") && readServer(c.file("user", cwd)));
+}
+
 async function disconnect(opts) {
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
+  // One command removed Memro from every tool on the machine, and the running
+  // agents went dark without a word (#455): say what goes and ask first.
+  if (scope === "user" && !opts.clients && !opts.yes && interactive()) {
+    const tools = machineWideTools(cwd);
+    if (tools.length) {
+      ui.warn(`This removes Memro from ${tools.map((c) => c.name).join(", ")} on this whole machine, and forgets its key.`);
+      ui.line("Agents running now stop reporting and lose Memro's memory tools. To set up only one project, use connect --project.");
+      const choice = await pickOne([{ label: "Remove Memro from this machine", value: true }, { label: "Cancel", value: false }],
+        { title: "Disconnect this machine?", defaultIndex: 1 });
+      if (!choice?.value) return ui.cancelled("Nothing changed.");
+    }
+  }
   const targets = opts.clients ? selectClients(opts.clients, scope, cwd) : CLIENTS.filter((c) => c.supportsScope(scope));
   for (const c of targets) {
     try {
@@ -1799,6 +1855,11 @@ async function local(opts) {
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
+// Quick commands that end with a line about a newer memro-cli; long-running and
+// full-screen ones (board, local, run, gateway, …) never print it.
+const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "timeline", "summary",
+  "remember", "recall", "send", "plan", "release", "rules", "land"]);
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.command !== "disconnect") autoUpdateHooks();
@@ -1806,6 +1867,17 @@ export async function main(argv) {
     throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
       `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use `npx memro-cli agents` with the same flags" : ""}.`);
   }
+  const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
+    ? updateNotice({ current: cliVersion(), offline: offline() }).catch(() => "") : null;
+  const result = await runCommand(opts);
+  const line = await notice;
+  if (line) console.error(`\n${ui.c.dim(line)}`);
+  return result;
+}
+
+const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
+async function runCommand(opts) {
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);

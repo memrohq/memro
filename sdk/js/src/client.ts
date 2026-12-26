@@ -117,12 +117,13 @@ export class MemroClient {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), this.timeout);
       let resp: Response;
+      let text: string;
       try {
         resp = await this.fetchImpl(url, { method, headers, body: body.length ? (body as BodyInit) : undefined, signal: ctrl.signal });
+        text = await resp.text(); // inside the timeout: a body can stall after its headers
       } finally {
         clearTimeout(timer);
       }
-      const text = await resp.text();
       if (resp.ok) return (text ? JSON.parse(text) : undefined) as T;
 
       const canRetry = attempt < this.maxRetries;

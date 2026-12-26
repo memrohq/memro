@@ -428,7 +428,7 @@ export function restartCoordinator(port) {
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch, restart = null,
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
   onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
@@ -459,6 +459,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
 
   let openRequests = 0;
   let pendingRestart = false;
+  // connect can switch the key or team while this runs (#456): it kept syncing
+  // with the old key, so the machine's agents vanished from the new team's board.
+  const credsFile = path.join(memroHome(), ".memro", "credentials.json");
+  const credsStamp = () => { try { return fs.statSync(credsFile).mtimeMs; } catch { return 0; } };
+  let credsSeen = credsStamp();
+  let keyChanged = false;
   // Offline only: with an account, memory lives in the cloud.
   const memory = cloud ? null : createLocalMemory();
   const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
@@ -705,6 +711,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     }
   }
   let updateTimer;
+  let homeTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
   timer.unref?.();
   const wakeTimer = setInterval(wakeAgents, TASK_CHECK_MS);
@@ -717,6 +724,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
     clearInterval(timer);
     clearInterval(wakeTimer);
     clearInterval(updateTimer);
+    clearInterval(homeTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
     server.close(after);
@@ -725,20 +733,38 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   function checkForUpdate() {
     if (!restart || closing) return;
     const desired = readHookVersion();
-    pendingRestart = shouldReplaceHook(runningHook, desired);
+    const stamp = credsStamp();
+    if (stamp !== credsSeen) { // re-read only when the file changes: the keychain lookup runs a process
+      credsSeen = stamp;
+      const next = loadCloud();
+      keyChanged ||= (next?.api ?? null) !== (cloud?.api ?? null) || (next?.apiKey ?? null) !== (cloud?.apiKey ?? null);
+    }
+    pendingRestart = keyChanged || shouldReplaceHook(runningHook, desired);
     if (!pendingRestart || inFlight || openRequests || conflictMonitor.isRunning()) return;
     const current = readLocal();
-    if (!current.enabled || !hookUpdatesEnabled(current) || current.pid !== process.pid ||
+    // Opting out of hook updates doesn't keep a key that's no longer saved.
+    if (!current.enabled || (!keyChanged && !hookUpdatesEnabled(current)) || current.pid !== process.pid ||
         installingHooks(path.join(memroHome(), ".memro", "hooks"))) return;
     close(() => {
       const latest = readLocal();
-      if (latest.enabled && hookUpdatesEnabled(latest) && latest.pid === process.pid) restart(boundPort);
+      if (latest.enabled && (keyChanged || hookUpdatesEnabled(latest)) && latest.pid === process.pid) restart(boundPort);
     });
   }
   if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
   if (restart) {
     updateTimer = setInterval(checkForUpdate, 1000);
     updateTimer.unref?.();
+  }
+  // A test's coordinator outlived its temporary MEMRO_HOME and kept running (#457):
+  // with its home gone there is nothing to serve or save, so it exits.
+  if (onHomeGone) {
+    const home = path.join(memroHome(), ".memro");
+    homeTimer = setInterval(() => {
+      if (fs.existsSync(home)) return;
+      close();
+      onHomeGone();
+    }, 1000);
+    homeTimer.unref?.();
   }
   tick();
   return { server, coordinator: c, port: boundPort, token, machine, tick, checkForUpdate, close: () => close() };
@@ -798,7 +824,7 @@ export function cloudConfig(env = process.env) {
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
   serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT,
-    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null }).then((s) => {
+    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
   }, () => process.exit(0));
 }

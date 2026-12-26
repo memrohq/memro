@@ -8,6 +8,9 @@ and every release and package raises only the last number of its version (see RE
 ## [Unreleased]
 
 - **`--api`, `--local` and `--staging` are no longer ignored once an account is saved** (`memro-cli`): commands used the saved account's server, so a `--key` for a self-hosted server was sent to Memro Cloud. They now use the server you name. A saved key is never sent to a different server: pass `--key` or connect to it first. `board` and `run` say they can't switch servers.
+- **`memro` says when an update is out** (`memro-cli`): once a day, quick commands such as `status`, `doctor` and `agents` check npm and end with "Memro x.y.z is available … Update: npx memro-cli@latest doctor". Never offline, in CI or in scripts; `MEMRO_NO_UPDATE_CHECK=1` turns it off.
+- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
+- **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.
 
 ## [v0.1.13] - 2026-12-26
 

@@ -567,6 +567,15 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
   return target;
 }
 
+/** Whether Memro's hooks are set up for a tool: a permission rule that names Memro isn't one. */
+export function hasHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+  const target = hookSettingsFile(scope, cwd, tool);
+  if (!fs.existsSync(target)) return false;
+  if (HOOK_TARGETS[tool].plugin) return true;
+  return Object.values(readJSON(target)[HOOK_TARGETS[tool].named ?? "hooks"] ?? {})
+    .some((groups) => Array.isArray(groups) && groups.some(isOurs));
+}
+
 /** Unregister the hooks; true if any were there. The copied script stays for other tools. */
 export function removeHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
   const target = hookSettingsFile(scope, cwd, tool);
