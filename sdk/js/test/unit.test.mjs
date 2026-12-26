@@ -146,3 +146,16 @@ test('the project is sent on every memory call, and batch items keep their own',
   assert.equal(items[0].project_id, undefined);
   assert.equal(items[1].project_id, p);
 });
+
+test('the timeout also covers a response body that stalls after its headers', { timeout: 5000 }, async () => {
+  const fetch = async (url, { signal }) => new Response(new ReadableStream({
+    start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason)); },
+  }), { status: 200 });
+  const c = new MemroClient({ baseUrl: 'http://x.test', apiKey: 'memro_sk_x', timeout: 50, fetch });
+  const keepAlive = setTimeout(() => {}, 4000);
+  try {
+    await assert.rejects(c.whoami(), { name: 'AbortError' });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});

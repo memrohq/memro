@@ -7,6 +7,9 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
+- **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.
+
 ## [v0.1.13] - 2026-12-26
 
 This release includes `memro-cli` 0.1.20 and `memro` (Python) 0.2.4. `memro-mcp` and `@memro/sdk` are unchanged.
