@@ -152,6 +152,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		Email: email.New(cfg.EmailHost, cfg.EmailPort, cfg.EmailUser, cfg.EmailPass, cfg.EmailFrom),
 		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes, TaskBundles: o.taskBundles,
 	})
+	srv.ListenForChanges()
 	go srv.RunHourlyJobs(ctx)
 	go srv.RunStuckMonitor(ctx)
 	go srv.RunRequestLog(ctx)

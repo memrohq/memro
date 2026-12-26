@@ -19,15 +19,19 @@ import (
 // broker fans Postgres notifications on store.CoordinationChannel out to the
 // SSE streams open on this server, so a change made through any instance
 // reaches every watcher within a second.
+// authChannel tells every instance to forget cached credentials.
+const authChannel = "memro_auth"
+
 type broker struct {
-	pool *pgxpool.Pool
-	once sync.Once
-	mu   sync.Mutex
-	subs map[string]map[chan struct{}]struct{} // scope key → open streams
+	pool   *pgxpool.Pool
+	onAuth func() // a credential changed on some instance
+	once   sync.Once
+	mu     sync.Mutex
+	subs   map[string]map[chan struct{}]struct{} // scope key → open streams
 }
 
 func (b *broker) subscribe(scopeKey string) (<-chan struct{}, func()) {
-	b.once.Do(func() { go b.listen() })
+	b.start()
 	ch := make(chan struct{}, 1)
 	b.mu.Lock()
 	if b.subs == nil {
@@ -62,6 +66,13 @@ func (b *broker) publish(scopeKey string) {
 // listen holds one connection on LISTEN for the life of the process,
 // reconnecting after errors. The connection is its own, outside the pool:
 // a pooled one held forever would make closing the pool wait for ever.
+// start runs the listener once: from boot, so credential changes reach this instance.
+func (b *broker) start() {
+	if b.pool != nil {
+		b.once.Do(func() { go b.listen() })
+	}
+}
+
 func (b *broker) listen() {
 	ctx := context.Background()
 	for {
@@ -78,13 +89,25 @@ func (b *broker) listenOnce(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close(context.Background())
-	if _, err := conn.Exec(ctx, "LISTEN "+store.CoordinationChannel); err != nil {
-		return err
+	for _, channel := range []string{store.CoordinationChannel, authChannel} {
+		if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
+			return err
+		}
+	}
+	// Notifications sent while reconnecting are lost: forget credentials to be safe.
+	if b.onAuth != nil {
+		b.onAuth()
 	}
 	for {
 		n, err := conn.WaitForNotification(ctx)
 		if err != nil {
 			return err
+		}
+		if n.Channel == authChannel {
+			if b.onAuth != nil {
+				b.onAuth()
+			}
+			continue
 		}
 		b.publish(n.Payload)
 	}

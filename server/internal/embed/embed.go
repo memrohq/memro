@@ -255,6 +255,21 @@ func (p *Provider) postJSON(ctx context.Context, url string, body, out any) erro
 	return p.do(req, out)
 }
 
+// APIError is a provider's non-2xx answer.
+type APIError struct {
+	Status int
+	msg    string
+}
+
+func (e *APIError) Error() string { return e.msg }
+
+// Rejected reports whether the provider refused the input itself (too long,
+// malformed), as opposed to a rate limit, an auth problem or an outage.
+func Rejected(err error) bool {
+	var e *APIError
+	return errors.As(err, &e) && (e.Status == http.StatusBadRequest || e.Status == http.StatusRequestEntityTooLarge || e.Status == http.StatusUnprocessableEntity)
+}
+
 func (p *Provider) do(req *http.Request, out any) error {
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	resp, err := p.http.Do(req)
@@ -264,7 +279,7 @@ func (p *Provider) do(req *http.Request, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("%s API error %d: %s", p.name, resp.StatusCode, msg)
+		return &APIError{Status: resp.StatusCode, msg: fmt.Sprintf("%s API error %d: %s", p.name, resp.StatusCode, msg)}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

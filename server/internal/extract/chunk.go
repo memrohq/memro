@@ -160,14 +160,17 @@ func splitLong(s string, size int) []string {
 	var out []string
 	var cur strings.Builder
 	for _, w := range strings.Fields(s) {
-		for runeLen(w) > size {
+		if r := []rune(w); len(r) > size {
 			if cur.Len() > 0 {
 				out = append(out, cur.String())
 				cur.Reset()
 			}
-			r := []rune(w)
-			out = append(out, string(r[:size]))
-			w = string(r[size:])
+			// Convert once and step through it: re-converting the rest each time is quadratic.
+			for len(r) > size {
+				out = append(out, string(r[:size]))
+				r = r[size:]
+			}
+			w = string(r)
 		}
 		if cur.Len() > 0 && runeLen(cur.String())+1+runeLen(w) > size {
 			out = append(out, cur.String())

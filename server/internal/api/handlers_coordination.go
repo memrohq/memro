@@ -151,7 +151,7 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		result, err = s.store.ClaimLeaseForUser(r.Context(), scopeKey, req.Resource, agent.ID, sessionID, req.Intent, ttl, agent.UserID, req.RepoID)
 	}
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to claim lease: "+err.Error())
+		serverError(w, err, "Failed to claim lease")
 		return
 	}
 	if project != nil && !project.ShareIntents {
@@ -224,7 +224,7 @@ func (s *Server) coordinationHeartbeat(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusNotFound, "Active lease not found or not owned by caller")
 			return
 		}
-		httpError(w, http.StatusInternalServerError, "Failed to extend lease: "+err.Error())
+		serverError(w, err, "Failed to extend lease")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -266,7 +266,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 	if req.Resource != "" { // a shared or advisory hold (ADR 0047) goes too
 		var err error
 		if held, err = s.store.ReleaseHold(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID)); err != nil {
-			httpError(w, http.StatusInternalServerError, "Failed to release: "+err.Error())
+			serverError(w, err, "Failed to release")
 			return
 		}
 	}
@@ -275,7 +275,7 @@ func (s *Server) coordinationRelease(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusNotFound, "Active lease not found or not owned by caller")
 			return
 		}
-		httpError(w, http.StatusInternalServerError, "Failed to release lease: "+err.Error())
+		serverError(w, err, "Failed to release lease")
 		return
 	}
 	s.audit(r, agent, "coordination.release", &req.Resource)
@@ -328,7 +328,7 @@ func (s *Server) coordinationHandoff(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusNotFound, "Active lease not found or not owned by caller")
 			return
 		}
-		httpError(w, http.StatusInternalServerError, "Failed to handoff lease: "+err.Error())
+		serverError(w, err, "Failed to handoff lease")
 		return
 	}
 	s.audit(r, agent, "coordination.handoff", &req.Resource)
@@ -365,7 +365,7 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.store.CheckCoordination(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to check coordination: "+err.Error())
+		serverError(w, err, "Failed to check coordination")
 		return
 	}
 	if project != nil && !project.ShareIntents && result.Details != nil {
@@ -395,7 +395,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 	}
 	leases, intents, err := s.store.ActiveCoordination(r.Context(), scopeKey, prefix)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to get active coordination: "+err.Error())
+		serverError(w, err, "Failed to get active coordination")
 		return
 	}
 	if agent.RunClaims != nil {
@@ -495,12 +495,12 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	leases, err := s.store.RecentAgentLeases(r.Context(), scope)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to get agent board: "+err.Error())
+		serverError(w, err, "Failed to get agent board")
 		return
 	}
 	active, intents, err := s.store.ActiveCoordination(r.Context(), scope, "")
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to get active board: "+err.Error())
+		serverError(w, err, "Failed to get active board")
 		return
 	}
 	leases = sanitizeProjectLeases(project, leases)
@@ -587,7 +587,7 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
 	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session", req.RepoID)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to log intent: "+err.Error())
+		serverError(w, err, "Failed to log intent")
 		return
 	}
 	s.changed(scopeKey)
@@ -659,7 +659,7 @@ func (s *Server) claimByMode(w http.ResponseWriter, r *http.Request, agent Agent
 	}
 	blocker, err := s.store.HoldResource(r.Context(), scopeKey, resource, agent.ID, sessionID, mode, intent, ttl, repoIDs...)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to hold: "+err.Error())
+		serverError(w, err, "Failed to hold")
 		return true
 	}
 	if blocker != nil {

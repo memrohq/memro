@@ -564,6 +564,17 @@ func (p *slackProvider) syncChannel(ctx context.Context, c *conn, channel string
 	return p.m.saveCursor(ctx, c.ID, channel, mustJSON(slackCursor{HW: cur.RunHW}), true, len(keep))
 }
 
+// stillMember: a private channel is synced only while the person who connected is
+// in it, checked on every event and thread sync, not only on the scheduled sync.
+func (p *slackProvider) stillMember(ctx context.Context, c *conn, token, channel string) (bool, error) {
+	member, err := p.isMember(ctx, c, token, channel)
+	if err != nil || member {
+		return member, err
+	}
+	slog.Info("slack: user left private channel; syncing stopped", "connection", c.ID, "channel", channel)
+	return false, p.m.setSourceEnabled(ctx, c.ID, channel, false)
+}
+
 func (p *slackProvider) syncThread(ctx context.Context, c *conn, payload json.RawMessage) error {
 	var t struct{ Channel, TS string }
 	if err := json.Unmarshal(payload, &t); err != nil {
@@ -576,6 +587,11 @@ func (p *slackProvider) syncThread(ctx context.Context, c *conn, payload json.Ra
 	token, err := p.token(ctx, c)
 	if err != nil {
 		return err
+	}
+	if src.Private {
+		if member, err := p.stillMember(ctx, c, token, t.Channel); err != nil || !member {
+			return err
+		}
 	}
 	var all []slackMessage
 	cursor := ""
@@ -863,6 +879,15 @@ func (p *slackProvider) applyEvent(ctx context.Context, c *conn, payload json.Ra
 	src, err := p.m.source(ctx, c.ID, ev.Channel)
 	if err != nil || src == nil || !src.Enabled {
 		return err
+	}
+	if src.Private {
+		token, err := p.token(ctx, c)
+		if err != nil {
+			return err
+		}
+		if member, err := p.stillMember(ctx, c, token, ev.Channel); err != nil || !member {
+			return err
+		}
 	}
 	switch ev.Subtype {
 	case "message_changed":

@@ -617,7 +617,10 @@ func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
 	return t, nil
 }
 func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, machine string) ([]Task, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id FROM coordination_tasks WHERE scope_key=$1`, scope)
+	// Only tasks whose lease already ran out need the locked expiry check.
+	rows, err := s.Pool.Query(ctx, `SELECT t.id FROM coordination_tasks t
+		JOIN coordination_task_attempts a ON a.id=t.current_attempt_id AND a.task_id=t.id
+		WHERE t.scope_key=$1 AND a.status='current' AND a.lease_expires_at <= now()`, scope)
 	if err != nil {
 		return nil, err
 	}

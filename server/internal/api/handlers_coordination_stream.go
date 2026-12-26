@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -15,6 +16,9 @@ const machineStreamPoll = time.Second
 // GET /coordination/machines/stream?machine_id=<id> delivers durable scope
 // invalidations to a synced machine. The event carries no board content; the
 // machine refetches data with its normal scoped credentials.
+// maxStreamLifetime bounds how long one authorisation lasts on an open stream.
+const maxStreamLifetime = 15 * time.Minute
+
 func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	if a.Via != "api_key" {
@@ -61,8 +65,13 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	// The lifetime holds even if a slow reader blocks a write or a query is in progress.
+	end := time.Now().Add(maxStreamLifetime)
+	ctx, cancel := context.WithDeadline(r.Context(), end)
+	defer cancel()
+	r = r.WithContext(ctx)
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(end)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -73,9 +82,15 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 	defer ping.Stop()
 	poll := time.NewTicker(machineStreamPoll)
 	defer poll.Stop()
+	// Authorisation was checked when the stream opened: end it now and then, so the
+	// client reconnects (from its Last-Event-ID) with a revoked key or role refused.
+	lifetime := time.NewTimer(maxStreamLifetime)
+	defer lifetime.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-lifetime.C:
 			return
 		case <-ch:
 		case <-poll.C:

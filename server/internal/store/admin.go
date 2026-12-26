@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -105,9 +106,22 @@ func (s *Store) SetPlatformAdmin(ctx context.Context, userID uuid.UUID, admin bo
 			ON CONFLICT DO NOTHING`, userID, note)
 		return tag.RowsAffected() > 0, err
 	}
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM platform_admins WHERE user_id = $1
+	// Lock every staff row first: two revocations at once could otherwise each see
+	// the other still counted and leave nobody.
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT user_id FROM platform_admins FOR UPDATE`); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM platform_admins WHERE user_id = $1
 		AND (SELECT COUNT(*) FROM platform_admins) > 1`, userID)
-	return tag.RowsAffected() > 0, err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, tx.Commit(ctx)
 }
 
 // --- Account actions (ADR 0029) -----------------------------------------------------
@@ -201,9 +215,33 @@ func (s *Store) UserAgents(ctx context.Context, userID uuid.UUID) ([]string, err
 
 // DeleteUser deletes a person; their sessions and memberships go with them.
 // Delete their agents' data first (the API does, with their files).
+// scopedTables hold coordination and push rows by scope_key, with no foreign key
+// to the account: deleting an account deletes its scopes' rows from each.
+var scopedTables = []string{"coordination_activity", "coordination_commands", "coordination_conflict_notices", "coordination_events", "coordination_intents", "coordination_leases", "coordination_machine_command_keys", "coordination_machine_syncs", "coordination_person_conflict_notices", "coordination_presence", "coordination_push_events", "coordination_settings", "memory_recall_counts", "push_agent_notices", "push_devices", "push_waits"}
+
+func deleteScopes(ctx context.Context, tx pgx.Tx, scopes ...string) error {
+	for _, table := range scopedTables {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE scope_key = ANY($1)`, scopes); err != nil {
+			return fmt.Errorf("delete %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) DeleteUser(ctx context.Context, userID uuid.UUID) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
-	return tag.RowsAffected() > 0, err
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if err := deleteScopes(ctx, tx, "user:"+userID.String()); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // DeleteTenant deletes an organisation with its members, invitations, keys,
@@ -218,10 +256,13 @@ func (s *Store) DeleteTenant(ctx context.Context, tenantID uuid.UUID) (bool, err
 		return false, err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM tenants WHERE id = $1 AND id <> '00000000-0000-0000-0000-000000000000'`, tenantID)
-	if err != nil {
+	if err != nil || tag.RowsAffected() == 0 {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, tx.Commit(ctx)
+	if err := deleteScopes(ctx, tx, "tenant:"+tenantID.String(), "team:"+tenantID.String()); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // --- Detail pages (ADR 0029) --------------------------------------------------------
