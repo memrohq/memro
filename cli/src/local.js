@@ -27,6 +27,7 @@ import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook
 import { startConflictMonitor } from "./conflicts.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
+import { createSearch } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -39,16 +40,16 @@ export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
 export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
 const MAX_MEMORIES = 5000;
-const words = (text) => new Set(String(text).toLowerCase().split(/[^a-z0-9_]+/).filter((w) => w.length > 1));
 
 /** A small keyword memory that answers like the cloud's POST /memory and
  * GET /search, so the hooks and the CLI use it unchanged when offline.
- * shortcut: keyword overlap, not embeddings; fine for one machine's notes,
- * revisit if offline users keep thousands of memories. */
+ * It ranks by words (local-search.js), not by meaning as the cloud does. */
 export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
   let items = [];
   try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* none yet */ }
   if (!Array.isArray(items)) items = [];
+  const index = createSearch();
+  index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
   const save = () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file + ".tmp", JSON.stringify(items), { mode: 0o600 });
@@ -60,24 +61,16 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       if (!text) return [400, "content is required"];
       const item = { id: crypto.randomUUID(), content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
-      items = [...items, item].slice(-MAX_MEMORIES);
+      items = [...items, item];
+      for (const old of items.slice(0, -MAX_MEMORIES)) index.forget(old.id);
+      items = items.slice(-MAX_MEMORIES);
       save();
-      return [200, { id: item.id }];
+      return [200, { id: item.id, stored: items.length, limit: MAX_MEMORIES }];
     },
     search({ query = "", limit = "10", project_id: project = "" }) {
-      const q = words(query);
-      if (!q.size) return [200, { results: [] }];
-      const results = items
-        // This project's memories and global ones, never another project's (ADR 0044).
-        .filter((m) => !m.project_id || !project || m.project_id === project)
-        .map((m) => {
-          const have = words(m.content);
-          let hit = 0;
-          for (const w of q) if (have.has(w)) hit++;
-          return { ...m, similarity: hit / q.size };
-        })
-        .filter((m) => m.similarity > 0)
-        .sort((a, b) => b.similarity - a.similarity || b.created_at.localeCompare(a.created_at))
+      // This project's memories and global ones, never another project's (ADR 0044).
+      const visible = items.filter((m) => !m.project_id || !project || m.project_id === project);
+      const results = index.rank(visible, query)
         .slice(0, Math.min(Math.max(Number(limit) || 10, 1), 50));
       return [200, { results }];
     },

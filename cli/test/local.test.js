@@ -435,3 +435,16 @@ test("offline memory keeps this project's and global facts, never another projec
   const [, again] = createLocalMemory({ file }).search({ query: "reviewer", project_id: "bank" });
   assert.equal(again.results[0].content, "deploys need a second reviewer");
 });
+
+test("offline memory says how full it is, and past the limit drops only the oldest", async () => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
+  const full = Array.from({ length: 5000 }, (_, i) => ({ id: `m${i}`, content: `fact number${i}`, memory_type: "semantic", project_id: "", created_at: "2026-12-25T10:00:00Z" }));
+  fs.writeFileSync(file, JSON.stringify(full));
+  const mem = createLocalMemory({ file });
+  const [, saved] = mem.remember({ content: "the newest one" });
+  assert.deepEqual([saved.stored, saved.limit], [5000, 5000]);
+  assert.equal(mem.search({ query: "number0" })[1].results.some((m) => m.id === "m0"), false);
+  assert.equal(mem.search({ query: "number1" })[1].results[0].id, "m1");
+  assert.equal(mem.search({ query: "newest" })[1].results[0].content, "the newest one");
+});
