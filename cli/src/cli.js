@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
+import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
 import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
@@ -1838,9 +1839,25 @@ async function local(opts) {
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
+// Quick commands that end with a line about a newer memro-cli; long-running and
+// full-screen ones (board, local, run, gateway, …) never print it.
+const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "timeline", "summary",
+  "remember", "recall", "send", "plan", "release", "rules", "land"]);
+
 export async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.command !== "disconnect") autoUpdateHooks();
+  const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
+    ? updateNotice({ current: cliVersion(), offline: offline() }).catch(() => "") : null;
+  const result = await runCommand(opts);
+  const line = await notice;
+  if (line) console.error(`\n${ui.c.dim(line)}`);
+  return result;
+}
+
+const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
+async function runCommand(opts) {
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);
