@@ -20,7 +20,7 @@ This release includes `memro-cli` 0.1.20 and `memro` (Python) 0.2.4. `memro-mcp`
 ### Teams and security
 
 - **Team rules reach every member's agents**, and recall labels each result as personal or team memory. [#442](https://github.com/memrohq/memro/pull/442)
-- **The API key lives in the OS keychain** (macOS Keychain, Windows Credential Manager, Linux Secret Service) instead of `~/.memro/credentials.json`; running `connect` moves an existing key. [#436](https://github.com/memrohq/memro/pull/436)
+- **The API key lives in the OS keychain** on macOS, and in Secret Service on Linux when `secret-tool` is installed, instead of `~/.memro/credentials.json`; running `connect` moves an existing key. Windows keeps the file for now; `MEMRO_KEYCHAIN=off` opts out. [#436](https://github.com/memrohq/memro/pull/436)
 - **Pair a phone by QR code**: `connect` prints a QR code for approving the device, and the server side of phone pairing is in place. [#417](https://github.com/memrohq/memro/pull/417) [#427](https://github.com/memrohq/memro/pull/427)
 - **Adding or removing a phone for push is audited.** [#404](https://github.com/memrohq/memro/pull/404)
 
