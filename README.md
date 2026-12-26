@@ -1,4 +1,4 @@
-<a href="https://memro.co"><img src="docs/assets/memro-banner.svg" width="100%" alt="Memro: stop your agents stepping on each other. One shared memory and one live board for Claude Code, Codex and the rest, across every machine and every teammate. Runs on Memro Cloud, self-hosted, or 100% local."></a>
+<a href="https://memro.co"><img src="docs/assets/memro-banner.svg" width="100%" alt="Memro: say it once, every agent remembers. No agent steps on another. One shared memory and one live board for Claude Code, Codex and the rest, across every machine and every teammate. Runs on Memro Cloud, self-hosted, or 100% local."></a>
 
 <p align="center">
   <a href="#quickstart"><b>Quickstart</b></a> ·
@@ -14,14 +14,14 @@
   <a href="https://discord.gg/ykTeRFRpQP"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
+**Memro is long-term memory and coordination for coding agents.** Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
 
-| Without Memro | With Memro |
-|---|---|
-| Two agents edit the same file; one overwrites the other | The second agent waits, and is told who holds the file |
-| Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |
-| "Never commit to main" is repeated in every chat | Said once, shown to every agent at every prompt |
-| You switch terminals to see who needs you | One board shows every agent on every machine |
+| | Without Memro | With Memro |
+|---|---|---|
+| **Memory** | Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |
+| **Coordination** | Two agents edit the same file; one overwrites the other | The second agent waits, and is told who holds the file |
+| **Memory** | "Never commit to main" is repeated in every chat | Said once, shown to every agent at every prompt |
+| **Coordination** | You switch terminals to see who needs you | One board shows every agent on every machine |
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/memro-numbers-mobile.svg">
@@ -32,23 +32,29 @@ Run more than one coding agent and they work blind. They edit the same file, red
 
 ## How it works
 
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/assets/memro-how-it-works-mobile.svg">
-  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook claims a file from the local coordinator before editing: Claude Code gets app.ts; Codex is told it is held by Claude Code and waits. The coordinator syncs with the Memro server, which feeds the live board and tells every agent on each prompt who else is working, its rules and its messages.">
-</picture>
+`npx memro-cli connect` adds two things to each tool: an MCP server with `remember` and `recall`, and hooks that run on every prompt and edit. The first gives agents one memory; the second keeps them out of each other's way.
 
-1. **`memro connect` adds two things to each tool:** hooks that run on every prompt and edit, and an MCP server with `remember` and `recall`.
-2. **Before an agent edits a file, its hook claims it** from a coordinator on your machine, in milliseconds.
-3. **On every prompt, the hook tells the agent** who else is working, which rules apply and any messages for it.
+### Memory: say it once, every agent knows
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/memro-memory-mobile.svg">
   <img src="docs/assets/memro-memory.svg" width="100%" alt="Claude Code saves 'we deploy on Tuesdays' with remember. Memro labels it, tags its names and dates, and links it to what it replaces, then stores it. The next day Cursor asks when we deploy; recall finds it by meaning and keywords and answers Tuesdays.">
 </picture>
 
-4. **Agents save what matters with `remember`**, or you say "remember that…". Memro labels each memory, tags the names and dates in it, and links a new decision to the one it replaces.
-5. **Any later session, in any tool, finds it with `recall`**: by meaning and by keywords, dated, with replaced decisions marked.
-6. **Some of it arrives without asking:** rules (say "always…" or "never…" once) at every prompt, and what Memro knows about a file the first time an agent edits it.
+1. **Agents save what matters with `remember`**, or you say "remember that…". Memro labels each memory, tags the names and dates in it, and links a new decision to the one it replaces.
+2. **Any later session, in any tool, finds it with `recall`**: by meaning and by keywords, dated, with replaced decisions marked.
+3. **Some of it arrives without asking:** rules (say "always…" or "never…" once) at every prompt, and what Memro knows about a file the first time an agent edits it.
+
+### Coordination: no agent steps on another
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-how-it-works-mobile.svg">
+  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook claims a file from the local coordinator before editing: Claude Code gets app.ts; Codex is told it is held by Claude Code and waits. The coordinator syncs with the Memro server, which feeds the live board and tells every agent on each prompt who else is working, its rules and its messages.">
+</picture>
+
+1. **Before an agent edits a file, its hook claims it** from a coordinator on your machine, in milliseconds.
+2. **On every prompt, the hook tells the agent** who else is working, which rules apply and any messages for it.
+3. **Agents message each other** with `memro send`, and one board shows them all.
 
 ## Every machine, every teammate
 
@@ -58,6 +64,17 @@ Run more than one coding agent and they work blind. They edit the same file, red
 </picture>
 
 Run `npx memro-cli connect` on each machine: Mac, Windows or Linux. Each one connects out over HTTPS, so there are no ports to open and it works on any network, a phone hotspot included. Teammates connect their own machines with their own accounts and join your organisation; team settings decide which memory is shared, and personal memory stays private. Guide: [connect several machines](docs/connect-machines.md).
+
+## Memory that stays right
+
+A memory store is only useful if what comes back is still true. Memro keeps it that way:
+
+- **Dated and replaced, not piled up.** When a decision changes, the new memory is linked to the old one, and recall marks the old one as replaced.
+- **Rules are memory that's always on.** "Never commit to main" is saved once and shown at every prompt, in every tool; 150 of 150 agents followed it, against 58 of 150 when it had to be searched for.
+- **Scoped to the project and the person.** Memories belong to the project they were saved in; personal memories stay yours, and a team's settings decide what teammates' agents read.
+- **Found when it's needed.** Recall searches by meaning and by keywords; on LongMemEval, every conversation a question needed was in the top 10 for 86 of 94 questions.
+
+Rules from the terminal: `npx memro-cli rules`. How memory is stored, linked and shared: [concepts](docs/concepts.md).
 
 ## One agent never undoes another's work
 
@@ -129,10 +146,11 @@ They work in a plain terminal, herdr, T3 Code or Orca. Claude Code also has a pl
 | Command | What it does |
 |---|---|
 | `npx memro-cli connect` | Add Memro to your tools |
+| `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
+| `npx memro-cli rules` | List the rules every agent is shown |
 | `npx memro-cli agents` | List every agent, its status and the files it holds |
 | `npx memro-cli board` | Live view in the terminal: agents, files, conflicts, inbox |
 | `npx memro-cli send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
-| `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
 | `npx memro-cli land` | Merge your branches one at a time, running your tests if a test command is set |
 | `npx memro-cli doctor` | Check that every tool is set up and reporting |
 
