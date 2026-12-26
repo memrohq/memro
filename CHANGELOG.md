@@ -7,6 +7,8 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- **`--api`, `--local` and `--staging` are no longer ignored once an account is saved** (`memro-cli`): commands used the saved account's server, so a `--key` for a self-hosted server was sent to Memro Cloud. They now use the server you name. A saved key is never sent to a different server: pass `--key` or connect to it first. `board` and `run` say they can't switch servers.
+
 ## [v0.1.13] - 2026-12-26
 
 This release includes `memro-cli` 0.1.20 and `memro` (Python) 0.2.4. `memro-mcp` and `@memro/sdk` are unchanged.
