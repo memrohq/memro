@@ -338,8 +338,11 @@ test("claims survive a restart of the coordinator", async () => {
     body: JSON.stringify({ resource: "r/keep.js", session_id: session }),
   }).then((r) => r.json());
   const first = await serve({ port: 0, cloud: null });
-  assert.equal((await claim(first, "s1")).granted, true);
-  first.close(); // saves on close, as on SIGTERM
+  try {
+    assert.equal((await claim(first, "s1")).granted, true);
+  } finally {
+    first.close(); // saves on close, as on SIGTERM
+  }
   const synced = [];
   const second = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
     synced.push(JSON.parse(init.body));
