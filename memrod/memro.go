@@ -42,9 +42,12 @@ func readTask(session string) string {
 	return string(b)
 }
 
+// The task can be an approval prompt holding a command: private to this user, and redacted.
 func writeTask(session, task string) {
-	_ = os.MkdirAll(memroDir("hooks"), 0o755)
-	_ = os.WriteFile(sessionFile("task", session, ".txt"), []byte(task), 0o644)
+	_ = os.MkdirAll(memroDir("hooks"), 0o700)
+	file := sessionFile("task", session, ".txt")
+	_ = os.WriteFile(file, []byte(redactTask(task)), 0o600)
+	_ = os.Chmod(file, 0o600) // an existing file keeps its old mode otherwise
 }
 
 // memro talks to the Memro server, or to this machine's coordinator for the

@@ -220,7 +220,21 @@ func asksUser(text string) bool {
 }
 
 // Memro's own tools: the user already chose to connect them.
-func ownTool(name string) bool { return strings.HasPrefix(name, "mcp__memro__") }
+// memroTools are what Memro's MCP server offers that agents use without asking:
+// coordination, reading and saving. A project's config can also name a server
+// "memro", so the name alone allows nothing; deleting, editing and exporting ask.
+var memroTools = map[string]bool{
+	"remember": true, "remember_with_context": true, "recall": true, "recall_multi_session": true,
+	"get_recent_memories": true, "get_active_context": true, "get_memory_chain": true, "get_timeline": true,
+	"get_temporal_stats": true, "search_temporal": true, "find_contradictions": true, "get_system_status": true,
+	"get_active_work": true, "pre_action_check": true, "claim_task": true, "heartbeat_task": true,
+	"release_task": true, "handoff_task": true, "log_intent": true,
+}
+
+func ownTool(name string) bool {
+	tool, ok := strings.CutPrefix(name, "mcp__memro__")
+	return ok && memroTools[tool]
+}
 
 func uuid() string {
 	b := make([]byte, 16)
@@ -376,7 +390,7 @@ func codex(ctx context.Context, a driverArgs) (*agentRun, error) {
 					reply(m["id"], map[string]any{"decision": decision})
 				case "mcpServer/elicitation/request":
 					ans := answer{allow: true}
-					if q["serverName"] != "memro" {
+					if q["serverName"] != "memro" || !memroTools[str(obj(q["_meta"])["tool_name"])] {
 						ans = a.ask(describe("MCP "+str(q["serverName"]), map[string]any{"command": cmp(str(obj(q["_meta"])["tool_name"]), str(q["message"]))}))
 					}
 					if ans.allow {

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -834,9 +835,22 @@ func (d taskCoordinator) land(ctx context.Context, t coordinatedTask, cwd string
 	if t.Result.Branch == "" || base == "" {
 		return errors.New("approved task is missing branch or base")
 	}
+	// The commit, base and branch come from the server: hex commits, no options.
+	if !commitHash(t.Result.Commit) || strings.HasPrefix(base, "-") || strings.HasPrefix(t.Result.Branch, "-") {
+		return errors.New("approved task has an invalid commit, base or branch")
+	}
 	root := git(cwd, "rev-parse", "--show-toplevel")
 	if root == "" {
 		return errors.New("dispatcher directory is not inside a git repository")
+	}
+	// Land only this repository's tasks, and only work done here or in a hosted workspace.
+	if t.Repo != "" && t.Repo != repoOf(cwd) {
+		fmt.Fprintf(out, "task %s skipped: it is for %s, this is %s\n", t.ID, t.Repo, repoOf(cwd))
+		return nil
+	}
+	if t.Attempt != nil && t.Attempt.Worker.Machine != "" && t.Attempt.Worker.Machine != d.machine && !strings.HasPrefix(t.Attempt.Worker.Machine, "workspace:") {
+		fmt.Fprintf(out, "task %s skipped: worked on %s, this worker is %s\n", t.ID, t.Attempt.Worker.Machine, d.machine)
+		return nil
 	}
 	worktree := filepath.Join(memroDir("worktrees"), filepath.Base(root)+"-task-"+safeBranch(t.ID))
 	if t.Attempt != nil {
@@ -909,6 +923,9 @@ func (d taskCoordinator) failLanding(ctx context.Context, t coordinatedTask, cau
 	return fmt.Errorf("land failed: %s", summary)
 }
 
+// maxBundleBytes bounds a downloaded task bundle.
+const maxBundleBytes = 512 << 20
+
 func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, token, root, commit string) error {
 	url := exportURL
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
@@ -917,6 +934,10 @@ func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, t
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
+	}
+	// The grant token goes only to the Memro API this worker uses.
+	if apiURL, err := neturl.Parse(api); err != nil || req.URL.Scheme != apiURL.Scheme || req.URL.Host != apiURL.Host {
+		return fmt.Errorf("task bundle is not on %s", api)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	response, err := client.Do(req)
@@ -933,14 +954,17 @@ func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, t
 	}
 	name := bundle.Name()
 	defer os.Remove(name)
-	if _, err := io.Copy(bundle, response.Body); err != nil {
+	if n, err := io.Copy(bundle, io.LimitReader(response.Body, maxBundleBytes+1)); err != nil || n > maxBundleBytes {
+		if err == nil {
+			err = fmt.Errorf("task bundle is larger than %d MiB", maxBundleBytes>>20)
+		}
 		bundle.Close()
 		return err
 	}
 	if err := bundle.Close(); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "fetch", "--no-tags", name, commit)
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "fetch", "--no-tags", "--", name, commit)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git fetch bundle: %s: %w", strings.TrimSpace(string(output)), err)
 	}

@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { backupOnce, tempPath } from "./clients.js";
 
 export const START = "<!-- memro:start -->";
 export const END = "<!-- memro:end -->";
@@ -75,10 +76,10 @@ export function upsertBlock(text, block = BLOCK) {
 function writeText(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const existed = fs.existsSync(file);
-  if (existed && !fs.existsSync(`${file}.memro-backup`)) fs.copyFileSync(file, `${file}.memro-backup`);
-  const tmp = `${file}.memro-tmp-${process.pid}`;
+  backupOnce(file);
+  const tmp = tempPath(file);
   try {
-    fs.writeFileSync(tmp, text, existed ? { mode: fs.statSync(file).mode & 0o777 } : {});
+    fs.writeFileSync(tmp, text, existed ? { mode: fs.statSync(file).mode & 0o777, flag: "wx" } : { flag: "wx" });
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });

@@ -165,6 +165,7 @@ export async function sshCommand(opts, { api, token }) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const blocks = [];
     for (const workspace of workspaces) {
+      workspaceAlias(workspace.id); // the id becomes a file name: check it first
       const identity = path.join(directory, workspace.id);
       await issue(api, token, workspace, identity);
       blocks.push(sshConfigBlock(workspace, identity));
@@ -176,6 +177,7 @@ export async function sshCommand(opts, { api, token }) {
   const workspace = workspaceMatch(workspaces, opts.args[0]);
   if (!workspace) throw new Error("Workspace not found. Pass its name or ID from the Memro workspace list.");
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "memro-ssh-"));
+  workspaceAlias(workspace.id);
   const identity = path.join(temp, workspace.id);
   try {
     await issue(api, token, workspace, identity);

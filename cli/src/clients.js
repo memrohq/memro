@@ -6,6 +6,7 @@
 // or remove the Memro server in that file's format.
 
 import { execFileSync, spawnSync } from "./child.js";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -62,15 +63,26 @@ export function readJSON(file) {
  * permissions, since the file now holds an API key. The new text goes to a
  * temporary file that replaces the config in one rename, so a crash or a
  * concurrent reader never sees a half-written file. */
+const lstat = (p) => { try { return fs.lstatSync(p); } catch { return null; } };
+
+/** Keeps the first version of a config file we change. A repository can plant symlinks,
+ * so only a regular file is copied, and never onto an existing path or link. */
+export function backupOnce(file, mode) {
+  const backup = `${file}.memro-backup`;
+  if (!lstat(file)?.isFile() || lstat(backup)) return;
+  fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+  if (mode !== undefined) try { fs.chmodSync(backup, mode); } catch { /* not supported on this FS */ }
+}
+
+/** A temp file next to `file` that nothing else can have planted (created with wx). */
+export const tempPath = (file) => `${file}.memro-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+
 export function writeFileSafely(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (fs.existsSync(file) && !fs.existsSync(`${file}.memro-backup`)) {
-    fs.copyFileSync(file, `${file}.memro-backup`);
-    try { fs.chmodSync(`${file}.memro-backup`, 0o600); } catch { /* not supported on this FS */ }
-  }
-  const tmp = `${file}.memro-tmp-${process.pid}`;
+  backupOnce(file, 0o600);
+  const tmp = tempPath(file);
   try {
-    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.writeFileSync(tmp, text, { mode: 0o600, flag: "wx" });
     try { fs.chmodSync(tmp, 0o600); } catch { /* not supported on this FS */ }
     fs.renameSync(tmp, file);
   } finally {
@@ -255,8 +267,9 @@ const claudeCode = {
   },
   add(conn, { scope = "user", cwd = process.cwd() } = {}) {
     // On Windows the CLI runs through cmd.exe, which splits the header at its
-    // spaces, so edit the file there instead.
-    if (process.platform !== "win32" && hasClaudeCLI()) {
+    // spaces, so edit the file there instead. A key itself is never put in the
+    // CLI's arguments, where other users of this computer can read it.
+    if (process.platform !== "win32" && conn.envKey && hasClaudeCLI()) {
       runClaudeCLI(["mcp", "remove", "--scope", scope, SERVER_NAME], { cwd });
       if (runClaudeCLI(["mcp", "add", "--transport", "http", "--scope", scope, SERVER_NAME, conn.mcpUrl,
         "--header", `Authorization: ${authHeader(conn)}`], { cwd })) return;

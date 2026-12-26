@@ -4,6 +4,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
+import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1754,7 +1755,7 @@ test("with `memro local on`, claims go to the local coordinator; legacy remote f
   const seen = [];
   globalThis.fetch = async (url, init = {}) => {
     seen.push({ url, auth: init.headers?.Authorization });
-    if (url === "http://127.0.0.1:47999/health") return { ok: true, json: async () => ({ ok: true }) };
+    if (String(url).startsWith("http://127.0.0.1:47999/health")) return (() => { const n = new URL(url).searchParams.get("nonce"); return { ok: true, json: async () => ({ ok: true, proof: createHmac("sha256", "tok").update(n).digest("hex") }) }; })();
     if (url.endsWith("/coordination/claim")) {
       return { ok: true, json: async () => ({ granted: true, elsewhere: [{ holder_session: "codex:9", resource: A, intent: "refactor [/other@laptop]", machine: "m2" }] }) };
     }
@@ -1803,7 +1804,7 @@ test("an existing install without an enabled setting migrates to local-first onc
   const seen = [];
   globalThis.fetch = async (url, init = {}) => {
     seen.push(String(url));
-    if (url === "http://127.0.0.1:47998/health") return { ok: true };
+    if (String(url).startsWith("http://127.0.0.1:47998/health")) return (() => { const n = new URL(url).searchParams.get("nonce"); return { ok: true, json: async () => ({ ok: true, proof: createHmac("sha256", "tok").update(n).digest("hex") }) }; })();
     if (String(url).endsWith("/coordination/claim")) return { ok: true, json: async () => ({ granted: true }) };
     return { ok: true, json: async () => ({}) };
   };
