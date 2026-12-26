@@ -20,7 +20,9 @@ const norm = (p) => path.resolve(String(p || "")).replace(/\\/g, "/").replace(/\
 const inside = (folder, root) => folder === root || folder.startsWith(root + "/");
 
 /** Files for this window: their folder is (inside) one of its workspace folders. */
-function claimable(dir, roots, now = Date.now()) {
+function claimable(dir, folders, now = Date.now()) {
+  // Both sides normalised the same way (drive letters and separators on Windows).
+  const roots = folders.map(norm);
   let names = [];
   try { names = fs.readdirSync(dir).filter((n) => /^[\w-]+\.json$/.test(n)); } catch { return []; }
   const mine = [];
@@ -42,8 +44,7 @@ function activate(context) {
   try { fs.writeFileSync(path.join(dir, ".ready"), String(Date.now()), { mode: 0o600 }); } catch {}
   let timer;
   const take = () => {
-    const roots = (vscode.workspace.workspaceFolders || []).map((f) => norm(f.uri.fsPath));
-    const files = claimable(dir, roots);
+    const files = claimable(dir, (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath));
     if (!files.length) return;
     let ours = false;
     // Whichever window removes the file first acts on it, once.
