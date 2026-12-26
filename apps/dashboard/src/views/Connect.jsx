@@ -66,7 +66,10 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
   };
 
   const status = approved ? "approved" : info?.status;
-  const isConfirmed = confirmCode.trim().toUpperCase() === (code || "").trim().toUpperCase();
+  // The code comes from the link, so it isn't shown: only someone looking at the terminal
+  // that started this sign-in can type it (a link sent by someone else carries their code).
+  const plain = (c) => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const isConfirmed = plain(confirmCode) !== "" && plain(confirmCode) === plain(code);
   const details = info ? deviceRequestDetails(info) : [];
 
   return (
@@ -127,21 +130,14 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
             </div>
           )}
 
-          <div>
-            <span className="text-subtle block text-[11px] uppercase tracking-wider font-medium mb-1.5">Code to approve</span>
-            <code className="block w-fit font-mono text-[22px] font-semibold tracking-[0.2em] bg-panel border border-line rounded-lg px-4 py-2 text-ink select-all">
-              {code}
-            </code>
-          </div>
-
           <div className="space-y-1.5 max-w-sm">
             <label htmlFor="confirm-user-code" className="text-subtle block text-[11px] uppercase tracking-wider font-medium">
-              Confirm code
+              Code shown in your terminal
             </label>
             <input
               id="confirm-user-code"
               type="text"
-              placeholder={`Type ${code} to confirm`}
+              placeholder="XXXX-XXXX"
               value={confirmCode}
               onChange={(e) => setConfirmCode(e.target.value)}
               className="input font-mono tracking-widest text-[14px] uppercase"
@@ -149,7 +145,7 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
               spellCheck={false}
             />
             <p className="text-[11.5px] text-subtle">
-              Type the code above to confirm you started this connection in your terminal.
+              Type the code your terminal shows. No code in a terminal of yours? Then someone else started this: press Cancel.
             </p>
           </div>
 
