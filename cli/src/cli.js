@@ -10,7 +10,7 @@ import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, BOARD_COMMAND_TARGETS, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installBoardCommand, installHooks, onPath, removeBoardCommand, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -920,6 +920,14 @@ async function connect(opts) {
       if (c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
+      if (BOARD_COMMAND_TARGETS[c.id]) {
+        const cmd = installBoardCommand({ scope, cwd, tool: c.id });
+        if (cmd) {
+          const slash = c.id === "codex" ? "/prompts:memro" : "/memro";
+          const what = cmd.status === "kept-own" ? `already has a custom ${slash} command` : `live board command (${slash})`;
+          ui.ok("".padEnd(width), `${formatPath(cmd.file, scope, cwd)}  ${what}`);
+        }
+      }
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
         if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
@@ -1681,6 +1689,9 @@ async function disconnect(opts) {
       if (c.remove({ scope, cwd })) console.log(`  ✔ Removed from ${c.name} (${scope})`);
       if (HOOK_TARGETS[c.id] && removeHooks({ scope, cwd, tool: c.id })) console.log(`  ✔ Removed the ${c.name} edit hooks (${scope})`);
       if (c.id === "claude-code" && removeMemoryTools({ scope, cwd })) console.log(`  ✔ Removed Memro's pre-approved tools from ${c.name} (${scope})`);
+      if (BOARD_COMMAND_TARGETS[c.id] && removeBoardCommand({ scope, cwd, tool: c.id })) {
+        console.log(`  ✔ Removed the /memro command from ${c.name} (${scope})`);
+      }
       if (c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile && uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter })) {

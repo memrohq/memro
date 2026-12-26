@@ -17,7 +17,7 @@ process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
 process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
-const { CLIENTS, MCP_REMOTE_VERSION, MEMORY_TOOLS, allowMemoryTools, findClient, hookSettingsFile, installHooks, removeHooks, removeMemoryTools, stripCodexServer, withSession } = await import("../src/clients.js");
+const { BOARD_COMMAND_CONTENT, BOARD_COMMAND_MARKER, CLIENTS, MCP_REMOTE_VERSION, MEMORY_TOOLS, allowMemoryTools, boardCommandFile, findClient, hookSettingsFile, installBoardCommand, installHooks, removeBoardCommand, removeHooks, removeMemoryTools, stripCodexServer, withSession } = await import("../src/clients.js");
 const conn = { mcpUrl: "https://mcp.memro.co/mcp", apiKey: "memro_sk_test" };
 
 beforeEach(() => {
@@ -280,4 +280,54 @@ test("Codex registers and removes edit and Bash post-tool hooks", () => {
   assert.equal(removeHooks({ tool: "codex" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PostToolUse, undefined);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PermissionRequest, undefined);
+});
+
+test("/memro command: installs and removes for Claude Code and Codex in user and project scope", () => {
+  const project = path.join(HOME, "work", "app");
+  fs.mkdirSync(project, { recursive: true });
+
+  assert.equal(boardCommandFile("user", project, "cursor"), null);
+
+  for (const [tool, userFile, projectFile] of [
+    ["claude-code", path.join(HOME, ".claude", "commands", "memro.md"), path.join(project, ".claude", "commands", "memro.md")],
+    ["codex", path.join(HOME, ".codex", "prompts", "memro.md"), path.join(project, ".codex", "prompts", "memro.md")],
+  ]) {
+    assert.equal(boardCommandFile("user", project, tool), userFile);
+    assert.equal(boardCommandFile("project", project, tool), projectFile);
+
+    const added = installBoardCommand({ scope: "user", cwd: project, tool });
+    assert.deepEqual(added, { file: userFile, status: "added" });
+    const body = fs.readFileSync(userFile, "utf8");
+    assert.ok(body.includes("npx memro-cli board"), tool);
+    assert.ok(body.includes("npx memro-cli agents"), tool);
+    assert.ok(body.includes(BOARD_COMMAND_MARKER), tool);
+
+    assert.deepEqual(installBoardCommand({ scope: "user", cwd: project, tool }), { file: userFile, status: "unchanged" });
+
+    // An older Memro-managed command file is updated in place.
+    fs.writeFileSync(userFile, `${BOARD_COMMAND_MARKER}\nold\n`);
+    assert.deepEqual(installBoardCommand({ scope: "user", cwd: project, tool }), { file: userFile, status: "updated" });
+    assert.equal(fs.readFileSync(userFile, "utf8"), BOARD_COMMAND_CONTENT);
+
+    // Project scope writes to the project directory.
+    assert.deepEqual(installBoardCommand({ scope: "project", cwd: project, tool }), { file: projectFile, status: "added" });
+    assert.equal(fs.existsSync(projectFile), true);
+
+    assert.equal(removeBoardCommand({ scope: "user", cwd: project, tool }), true);
+    assert.equal(fs.existsSync(userFile), false);
+    assert.equal(removeBoardCommand({ scope: "user", cwd: project, tool }), false);
+    assert.equal(removeBoardCommand({ scope: "project", cwd: project, tool }), true);
+    assert.equal(fs.existsSync(projectFile), false);
+  }
+});
+
+test("/memro command: leaves a user-written command file untouched", () => {
+  const file = boardCommandFile("user", HOME, "claude-code");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "My custom /memro prompt\n");
+
+  assert.deepEqual(installBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }), { file, status: "kept-own" });
+  assert.equal(fs.readFileSync(file, "utf8"), "My custom /memro prompt\n");
+  assert.equal(removeBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }), false);
+  assert.equal(fs.readFileSync(file, "utf8"), "My custom /memro prompt\n");
 });

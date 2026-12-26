@@ -636,6 +636,51 @@ export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) 
   return true;
 }
 
+// --- /memro slash command (Claude Code and Codex) --------------------------------------
+
+export const BOARD_COMMAND_MARKER = "<!-- memro:command -->";
+export const BOARD_COMMAND_CONTENT = `---
+description: Open the live Memro board
+---
+
+${BOARD_COMMAND_MARKER}
+Run \`npx memro-cli board\` to open the live Memro board.
+
+If \`npx memro-cli board\` is not available or cannot open an interactive terminal view (for example, when there is no TTY or \`memrod\` is not installed), run \`npx memro-cli agents\` to show the current board instead and tell the user they can run \`npx memro-cli board\` directly in a terminal for the live view.
+`;
+
+export const BOARD_COMMAND_TARGETS = {
+  "claude-code": (scope = "user", cwd = process.cwd()) =>
+    path.join(scope === "project" ? path.join(cwd, ".claude") : path.join(home(), ".claude"), "commands", "memro.md"),
+  codex: (scope = "user", cwd = process.cwd()) =>
+    path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "prompts", "memro.md"),
+};
+
+export const boardCommandFile = (scope = "user", cwd = process.cwd(), tool = "claude-code") =>
+  BOARD_COMMAND_TARGETS[tool]?.(scope, cwd) ?? null;
+
+/** Install the `/memro` command file for Claude Code or Codex, leaving any
+ * user-written command file untouched. */
+export function installBoardCommand({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+  const file = boardCommandFile(scope, cwd, tool);
+  if (!file) return null;
+  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (before && !before.includes(BOARD_COMMAND_MARKER)) return { file, status: "kept-own" };
+  if (before === BOARD_COMMAND_CONTENT) return { file, status: "unchanged" };
+  writeFileSafely(file, BOARD_COMMAND_CONTENT);
+  return { file, status: before ? "updated" : "added" };
+}
+
+/** Remove the Memro-managed `/memro` command file; true if removed. */
+export function removeBoardCommand({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+  const file = boardCommandFile(scope, cwd, tool);
+  if (!file || !fs.existsSync(file)) return false;
+  const text = fs.readFileSync(file, "utf8");
+  if (!text.includes(BOARD_COMMAND_MARKER)) return false;
+  fs.rmSync(file);
+  return true;
+}
+
 export const CLIENTS = [
   claudeCode,
   codex,
