@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 420 649" width="420" height="649" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Run Memro your way</title>
+  <desc>Memro Cloud: free to start, every machine and teammate, desktop and phone apps. Self-hosted: memory, board and coordination on your own server with Docker. 100% local: no account, nothing leaves your machine; claims, messages, rules and memory on this computer, with keyword recall.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
+    <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
+  </defs>
+  <rect width="420" height="649" rx="18" fill="#5746D5"/>
+  <rect width="420" height="649" rx="18" fill="url(#grid)"/>
+  <text x="32" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">RUN IT YOUR WAY</text>
+  <rect x="24" y="72" width="372" height="171" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="100" r="5" fill="#9AA4FF"/>
+  <text x="60" y="106" font-size="16" font-weight="650" fill="#11121A">Memro Cloud</text>
+  <text x="44" y="131" font-size="13" font-weight="650" fill="#11121A">Free to start</text>
+  <text x="44" y="152" font-size="12.5" fill="#585968">Every machine and teammate on one board, the</text>
+  <text x="44" y="173" font-size="12.5" fill="#585968">desktop and phone apps, and search by meaning.</text>
+  <rect x="40" y="193" width="340" height="34" rx="8" fill="#5746D5" fill-opacity="0.08"/>
+  <text x="52" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#11121A">npx memro-cli connect</text>
+  <rect x="24" y="257" width="372" height="171" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="285" r="5" fill="#EFA943"/>
+  <text x="60" y="291" font-size="16" font-weight="650" fill="#11121A">Self-hosted</text>
+  <text x="44" y="316" font-size="13" font-weight="650" fill="#11121A">Your server, your data</text>
+  <text x="44" y="337" font-size="12.5" fill="#585968">Memory, the board and coordination on your own</text>
+  <text x="44" y="358" font-size="12.5" fill="#585968">infrastructure, with Docker Compose.</text>
+  <rect x="40" y="378" width="340" height="34" rx="8" fill="#5746D5" fill-opacity="0.08"/>
+  <text x="52" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#11121A">docker compose up -d</text>
+  <rect x="24" y="442" width="372" height="171" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="470" r="5" fill="#42C99A"/>
+  <text x="60" y="476" font-size="16" font-weight="650" fill="#11121A">100% local</text>
+  <text x="44" y="501" font-size="13" font-weight="650" fill="#11121A">No account. Nothing leaves your machine.</text>
+  <text x="44" y="522" font-size="12.5" fill="#585968">Claims, messages, rules and memory stay on this</text>
+  <text x="44" y="543" font-size="12.5" fill="#585968">computer. Recall matches keywords.</text>
+  <rect x="40" y="563" width="340" height="34" rx="8" fill="#5746D5" fill-opacity="0.08"/>
+  <text x="52" y="585" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#11121A">npx memro-cli connect --offline</text>
+</svg>
