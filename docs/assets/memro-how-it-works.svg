@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>How Memro works</title>
+  <desc>Each agent's hook asks the local coordinator before editing a file: Claude Code gets app.ts, Codex is told it is held and waits. The coordinator syncs claims and agents with the Memro server, which feeds the board and gives every agent rules, messages, who else is working and relevant memory on each prompt.</desc>
+  <defs>
+    <marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4FD1B5"/></marker>
+    <marker id="amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#F5A524"/></marker>
+    <marker id="violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8B8BFA"/></marker>
+    <marker id="grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8B949E"/></marker>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7C7CF5"/><stop offset="1" stop-color="#4FD1B5"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="518" rx="16" fill="#0E1117" stroke="#262C36"/>
+  <text x="32" y="40" fill="#8B8BFA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2">◆ HOW MEMRO WORKS</text>
+
+  <!-- agents -->
+  <g font-size="15" fill="#E6EDF3">
+    <rect x="32" y="64" width="210" height="72" rx="10" fill="#161B22" stroke="#30363D"/>
+    <circle cx="52" cy="92" r="5" fill="#4FD1B5"/><text x="66" y="97" font-weight="600">Claude Code</text>
+    <text x="66" y="119" font-size="12" fill="#8B949E">hooks + MCP</text>
+    <rect x="32" y="208" width="210" height="72" rx="10" fill="#161B22" stroke="#30363D"/>
+    <circle cx="52" cy="236" r="5" fill="#F5A524"/><text x="66" y="241" font-weight="600">Codex</text>
+    <text x="66" y="263" font-size="12" fill="#8B949E">hooks + MCP</text>
+    <rect x="32" y="352" width="210" height="72" rx="10" fill="#161B22" stroke="#30363D"/>
+    <circle cx="52" cy="380" r="5" fill="#8B8BFA"/><text x="66" y="385" font-weight="600">Cursor, Gemini, …</text>
+    <text x="66" y="407" font-size="12" fill="#8B949E">hooks + MCP</text>
+  </g>
+
+  <!-- agent → coordinator -->
+  <path d="M242 100 C330 100 330 220 418 220" fill="none" stroke="#4FD1B5" stroke-width="2" marker-end="url(#teal)"/>
+  <text x="256" y="90" font-size="12" fill="#4FD1B5" font-weight="600">claim app.ts → ✓ yours</text>
+  <path d="M418 248 L244 248" fill="none" stroke="#F5A524" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#amber)"/>
+  <path d="M242 238 L418 238" fill="none" stroke="#F5A524" stroke-width="2" marker-end="url(#amber)"/>
+  <text x="256" y="229" font-size="12" fill="#F5A524" font-weight="600">claim app.ts</text>
+  <text x="256" y="268" font-size="12" fill="#F5A524">held by Claude Code: wait</text>
+  <path d="M242 388 C520 388 600 282 718 282" fill="none" stroke="#8B8BFA" stroke-width="2" marker-end="url(#violet)"/>
+  <text x="256" y="414" font-size="12" fill="#8B8BFA" font-weight="600">remember · recall</text>
+
+  <!-- coordinator -->
+  <rect x="420" y="196" width="200" height="96" rx="10" fill="#161B22" stroke="url(#core)" stroke-width="2"/>
+  <text x="440" y="226" font-size="15" font-weight="600" fill="#E6EDF3">Local coordinator</text>
+  <text x="440" y="248" font-size="12" fill="#8B949E">one per machine</text>
+  <text x="440" y="270" font-size="12" fill="#8B949E">claims in milliseconds</text>
+
+  <!-- coordinator ↔ server -->
+  <path d="M622 244 L718 244" fill="none" stroke="#8B949E" stroke-width="2" marker-start="url(#grey)" marker-end="url(#grey)"/>
+  <text x="670" y="234" font-size="11" fill="#8B949E" text-anchor="middle">claims · agents</text>
+
+  <!-- server -->
+  <rect x="720" y="196" width="208" height="96" rx="10" fill="#161B22" stroke="url(#core)" stroke-width="2"/>
+  <text x="740" y="226" font-size="15" font-weight="600" fill="#E6EDF3">Memro server</text>
+  <text x="740" y="248" font-size="12" fill="#8B949E">memory · rules · messages</text>
+  <text x="740" y="270" font-size="12" fill="#8B949E">Cloud, self-hosted or offline</text>
+
+  <!-- board -->
+  <rect x="720" y="64" width="208" height="72" rx="10" fill="#161B22" stroke="#30363D"/>
+  <text x="740" y="97" font-size="15" font-weight="600" fill="#E6EDF3">Board</text>
+  <text x="740" y="119" font-size="12" fill="#8B949E">terminal · desktop · phone</text>
+  <path d="M824 196 L824 138" fill="none" stroke="#8B949E" stroke-width="2" marker-end="url(#grey)"/>
+  <text x="834" y="172" font-size="11" fill="#8B949E">live</text>
+
+  <!-- every prompt -->
+  <path d="M760 292 L760 468 L137 468 L137 426" fill="none" stroke="#8B8BFA" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#violet)"/>
+  <text x="448" y="496" font-size="12.5" fill="#C9D1D9" text-anchor="middle"><tspan fill="#8B8BFA" font-weight="600">On every prompt</tspan>, each agent gets its rules, messages, who else is working and what it should remember</text>
+</svg>

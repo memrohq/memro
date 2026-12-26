@@ -1,17 +1,4 @@
-<p align="center">
-  <a href="https://memro.co">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="apps/dashboard/public/memro-wordmark-light.png">
-      <img src="apps/dashboard/public/memro-wordmark-dark.png" width="320" alt="Memro">
-    </picture>
-  </a>
-</p>
-
-<h3 align="center">Shared memory and a live board for your coding agents</h3>
-
-<p align="center">
-  Claude Code, Codex, Cursor, Gemini CLI, Antigravity and more: on one machine or many, they stop overwriting each other and stop forgetting.
-</p>
+<a href="https://memro.co"><img src="docs/assets/memro-banner.svg" width="100%" alt="Memro: your coding agents, working as a team. One memory, one set of rules and a live board, for every tool on every machine."></a>
 
 <p align="center">
   <a href="#quickstart"><b>Quickstart</b></a> ·
@@ -41,6 +28,19 @@ Run more than one coding agent and they work blind. They edit the same file, red
 | Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |
 | "Never commit to main" is repeated in every chat | Said once, shown to every agent at every prompt |
 | You switch terminals to see who needs you | `memro board` shows every agent on every machine |
+
+## How it works
+
+<p align="center">
+  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook asks the local coordinator before editing a file: Claude Code gets app.ts, Codex is told it is held and waits. The coordinator syncs with the Memro server, which feeds the board and gives every agent its rules, messages and memory on each prompt.">
+</p>
+
+1. **`memro connect` adds two things to each tool:** hooks that run on every prompt and edit, and an MCP server with `remember` and `recall`.
+2. **Before an agent edits a file, its hook claims it** from a coordinator on your machine. If another agent holds the file in the same checkout, the edit waits; in another worktree it goes ahead with a merge-conflict warning.
+3. **On every prompt, the hook tells the agent** who else is working, which rules apply and any messages for it.
+4. **What one agent learns, every later session can recall**, in any tool, on any machine. Memro Cloud, your own server, or `--offline` for this machine only.
+
+More in [how coordination works](docs/coordination-guarantees.md).
 
 ## Quickstart
 
@@ -96,21 +96,6 @@ Before an agent edits a file, its hook claims it. In the same checkout the edit 
 ### Teams
 
 Share rules and memory with teammates under clear boundaries. Personal memory stays private unless you promote it.
-
-## How it works
-
-```
-  Claude Code   Codex   Cursor   Antigravity   …        your agents
-       │          │        │          │
-       └─ hooks ──┴─ MCP ──┴──────────┘                  added by `memro connect`
-                     │
-          local coordinator (one per machine)            file claims in milliseconds
-                     │
-              Memro server                               memory, the board, messages
-     (Memro Cloud, self-hosted, or none: --offline)
-```
-
-`memro connect` adds two things to each tool: **hooks** that run on every prompt and edit, and an **MCP server** with `remember` and `recall`. On every prompt the hook tells the agent who else is working, which rules apply and any messages for it. More in [how coordination works](docs/coordination-guarantees.md).
 
 ## Supported tools
 
