@@ -78,6 +78,7 @@ test("findClient resolves aliases such as 'claude' and 'code'", () => {
   assert.equal(findClient("agy")?.id, "antigravity");
   assert.equal(findClient("gemini")?.id, "gemini-cli");
   assert.equal(findClient("cursor")?.id, "cursor");
+  assert.equal(findClient("zed")?.id, "zed");
 });
 
 test("Claude Code in project mode writes ./.mcp.json and uses PROJECT_BLOCK", () => {
