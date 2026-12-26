@@ -219,9 +219,27 @@ const codex = {
 
 // --- The catalogue --------------------------------------------------------------------
 
+/** Where `claude` is. On Windows cmd.exe looks in the current folder before PATH, and a
+ * repository could ship its own claude.cmd, so only absolute PATH folders count. */
+export function claudePath(env = process.env, platform = process.platform) {
+  if (platform !== "win32") return "claude";
+  const exts = (env.PATHEXT || ".EXE;.CMD;.BAT").split(";").filter(Boolean);
+  for (const dir of (env.PATH || env.Path || "").split(";")) {
+    if (!path.win32.isAbsolute(dir) || !/^([A-Za-z]:|\\\\)/.test(dir)) continue;
+    for (const ext of exts) {
+      const file = path.win32.join(dir, `claude${ext.toLowerCase()}`);
+      if (fs.existsSync(file)) return file;
+    }
+  }
+  return "";
+}
+
 export function runClaudeCLI(args, { cwd } = {}) {
+  const bin = claudePath();
+  if (!bin) return false;
+  const shell = /\.(cmd|bat)$/i.test(bin); // npm installs claude.cmd, which needs cmd.exe
   try {
-    execFileSync("claude", args, { stdio: "ignore", timeout: 30_000, shell: process.platform === "win32", cwd });
+    execFileSync(shell ? `"${bin}"` : bin, args, { stdio: "ignore", timeout: 30_000, shell, cwd });
     return true;
   } catch {
     return false;
