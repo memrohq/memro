@@ -218,7 +218,7 @@ func (s *Store) CoordinationSummary(ctx context.Context, scope string, since tim
 		return nil, err
 	}
 
-	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_usd),0)::float8 FROM coordination_spend_events WHERE scope_key=$1 AND created_at >= $2`, scope, since).Scan(&out.Spend.TotalUSD); err != nil {
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_usd),0)::float8 FROM coordination_spend_events WHERE scope_key=$1 AND NOT reserved AND created_at >= $2`, scope, since).Scan(&out.Spend.TotalUSD); err != nil {
 		return nil, err
 	}
 	byAgent, err := spendGroup(ctx, s, scope, since, "agent_id")

@@ -33,6 +33,10 @@ type SpendRequest struct {
 	Project   string  `json:"project,omitempty"`
 	TaskID    string  `json:"task_id,omitempty"`
 	AmountUSD float64 `json:"amount_usd"`
+	// ReservationID names a reservation (#380): reserve sets it aside, a report
+	// carrying it settles it, release drops it.
+	ReservationID string `json:"reservation_id,omitempty"`
+	TTLSeconds    int    `json:"ttl_seconds,omitempty"`
 }
 
 type SpendDecision struct {
@@ -118,6 +122,12 @@ func (s *Store) RecordSpend(ctx context.Context, scope string, req SpendRequest)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, scope); err != nil {
 		return SpendDecision{}, err
 	}
+	if req.ReservationID != "" { // the actual spend replaces what was set aside
+		if _, err := tx.Exec(ctx, `DELETE FROM coordination_spend_events WHERE scope_key=$1 AND event_id=$2 AND agent_id=$3 AND reserved`,
+			scope, reservationEvent(req.ReservationID), req.AgentID); err != nil {
+			return SpendDecision{}, err
+		}
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_spend_events(scope_key,event_id,run_id,agent_id,person_id,project,task_id,amount_usd)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(scope_key,event_id) DO NOTHING`, scope, req.EventID, req.RunID, req.AgentID, req.PersonID, req.Project, req.TaskID, req.AmountUSD); err != nil {
 		return SpendDecision{}, err
@@ -133,6 +143,70 @@ func (s *Store) RecordSpend(ctx context.Context, scope string, req SpendRequest)
 		return SpendDecision{}, err
 	}
 	return decision, nil
+}
+
+const (
+	defaultReservationTTL = 10 * time.Minute
+	maxReservationTTL     = time.Hour
+)
+
+func reservationEvent(id string) string { return "reserve:" + id }
+
+// ReserveSpend sets amount_usd aside against every limit that applies, under the
+// same scope lock as reports, and only if it fits: two gateways can't both
+// spend the last of a cap. Reserving the same ID again is a no-op.
+func (s *Store) ReserveSpend(ctx context.Context, scope string, req SpendRequest) (SpendDecision, error) {
+	if req.ReservationID == "" || len(req.ReservationID) > 200 || req.RunID == "" || req.AgentID == "" || req.AmountUSD < 0 {
+		return SpendDecision{}, fmt.Errorf("%w: reservation_id, run_id, agent_id, and non-negative amount_usd are required", ErrSpendValidation)
+	}
+	ttl := defaultReservationTTL
+	if req.TTLSeconds > 0 {
+		ttl = min(time.Duration(req.TTLSeconds)*time.Second, maxReservationTTL)
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return SpendDecision{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, scope); err != nil {
+		return SpendDecision{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM coordination_spend_events WHERE scope_key=$1 AND reserved AND expires_at <= NOW()`, scope); err != nil {
+		return SpendDecision{}, err
+	}
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_spend_events WHERE scope_key=$1 AND event_id=$2 AND reserved)`,
+		scope, reservationEvent(req.ReservationID)).Scan(&held); err != nil {
+		return SpendDecision{}, err
+	}
+	if held { // a retry of a reservation that already went through
+		check := req
+		check.AmountUSD = 0
+		decision, err := evaluateSpend(ctx, tx, scope, check)
+		decision.Allowed, decision.Reason, decision.EstimateUSD = true, "", req.AmountUSD
+		return decision, errors.Join(err, tx.Commit(ctx))
+	}
+	decision, err := evaluateSpend(ctx, tx, scope, req)
+	if err != nil || !decision.Allowed {
+		return decision, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_spend_events(scope_key,event_id,run_id,agent_id,person_id,project,task_id,amount_usd,reserved,expires_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,true,NOW()+$9::interval)`, scope, reservationEvent(req.ReservationID), req.RunID, req.AgentID,
+		req.PersonID, req.Project, req.TaskID, req.AmountUSD, fmt.Sprintf("%d seconds", int(ttl.Seconds()))); err != nil {
+		return SpendDecision{}, err
+	}
+	return decision, tx.Commit(ctx)
+}
+
+// ReleaseSpend drops the caller's reservation (the request failed before any
+// spend). Releasing one that is gone is fine.
+func (s *Store) ReleaseSpend(ctx context.Context, scope, agentID, reservationID string) error {
+	if reservationID == "" {
+		return fmt.Errorf("%w: reservation_id is required", ErrSpendValidation)
+	}
+	_, err := s.Pool.Exec(ctx, `DELETE FROM coordination_spend_events WHERE scope_key=$1 AND event_id=$2 AND agent_id=$3 AND reserved`,
+		scope, reservationEvent(reservationID), agentID)
+	return err
 }
 
 func (s *Store) CheckSpend(ctx context.Context, scope string, req SpendRequest) (SpendDecision, error) {
@@ -188,7 +262,8 @@ func evaluateSpend(ctx context.Context, tx interface {
 	dayStart := now.Truncate(24 * time.Hour)
 	for _, limit := range limits {
 		kind, period, subject, capUSD, warningPercent := limit.kind, limit.period, limit.subject, limit.capUSD, limit.warningPercent
-		query := `SELECT COALESCE(SUM(amount_usd),0) FROM coordination_spend_events WHERE scope_key=$1`
+		// Live reservations count against limits; expired ones don't.
+		query := `SELECT COALESCE(SUM(amount_usd),0) FROM coordination_spend_events WHERE scope_key=$1 AND (NOT reserved OR expires_at > NOW())`
 		args := []any{scope}
 		switch kind {
 		case "person":
@@ -233,7 +308,7 @@ func evaluateSpend(ctx context.Context, tx interface {
 func (s *Store) SpendToday(ctx context.Context, scope string) (SpendTotals, error) {
 	var totals SpendTotals
 	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
-	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_usd),0) FROM coordination_spend_events WHERE scope_key=$1 AND created_at >= $2`, scope, dayStart).Scan(&totals.TodayUSD); err != nil {
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_usd),0) FROM coordination_spend_events WHERE scope_key=$1 AND NOT reserved AND created_at >= $2`, scope, dayStart).Scan(&totals.TodayUSD); err != nil {
 		return totals, err
 	}
 	agents, err := spendGroup(ctx, s, scope, dayStart, "agent_id")
@@ -282,7 +357,7 @@ func spendGroup(ctx context.Context, s *Store, scope string, since time.Time, co
 	if column != "agent_id" && column != "person_id" && column != "project" && column != "task_id" {
 		return nil, errors.New("invalid spend group")
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT `+column+`,SUM(amount_usd) FROM coordination_spend_events WHERE scope_key=$1 AND created_at >= $2 GROUP BY `+column+` ORDER BY 2 DESC`, scope, since)
+	rows, err := s.Pool.Query(ctx, `SELECT `+column+`,SUM(amount_usd) FROM coordination_spend_events WHERE scope_key=$1 AND NOT reserved AND created_at >= $2 GROUP BY `+column+` ORDER BY 2 DESC`, scope, since)
 	if err != nil {
 		return nil, err
 	}
