@@ -87,3 +87,34 @@ func TestNewFCMRejectsIncompleteAccount(t *testing.T) {
 		t.Fatal("want an error for a key file without client_email and private_key")
 	}
 }
+
+func TestFCMFromMetadataUsesTheVMsTokenWithoutAKey(t *testing.T) {
+	tokens := 0
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			tokens++
+			if r.Method != http.MethodGet || r.Header.Get("Metadata-Flavor") != "Google" {
+				t.Errorf("metadata request: %s %v", r.Method, r.Header)
+			}
+			_, _ = io.WriteString(w, `{"access_token":"vm-token","expires_in":3600,"token_type":"Bearer"}`)
+		case "/send":
+			auth = r.Header.Get("Authorization")
+		}
+	}))
+	defer srv.Close()
+	f := NewFCMFromMetadata("memro-co")
+	if !strings.HasSuffix(f.sendURL, "/projects/memro-co/messages:send") {
+		t.Fatalf("send URL = %s", f.sendURL)
+	}
+	f.tokenURI, f.sendURL = srv.URL+"/token", srv.URL+"/send"
+	for range 2 {
+		if err := f.Send(context.Background(), "phone-1", "t", "b", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if auth != "Bearer vm-token" || tokens != 1 {
+		t.Fatalf("auth = %q, token requests = %d (want 1, cached)", auth, tokens)
+	}
+}

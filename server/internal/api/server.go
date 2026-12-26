@@ -192,6 +192,8 @@ func NewServer(d Deps) *Server {
 		} else {
 			s.push = f
 		}
+	} else if d.Config.FCMProjectID != "" {
+		s.push = push.NewFCMFromMetadata(d.Config.FCMProjectID)
 	}
 	return s
 }

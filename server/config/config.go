@@ -108,6 +108,9 @@ type Config struct {
 	// Set, phones signed in to the mobile app get a push when an agent waits
 	// for the user.
 	FCMServiceAccountJSON string
+	// FCMProjectID, with no service account JSON, sends pushes as the Google
+	// Cloud VM's own service account (from the metadata server): no key file.
+	FCMProjectID string
 
 	// WorkspaceRunPublicKey verifies short-lived, repo/task-scoped tokens signed
 	// by the Memro Cloud host control plane. Empty disables hosted run auth.
@@ -156,6 +159,7 @@ func Load() Config {
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
 		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
+		FCMProjectID:              strings.TrimSpace(os.Getenv("FCM_PROJECT_ID")),
 		WorkspaceRunPublicKey:     strings.TrimSpace(os.Getenv("MEMRO_WORKSPACE_RUN_PUBLIC_KEY")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),
