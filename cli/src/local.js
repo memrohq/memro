@@ -428,7 +428,7 @@ export function restartCoordinator(port) {
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchImpl = fetch, restart = null,
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null,
   onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
@@ -459,6 +459,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
 
   let openRequests = 0;
   let pendingRestart = false;
+  // connect can switch the key or team while this runs (#456): it kept syncing
+  // with the old key, so the machine's agents vanished from the new team's board.
+  const credsFile = path.join(memroHome(), ".memro", "credentials.json");
+  const credsStamp = () => { try { return fs.statSync(credsFile).mtimeMs; } catch { return 0; } };
+  let credsSeen = credsStamp();
+  let keyChanged = false;
   // Offline only: with an account, memory lives in the cloud.
   const memory = cloud ? null : createLocalMemory();
   const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
@@ -725,14 +731,21 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), fetchI
   function checkForUpdate() {
     if (!restart || closing) return;
     const desired = readHookVersion();
-    pendingRestart = shouldReplaceHook(runningHook, desired);
+    const stamp = credsStamp();
+    if (stamp !== credsSeen) { // re-read only when the file changes: the keychain lookup runs a process
+      credsSeen = stamp;
+      const next = loadCloud();
+      keyChanged ||= (next?.api ?? null) !== (cloud?.api ?? null) || (next?.apiKey ?? null) !== (cloud?.apiKey ?? null);
+    }
+    pendingRestart = keyChanged || shouldReplaceHook(runningHook, desired);
     if (!pendingRestart || inFlight || openRequests || conflictMonitor.isRunning()) return;
     const current = readLocal();
-    if (!current.enabled || !hookUpdatesEnabled(current) || current.pid !== process.pid ||
+    // Opting out of hook updates doesn't keep a key that's no longer saved.
+    if (!current.enabled || (!keyChanged && !hookUpdatesEnabled(current)) || current.pid !== process.pid ||
         installingHooks(path.join(memroHome(), ".memro", "hooks"))) return;
     close(() => {
       const latest = readLocal();
-      if (latest.enabled && hookUpdatesEnabled(latest) && latest.pid === process.pid) restart(boundPort);
+      if (latest.enabled && (keyChanged || hookUpdatesEnabled(latest)) && latest.pid === process.pid) restart(boundPort);
     });
   }
   if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);

@@ -280,3 +280,39 @@ test("installed coordinator starts a real hidden replacement with its port, iden
     }
   }
 });
+
+// #456: after connect switched to a team key, the coordinator kept syncing with the old one.
+test("the coordinator restarts when connect saves a different key, and only then", async (t) => {
+  const { home } = fixture(t, expectedHookVersion());
+  const creds = path.join(home, ".memro", "credentials.json");
+  let saved = { api: "https://api.test", apiKey: "personal-key" };
+  let restarts = 0;
+  const s = await serve({ cloud: { api: "https://api.test", apiKey: "personal-key" }, loadCloud: () => saved, port: 0,
+    fetchImpl: async () => new Response("{}", { status: 200 }), startRunner: async () => true, restart: () => restarts++ });
+  try {
+    const touch = (seconds) => { fs.writeFileSync(creds, "{}"); fs.utimesSync(creds, new Date(), new Date(Date.now() + seconds * 1000)); };
+    touch(5); // rewritten with the same key: nothing to do
+    s.checkForUpdate();
+    assert.ok(s.server.listening);
+    assert.equal(restarts, 0);
+    saved = { api: "https://api.test", apiKey: "team-key" };
+    fs.writeFileSync(localFile(), JSON.stringify({ ...readLocal(), auto_update_hooks: false })); // opting out of hook updates doesn't keep the old key
+    touch(10);
+    s.checkForUpdate();
+    await until(() => restarts === 1);
+  } finally { s.close(); }
+});
+
+test("an offline coordinator restarts when the machine connects to an account", async (t) => {
+  const { home } = fixture(t, expectedHookVersion());
+  let restarts = 0;
+  const s = await serve({ cloud: null, loadCloud: () => ({ api: "https://api.test", apiKey: "new-key" }), port: 0,
+    restart: () => restarts++ });
+  try {
+    const creds = path.join(home, ".memro", "credentials.json");
+    fs.writeFileSync(creds, "{}");
+    fs.utimesSync(creds, new Date(), new Date(Date.now() + 5000));
+    s.checkForUpdate();
+    await until(() => restarts === 1);
+  } finally { s.close(); }
+});
