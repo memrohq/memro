@@ -16,7 +16,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
+	"regexp"
 )
 
 const boardFixture = `{
@@ -331,7 +334,15 @@ func TestBoardRowsKeepColoursAndQuotaAndStripControlCharacters(t *testing.T) {
 	used := 95.0
 	agents := []boardAgent{{Session: "codex:mac", Machine: "Mac", State: "working",
 		Task: strings.Repeat("long task ", 30) + "\x1b]0;evil\x07", Quota: &boardQuota{UsedPercent: &used, WindowMinutes: 10080}}}
+	// Tests have no terminal, so lipgloss drops colour: force it on to check
+	// the rows keep their escape codes (clipping used to break them into "[1m").
+	saved := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(saved)
 	out := renderAgents(agents, 80, 0)
+	if !strings.Contains(out, "\x1b[") || regexp.MustCompile(`(^|[^\x1b])\[[0-9;]*m`).MatchString(out) {
+		t.Fatalf("colour codes lost or broken into text: %q", out)
+	}
 	if strings.Contains(out, "\x07") || strings.Contains(out, "]0;evil") {
 		t.Fatalf("control characters from an agent's task reached the screen: %q", out)
 	}
