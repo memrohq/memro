@@ -101,7 +101,10 @@ async function hook(t, { local = { enabled: true, remote_control: true }, tool =
   const server = http.createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
-    if (req.url.startsWith("/health")) return res.end("{}");
+    if (req.url.startsWith("/health")) {
+      const nonce = new URL(req.url, "http://x").searchParams.get("nonce") || "";
+      return res.end(JSON.stringify({ ok: true, proof: createHmac("sha256", "t").update(nonce).digest("hex") }));
+    }
     if (req.url.startsWith("/coordination/claim")) claims.push(JSON.parse(raw));
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ granted: true, claims: [], intents: [] }));

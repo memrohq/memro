@@ -32,7 +32,7 @@
 // letting it through unclaimed is how agents overwrite each other at scale.
 
 import { execFile, execFileSync, spawn } from "./child.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -293,6 +293,13 @@ const APPROVAL_WAIT_MS = Number(process.env.MEMRO_APPROVAL_WAIT_MS) || 570_000; 
 
 /** This window as a lease holder: two windows are two holders. Every window's
  * MCP tools share the bare tool id (the MCP URL's ?session_id=<tool>). */
+/** Whether /health came from our coordinator, so the token may be sent to it. One
+ * from before proofs is trusted only while the process it recorded is running. */
+export function coordinatorProven(body, token, nonce, pid) {
+  if (typeof body.proof === "string") return body.proof === createHmac("sha256", token).update(nonce).digest("hex");
+  try { return Number(pid) > 0 && process.kill(Number(pid), 0); } catch { return false; }
+}
+
 export function sessionOf(input, tool = "claude-code") {
   const hosted = process.env.MEMRO_SESSION_ID;
   if (/^memro-hosted:[0-9a-f-]{36}$/i.test(hosted || "")) return hosted;
@@ -455,10 +462,12 @@ async function localCoordinator(force = false) {
   }
   if (!local.enabled && !force) return (localTarget = null);
   const reach = async () => {
-    const { port, token } = settings();
+    const { port, token, pid } = settings();
     if (!port || !token) return null;
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
-    return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
+    const nonce = randomBytes(16).toString("hex");
+    const res = await fetch(`http://127.0.0.1:${port}/health?nonce=${nonce}`, { signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
+    const body = res?.ok ? await res.json().catch(() => null) : null;
+    return body && coordinatorProven(body, token, nonce, pid) ? { url: `http://127.0.0.1:${port}`, token } : null;
   };
   let t = await reach();
   if (!t) {
@@ -1405,7 +1414,7 @@ function writeTouched(session, list) {
  * start of the agent's last message, which usually says what it did. It
  * starts with the session, so an agent can skip its own notes. */
 export function handoffNote(session, task, lastMessage = "") {
-  const said = String(lastMessage).replace(/\s+/g, " ").trim();
+  const said = redactTask(String(lastMessage).replace(/\s+/g, " ").trim());
   if (!task && !said) return "";
   return `${session}${task ? ` (task: ${task})` : ""}: ${said.length > 400 ? `${said.slice(0, 399)}…` : said || "no summary"}`;
 }

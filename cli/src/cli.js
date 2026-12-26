@@ -455,9 +455,13 @@ async function request(api, route, { method = "GET", json, key } = {}) {
   }
   const text = await res.text();
   let data;
-  try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
+  // Other agents and teammates write much of what comes back, and it is printed
+  // here: terminal escapes and control characters go (newlines and tabs stay).
+  try { data = text ? JSON.parse(text, (_, v) => (typeof v === "string" ? printable(v) : v)) : null; } catch { data = { message: printable(text) }; }
   return { ok: res.ok, status: res.status, data };
 }
+
+export const printable = (text) => String(text).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 
 function openBrowser(url) {
   if (process.env.MEMRO_NO_BROWSER) return;
@@ -1525,7 +1529,9 @@ function promptHerdr(status, to, run, has) {
 /** The same for an idle agent in a T3 Code thread or an Orca terminal:
  * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
 const APPS = {
-  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
+  // The thread id comes from a claim: an id, never an option or anything else.
+  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()),
+    args: (id) => { if (!/^\w[\w.:-]{0,127}$/.test(id)) throw Error("Invalid T3 thread id"); return ["thread", "send", id, WAKE]; } },
   orca: { where: "Orca terminal", bin: orcaCli, args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
 };
 export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
