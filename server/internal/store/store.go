@@ -594,10 +594,18 @@ func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.
 
 // ListRules returns the rules the memory hooks saved for a repo (metadata
 // source "memro-hook", repo <repo>), newest first, up to limit.
-func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int) ([]domain.Memory, error) {
+// With a team scope it also returns the rules the team shares (ADR 0045, #300):
+// a rule promoted to the team reaches every member's agents in that project,
+// while a member's unpromoted rules stay theirs.
+func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
+	args := []any{agentID, tenantID, repo, limit}
+	owner := "(agent_id = $1 AND tenant_id = $2)"
+	if len(team) > 0 && team[0] != nil {
+		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
+	}
 	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
-		WHERE agent_id = $1 AND tenant_id = $2 AND metadata->>'source' = 'memro-hook' AND metadata->>'repo' = $3
-		ORDER BY created_at DESC LIMIT $4`, agentID, tenantID, repo, limit))
+		WHERE `+owner+` AND metadata->>'source' = 'memro-hook' AND metadata->>'repo' = $3
+		ORDER BY created_at DESC LIMIT $4`, args...))
 }
 
 // ListMemoriesAsOf returns what the agent knew at asOf: memories created by

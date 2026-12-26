@@ -226,7 +226,9 @@ type SearchResult struct {
 	AssetURL     *string  `json:"asset_url"`
 	IsSuperseded bool     `json:"is_superseded,omitempty"`
 	// Author is the email of the person whose agent saved a team memory.
-	Author       string           `json:"author,omitempty"`
+	Author string `json:"author,omitempty"`
+	// Scope says where the memory comes from: "personal" or "team" (#300).
+	Scope        string           `json:"scope,omitempty"`
 	SupersededBy *string          `json:"superseded_by,omitempty"`
 	Graph        *ResultGraphInfo `json:"graph,omitempty"`
 }

@@ -798,7 +798,7 @@ func (s *Server) listRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 200 rules is about 5,000 tokens at every prompt.
-	mems, err := s.store.ListRules(r.Context(), a.ID, a.TenantID, repo, 200)
+	mems, err := s.store.ListRules(r.Context(), a.ID, a.TenantID, repo, 200, a.readTeam())
 	if err != nil {
 		slog.Error("list rules", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to retrieve rules")

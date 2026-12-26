@@ -942,7 +942,8 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		model = e.embed.Model()
 	}
 	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, m.document_date,
-			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,'')
+			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
+			CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
 		LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
 		LEFT JOIN users u ON u.id = ai.user_id
@@ -959,7 +960,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope); err != nil {
 			return nil, err
 		}
 		r.MemoryID = id.String()
