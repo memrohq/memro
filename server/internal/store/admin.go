@@ -213,14 +213,20 @@ func (s *Store) UserAgents(ctx context.Context, userID uuid.UUID) ([]string, err
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// DeleteUser deletes a person; their sessions and memberships go with them.
-// Delete their agents' data first (the API does, with their files).
-// scopedTables hold coordination and push rows by scope_key, with no foreign key
+// ScopedTables hold coordination and push rows by scope_key, with no foreign key
 // to the account: deleting an account deletes its scopes' rows from each.
-var scopedTables = []string{"coordination_activity", "coordination_commands", "coordination_conflict_notices", "coordination_events", "coordination_intents", "coordination_leases", "coordination_machine_command_keys", "coordination_machine_syncs", "coordination_person_conflict_notices", "coordination_presence", "coordination_push_events", "coordination_settings", "memory_recall_counts", "push_agent_notices", "push_devices", "push_waits"}
+// TestScopedTablesAreComplete fails when a new table is missing here.
+var ScopedTables = []string{
+	"coordination_activity", "coordination_commands", "coordination_conflict_notices", "coordination_events",
+	"coordination_intents", "coordination_leases", "coordination_machine_command_keys", "coordination_machine_syncs",
+	"coordination_person_conflict_notices", "coordination_presence", "coordination_push_events", "coordination_settings",
+	"coordination_spend_events", "coordination_spend_limits", "coordination_task_events", "coordination_tasks",
+	"coordination_worker_budget", "coordination_worker_task_history", "coordination_workers",
+	"memory_recall_counts", "push_agent_notices", "push_devices", "push_waits",
+}
 
 func deleteScopes(ctx context.Context, tx pgx.Tx, scopes ...string) error {
-	for _, table := range scopedTables {
+	for _, table := range ScopedTables {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE scope_key = ANY($1)`, scopes); err != nil {
 			return fmt.Errorf("delete %s: %w", table, err)
 		}
@@ -228,6 +234,10 @@ func deleteScopes(ctx context.Context, tx pgx.Tx, scopes ...string) error {
 	return nil
 }
 
+// DeleteUser deletes a person with their phones and personal coordination
+// data; their sessions and memberships go with them. What they did in a team
+// stays in the team's history. Delete their agents' data first (the API does,
+// with their files).
 func (s *Store) DeleteUser(ctx context.Context, userID uuid.UUID) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {

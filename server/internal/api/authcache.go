@@ -76,7 +76,7 @@ func (c *authCache) clearLocal() {
 }
 
 // accessRoutes are where keys, identities, sessions and accounts change.
-var accessRoutes = []string{"/identity", "/api-keys", "/tenant/", "/admin/", "/auth/logout", "/orgs/", "/auth/device/approve"}
+var accessRoutes = []string{"/identity", "/api-keys", "/tenant/", "/admin/", "/auth/logout", "/orgs/", "/auth/device/approve", "/account"}
 
 // forgetCredentials clears the auth cache after any change to who may sign in.
 func (s *Server) forgetCredentials(next http.Handler) http.Handler {

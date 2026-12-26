@@ -76,9 +76,10 @@ type Server struct {
 	stream *broker
 	stuck  StuckConfig
 
-	lookupTXT   func(ctx context.Context, name string) ([]string, error)
-	signInCodes extension.SignInCodes
-	taskBundles extension.TaskBundles
+	lookupTXT    func(ctx context.Context, name string) ([]string, error)
+	signInCodes  extension.SignInCodes
+	taskBundles  extension.TaskBundles
+	accountGuard extension.AccountGuard
 
 	suspMu sync.Mutex
 	susp   map[string]suspension // suspended accounts, see suspended()
@@ -106,6 +107,8 @@ type Deps struct {
 	// SignInCodes gives chosen accounts a fixed sign-in code instead of an emailed one.
 	SignInCodes extension.SignInCodes
 	TaskBundles extension.TaskBundles
+	// AccountGuard can refuse an account deletion, e.g. while a subscription is live.
+	AccountGuard extension.AccountGuard
 
 	// Connectors syncs Slack and GitHub into memory. When nil, NewServer
 	// builds one from Config whose background jobs are not started.
@@ -152,7 +155,7 @@ func NewServer(d Deps) *Server {
 		stuck:      d.Stuck,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
-		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles,
+		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles, accountGuard: d.AccountGuard,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		sessionLimiter:      NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
@@ -304,6 +307,7 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /hooks/{event_type}", s.getHooks)
 	protected("DELETE /hooks", s.deleteHook)
 	protected("GET /auth/whoami", s.whoami)
+	protected("DELETE /account", s.deleteAccount)
 	protected("GET /me/digest", s.meDigest)
 	protected("GET /auth/device", s.deviceInfo)
 	protected("POST /auth/device/approve", s.deviceApprove)

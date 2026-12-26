@@ -216,18 +216,7 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusConflict, "They are the only owner of "+strings.Join(orgs, ", ")+". Make someone else an owner, or delete the organisation, first.")
 			return
 		}
-		var agents []string
-		if agents, err = s.store.UserAgents(ctx, id); err == nil {
-			for _, ag := range agents {
-				if err = s.deleteAgentData(ctx, ag); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			_, err = s.store.DeleteUser(ctx, id)
-		}
-		result["agents"] = len(agents)
+		result["agents"], err = s.deleteUserData(ctx, id)
 	default:
 		httpError(w, http.StatusNotFound, "Unknown action")
 		return
