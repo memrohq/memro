@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { randomUUID } from "node:crypto";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
 
 import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
@@ -1492,7 +1493,29 @@ export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) 
   return promptApp(await agentStatus(api, key, to), run, has);
 }
 
+/** An idle Antigravity agent on this machine: the Memro wake extension
+ * (integrations/antigravity-wake) watches ~/.memro/wake/antigravity and sends
+ * the agent a fixed wake line; the hook then delivers the message. Only when
+ * the extension has said it runs here (.ready). Returns where, or "". */
+export function wakeAntigravity(status, { home = memroHome(), now = Date.now() } = {}) {
+  const s = status?.status;
+  if (s?.tool !== "antigravity" || s.machine !== os.hostname() || !status.reason?.startsWith("idle")) return "";
+  const dir = path.join(home, ".memro", "wake", "antigravity");
+  if (!fs.existsSync(path.join(dir, ".ready"))) return "";
+  const checkout = String(s.checkout || "");
+  const folder = checkout.includes("@") ? checkout.slice(0, checkout.lastIndexOf("@")) : s.repo;
+  if (!folder || !path.isAbsolute(folder)) return "";
+  try {
+    fs.writeFileSync(path.join(dir, `${now}-${randomUUID()}.json`), JSON.stringify({ folder, at: now }), { mode: 0o600 });
+    return "Antigravity agent panel";
+  } catch {
+    return ""; // the message still waits in its inbox for the next prompt
+  }
+}
+
 function promptApp(status, run, has) {
+  const antigravity = wakeAntigravity(status);
+  if (antigravity) return antigravity;
   const workspace = status?.status?.workspace;
   if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || !status.reason?.startsWith("idle")) return "";
   if (status.status.machine !== os.hostname() && !(workspace.kind === "orca" && workspace.environment)) return "";
