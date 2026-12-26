@@ -569,6 +569,17 @@ function writeTask(session, task) {
   } catch { /* the status just won't name the task */ }
 }
 
+export async function reportWorkerQuota(cfg, session, tool, quota, { machine = os.hostname(), call: callAPI = call } = {}) {
+  if (tool !== "codex" || !Number.isFinite(quota?.used_percent)) return null;
+  const { workers = [] } = await callAPI(cfg, "/coordination/workers", undefined, session, INBOX_TIMEOUT_MS);
+  const worker = workers.find((item) => item.machine === machine && item.tools?.some((entry) => entry.kind === "codex"));
+  if (!worker) return null;
+  return callAPI(cfg, "/coordination/workers/budget", {
+    worker_id: worker.worker_id, machine, session, tool: "codex", slots_free: worker.slots_free,
+    remaining_quota_percent: Math.max(0, Math.min(100, 100 - quota.used_percent)),
+  }, session, INBOX_TIMEOUT_MS);
+}
+
 /** Report this window's status as a lease on agents/<session>. */
 async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-code", details = {}) {
   const now = Date.now();
@@ -625,6 +636,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
   const quota = details.quota || previous.quota || null;
+  const quotaReportDue = tool === "codex" && Number.isFinite(quota?.used_percent) &&
+    (quota.used_percent !== previous.quota?.used_percent || now - Number(previous.quota_reported_at || 0) >= 60_000);
   // Old prs caches mixed arbitrary tool output with real mutations.
   const prs = previous.owned_prs || [];
   delete previous.prs;
@@ -700,6 +713,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
   writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+    ...(quotaReportDue ? { quota_reported_at: now } : {}),
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
@@ -712,6 +726,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       ...taskContext(),
     });
     if (result?.granted === false) throw new Error("Status lease refused");
+    if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
     return result;
   } catch (error) {
     // A locally cached card does not prove the coordinator received it.
