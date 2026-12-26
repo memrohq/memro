@@ -20,6 +20,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 delete process.env.MEMRO_API_KEY;
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // refuse at once instead of waiting in line for the holder
 delete process.env.MEMRO_API_URL;
+for (const dir of ["CODEX_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "COPILOT_HOME"]) delete process.env[dir];
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ mode: "local" }));
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true }));
@@ -116,8 +117,21 @@ test("offline: status and rules answer from this machine and contact nobody", as
   fs.writeFileSync(path.join(repo, ".memro", "rules.md"), "- always run the tests\n");
   const settings = path.join(home, ".claude", "settings.json");
   fs.mkdirSync(path.dirname(settings), { recursive: true });
-  fs.writeFileSync(settings, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node memro-hook.mjs" }] }] } }));
   const env = { ...process.env, HOME: home, USERPROFILE: home, MEMRO_TEST_CWD: repo };
+  const { hasHooks, installHooks, removeHooks } = await import("../src/clients.js");
+
+  fs.writeFileSync(settings, JSON.stringify({ permissions: { deny: ["mcp__memro__remember"] } }));
+  const denied = await runRecorded(env, 401, "status");
+  assert.doesNotMatch(denied.stdout, /Claude Code/, "a permission rule that names Memro isn't a hook");
+
+  for (const tool of ["codex", "cursor", "gemini-cli", "antigravity", "opencode"]) {
+    assert.equal(hasHooks({ tool }), false, tool);
+    installHooks({ tool });
+    assert.equal(hasHooks({ tool }), true, tool);
+    removeHooks({ tool });
+    assert.equal(hasHooks({ tool }), false, tool);
+  }
+  installHooks({ tool: "claude-code" });
 
   const status = await runRecorded(env, 401, "status");
   assert.equal(status.status, 0, status.stderr);

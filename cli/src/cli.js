@@ -10,7 +10,7 @@ import { memroHome } from "./home.js";
 import { randomUUID } from "node:crypto";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hookSettingsFile, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -996,7 +996,7 @@ async function status(opts) {
   if (offline(creds) && !opts.key) {
     // Nothing to check with a server, and offline mode promises not to contact one.
     const tools = CLIENTS.filter((c) => HOOK_TARGETS[c.id] && c.supportsScope(scope)).filter((c) => {
-      try { return fs.readFileSync(hookSettingsFile(scope, cwd, c.id), "utf8").includes("memro"); } catch { return false; }
+      try { return hasHooks({ scope, cwd, tool: c.id }); } catch { return false; }
     });
     console.log("Mode:   offline only (no account, nothing leaves this machine)");
     console.log(`Scope:  ${scope}`);
