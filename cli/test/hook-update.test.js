@@ -316,3 +316,17 @@ test("an offline coordinator restarts when the machine connects to an account", 
     await until(() => restarts === 1);
   } finally { s.close(); }
 });
+
+// #457: test runs left coordinators running after their temporary MEMRO_HOME was deleted.
+test("a coordinator stops once its MEMRO_HOME is deleted", async (t) => {
+  const { home } = fixture(t, expectedHookVersion());
+  let gone = 0;
+  const s = await serve({ cloud: null, port: 0, onHomeGone: () => gone++ });
+  try {
+    await sleep(1100);
+    assert.equal(gone, 0, "still running while its home exists");
+    fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true });
+    await until(() => gone === 1);
+    assert.equal(s.server.listening, false);
+  } finally { s.close(); }
+});

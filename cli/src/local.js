@@ -428,7 +428,7 @@ export function restartCoordinator(port) {
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null,
+export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
   onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
@@ -711,6 +711,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     }
   }
   let updateTimer;
+  let homeTimer;
   const timer = setInterval(() => tick(), SYNC_FAST_MS);
   timer.unref?.();
   const wakeTimer = setInterval(wakeAgents, TASK_CHECK_MS);
@@ -723,6 +724,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(timer);
     clearInterval(wakeTimer);
     clearInterval(updateTimer);
+    clearInterval(homeTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
     server.close(after);
@@ -752,6 +754,17 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   if (restart) {
     updateTimer = setInterval(checkForUpdate, 1000);
     updateTimer.unref?.();
+  }
+  // A test's coordinator outlived its temporary MEMRO_HOME and kept running (#457):
+  // with its home gone there is nothing to serve or save, so it exits.
+  if (onHomeGone) {
+    const home = path.join(memroHome(), ".memro");
+    homeTimer = setInterval(() => {
+      if (fs.existsSync(home)) return;
+      close();
+      onHomeGone();
+    }, 1000);
+    homeTimer.unref?.();
   }
   tick();
   return { server, coordinator: c, port: boundPort, token, machine, tick, checkForUpdate, close: () => close() };
@@ -811,7 +824,7 @@ export function cloudConfig(env = process.env) {
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
   serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT,
-    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null }).then((s) => {
+    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
   }, () => process.exit(0));
 }
