@@ -31,12 +31,13 @@ import (
 )
 
 type options struct {
-	usage       extension.UsageMeter
-	quota       extension.QuotaPolicy
-	routes      map[string]http.Handler
-	onStart     []func(context.Context, *pgxpool.Pool) error
-	codes       extension.SignInCodes
-	taskBundles extension.TaskBundles
+	usage        extension.UsageMeter
+	quota        extension.QuotaPolicy
+	routes       map[string]http.Handler
+	onStart      []func(context.Context, *pgxpool.Pool) error
+	codes        extension.SignInCodes
+	taskBundles  extension.TaskBundles
+	accountGuard extension.AccountGuard
 }
 
 // Option customises the server.
@@ -66,6 +67,12 @@ func WithSignInCodes(c extension.SignInCodes) Option { return func(o *options) {
 // WithTaskBundles supplies authenticated hosted-workspace task exports.
 // When absent, bundle export returns 501 not_available.
 func WithTaskBundles(b extension.TaskBundles) Option { return func(o *options) { o.taskBundles = b } }
+
+// WithAccountGuard lets g refuse account deletions (DELETE /account). A
+// distribution with paid plans or its own per-person data needs one.
+func WithAccountGuard(g extension.AccountGuard) Option {
+	return func(o *options) { o.accountGuard = g }
+}
 
 // OnStart runs fn after migrations, before the server accepts requests.
 // Distributions use it for their own migrations or background workers.
@@ -150,7 +157,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		Config: cfg, Store: st, Engine: eng, Embed: provider, Indexer: ix, Files: files,
 		Stuck: api.StuckConfig{Interval: 15 * time.Second},
 		Email: email.New(cfg.EmailHost, cfg.EmailPort, cfg.EmailUser, cfg.EmailPass, cfg.EmailFrom),
-		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes, TaskBundles: o.taskBundles,
+		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes, TaskBundles: o.taskBundles, AccountGuard: o.accountGuard,
 	})
 	srv.ListenForChanges()
 	go srv.RunHourlyJobs(ctx)

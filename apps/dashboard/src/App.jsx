@@ -137,6 +137,11 @@ export default function App() {
     setMemories([]); setStats(null); setUsage(null); setLoaded(false); setView("overview");
   }, [apiBase, sessionToken]);
 
+  const deleteAccount = useCallback(async (confirm) => {
+    await api(apiBase, "/account", { method: "DELETE", auth: { sessionToken }, json: { confirm } });
+    await signOut();
+  }, [apiBase, sessionToken, signOut]);
+
   // Server health, polled.
   useEffect(() => {
     let alive = true;
@@ -509,7 +514,7 @@ export default function App() {
               ) : view === "search" ? (
                 <Search key={searchSeed.n} initialQuery={searchSeed.q} onSearch={search} onDelete={deleteMemory} onCopy={copy} />
               ) : view === "agent" ? (
-                <Agent agentId={agentId} email={email} onCopy={copy} onExport={exportData} onSignOut={signOut} onOpenKeys={() => go("keys")} />
+                <Agent agentId={agentId} email={email} onCopy={copy} onExport={exportData} onSignOut={signOut} onOpenKeys={() => go("keys")} onDeleteAccount={deleteAccount} />
               ) : view === "activity" ? (
                 <Activity events={events} />
               ) : view === "team-metrics" ? (

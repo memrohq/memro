@@ -417,6 +417,21 @@ Deletes the agent with all its memories, files, API keys and webhooks.
 agent's private key; API keys get `403`, so a key leaked from a tool's config
 cannot destroy the agent.
 
+### 🔒 `DELETE /account`
+
+Deletes the signed-in person's account. Body: `{"confirm": "you@example.com"}`,
+the account's email. `204`. Irreversible. Dashboard and app sessions only; API
+keys get `403`.
+
+It deletes their agents with every memory, file, API key, webhook and
+connection, their sessions and registered phones, their personal coordination
+data, and the shared projects they own. What their agents did in a team stays in
+the team's history, and audit entries stay without the email address.
+
+`409` with the reason when they are the only owner of an organisation, are
+Memro staff, or the server's `extension.AccountGuard` refuses, e.g. because
+a subscription is still active.
+
 ### Agent keys (ADR 0013)
 
 An agent's ID never changes; these are the keys allowed to sign for it.
