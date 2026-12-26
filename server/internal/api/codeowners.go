@@ -71,6 +71,9 @@ func codeownersOwnerKey(owner string) (string, bool) {
 	return "email:" + strings.ToLower(owner), true
 }
 
+// maxCodeownersRules bounds one import preview.
+const maxCodeownersRules = 5000
+
 func previewCodeowners(content, source string, project store.CoordinationProject, ownerMap map[string][]uuid.UUID) codeownersImportPreview {
 	preview := codeownersImportPreview{Source: source, Mapped: []codeownersMappedRule{}, Unmapped: []codeownersImportIssue{}, Unsupported: []codeownersImportIssue{}}
 	type parsedRule struct {
@@ -97,6 +100,10 @@ func previewCodeowners(content, source string, project store.CoordinationProject
 		if len(fields) < 2 {
 			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: "rule has no owner"})
 			continue
+		}
+		if len(parsed) == maxCodeownersRules {
+			preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: line, Pattern: pattern, Reason: fmt.Sprintf("more than %d rules; the rest are not imported", maxCodeownersRules)})
+			break
 		}
 		parsed = append(parsed, parsedRule{line: line, pattern: pattern, prefix: prefix, owners: fields[1:]})
 	}
@@ -145,10 +152,17 @@ func previewCodeowners(content, source string, project store.CoordinationProject
 		}
 		byPrefix[rule.prefix] = codeownersMappedRule{Line: rule.line, Pattern: rule.pattern, PathPrefix: rule.prefix, OwnerUserID: ownerID}
 	}
+	// A rule is shadowed by a later rule on one of its parent folders: look each
+	// parent up instead of comparing every pair of rules.
+	lastLine := map[string]int{}
+	for _, rule := range parsed {
+		lastLine[rule.prefix] = max(lastLine[rule.prefix], rule.line)
+	}
 	for prefix, rule := range byPrefix {
-		for _, later := range parsed {
-			if later.line > rule.Line && strings.HasPrefix(prefix, later.prefix+"/") {
-				preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: rule.Line, Pattern: rule.Pattern, Reason: "shadowed by later broader rule on line " + fmt.Sprint(later.line)})
+		for parent := prefix; strings.Contains(parent, "/"); {
+			parent = parent[:strings.LastIndex(parent, "/")]
+			if later := lastLine[parent]; later > rule.Line {
+				preview.Unsupported = append(preview.Unsupported, codeownersImportIssue{Line: rule.Line, Pattern: rule.Pattern, Reason: "shadowed by later broader rule on line " + fmt.Sprint(later)})
 				delete(byPrefix, prefix)
 				break
 			}

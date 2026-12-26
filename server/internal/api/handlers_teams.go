@@ -58,7 +58,7 @@ func (s *Server) setTeamSharing(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
-	s.auth.clear() // keys cache the policy with their owner; apply it now on this instance
+	s.auth.clear() // keys cache the policy with their owner; apply it now, on every instance
 	id := tid.String()
 	s.audit(r, agentFrom(r), "team.sharing", &id)
 	writeJSON(w, http.StatusOK, sharingJSON(scope))

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -635,15 +636,21 @@ type notionWebhookPayload struct {
 // is set to it, that request is logged for the operator and every other
 // request is refused. After that, only signed events are accepted, and only
 // connections to that workspace that chose the page act on them.
+var notionTokenLogged atomic.Bool
+
 func (m *Manager) NotionWebhook(ctx context.Context, hdr http.Header, body []byte) int {
 	var p notionWebhookPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return http.StatusBadRequest
 	}
 	if m.cfg.NotionWebhookSecret == "" {
+		// Anyone can post here before the secret is set: log only the first request, and
+		// only as a token to compare with the one Notion shows, never to adopt blindly.
 		if p.VerificationToken != "" && p.Type == "" {
-			slog.Warn("notion webhook verification request: set NOTION_WEBHOOK_SECRET to this token and redeploy, then verify the subscription in Notion",
-				"verification_token", p.VerificationToken)
+			if notionTokenLogged.CompareAndSwap(false, true) {
+				slog.Warn("notion webhook verification request: check this token matches the one Notion shows for the subscription, then set NOTION_WEBHOOK_SECRET to it and redeploy (later requests aren't logged)",
+					"verification_token", p.VerificationToken)
+			}
 			return http.StatusOK
 		}
 		return http.StatusServiceUnavailable

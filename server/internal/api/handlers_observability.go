@@ -30,7 +30,12 @@ func (s *Server) coordinationTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = min(n, 500)
 	}
-	entries, machines, err := s.store.CoordinationTimeline(r.Context(), coordinationScope(agentFrom(r)), session, limit)
+	// The same rule as the task board: a team role must be allowed to view coordination.
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok || !s.taskReadAllowed(w, a) {
+		return
+	}
+	entries, machines, err := s.store.CoordinationTimeline(r.Context(), coordinationScope(a), session, limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to read coordination timeline")
 		return

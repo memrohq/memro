@@ -7,6 +7,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -114,6 +115,12 @@ func (ix *Indexer) Run(ctx context.Context) {
 
 func (ix *Indexer) process(ctx context.Context, tasks []task) {
 	defer metrics.EmbeddingQueue.Sub(float64(len(tasks)))
+	ix.embed(ctx, tasks)
+}
+
+// embed embeds a batch; if the provider refuses it, each half is tried on its own,
+// so one oversize or rejected memory can't hold back everyone else's.
+func (ix *Indexer) embed(ctx context.Context, tasks []task) {
 	texts := make([]string, len(tasks))
 	for i, t := range tasks {
 		texts[i] = t.content
@@ -121,9 +128,15 @@ func (ix *Indexer) process(ctx context.Context, tasks []task) {
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	vecs, err := ix.provider.EmbedBatch(cctx, texts)
+	if err != nil && len(tasks) > 1 && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+		half := len(tasks) / 2
+		ix.embed(ctx, tasks[:half])
+		ix.embed(ctx, tasks[half:])
+		return
+	}
 	if err != nil {
 		metrics.EmbeddingFailures.Inc()
-		slog.Error("embedding batch failed; will retry on backfill", "size", len(tasks), "err", err)
+		slog.Error("embedding failed; will retry on backfill", "size", len(tasks), "err", err)
 		return
 	}
 	indexed := map[string]bool{}

@@ -370,7 +370,7 @@ func (s *Server) reason(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.Reason(r.Context(), a.ID, a.TenantID, req.Query, project)
 	if err != nil {
 		slog.Error("reason", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	s.recordUsage(r, a, extension.MetricQueries, 1)
@@ -395,7 +395,7 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("resolve", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -407,7 +407,7 @@ func (s *Server) evolve(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.Evolve(r.Context(), a.ID, a.TenantID)
 	if err != nil {
 		slog.Error("evolve", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -427,7 +427,7 @@ func (s *Server) timeline(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("timeline", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, tl)

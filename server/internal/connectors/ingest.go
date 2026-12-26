@@ -149,6 +149,10 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 	}
 
 	if net := len(insert) - len(remove); net > 0 {
+		// One agent's connectors sync in parallel: hold the agent's lock across count and insert.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('memory-quota:' || $1::text, 0))`, c.AgentID); err != nil {
+			return err
+		}
 		var current int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM memories WHERE agent_id = $1`, c.AgentID).Scan(&current); err != nil {
 			return err
