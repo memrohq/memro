@@ -27,7 +27,7 @@
   <path d="M260 246 L420 246" fill="none" stroke="#FFC56B" stroke-width="2" marker-end="url(#a)"/>
   <path d="M420 258 L262 258" fill="none" stroke="#FFC56B" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#a)"/>
   <text x="276" y="237" font-size="12.5" fill="#FFC56B" text-anchor="start" font-weight="650">claim app.ts</text>
-  <text x="276" y="280" font-size="12.5" fill="#FFC56B" text-anchor="start">held by Claude Code: wait</text>
+  <text x="276" y="280" font-size="12.5" fill="#FFC56B" text-anchor="start">wait: Claude has it</text>
   <path d="M260 398 C340 398 340 270 420 270" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.75" marker-end="url(#w)"/>
   <text x="276" y="424" font-size="12.5" fill="#FFFFFF" text-anchor="start">edits, status, messages</text>
   <rect x="422" y="200" width="206" height="100" rx="12" fill="#FFFFFF"/>
