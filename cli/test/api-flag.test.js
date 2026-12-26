@@ -142,3 +142,23 @@ test("the Claude Code plugin's session hook sends a saved key only to its own se
   assert.ok(seen.length > 0, "a saved self-hosted server is used without the variable");
   assert.deepEqual([...new Set(seen)], ["Bearer memro_sk_saved"]);
 });
+
+test("connect again moves offline memories that an earlier upload left behind", async (t) => {
+  const file = path.join(home, ".memro", "local-memory.json");
+  fs.writeFileSync(file, JSON.stringify([{ id: "a", content: "deploys go out on Tuesdays" }]));
+  t.after(() => fs.rmSync(file, { force: true }));
+  const { fetch } = globalThis;
+  const routes = [];
+  globalThis.fetch = async (url) => { routes.push(new URL(String(url)).pathname); return new Response("{}", { status: 200 }); };
+  const { log } = console;
+  const write = process.stdout.write;
+  console.log = () => {};
+  process.stdout.write = () => true;
+  try { await main(["connect", "--yes", "--client", "cursor", "--no-hooks", "--no-instructions"]); } finally {
+    globalThis.fetch = fetch;
+    console.log = log;
+    process.stdout.write = write;
+  }
+  assert.ok(routes.includes("/memories/batch"), routes.join(" "));
+  assert.equal(fs.existsSync(file), false);
+});

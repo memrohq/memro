@@ -898,7 +898,8 @@ async function connect(opts) {
     }
   }
   enableLocalCoordination();
-  if (wasOffline && creds?.api_key) await importOffline(creds);
+  // Also what an earlier upload left behind: by then this machine already counted as connected.
+  if (creds?.api_key && (wasOffline || fs.existsSync(memoryFile()))) await importOffline(creds);
   ui.gap();
   ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
