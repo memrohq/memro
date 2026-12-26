@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 420 766" width="420" height="766" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>Every machine, every teammate</title>
-  <desc>Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and before a teammate's agent edits a file one of your agents holds, it is told who has it.</desc>
+  <desc>Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and when agents on different machines change the same lines, both are told at their next prompt.</desc>
   <defs>
     <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
     <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
@@ -34,7 +34,7 @@
   <rect x="24" y="584" width="372" height="83" rx="12" fill="#FFFFFF"/>
   <text x="44" y="618" font-size="16" font-weight="650" fill="#11121A">Phone</text>
   <text x="44" y="643" font-size="12.5" fill="#585968">The board and messages</text>
-  <text x="210" y="688" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">One board and one memory wherever each of you is.</text>
-  <text x="210" y="709" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">Before your teammate's agent edits a file one of</text>
-  <text x="210" y="730" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">yours holds, it is told who has it.</text>
+  <text x="210" y="688" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">One board and one memory wherever each of you is. If</text>
+  <text x="210" y="709" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">your agents and your teammate's change the same</text>
+  <text x="210" y="730" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">lines, both are told at their next prompt.</text>
 </svg>

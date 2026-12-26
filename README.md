@@ -25,7 +25,7 @@ Run more than one coding agent and they work blind. They edit the same file, red
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/memro-numbers-mobile.svg">
-  <img src="docs/assets/memro-numbers.svg" width="100%" alt="150 of 150: agents followed a rule shown at every prompt, against 58 of 150 with search alone. 90%: LongMemEval answers found in Memro's top 10 results. 9 tools supported.">
+  <img src="docs/assets/memro-numbers.svg" width="100%" alt="150 of 150: agents followed a rule shown at every prompt, against 58 of 150 with search alone. 91%: on LongMemEval, every conversation a question needs was in Memro's top 10 for 86 of 94 questions. 9 tools supported.">
 </picture>
 
 <sub>Rule benchmark: [method](docs/benchmarks/journal/2026-11-19-relay-rule-depth.md). LongMemEval: [method and caveats](https://github.com/memrohq/memro/pull/131#issuecomment-7363305992). [All benchmarks](docs/benchmarks/README.md), including the cases where Memro is slower.</sub>
@@ -54,7 +54,7 @@ Run more than one coding agent and they work blind. They edit the same file, red
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/memro-team-mobile.svg">
-  <img src="docs/assets/memro-team.svg" width="100%" alt="Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and before a teammate's agent edits a file one of your agents holds, it is told who has it.">
+  <img src="docs/assets/memro-team.svg" width="100%" alt="Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and when agents on different machines change the same lines, both are told at their next prompt.">
 </picture>
 
 Run `npx memro-cli connect` on each machine: Mac, Windows or Linux. Each one connects out over HTTPS, so there are no ports to open and it works on any network, a phone hotspot included. Teammates connect their own machines with their own accounts and join your organisation; team settings decide which memory is shared, and personal memory stays private. Guide: [connect several machines](docs/connect-machines.md).
@@ -63,10 +63,10 @@ Run `npx memro-cli connect` on each machine: Mac, Windows or Linux. Each one con
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/assets/memro-safety-mobile.svg">
-  <img src="docs/assets/memro-safety.svg" width="100%" alt="Four checks: in the same folder an edit waits while another agent holds the file; in another worktree, machine or teammate's clone the agent is warned first; risky git commands are flagged before they run; and memro land merges branches one at a time and never moves main to untested code.">
+  <img src="docs/assets/memro-safety.svg" width="100%" alt="Four checks: in the same folder an edit waits while another agent holds the file; in another worktree, machine or teammate's clone the agent is told about overlapping lines at its next prompt; risky git commands are flagged before they run; and memro land merges branches one at a time and, with a test command set, never moves main to untested code.">
 </picture>
 
-In one folder Memro stops the second edit. Across worktrees, machines and teammates, where each agent has its own copy, it warns before the clash instead, and `memro land` keeps `main` safe when the branches come together (once you set a test command). What each check covers, and how it's tested: [coordination guarantees](docs/coordination-guarantees.md).
+In one folder Memro stops the second edit. Across worktrees, machines and teammates, where each agent has its own copy, the edit goes ahead and the overlap is reported at the agent's next prompt, and `memro land` keeps `main` safe when the branches come together (once you set a test command). What each check covers, and how it's tested: [coordination guarantees](docs/coordination-guarantees.md).
 
 <p align="center">
   <img src="docs/assets/memro-coordination.gif" width="760" alt="Two agents reach for the same file. Memro lets one edit it and tells the other who holds it, so it waits instead of overwriting.">
@@ -133,7 +133,7 @@ They work in a plain terminal, herdr, T3 Code or Orca. Claude Code also has a pl
 | `npx memro-cli board` | Live view in the terminal: agents, files, conflicts, inbox |
 | `npx memro-cli send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
 | `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
-| `npx memro-cli land` | Merge your branches one at a time, tested |
+| `npx memro-cli land` | Merge your branches one at a time, running your tests if a test command is set |
 | `npx memro-cli doctor` | Check that every tool is set up and reporting |
 
 All commands: [cli/README.md](cli/README.md).

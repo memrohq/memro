@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 420 438" width="420" height="438" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>Memro in numbers</title>
-  <desc>150 of 150: agents followed a rule shown at every prompt, against 58 of 150 with search alone. 90%: on LongMemEval, the conversation an answer needs is in Memro's top 10 results. 9 tools: Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, VS Code, Windsurf and Claude Desktop.</desc>
+  <desc>150 of 150: agents followed a rule shown at every prompt, against 58 of 150 with search alone. 91%: on LongMemEval, every conversation a question needs was in Memro's top 10 for 86 of 94 questions. 9 tools: Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, VS Code, Windsurf and Claude Desktop.</desc>
   <defs>
     <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
     <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
@@ -15,9 +15,9 @@
   <text x="44" y="100" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">rules followed when shown at every prompt</text>
   <text x="44" y="121" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">(58/150 with search alone)</text>
   <rect x="24" y="158" width="372" height="122" rx="12" fill="#FFFFFF" fill-opacity="0.1" stroke="#FFFFFF" stroke-opacity="0.3"/>
-  <text x="44" y="208" font-family="Newsreader, Georgia, 'Times New Roman', serif" font-size="40" fill="#FFFFFF">90%</text>
-  <text x="44" y="234" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">of LongMemEval answers found in Memro's top 10</text>
-  <text x="44" y="255" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">results</text>
+  <text x="44" y="208" font-family="Newsreader, Georgia, 'Times New Roman', serif" font-size="40" fill="#FFFFFF">91%</text>
+  <text x="44" y="234" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">of LongMemEval questions had every conversation</text>
+  <text x="44" y="255" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">they need in Memro's top 10 (86/94)</text>
   <rect x="24" y="292" width="372" height="122" rx="12" fill="#FFFFFF" fill-opacity="0.1" stroke="#FFFFFF" stroke-opacity="0.3"/>
   <text x="44" y="342" font-family="Newsreader, Georgia, 'Times New Roman', serif" font-size="40" fill="#FFFFFF">9 tools</text>
   <text x="44" y="368" font-size="13" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start">Claude Code, Codex, Cursor, Gemini CLI,</text>

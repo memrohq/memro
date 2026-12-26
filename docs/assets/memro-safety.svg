@@ -1,14 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 520" width="960" height="520" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 541" width="960" height="541" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title>How Memro keeps one agent from undoing another's work</title>
-  <desc>Four checks: in the same folder an edit waits while another agent holds the file; in another worktree, machine or teammate's clone the agent is warned first; risky git commands are flagged before they run; and memro land merges branches one at a time and never moves main to untested code.</desc>
+  <desc>Four checks: in the same folder an edit waits while another agent holds the file; in another worktree, machine or teammate's clone the agent is told about overlapping lines at its next prompt; risky git commands are flagged before they run; and memro land merges branches one at a time and, with a test command set, never moves main to untested code.</desc>
   <defs>
     <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
     <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
     <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
   </defs>
-  <rect width="960" height="520" rx="18" fill="#5746D5"/>
-  <rect width="960" height="520" rx="18" fill="url(#grid)"/>
+  <rect width="960" height="541" rx="18" fill="#5746D5"/>
+  <rect width="960" height="541" rx="18" fill="url(#grid)"/>
   <text x="40" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">ONE AGENT NEVER UNDOES ANOTHER'S WORK</text>
   <circle cx="58" cy="100" r="18" fill="#FFFFFF" fill-opacity="0.16"/>
   <text x="58" y="105" font-size="15" fill="#FFFFFF" fill-opacity="1" text-anchor="middle" font-weight="650">1</text>
@@ -20,11 +20,11 @@
   <circle cx="58" cy="197" r="18" fill="#FFFFFF" fill-opacity="0.16"/>
   <text x="58" y="202" font-size="15" fill="#FFFFFF" fill-opacity="1" text-anchor="middle" font-weight="650">2</text>
   <rect x="92" y="169" width="828" height="104" rx="12" fill="#FFFFFF"/>
-  <text x="112" y="203" font-size="16" font-weight="650" fill="#11121A">Another worktree, machine or teammate: warned first</text>
+  <text x="112" y="203" font-size="16" font-weight="650" fill="#11121A">Another worktree, machine or teammate: told at the next prompt</text>
   <rect x="842" y="183" width="62" height="24" rx="12" fill="#EFA943" fill-opacity="0.16"/>
   <text x="873" y="199" font-size="11.5" font-weight="650" fill="#11121A" text-anchor="middle">warned</text>
-  <text x="112" y="228" font-size="12.5" fill="#585968">The edit can go ahead, but only after the agent is told who holds the file, which lines overlap and which changed</text>
-  <text x="112" y="249" font-size="12.5" fill="#585968">functions other branches call.</text>
+  <text x="112" y="228" font-size="12.5" fill="#585968">Each agent has its own copy, so the edit goes ahead. At its next prompt the agent is told which lines overlap with</text>
+  <text x="112" y="249" font-size="12.5" fill="#585968">another branch, and which changed functions other branches call.</text>
   <circle cx="58" cy="315" r="18" fill="#FFFFFF" fill-opacity="0.16"/>
   <text x="58" y="320" font-size="15" fill="#FFFFFF" fill-opacity="1" text-anchor="middle" font-weight="650">3</text>
   <rect x="92" y="287" width="828" height="104" rx="12" fill="#FFFFFF"/>
@@ -35,9 +35,10 @@
   <text x="112" y="367" font-size="12.5" fill="#585968">whose work it would lose.</text>
   <circle cx="58" cy="433" r="18" fill="#FFFFFF" fill-opacity="0.16"/>
   <text x="58" y="438" font-size="15" fill="#FFFFFF" fill-opacity="1" text-anchor="middle" font-weight="650">4</text>
-  <rect x="92" y="405" width="828" height="83" rx="12" fill="#FFFFFF"/>
+  <rect x="92" y="405" width="828" height="104" rx="12" fill="#FFFFFF"/>
   <text x="112" y="439" font-size="16" font-weight="650" fill="#11121A">Merging: one branch at a time</text>
   <rect x="842" y="419" width="62" height="24" rx="12" fill="#42C99A" fill-opacity="0.16"/>
   <text x="873" y="435" font-size="11.5" font-weight="650" fill="#11121A" text-anchor="middle">tested</text>
-  <text x="112" y="464" font-size="12.5" fill="#585968">memro land merges branches in turn and never moves main to code that hasn't passed your tests.</text>
+  <text x="112" y="464" font-size="12.5" fill="#585968">memro land merges branches in turn. With a test command set, it never moves main to code that hasn't passed your</text>
+  <text x="112" y="485" font-size="12.5" fill="#585968">tests.</text>
 </svg>
