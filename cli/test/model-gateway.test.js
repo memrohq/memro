@@ -160,3 +160,10 @@ test("local gateway CLI reads Memro credentials and passes only the provider key
   assert.match(output, /exact spend \$0\.001250/);
   assert.doesNotMatch(output, /provider-secret-key|memro-key/);
 });
+
+test("local gateway CLI explains its supported command and refuses other providers", async () => {
+  let help = "";
+  assert.equal(await runModelGatewayCLI(["--help"], { out: (text) => { help = text; } }), 0);
+  assert.match(help, /claude \[arguments\.\.\.\]/);
+  await assert.rejects(() => runModelGatewayCLI(["codex"], { env: {} }), /Claude Code.*only/);
+});

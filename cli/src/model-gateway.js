@@ -279,8 +279,13 @@ export async function runWithModelGateway({ command, args = [], providerKey = pr
 export async function runModelGatewayCLI(argv, { env = process.env, home = env.MEMRO_HOME || os.homedir(),
   run = runWithModelGateway, out = console.log } = {}) {
   const args = argv[0] === "--" ? argv.slice(1) : argv;
+  if (args[0] === "--help" || args[0] === "-h") {
+    out("Usage: memro local gateway -- claude [arguments...]\n\nRuns Claude Code through a local API-key gateway. Set ANTHROPIC_API_KEY in this process.");
+    return 0;
+  }
   const [command, ...commandArgs] = args;
   if (!command) throw new Error("Usage: npx memro-cli local gateway -- claude [arguments...]");
+  if (path.basename(command) !== "claude") throw new Error("The local spend gateway currently supports Claude Code (`claude`) only.");
   const providerKey = env.ANTHROPIC_API_KEY;
   if (!providerKey) throw new Error("Set ANTHROPIC_API_KEY for the gateway process; it is replaced with a local token in Claude Code.");
   const credentials = readCredentials(path.join(home, ".memro", "credentials.json"));
