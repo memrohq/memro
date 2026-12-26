@@ -44,7 +44,7 @@ import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
-import { readCredentials } from "./keychain.js";
+import { accountConfig, readCredentials } from "./keychain.js";
 import { observePR, ownedPRs, prIntent, prNotices, usesPRSnapshots } from "./pr-events.js";
 import { installingHooks, readHookVersion } from "./hook-version.js";
 
@@ -421,9 +421,7 @@ export function loadConfig(env = process.env) {
   const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), env.MEMRO_API_KEY ? false : undefined) || {};
   // `memro connect --offline` (#364): no account, everything stays on this machine.
   if (!env.MEMRO_API_KEY && creds.mode === "local") return { api: "", apiKey: "", localOnly: true };
-  const apiKey = env.MEMRO_API_KEY || creds.api_key;
-  const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
-  return apiKey ? { api, apiKey } : null;
+  return accountConfig(creds, env);
 }
 
 // The session also goes in X-Session-Id, so each window has its own rate limit.
@@ -830,8 +828,34 @@ function commandOf(input) {
 
 const isTestCommand = (command = "") => /\bnode(?:\.exe)?["']?\s+--test\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:go test|pytest|python(?:3)?\s+-m\s+pytest|cargo test|dart test|flutter test|jest|vitest|playwright test|mvn test|gradle test)\b/i.test(command);
 
+/** Whether the exit code of a shell command is that of its tests. In `npm test | tail`,
+ * `npm test; git status` or `npm test || true` it is another command's. */
+export function testsDecideExit(command = "") {
+  // Separators inside quotes are text; a line ending in \ continues; 2>&1 and &> aren't separators.
+  const plain = String(command).replace(/\\\r?\n/g, "  ")
+    .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
+    .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
+  const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
+  const setOption = (option) => parts.some((part, i) => i % 2 === 0 && new RegExp(`^\\s*set\\s+(?:.*\\s)?${option}`).test(part));
+  const pipefail = setOption("-\\w*o\\s+pipefail\\b");
+  const stopsOnError = setOption("-\\w*e");
+  const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
+  for (let i = 0; i < parts.length; i += 2) {
+    if (!isTestCommand(parts[i])) continue;
+    for (let op = i + 1; op < parts.length; op += 2) {
+      const by = parts[op].trim();
+      if (by === "&&" || (by.startsWith("|") && by !== "||" && pipefail)) continue;
+      if (by === "||" && /^\s*exit\s+[1-9]/.test(parts[op + 1])) continue;
+      if (by !== "&" && by !== "||" && !by.startsWith("|") && (nothingAfter(op + 1) || stopsOnError)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 function testStatus(input, previous) {
-  const command = commandOf(input).replace(/\s+/g, " ").trim();
+  const raw = commandOf(input);
+  const command = raw.replace(/\s+/g, " ").trim();
   const isTest = isTestCommand(command);
   const old = previous.test || { command: "", ok: null, at: "" };
   if (!isTest) return old;
@@ -842,7 +866,7 @@ function testStatus(input, previous) {
   const failed = input.is_error === true || input.error != null || result.is_error === true
     || result.success === false || (code != null && Number(code) !== 0);
   const pending = result.session_id != null && code == null;
-  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown ? !failed : null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown && testsDecideExit(raw) ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 

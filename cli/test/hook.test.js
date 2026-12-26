@@ -22,7 +22,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, testsDecideExit, whereOf } = await import("../src/hook.js");
 const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
@@ -2267,6 +2267,18 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
   calls.length = 0;
   await handle({ hook_event_name: "SessionEnd", session_id: "plan0000", cwd: "/w", reason: "exit" }, cfg);
   assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
+});
+
+test("a test result counts only when the tests decide the command's exit code", () => {
+  for (const command of ["npm test", "cd app && npm test", "npm test && git status", "npm test 2>&1", "npm test &> out.log", "npm test;", "npm test\n",
+    "git status; npm test", "set -o pipefail; npm test | tail -5", "set -euo pipefail\nnpm test | tee log\necho done", "set -e; npm test; echo ok",
+    'npm test -- --grep "a; b | c"', "npm test \\\n  -- --watch=false", "npm test || exit 1", "(cd app && npm test)", "npm test # quick; run"]) {
+    assert.equal(testsDecideExit(command), true, command);
+  }
+  for (const command of ["npm test | tail -20", "npm test 2>&1 | grep fail", "npm test; git status", "npm test\ngit status", "npm test || true",
+    "npm test & sleep 1", "npm test; pytest", "npm test > log; tail log", "npm test && a; b", "npm test |& tail"]) {
+    assert.equal(testsDecideExit(command), false, command);
+  }
 });
 
 test("shellFiles never claims files from message text or task commands (#271)", () => {

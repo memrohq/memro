@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- **`MEMRO_API_URL` works the same everywhere** (`memro-cli`, `memrod`, the Claude Code plugin): most commands ignored it once an account was saved, while the hooks followed it and sent the saved key along. All follow it now, and a saved key only goes to the server it was made for: set `MEMRO_API_KEY` or connect to use another ([#454](https://github.com/memrohq/memro/issues/454)).
+- **Retrying an interrupted move from offline to an account no longer duplicates memories** (`memro-cli`): each uploaded batch is set aside at once ([#454](https://github.com/memrohq/memro/issues/454)).
+- **The board no longer shows "Tests passed" when it can't tell** (`memro-cli`): in `npm test | tail` or `npm test; git status` the exit code isn't the tests', so the result is now "unknown" ([#454](https://github.com/memrohq/memro/issues/454)).
+- **`--api`, `--local` and `--staging` are no longer ignored once an account is saved** (`memro-cli`): commands used the saved account's server, so a `--key` for a self-hosted server was sent to Memro Cloud. They now use the server you name. A saved key is never sent to a different server: pass `--key` or connect to it first. `board` and `run` say they can't switch servers.
 - **`memro` says when an update is out** (`memro-cli`): once a day, quick commands such as `status`, `doctor` and `agents` check npm and end with "Memro x.y.z is available … Update: npx memro-cli@latest doctor". Never offline, in CI or in scripts; `MEMRO_NO_UPDATE_CHECK=1` turns it off.
 - **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
 - **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.

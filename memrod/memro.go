@@ -75,11 +75,17 @@ func loadConfig() (*memro, error) {
 	if creds.APIKey == "" && creds.KeyStore == "keychain" && os.Getenv("MEMRO_API_KEY") == "" {
 		creds.APIKey = keychainKey(strings.TrimRight(cmp(creds.APIURL, "https://api.memro.co"), "/"))
 	}
-	key := cmp(os.Getenv("MEMRO_API_KEY"), creds.APIKey)
+	saved := strings.TrimRight(cmp(creds.APIURL, "https://api.memro.co"), "/")
+	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), saved), "/")
+	key := os.Getenv("MEMRO_API_KEY")
+	if key == "" && creds.APIKey != "" && api != saved {
+		// A saved key only goes to the server it was made for.
+		return nil, fmt.Errorf("no saved key for %s: set MEMRO_API_KEY, or run `npx memro-cli connect --api %s`", api, api)
+	}
+	key = cmp(key, creds.APIKey)
 	if key == "" {
 		return nil, errors.New("not connected: run `npx memro-cli connect` first, so approvals can reach your phone")
 	}
-	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), creds.APIURL, "https://api.memro.co"), "/")
 	return &memro{api: api, key: key, client: &http.Client{Timeout: 10 * time.Second}}, nil
 }
 
