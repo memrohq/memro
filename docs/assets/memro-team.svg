@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 500" width="960" height="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Every machine, every teammate</title>
+  <desc>Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and when agents on different machines change the same lines, both are told at their next prompt.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
+    <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
+  </defs>
+  <rect width="960" height="500" rx="18" fill="#5746D5"/>
+  <rect width="960" height="500" rx="18" fill="url(#grid)"/>
+  <text x="40" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">EVERY MACHINE, EVERY TEAMMATE</text>
+  <rect x="40" y="70" width="290" height="300" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.45" stroke-dasharray="6 5"/>
+  <text x="58" y="96" font-size="11.5" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start" font-weight="650">YOU · AT HOME</text>
+  <rect x="58" y="110" width="254" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="80" cy="138" r="5" fill="#42C99A"/>
+  <text x="94" y="144" font-size="16" font-weight="650" fill="#11121A">MacBook</text>
+  <text x="78" y="169" font-size="12.5" fill="#585968">Claude Code · Codex</text>
+  <rect x="58" y="236" width="254" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="80" cy="264" r="5" fill="#9AA4FF"/>
+  <text x="94" y="270" font-size="16" font-weight="650" fill="#11121A">Windows PC</text>
+  <text x="78" y="295" font-size="12.5" fill="#585968">Cursor</text>
+  <rect x="630" y="70" width="290" height="300" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.45" stroke-dasharray="6 5"/>
+  <text x="648" y="96" font-size="11.5" fill="#FFFFFF" fill-opacity="0.9" text-anchor="start" font-weight="650">TEAMMATE · ANOTHER CITY</text>
+  <rect x="648" y="110" width="254" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="670" cy="138" r="5" fill="#EFA943"/>
+  <text x="684" y="144" font-size="16" font-weight="650" fill="#11121A">Laptop</text>
+  <text x="668" y="169" font-size="12.5" fill="#585968">Claude Code · Gemini CLI</text>
+  <rect x="648" y="236" width="254" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="670" cy="264" r="5" fill="#FFFFFF"/>
+  <text x="684" y="270" font-size="16" font-weight="650" fill="#11121A">Phone</text>
+  <text x="668" y="295" font-size="12.5" fill="#585968">The board and messages</text>
+  <rect x="380" y="168" width="200" height="104" rx="12" fill="#FFFFFF"/>
+  <text x="400" y="202" font-size="16" font-weight="650" fill="#11121A">Memro Cloud</text>
+  <text x="400" y="227" font-size="12.5" fill="#585968">or your own server</text>
+  <text x="400" y="248" font-size="12.5" fill="#585968">claims · memory · board</text>
+  <path d="M312 150 C350 150 350 205 378 205" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-start="url(#w)" marker-end="url(#w)"/>
+  <path d="M312 280 C350 280 350 245 378 245" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-start="url(#w)" marker-end="url(#w)"/>
+  <path d="M648 150 C610 150 610 205 582 205" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-start="url(#w)" marker-end="url(#w)"/>
+  <path d="M648 280 C610 280 610 245 582 245" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-start="url(#w)" marker-end="url(#w)"/>
+  <text x="480" y="316" font-size="12" fill="#FFFFFF" fill-opacity="0.85" text-anchor="middle">outgoing HTTPS</text>
+  <text x="480" y="334" font-size="12" fill="#FFFFFF" fill-opacity="0.85" text-anchor="middle">no ports to open</text>
+  <text x="480" y="414" font-size="13.5" fill="#FFFFFF" fill-opacity="1" text-anchor="middle" font-weight="650">One board and one memory, wherever each of you is.</text>
+  <text x="480" y="438" font-size="13.5" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">If your agents and your teammate's change the same lines, both are told at their next prompt.</text>
+  <text x="480" y="462" font-size="13.5" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">Each machine connects out over HTTPS: Mac, Windows or Linux, on any network.</text>
+</svg>

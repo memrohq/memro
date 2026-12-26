@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 420 766" width="420" height="766" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Every machine, every teammate</title>
+  <desc>Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and when agents on different machines change the same lines, both are told at their next prompt.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
+    <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
+  </defs>
+  <rect width="420" height="766" rx="18" fill="#5746D5"/>
+  <rect width="420" height="766" rx="18" fill="url(#grid)"/>
+  <text x="32" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">EVERY MACHINE, EVERY TEAMMATE</text>
+  <text x="24" y="90" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85" text-anchor="start" font-weight="650">YOU · AT HOME</text>
+  <rect x="24" y="100" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="128" r="5" fill="#42C99A"/>
+  <text x="60" y="134" font-size="16" font-weight="650" fill="#11121A">MacBook</text>
+  <text x="44" y="159" font-size="12.5" fill="#585968">Claude Code · Codex</text>
+  <rect x="24" y="195" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="223" r="5" fill="#9AA4FF"/>
+  <text x="60" y="229" font-size="16" font-weight="650" fill="#11121A">Windows PC</text>
+  <text x="44" y="254" font-size="12.5" fill="#585968">Cursor</text>
+  <path d="M210 282 L210 322" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="224" y="307" font-size="12" fill="#FFFFFF" fill-opacity="1" text-anchor="start" font-weight="650">outgoing HTTPS</text>
+  <rect x="24" y="328" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="362" font-size="16" font-weight="650" fill="#11121A">Memro Cloud</text>
+  <text x="44" y="387" font-size="12.5" fill="#585968">or your own server · claims, memory, board</text>
+  <path d="M210 415 L210 455" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="224" y="440" font-size="12" fill="#FFFFFF" fill-opacity="1" text-anchor="start" font-weight="650">outgoing HTTPS</text>
+  <text x="24" y="479" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85" text-anchor="start" font-weight="650">TEAMMATE · ANOTHER CITY</text>
+  <rect x="24" y="489" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <circle cx="46" cy="517" r="5" fill="#EFA943"/>
+  <text x="60" y="523" font-size="16" font-weight="650" fill="#11121A">Laptop</text>
+  <text x="44" y="548" font-size="12.5" fill="#585968">Claude Code · Gemini CLI</text>
+  <rect x="24" y="584" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="618" font-size="16" font-weight="650" fill="#11121A">Phone</text>
+  <text x="44" y="643" font-size="12.5" fill="#585968">The board and messages</text>
+  <text x="210" y="688" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">One board and one memory wherever each of you is. If</text>
+  <text x="210" y="709" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">your agents and your teammate's change the same</text>
+  <text x="210" y="730" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">lines, both are told at their next prompt.</text>
+</svg>

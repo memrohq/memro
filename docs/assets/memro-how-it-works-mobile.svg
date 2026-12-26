@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 420 695" width="420" height="695" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>How Memro coordinates agents</title>
+  <desc>Each agent's hook claims a file from the local coordinator before editing: Claude Code gets app.ts; Codex is told it is held by Claude Code and waits. The coordinator syncs with the Memro server, which feeds the live board and tells every agent on each prompt who else is working, its rules and its messages.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
+    <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
+  </defs>
+  <rect width="420" height="695" rx="18" fill="#5746D5"/>
+  <rect width="420" height="695" rx="18" fill="url(#grid)"/>
+  <text x="32" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">HOW COORDINATION WORKS</text>
+  <rect x="24" y="72" width="372" height="104" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="106" font-size="16" font-weight="650" fill="#11121A">Your agents</text>
+  <text x="44" y="131" font-size="12.5" fill="#585968">Claude Code, Codex, Cursor, Gemini, … each with</text>
+  <text x="44" y="152" font-size="12.5" fill="#585968">Memro's hooks and MCP</text>
+  <path d="M210 180 L210 220" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="224" y="205" font-size="12" fill="#FFFFFF" fill-opacity="1" text-anchor="start" font-weight="650">claim app.ts</text>
+  <rect x="24" y="226" width="372" height="125" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="260" font-size="16" font-weight="650" fill="#11121A">Local coordinator</text>
+  <text x="44" y="285" font-size="12.5" fill="#585968">One per machine, answers in milliseconds</text>
+  <text x="44" y="306" font-size="12.5" fill="#585968">Claude Code: ✓ yours</text>
+  <text x="44" y="327" font-size="12.5" fill="#585968">Codex: wait, Claude has it</text>
+  <path d="M210 355 L210 395" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="224" y="380" font-size="12" fill="#FFFFFF" fill-opacity="1" text-anchor="start" font-weight="650">sync</text>
+  <rect x="24" y="401" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="435" font-size="16" font-weight="650" fill="#11121A">Memro server</text>
+  <text x="44" y="460" font-size="12.5" fill="#585968">Cloud, self-hosted, or none with --offline</text>
+  <path d="M210 488 L210 528" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="224" y="513" font-size="12" fill="#FFFFFF" fill-opacity="1" text-anchor="start" font-weight="650">live</text>
+  <rect x="24" y="534" width="372" height="83" rx="12" fill="#FFFFFF"/>
+  <text x="44" y="568" font-size="16" font-weight="650" fill="#11121A">Board</text>
+  <text x="44" y="593" font-size="12.5" fill="#585968">terminal · desktop · phone</text>
+  <text x="210" y="638" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">On every prompt, each agent is told who else is</text>
+  <text x="210" y="659" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">working, its rules and its messages</text>
+</svg>
