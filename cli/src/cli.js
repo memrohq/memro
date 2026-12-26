@@ -19,7 +19,7 @@ import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRe
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, hookHealth, probeBoard } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, probeBoard, readServer } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -809,12 +809,14 @@ async function connect(opts) {
   // Ask where to set up unless a flag already said so.
   if (!opts.scopeExplicit && interactive() && !opts.yes && !opts.clients) {
     const here = resolveProjectRoot(process.cwd());
+    const everywhere = machineWideTools(process.cwd()).length > 0;
     const scopeChoice = await pickOne(
       [
         { label: "All my projects", hint: "Adds Memro to your tools globally", summary: "All projects (global)", value: "user" },
         {
           label: "Only this project",
-          hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it" : tilde(here),
+          hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it"
+            : everywhere ? `Adds a separate setup for ${tilde(here)}; Memro stays on for all projects` : tilde(here),
           summary: `This project · ${tilde(here)}`,
           value: "project",
         },
@@ -1691,9 +1693,26 @@ async function summary(opts) {
   for (const line of summaryLines(data, since)) console.log(/^\S/.test(line) ? ui.c.bold(line) : line);
 }
 
+/** The tools Memro is set up in for this whole machine, not one project. */
+export function machineWideTools(cwd = process.cwd(), clients = CLIENTS) {
+  return clients.filter((c) => c.supportsScope("user") && readServer(c.file("user", cwd)));
+}
+
 async function disconnect(opts) {
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
+  // One command removed Memro from every tool on the machine, and the running
+  // agents went dark without a word (#455): say what goes and ask first.
+  if (scope === "user" && !opts.clients && !opts.yes && interactive()) {
+    const tools = machineWideTools(cwd);
+    if (tools.length) {
+      ui.warn(`This removes Memro from ${tools.map((c) => c.name).join(", ")} on this whole machine, and forgets its key.`);
+      ui.line("Agents running now stop reporting and lose Memro's memory tools. To set up only one project, use connect --project.");
+      const choice = await pickOne([{ label: "Remove Memro from this machine", value: true }, { label: "Cancel", value: false }],
+        { title: "Disconnect this machine?", defaultIndex: 1 });
+      if (!choice?.value) return ui.cancelled("Nothing changed.");
+    }
+  }
   const targets = opts.clients ? selectClients(opts.clients, scope, cwd) : CLIENTS.filter((c) => c.supportsScope(scope));
   for (const c of targets) {
     try {
