@@ -66,6 +66,8 @@ type Server struct {
 	verifyLimiter       *RateLimiter // code guesses per requester IP
 	identityLimiter     *RateLimiter // agents registered per client address
 	pairLimiter         *RateLimiter // QR pairing codes per person and redeems per address (#352)
+	inviteLimiter       *RateLimiter // invitation emails per organisation per day
+	inviteToLimiter     *RateLimiter // invitation emails per address per day
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
 
@@ -159,6 +161,8 @@ func NewServer(d Deps) *Server {
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
 		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),
 		pairLimiter:         NewRateLimiter(pairsPerHour, time.Hour),
+		inviteLimiter:       NewRateLimiter(invitesPerDay, 24*time.Hour),
+		inviteToLimiter:     NewRateLimiter(invitesPerAddressPerDay, 24*time.Hour),
 		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
@@ -172,9 +176,16 @@ func NewServer(d Deps) *Server {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
 	}
 	if d.Config.MetricsToken == "" {
-		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
+		slog.Warn("METRICS_TOKEN is not set; /metrics and /stats/cache answer only this machine")
 	}
-	s.stream = &broker{pool: d.Store.Pool}
+	s.stream = &broker{pool: d.Store.Pool, onAuth: s.auth.clearLocal}
+	s.auth.notify = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := d.Store.Pool.Exec(ctx, "SELECT pg_notify($1, '')", authChannel); err != nil {
+			slog.Warn("auth cache notify", "err", err)
+		}
+	}
 	if d.Config.FCMServiceAccountJSON != "" {
 		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
 			slog.Error("push notifications off", "err", err)
@@ -514,8 +525,13 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 
 // authenticate accepts either a dashboard session (Authorization: Bearer) or
 // an ed25519-signed agent request (X-Agent-Id / X-Signature / X-Timestamp).
+// ListenForChanges starts the Postgres listener now, rather than at the first
+// stream: credential changes on other instances must reach this one's auth cache.
+func (s *Server) ListenForChanges() { s.stream.start() }
+
 func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	ctx := r.Context()
+	gen := s.auth.generation()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return Agent{}, nil, http.StatusRequestEntityTooLarge, "Request body too large or unreadable"
@@ -577,7 +593,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				}
 			}
 			if keyID != uuid.Nil {
-				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole})
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole}, gen)
 			}
 		}
 		if keyID == uuid.Nil {
@@ -630,7 +646,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
 			}
 			v = sessionOwner{ses.ExpiresAt, id}
-			s.auth.put("s:"+hash, v)
+			s.auth.put("s:"+hash, v, gen)
 		}
 		o := v.(sessionOwner)
 		if time.Now().After(o.expires) {
@@ -698,7 +714,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		if role == "" {
 			return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
 		}
-		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role})
+		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role}, gen)
 	}
 
 	switch r.Header.Get("X-Signature-Version") {
@@ -780,7 +796,7 @@ func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ipDeferredKey, true)))
 			return
 		}
-		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.cfg.MetricsToken != "" && s.validMetricsToken(r)
 		if r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && s.ipLimiter != nil && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
@@ -794,7 +810,7 @@ func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 // routes that don't authenticate through requireAgent.
 func (s *Server) chargeIP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.cfg.MetricsToken != "" && s.validMetricsToken(r)
 		if ipDeferred(r) && r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
@@ -1011,9 +1027,13 @@ func (l *RateLimiter) allow(key string, skipWhenFull bool) bool {
 	return true
 }
 
+// validMetricsToken: the configured token, or with none set only this machine
+// itself (an open /metrics describes every route and the cache to anyone).
 func (s *Server) validMetricsToken(r *http.Request) bool {
 	if s.cfg.MetricsToken == "" {
-		return true
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		ip := net.ParseIP(host)
+		return err == nil && ip != nil && ip.IsLoopback()
 	}
 	authHeader := r.Header.Get("Authorization")
 	expected := "Bearer " + s.cfg.MetricsToken
@@ -1042,6 +1062,13 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 // --- Responses ------------------------------------------------------------------
 
 // httpError writes a plain-text error, matching the Rust backend's format.
+// serverError logs what went wrong and tells the client only msg: database and
+// upstream error text can name tables, hosts and other tenants' data.
+func serverError(w http.ResponseWriter, err error, msg string) {
+	slog.Error(msg, "err", err)
+	httpError(w, http.StatusInternalServerError, msg)
+}
+
 func httpError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)

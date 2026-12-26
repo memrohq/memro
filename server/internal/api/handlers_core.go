@@ -1021,17 +1021,17 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	a, ctx := agentFrom(r), r.Context()
 	counts, err := s.store.ActionCountsToday(ctx, a.ID)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	nodes, err := s.store.CountMemories(ctx, a.ID)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	edges, err := s.store.CountRelationsCreatedBy(ctx, a.ID, "")
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	var warning *string
@@ -1085,7 +1085,8 @@ func (s *Server) requirePlatformAdmin(w http.ResponseWriter, r *http.Request, a 
 // reading their own. The shared default tenant holds every self-signup user,
 // so belonging to it grants nothing.
 func (s *Server) canReadTenant(w http.ResponseWriter, r *http.Request, a Agent, tid uuid.UUID) bool {
-	if a.TenantID == tid && tid != domain.DefaultTenantID {
+	// The tenant's own keys may; its end users (X-Memro-User) act inside it but aren't it.
+	if a.TenantID == tid && tid != domain.DefaultTenantID && a.EndUser == "" {
 		return true
 	}
 	// Any member of an organisation may read it (ADR 0026).

@@ -746,6 +746,23 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 	s.changed(scope)
 	writeRedactedJSON(w, 200, t)
 }
+// taskManaged: in a team, acting on a task (answering it, recovering it) is for its
+// creator or reviewer, or a role that may act on teammates' agents.
+func (s *Server) taskManaged(w http.ResponseWriter, r *http.Request, a Agent, id, perm string) bool {
+	if a.Team == nil || a.teamCan(perm) {
+		return true
+	}
+	t, err := s.store.GetTask(r.Context(), coordinationScope(a), id)
+	if err != nil {
+		httpError(w, 404, "Task not found")
+		return false
+	}
+	if s.taskReviewer(a, t) || (t.Reviewer != nil && a.UserID != nil && *t.Reviewer == a.UserID.String()) {
+		return true
+	}
+	httpError(w, http.StatusForbidden, "Only the task's creator or reviewer, or a role that manages teammates' agents, can do this")
+	return false
+}
 func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {
@@ -765,6 +782,9 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Answer    string `json:"answer"`
 		AttemptID string `json:"attempt_id"`
+	}
+	if !s.taskManaged(w, r, a, id, permCoordDecisionDelegated) {
+		return
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" || strings.TrimSpace(req.AttemptID) == "" {
 		httpError(w, 400, "answer and attempt_id are required")
@@ -873,6 +893,9 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 		Action    string  `json:"action"`
 		AttemptID *string `json:"attempt_id"`
 		Note      string  `json:"note"`
+	}
+	if !s.taskManaged(w, r, a, id, permCoordStopManaged) {
+		return
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == nil || (req.Action != "cancel" && strings.TrimSpace(*req.AttemptID) == "") {
 		httpError(w, 400, "attempt_id is required for recovery")

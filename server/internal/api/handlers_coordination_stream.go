@@ -15,6 +15,9 @@ const machineStreamPoll = time.Second
 // GET /coordination/machines/stream?machine_id=<id> delivers durable scope
 // invalidations to a synced machine. The event carries no board content; the
 // machine refetches data with its normal scoped credentials.
+// maxStreamLifetime bounds how long one authorisation lasts on an open stream.
+const maxStreamLifetime = 15 * time.Minute
+
 func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	if a.Via != "api_key" {
@@ -73,9 +76,15 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 	defer ping.Stop()
 	poll := time.NewTicker(machineStreamPoll)
 	defer poll.Stop()
+	// Authorisation was checked when the stream opened: end it now and then, so the
+	// client reconnects (from its Last-Event-ID) with a revoked key or role refused.
+	lifetime := time.NewTimer(maxStreamLifetime)
+	defer lifetime.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-lifetime.C:
 			return
 		case <-ch:
 		case <-poll.C:

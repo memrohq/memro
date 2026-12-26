@@ -159,7 +159,7 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request) {
 	default:
 		resource := userID.String() + " in " + tid.String() + " -> " + newRole
 		s.audit(r, a, "tenant_member.change", &resource)
-		s.auth.clear() // their agents' team access changes now on this instance (ADR 0045 §9)
+		s.auth.clear() // their agents' team access changes now, on every instance (ADR 0045 §9)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -167,6 +167,11 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request) {
 // createInvite stores an invitation and emails it; the response carries the
 // accept link too, so it can be shared by hand when email isn't set up. Only
 // the invited address can accept it.
+const (
+	invitesPerDay           = 50 // emails per organisation per day
+	invitesPerAddressPerDay = 3
+)
+
 func (s *Server) createInvite(r *http.Request, tid uuid.UUID, email, role string) (map[string]any, error) {
 	token, hash, err := auth.NewSessionToken()
 	if err != nil {
@@ -179,7 +184,9 @@ func (s *Server) createInvite(r *http.Request, tid uuid.UUID, email, role string
 	}
 	link := s.cfg.AppURL + "/invite?token=" + url.QueryEscape(token)
 	emailed := false
-	if s.email.Configured() {
+	// Cancelling and inviting again must not become a way to mail any address:
+	// past the daily limits the link is returned to share by hand, not emailed.
+	if s.email.Configured() && s.inviteLimiter.Allow(tid.String()) && s.inviteToLimiter.Allow(strings.ToLower(email)) {
 		t, _ := s.store.GetTenant(r.Context(), tid)
 		org := "an organisation"
 		if t != nil {

@@ -547,7 +547,7 @@ func TestGitLabAndSentryWebhooksReachOnlyChosenProjects(t *testing.T) {
 	e.drain()
 	issue := func(id, slug string) int {
 		body, _ := json.Marshal(map[string]any{"action": "created", "data": map[string]any{"issue": map[string]any{"id": id, "project": map[string]any{"slug": slug}}}})
-		code := e.webhook("sentry", body, map[string]string{"Sentry-Hook-Signature": hmacHex(seSecret, body)})
+		code := e.webhook("sentry", body, map[string]string{"Sentry-Hook-Signature": hmacHex(seSecret, body), "Sentry-Hook-Timestamp": strconv.FormatInt(time.Now().Unix(), 10)})
 		e.drain()
 		return code
 	}

@@ -385,12 +385,11 @@ func (m *Manager) SentryWebhook(ctx context.Context, hdr http.Header, body []byt
 		return http.StatusUnauthorized
 	}
 
-	if tsHeader := hdr.Get("Sentry-Hook-Timestamp"); tsHeader != "" {
-		sec, err := strconv.ParseInt(tsHeader, 10, 64)
-		if err != nil || !VerifyWebhookTimestamp(time.Unix(sec, 0), m.now()) {
-			metrics.ConnectorWebhooks.WithLabelValues(ProviderSentry, "stale_timestamp").Inc()
-			return http.StatusUnauthorized
-		}
+	// Sentry always sends a timestamp; one without it could be an old request replayed.
+	sec, err := strconv.ParseInt(hdr.Get("Sentry-Hook-Timestamp"), 10, 64)
+	if err != nil || !VerifyWebhookTimestamp(time.Unix(sec, 0), m.now()) {
+		metrics.ConnectorWebhooks.WithLabelValues(ProviderSentry, "stale_timestamp").Inc()
+		return http.StatusUnauthorized
 	}
 
 	var p sentryWebhookPayload
@@ -415,12 +414,15 @@ func (m *Manager) SentryWebhook(ctx context.Context, hdr http.Header, body []byt
 	ch := webhookChange{source: slug, kind: jobItem, key: issueID, delay: 5 * time.Second}
 	if p.Action == "archived" {
 		ch.deleteKey = "issue:" + issueID
-		if stamp := hdr.Get("Sentry-Hook-Timestamp"); stamp != "" {
-			sec, _ := strconv.ParseInt(stamp, 10, 64)
-			ch.deletedAt = time.Unix(sec, 0)
-		}
+		ch.deletedAt = m.now() // the headers aren't signed: use our own clock
 	}
-	return m.receiveChange(ctx, ProviderSentry, hdr.Get("Request-ID"), ch)
+	// Request-ID isn't signed either: without one, the signed body identifies the delivery.
+	delivery := hdr.Get("Request-ID")
+	if delivery == "" {
+		sum := sha256.Sum256(body)
+		delivery = hex.EncodeToString(sum[:])
+	}
+	return m.receiveChange(ctx, ProviderSentry, delivery, ch)
 }
 
 // parseSentryNextCursor parses Sentry pagination Link header:

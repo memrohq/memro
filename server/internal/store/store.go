@@ -203,8 +203,18 @@ func (s *Store) RevokeAgentKey(ctx context.Context, agentID, publicKey string) e
 }
 
 func (s *Store) DeleteIdentity(ctx context.Context, id string) error {
-	_, err := s.Pool.Exec(ctx, `DELETE FROM agent_identities WHERE id = $1`, id)
-	return err
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM agent_identities WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if err := deleteScopes(ctx, tx, "agent:"+id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // --- Users & sessions ---------------------------------------------------------
