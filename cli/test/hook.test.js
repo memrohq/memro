@@ -23,7 +23,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
@@ -2350,6 +2350,27 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
     assert.doesNotMatch(note, /tsk_2|tsk_3/);
+test("only the program a command runs makes it a test run (#491)", () => {
+  for (const c of ["npm test", "cd cli && npm test", "FOO=1 go test ./...", "timeout 60 cargo test", "npx vitest run",
+    "./node_modules/.bin/vitest", "node --test test/a.test.js", "uv run pytest -q", "python3 -m pytest", "flutter test",
+    "(cd app && dart test)", "npm run test -- --watch=false", "./gradlew test"]) assert.equal(isTestCommand(c), true, c);
+  for (const c of ["npx memro-cli plan lib/a.dart test/b.dart", 'rg -n "flutter test" lib', "cat docs/vitest.md", "echo go test",
+    'git commit -m "npm test passes; go test too"', "grep -r jest src"]) assert.equal(isTestCommand(c), false, c);
+});
+
+test("in a shared checkout each session is credited only with the files it edited (#491)", () => {
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-own-changes-"));
+  try {
+    const hooks = path.join(process.env.MEMRO_HOME, ".memro", "hooks");
+    fs.mkdirSync(hooks, { recursive: true });
+    const checkout = "/work/app@mac";
+    const files = ["app/a.js", "app/b.js", "app/manual.js"].map((p) => ({ path: p, lines: ["1-2"] }));
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout), files, "alone: the whole checkout");
+    fs.writeFileSync(path.join(hooks, "edits-codex_a.json"), JSON.stringify([{ resource: "app/a.js", checkout }, { resource: "app/b.js", checkout: "/other@mac" }]));
+    fs.writeFileSync(path.join(hooks, "edits-claude-code_r.json"), JSON.stringify([]));
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), ["app/b.js", "app/manual.js"], "a.js is Codex's");
+    assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js", "app/b.js", "app/manual.js"]);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;

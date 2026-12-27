@@ -12,7 +12,7 @@ import "../test-support/workspace-env.js";
 
 import { allowWorktree, allowedWorktrees, changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
-import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
+import { changedRanges, changedRangesAsync, changedSnapshotAsync, readState, setConflicts, writeState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
 const SCAN_TEST_BUDGET_MS = 120_000;
@@ -851,4 +851,13 @@ test("a squash-merged stale checkout predicts no conflict; a real new edit on it
   const real = await pair();
   assert.equal(real?.length, 1, "a real new edit on the stale checkout still warns");
   assert.equal(real[0].path, "repo/guard.js");
+});
+
+test("a checkout git refuses is reported as an error, not as no changes (#491)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-broken-git-"));
+  fs.writeFileSync(path.join(dir, ".git"), "gitdir: " + path.join(dir, "missing") + "\n");
+  const snapshot = await changedSnapshotAsync(dir, "HEAD", true);
+  assert.deepEqual(snapshot.files, []);
+  assert.match(snapshot.error || "", /not a git repository|git/i);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

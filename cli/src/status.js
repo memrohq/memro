@@ -201,8 +201,9 @@ export async function changedSnapshotAsync(cwd, head = "HEAD", force = false) {
     const running = await changedRangesInFlight.get(root);
     if (running.head === await head) return running;
   }
-  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase }) => {
+  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase, error }) => {
     const revision = await head;
+    if (error) return { files, mergeBase, head: revision, error }; // not cached: the next status retries
     writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files,
       git_cache_base: mergeBase, git_cache_head: revision });
     return { files, mergeBase, head: revision };
@@ -216,15 +217,22 @@ async function computeChangedRangesAsync(root, head) {
   let dir = root;
   while (path.dirname(dir) !== dir && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
   if (!fs.existsSync(path.join(dir, ".git"))) return empty;
+  let failure = "";
   const git = (...args) => new Promise((resolve) => execFile("git", args, {
     cwd: root, encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
-  }, (_error, stdout) => resolve(stdout || "")));
+  }, (error, stdout, stderr) => {
+    if (error && !failure && args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+      failure = error.killed ? "git timed out" : String(stderr || error.message).split("\n").find((l) => l.trim())?.trim().slice(0, 200) || "git failed";
+    }
+    resolve(stdout || "");
+  }));
   const [topRaw, branchRaw, remoteRaw] = await Promise.all([
     git("rev-parse", "--show-toplevel"), git("branch", "--show-current"), git("remote", "get-url", "origin"),
   ]);
   const top = topRaw.trim();
-  if (!top) return empty;
+  // A checkout git refuses (e.g. "dubious ownership" under another user) is unknown, not clean (#491).
+  if (!top) return failure ? { ...empty, error: failure } : empty;
   const branch = branchRaw.trim();
   const [configuredRaw, upstreamRaw, originHeadRaw, worktrees] = await Promise.all([
     branch ? git("config", `branch.${branch}.memro.base`) : "",
