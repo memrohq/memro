@@ -593,14 +593,14 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                   "created_at": r["created_at"],
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {})}
                  for r in results]
-        if budget:
-            if context_mode and isinstance(response, dict):
-                return _text({"contexts": _fit_context_budget(contexts, budget)})
-            # Compact JSON so the output matches what _tokens counted.
-            return _text(json.dumps(_fit_budget(items, budget), separators=(",", ":"), default=str))
         if context_mode and isinstance(response, dict):
-            return _text({"results": items, "contexts": contexts})
-        return _text(items)
+            payload = {"contexts": _fit_context_budget(contexts, budget)} if budget else {
+                "results": items, "contexts": contexts,
+            }
+        else:
+            payload = _fit_budget(items, budget) if budget else items
+        # Keep the complete response shape without spending context on indentation.
+        return _text(json.dumps(payload, separators=(",", ":"), default=str))
 
     if name == "get_recent_memories":
         memories = agent.get_recent(limit=_limit(args, 10), type=args.get("type"), project_id=args.get("project_id"))

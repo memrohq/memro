@@ -69,3 +69,21 @@ def test_context_budget_keeps_grouping_and_newest_sessions_first():
     fitted = srv._fit_context_budget(contexts, 100)
     assert [c["session_id"] for c in fitted] == ["new", "old"]
     assert sum(srv._tokens(item) for c in fitted for item in c["items"]) <= 100
+
+
+def test_compact_recall_preserves_text_and_session_contexts():
+    results = [hit(1, "Line 1\n  Line 2 — 東京", 0.9)]
+    contexts = [{"session_id": "s", "items": [{"memory_id": "m1", "matched": True}]}]
+    client = StubClient(results)
+    agent = SimpleNamespace(client=client, agent_id="a1", _private_key=None)
+    for name in ("recall", "recall_multi_session"):
+        args = {"query": "billing"}
+        client.results = results
+        raw = srv._run_tool(agent, "s", name, args).content[0].text
+        items = json.loads(raw)
+        assert items[0]["content"] == results[0]["content"]
+        assert raw == json.dumps(items, separators=(",", ":"))
+        client.results = {"results": results, "contexts": contexts}
+        raw = srv._run_tool(agent, "s", name, {**args, "context_mode": "session"}).content[0].text
+        assert json.loads(raw) == {"results": items, "contexts": contexts}
+        assert "\n" not in raw
