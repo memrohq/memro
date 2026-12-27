@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/memrohq/memro/server/internal/auth"
+	"github.com/memrohq/memro/server/internal/store"
 )
 
 const deviceCodeTTL = 10 * time.Minute
@@ -32,6 +33,29 @@ func requireSession(w http.ResponseWriter, a Agent) bool {
 func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	res := map[string]any{"agent_id": a.ID, "tenant_id": a.TenantID, "user_id": a.UserID, "auth": a.Via}
+	// A personal key only learns whether reconnecting could offer a team.
+	// Do not expose a directory of the owner's other memberships.
+	if a.Via == "api_key" && a.UserID != nil && a.EndUser == "" {
+		memberships, err := s.store.Memberships(r.Context(), *a.UserID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Database error")
+			return
+		}
+		res["key_scope"] = "personal"
+		for _, m := range memberships {
+			if m.Role == store.RoleBilling {
+				continue
+			}
+			if a.Team == nil {
+				res["team_available"] = true
+				break
+			}
+			if m.TenantID == a.Team.ID {
+				res["key_scope"], res["team_name"], res["team_id"] = "team", m.Name, m.TenantID
+				break
+			}
+		}
+	}
 	// The dashboard shows the admin portal to Memro staff (ADR 0028).
 	if a.Via == "session" && a.UserID != nil {
 		admin, _ := s.store.IsPlatformAdmin(r.Context(), *a.UserID)

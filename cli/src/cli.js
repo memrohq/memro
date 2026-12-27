@@ -20,7 +20,7 @@ import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRe
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, hookHealth, probeBoard, readServer } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
 import { installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -870,6 +870,8 @@ async function connect(opts) {
   if (targets.length === 0 && !opts.yes) return ui.cancelled("No tools selected. Nothing changed.");
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
+  ui.info("Join your team first, then choose it on the approval page.");
+  ui.line("A team key uses the shared board and the team’s memory sharing policy.");
   let creds = null;
   const wasOffline = offline(loadCredentials());
   const providedKey = opts.key || process.env.MEMRO_API_KEY;
@@ -881,7 +883,7 @@ async function connect(opts) {
     const agentId = who.data?.agent_id || who.data?.id || "unknown";
     const mcpUrl = opts.api === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${opts.api}/mcp`;
     creds = { api_url: opts.api, mcp_url: mcpUrl, agent_id: agentId, api_key: providedKey };
-    ui.info(`Using the project key ${ui.c.dim(`(agent ${agentId.slice(0, 12)}…)`)}`);
+    ui.info(`Using the supplied key (${keyScope(who.data).label}) ${ui.c.dim(`(agent ${agentId.slice(0, 12)}…)`)}`);
   } else {
     creds = loadCredentials();
     if (creds?.api_url === opts.api) {
@@ -892,8 +894,18 @@ async function connect(opts) {
       else if (!who.ok) throw new Error(`Memro API returned ${who.status}. Try again in a moment.`);
       else {
         ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+        const scopeInfo = keyScope(who.data);
+        ui.info("Key scope: " + scopeInfo.label);
+        if (scopeInfo.hint && interactive() && !opts.yes) {
+          const choice = await pickOne([
+            { label: "Keep this personal key", value: "keep" },
+            { label: "Choose a team on the approval page", value: "team" },
+          ], { title: "Which board should this machine use?" });
+          if (!choice) return ui.cancelled();
+          if (choice.value === "team") creds = null;
+        } else if (scopeInfo.hint) ui.info(scopeInfo.hint);
         // A key saved before #284 moves out of the file into the keychain.
-        if (creds.api_key_store !== KEYCHAIN && keychain()) {
+        if (creds && creds.api_key_store !== KEYCHAIN && keychain()) {
           saveCredentials(creds);
           if (readCredentials(CREDENTIALS(), false)?.api_key_store === KEYCHAIN) ui.info("Moved your Memro key into the system keychain");
         }
@@ -1023,7 +1035,7 @@ async function status(opts) {
       try { return hasHooks({ scope, cwd, tool: c.id }); } catch { return false; }
     });
     console.log("Mode:   offline only (no account, nothing leaves this machine)");
-    console.log(`Scope:  ${scope}`);
+    console.log(`Config scope: ${scope}`);
     if (scope === "project") console.log(`Root:   ${cwd}`);
     console.log(`Tools:  ${tools.map((c) => c.name).join(", ") || "none"}`);
     return;
@@ -1036,7 +1048,12 @@ async function status(opts) {
   // Only a refusal says the key is bad; an outage or a rate limit says nothing about it.
   const refused = who.status === 401 || who.status === 403;
   console.log(`Key:    ${who.ok ? "valid" : refused ? `not valid (${who.status}) — run \`npx memro-cli connect\`` : `couldn't check (the API returned ${who.status}) — try again in a moment`}`);
-  console.log(`Scope:  ${scope}`);
+  console.log(`Config scope: ${scope}`);
+  if (who.ok) {
+    const info = keyScope(who.data);
+    console.log("Key scope: " + info.label);
+    if (info.hint) console.log(info.hint);
+  }
   if (scope === "project") {
     console.log(`Root:   ${cwd}`);
   }
@@ -1608,23 +1625,29 @@ async function doctor(opts) {
   ui.gap();
 
   const creds = loadCredentials();
-  if (offline(creds)) {
+  const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
+  const localOnly = offline(creds) && !opts.key;
+  const boardAPI = creds?.api_url || opts.api;
+  if (localOnly) {
     const target = await offlineCoordinator();
     ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
     (target ? ui.ok : ui.fail)("Local coordinator", target ? target.url : "not running; it starts with the next agent hook");
-    ui.gap();
-  } else if (creds) {
-    const who = await request(creds.api_url, "/auth/whoami", { key: creds.api_key }).catch((err) => ({ error: err.message }));
-    const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run \`npx memro-cli connect\``);
-    ui.line(`Signed in  ${ui.c.dim(`agent ${creds.agent_id.slice(0, 12)}… · ${host(creds.api_url)} ·`)} ${state}`);
-    ui.line(`Key kept  ${ui.c.dim(keyStorage(CREDENTIALS()) === KEYCHAIN ? "in the system keychain" : "in ~/.memro/credentials.json (no system keychain here)")}`);
+  } else if (boardKey) {
+    const who = await request(boardAPI, "/auth/whoami", { key: boardKey }).catch((err) => ({ error: err.message }));
+    const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run npx memro-cli connect`);
+    ui.line(`Signed in  ${ui.c.dim(`agent ${(who.data?.agent_id || creds?.agent_id || "unknown").slice(0, 12)}… · ${host(boardAPI)} ·`)} ${state}`);
+    if (who.ok) {
+      const info = keyScope(who.data);
+      ui.line("Key scope  " + info.label);
+      if (info.hint) ui.warn(info.hint);
+    }
+    if (creds?.api_key === boardKey) ui.line(`Key kept  ${ui.c.dim(keyStorage(CREDENTIALS()) === KEYCHAIN ? "in the system keychain" : "in ~/.memro/credentials.json (no system keychain here)")}`);
   } else {
-    ui.line(`Signed in  ${ui.c.dim("no saved key in ~/.memro/credentials.json")}`);
+    ui.line(ui.c.dim("No saved key in ~/.memro/credentials.json"));
   }
   ui.gap();
 
-  const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  const board = offline(creds) ? { skipped: true, message: "not used offline" } : await probeBoard({ api: creds?.api_url || opts.api, key: boardKey,
+  const board = localOnly ? { skipped: true, message: "not used offline" } : await probeBoard({ api: boardAPI, key: boardKey,
     local: boardKey === creds?.api_key ? readLocal() : {} });
   const boardFailed = !board.skipped && !board.ok;
   if (board.skipped) ui.warn("Account board  " + board.message);

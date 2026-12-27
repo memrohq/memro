@@ -332,3 +332,16 @@ export function hookHealth(lines, { now = Date.now(), hours = 24 } = {}) {
   }).sort((a, b) => b.count - a.count);
   return { rows, overBudget, failed };
 }
+
+// Older servers omit key_scope. A tenant ID alone cannot tell us the board.
+export function keyScope(who) {
+  if (who?.key_scope === "team") {
+    const name = String(who.team_name || who.team_id || "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+    return { label: name ? "Team · " + name : "Team" };
+  }
+  if (who?.key_scope !== "personal") return { label: "Unknown" };
+  const hint = who.team_available === true
+    ? "Run npx memro-cli connect and pick your team to join its board."
+    : "";
+  return { label: "Personal", hint };
+}
