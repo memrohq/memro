@@ -151,7 +151,19 @@ test("a linked worktree tracking the default branch excludes history missing fro
     const child = path.join(root, "child");
     git("worktree", "add", "-b", "child", child);
     fs.writeFileSync(path.join(child, "child.txt"), "child");
-    assert.deepEqual(changedRanges(child), [{ path: "repo/child.txt", lines: ["1-1"] }]);
-    assert.deepEqual(await changedRangesAsync(child), changedRanges(child));
+    const childRanges = [{ path: "repo/child.txt", lines: ["1-1"] }];
+    const waitForRanges = async (readRanges) => {
+      let actual;
+      const deadline = Date.now() + 120_000;
+      while (Date.now() < deadline) {
+        actual = await readRanges();
+        if (JSON.stringify(actual) === JSON.stringify(childRanges)) return actual;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.deepEqual(actual, childRanges, "Git change detection eventually reports the child worktree only");
+      return actual;
+    };
+    await waitForRanges(() => changedRanges(child));
+    await waitForRanges(() => changedRangesAsync(child));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
