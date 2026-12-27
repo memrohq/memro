@@ -2,6 +2,8 @@
 
 Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with one command.
 
+> ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
+
 ```bash
 # No account: keep this repo's rules in .memro/rules.md
 npx memro-cli init
