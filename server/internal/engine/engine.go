@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -147,14 +149,27 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	}
 	order, scores := fuseRRF(semantic, keyword, depth*2)
 	selectionScores := scores
+	reranked := false
 	if e.reranker != nil && len(order) > 0 {
-		reranked, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
+		rerankedOrder, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
 		if rerankErr != nil {
 			slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
 		} else {
-			order = reranked
+			order = rerankedOrder
 			selectionScores = rerankScores
+			reranked = true
 		}
+	}
+	if q.ProjectID != "" && len(order) > 1 {
+		maps := []map[uuid.UUID]float32{selectionScores}
+		if reranked {
+			maps = []map[uuid.UUID]float32{scores, selectionScores}
+		}
+		boosted, err := e.preferProject(ctx, q, tenantID, order, maps...)
+		if err != nil {
+			return nil, err
+		}
+		order = boosted
 	}
 	perSession := q.PerSession
 	if perSession <= 0 && q.AdaptiveDiversity && DetectQueryIntent(q.Query) == "aggregation" {
@@ -533,6 +548,47 @@ func decomposeQuery(query string) []string {
 // Relevance comes from the fused rank; lexical Jaccard similarity penalizes
 // near-duplicate chunks. A positive perSession cap also prevents one source
 // conversation from taking over the result list.
+// projectBoost lifts a memory saved in the caller's project by this share of
+// the candidates' score range, above global memories that match about as well
+// (#492: a project's own notes lost to older global ones).
+const projectBoost = 0.5
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// preferProject lifts the current project's candidates in each score map and
+// returns order sorted by the last map, the one selection uses.
+func (e *Engine) preferProject(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, order []uuid.UUID, maps ...map[uuid.UUID]float32) ([]uuid.UUID, error) {
+	// The candidates are already the ones this caller may see, a teammate's included.
+	rows, err := e.pool.Query(ctx, `SELECT id FROM memories WHERE id = ANY($1) AND project_id = $2`, order, q.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	own, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil || len(own) == 0 || len(own) == len(order) {
+		return order, err
+	}
+	for _, m := range maps {
+		lo, hi := m[order[0]], m[order[0]]
+		for _, id := range order {
+			lo, hi = min(lo, m[id]), max(hi, m[id])
+		}
+		for _, id := range own {
+			// Half the range lifts it over weaker global matches in a large pool;
+			// a tenth of its own score lets it pass a close one in a small pool, or a tie.
+			m[id] += max((hi-lo)*projectBoost, abs32(m[id])*0.1, 1e-6)
+		}
+	}
+	selection := maps[len(maps)-1]
+	out := slices.Clone(order)
+	sort.SliceStable(out, func(i, j int) bool { return selection[out[i]] > selection[out[j]] })
+	return out, nil
+}
+
 func (e *Engine) diversify(ctx context.Context, order []uuid.UUID, scores map[uuid.UUID]float32, limit, perSession int, useMMR bool) ([]uuid.UUID, error) {
 	if len(order) <= limit && perSession <= 0 && !useMMR {
 		return order, nil

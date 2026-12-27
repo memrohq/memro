@@ -56,7 +56,9 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
 }
 
 /** Parse and execute the public task command against /coordination/tasks. */
-export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, fetchImpl = fetch, out = console.log } = {}) {
+// `session` names the agent running the command, so the server can tell it
+// when a task it handed out is done and tell its worker the review (#492).
+export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", fetchImpl = fetch, out = console.log } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -64,7 +66,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     try {
       response = await fetchImpl(`${api}/coordination/tasks${route}`, {
         method,
-        headers: { Authorization: `Bearer ${requestKey}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+        headers: { Authorization: `Bearer ${requestKey}`, ...(session && requestKey === key ? { "X-Session-Id": session } : {}), ...(json ? { "Content-Type": "application/json" } : {}) },
         ...(json ? { body: JSON.stringify(json) } : {}),
       });
     } catch (err) {
@@ -116,7 +118,6 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     if (options.brief.startsWith("@")) options.brief = fs.readFileSync(options.brief.slice(1), "utf8");
     if (!options.brief.trim()) throw new Error("Task brief cannot be empty");
     if (options.review && !["human", "agent", "none"].includes(options.review)) throw new Error("--review must be human, agent or none");
-    if (options.review === "agent" && !options.reviewer) options.review = "human";
     if (options.assignee?.startsWith("any:") && !options.requires?.tool) {
       (options.requires ||= {}).tool = options.assignee.slice(4);
     }
@@ -237,7 +238,8 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
   }
   if (verb === "approve" || verb === "changes") {
     const note = args.join(" ").trim();
-    const requestKey = humanKey();
+    // An agent may send back a review "agent" task it created; approving is a person's.
+    const requestKey = verb === "changes" && !humanToken && session ? key : humanKey();
     const attempt_id = await currentAttemptID();
     const result = await call(`/${encodeURIComponent(id)}/review`, {
       method: "POST",

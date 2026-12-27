@@ -743,7 +743,7 @@ test("a repeated scan failure is logged once per 10 minutes, then with how many 
   }
 });
 
-test("a prompt that names files publishes them as the agent's inferred plan; one that doesn't asks for a plan", async () => {
+test("a prompt that names files publishes them as the agent's inferred plan; one that doesn't hears nothing", async () => {
   const { worktrees } = setup("inferred-plan", { multiFile: false });
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "inferred-home-"));
@@ -759,7 +759,7 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
     assert.match(named.hookSpecificOutput.additionalContext, /Memro noted the paths this task names as your plan/);
     const vague = await prompt("Make checkout faster", "agent-b");
     assert.equal(published.length, 1, "nothing named, nothing published");
-    assert.match(vague.hookSpecificOutput.additionalContext, /Before editing, declare/);
+    assert.doesNotMatch(vague?.hookSpecificOutput?.additionalContext || "", /memro-cli plan/); // #492: no reminder on every prompt
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;

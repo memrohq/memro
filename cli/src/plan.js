@@ -25,8 +25,9 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
       if (!file) return "";
       if (path.isAbsolute(file)) {
         const relative = path.relative(root, path.resolve(file));
-        if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return "";
-        file = relative;
+        // ".." is a parent folder; "..cache" is a file name. The repo itself is ".", all of it.
+        if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return "";
+        file = relative || ".";
       }
       file = cleanPath(file);
       if (!file || file === ".." || file.startsWith("../") || file.includes("/../")) return "";
@@ -35,10 +36,24 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
     .filter(Boolean))].slice(0, MAX_PATHS);
 }
 
+/** Outside a repo (a folder holding several repos or worktrees, #492): each
+ * path's repo root, with the paths in it, as absolute paths. */
+export function planRoots(paths, cwd = process.cwd()) {
+  const roots = new Map();
+  for (const value of (Array.isArray(paths) ? paths : [paths]).flatMap((v) => String(v || "").split(",")).map((v) => v.trim()).filter(Boolean)) {
+    const file = path.resolve(cwd, value);
+    let root = file;
+    while (!fs.existsSync(path.join(root, ".git")) && path.dirname(root) !== root) root = path.dirname(root);
+    if (!fs.existsSync(path.join(root, ".git"))) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
+    roots.set(root, [...(roots.get(root) || []), file]);
+  }
+  return roots;
+}
+
 export function pathsOverlap(a, b) {
   const left = cleanPath(a);
   const right = cleanPath(b);
-  return Boolean(left && right && (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
+  return Boolean(left && right && (left === right || left === "." || right === "." || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
 }
 
 export function encodePlan({ paths, branch, checkout, inferred = false }) {
@@ -105,10 +120,11 @@ const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
 export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
-  const notes = [inferred
-    // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
-    ? `Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`
-    : "Before editing, declare the directories or modules you expect to change with `npx memro-cli plan <paths...>`. Plans are advisory; files are still free to edit."];
+  // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
+  // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
+  const notes = inferred
+    ? [`Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`]
+    : [];
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
     const who = oneLine(row.session), branch = oneLine(row.branch);

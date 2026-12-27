@@ -16,7 +16,7 @@ import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
-import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
+import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
@@ -310,7 +310,7 @@ export function taskListText(result) {
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), session = "", fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -354,7 +354,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
   const response = await fetchImpl(`${api}${route}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${key}`, ...(session ? { "X-Session-Id": session } : {}), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const raw = await response.text();
@@ -1236,7 +1236,19 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
 }
 
 async function plan(opts) {
-  const cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+  let cwd = "";
+  try { cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { /* not in a repo */ }
+  if (!cwd) {
+    // A folder holding several repos or worktrees: one plan per repo the paths are in.
+    const roots = planRoots(opts.args);
+    if (!roots.size) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
+    for (const [root, args] of roots) await planIn({ ...opts, args }, root);
+    return;
+  }
+  return planIn(opts, cwd);
+}
+
+async function planIn(opts, cwd) {
   const paths = normalizePlanPaths(opts.args, cwd);
   if (!paths.length) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
   const branch = execFileSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, encoding: "utf8" }).trim();
@@ -1958,12 +1970,15 @@ async function runCommand(opts) {
     case "run": return run(opts, { dim: ui.c.dim });
     case "task": {
       const { api, key } = account(opts);
+      let session = "";
+      try { session = senderOf(opts.from, opts.env); } catch { /* an agent without --from: the server uses its key */ }
+      if (session === "user") session = "";
       if (["new", "check"].includes(opts.args[0])) {
-        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), out: (value) => {
+        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), session, out: (value) => {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, humanToken: personToken(api), out: (value) => {
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

@@ -285,7 +285,8 @@ def _all_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "limit": {"type": "integer", "default": 5},
+                    "limit": {"type": "integer", "default": 5,
+                              "description": "How many memories to return (1-50; larger values return 50). Raise it for a broad question."},
                     "type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "profile"]},
                     "context_mode": {
                         "type": "string", "enum": ["session"],

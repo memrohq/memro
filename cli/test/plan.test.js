@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "../src/child.js";
 
-import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, pathsOverlap } from "../src/plan.js";
+import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, planRoots, pathsOverlap } from "../src/plan.js";
 
 test("inferred plans use only existing checkout paths and ignore context, punctuation and branch refs", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "plan-inference-"));
@@ -77,7 +77,7 @@ test("plan reports directory overlaps with other plans and current edits", () =>
   assert.equal(overlaps[0].branch, "feature/hook");
   assert.equal(overlaps[0].overlaps[0].with_path, "cli/src/hook.js");
   const prompt = planPrompt({ paths: ["cli/src", "server/internal"], claims, session: "codex:me", repo: "repo" });
-  assert.match(prompt, /memro-cli plan <paths/);
+  assert.doesNotMatch(prompt, /memro-cli plan <paths/); // #492: overlaps only, no reminder
   assert.match(prompt, /feature\/hook/);
   assert.match(prompt, /server\/internal overlaps server\/internal\/api\/coordination.go/);
   assert.doesNotMatch(prompt, /other-repo/);
@@ -130,4 +130,18 @@ test("plan warnings reflect both planned and active edits in either claim order"
     assert.equal(row.branch, "feat/a");
     assert.match(planPrompt(options), /codex:1 on feat\/a has overlapping plans and active edits/);
   }
+});
+
+test("plan from a folder of repos groups each path by its repo (#492)", () => {
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "memro-plan-roots-"));
+  for (const repo of ["api", "web"]) fs.mkdirSync(path.join(top, repo, ".git"), { recursive: true });
+  const roots = planRoots(["api/src", "web/app.js,api/README.md"], top);
+  assert.deepEqual([...roots.keys()].sort(), [path.join(top, "api"), path.join(top, "web")]);
+  assert.deepEqual(roots.get(path.join(top, "api")), [path.join(top, "api/src"), path.join(top, "api/README.md")]);
+  assert.throws(() => planRoots(["notes.txt"], top), /isn't inside a Git repo/);
+  // CodeRabbit on #493: a whole repo is ".", and a name starting with ".." is a file, not a parent.
+  const api = path.join(top, "api");
+  assert.deepEqual(normalizePlanPaths(planRoots(["api", "api/..cache/x.js", "api/../web/y.js"], top).get(api), api), [".", "..cache/x.js"]);
+  assert.equal(pathsOverlap(".", "src/a.js"), true);
+  fs.rmSync(top, { recursive: true, force: true });
 });

@@ -1260,6 +1260,7 @@ export function briefing(claims, session, repo, prompt = "") {
   return [
     `Memro: other agents are working in ${repo} right now. Go ahead with your task: files nobody holds are free, and ${WAITS} ${NAMES}`,
     ...lines, ...clashes,
+    `To hand one of them work: \`npx memro-cli task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Memro tells you when it's done; send corrections with \`npx memro-cli send <agent> "<message>"\`.`,
   ].join("\n");
 }
 
@@ -1340,6 +1341,30 @@ async function waitingTasks(cfg, session, tool, cwd) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, "");
   return taskNotice(await assignedTasks(cfg, session, tool, await repoOfAsync(cwd)), session);
+}
+
+/** After a context compaction, what this window was doing (#492): its task,
+ * the files it changed and hasn't committed, and the tasks it was given. */
+export async function recoveryNote(cfg, session, { tasks: listed } = {}) {
+  const OPEN = new Set(["ready", "queued", "running", "blocked", "waiting_for_input", "changes_requested", "review_required", "needs_attention"]);
+  const tasks = listed ?? (await call(cfg, `/coordination/tasks?assignee=${encodeURIComponent(session)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks ?? [];
+  const mine = tasks.filter((t) => t.assignee === session && OPEN.has(t.state)).slice(0, 5);
+  try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
+  const files = [...new Set(readEdits(session).map((e) => e.resource).filter(Boolean))].slice(0, 20);
+  const task = readTask(session);
+  const test = readState(session).test;
+  const ran = test?.command && test.ok !== null && test.ok !== undefined
+    ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
+  if (!task && !files.length && !mine.length && !ran) return null;
+  const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
+  const note = [
+    `Memro, after compaction: you are ${session}.`,
+    task && `Your task: ${line(task)}`,
+    files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
+    ran && line(ran),
+    ...mine.map((t) => `Memro task ${t.id} (${t.state}): ${line(t.title)}. When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`),
+  ].filter(Boolean).join("\n");
+  return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
 }
 
 /** Release this session's file leases, and its status too when `all`. */
@@ -1558,6 +1583,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   const notice = event === "Notification" &&
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
   const compacting = event === "SessionStart" && input.source === "compact";
+  if (compacting && cfg && TASK_TOOLS[tool]) return recoveryNote(cfg, session);
   if (event === "UserPromptSubmit") {
     const task = isTaskPrompt(first(input.prompt, input.user_prompt));
     if (task) input = { ...input, is_wake: true };
