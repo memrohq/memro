@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,19 +32,43 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	repoID := r.URL.Query().Get("repo_id")
-	scope, _, ok := s.coordinationProjectScope(w, r, a, repoID)
-	if !ok {
+	repoIDs := append([]string(nil), r.URL.Query()["repo_ids"]...)
+	if repoID != "" {
+		repoIDs = append(repoIDs, repoID)
+	}
+	if len(repoIDs) > 100 {
+		httpError(w, http.StatusBadRequest, "at most 100 repo_ids are allowed")
 		return
 	}
-	found, err := s.store.MachineSyncedRecently(r.Context(), scope, machine)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Failed to verify machine")
-		return
+	scopeSet := map[string]struct{}{coordinationScope(a): {}}
+	repoScopes := make(map[string]string, len(repoIDs))
+	for _, rawID := range repoIDs {
+		id, valid := projectRepoID(rawID)
+		if !valid {
+			httpError(w, http.StatusBadRequest, "repo_ids must be canonical 64-character repository identities")
+			return
+		}
+		scope, _, ok := s.coordinationProjectScope(w, r, a, id)
+		if !ok {
+			return
+		}
+		scopeSet[scope] = struct{}{}
+		repoScopes[id] = scope
 	}
-	if !found {
-		httpError(w, http.StatusForbidden, "machine is not registered in this coordination scope")
-		return
+	scopes := make([]string, 0, len(scopeSet))
+	for scope := range scopeSet {
+		found, err := s.store.MachineSyncedRecently(r.Context(), scope, machine)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Failed to verify machine")
+			return
+		}
+		if !found {
+			httpError(w, http.StatusForbidden, "machine is not registered in every requested coordination scope")
+			return
+		}
+		scopes = append(scopes, scope)
 	}
+	sort.Strings(scopes)
 	resume := r.Header.Get("Last-Event-ID")
 	if resume == "" {
 		resume = r.URL.Query().Get("after")
@@ -56,10 +81,10 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	ch, done := s.stream.subscribe(scope)
+	ch, done := s.stream.subscribeScopes(scopes)
 	defer done()
 	if resume == "" {
-		cursor, err = s.store.LatestCoordinationPushID(r.Context(), scope)
+		cursor, err = s.store.LatestCoordinationPushIDForScopes(r.Context(), scopes)
 		if err != nil {
 			httpError(w, http.StatusInternalServerError, "Failed to read stream cursor")
 			return
@@ -99,10 +124,13 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
-		if _, _, ok := s.coordinationProjectScope(w, r, a, repoID); !ok {
-			return
+		for _, id := range repoIDs {
+			scope, _, ok := s.coordinationProjectScope(w, r, a, id)
+			if !ok || scope != repoScopes[id] {
+				return
+			}
 		}
-		events, err := s.store.CoordinationPushEvents(r.Context(), scope, cursor, 200)
+		events, err := s.store.CoordinationPushEventsForScopes(r.Context(), scopes, cursor, 200)
 		if err != nil {
 			return
 		}

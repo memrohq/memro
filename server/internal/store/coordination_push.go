@@ -39,12 +39,39 @@ func (s *Store) LatestCoordinationPushID(ctx context.Context, scope string) (int
 	return id, err
 }
 
+func (s *Store) LatestCoordinationPushIDForScopes(ctx context.Context, scopes []string) (int64, error) {
+	var id int64
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(MAX(id),0) FROM coordination_push_events WHERE scope_key=ANY($1::text[])`, scopes).Scan(&id)
+	return id, err
+}
+
 func (s *Store) CoordinationPushEvents(ctx context.Context, scope string, after int64, limit int) ([]CoordinationPushEvent, error) {
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT id,created_at FROM coordination_push_events
 		WHERE scope_key=$1 AND id>$2 ORDER BY id LIMIT $3`, scope, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []CoordinationPushEvent{}
+	for rows.Next() {
+		var event CoordinationPushEvent
+		if err := rows.Scan(&event.ID, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
+func (s *Store) CoordinationPushEventsForScopes(ctx context.Context, scopes []string, after int64, limit int) ([]CoordinationPushEvent, error) {
+	if limit < 1 || limit > 200 {
+		limit = 200
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,created_at FROM coordination_push_events
+		WHERE scope_key=ANY($1::text[]) AND id>$2 ORDER BY id LIMIT $3`, scopes, after, limit)
 	if err != nil {
 		return nil, err
 	}
