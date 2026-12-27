@@ -113,3 +113,12 @@ def test_x_real_ip_is_only_trusted_when_configured(monkeypatch, trusted, want):
 
     TestClient(srv.AuthMiddleware(app)).get("/healthz", headers={"X-Real-IP": "203.0.113.9"})
     assert seen["ip"] == want
+
+
+def test_serving_http_never_falls_back_to_the_servers_own_key(client, monkeypatch):
+    # Started without MCP_TRANSPORT (e.g. `uvicorn memro_mcp.server:starlette_app`).
+    monkeypatch.setattr(srv, "HTTP_MODE", False)
+    client.get("/healthz")
+    assert srv.HTTP_MODE is True
+    with pytest.raises(srv.AuthRequired):
+        srv.resolve_agent()

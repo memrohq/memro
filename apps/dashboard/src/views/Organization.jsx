@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Panel, Icon, Modal, Field, Empty, timeAgo, PageHeader, Skeleton, Segmented, TypePill } from "../components/ui";
 import { api } from "../lib/api";
 import Graph from "./Graph";
+import { csvCell } from "../lib/csv";
 
 // Organisations (ADR 0026): the people who manage a customer's account, its
 // tenant keys and usage per end user. Members never see end users' memories.
@@ -150,7 +151,7 @@ function Usage({ apiBase, auth, org, notify, canRead }) {
   const exportCsv = () => {
     const head = ["user", "agent_id", "queries", "memories_stored", "stored_tokens", "query_tokens", "vision_input_tokens", "vision_output_tokens", "cost_usd"];
     const rows = data.members.map((m) => [m.user ?? "", m.agent_id, ...head.slice(2, -1).map((k) => m.metrics[k] || 0), m.cost_usd]);
-    const csv = [head, ...rows].map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(",")).join("\n");
+    const csv = [head, ...rows].map((r) => r.map(csvCell).join(",")).join("\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     a.download = `${org.name}-usage-${month}.csv`;

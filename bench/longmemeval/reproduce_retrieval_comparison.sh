@@ -15,6 +15,8 @@ WORK="$OUT/work"
 DATA="${1:-$HERE/../data/longmemeval_s_cleaned.json}"
 DATA_URL="https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json"
 MEMPALACE_VERSION="3.12.0"
+# SHA-256 of benchmarks/longmemeval_bench.py at v3.12.0 (checked 2026-12-27).
+MEMPALACE_BENCH_SHA256="17e47476a6658560a36dc2152166d4df06678486fe993fa8a599b11b5426f3ee"
 DB_PORT=55434 API_PORT=18090 EMBED_PORT=18091
 PY="${PYTHON:-python3.12}"
 mkdir -p "$WORK"
@@ -97,6 +99,9 @@ LONGMEMEVAL_DATA="$SUBSET_DATA" python "$HERE/mem0_full_500.py" --data "$SUBSET_
 echo "3/3 MemPalace $MEMPALACE_VERSION, its own benchmark script, raw mode"
 curl -fsSL -o "$WORK/mempalace_longmemeval_bench.py" \
   "https://raw.githubusercontent.com/MemPalace/mempalace/v$MEMPALACE_VERSION/benchmarks/longmemeval_bench.py"
+# A downloaded script runs here: refuse it unless it is exactly the one checked for this version.
+echo "$MEMPALACE_BENCH_SHA256  $WORK/mempalace_longmemeval_bench.py" | shasum -a 256 -c - >/dev/null \
+  || { echo "MemPalace's benchmark script for v$MEMPALACE_VERSION changed; check it and update MEMPALACE_BENCH_SHA256" >&2; exit 1; }
 python "$WORK/mempalace_longmemeval_bench.py" "$SUBSET_DATA" --mode raw --granularity session \
   --out "$WORK/mempalace.jsonl" > "$WORK/mempalace.log"
 # MemPalace's rows include question and corpus text; keep only IDs and ranks.

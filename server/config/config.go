@@ -27,6 +27,9 @@ type Config struct {
 	// TrustProxyHeaders makes the server read the client IP from
 	// X-Forwarded-For / X-Real-IP. Enable only behind a reverse proxy.
 	TrustProxyHeaders bool
+	// ProxyIPHeader is the header the proxy sets itself: "x-real-ip" (nginx,
+	// Caddy; the default) or "x-forwarded-for" (its last entry, e.g. Render).
+	ProxyIPHeader string
 	// AllowLegacySignatures accepts v1 signatures (timestamp + body only).
 	// v1 does not bind the method, path or query, so it should be turned off
 	// once every SDK sends v2 signatures.
@@ -137,6 +140,7 @@ func Load() Config {
 		RateLimitMax:              envInt("RATE_LIMIT_MAX", 200),
 		RateLimitWindow:           time.Duration(envInt("RATE_LIMIT_WINDOW_SECONDS", 60)) * time.Second,
 		TrustProxyHeaders:         envBool("TRUST_PROXY_HEADERS", false),
+		ProxyIPHeader:             strings.ToLower(strings.TrimSpace(os.Getenv("PROXY_IP_HEADER"))),
 		AllowLegacySignatures:     envBool("ALLOW_LEGACY_SIGNATURES", false),
 		EmbeddingProvider:         strings.ToLower(env("EMBEDDING_PROVIDER", "openai")),
 		EmbeddingModel:            os.Getenv("EMBEDDING_MODEL"),
