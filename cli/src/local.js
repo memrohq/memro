@@ -39,21 +39,43 @@ const MAX_EVENTS = 1000;
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
 export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
-const MAX_MEMORIES = 5000;
+// Nothing is ever dropped: past this many, `memro remember` suggests moving to an account.
+const WARN_AT = 50000;
 
 /** A small keyword memory that answers like the cloud's POST /memory and
  * GET /search, so the hooks and the CLI use it unchanged when offline.
  * It ranks by words (local-search.js), not by meaning as the cloud does. */
 export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
   let items = [];
-  try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* none yet */ }
-  if (!Array.isArray(items)) items = [];
+  if (fs.existsSync(file)) {
+    try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { items = null; }
+    if (!Array.isArray(items)) {
+      // Never overwrite memories we can't read: keep the file aside and start a new one.
+      const kept = `${file}.unreadable-${now()}`;
+      fs.renameSync(file, kept);
+      process.stderr.write(`Memro: couldn't read ${file}; kept it as ${kept} and started a new one.\n`);
+      items = [];
+    }
+  }
   const index = createSearch();
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
+  // A save is acknowledged only once it is on disk: the new file is flushed before
+  // it replaces the old one, and the folder after, so a crash keeps one or the other.
   const save = () => {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file + ".tmp", JSON.stringify(items), { mode: 0o600 });
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true });
+    const fd = fs.openSync(file + ".tmp", "w", 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify(items));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(file + ".tmp", file);
+    try {
+      const dfd = fs.openSync(dir, "r");
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch { /* Windows can't open a folder; its rename is already durable */ }
   };
   return {
     remember({ content, memory_type: type = "semantic", project_id: project = "" }) {
@@ -62,10 +84,8 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       const item = { id: crypto.randomUUID(), content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       items = [...items, item];
-      for (const old of items.slice(0, -MAX_MEMORIES)) index.forget(old.id);
-      items = items.slice(-MAX_MEMORIES);
       save();
-      return [200, { id: item.id, stored: items.length, limit: MAX_MEMORIES }];
+      return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
     search({ query = "", limit = "10", project_id: project = "" }) {
       // This project's memories and global ones, never another project's (ADR 0044).
