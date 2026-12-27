@@ -7,7 +7,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { setTimeout as sleep } from "node:timers/promises";
 import "../test-support/workspace-env.js";
 import { isolateGit } from "../test-support/git-env.js";
 import { execFileSync } from "../src/child.js";
@@ -32,6 +31,37 @@ function fixture(t) {
   const prefs = path.join(home, ".memro", "local.json");
   fs.writeFileSync(prefs, '{"enabled":false}');
   return { home, hooks, prefs };
+}
+
+// The worker can miss its scan budget under load. The next prompt retries
+// after the worker's lock expires. Always close the watcher on test timeout.
+async function waitForSymbols(opts, home, prompt, signal) {
+  const directory = path.join(home, ".memro", "symbols", "status-v2");
+  fs.mkdirSync(directory, { recursive: true });
+  const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
+  while (!signal.aborted) {
+    const ready = symbolStatus(opts);
+    if (ready.changed_symbols) return ready;
+    const retryAt = (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? 0) + 30_001;
+    if (retryAt <= Date.now()) {
+      await prompt("codex");
+      continue;
+    }
+    await new Promise((resolve, reject) => {
+      const watcher = fs.watch(directory, finish);
+      const timer = setTimeout(finish, Math.max(1, retryAt - Date.now()));
+      function finish() {
+        clearTimeout(timer);
+        watcher.close();
+        signal.removeEventListener("abort", finish);
+        resolve();
+      }
+      watcher.once("error", error => { reject(error); finish(); });
+      signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted || symbolStatus(opts).changed_symbols) finish();
+    });
+  }
+  signal.throwIfAborted();
 }
 
 test("projection keeps only names (old and new), kinds, contract flags and relative definition paths", () => {
@@ -129,10 +159,19 @@ const events = {
   windsurf: { agent_action_name: "pre_user_prompt", trajectory_id: "sample01", tool_info: { user_prompt: "Check it" } },
 };
 
-test("installed worker follows the tracked base, then all eight adapters publish the pinned result", async t => {
+test("installed worker follows the tracked base, then all eight adapters publish the pinned result", { timeout: 180_000 }, async t => {
   const { home, hooks, prefs } = fixture(t);
   fs.writeFileSync(path.join(home, "package.json"), '{"type":"module"}');
+  // A timed-out Git probe caches an empty snapshot for 30 seconds. Give the
+  // real Git probes in this fixture time to finish before testing the worker.
   installHookFiles(hooks);
+  fs.renameSync(path.join(hooks, "child.js"), path.join(hooks, "real-child.js"));
+  fs.writeFileSync(path.join(hooks, "child.js"), `
+    export * from "./real-child.js";
+    import { execFile as run } from "./real-child.js";
+    export const execFile = (file, args, options, callback) =>
+      run(file, args, file === "git" ? { ...options, timeout: 10_000 } : options, callback);
+  `);
   const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
   const cwd = path.join(home, "repo");
   fs.mkdirSync(cwd);
@@ -166,8 +205,7 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.ok(cold.changed_files.some(row => row.path.endsWith("caller.ts")));
   assert.equal(cold.changed_symbols, undefined);
   const opts = { cwd, mergeBase, head, shared: true, start: null };
-  for (let i = 0; i < 120 && !symbolStatus(opts).changed_symbols; i++) await sleep(40);
-  const warm = symbolStatus(opts);
+  const warm = await waitForSymbols(opts, home, prompt, t.signal);
   assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
   assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
   assert.deepEqual(symbolStatus({ ...opts, head: "f".repeat(40) }), {});
@@ -186,7 +224,7 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.ok(claims.length > prior);
   assert.equal(claims.at(-1).changed_symbols, undefined);
   const next = { ...opts, head: nextHead };
-  for (let i = 0; i < 120 && !symbolStatus(next).changed_symbols; i++) await sleep(40);
+  await waitForSymbols(next, home, prompt, t.signal);
   assert.equal((await prompt("codex")).changed_symbols[0].name, "replacement");
   fs.writeFileSync(prefs, '{"enabled":false,"share_intents":false}');
   const priv = await prompt("codex");

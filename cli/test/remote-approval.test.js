@@ -113,6 +113,7 @@ async function hook(t, { local = { enabled: true, remote_control: true }, tool =
   t.after(() => { server.closeAllConnections(); server.close(); });
   const { port } = server.address();
   const home = fs.mkdtempSync(path.join(HOME, "hook-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
   fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ port, token: "t", ...local }));
   const session = "11112222-3333-4444-5555-666677778888";
