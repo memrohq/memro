@@ -164,6 +164,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	searchCtx, timings := engine.WithTimings(r.Context())
 	searchStart := time.Now()
 	resp, err := s.engine.Search(searchCtx, search, a.TenantID)
+	if busy(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Search operation failed")
@@ -325,6 +328,9 @@ func (s *Server) memoryGraph(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	g, err := s.engine.MemoryGraph(r.Context(), a.ID, a.TenantID, limit)
+	if busy(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("memory graph", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to load memory graph")
@@ -449,4 +455,15 @@ func perSession(v string) int {
 		return 0
 	}
 	return min(n, 50)
+}
+
+// busy answers a search that waited its whole turn for a slot (#520): 503 with
+// Retry-After, so clients back off instead of piling on.
+func busy(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, engine.ErrBusy) {
+		return false
+	}
+	w.Header().Set("Retry-After", "1")
+	httpError(w, http.StatusServiceUnavailable, "Search is busy; retry in a second")
+	return true
 }

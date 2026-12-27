@@ -43,6 +43,8 @@ type Engine struct {
 	cache    *ResultCache
 	now      func() time.Time
 	reranker Reranker
+	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
+	slotWait time.Duration
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -112,6 +114,11 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		}
 	}
 	metrics.SearchCacheMisses.Inc()
+	release, err := e.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	// Each list contributes more candidates than the caller asked for, so a
 	// strong match from one side can still beat weak matches from the other.
@@ -122,7 +129,6 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	trusted := make(map[uuid.UUID]bool)
 	var vec []float32
 	var hits []keywordHit
-	var err error
 	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
 		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
 	} else {

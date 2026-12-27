@@ -19,6 +19,10 @@ type Config struct {
 	BaseURL          string
 	DatabaseURL      string
 	DBMaxConns       int32
+	// DBWriteReserve connections are kept for writes: uncached searches use
+	// at most DBMaxConns - DBWriteReserve at once (#520).
+	DBWriteReserve int
+	SearchQueueWait time.Duration
 	DBMinConns       int32
 	MigrateOnStartup bool
 
@@ -125,6 +129,8 @@ func Load() Config {
 		Port:                      envInt("PORT", 8081),
 		DatabaseURL:               os.Getenv("DATABASE_URL"),
 		DBMaxConns:                int32(envInt("DB_MAX_CONNECTIONS", 20)),
+		DBWriteReserve:            envInt("DB_WRITE_RESERVE", 0),
+		SearchQueueWait:           time.Duration(envInt("SEARCH_QUEUE_WAIT_MS", 3000)) * time.Millisecond,
 		DBMinConns:                int32(envInt("DB_MIN_CONNECTIONS", 2)),
 		MigrateOnStartup:          envBool("MIGRATE_ON_STARTUP", true),
 		GraphWriteEdges:           envBool("GRAPH_WRITE_EDGES", false),
