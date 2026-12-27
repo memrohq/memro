@@ -283,7 +283,6 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   let scanStarted;
   const scanGate = new Promise((resolve) => { releaseScan = resolve; });
   const scanRequest = new Promise((resolve) => { scanStarted = resolve; });
-  let workerSettled = false;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -334,9 +333,10 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
       },
     });
     assert.ok(workerDone, "the detached worker starts before the hook returns");
-    workerDone.then(() => { workerSettled = true; }, () => { workerSettled = true; });
-    await scanRequest;
-    assert.equal(workerSettled, false, "worker waits for its active-claims response after PostToolUse returns");
+    await Promise.race([
+      scanRequest,
+      workerDone.then(() => assert.fail("worker exited before requesting active claims")),
+    ]);
     assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
     assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");

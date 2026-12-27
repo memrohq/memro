@@ -130,9 +130,9 @@ async function wake(api, claim, session, cwd) {
   return sent && prompts.length === 1 && prompts[0] === row.pane_id;
 }
 
-function invoke(hook, tool, event, env) {
+function invoke(hook, tool, event, env, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [hook, tool], { cwd: env.MEMRO_TEST_CWD, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [hook, tool], { cwd: env.MEMRO_TEST_CWD, env, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
@@ -250,7 +250,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
         if (group.matcher) assert.match(event.tool_name, new RegExp(group.matcher));
         if (adapter.id === "windsurf") assert.match(group[process.platform === "win32" ? "powershell" : "bash"], /memro-hook\.mjs" windsurf$/);
       }
-      return invoke(hook, adapter.id, event, childEnv);
+      return invoke(hook, adapter.id, event, childEnv, t.signal);
     };
     const sendUntil = async (event, condition) => {
       // Under the eight-worker suite, a hook process can return after its
