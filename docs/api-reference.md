@@ -14,7 +14,7 @@ optional, it defaults to the authenticated agent.
 
 - [Account](#account) · [Memories](#memories) · [Search](#search) ·
   [Memory engine](#memory-engine) · [Files](#files) · [Webhooks](#webhooks) ·
-  [Identities](#identities) · [API keys](#api-keys) · [Health](#health)
+  [Identities](#identities) · [API keys](#api-keys) · [Agent tokens](#agent-tokens) · [Health](#health)
 
 ---
 
@@ -458,6 +458,20 @@ request). API keys can't manage API keys (`403`).
 | `GET /api-keys` | `[{"id", "name", "prefix", "created_at", "last_used_at", "team_id"}]` (`team_id` null for a personal key) |
 | `POST /api-keys` | Body `{"name", "team_id"?}` (≤ 60 chars) → `{"id", "name", "prefix", "key"}`. `key` is shown only here. `team_id` makes a team key ([Authentication](authentication.md#team-keys-teammates-sharing-memory)); `403` unless you're a member. |
 | `DELETE /api-keys/{id}` | `204` |
+
+### Agent tokens
+
+A launcher (Dock, `memro run`) holding a person's API key gets one token per
+agent it starts ([ADR 0055](decisions/0055-agent-identity-and-trust-levels.md)).
+The token acts as that key, keeping its team access, under a session name the
+server chooses: `X-Session-Id` and `session_id` sent with the token are ignored.
+It can use memory, rules and coordination only.
+
+| | |
+|---|---|
+| `POST /agent-tokens` | API key only. Body `{"tool", "launcher", "workspace"?, "repo"?, "ttl_seconds"?}`; `tool` and `launcher` are lowercase names (`codex`, `dock`), `ttl_seconds` 60–86400 (default 8 hours) → `201 {"id", "token", "session", "expires_at"}`. `token` (`memro_agt_…`) is shown only here. |
+| `GET /agent-tokens` | `{"tokens": [{"id", "session", "launcher", "workspace", "repo", "created_at", "expires_at"}]}`: your live tokens, never the secrets. |
+| `DELETE /agent-tokens/{id}` | `204`. The token stops working at once. Revoking the API key that issued it ends it too. |
 
 Device login endpoints are described in
 [Authentication](authentication.md#device-login-how-npx-memro-connect-works).

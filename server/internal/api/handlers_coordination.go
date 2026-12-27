@@ -40,6 +40,9 @@ func (s *Server) normalizeCoordinationResource(ctx context.Context, scopeKey, re
 // different holders: the request's session_id, else X-Session-Id, else the
 // credential (API key or signing key), else the dashboard.
 func coordinationSession(r *http.Request, agent Agent, fromBody string) string {
+	if agent.AgentToken != nil { // the server named this agent; it can't speak as another (ADR 0055)
+		return agent.AgentToken.Session
+	}
 	if fromBody != "" {
 		return qualifyBareSession(store.NormalizeCoordinationSession(fromBody), agent)
 	}
