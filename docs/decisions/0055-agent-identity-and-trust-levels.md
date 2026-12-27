@@ -39,9 +39,13 @@ agent sends, and it acts only on the trust each level really provides.
    | L2 Isolated | Started by a trusted launcher in a sandbox (Dock), credential held outside the sandbox | Which workspace and run sent the request, behind an isolation boundary |
 
 2. **A trusted launcher, not self-registration.** An agent never registers its
-   own identity. Dock (or `memro run`) asks Memro for a run token when it
-   starts an agent, bound to the workspace, the run, the repo and a scope list.
-   Each run gets an immutable ID, separate from its display name.
+   own identity. Dock (or `memro run`) asks Memro for an agent token when it
+   starts an agent (`POST /agent-tokens`, with the person's key). The token is
+   random, stored hashed like an API key, short-lived and revocable at once.
+   It acts as the launcher's key, keeping its team access, but the server
+   picks the agent's session name (`codex:dock-3f9a2c1b`) and ignores any name
+   the agent sends. It can reach memory, rules and coordination only: never
+   keys, tokens, teams, accounts or connectors.
 
 3. **The launcher holds the credential.** In Dock, the host-side process holds
    the run token and authenticates the agent's requests for it. The agent
@@ -63,8 +67,8 @@ agent sends, and it acts only on the trust each level really provides.
 
 5. **Order of work.**
    - P0: #493 merges with its L0 limit documented.
-   - P1: Dock asks Memro for a run token per agent and authenticates the
-     agent's requests through its host-side process. P1 and the proxy are one
+   - P1: the server issues agent tokens (#495). Dock asks for one per agent
+     and authenticates the agent's requests through its host-side process. P1 and the proxy are one
      build: issuing tokens into the sandbox and pulling them out later is
      wasted work.
    - P2: the board and the audit log show each agent's level. Review and other
@@ -78,17 +82,24 @@ agent sends, and it acts only on the trust each level really provides.
 - **Per-agent keys for every window first.** Same-user agents can read each
   other's keys, so this adds attribution but no security, at the cost of key
   issuance and revocation for every window.
-- **A new signing scheme.** Run tokens and request signing (ADR 0005) already
-  exist; a third credential type adds surface for no new guarantee.
+- **Signed tokens issued by the server.** Run tokens already use Ed25519, but
+  a server-side signer needs a key to protect and cannot be revoked before it
+  expires without a database check anyway. A hashed token in the database does
+  both with less.
 - **Trusting names and auditing afterwards.** This is the L0 level today. It
   stays for agents nothing launched, but it cannot authorise anything that
   matters.
 
 ## Consequences
 
-- The server has to issue run tokens itself, not only Cloud, so a self-hosted
-  Dock can get one. The signing key and the issuance endpoint need their own
-  review.
+- Agent tokens are database tokens, not signed ones, so revoking is immediate
+  and no new signing key needs protecting. Cloud's signed `memro_run_` tokens
+  for hosted task workers stay as they are.
+- A token issued with the person's key proves which token sent a request (L1),
+  not that the agent is isolated. Any agent that can read the person's key can
+  ask for a token too. L2 also needs the launcher's key out of reach of agents
+  outside the sandbox (for example in the macOS keychain, readable only by
+  Dock); that is part of #496.
 - An agent's level must never be raised by anything the agent sends. Display
   names stay free text.
 - L2 is claimed only for what Dock really gives: gVisor and its egress
