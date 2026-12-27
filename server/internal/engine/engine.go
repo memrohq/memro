@@ -56,6 +56,7 @@ func (e *Engine) SetReranker(r Reranker) { e.reranker = r }
 // queryEmbedding returns nil (not an error) when semantic search is
 // unavailable, so callers fall back to keyword search.
 func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
+	defer since(ctx, "embed", time.Now())
 	if e.embed == nil || !e.embed.Enabled() {
 		return nil
 	}
@@ -104,6 +105,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		revision, cacheable = e.memoryRevision(ctx, q.AgentID, tenantID)
 		if cacheable {
 			if cached, ok := e.cache.Get(q, tenantID, revision); ok {
+				since(ctx, "cache-hit", time.Now())
 				metrics.SearchCacheHits.Inc()
 				return cached, nil
 			}
@@ -342,6 +344,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 // hybrid score for MMR selection; API result scores retain their original RRF
 // meaning.
 func (e *Engine) rerank(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, order []uuid.UUID, hybridScores map[uuid.UUID]float32) ([]uuid.UUID, map[uuid.UUID]float32, error) {
+	defer since(ctx, "rerank", time.Now())
 	n := min(50, len(order))
 	ids := order[:n]
 	rows, err := e.pool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
@@ -928,6 +931,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 }
 
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int) ([]uuid.UUID, error) {
+	defer since(ctx, "vector", time.Now())
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
 	sql := `SELECT m.id FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
 		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + `
@@ -968,6 +972,7 @@ const bm25K1, bm25B = 1.2, 0.75
 // order; past that a very common word can crowd out the best match. Drop
 // common words from the match first if agents grow that large.
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
+	defer since(ctx, "keyword", time.Now())
 	args := []any{q.AgentID, tenantID, q.Query, limit}
 	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
 	// Compute each document frequency once. With stale planner statistics,
@@ -1008,6 +1013,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 // loadResults loads the memories in ids, in that order, with their scores and,
 // when vec is the query's embedding, their cosine similarity to it.
 func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uuid.UUID]float32, vec []float32) ([]domain.SearchResult, error) {
+	defer since(ctx, "load", time.Now())
 	results := []domain.SearchResult{}
 	if len(ids) == 0 {
 		return results, nil
