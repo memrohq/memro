@@ -330,3 +330,16 @@ test("task done and task link call the finish and update endpoints", async () =>
   ]);
   await assert.rejects(taskCommand(["link", "t3", "not-a-pr"], opts), /Usage: memro task link/);
 });
+
+test("task commands name the agent's session; an agent can request changes but not approve (#492)", async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push({ url, init });
+    if (init.method === "GET") return new Response(JSON.stringify({ id: "t-1", attempt: { attempt_id: "att-1" } }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  };
+  const deps = { api: "https://memro.test", key: "agent-fake", humanToken: "", session: "claude-code:lead", fetchImpl, out: () => {} };
+  await taskCommand(["changes", "t-1", "rank", "by", "repo"], deps);
+  assert.ok(requests.every(({ init }) => init.headers.Authorization === "Bearer agent-fake" && init.headers["X-Session-Id"] === "claude-code:lead"));
+  await assert.rejects(taskCommand(["approve", "t-1"], deps), /signed in as yourself/);
+});

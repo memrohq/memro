@@ -23,7 +23,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
@@ -2315,4 +2315,32 @@ test("task text keeps no secrets: named variables, flags and keys", async () => 
   }
   assert.match(out, /GITHUB_TOKEN=\[redacted\]/);
   assert.equal(redactTask("fix the token refresh test"), "fix the token refresh test", "plain words stay");
+});
+
+test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async () => {
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-"));
+  try {
+    const session = "claude-code:abc";
+    const hooks = path.join(process.env.MEMRO_HOME, ".memro", "hooks");
+    fs.mkdirSync(hooks, { recursive: true });
+    assert.equal(await recoveryNote({}, session, { tasks: [] }), null, "nothing to recover");
+    fs.writeFileSync(path.join(hooks, "task-claude-code_abc.txt"), "Fix the inbox");
+    fs.writeFileSync(path.join(hooks, "edits-claude-code_abc.json"), JSON.stringify([{ resource: "memro/cli/src/hook.js", checkout: "/x" }, { resource: "memro/cli/src/hook.js", checkout: "/y" }]));
+    const out = await recoveryNote({}, session, { tasks: [
+      { id: "tsk_1", assignee: session, state: "ready", title: "Rank recall" },
+      { id: "tsk_2", assignee: session, state: "completed", title: "Old" },
+      { id: "tsk_3", assignee: "codex:x", state: "ready", title: "Not mine" },
+    ] });
+    const note = out.hookSpecificOutput.additionalContext;
+    assert.equal(out.hookSpecificOutput.hookEventName, "SessionStart");
+    assert.match(note, /you are claude-code:abc/);
+    assert.match(note, /Your task: Fix the inbox/);
+    assert.match(note, /haven't committed: memro\/cli\/src\/hook\.js$/m);
+    assert.match(note, /tsk_1 \(ready\): Rank recall/);
+    assert.doesNotMatch(note, /tsk_2|tsk_3/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
 });

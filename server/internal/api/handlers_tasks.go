@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -197,6 +198,59 @@ func (s *Server) taskCanReview(a Agent, t *store.Task) bool {
 	}
 	return s.taskReviewer(a, t)
 }
+
+// taskNotice puts a task change in an agent's inbox (#492), so the agent that
+// created a task hears when it is done and the worker hears its review, without
+// the person relaying it. Only agent sessions have an inbox a hook reads.
+func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text string) {
+	from := taskSession(r, a)
+	if t == nil || to == "" || to == from || !strings.Contains(to, ":") || strings.HasPrefix(to, "key:") || strings.HasPrefix(to, "sig:") || strings.HasPrefix(to, "any:") {
+		return
+	}
+	title := t.Title
+	if len(title) > 120 {
+		title = title[:120] + "…"
+	}
+	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s", t.ID, title, text))
+	if len(msg) > 1000 {
+		msg = msg[:1000] + "…"
+	}
+	if _, err := s.store.LogIntent(r.Context(), t.ScopeKey, "inbox/"+to, a.ID, from, msg, 2*time.Hour, false); err != nil {
+		slog.Warn("task notice not delivered", "task", t.ID, "err", err)
+		return
+	}
+	s.changed(t.ScopeKey)
+}
+
+// taskCreator is the agent session that created t, or "".
+func taskCreator(t *store.Task) string {
+	if t == nil || t.CreatedBy.Kind != "agent" || t.CreatedBy.Session == nil {
+		return ""
+	}
+	return *t.CreatedBy.Session
+}
+
+// taskWorkerSession is who works on t: the current attempt's worker, else a named assignee.
+func taskWorkerSession(t *store.Task) string {
+	if t == nil {
+		return ""
+	}
+	if t.Attempt != nil && t.Attempt.Worker.Session != "" {
+		return t.Attempt.Worker.Session
+	}
+	return t.Assignee
+}
+
+// agentReviewer: a task created with review "agent" can be sent back with
+// changes by the agent that created it, never by the agent that did the work
+// (#492). Approval stays with a person.
+func agentReviewer(r *http.Request, a Agent, t *store.Task, decision string) bool {
+	if decision != "changes" || a.Via == "session" || t.Review != "agent" || t.CreatedBy.UserID == nil || a.UserID == nil || a.UserID.String() != *t.CreatedBy.UserID {
+		return false
+	}
+	me := taskSession(r, a)
+	return me != "" && me == taskCreator(t) && me != taskWorkerSession(t)
+}
 func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {
@@ -381,6 +435,17 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(t.ScopeKey)
+	done := "is done"
+	if t.State == "cancelled" {
+		done = "was cancelled"
+	}
+	if req.PRURL != "" {
+		done += ": " + req.PRURL
+	}
+	if note := safeTaskText(req.Note); note != "" {
+		done += ". " + note
+	}
+	s.taskNotice(r, a, t, taskCreator(t), done+".")
 	writeRedactedJSON(w, 200, t)
 }
 
@@ -704,6 +769,12 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.changed(scope)
+	switch t.State {
+	case "review_required":
+		s.taskNotice(r, a, t, taskCreator(t), "is ready for review: `npx memro-cli task approve "+t.ID+"` or `npx memro-cli task changes "+t.ID+" \"<what to fix>\"`.")
+	case "failed", "completed":
+		s.taskNotice(r, a, t, taskCreator(t), t.State+".")
+	}
 	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request) {
@@ -744,6 +815,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.changed(scope)
+	s.taskNotice(r, a, t, taskCreator(t), "has a question: "+req.Text)
 	writeRedactedJSON(w, 200, t)
 }
 
@@ -823,9 +895,6 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.humanSession(w, a) {
-		return
-	}
 	if !s.taskWriteAllowed(w, a) {
 		return
 	}
@@ -854,7 +923,11 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 404, "Task not found")
 		return
 	}
-	if !s.taskCanReview(a, t) {
+	byAgent := agentReviewer(r, a, t, req.Decision)
+	if !byAgent && !s.humanSession(w, a) {
+		return
+	}
+	if !byAgent && !s.taskCanReview(a, t) {
 		httpError(w, 403, "Only the configured reviewer, task owner, or team owner/admin may review")
 		return
 	}
@@ -862,7 +935,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if req.Decision == "changes" {
 		to = "changes_requested"
 	}
-	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, ""))
+	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
@@ -876,6 +949,14 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(scope)
+	verdict := "was approved"
+	if to == "changes_requested" {
+		verdict = "needs changes"
+	}
+	if req.Note != "" {
+		verdict += ": " + req.Note
+	}
+	s.taskNotice(r, a, updated, taskWorkerSession(t), verdict+".")
 	writeRedactedJSON(w, 200, updated)
 }
 func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request) {

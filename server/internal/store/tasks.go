@@ -1098,7 +1098,17 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 		if attemptID == "" || current != attemptID {
 			return nil, ErrTaskStaleAttempt
 		}
-		if actor.Kind != "human" || deref(actor.UserID) == "" || (t.Reviewer != nil && *t.Reviewer != *actor.UserID) {
+		// The agent that created a review "agent" task may send it back with
+		// changes (#492); approving, which lets the work land, stays a person's.
+		agentChanges := to == "changes_requested" && t.Review == "agent" && actor.Kind == "agent" && deref(actor.Session) != "" &&
+			deref(actor.Session) == deref(t.CreatedBy.Session) && deref(actor.UserID) == deref(t.CreatedBy.UserID) && deref(actor.UserID) != ""
+		if agentChanges {
+			if err = loadTaskAttempt(ctx, tx, t, current); err != nil {
+				return nil, err
+			}
+			agentChanges = t.Attempt == nil || t.Attempt.Worker.Session != deref(actor.Session)
+		}
+		if !agentChanges && (actor.Kind != "human" || deref(actor.UserID) == "" || (t.Reviewer != nil && *t.Reviewer != *actor.UserID)) {
 			return nil, ErrTaskTransition
 		}
 		result = t.Result

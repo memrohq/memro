@@ -16,7 +16,7 @@ import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
-import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
+import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
@@ -1236,7 +1236,19 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
 }
 
 async function plan(opts) {
-  const cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+  let cwd = "";
+  try { cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { /* not in a repo */ }
+  if (!cwd) {
+    // A folder holding several repos or worktrees: one plan per repo the paths are in.
+    const roots = planRoots(opts.args);
+    if (!roots.size) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
+    for (const [root, args] of roots) await planIn({ ...opts, args }, root);
+    return;
+  }
+  return planIn(opts, cwd);
+}
+
+async function planIn(opts, cwd) {
   const paths = normalizePlanPaths(opts.args, cwd);
   if (!paths.length) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
   const branch = execFileSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, encoding: "utf8" }).trim();
@@ -1963,7 +1975,9 @@ async function runCommand(opts) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, humanToken: personToken(api), out: (value) => {
+      let session = "";
+      try { session = senderOf(opts.from, opts.env); } catch { /* an agent without --from: the server uses its key */ }
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session: session === "user" ? "" : session, out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });
