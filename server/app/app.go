@@ -124,6 +124,13 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	slog.Info("embedding provider", "name", provider.Name(), "model", provider.Model(), "enabled", provider.Enabled())
 	ix := indexer.New(st, provider)
 	eng := engine.New(pool, provider, ix)
+	// Off unless DB_WRITE_RESERVE is set: on a laptop the 210-agent benchmark
+	// was too noisy to show a gain, so it is measured on CI first (#520).
+	if reserve := cfg.DBWriteReserve; reserve > 0 {
+		slots := max(1, int(cfg.DBMaxConns)-reserve)
+		eng.SetSearchLimit(slots, cfg.SearchQueueWait)
+		slog.Info("search limit", "slots", slots, "write_reserve", reserve)
+	}
 	if cfg.SearchRerankEnabled && cfg.SearchRerankURL != "" {
 		eng.SetReranker(engine.NewHTTPReranker(cfg.SearchRerankURL))
 	} else if cfg.SearchRerankEnabled {
