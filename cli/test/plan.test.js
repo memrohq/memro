@@ -139,5 +139,9 @@ test("plan from a folder of repos groups each path by its repo (#492)", () => {
   assert.deepEqual([...roots.keys()].sort(), [path.join(top, "api"), path.join(top, "web")]);
   assert.deepEqual(roots.get(path.join(top, "api")), [path.join(top, "api/src"), path.join(top, "api/README.md")]);
   assert.throws(() => planRoots(["notes.txt"], top), /isn't inside a Git repo/);
+  // CodeRabbit on #493: a whole repo is ".", and a name starting with ".." is a file, not a parent.
+  const api = path.join(top, "api");
+  assert.deepEqual(normalizePlanPaths(planRoots(["api", "api/..cache/x.js", "api/../web/y.js"], top).get(api), api), [".", "..cache/x.js"]);
+  assert.equal(pathsOverlap(".", "src/a.js"), true);
   fs.rmSync(top, { recursive: true, force: true });
 });

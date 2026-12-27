@@ -25,8 +25,9 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
       if (!file) return "";
       if (path.isAbsolute(file)) {
         const relative = path.relative(root, path.resolve(file));
-        if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return "";
-        file = relative;
+        // ".." is a parent folder; "..cache" is a file name. The repo itself is ".", all of it.
+        if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return "";
+        file = relative || ".";
       }
       file = cleanPath(file);
       if (!file || file === ".." || file.startsWith("../") || file.includes("/../")) return "";
@@ -52,7 +53,7 @@ export function planRoots(paths, cwd = process.cwd()) {
 export function pathsOverlap(a, b) {
   const left = cleanPath(a);
   const right = cleanPath(b);
-  return Boolean(left && right && (left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
+  return Boolean(left && right && (left === right || left === "." || right === "." || left.startsWith(`${right}/`) || right.startsWith(`${left}/`)));
 }
 
 export function encodePlan({ paths, branch, checkout, inferred = false }) {

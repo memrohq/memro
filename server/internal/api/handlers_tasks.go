@@ -211,7 +211,12 @@ func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text st
 	if len(title) > 120 {
 		title = title[:120] + "…"
 	}
-	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s", t.ID, title, text))
+	if pr := taskPR(t); pr != "" && !strings.Contains(text, pr) {
+		text += " PR: " + pr
+	}
+	// The time keeps each round its own message: the store merges a repeat of
+	// the same text within ten minutes, and the reader skips one it has read.
+	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s (%s)", t.ID, title, text, t.UpdatedAt.UTC().Format("15:04:05 UTC")))
 	if len(msg) > 1000 {
 		msg = msg[:1000] + "…"
 	}
@@ -220,6 +225,14 @@ func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text st
 		return
 	}
 	s.changed(t.ScopeKey)
+}
+
+// taskPR is t's saved PR link, or "".
+func taskPR(t *store.Task) string {
+	if t.Result == nil || t.Result.PRURL == nil {
+		return ""
+	}
+	return *t.Result.PRURL
 }
 
 // taskCreator is the agent session that created t, or "".
@@ -243,7 +256,9 @@ func taskWorkerSession(t *store.Task) string {
 
 // agentReviewer: a task created with review "agent" can be sent back with
 // changes by the agent that created it, never by the agent that did the work
-// (#492). Approval stays with a person.
+// (#492). Session labels are chosen by the caller, so this guards against an
+// agent's mistakes, not against another agent of the same person: the most a
+// forged label can do is send work back. Approval stays with a person.
 func agentReviewer(r *http.Request, a Agent, t *store.Task, decision string) bool {
 	if decision != "changes" || a.Via == "session" || t.Review != "agent" || t.CreatedBy.UserID == nil || a.UserID == nil || a.UserID.String() != *t.CreatedBy.UserID {
 		return false
@@ -439,7 +454,9 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 	if t.State == "cancelled" {
 		done = "was cancelled"
 	}
-	if req.PRURL != "" {
+	if pr := taskPR(t); pr != "" {
+		done += ": " + pr
+	} else if req.PRURL != "" {
 		done += ": " + req.PRURL
 	}
 	if note := safeTaskText(req.Note); note != "" {

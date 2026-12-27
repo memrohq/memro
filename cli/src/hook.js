@@ -1260,7 +1260,7 @@ export function briefing(claims, session, repo, prompt = "") {
   return [
     `Memro: other agents are working in ${repo} right now. Go ahead with your task: files nobody holds are free, and ${WAITS} ${NAMES}`,
     ...lines, ...clashes,
-    "To hand one of them work: `npx memro-cli task add \"<title>\" --assign <agent> --brief \"<what to do>\"`. Memro tells you when it's done; send corrections with `npx memro-cli send <agent> \"<message>\"`.",
+    `To hand one of them work: \`npx memro-cli task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Memro tells you when it's done; send corrections with \`npx memro-cli send <agent> "<message>"\`.`,
   ].join("\n");
 }
 
@@ -1349,6 +1349,7 @@ export async function recoveryNote(cfg, session, { tasks: listed } = {}) {
   const OPEN = new Set(["ready", "queued", "running", "blocked", "waiting_for_input", "changes_requested", "review_required", "needs_attention"]);
   const tasks = listed ?? (await call(cfg, `/coordination/tasks?assignee=${encodeURIComponent(session)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks ?? [];
   const mine = tasks.filter((t) => t.assignee === session && OPEN.has(t.state)).slice(0, 5);
+  try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
   const files = [...new Set(readEdits(session).map((e) => e.resource).filter(Boolean))].slice(0, 20);
   const task = readTask(session);
   if (!task && !files.length && !mine.length) return null;

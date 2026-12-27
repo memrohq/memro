@@ -310,7 +310,7 @@ export function taskListText(result) {
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), session = "", fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -354,7 +354,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
   const response = await fetchImpl(`${api}${route}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${key}`, ...(session ? { "X-Session-Id": session } : {}), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const raw = await response.text();
@@ -1970,14 +1970,15 @@ async function runCommand(opts) {
     case "run": return run(opts, { dim: ui.c.dim });
     case "task": {
       const { api, key } = account(opts);
+      let session = "";
+      try { session = senderOf(opts.from, opts.env); } catch { /* an agent without --from: the server uses its key */ }
+      if (session === "user") session = "";
       if (["new", "check"].includes(opts.args[0])) {
-        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), out: (value) => {
+        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), session, out: (value) => {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      let session = "";
-      try { session = senderOf(opts.from, opts.env); } catch { /* an agent without --from: the server uses its key */ }
-      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session: session === "user" ? "" : session, out: (value) => {
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

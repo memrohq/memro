@@ -2326,7 +2326,14 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     fs.mkdirSync(hooks, { recursive: true });
     assert.equal(await recoveryNote({}, session, { tasks: [] }), null, "nothing to recover");
     fs.writeFileSync(path.join(hooks, "task-claude-code_abc.txt"), "Fix the inbox");
-    fs.writeFileSync(path.join(hooks, "edits-claude-code_abc.json"), JSON.stringify([{ resource: "memro/cli/src/hook.js", checkout: "/x" }, { resource: "memro/cli/src/hook.js", checkout: "/y" }]));
+    // A real checkout: one file still changed, one already committed (dropped).
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-repo-"));
+    const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+    g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
+    fs.writeFileSync(path.join(repo, "done.js"), "1\n"); g("add", "done.js"); g("commit", "-qm", "base");
+    fs.writeFileSync(path.join(repo, "hook.js"), "2\n");
+    const changed = locate(path.join(repo, "hook.js"), repo).resource, committed = locate(path.join(repo, "done.js"), repo).resource;
+    fs.writeFileSync(path.join(hooks, "edits-claude-code_abc.json"), JSON.stringify([changed, changed, committed].map((resource) => ({ resource, checkout: repo + "@mac" }))));
     const out = await recoveryNote({}, session, { tasks: [
       { id: "tsk_1", assignee: session, state: "ready", title: "Rank recall" },
       { id: "tsk_2", assignee: session, state: "completed", title: "Old" },
@@ -2336,7 +2343,9 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.equal(out.hookSpecificOutput.hookEventName, "SessionStart");
     assert.match(note, /you are claude-code:abc/);
     assert.match(note, /Your task: Fix the inbox/);
-    assert.match(note, /haven't committed: memro\/cli\/src\/hook\.js$/m);
+    assert.match(note, new RegExp(`haven't committed: ${changed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.doesNotMatch(note, /done\.js/);
+    fs.rmSync(repo, { recursive: true, force: true });
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.doesNotMatch(note, /tsk_2|tsk_3/);
   } finally {

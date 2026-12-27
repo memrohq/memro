@@ -553,10 +553,18 @@ func decomposeQuery(query string) []string {
 // (#492: a project's own notes lost to older global ones).
 const projectBoost = 0.5
 
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // preferProject lifts the current project's candidates in each score map and
 // returns order sorted by the last map, the one selection uses.
 func (e *Engine) preferProject(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, order []uuid.UUID, maps ...map[uuid.UUID]float32) ([]uuid.UUID, error) {
-	rows, err := e.pool.Query(ctx, `SELECT id FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3 AND project_id = $4`, order, q.AgentID, tenantID, q.ProjectID)
+	// The candidates are already the ones this caller may see, a teammate's included.
+	rows, err := e.pool.Query(ctx, `SELECT id FROM memories WHERE id = ANY($1) AND project_id = $2`, order, q.ProjectID)
 	if err != nil {
 		return nil, err
 	}
@@ -570,7 +578,9 @@ func (e *Engine) preferProject(ctx context.Context, q domain.SearchQuery, tenant
 			lo, hi = min(lo, m[id]), max(hi, m[id])
 		}
 		for _, id := range own {
-			m[id] += (hi - lo) * projectBoost
+			// Half the range lifts it over weaker global matches in a large pool;
+			// a tenth of its own score lets it pass a close one in a small pool, or a tie.
+			m[id] += max((hi-lo)*projectBoost, abs32(m[id])*0.1, 1e-6)
 		}
 	}
 	selection := maps[len(maps)-1]
