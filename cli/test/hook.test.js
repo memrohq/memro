@@ -2353,9 +2353,12 @@ test("after compaction the agent is told its task, uncommitted files and assigne
 test("only the program a command runs makes it a test run (#491)", () => {
   for (const c of ["npm test", "cd cli && npm test", "FOO=1 go test ./...", "timeout 60 cargo test", "npx vitest run",
     "./node_modules/.bin/vitest", "node --test test/a.test.js", "uv run pytest -q", "python3 -m pytest", "flutter test",
-    "(cd app && dart test)", "npm run test -- --watch=false", "./gradlew test"]) assert.equal(isTestCommand(c), true, c);
+    "(cd app && dart test)", "npm run test -- --watch=false", "./gradlew test",
+    // CodeRabbit on #494: wrapper options, newlines, shell keywords, Node options with values
+    "timeout --signal=TERM 60 cargo test", "env -i npm test", "nice -n 5 pytest", "npx --no-install vitest run",
+    "cd cli\nnpm test", "if [ -f package.json ]; then npm test; fi", "node --import x --test"]) assert.equal(isTestCommand(c), true, c);
   for (const c of ["npx memro-cli plan lib/a.dart test/b.dart", 'rg -n "flutter test" lib', "cat docs/vitest.md", "echo go test",
-    'git commit -m "npm test passes; go test too"', "grep -r jest src"]) assert.equal(isTestCommand(c), false, c);
+    'git commit -m "npm test passes; go test too"', "grep -r jest src", "node example.js --test"]) assert.equal(isTestCommand(c), false, c);
 });
 
 test("in a shared checkout each session is credited only with the files it edited (#491)", () => {

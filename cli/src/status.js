@@ -144,7 +144,8 @@ export function changedRanges(cwd) {
   const mergeBase = picked.length > 1 ? git(...NEWEST, ...picked).trim() || picked[0] : picked[0];
   if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
-  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
+  const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").trim();
+  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(common ? path.dirname(common) : top);
   const diff = git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--");
   const out = [];
   let current = null;
@@ -227,8 +228,9 @@ async function computeChangedRangesAsync(root, head) {
     }
     resolve(stdout || "");
   }));
-  const [topRaw, branchRaw, remoteRaw] = await Promise.all([
+  const [topRaw, branchRaw, remoteRaw, commonRaw] = await Promise.all([
     git("rev-parse", "--show-toplevel"), git("branch", "--show-current"), git("remote", "get-url", "origin"),
+    git("rev-parse", "--path-format=absolute", "--git-common-dir"),
   ]);
   const top = topRaw.trim();
   // A checkout git refuses (e.g. "dubious ownership" under another user) is unknown, not clean (#491).
@@ -252,7 +254,9 @@ async function computeChangedRangesAsync(root, head) {
     git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
   ]);
   const remote = remoteRaw.trim();
-  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
+  // Without a remote, the main checkout's folder, as file claims name it (hook.js locate).
+  const common = commonRaw.trim();
+  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(common ? path.dirname(common) : top);
   const out = [];
   let current = null;
   for (const line of diff.split("\n")) {

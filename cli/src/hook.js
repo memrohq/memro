@@ -687,7 +687,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
     now_at: details.now ? new Date(now).toISOString() : (details.newPrompt ? "" : previous.now_at || ""),
     results: { commits, files_changed: snapshot.error ? null : changed.length, prs, tests },
-    ...(snapshot.error ? { git_error: snapshot.error } : {}),
+    ...(snapshot.error ? { git_error: redactTask(snapshot.error) } : {}),
     conflicts,
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
@@ -840,8 +840,10 @@ function commandOf(input) {
 
 // Only the program a command runs counts, not words in its arguments (#491):
 // `memro plan a.dart test/b.dart`, `rg "flutter test"` and `cat vitest.md` are not tests.
-const TEST_PROGRAM = /^(?:node(?:\.exe)?\s(?:.*\s)?--test\b|(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test\b|(?:go|cargo|dart|flutter|deno|mvn|mvnw|gradle|gradlew|swift)(?:\.\w+)?\s+test\b|pytest\b|py\.test\b|python[\d.]*(?:\.exe)?\s+-m\s+pytest\b|jest\b|vitest\b|playwright\s+test\b)/i;
-const RUNS_PROGRAM = /^(?:\w+=\S*\s+|(?:env|time|nice|command|exec|xvfb-run|npx(?:\s+-y|\s+--yes)?|bunx|pnpm\s+(?:exec|dlx)|yarn\s+(?:exec|dlx)|uv\s+run|poetry\s+run|pipenv\s+run)\s+|timeout\s+\S+\s+|[({]\s*)/i;
+const TEST_PROGRAM = /^(?:node(?:\.exe)?(?:\s+(?:--import|--require|-r|--loader|--experimental-loader|--env-file)\s+\S+|\s+-[^\s]+)*?\s+--test\b|(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test\b|(?:go|cargo|dart|flutter|deno|mvn|mvnw|gradle|gradlew|swift)(?:\.\w+)?\s+test\b|pytest\b|py\.test\b|python[\d.]*(?:\.exe)?\s+-m\s+pytest\b|jest\b|vitest\b|playwright\s+test\b)/i;
+// What runs a program without being it: variables, wrappers with their options
+// (`timeout --signal=TERM 60`, `nice -n 5`, `npx --no-install`), shell keywords.
+const RUNS_PROGRAM = /^(?:\w+=\S*\s+|(?:env|time|command|exec|xvfb-run|npx|bunx|pnpm\s+(?:exec|dlx)|yarn\s+(?:exec|dlx)|uv\s+run|poetry\s+run|pipenv\s+run)(?:\s+-[^\s]+)*\s+|nice(?:\s+-n\s+\S+|\s+-[^\s]+)*\s+|timeout(?:\s+-[^\s]+)*\s+\S+\s+|(?:then|do|else|elif|!)\s+|[({]\s*)/i;
 export function isTestCommand(command = "") {
   // Quoted text is one word: a quoted program path still names the program,
   // and separators or test words inside quoted arguments count for nothing.
@@ -854,8 +856,9 @@ export function isTestCommand(command = "") {
 }
 
 function testStatus(input, previous) {
-  const command = commandOf(input).replace(/\s+/g, " ").trim();
-  const isTest = isTestCommand(command);
+  const raw = commandOf(input);
+  const command = raw.replace(/\s+/g, " ").trim();
+  const isTest = isTestCommand(raw); // newlines separate commands: keep them for detection
   const old = previous.test || { command: "", ok: null, at: "" };
   if (!isTest) return old;
   const response = input.tool_response ?? input.tool_result ?? input.output;
@@ -1819,6 +1822,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const event = input.hook_event_name;
   if (event === "PostToolUse") {
     const now = activityStep(input, tool);
+    // Committed files are no longer this session's uncommitted edits: drop them
+    // now, not at Stop, so other sessions are credited with later changes (#491).
+    if (coordination.gitCommandSegments(commandOf(input), input.cwd).some((invocation) => gitOperation(invocation) === "commit")) {
+      try { pruneEdits(session); } catch { /* pruned again at Stop */ }
+    }
     await refreshToolStatus(input, cfg, session, tool, now, workspaceFor);
     // What the agent tells the user between tool calls (the lines a terminal
     // shows), then this tool call as a step. Every call is shared: PreToolUse
