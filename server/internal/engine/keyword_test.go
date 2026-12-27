@@ -5,6 +5,9 @@ package engine_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +56,18 @@ func TestKeywordSearchRanksRareWordsFirst(t *testing.T) {
 		insert(c)
 	}
 
+	// The mock embeds the otherwise unrelated lunch note as a semantic-only
+	// match. A failed model call must still return the BM25 results.
+	if _, err := pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id,tenant_id,agent_id,model,dims,embedding)
+ SELECT id,tenant_id,agent_id,'fixture',2,'[1,0]' FROM memories WHERE agent_id=$1 AND content LIKE 'Lunch%'`, agentID); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
+	}))
+	defer host.Close()
 	for _, mode := range []string{"keyword", "hybrid"} {
 		resp, err := eng.Search(ctx, domain.SearchQuery{AgentID: agentID, Query: "Which project runs on Kubernetes?", Limit: 5, Mode: mode}, tenantID)
 		if err != nil {
@@ -69,5 +84,23 @@ func TestKeywordSearchRanksRareWordsFirst(t *testing.T) {
 				t.Errorf("%s: a memory with none of the words was returned", mode)
 			}
 		}
+	}
+
+	query := domain.SearchQuery{AgentID: agentID, Query: "Which project runs on Kubernetes?", Limit: 6, Mode: "hybrid"}
+	search := func(url string) []domain.SearchResult {
+		t.Helper()
+		e := engine.New(pool, embed.New("openai", "fixture", "test", "", url, 8), nil)
+		resp, err := e.Search(ctx, query, tenantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Results
+	}
+	if results := search(host.URL); len(results) != 6 || calls.Load() != 1 {
+		t.Fatalf("hybrid lost candidates: %d results, %d model calls", len(results), calls.Load())
+	}
+	host.Close()
+	if results := search(host.URL); len(results) != 5 || results[0].Content != "The staging cluster runs on Kubernetes since March." {
+		t.Fatalf("unexpected keyword fallback: %+v", results)
 	}
 }
