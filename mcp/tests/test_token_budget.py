@@ -82,7 +82,8 @@ def test_compact_recall_preserves_text_and_session_contexts():
         raw = srv._run_tool(agent, "s", name, args).content[0].text
         items = json.loads(raw)
         assert items[0]["content"] == results[0]["content"]
-        assert raw == json.dumps(items, separators=(",", ":"))
+        assert raw == json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+        assert "東京" in raw
         client.results = {"results": results, "contexts": contexts}
         raw = srv._run_tool(agent, "s", name, {**args, "context_mode": "session"}).content[0].text
         assert json.loads(raw) == {"results": items, "contexts": contexts}
