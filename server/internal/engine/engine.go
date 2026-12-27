@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -35,15 +36,16 @@ type Indexer interface {
 }
 
 type Engine struct {
-	pool     *pgxpool.Pool
-	embed    *embed.Provider
-	indexer  Indexer
-	cache    *ResultCache
-	now      func() time.Time
-	reranker Reranker
-	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
-	slotWait time.Duration
-	owners   *ownerSlots
+	iterative atomic.Pointer[bool]
+	pool      *pgxpool.Pool
+	embed     *embed.Provider
+	indexer   Indexer
+	cache     *ResultCache
+	now       func() time.Time
+	reranker  Reranker
+	slots     chan struct{} // uncached searches using the database (SetSearchLimit)
+	slotWait  time.Duration
+	owners    *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -970,30 +972,15 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
 	defer since(ctx, "vector", time.Now())
-	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
-	sql := `SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args, true) + `
-		ORDER BY e.embedding <=> $3 LIMIT $5`
-	rows, err := e.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, fmt.Errorf("semantic search: %w", err)
-	}
-	defer rows.Close()
-	var ids []uuid.UUID
-	distances := make(map[uuid.UUID]float64, limit)
-	for rows.Next() {
-		var id uuid.UUID
-		var distance float64
-		var ok bool
-		if err := rows.Scan(&id, &ok, &distance); err != nil {
-			return nil, err
+	if indexedDimension(len(vec)) && e.iterativeScans(ctx) {
+		ids, err := e.queryVectors(ctx, q, tenantID, vec, limit, true)
+		if err != nil || len(ids) >= limit {
+			return ids, err
 		}
-		trusted[id] = ok
-		distances[id] = distance
-		ids = append(ids, id)
+		// A selective tenant/project filter can exhaust the iterative scan.
+		// Repeat exactly with identical scope instead of returning a short page.
 	}
-	preferEvidence(ids, distances, trusted)
-	return ids, rows.Err()
+	return e.queryVectors(ctx, q, tenantID, vec, limit, false)
 }
 
 type keywordHit struct {
