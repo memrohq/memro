@@ -19,17 +19,19 @@ export function coordinatorHome(t, prefix) {
 // Register at spawn time, before any assertion. Only signal a ChildProcess
 // owned by this test, never a PID read from disk.
 export function trackCoordinator(t, child) {
-  t.after(async () => {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    child.ref();
-    const exited = once(child, "exit");
-    const force = setTimeout(() => child.kill("SIGKILL"), 5000);
-    try {
-      child.kill();
-      await exited;
-    } finally {
-      clearTimeout(force);
-    }
-  });
+  t.after(() => stopCoordinator(child));
   return child;
+}
+
+export async function stopCoordinator(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  child.ref();
+  const exited = once(child, "exit");
+  const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+  try {
+    child.kill();
+    await exited;
+  } finally {
+    clearTimeout(force);
+  }
 }
