@@ -5,6 +5,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/memrohq/memro/server/internal/domain"
+	"github.com/memrohq/memro/server/internal/metrics"
 )
 
 // Two independent shortlists prevent a busy keyword from crowding out
@@ -68,11 +70,18 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 	cfg.Enabled, cfg.UpdatesOnly = true, true
 	seen := make(map[[2]uuid.UUID]bool)
 	var patterns []string
-	report := func(newer, older uuid.UUID) {
+	var sources, targets []uuid.UUID
+	var scores []float32
+	var metadata []string
+	collect := func(newer, older uuid.UUID, score float32, meta json.RawMessage) {
 		pair := [2]uuid.UUID{newer, older}
 		if !seen[pair] {
 			patterns = append(patterns, fmt.Sprintf("Confirmed supersession between memories %s and %s", newer, older))
 			seen[pair] = true
+			sources = append(sources, newer)
+			targets = append(targets, older)
+			scores = append(scores, score)
+			metadata = append(metadata, string(meta))
 		}
 	}
 	var ids, versions []uuid.UUID
@@ -88,10 +97,25 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 		ids = append(ids, m.ID)
 		versions = append(versions, jobs[i].generation)
 		if (m.MemoryType == domain.Profile || m.MemoryType == domain.Semantic || m.MemoryType == domain.Episodic) && m.Confidence > 0.3 && candidateConfirmed(m.FactStatus, "") {
-			if err := linkEntities(ctx, tx, m, cfg, report); err != nil {
+			if err := linkEntities(ctx, tx, m, cfg, collect); err != nil {
 				return nil, err
 			}
 		}
+	}
+	// All jobs in a turn belong to one owner. Write each directed pair once,
+	// even when both ends were queued or the save path already linked them.
+	if len(sources) > 0 {
+		owner := jobs[0].memory
+		tag, err := tx.Exec(ctx, `INSERT INTO memory_relations
+ (id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,metadata,created_by)
+ SELECT gen_random_uuid(),$1,src,dst,'updates',score,meta::jsonb,$2
+ FROM unnest($3::uuid[],$4::uuid[],$5::real[],$6::text[]) AS edges(src,dst,score,meta)
+ ON CONFLICT (source_memory_id,target_memory_id,relation_type) DO NOTHING`,
+			owner.TenantID, owner.AgentID, sources, targets, scores, metadata)
+		if err != nil {
+			return nil, err
+		}
+		metrics.GraphEdgesCreated.WithLabelValues("updates").Add(float64(tag.RowsAffected()))
 	}
 	// A simultaneous edit or embedding completion must remain queued.
 	_, err := tx.Exec(ctx, `DELETE FROM memory_upkeep j USING unnest($1::uuid[],$2::uuid[]) AS done(id,version)

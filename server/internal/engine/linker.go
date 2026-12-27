@@ -83,7 +83,7 @@ type linkDB interface {
 
 // The synchronous path keeps the existing save budget. Upkeep also uses the
 // stored vector, once available, without requesting another embedding.
-func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, report func(uuid.UUID, uuid.UUID)) error {
+func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, collect func(uuid.UUID, uuid.UUID, float32, json.RawMessage)) error {
 	var specificTags []string
 	for _, tag := range m.EntityTags {
 		t := strings.ToLower(strings.TrimSpace(tag))
@@ -99,7 +99,7 @@ func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerCo
 	}
 	evidence := readDecisionEvidence(m.Content)
 	words := ftsWords(m.Content, evidence.known, evidence.replacements...)
-	if report == nil && len(specificTags) == 0 && words == "" {
+	if collect == nil && len(specificTags) == 0 && words == "" {
 		return nil
 	}
 
@@ -130,7 +130,7 @@ func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerCo
 		         created_at DESC, id
 		LIMIT $5`
 	args := []any{m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID}
-	if report != nil {
+	if collect != nil {
 		// Keep the immediate ADR 0044/0045 behavior above. Automatic upkeep
 		// only considers the same owner, project and sharing boundary.
 		sql = neighbourSQL
@@ -203,11 +203,12 @@ func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerCo
 				"confidence":      conf,
 				"shared_entities": shared,
 			})
+			if collect != nil {
+				collect(newerID, olderID, conf, meta)
+				continue
+			}
 			if err := insertEdge(ctx, db, m.TenantID, newerID, olderID, domain.RelUpdates, conf, meta, m.AgentID); err != nil {
 				return err
-			}
-			if report != nil {
-				report(newerID, olderID)
 			}
 			metrics.GraphEdgesCreated.WithLabelValues("updates").Inc()
 		} else if len(shared) > 0 && !cfg.UpdatesOnly {

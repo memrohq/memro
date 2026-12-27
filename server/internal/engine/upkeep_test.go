@@ -136,3 +136,20 @@ func TestSummaryQueueDrainsAcrossReplicas(t *testing.T) {
 		t.Fatalf("got %d updates", n)
 	}
 }
+
+func TestUpkeepWritesDistinctUpdateMetadata(t *testing.T) {
+	f := newEvolveFixture(t)
+	now := time.Now()
+	for i, content := range []string{"I love spicy food", "I hate spicy food", "The billing contact is Marco", "The billing contact is Ana"} {
+		f.insert(content, "semantic", now.Add(time.Duration(i-4)*time.Hour), "p")
+	}
+	if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id
+ WHERE r.created_by=$1 AND r.tenant_id=$2 AND r.relation_type='updates'
+ AND r.metadata->>'basis'='contradiction' AND abs((r.metadata->>'confidence')::float-r.confidence)<0.00001
+ AND m.content IN ('I hate spicy food','The billing contact is Ana')`); n != 2 {
+		t.Fatalf("expected two independent update edges with metadata, got %d", n)
+	}
+}
