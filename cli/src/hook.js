@@ -39,7 +39,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
-import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText } from "./task-pickup.js";
+import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText, workingNote } from "./task-pickup.js";
+export { workingNote };
 import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
@@ -1404,27 +1405,6 @@ async function saveTurn(cfg, session, cwd, summary) {
   if (saved) writeState(session, { ...readState(session), wm_pending: [], wm_test_at: test_at });
 }
 
-/** A record's goal, decisions and latest lines, within about 300 tokens. */
-export function workingNote(wm, { others = false, session = "" } = {}) {
-  const lines = (wm?.lines || []).filter((l) => !others || l.session !== session);
-  if (!lines.length) return "";
-  // Chosen by priority (latest goal, last test, last step, then decisions and
-  // older steps) so the budget never drops the newest goal; shown in order.
-  const last = (kinds, n) => lines.filter((l) => kinds.includes(l.kind)).slice(-n).reverse();
-  const ranked = [...last(["goal"], 1), ...last(["test"], 1), ...last(["step"], 1), ...last(["decision", "question"], 4),
-    ...last(["tried"], 2), ...last(["step"], 3).slice(1)];
-  const text = (l) => `- ${l.kind}: ${terminalText(l.text).replace(/\s+/g, " ").slice(0, 200)}${l.session && l.session !== session ? ` (${terminalText(l.session).slice(0, 60)})` : ""}`;
-  const picked = new Set();
-  let size = 0;
-  for (const l of ranked) {
-    const t = text(l);
-    if (picked.has(l) || size + t.length > 1200) continue;
-    picked.add(l);
-    size += t.length;
-  }
-  return lines.filter((l) => picked.has(l)).map(text).join("\n");
-}
-
 const fetchWorking = async (cfg, session, key) => key
   ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
 
@@ -1769,7 +1749,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
       const next = await nextTask(cfg, session, tasks, lastMessage);
-      if (next) return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block", reason: startTask(next, session) };
+      if (next) return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
+        reason: startTask(next, session, workingNote(await fetchWorking(cfg, session, next.id), { session })) };
       await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
       const waiting = taskNotice(tasks, session);
       return waiting ? { systemMessage: waiting } : null;

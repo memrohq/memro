@@ -107,16 +107,20 @@ func (s *Store) GetWorkingMemory(ctx context.Context, scope, key string) (*Worki
 	return w, nil
 }
 
-// FinishWorkingMemory marks a task done: its record expires WorkingMemoryAfterEnd later.
-func (s *Store) FinishWorkingMemory(ctx context.Context, scope, key string) (*WorkingMemory, error) {
-	w, err := s.GetWorkingMemory(ctx, scope, key)
-	if err != nil || w == nil {
-		return w, err
+// FinishWorkingMemory marks a task done: its record expires WorkingMemoryAfterEnd
+// later. first is true only for the call that finished it, so its decisions
+// are promoted once.
+func (s *Store) FinishWorkingMemory(ctx context.Context, scope, key string) (w *WorkingMemory, first bool, err error) {
+	if w, err = s.GetWorkingMemory(ctx, scope, key); err != nil || w == nil {
+		return w, false, err
 	}
-	err = s.Pool.QueryRow(ctx, `UPDATE working_memory SET finished_at = COALESCE(finished_at, NOW()),
-		expires_at = LEAST(expires_at, NOW() + make_interval(secs => $3)) WHERE scope_key = $1 AND key = $2 RETURNING finished_at`,
-		scope, key, WorkingMemoryAfterEnd.Seconds()).Scan(&w.FinishedAt)
-	return w, err
+	err = s.Pool.QueryRow(ctx, `UPDATE working_memory w SET finished_at = COALESCE(w.finished_at, NOW()),
+		expires_at = LEAST(w.expires_at, NOW() + make_interval(secs => $3))
+		FROM (SELECT finished_at FROM working_memory WHERE scope_key = $1 AND key = $2 FOR UPDATE) before
+		WHERE w.scope_key = $1 AND w.key = $2
+		RETURNING w.finished_at, before.finished_at IS NULL`,
+		scope, key, WorkingMemoryAfterEnd.Seconds()).Scan(&w.FinishedAt, &first)
+	return w, first, err
 }
 
 // DeleteExpiredWorkingMemory removes records past their expiry.

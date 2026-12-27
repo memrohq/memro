@@ -84,15 +84,38 @@ export async function takeTask({ api, session, tasks, userId, deliver = () => tr
   return null;
 }
 
+/** A record's goal, decisions and latest lines, within about 300 tokens. */
+export function workingNote(wm, { others = false, session = "" } = {}) {
+  const lines = (wm?.lines || []).filter((l) => !others || l.session !== session);
+  if (!lines.length) return "";
+  // Chosen by priority (latest goal, last test, last step, then decisions and
+  // older steps) so the budget never drops the newest goal; shown in order.
+  const last = (kinds, n) => lines.filter((l) => kinds.includes(l.kind)).slice(-n).reverse();
+  const ranked = [...last(["goal"], 1), ...last(["test"], 1), ...last(["step"], 1), ...last(["decision", "question"], 4),
+    ...last(["tried"], 2), ...last(["step"], 3).slice(1)];
+  const text = (l) => `- ${l.kind}: ${terminalText(l.text).replace(/\s+/g, " ").slice(0, 200)}${l.session && l.session !== session ? ` (${terminalText(l.session).slice(0, 60)})` : ""}`;
+  const picked = new Set();
+  let size = 0;
+  for (const l of ranked) {
+    const t = text(l);
+    if (picked.has(l) || size + t.length > 1200) continue;
+    picked.add(l);
+    size += t.length;
+  }
+  return lines.filter((l) => picked.has(l)).map(text).join("\n");
+}
+
 const OPENING = "Memro: your next assigned task (";
 /** A prompt this module sent: the agent's work, not something the person typed. */
 export const isTaskPrompt = (prompt) => String(prompt || "").startsWith(OPENING);
 
-export const startTask = (task, session) => [
+export const startTask = (task, session, memory = "") => [
   `${OPENING}you are ${session}). The user turned on starting assigned tasks on this machine; this one comes from their own account.`,
   `Task ${task.id}: ${terminalText(task.title)}`, `Repo: ${terminalText(task.repo)}`,
   task.paths?.length && `Paths: ${task.paths.map(terminalText).join(", ")}`,
   `Brief: ${terminalText(task.brief).slice(0, 6000)}`,
+  // What earlier sessions on this task did and decided (ADR 0056).
+  memory && `This task's working memory:\n${memory}`,
   "Start it now, under the same rules and permissions as before. If it doesn't fit this checkout or needs a decision, say so and stop.",
 ].filter(Boolean).join("\n");
 
@@ -123,9 +146,10 @@ export async function wakeIdle({ api: base, key, local, runs, now = Date.now, fe
   const woken = [];
   for (const [run, mine] of matches) {
     const session = run.session_id;
-    const task = await takeTask({ api: apiFor(session), session, tasks: mine, userId, deliver(next) {
+    const memory = async (id) => workingNote(await apiFor(session)(`/coordination/working-memory?key=${encodeURIComponent(id)}`).catch(() => null), { session });
+    const task = await takeTask({ api: apiFor(session), session, tasks: mine, userId, async deliver(next) {
       firstSighting(session, "task-wake " + next.id); // one try each
-      const sent = deliverToWindow(run, startTask(next, session), programs);
+      const sent = deliverToWindow(run, startTask(next, session, await memory(next.id)), programs);
       return Boolean(sent) && sent.status !== "rejected"; // unconfirmed counts as sent, or it could start twice
     } });
     if (task) woken.push({ session, task: task.id });

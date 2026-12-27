@@ -4,11 +4,15 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/domain"
+	"github.com/memrohq/memro/server/internal/extract"
 	"github.com/memrohq/memro/server/internal/store"
 )
 
@@ -96,7 +100,8 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Key string `json:"key"`
+		Key       string  `json:"key"`
+		ProjectID *string `json:"project_id"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil || !s.workingKey(w, req.Key) {
 		if err != nil {
@@ -104,7 +109,12 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	wm, err := s.store.FinishWorkingMemory(r.Context(), coordinationScope(a), req.Key)
+	project, err := projectParam(req.ProjectID)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	wm, first, err := s.store.FinishWorkingMemory(r.Context(), coordinationScope(a), req.Key)
 	if err != nil {
 		serverError(w, err, "Failed to finish working memory")
 		return
@@ -113,5 +123,30 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusNotFound, "No working memory for that key")
 		return
 	}
-	writeJSON(w, http.StatusOK, wm)
+	// A finished task's decisions outlive it as project memories (ADR 0056);
+	// the rest of the record expires. Only the first finish promotes.
+	promoted := 0
+	if first {
+		for _, l := range wm.Lines {
+			if l.Kind != "decision" {
+				continue
+			}
+			now := time.Now().UTC()
+			m := &domain.Memory{
+				ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: l.Text,
+				MemoryType: domain.Semantic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
+				Confidence: 1, EntityTags: extract.Entities(l.Text), RelationshipTypes: []string{},
+			}
+			m.Metadata, _ = json.Marshal(map[string]string{"source": "working_memory", "key": req.Key, "session": l.Session})
+			if project != "" {
+				m.ProjectID = &project
+			}
+			m.TeamID = a.teamFor(m)
+			if _, ok := s.saveMemory(w, r, a, m, "memory.promote"); !ok {
+				return
+			}
+			promoted++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": wm.Key, "finished_at": wm.FinishedAt, "promoted": promoted})
 }

@@ -15,7 +15,7 @@ import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE,
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { pick, pickOne, promptText } from "./picker.js";
@@ -107,6 +107,9 @@ Usage
                              Message an agent (a name from \`agents\`); Claude Code
                              and Codex read it at the next prompt, tool call or stop;
                              --urgent stops its next tool call so it reads it first
+  npx memro-cli note <text> [--kind decision|question|tried]
+                             Add a line to this task's working memory (default:
+                             a decision); kept as a project memory when the task ends
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -266,7 +269,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["agent", "events", "send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "note", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -454,7 +457,7 @@ async function offlineRequest(route, method, json) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function request(api, route, { method = "GET", json, key } = {}) {
+async function request(api, route, { method = "GET", json, key, headers = {} } = {}) {
   if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
@@ -467,7 +470,7 @@ async function request(api, route, { method = "GET", json, key } = {}) {
   try {
     res = await fetch(api + route, {
       method,
-      headers: { ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      headers: { ...headers, ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: json ? JSON.stringify(json) : undefined,
     });
   } catch (err) {
@@ -1232,6 +1235,26 @@ export function senderOf(from, env = process.env) {
   return "user";
 }
 
+/** Add a line to this task's working memory (ADR 0056): a decision by default. */
+export async function note(opts, { key, log = console.log } = {}) {
+  let kind = "decision";
+  const words = [];
+  for (let i = 0; i < opts.args.length; i++) {
+    if (opts.args[i] === "--kind") kind = opts.args[++i];
+    else words.push(opts.args[i]);
+  }
+  const text = words.join(" ").trim();
+  if (!text || !["decision", "question", "tried", "goal"].includes(kind)) throw new Error('Usage: npx memro-cli note "<text>" [--kind decision|question|tried]');
+  const session = senderOf(opts.from, opts.env);
+  key ??= await workingKey(session === "user" ? "" : session, process.cwd());
+  if (!key) throw new Error("Couldn't tell which task or branch this is: run it inside a Git checkout on a named branch, or set MEMRO_TASK_ID.");
+  const { api, key: apiKey } = account(opts);
+  const res = await request(api, "/coordination/working-memory", { method: "POST", key: apiKey,
+    json: { key, lines: [{ kind, text }] }, headers: session === "user" ? {} : { "X-Session-Id": session } });
+  if (!res.ok) throw new Error(`Couldn't save the note: ${res.data?.error || res.status}`);
+  log(`Noted for ${key}: ${kind}: ${text}`);
+}
+
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
   // An urgent message stops the agent at its next tool call (#366).
@@ -1939,7 +1962,7 @@ async function local(opts) {
 // Quick commands that end with a line about a newer memro-cli; long-running and
 // full-screen ones (board, local, run, gateway, …) never print it.
 const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "timeline", "summary",
-  "remember", "recall", "send", "plan", "release", "rules", "land"]);
+  "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
 export async function main(argv) {
   const opts = parseArgs(argv);
@@ -1982,6 +2005,7 @@ async function runCommand(opts) {
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
     case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
     case "send": return send(opts);
+    case "note": return note(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
     case "allow": {
@@ -2009,7 +2033,7 @@ async function runCommand(opts) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, out: (value) => {
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });
