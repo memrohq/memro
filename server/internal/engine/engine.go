@@ -1422,13 +1422,17 @@ func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID u
 // Bounds on one Evolve run, so its cost doesn't grow with the agent's history.
 const (
 	maxEvolveEpisodes = 50  // episodes folded into one consolidated memory
-	maxEvolveFacts    = 300 // facts compared pairwise for contradictions (~45k pairs)
+	maxEvolveFacts    = 300 // queued changes per manual run
 )
 
 // Evolve consolidates recent episodic memories into one semantic memory per
 // project and links contradicting profile/semantic memories with "updates"
 // relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
+	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts)
+}
+
+func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int) (*domain.EvolutionResult, error) {
 	var patterns []string
 	evolved := 0
 	involved := []uuid.UUID{}
@@ -1439,20 +1443,47 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 	}
 	defer tx.Rollback(ctx)
 
+	// Serialize the timer and explicit runs across server replicas.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "upkeep:"+tenantID.String()+":"+agentID); err != nil {
+		return nil, err
+	}
+	jobs, err := changedMemories(ctx, tx, agentID, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(jobs) == 0 {
+		return &domain.EvolutionResult{PatternsIdentified: []string{"No evolution targets identified"}, Diff: json.RawMessage(`{"involved":[]}`)}, nil
+	}
+	// Only revisit projects with changed episodes. Previously unconsolidated
+	// episodes in those projects still count toward the three-episode threshold.
+	projects := []string{}
+	for _, job := range jobs {
+		if len(projects) == maxEvolveEpisodes {
+			break
+		}
+		if job.memory.MemoryType == domain.Episodic && job.memory.TeamID == nil {
+			project := ""
+			if job.memory.ProjectID != nil {
+				project = *job.memory.ProjectID
+			}
+			projects = append(projects, project)
+		}
+	}
 	// Only episodes no earlier run has consolidated (they'd have a "derives"
 	// edge), so re-running Evolve never re-summarises the same memories; the
-	// newest maxEvolveEpisodes of them, oldest first.
+	// oldest first, keeping each project together and skipping undersized groups.
 	rows, err := tx.Query(ctx, `SELECT id, content, COALESCE(project_id, '') FROM (
-			SELECT id, content, created_at, project_id FROM memories m
+			SELECT id, content, created_at, project_id, count(*) OVER (PARTITION BY project_id) AS group_size FROM memories m
 			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
+              AND team_id IS NULL AND COALESCE(project_id,'')=ANY($4::text[])
 			  AND (fact_status IS NULL OR fact_status='confirmed')
                   AND valid_from IS NULL AND valid_until IS NULL
                   AND COALESCE(event_date, document_date, created_at) <= NOW()
                   AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
 			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
 			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
-			ORDER BY created_at DESC LIMIT $3) recent
-		ORDER BY created_at`, agentID, tenantID, maxEvolveEpisodes)
+			 ) recent WHERE group_size >= 3
+ ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects)
 	if err != nil {
 		return nil, err
 	}
@@ -1481,6 +1512,9 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 		g.contents = append(g.contents, c)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	type consolidation struct {
 		id      uuid.UUID
@@ -1500,12 +1534,9 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 			id, agentID, tenantID, consolidated, g.project); err != nil {
 			return nil, err
 		}
-		for _, src := range episodeIDs {
-			if _, err := tx.Exec(ctx, `INSERT INTO memory_relations (id, tenant_id, source_memory_id, target_memory_id,
-					relation_type, confidence, created_by) VALUES ($1, $2, $3, $4, 'derives', 0.8, $5)`,
-				uuid.New(), tenantID, src, id, agentID); err != nil {
-				return nil, err
-			}
+		if _, err := tx.Exec(ctx, `INSERT INTO memory_relations (id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
+ SELECT gen_random_uuid(),$1,src,$2,'derives',0.8,$3 FROM unnest($4::uuid[]) src`, tenantID, id, agentID, episodeIDs); err != nil {
+			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE memories SET confidence = COALESCE(confidence, 1.0) * 0.5 WHERE id = ANY($1)`, episodeIDs); err != nil {
 			return nil, err
@@ -1516,76 +1547,18 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
 
-	// Every pair is compared, so cap the facts: the newest maxEvolveFacts.
-	// shortcut: older facts aren't compared with each other; replace with
-	// write-time neighbour checks (evolution roadmap, phase 1).
-	rows, err = tx.Query(ctx, `SELECT id, content, COALESCE(valid_from,event_date, document_date, created_at) AS at, COALESCE(project_id, '') FROM memories
-		WHERE agent_id = $1 AND tenant_id = $2 AND memory_type IN ('profile', 'semantic')
-          AND (fact_status IS NULL OR fact_status='confirmed')
-          AND COALESCE(confidence, 1.0) > 0.3
-		ORDER BY at DESC LIMIT $3`, agentID, tenantID, maxEvolveFacts)
+	links, err := linkChanged(ctx, tx, jobs)
 	if err != nil {
 		return nil, err
 	}
-	type core struct {
-		id      uuid.UUID
-		content string
-		at      time.Time
-		project string // "" is global
-	}
-	var cores []core
-	for rows.Next() {
-		var c core
-		if err := rows.Scan(&c.id, &c.content, &c.at, &c.project); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		cores = append(cores, c)
-	}
-	rows.Close()
-
-	for i := range cores {
-		for j := i + 1; j < len(cores); j++ {
-			if p, q := cores[i].project, cores[j].project; p != "" && q != "" && p != q {
-				continue // two projects' facts never update each other
-			}
-			conf := DetectContradiction(cores[i].content, cores[j].content)
-			if conf <= 0.5 || cores[i].at.Equal(cores[j].at) {
-				continue
-			}
-			var existingRelation string
-			if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT relation_type FROM memory_relations
-				WHERE (source_memory_id = $1 AND target_memory_id = $2) OR (source_memory_id = $2 AND target_memory_id = $1)
-				LIMIT 1), '')`, cores[i].id, cores[j].id).Scan(&existingRelation); err != nil {
-				return nil, err
-			}
-			if existingRelation != "" {
-				// Save-time update detection may already have recorded this pair.
-				// Surface that work in the evolution report without adding a duplicate edge.
-				if existingRelation == "updates" {
-					patterns = append(patterns, fmt.Sprintf("Confirmed existing supersession between memories %s and %s", cores[i].id, cores[j].id))
-				}
-				continue
-			}
-			// An updates edge points from the newer memory to the one it
-			// replaces; search relies on that direction.
-			newer, older := cores[i], cores[j]
-			if newer.at.Before(older.at) {
-				newer, older = older, newer
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO memory_relations (id, tenant_id, source_memory_id, target_memory_id,
-					relation_type, confidence, created_by) VALUES ($1, $2, $3, $4, 'updates', $5, $6)`,
-				uuid.New(), tenantID, newer.id, older.id, conf, agentID); err != nil {
-				return nil, err
-			}
-			patterns = append(patterns, fmt.Sprintf("Identified conflict between memories %s and %s", newer.id, older.id))
-		}
-	}
+	patterns = append(patterns, links...)
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	e.cache.InvalidateAgent(agentID)
+	if len(patterns) > 0 {
+		e.cache.InvalidateAgent(agentID)
+	}
 	if e.indexer != nil {
 		for _, c := range created {
 			e.indexer.Enqueue(c.id, agentID, tenantID, c.content)

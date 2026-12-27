@@ -149,6 +149,9 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	}
 
 	go ix.Run(ctx)
+	if cfg.MemoryUpdateDetection {
+		go eng.RunUpkeep(ctx)
+	}
 	go indexer.RunGraphMaintenance(ctx, st)
 	go store.RunCoordinationPurge(ctx, st)
 	go conns.Run(ctx)
