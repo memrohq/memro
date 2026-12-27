@@ -24,6 +24,7 @@ import (
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/metrics"
+	"github.com/memrohq/memro/server/internal/recallcache"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -1696,7 +1697,7 @@ func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.U
 // dropped whenever that agent's memories change.
 type ResultCache struct {
 	mu      sync.Mutex
-	entries map[string]cachedResponse
+	entries *recallcache.Cache[cachedResponse]
 	graphs  map[string]cachedGraph
 }
 
@@ -1713,8 +1714,6 @@ type cachedGraph struct {
 type cachedResponse struct {
 	revision uuid.UUID
 	resp     *domain.SearchResponse
-	agent    string
-	expires  time.Time
 }
 
 const (
@@ -1726,7 +1725,7 @@ const (
 )
 
 func NewResultCache() *ResultCache {
-	return &ResultCache{entries: map[string]cachedResponse{}, graphs: map[string]cachedGraph{}}
+	return &ResultCache{entries: recallcache.New[cachedResponse](resultCacheMax, 64<<20, resultCacheTTL), graphs: map[string]cachedGraph{}}
 }
 
 // cacheKey must cover every SearchQuery field that changes the response.
@@ -1742,37 +1741,49 @@ func cacheKey(q domain.SearchQuery, tenantID uuid.UUID) string {
 }
 
 func (c *ResultCache) Get(q domain.SearchQuery, tenantID uuid.UUID, revision uuid.UUID) (*domain.SearchResponse, bool) {
+	key := cacheKey(q, tenantID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[cacheKey(q, tenantID)]
-	if !ok || e.revision != revision || time.Now().After(e.expires) {
+	e, ok := c.entries.Get(key, time.Now())
+	if !ok || e.revision != revision {
 		return nil, false
 	}
 	return e.resp, true
 }
 
-func (c *ResultCache) Set(q domain.SearchQuery, tenantID uuid.UUID, r *domain.SearchResponse, revision uuid.UUID) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := time.Now()
-	if len(c.entries) >= resultCacheMax {
-		for k, e := range c.entries {
-			if now.After(e.expires) || len(c.entries) >= resultCacheMax {
-				delete(c.entries, k)
-			}
+// Bound the largest variable text fields separately from the entry count.
+// This is a payload budget, not a limit on the process heap.
+func responseBytes(r *domain.SearchResponse) int {
+	n := 0
+	if r.Ledger != nil {
+		n += len(*r.Ledger)
+	}
+	for i := range r.Results {
+		item := &r.Results[i]
+		n += len(item.Content)
+		if item.AssetURL != nil {
+			n += len(*item.AssetURL)
 		}
 	}
-	c.entries[cacheKey(q, tenantID)] = cachedResponse{revision: revision, resp: r, agent: q.AgentID, expires: now.Add(resultCacheTTL)}
+	for _, group := range r.Contexts {
+		for i := range group.Items {
+			n += len(group.Items[i].Content)
+		}
+	}
+	return n
+}
+
+func (c *ResultCache) Set(q domain.SearchQuery, tenantID uuid.UUID, r *domain.SearchResponse, revision uuid.UUID) {
+	key, size := cacheKey(q, tenantID), responseBytes(r)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries.Set(key, q.AgentID, cachedResponse{revision: revision, resp: r}, size, time.Now())
 }
 
 func (c *ResultCache) InvalidateAgent(agentID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, e := range c.entries {
-		if e.agent == agentID {
-			delete(c.entries, k)
-		}
-	}
+	c.entries.Invalidate(agentID)
 	for k, g := range c.graphs {
 		if g.agent == agentID {
 			delete(c.graphs, k)
