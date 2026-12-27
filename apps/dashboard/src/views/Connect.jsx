@@ -119,6 +119,7 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
             </div>
           </div>
 
+          <p className="text-[13px] text-muted">A personal key keeps this machine on your own board. To work with teammates, join the organisation first, then choose it under “Use for”. A team key puts your agents on its board and follows its memory sharing policy.</p>
           {teams.length > 0 && (
             <div className="space-y-1.5 max-w-sm">
               <label htmlFor="connect-team" className="text-subtle block text-[11px] uppercase tracking-wider font-medium">Use for</label>
@@ -126,7 +127,6 @@ function Approve({ apiBase, auth, code, onDone, notify }) {
                 <option value="">Personal (just you)</option>
                 {teams.map((t) => <option key={t.tenant_id} value={t.tenant_id}>{t.name} team</option>)}
               </select>
-              <p className="text-[12px] text-muted">A team key shares what your organisation's sharing policy covers, and this tool's agents coordinate with your teammates'.</p>
             </div>
           )}
 
