@@ -253,15 +253,15 @@ async def list_tools() -> list[Tool]:
     # MEMRO_MCP_TOOLS=recall,remember lists only those, or names a profile:
     # every listed tool's definition is read again on each model call (~5k
     # tokens for all of them).
-    keep = set()
-    for t in os.getenv("MEMRO_MCP_TOOLS", "").split(","):
-        t = t.strip()
-        keep |= TOOL_PROFILES.get(t, {t} if t else set())
-    return [t for t in unique.values() if not keep or t.name in keep]
+    names = [t.strip() for t in os.getenv("MEMRO_MCP_TOOLS", "").split(",") if t.strip()]
+    if not names or "full" in names:
+        return list(unique.values())
+    keep = set().union(*(TOOL_PROFILES.get(t, {t}) for t in names))
+    return [t for t in unique.values() if t.name in keep]
 
 
-# Named tool sets for MEMRO_MCP_TOOLS (#492). "full" is every tool.
-TOOL_PROFILES: dict[str, set[str]] = {"full": set()}
+# Named tool sets for MEMRO_MCP_TOOLS (#492). "full", or nothing set, is every tool.
+TOOL_PROFILES: dict[str, set[str]] = {}
 TOOL_PROFILES["lite"] = {"recall", "remember", "update_memory"}
 TOOL_PROFILES["developer"] = TOOL_PROFILES["lite"] | {
     "pre_action_check", "claim_task", "heartbeat_task", "release_task", "handoff_task",

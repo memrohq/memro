@@ -118,3 +118,5 @@ def test_tool_profiles(monkeypatch):
     assert names() == {"recall", "remember", "update_memory", "export_memories"}
     monkeypatch.setenv("MEMRO_MCP_TOOLS", "full")
     assert len(names()) > 20
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "lite,full")  # Codex on #506: full wins
+    assert len(names()) > 20
