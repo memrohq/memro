@@ -179,14 +179,14 @@ test("Zed adds and removes context_servers.memro and detects settings or binary"
   }
 });
 
-test("each tool's MCP URL carries its own coordination session", () => {
-  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity");
-  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code");
-  // A session the user set by hand is kept.
-  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine", "cursor"), "https://mcp.memro.co/mcp?session_id=mine");
+test("each tool's MCP URL carries its own coordination session and the developer tool set", () => {
+  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
+  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code&tools=developer");
+  // A session or tool set the user set by hand is kept.
+  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine&tools=full", "cursor"), "https://mcp.memro.co/mcp?session_id=mine&tools=full");
   findClient("antigravity").add({ ...conn, mcpUrl: withSession(conn.mcpUrl, "antigravity") });
   const cfg = JSON.parse(fs.readFileSync(findClient("antigravity").file(), "utf8"));
-  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity");
+  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
 });
 
 // --- Pre-approved memory tools (Claude Code permissions.allow) -------------------

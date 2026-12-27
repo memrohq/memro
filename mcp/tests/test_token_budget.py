@@ -120,3 +120,15 @@ def test_tool_profiles(monkeypatch):
     assert len(names()) > 20
     monkeypatch.setenv("MEMRO_MCP_TOOLS", "lite,full")  # Codex on #506: full wins
     assert len(names()) > 20
+
+
+def test_connection_chooses_its_tools(monkeypatch):
+    import asyncio
+    monkeypatch.delenv("MEMRO_MCP_TOOLS", raising=False)
+    token = srv.current_tools.set("developer")
+    try:
+        names = {t.name for t in asyncio.run(srv.list_tools())}
+    finally:
+        srv.current_tools.reset(token)
+    assert "claim_task" in names and "export_memories" not in names
+    assert len({t.name for t in asyncio.run(srv.list_tools())}) > 20  # no ?tools=: every tool

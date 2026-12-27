@@ -90,6 +90,9 @@ sse = SseServerTransport("/messages/")
 
 # Context variables for request-scoped state
 current_session_id: ContextVar[str] = ContextVar("session_id", default="default")
+# The connection's tool set (?tools=developer in its MCP URL, written by
+# memro connect); empty means MEMRO_MCP_TOOLS, then every tool (#512).
+current_tools: ContextVar[str] = ContextVar("tools", default="")
 
 # Every window of a tool shares the connection's session (?session_id=claude-code),
 # so the Memro hooks fill in the window's own holder, the one they claim files
@@ -253,7 +256,7 @@ async def list_tools() -> list[Tool]:
     # MEMRO_MCP_TOOLS=recall,remember lists only those, or names a profile:
     # every listed tool's definition is read again on each model call (~5k
     # tokens for all of them).
-    names = [t.strip() for t in os.getenv("MEMRO_MCP_TOOLS", "").split(",") if t.strip()]
+    names = [t.strip() for t in (current_tools.get() or os.getenv("MEMRO_MCP_TOOLS", "")).split(",") if t.strip()]
     if not names or "full" in names:
         return list(unique.values())
     keep = set().union(*(TOOL_PROFILES.get(t, {t}) for t in names))
@@ -879,10 +882,12 @@ class AuthMiddleware:
         t_ip = current_client_ip.set(client_ip)
         t_sid = current_session_id.set(session_id or "default")
         t_auth = current_auth_info.set({"agent_id": agent_id, "token": token})
-        
+        t_tools = current_tools.set(params.get("tools", [""])[0][:500])
+
         try:
             await self.app(scope, receive, send)
         finally:
+            current_tools.reset(t_tools)
             current_auth_info.reset(t_auth)
             current_session_id.reset(t_sid)
             current_client_ip.reset(t_ip)
