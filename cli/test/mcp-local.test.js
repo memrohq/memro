@@ -1,0 +1,88 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFile, execFileSync } from "../src/child.js";
+import { readLocal, serve } from "../src/local.js";
+import { readServer } from "../src/doctor.js";
+import { CLIENTS } from "../src/clients.js";
+
+const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
+const call = (name, args = {}) => ({ method: "tools/call", params: { name, arguments: args } });
+
+test("offline connect installs a local MCP server and new sessions recall acknowledged memories", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro offline mcp "));
+  const previous = process.env;
+  process.env = { ...previous, HOME: home, USERPROFILE: home, MEMRO_HOME: home, APPDATA: home, XDG_CONFIG_HOME: home,
+    CODEX_HOME: path.join(home, ".codex"), OPENCODE_CONFIG_DIR: path.join(home, "opencode"), MEMRO_DISABLE_AUTO_UPDATE: "1" };
+  for (const key of ["MEMRO_API_KEY", "MEMRO_API_URL", "MEMRO_HOOKS_DIR", "COPILOT_HOME"]) delete process.env[key];
+  let server;
+  t.after(() => {
+    server?.close();
+    process.env = previous;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 });
+  });
+  const options = { cwd: home, env: process.env, encoding: "utf8", timeout: 30000 };
+  execFileSync(process.execPath, [cli, "connect", "--offline", "--no-hooks", "--client", CLIENTS.map(c => c.id).join(",")], options);
+  for (const client of CLIENTS) {
+    const config = fs.readFileSync(client.file("user", home), "utf8");
+    assert.match(config, /memro-mcp.mjs/, client.id);
+    assert.equal(readServer(client.file("user", home))?.offline, true, client.id);
+    assert.doesNotMatch(config, /memro_sk_|mcp-remote|https:\/\/mcp.memro/);
+    const rules = client.rules?.("user", home);
+    if (rules) assert.match(fs.readFileSync(rules, "utf8"), /remember/);
+  }
+  const entry = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")).mcpServers.memro;
+  assert.equal(entry.type, "stdio");
+  server = await serve({ port: 0, cloud: null });
+  const run = (args, ...messages) => new Promise((resolve, reject) => {
+    const child = execFile(entry.command, args, options, (err, out) => {
+      if (err) return reject(err);
+      try { resolve(out.trim().split("\n").map(line => JSON.parse(line))); } catch (error) { reject(error); }
+    });
+    const init = { method: "initialize", params: { protocolVersion: "2025-06-18" } };
+    child.stdin.end([init, { method: "notifications/initialized" }, { method: "tools/list" }, ...messages]
+      .map((message, id) => JSON.stringify({ jsonrpc: "2.0", ...(id === 1 ? {} : { id }), ...message })).join("\n") + "\n");
+  });
+  const resource = "shop/src/cart.js";
+  const [init, list, saved, lease, board, released] = await run(entry.args,
+    call("remember", { content: "Invoices round to whole cents", project_id: "shop" }),
+    call("claim_task", { resource, intent: "fix totals" }), call("get_active_work"), call("release_task", { resource }));
+  assert.equal(init.result.protocolVersion, "2025-06-18");
+  assert.equal(list.result.tools.length, 5);
+  const body = response => JSON.parse(response.result.content[0].text);
+  assert.ok(body(saved).id);
+  assert.equal(body(lease).granted, true);
+  assert.ok(body(board).claims.some(c => c.resource === resource));
+  assert.equal(body(released).released, true);
+  const [, , hit, miss, invalid, globalOnly, oversized] = await run([cli, "mcp"], call("recall", { query: "invoices", project_id: "shop" }),
+    call("recall", { query: "invoices", project_id: "other" }), call("remember", { content: " " }),
+    call("recall", { query: "invoices" }), call("remember", { content: "x".repeat(10001) }));
+  assert.equal(body(hit).results[0].content, "Invoices round to whole cents");
+  assert.deepEqual(body(miss).results, []);
+  assert.equal(invalid.result.isError, true);
+  assert.equal(oversized.result.isError, true);
+  assert.deepEqual(body(globalOnly).results, []);
+
+  // Restart from the installed entry point with no CLI or package lookup.
+  // Reuse this fixture's ephemeral port and remove its home at teardown.
+  server.close();
+  server = null;
+  const [, , restarted] = await run(entry.args, call("recall", { query: "invoices", project_id: "shop" }));
+  assert.equal(body(restarted).results[0].id, body(saved).id);
+  const { pid, port } = readLocal();
+  assert.ok(pid > 0 && pid !== process.pid);
+  fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true, maxRetries: 10 });
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+    if (!health) return;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.fail("the coordinator outlived its deleted test home");
+});

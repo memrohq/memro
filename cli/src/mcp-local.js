@@ -1,0 +1,133 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID, createHmac } from "node:crypto";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { spawn } from "./child.js";
+import { memroHome } from "./home.js";
+
+const installed = import.meta.url.endsWith("/memro-mcp.mjs");
+const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", name), "utf8"));
+const string = { type: "string", minLength: 1 };
+const project_id = { ...string, maxLength: 200, description: "Project supplied by Memro. Defaults to the current checkout." };
+const holder_session = { ...string, description: "Session supplied by the Memro hook. Otherwise omit." };
+const tool = (name, description, properties, required = []) => ({
+  name, description, inputSchema: { type: "object", properties, required, additionalProperties: false },
+});
+const tools = [
+  tool("remember", "Save a fact on this machine for later sessions.", {
+    content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id,
+  }, ["content"]),
+  tool("recall", "Find local memories by keyword.", {
+    query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
+  }, ["query"]),
+  tool("get_active_work", "List local agents, claims and intents.", {}),
+  tool("claim_task", "Claim a file or task on this machine.", {
+    resource: string, intent: string, holder_session, ttl: { type: "integer", minimum: 1, maximum: 7200 },
+  }, ["resource", "intent"]),
+  tool("release_task", "Release a claim held by this session.", { resource: string, holder_session }, ["resource"]),
+];
+
+// Authenticate the listener before sending it a token or memory. A stale
+// local.json can name a port since taken by an unrelated program.
+async function target() {
+  try {
+    const { port, token } = settings("local.json");
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) return;
+    const url = "http://127.0.0.1:" + port;
+    const nonce = randomUUID();
+    const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
+    if (res.ok && (await res.json()).proof === createHmac("sha256", token).update(nonce).digest("hex")) return { url, token };
+  } catch { /* starting up or not yet listening */ }
+}
+
+async function request(route, body) {
+  if (process.env.MEMRO_API_KEY || settings("credentials.json").mode !== "local") throw Error("Run memro connect --offline first.");
+  let local = await target();
+  if (!local) {
+    const script = fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url));
+    const child = spawn(process.execPath, [script], { cwd: path.parse(script).root, detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    const deadline = Date.now() + 10000;
+    while (!local && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      local = await target();
+    }
+  }
+  if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  const res = await fetch(local.url + route, {
+    method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30000),
+    headers: { Authorization: "Bearer " + local.token, "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) throw Error("Local coordinator returned " + res.status);
+  return res.json();
+}
+
+function validate(name, args) {
+  const schema = tools.find(tool => tool.name === name)?.inputSchema;
+  if (!schema || !args || typeof args !== "object" || Array.isArray(args)) throw Error("Invalid tool or arguments");
+  for (const field of schema.required) if (!Object.hasOwn(args, field)) throw Error("Missing " + field);
+  for (const [key, value] of Object.entries(args)) {
+    const rule = schema.properties[key];
+    if (!Object.hasOwn(schema.properties, key) || (rule.type === "integer"
+      ? !Number.isInteger(value) || value < rule.minimum || value > rule.maximum
+      : typeof value !== "string" || !value.trim() || value.length > (rule.maxLength ?? 10000))) throw Error("Invalid " + key);
+  }
+}
+
+async function call(name, args, session) {
+  validate(name, args);
+  if (name === "get_active_work") return request("/coordination/active");
+  if (name === "claim_task" || name === "release_task") {
+    return request(name === "claim_task" ? "/coordination/claim" : "/coordination/release", {
+      resource: args.resource, session_id: args.holder_session || session, intent: args.intent, ttl_seconds: args.ttl,
+    });
+  }
+  const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");
+  const project_id = args.project_id || projectOf();
+  if (name === "remember") return request("/memory", { content: args.content, memory_type: args.type, project_id });
+  // An empty project means all projects at the coordinator. When launched
+  // outside a project, ask for global results only.
+  const found = await request("/search?" + new URLSearchParams({
+    query: args.query, limit: String(args.limit ?? 10), project_id: project_id || session,
+  }));
+  if (!project_id) found.results = found.results.filter(item => !item.project_id);
+  return found;
+}
+
+export async function serveMCP() {
+  const session = "mcp:" + randomUUID();
+  const reply = (id, fields) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...fields }) + "\n");
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    let msg;
+    try { msg = JSON.parse(line); } catch { reply(null, { error: { code: -32700, message: "Parse error" } }); continue; }
+    if (msg?.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      reply(null, { error: { code: -32600, message: "Invalid request" } });
+      continue;
+    }
+    if (!Object.hasOwn(msg, "id")) continue;
+    const { id, method, params } = msg;
+    if (method === "initialize") {
+      const versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+      reply(id, { result: { protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
+        capabilities: { tools: {} }, serverInfo: { name: "memro-local", version: "1.0.0" } } });
+    } else if (method === "ping") reply(id, { result: {} });
+    else if (method === "tools/list") reply(id, { result: { tools } });
+    else if (method === "tools/call") {
+      try {
+        const value = await call(params?.name, params?.arguments ?? {}, session);
+        reply(id, { result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
+      } catch (error) {
+        reply(id, { result: { isError: true, content: [{ type: "text", text: error.message }] } });
+      }
+    } else reply(id, { error: { code: -32601, message: "Method not found" } });
+  }
+}
+
+if (installed) await serveMCP();

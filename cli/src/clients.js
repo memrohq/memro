@@ -138,7 +138,7 @@ function jsonClient({
     add(conn, { scope = "user", cwd = process.cwd() } = {}) {
       const target = file(scope, cwd);
       const cfg = readJSON(target);
-      cfg[key] = { ...(cfg[key] || {}), [SERVER_NAME]: entry(conn) };
+      cfg[key] = { ...(cfg[key] || {}), [SERVER_NAME]: conn.stdio ? stdioEntry(id, conn.stdio) : entry(conn) };
       writeJSON(target, cfg);
       for (const old of legacyFiles(scope, cwd)) if (old !== target) removeFrom(old);
     },
@@ -211,10 +211,14 @@ const codex = {
       : path.join(process.env.CODEX_HOME || path.join(home(), ".codex"), "AGENTS.md");
   },
   supportsEnvKey: true,
-  add({ mcpUrl, apiKey, envKey }, { scope = "user", cwd = process.cwd() } = {}) {
+  add({ mcpUrl, apiKey, envKey, stdio }, { scope = "user", cwd = process.cwd() } = {}) {
     const target = codex.file(scope, cwd);
     const current = fs.existsSync(target) ? stripCodexServer(fs.readFileSync(target, "utf8")) : "";
-    const block = [
+    const block = stdio ? [
+      CODEX_HEADER,
+      `command = ${tomlString(stdio.command)}`,
+      `args = [${stdio.args.map(tomlString).join(", ")}]`,
+    ].join("\n") : [
       CODEX_HEADER,
       `url = ${tomlString(mcpUrl)}`,
       envKey
@@ -298,7 +302,7 @@ const claudeCode = {
     }
     const target = claudeCode.file(scope, cwd);
     const cfg = readJSON(target);
-    cfg.mcpServers = { ...(cfg.mcpServers || {}), [SERVER_NAME]: { type: "http", url: conn.mcpUrl, headers: { Authorization: authHeader(conn) } } };
+    cfg.mcpServers = { ...(cfg.mcpServers || {}), [SERVER_NAME]: conn.stdio ? stdioEntry("claude-code", conn.stdio) : { type: "http", url: conn.mcpUrl, headers: { Authorization: authHeader(conn) } } };
     writeJSON(target, cfg);
   },
   remove({ scope = "user", cwd = process.cwd() } = {}) {
@@ -677,6 +681,26 @@ export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) 
   if (!Object.keys(cfg.permissions).length) delete cfg.permissions;
   writeJSON(target, cfg);
   return true;
+}
+
+function stdioEntry(id, stdio) {
+  if (id === "opencode") return { type: "local", enabled: true, command: [stdio.command, ...stdio.args] };
+  if (id === "vscode" || id === "claude-code") return { type: "stdio", ...stdio };
+  if (id === "zed") return { source: "custom", ...stdio };
+  return stdio;
+}
+
+// Keep the launcher after the npx cache is evicted. All its dependencies
+// are Node built-ins or already shipped with the installed hooks.
+export function installLocalMCP() {
+  const hooks = path.dirname(HOOK_FILE());
+  installHookFiles(hooks);
+  const entry = path.join(hooks, "memro-mcp.mjs");
+  const manifest = path.join(hooks, "package.json");
+  if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
+  writeFileSafely(entry, fs.readFileSync(new URL("./mcp-local.js", import.meta.url)));
+  const dir = nodeDir();
+  return { command: dir ? path.join(dir, process.platform === "win32" ? "node.exe" : "node") : process.execPath, args: [entry] };
 }
 
 export const CLIENTS = [

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -21,7 +21,7 @@ import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetwee
 import { pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
-import { installInstructions, uninstallInstructions } from "./instructions.js";
+import { BLOCK, PROJECT_BLOCK, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { connectSSH } from "./ssh-setup.js";
@@ -57,6 +57,7 @@ Usage
                              No account and no network: agents on this machine see
                              each other, are warned before editing the same file and
                              can message each other; upgrade later with connect
+  npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
   npx memro-cli recall <query>
@@ -791,11 +792,10 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
   return moved;
 }
 
-/** `connect --offline` (#364): the hooks only, pointed at this machine's
- * coordinator. No account, no key, no MCP server, nothing sent anywhere. */
+/** The local MCP server and optional hooks share one machine coordinator. */
 function connectOffline(opts, { targets, scope, cwd }) {
   const existing = loadCredentials();
-  if (existing?.api_key) {
+  if (existing?.api_key || process.env.MEMRO_API_KEY || opts.key) {
     ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
     ui.line("Keep the account, or run `npx memro-cli disconnect` first.");
     return ui.outro("Nothing changed.");
@@ -804,11 +804,19 @@ function connectOffline(opts, { targets, scope, cwd }) {
   enableLocalCoordination();
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
-  for (const c of targets.filter((t) => HOOK_TARGETS[t.id])) {
+  const stdio = installLocalMCP();
+  for (const c of targets) {
     try {
-      const file = installHooks({ scope, cwd, tool: c.id });
+      c.add({ stdio }, { scope, cwd });
+      if (opts.hooks && HOOK_TARGETS[c.id]) installHooks({ scope, cwd, tool: c.id });
+      const file = opts.instructions && c.rules?.(scope, cwd);
+      if (file) {
+        const block = (scope === "project" ? PROJECT_BLOCK : BLOCK)
+          .replace(/^.*`update_memory`.*$/m, "- If a fact changes, remember the dated correction and what it replaces.");
+        installInstructions(file, { scope, block, frontmatter: c.rulesFrontmatter });
+      }
       ok++;
-      ui.ok(c.name.padEnd(width), `${formatPath(file, scope, cwd)}  claims, warnings and messages on this machine`);
+      ui.ok(c.name.padEnd(width), "Local memory and coordination");
     } catch (err) {
       ui.fail(c.name.padEnd(width), err.message);
     }
@@ -816,7 +824,7 @@ function connectOffline(opts, { targets, scope, cwd }) {
   ui.gap();
   ui.line(ui.c.dim("Offline: no account, and nothing leaves this machine. `memro agents` and `memro send` work here."));
   ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
-  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool with hooks was selected.");
+  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.");
 }
 
 async function connect(opts) {
@@ -1031,8 +1039,8 @@ async function status(opts) {
   }
   if (offline(creds) && !opts.key) {
     // Nothing to check with a server, and offline mode promises not to contact one.
-    const tools = CLIENTS.filter((c) => HOOK_TARGETS[c.id] && c.supportsScope(scope)).filter((c) => {
-      try { return hasHooks({ scope, cwd, tool: c.id }); } catch { return false; }
+    const tools = CLIENTS.filter(c => c.supportsScope(scope)).filter((c) => {
+      try { return readServer(c.file(scope, cwd))?.offline || (HOOK_TARGETS[c.id] && hasHooks({ scope, cwd, tool: c.id })); } catch { return false; }
     });
     console.log("Mode:   offline only (no account, nothing leaves this machine)");
     console.log(`Config scope: ${scope}`);
@@ -1665,7 +1673,8 @@ async function doctor(opts) {
   }
 
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
-  const rows = await diagnose(clients, { cwd, inProject });
+  const rows = await diagnose(clients, { cwd, inProject,
+    ...(offline(creds) ? { check: async () => ({ ok: false, error: "remote MCP configured while offline" }) } : {}) });
   if (!rows.length) {
     ui.warn("No tools have Memro, and none of the supported tools were found.");
     return ui.outro("Run `npx memro-cli connect` to set one up.");
@@ -1677,7 +1686,7 @@ async function doctor(opts) {
       ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
     } else {
       const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
-      const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
+      const detail = [where, r.offline ? "local stdio" : `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
       (r.problem ? ui.fail : ui.ok)(name, detail);
       for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
     }
@@ -1897,6 +1906,7 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();
   const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
     ? updateNotice({ current: cliVersion(), offline: offline() }).catch(() => "") : null;
