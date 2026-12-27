@@ -17,7 +17,9 @@ func TestWorkingMemory(t *testing.T) {
 	owner := e.person("")
 	key := e.personalKey(owner)
 	other := e.personalKey(e.person(""))
-	call := func(k, method, path string, body any) (int, []byte) { return taskCall(e, k, "codex:worker", method, path, body) }
+	call := func(k, method, path string, body any) (int, []byte) {
+		return taskCall(e, k, "codex:worker", method, path, body)
+	}
 	type view struct {
 		Repo  string
 		Lines []struct{ Kind, Text, Session string }
@@ -66,5 +68,20 @@ func TestWorkingMemory(t *testing.T) {
 	}
 	if n, err := e.st.DeleteExpiredWorkingMemory(t.Context()); err != nil || n < 1 {
 		t.Fatalf("prune = %d, %v", n, err)
+	}
+
+	// Codex on #508: turns that end at once must all land, even on a new record.
+	done := make(chan struct{}, 20)
+	for i := range 20 {
+		go func() {
+			call(key, "POST", "/coordination/working-memory", map[string]any{"key": "shop@race", "lines": []any{map[string]any{"kind": "step", "text": fmt.Sprintf("turn %d", i)}}})
+			done <- struct{}{}
+		}()
+	}
+	for range 20 {
+		<-done
+	}
+	if got := read(key, "shop@race"); len(got.Lines) != 20 {
+		t.Fatalf("concurrent turns: %d of 20 lines kept", len(got.Lines))
 	}
 }

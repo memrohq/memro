@@ -43,13 +43,19 @@ func (s *Store) AppendWorkingMemory(ctx context.Context, scope, key, repo string
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	// Make sure the row exists, then lock it: two turns ending at once must
+	// both land, not overwrite each other.
+	if _, err = tx.Exec(ctx, `INSERT INTO working_memory (scope_key, key, repo, expires_at) VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (scope_key, key) DO NOTHING`, scope, key, repo); err != nil {
+		return nil, err
+	}
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT lines FROM working_memory WHERE scope_key = $1 AND key = $2 AND expires_at > NOW() FOR UPDATE`, scope, key).Scan(&raw)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var live bool
+	if err = tx.QueryRow(ctx, `SELECT lines, expires_at > NOW() FROM working_memory WHERE scope_key = $1 AND key = $2 FOR UPDATE`, scope, key).Scan(&raw, &live); err != nil {
 		return nil, err
 	}
 	var lines []WorkingLine
-	if raw != nil {
+	if live {
 		_ = json.Unmarshal(raw, &lines)
 	}
 	lines = trimWorkingLines(append(lines, add...))

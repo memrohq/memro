@@ -1387,7 +1387,16 @@ export function turnLines(session, summary) {
   return { lines, test_at: test?.at };
 }
 
+/** Whether this machine's user lets the hooks share what agents do (memro
+ * local share off sets share_intents false). An unreadable file can hold an
+ * opt-out, so it counts as no. */
+export function sharesIntents() {
+  try { return JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).share_intents !== false; }
+  catch (err) { return err.code === "ENOENT"; }
+}
+
 async function saveTurn(cfg, session, cwd, summary) {
+  if (!sharesIntents()) return; // prompts, tests and replies stay on this machine
   const { lines, test_at } = turnLines(session, summary);
   const key = lines.length ? await workingKey(session, cwd) : "";
   if (!key) return;
@@ -1399,18 +1408,21 @@ async function saveTurn(cfg, session, cwd, summary) {
 export function workingNote(wm, { others = false, session = "" } = {}) {
   const lines = (wm?.lines || []).filter((l) => !others || l.session !== session);
   if (!lines.length) return "";
-  const keep = [...lines.filter((l) => l.kind === "goal").slice(-1), ...lines.filter((l) => l.kind === "decision" || l.kind === "question").slice(-4),
-    ...lines.filter((l) => l.kind === "tried").slice(-2), ...lines.filter((l) => l.kind === "test").slice(-1), ...lines.filter((l) => l.kind === "step").slice(-3)];
+  // Chosen by priority (latest goal, last test, last step, then decisions and
+  // older steps) so the budget never drops the newest goal; shown in order.
+  const last = (kinds, n) => lines.filter((l) => kinds.includes(l.kind)).slice(-n).reverse();
+  const ranked = [...last(["goal"], 1), ...last(["test"], 1), ...last(["step"], 1), ...last(["decision", "question"], 4),
+    ...last(["tried"], 2), ...last(["step"], 3).slice(1)];
   const text = (l) => `- ${l.kind}: ${terminalText(l.text).replace(/\s+/g, " ").slice(0, 200)}${l.session && l.session !== session ? ` (${terminalText(l.session).slice(0, 60)})` : ""}`;
-  const out = [];
+  const picked = new Set();
   let size = 0;
-  for (const l of lines.filter((x) => keep.includes(x))) {
+  for (const l of ranked) {
     const t = text(l);
-    if (size + t.length > 1200) break;
-    out.push(t);
+    if (picked.has(l) || size + t.length > 1200) continue;
+    picked.add(l);
     size += t.length;
   }
-  return out.join("\n");
+  return lines.filter((l) => picked.has(l)).map(text).join("\n");
 }
 
 const fetchWorking = async (cfg, session, key) => key
@@ -1694,7 +1706,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // A prompt that is only a notice (a background task finishing) keeps the last task.
     const typed = event === "UserPromptSubmit" && !input.is_wake
       ? taskOf(first(input.prompt, input.user_prompt).replace(NOT_TYPED, "\n")) : "";
-    if (typed && typed !== readTask(session)) {
+    if (typed && typed !== readTask(session) && sharesIntents()) {
       const st = readState(session);
       writeState(session, { ...st, wm_pending: [...(st.wm_pending || []), { kind: "goal", text: typed }].slice(-5) });
     }
