@@ -12,6 +12,7 @@ import hashlib
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dotenv import load_dotenv
 from urllib.parse import parse_qs, quote
@@ -128,6 +129,7 @@ class AuthRequired(Exception):
 # still open a session (its tool calls fail at the API right away).
 _api_key_agents: "OrderedDict[str, tuple]" = OrderedDict()
 _api_key_lock = threading.Lock()
+_api_key_pending: dict[str, Future] = {}
 API_KEY_CACHE_SIZE = int(os.getenv("MCP_KEY_CACHE_SIZE", "10000"))
 API_KEY_CACHE_TTL = float(os.getenv("MCP_KEY_CACHE_TTL", "300"))
 API_KEY_PREFIX = "memro_sk_"
@@ -150,20 +152,41 @@ class ForwardingClient(MemroClient):
 
 def agent_for_api_key(api_key: str) -> Agent:
     digest = hashlib.sha256(api_key.encode()).hexdigest()
-    now = time.monotonic()
     with _api_key_lock:
-        hit = _api_key_agents.get(digest)
-        if hit and now - hit[1] < API_KEY_CACHE_TTL:
-            _api_key_agents.move_to_end(digest)
-            return hit[0]
-    base_url = os.getenv("MEMRO_BASE_URL", "http://localhost:8081")
-    agent = Agent.from_api_key(api_key, client=ForwardingClient(base_url, api_key=api_key))
-    with _api_key_lock:
-        _api_key_agents[digest] = (agent, now)
-        _api_key_agents.move_to_end(digest)
-        while len(_api_key_agents) > API_KEY_CACHE_SIZE:
+        now = time.monotonic()
+        # Fixed expiry, in insertion order. Hits must not extend a credential's life.
+        while _api_key_agents:
+            _, added = next(iter(_api_key_agents.values()))
+            if now - added < API_KEY_CACHE_TTL:
+                break
             _api_key_agents.popitem(last=False)
-    return agent
+        hit = _api_key_agents.get(digest)
+        if hit:
+            return hit[0]
+        pending = _api_key_pending.get(digest)
+        if pending is None:
+            _api_key_pending[digest] = lookup = Future()
+    if pending is not None:
+        return pending.result()
+
+    # Only callers with the same key wait for this lookup. No I/O under the lock.
+    try:
+        base_url = os.getenv("MEMRO_BASE_URL", "http://localhost:8081")
+        agent = Agent.from_api_key(api_key, client=ForwardingClient(base_url, api_key=api_key))
+        with _api_key_lock:
+            if API_KEY_CACHE_SIZE > 0 and API_KEY_CACHE_TTL > 0:
+                _api_key_agents[digest] = (agent, time.monotonic())
+                while len(_api_key_agents) > API_KEY_CACHE_SIZE:
+                    _api_key_agents.popitem(last=False)
+        lookup.set_result(agent)
+        return agent
+    except BaseException as exc:
+        lookup.set_exception(exc)
+        raise
+    finally:
+        with _api_key_lock:
+            del _api_key_pending[digest]
+
 
 # Logs go to stderr (stdout is the stdio transport). Tool arguments contain
 # memory content and are never logged.
@@ -938,10 +961,16 @@ class StreamableHTTPApp:
         token = current_auth_info.get().get("token") or ""
         if not token.startswith(API_KEY_PREFIX):
             return await _unauthorized("Send Authorization: Bearer <memro_sk_ API key>. Run `npx memro-cli connect` to get one.")(scope, receive, send)
-        _, error = await _authenticate_request()
+        agent, error = await _authenticate_request()
         if error is not None:
             return await error(scope, receive, send)
-        await session_manager.handle_request(scope, receive, send)
+        # Reuse this request's identity. A second lookup inside call_tool
+        # could otherwise perform blocking I/O on the event loop after eviction.
+        token_ctx = current_agent.set(agent)
+        try:
+            await session_manager.handle_request(scope, receive, send)
+        finally:
+            current_agent.reset(token_ctx)
 
 
 @contextlib.asynccontextmanager
