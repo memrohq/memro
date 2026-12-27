@@ -26,11 +26,18 @@ const decode = (s) => { try { return decodeURIComponent(s); } catch { return "";
 const list = (value) => Array.isArray(value) ? value : [];
 const unique = (values) => [...new Set(values.map(text).filter(Boolean))];
 const date = (time) => Date.parse(time) || 0;
-function age(at, now) {
-  if (!at) return "unknown age";
+function elapsed(at, now) {
   const s = Math.max(0, Math.floor((now - at) / 1000));
-  return (s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" :
-    s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d") + " ago";
+  return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" :
+    s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d";
+}
+function age(at, now) {
+  return at ? elapsed(at, now) + " ago" : "unknown age";
+}
+
+// Flag the age of the report without inferring that the agent stopped.
+function staleWorking(a, now) {
+  return a.state === "working" && a.at > 0 && now - a.at > 10 * 60_000;
 }
 
 const legacyStates = /^(working|idle|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
@@ -137,7 +144,10 @@ function heading(agents, now) {
 export function renderMachines(rows, now, expected) {
   return groups(rows, true).map((agents) => {
     const counts = new Map();
-    for (const { state } of agents) counts.set(state, (counts.get(state) || 0) + 1);
+    for (const agent of agents) {
+      const state = staleWorking(agent, now) ? "working (stale)" : agent.state;
+      counts.set(state, (counts.get(state) || 0) + 1);
+    }
     const totals = [...counts].map(([state, n]) => n + " " + state.replaceAll("_", " ")).join(", ");
     return heading(agents, now) + " · " + totals + "\n  " + hookInfo(agents.map((a) => a.hook), expected);
   }).join("\n\n") || "No machine has an active agent status on this account.";
@@ -146,7 +156,8 @@ export function renderMachines(rows, now, expected) {
 const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
 function renderAgent(a, now) {
   const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
-  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, state + (a.local ? " (local hook)" : ""), a.at && age(a.at, now),
+  const updated = staleWorking(a, now) ? "stale " + elapsed(a.at, now) : a.at && age(a.at, now);
+  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, state + (a.local ? " (local hook)" : ""), updated,
     a.sync && "sync " + a.sync].filter(Boolean).join(" · ")];
   if (a.task) lines.push("Task  " + a.task);
   if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));
