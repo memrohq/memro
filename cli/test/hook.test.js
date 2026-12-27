@@ -23,7 +23,7 @@ process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
-const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
+const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, sharesIntents, turnLines, workingNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, whereOf } = await import("../src/hook.js");
 const { writeState } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
@@ -2324,7 +2324,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     const session = "claude-code:abc";
     const hooks = path.join(process.env.MEMRO_HOME, ".memro", "hooks");
     fs.mkdirSync(hooks, { recursive: true });
-    assert.equal(await recoveryNote({}, session, { tasks: [] }), null, "nothing to recover");
+    assert.equal(await recoveryNote({}, session, { tasks: [], working: null }), null, "nothing to recover");
     fs.writeFileSync(path.join(hooks, "task-claude-code_abc.txt"), "Fix the inbox");
     writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
@@ -2335,7 +2335,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     fs.writeFileSync(path.join(repo, "hook.js"), "2\n");
     const changed = locate(path.join(repo, "hook.js"), repo).resource, committed = locate(path.join(repo, "done.js"), repo).resource;
     fs.writeFileSync(path.join(hooks, "edits-claude-code_abc.json"), JSON.stringify([changed, changed, committed].map((resource) => ({ resource, checkout: repo + "@mac" }))));
-    const out = await recoveryNote({}, session, { tasks: [
+    const out = await recoveryNote({}, session, { working: { lines: [{ kind: "decision", text: "Use integer cents", session: "codex:x" }] }, tasks: [
       { id: "tsk_1", assignee: session, state: "ready", title: "Rank recall" },
       { id: "tsk_2", assignee: session, state: "completed", title: "Old" },
       { id: "tsk_3", assignee: "codex:x", state: "ready", title: "Not mine" },
@@ -2349,6 +2349,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     fs.rmSync(repo, { recursive: true, force: true });
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
+    assert.match(note, /working memory:\n- decision: Use integer cents \(codex:x\)/);
     assert.doesNotMatch(note, /tsk_2|tsk_3/);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
@@ -2380,6 +2381,45 @@ test("in a shared checkout each session is credited only with the files it edite
     fs.writeFileSync(path.join(hooks, "edits-claude-code_r.json"), JSON.stringify([]));
     assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), ["app/b.js", "app/manual.js"], "a.js is Codex's");
     assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js", "app/b.js", "app/manual.js"]);
+  } finally {
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
+test("working memory: a turn adds its goal, a changed test and its last words; the note stays short (ADR 0056)", () => {
+  const oldHome = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wm-"));
+  try {
+    const session = "claude-code:wm";
+    writeState(session, { wm_pending: [{ kind: "goal", text: "Round totals down" }], test: { command: "npm test", ok: true, at: "t1" }, wm_test_at: "t0" });
+    const { lines, test_at } = turnLines(session, "Changed couponTotal to integer cents.");
+    assert.deepEqual(lines.map((l) => l.kind), ["goal", "test", "step"]);
+    assert.equal(lines[1].text, "npm test passed");
+    assert.equal(test_at, "t1");
+    writeState(session, { test: { command: "npm test", ok: true, at: "t1" }, wm_test_at: "t1" });
+    assert.deepEqual(turnLines(session, "").lines, [], "an unchanged test isn't repeated");
+
+    const many = Array.from({ length: 30 }, (_, i) => ({ kind: "step", text: "step " + i + " " + "x".repeat(150), session: "codex:a" }));
+    const wm = { lines: [{ kind: "goal", text: "Round totals down", session: "codex:a" }, { kind: "decision", text: "Integer cents", session: session }, ...many] };
+    const note = workingNote(wm, { session });
+    assert.ok(note.length <= 1300, "about 300 tokens");
+    assert.match(note, /^- goal: Round totals down \(codex:a\)\n- decision: Integer cents\n- step: step 27/);
+    assert.doesNotMatch(note, /step 26/);
+    assert.doesNotMatch(workingNote(wm, { others: true, session }), /Integer cents/, "others only: not this session's own lines");
+    // Codex on #508: with sharing off, nothing is captured or sent.
+    assert.equal(sharesIntents(), true, "no settings file: sharing is on");
+    fs.mkdirSync(path.join(process.env.MEMRO_HOME, ".memro"), { recursive: true });
+    fs.writeFileSync(path.join(process.env.MEMRO_HOME, ".memro", "local.json"), JSON.stringify({ share_intents: false }));
+    assert.equal(sharesIntents(), false);
+    fs.writeFileSync(path.join(process.env.MEMRO_HOME, ".memro", "local.json"), "{not json");
+    assert.equal(sharesIntents(), false, "an unreadable file may hold an opt-out");
+    // Codex on #508: old long decisions mustn't push out the newest goal and test.
+    const crowded = { lines: [...Array.from({ length: 6 }, (_, i) => ({ kind: "decision", text: "d" + i + " " + "y".repeat(190) })),
+      { kind: "goal", text: "Newest goal" }, { kind: "test", text: "npm test failed" }] };
+    const kept = workingNote(crowded);
+    assert.match(kept, /goal: Newest goal/);
+    assert.match(kept, /test: npm test failed/);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;

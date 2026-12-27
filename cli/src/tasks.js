@@ -224,6 +224,10 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
       else json.note = value;
     }
     const result = await call(`/${encodeURIComponent(id)}/finish`, { method: "POST", json });
+    // The task's working memory (ADR 0056) goes a few days after it ends.
+    if (/^tsk_\w+$/.test(id)) await fetchImpl(`${api}/coordination/working-memory/finish`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ key: id }),
+    }).catch(() => {});
     out(result);
     return result;
   }

@@ -1,0 +1,117 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package api
+
+import (
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/memrohq/memro/server/internal/store"
+)
+
+// Working memory (ADR 0056): one record per task (its tsk_ ID) or per repo
+// and branch ("<repo>@<branch>"), shared in the account's coordination scope
+// like agent status. Lines are short, redacted like task text, and bounded.
+
+var workingMemoryKey = regexp.MustCompile(`^(tsk_\w{1,64}|[\w.-]{1,100}@[\w./-]{1,200})$`)
+
+var workingKinds = map[string]bool{"goal": true, "decision": true, "tried": true, "test": true, "step": true, "question": true}
+
+func (s *Server) workingKey(w http.ResponseWriter, key string) bool {
+	if !workingMemoryKey.MatchString(key) || strings.Contains(key, "..") {
+		httpError(w, http.StatusBadRequest, `key must be a task ID or "<repo>@<branch>"`)
+		return false
+	}
+	return true
+}
+
+// GET /coordination/working-memory?key=...
+func (s *Server) workingMemoryGet(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	key := r.URL.Query().Get("key")
+	if !s.workingKey(w, key) {
+		return
+	}
+	wm, err := s.store.GetWorkingMemory(r.Context(), coordinationScope(a), key)
+	if err != nil {
+		serverError(w, err, "Failed to read working memory")
+		return
+	}
+	if wm == nil {
+		wm = &store.WorkingMemory{Key: key, Lines: []store.WorkingLine{}}
+	}
+	writeJSON(w, http.StatusOK, wm)
+}
+
+// POST /coordination/working-memory {"key","repo","lines":[{"kind","text"}]}
+func (s *Server) workingMemoryAppend(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.coordWriteAllowed(w, a) {
+		return
+	}
+	var req struct {
+		Key   string `json:"key"`
+		Repo  string `json:"repo"`
+		Lines []struct {
+			Kind string `json:"kind"`
+			Text string `json:"text"`
+		} `json:"lines"`
+	}
+	if err := decodeRedactedJSON(body(r), &req); err != nil || len(req.Lines) == 0 || len(req.Lines) > 10 || len(req.Repo) > 100 {
+		httpError(w, http.StatusBadRequest, "1 to 10 lines are required")
+		return
+	}
+	if !s.workingKey(w, req.Key) {
+		return
+	}
+	session, now := coordinationSession(r, a, ""), time.Now().UTC()
+	lines := make([]store.WorkingLine, 0, len(req.Lines))
+	for _, l := range req.Lines {
+		text := strings.TrimSpace(safeTaskText(l.Text))
+		if !workingKinds[l.Kind] || text == "" {
+			httpError(w, http.StatusBadRequest, "each line needs a kind (goal, decision, tried, test, step, question) and text")
+			return
+		}
+		if len(text) > 300 {
+			text = text[:300] + "…"
+		}
+		lines = append(lines, store.WorkingLine{Kind: l.Kind, Text: text, Session: session, At: now})
+	}
+	wm, err := s.store.AppendWorkingMemory(r.Context(), coordinationScope(a), req.Key, req.Repo, lines)
+	if err != nil {
+		serverError(w, err, "Failed to save working memory")
+		return
+	}
+	writeJSON(w, http.StatusOK, wm)
+}
+
+// POST /coordination/working-memory/finish {"key"}: the task is done; its
+// record goes a few days later.
+func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.coordWriteAllowed(w, a) {
+		return
+	}
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil || !s.workingKey(w, req.Key) {
+		if err != nil {
+			httpError(w, http.StatusBadRequest, "key is required")
+		}
+		return
+	}
+	wm, err := s.store.FinishWorkingMemory(r.Context(), coordinationScope(a), req.Key)
+	if err != nil {
+		serverError(w, err, "Failed to finish working memory")
+		return
+	}
+	if wm == nil {
+		httpError(w, http.StatusNotFound, "No working memory for that key")
+		return
+	}
+	writeJSON(w, http.StatusOK, wm)
+}
