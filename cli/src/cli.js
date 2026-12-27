@@ -1711,7 +1711,7 @@ async function remember(opts) {
   console.log(offline() ? "Remembered on this machine." : "Remembered.");
   const { stored, limit } = res.data || {};
   if (offline() && stored >= limit * 0.9) {
-    ui.warn(`This machine keeps ${limit} memories offline and holds ${stored}. Past that, each new one deletes the oldest. ` +
+    ui.warn(`This machine holds ${stored} memories offline; past ${limit}, saving each one gets slower. Nothing is deleted. ` +
       "`npx memro-cli connect` moves them to an account.");
   }
 }

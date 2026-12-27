@@ -439,15 +439,30 @@ test("offline memory keeps this project's and global facts, never another projec
   assert.equal(again.results[0].content, "deploys need a second reviewer");
 });
 
-test("offline memory says how full it is, and past the limit drops only the oldest", async () => {
+test("offline memory never drops anything, however many there are", async () => {
   const { createLocalMemory } = await import("../src/local.js");
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
-  const full = Array.from({ length: 5000 }, (_, i) => ({ id: `m${i}`, content: `fact number${i}`, memory_type: "semantic", project_id: "", created_at: "2026-12-25T10:00:00Z" }));
-  fs.writeFileSync(file, JSON.stringify(full));
+  const many = Array.from({ length: 6000 }, (_, i) => ({ id: `m${i}`, content: `fact number${i}`, memory_type: "semantic", project_id: "", created_at: "2026-12-25T10:00:00Z" }));
+  fs.writeFileSync(file, JSON.stringify(many));
   const mem = createLocalMemory({ file });
   const [, saved] = mem.remember({ content: "the newest one" });
-  assert.deepEqual([saved.stored, saved.limit], [5000, 5000]);
-  assert.equal(mem.search({ query: "number0" })[1].results.some((m) => m.id === "m0"), false);
-  assert.equal(mem.search({ query: "number1" })[1].results[0].id, "m1");
-  assert.equal(mem.search({ query: "newest" })[1].results[0].content, "the newest one");
+  assert.equal(saved.stored, 6001);
+  assert.equal(mem.search({ query: "number0" })[1].results[0].id, "m0", "the oldest is still there");
+  assert.equal(createLocalMemory({ file }).search({ query: "newest" })[1].results[0].content, "the newest one", "and the newest survives a restart");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 6001);
+  assert.equal(fs.existsSync(file + ".tmp"), false);
+});
+
+test("an unreadable memory file is kept aside, never overwritten", async (t) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-"));
+  const file = path.join(dir, "local-memory.json");
+  fs.writeFileSync(file, '[{"id":"a","content":"half writ');
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => { process.stderr.write = write; });
+  const mem = createLocalMemory({ file, now: () => 42 });
+  assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
+  mem.remember({ content: "a fresh start" });
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 1);
 });
