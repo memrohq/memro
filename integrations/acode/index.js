@@ -51,10 +51,15 @@
         }
     };
 
+    // Code and chat go to this address: keep the scheme the user typed, and use
+    // https for anything that isn't this phone or the local network.
     const buildFullUrl = (input) => {
-        let clean = input?.trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
+        const typed = input?.trim() || '';
+        let clean = typed.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
         if (!clean || clean.length < 3) clean = DEFAULT_IP;
-        return `http://${clean}:${PORT}`;
+        const local = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(clean) || clean.endsWith('.local');
+        const scheme = /^https:\/\//i.test(typed) || !local ? 'https' : 'http';
+        return `${scheme}://${clean}:${PORT}`;
     };
 
     let currentBackendUrl = buildFullUrl(localStorage.getItem('memro-ai-ip'));

@@ -919,8 +919,11 @@ func recoverPanics(next http.Handler) http.Handler {
 // from the client and can be forged.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxyHeaders {
-		if real := strings.TrimSpace(r.Header.Get("X-Real-Ip")); real != "" {
-			return real
+		// Read only the header this proxy is known to set: a client can send the other.
+		if s.cfg.ProxyIPHeader != "x-forwarded-for" {
+			if real := strings.TrimSpace(r.Header.Get("X-Real-Ip")); real != "" {
+				return real
+			}
 		}
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
 			parts := strings.Split(fwd, ",")

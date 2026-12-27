@@ -20,7 +20,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from common import RUNS, BudgetExceeded, check_budget, openai_post, record
+from common import PRICES, RUNS, BudgetExceeded, check_budget, openai_post, record
 
 DB = RUNS / "embed_cache.sqlite"
 _lock = threading.Lock()
@@ -84,7 +84,19 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.endswith("/embeddings"):
             self.send_error(404)
             return
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        # Only the local Memro server may spend through this relay: no browser pages
+        # (they send Origin), no other hosts, nothing the budget can't price.
+        if self.headers.get("Origin") or self.headers.get("Host", "").split(":")[0] not in ("127.0.0.1", "localhost"):
+            self.send_error(403)
+            return
+        size = int(self.headers.get("Content-Length", 0))
+        if size > 20_000_000:
+            self.send_error(413)
+            return
+        body = json.loads(self.rfile.read(size))
+        if body.get("model") not in PRICES:
+            self._json(400, {"error": {"message": f"no price for model {body.get('model')!r}", "type": "budget"}})
+            return
         texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
         try:
             vecs = embed(body["model"], texts)

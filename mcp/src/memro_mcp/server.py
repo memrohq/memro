@@ -786,6 +786,10 @@ class AuthMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        # Serving HTTP at all means there are many users, however the app was
+        # started (uvicorn directly, no MCP_TRANSPORT): no environment fallbacks.
+        global HTTP_MODE
+        HTTP_MODE = True
 
         path = scope.get("path", "")
         query_string = scope.get("query_string", b"").decode()
