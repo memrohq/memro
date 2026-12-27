@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { trackCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -258,7 +259,7 @@ test("installed coordinator starts a real hidden replacement with its port, iden
   const { hooks } = fixture(t);
   const installed = await import(pathToFileURL(path.join(hooks, "memro-local.mjs")).href);
   let child;
-  const s = await installed.serve({ cloud: null, port: 0, restart: port => { child = installed.restartCoordinator(port); } });
+  const s = await installed.serve({ cloud: null, port: 0, restart: port => { child = trackCoordinator(t, installed.restartCoordinator(port)); } });
   try {
     s.coordinator.routes["POST /coordination/claim"]({ resource: "repo/a", session_id: "keep" });
     assert.equal(autoUpdateHooks(), true);
@@ -272,12 +273,6 @@ test("installed coordinator starts a real hidden replacement with its port, iden
     assert.ok((await r.json()).claims.some(c => c.session_id === "keep"));
   } finally {
     s.close();
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.ref();
-      const exited = once(child, "exit");
-      child.kill();
-      await exited;
-    }
   }
 });
 
