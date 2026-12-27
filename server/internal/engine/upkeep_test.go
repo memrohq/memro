@@ -93,3 +93,46 @@ func TestBackgroundConsolidation(t *testing.T) {
 		t.Fatal("episode history lost")
 	}
 }
+
+func TestSummaryQueueDrainsAcrossReplicas(t *testing.T) {
+	f := newEvolveFixture(t)
+	now := time.Now()
+	for i := range 3 {
+		f.insert(fmt.Sprintf("episode %d", i), "episodic", now.Add(-time.Hour), "p")
+	}
+	f.insert("The billing contact is Marco", "semantic", now.Add(-time.Hour), "p")
+	f.insert("The billing contact is Ana", "semantic", now, "p")
+	run := func() error {
+		_, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		return err
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(queued); n != 1 {
+		t.Fatalf("want one queued summary, got %d", n)
+	}
+	// Requeue the facts, as when their embeddings arrive. Independent
+	// transactions must not duplicate the link or consolidate the summary.
+	if _, err := f.pool.Exec(f.ctx, `UPDATE memories SET content=content WHERE agent_id=$1 AND content LIKE 'The billing contact%'`, f.agent); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() { errs <- run() }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := f.count(queued); n != 0 {
+		t.Fatalf("queue did not drain: %d", n)
+	}
+	if n := f.count(`SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND content LIKE 'Consolidated Summary:%'`); n != 1 {
+		t.Fatalf("got %d summaries", n)
+	}
+	if n := f.count(`SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id WHERE m.agent_id=$1 AND m.tenant_id=$2 AND r.relation_type='updates'`); n != 1 {
+		t.Fatalf("got %d updates", n)
+	}
+}

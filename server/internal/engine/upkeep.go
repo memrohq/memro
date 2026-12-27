@@ -114,13 +114,17 @@ func (e *Engine) RunUpkeep(ctx context.Context) {
 		}
 		turn, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := e.pool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep WHERE (tenant_id,agent_id)>($1,$2) ORDER BY tenant_id,agent_id LIMIT 1`, tenant, agent).Scan(&tenant, &agent)
+		if err == pgx.ErrNoRows && tenant != uuid.Nil {
+			// Wrap without wasting every other tick when only one owner is active.
+			err = e.pool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep ORDER BY tenant_id,agent_id LIMIT 1`).Scan(&tenant, &agent)
+		}
 		if err == pgx.ErrNoRows {
 			tenant, agent = uuid.Nil, ""
 			cancel()
 			continue
 		}
 		if err == nil {
-			_, err = e.evolve(turn, agent, tenant, 8)
+			_, err = e.evolve(turn, agent, tenant, 8, true)
 		}
 		cancel()
 		if err != nil && ctx.Err() == nil {
