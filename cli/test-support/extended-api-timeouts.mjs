@@ -5,5 +5,8 @@
 // runs many workers. Keep the hook's local HTTP request from timing out only
 // because this test process was descheduled; dedicated budget tests exercise
 // the production timeout separately.
-const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-AbortSignal.timeout = (milliseconds) => nativeTimeout(Math.max(Number(milliseconds) || 0, 10_000));
+const request = globalThis.fetch;
+globalThis.fetch = (url, init) => {
+  if (new URL(url).hostname !== "127.0.0.1") return request(url, init);
+  return request(url, { ...init, signal: AbortSignal.timeout(60_000) });
+};

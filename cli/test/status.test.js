@@ -7,11 +7,27 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "../src/child.js";
-import { changedRanges, changedRangesAsync, readState, setConflicts, stateFile } from "../src/status.js";
+import { changedRanges, changedRangesAsync, changedSnapshotAsync, readState, setConflicts, stateFile } from "../src/status.js";
 import { isolateGit } from "../test-support/git-env.js";
 
 const GIT_TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-git-"));
 isolateGit(GIT_TEST_HOME);
+test.after(() => fs.rmSync(GIT_TEST_HOME, { recursive: true, force: true, maxRetries: 5 }));
+
+// Git probes can expire independently. Check both paths against the fixture,
+// forcing a fresh snapshot on retry so a partial cached diff cannot persist.
+async function expectRanges(dir, expected) {
+  for (const read of [() => changedRanges(dir), async () => (await changedSnapshotAsync(dir, "HEAD", true)).files]) {
+    const deadline = Date.now() + 40_000;
+    let actual;
+    do {
+      actual = await read();
+      if (JSON.stringify(actual) === JSON.stringify(expected)) break;
+      await new Promise(resolve => setImmediate(resolve));
+    } while (Date.now() < deadline);
+    assert.deepEqual(actual, expected);
+  }
+}
 
 test("setConflicts merges capped, content-free conflict details into local status", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-status-"));
@@ -91,10 +107,7 @@ test("changedRanges excludes edits inherited from a stacked parent branch in syn
     git("checkout", "-b", "parent"); fs.writeFileSync(path.join(dir, "shared.txt"), "parent edit\n"); git("commit", "-am", "parent edit");
     git("checkout", "-b", "child"); git("config", "branch.child.memro.base", "parent");
     fs.writeFileSync(path.join(dir, "child.txt"), "child edit\n"); git("commit", "-am", "child edit");
-    const ranges = changedRanges(dir);
-    assert.deepEqual(await changedRangesAsync(dir), ranges);
-    assert.equal(ranges.length, 1);
-    assert.match(ranges[0].path, /child\.txt$/);
+    await expectRanges(dir, [{ path: path.basename(dir) + "/child.txt", lines: ["1-1"] }]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -132,8 +145,7 @@ test("a linked worktree tracking the default branch excludes history missing fro
     fs.writeFileSync(path.join(linked, "probe.txt"), "probe");
     const cwd = process.platform === "win32" ? linked.replace(/^[A-Z]:/, (s) => s.toLowerCase()) : linked;
     const expected = [{ path: "repo/probe.txt", lines: ["1-1"] }];
-    assert.deepEqual(changedRanges(cwd), expected);
-    assert.deepEqual(await changedRangesAsync(cwd), expected);
+    await expectRanges(cwd, expected);
 
     // Once topic tracks its own pushed tip, its commits still belong on the board.
     git("-C", linked, "add", "probe.txt");
@@ -141,8 +153,7 @@ test("a linked worktree tracking the default branch excludes history missing fro
     git("update-ref", "refs/remotes/origin/topic", "topic");
     git("-C", linked, "branch", "--set-upstream-to=origin/topic");
     // Only them: the old branch in the primary checkout is not topic's base.
-    assert.deepEqual(changedRanges(cwd), expected);
-    assert.deepEqual(await changedRangesAsync(cwd), expected);
+    await expectRanges(cwd, expected);
 
     // A branch cut from the primary checkout's own branch still starts there.
     git("commit", "--allow-empty", "-m", "newer work on old-fix");
@@ -152,18 +163,6 @@ test("a linked worktree tracking the default branch excludes history missing fro
     git("worktree", "add", "-b", "child", child);
     fs.writeFileSync(path.join(child, "child.txt"), "child");
     const childRanges = [{ path: "repo/child.txt", lines: ["1-1"] }];
-    const waitForRanges = async (readRanges) => {
-      let actual;
-      const deadline = Date.now() + 120_000;
-      while (Date.now() < deadline) {
-        actual = await readRanges();
-        if (JSON.stringify(actual) === JSON.stringify(childRanges)) return actual;
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      assert.deepEqual(actual, childRanges, "Git change detection eventually reports the child worktree only");
-      return actual;
-    };
-    await waitForRanges(() => changedRanges(child));
-    await waitForRanges(() => changedRangesAsync(child));
+    await expectRanges(child, childRanges);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

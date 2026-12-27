@@ -40,7 +40,14 @@ const run = (env, ...args) => new Promise((resolve) => {
 test("offline: agents see each other, are warned on the same file and can message, without the network", async (t) => {
   const contacted = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (url, init) => { contacted.push(new URL(String(url)).hostname); return realFetch(url, init); };
+  globalThis.fetch = (url, init) => {
+    const host = new URL(String(url)).hostname;
+    contacted.push(host);
+    assert.equal(host, "127.0.0.1");
+    // The hook and coordinator share this test's event loop. Synchronous Git
+    // probes can otherwise exhaust the request budget before the server runs.
+    return realFetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
+  };
   const coordinator = await serve({ port: 0, cloud: null });
   t.after(() => { coordinator.close(); globalThis.fetch = realFetch; });
 

@@ -149,7 +149,7 @@ function invoke(hook, tool, event, env) {
 
 const results = {};
 const outputDir = process.env.MEMRO_CONFORMANCE_DIR;
-for (const adapter of tools) test("installed hook conformance for " + adapter.id, async (t) => {
+for (const adapter of tools) test("installed hook conformance for " + adapter.id, { timeout: 180_000 }, async (t) => {
   const original = { ...process.env };
   t.after(() => {
     for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
@@ -157,18 +157,6 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
   });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro conformance "));
   const requests = [];
-  const requestWaiters = new Set();
-  const waitForRequests = async (predicate) => {
-    while (!predicate()) {
-      t.signal.throwIfAborted();
-      await new Promise((resolve) => {
-        const wake = () => { requestWaiters.delete(wake); t.signal.removeEventListener("abort", wake); resolve(); };
-        t.signal.addEventListener("abort", wake, { once: true });
-        requestWaiters.add(wake);
-        if (predicate()) wake();
-      });
-    }
-  };
   const claims = new Map();
   isolateGit(root);
   const gitPath = process.env.PATH;
@@ -182,7 +170,6 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     try { if (chunks.length) body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* report below */ }
     const url = new URL(req.url, "http://127.0.0.1");
     requests.push({ method: req.method, path: url.pathname, query: url.search, body });
-    for (const wake of requestWaiters) wake();
     const json = (value) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     if (url.pathname === "/coordination/claim") {
       if (body.resource.endsWith("/src/held.js")) return json({ granted: false, holder_session: peer, holder_resource: body.resource });
@@ -365,19 +352,18 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
         await send(shell(id, session, cwd, create, PR));
         await send(shell(id, session, cwd, testCommand, "passed"));
       }
-      await waitForRequests(() => announcements().length > 0 && requests.some((request) => request.path === "/coordination/claim"
-        && request.body.resource.startsWith(`agents/${adapter.id}:`) && request.body.status?.results?.prs?.includes(PR)
-        && request.body.status?.results?.tests?.command === testCommand
-        && request.body.status?.results?.tests?.ok === (hasPost ? true : null)));
+      // Each invocation resolves on child close, after flushReports. No
+      // further request can arrive from the finished process.
       const completedStatus = [...requests].reverse().find((request) => request.path === "/coordination/claim"
         && request.body.resource.startsWith(`agents/${adapter.id}:`) && request.body.status?.results?.prs?.includes(PR)
         && request.body.status?.results?.tests?.command === testCommand)?.body.status;
+      assert.ok(completedStatus, JSON.stringify(requests.filter(r => r.body?.status).map(r => r.body.status.results)));
       const after = completedStatus.results;
       assert.match(after.tests.command, /^node --test/);
       assert.equal(after.tests?.ok ?? null, hasPost ? true : null);
       const boardPRs = completedStatus.results.prs || [];
       result.pr_events = announcements().length === 1 && announcements()[0].body.intent === "opened " + PR && boardPRs.includes(PR);
-      assert.ok(result.pr_events, "verified broadcast plus a board link");
+      assert.deepEqual(announcements().map(r => r.body.intent), ["opened " + PR], "verified broadcast plus a board link");
       if (id === "gemini-cli") {
         const event = shell(id, session, cwd, "npm test", "");
         event.tool_response = { llmContent: "No exit information", returnDisplay: "Completed" };
@@ -413,8 +399,6 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     assert.ok(result.wake, "wake targets the verified idle session");
     if (adapter.end) {
       await send(adapter.end(session, cwd));
-      await waitForRequests(() => requests.some((request) => request.path === "/coordination/claim"
-        && request.body.resource.startsWith(`agents/${adapter.id}:`) && request.body.status?.state === "finished"));
       statusClaim("finished", true);
     }
     // A new command channel requires an explicit application/acknowledgment

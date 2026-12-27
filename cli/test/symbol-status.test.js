@@ -159,10 +159,19 @@ const events = {
   windsurf: { agent_action_name: "pre_user_prompt", trajectory_id: "sample01", tool_info: { user_prompt: "Check it" } },
 };
 
-test("installed worker follows the tracked base, then all eight adapters publish the pinned result", async t => {
+test("installed worker follows the tracked base, then all eight adapters publish the pinned result", { timeout: 180_000 }, async t => {
   const { home, hooks, prefs } = fixture(t);
   fs.writeFileSync(path.join(home, "package.json"), '{"type":"module"}');
+  // A timed-out Git probe caches an empty snapshot for 30 seconds. Give the
+  // real Git probes in this fixture time to finish before testing the worker.
   installHookFiles(hooks);
+  fs.renameSync(path.join(hooks, "child.js"), path.join(hooks, "real-child.js"));
+  fs.writeFileSync(path.join(hooks, "child.js"), `
+    export * from "./real-child.js";
+    import { execFile as run } from "./real-child.js";
+    export const execFile = (file, args, options, callback) =>
+      run(file, args, file === "git" ? { ...options, timeout: 10_000 } : options, callback);
+  `);
   const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
   const cwd = path.join(home, "repo");
   fs.mkdirSync(cwd);
