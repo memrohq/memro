@@ -160,8 +160,10 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
   const requestWaiters = new Set();
   const waitForRequests = async (predicate) => {
     while (!predicate()) {
+      t.signal.throwIfAborted();
       await new Promise((resolve) => {
-        const wake = () => { requestWaiters.delete(wake); resolve(); };
+        const wake = () => { requestWaiters.delete(wake); t.signal.removeEventListener("abort", wake); resolve(); };
+        t.signal.addEventListener("abort", wake, { once: true });
         requestWaiters.add(wake);
         if (predicate()) wake();
       });
@@ -268,6 +270,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       // bounded API attempt times out. Retry the idempotent fixture event
       // until its expected observable response arrives.
       while (true) {
+        t.signal.throwIfAborted();
         const value = await send(event);
         if (condition(value)) return value;
       }
@@ -353,7 +356,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
           tool: { hook(name, callback) { handlers[name] = callback; } }, event: { subscribe: async function* () {} } });
         const saved = process.env;
         try {
-          process.env = { ...env, PATH: gitPath };
+          process.env = env;
           await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: create } }, { output: PR, metadata: { exit: 0 } });
           await handlers["execute.after"]({ tool: "bash", sessionID: session, input: { command: testCommand },
             status: "completed", result: { content: [], metadata: { exit: 0 } } });
