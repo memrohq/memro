@@ -36,25 +36,22 @@ var (
 
 // agentTokenRoute: what an agent needs is memory, rules and coordination.
 // Keys, teams, accounts, connectors and other tokens stay with the person.
-// Sync and events carry session names in the body: each must be the token's.
+// Sync replaces a whole machine's snapshot, so it belongs to the machine's
+// local coordinator (the person's key), never one agent. Events carry session
+// names in the body: each must be the token's.
 func agentTokenRoute(r *http.Request, raw []byte, session string) bool {
 	p := r.URL.Path
-	if r.Method == http.MethodPost && (p == "/coordination/sync" || p == "/coordination/events") {
+	if p == "/coordination/sync" {
+		return false
+	}
+	if r.Method == http.MethodPost && p == "/coordination/events" {
 		var req struct {
-			Leases []struct {
-				Session string `json:"session"`
-			} `json:"leases"`
 			Events []struct {
 				Session string `json:"session"`
 			} `json:"events"`
 		}
 		if json.Unmarshal(raw, &req) != nil {
 			return false
-		}
-		for _, l := range req.Leases {
-			if l.Session != session {
-				return false
-			}
 		}
 		for _, e := range req.Events {
 			if e.Session != session {

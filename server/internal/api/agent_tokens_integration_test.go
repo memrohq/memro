@@ -54,7 +54,9 @@ func TestAgentTokens(t *testing.T) {
 		t.Fatalf("message sent as %q, want the token's session %q", sent.SessionID, issued.Session)
 	}
 	code, b = e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"leases": []any{map[string]any{"session": "claude-code:lead", "resource": "memro/a.go"}}}), bearer(tok))
-	e.must(403, code, b, "sync can't carry another session's leases")
+	e.must(403, code, b, "sync replaces a machine's snapshot: never one agent's")
+	code, b = e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"leases": []any{map[string]any{"session": issued.Session, "resource": "memro/a.go"}}}), bearer(tok))
+	e.must(403, code, b, "not even with its own session")
 
 	code, b = e.do(nil, "", "GET", "/agent-tokens", nil, bearer(key))
 	e.must(200, code, b, "the person lists tokens")
