@@ -42,6 +42,8 @@ const ENVIRONMENTS = {
 const CREDENTIALS = () => path.join(memroHome(), ".memro", "credentials.json");
 const SSH_SESSION = () => path.join(memroHome(), ".memro", "ssh-session.json");
 
+const CONNECT_STAR = "★ If Memro helps, star it on GitHub: github.com/memrohq/memro";
+
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
 Usage
@@ -824,7 +826,8 @@ function connectOffline(opts, { targets, scope, cwd }) {
   ui.gap();
   ui.line(ui.c.dim("Offline: no account, and nothing leaves this machine. `memro agents` and `memro send` work here."));
   ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
-  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.");
+  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
+    ...(ok ? [CONNECT_STAR] : []));
 }
 
 async function connect(opts) {
@@ -996,7 +999,7 @@ async function connect(opts) {
   ui.outro(
     ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "Nothing was configured.",
     "Manage or revoke the key in the dashboard → API keys.",
-    ...(ok ? ["★ Find Memro useful? A star helps others find it: https://github.com/memrohq/memro"] : []),
+    ...(ok ? [CONNECT_STAR] : []),
   );
 }
 
