@@ -3,15 +3,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { coordinatorHome, trackCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Isolate HOME so tests never touch the real ~/.memro.
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
-process.env.HOME = HOME;
-process.env.USERPROFILE = HOME;
+const HOME = coordinatorHome(test, "memro-local-test-");
 const { adoptCloudClaims, createCoordinator, createSyncModeController, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
@@ -389,23 +388,25 @@ test("on start, this machine's claims made through the cloud are taken over and 
 });
 
 // Windows needs admin rights for symlinks, and its paths don't go through /tmp-style links.
-test("the coordinator starts when run through a symlinked path", { skip: process.platform === "win32" }, async () => {
+test("the coordinator starts through a symlink and exits at test teardown", { skip: process.platform === "win32" }, async (t) => {
   const link = path.join(HOME, "linked-local.mjs");
   fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
-  const port = 47000 + Math.floor(Math.random() * 900);
   const { spawn } = await import("../src/child.js");
-  const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
-  try {
-    let ok = false;
-    for (let i = 0; i < 40 && !ok; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      ok = (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok === true;
+  let child;
+  await t.test("the test owns its listening coordinator", async (sub) => {
+    const port = 47000 + Math.floor(Math.random() * 900);
+    child = trackCoordinator(sub, spawn(process.execPath, [link], {
+      env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore",
+    }));
+    while (readLocal().pid !== child.pid) {
+      sub.signal.throwIfAborted();
+      assert.equal(child.exitCode, null, "coordinator exited before publishing its own PID");
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
-    assert.ok(ok, "listening, not exited at once");
-  } finally {
-    child.kill();
-    fs.rmSync(link, { force: true });
-  }
+    assert.equal(readLocal().port, port);
+    assert.ok((await fetch(`http://127.0.0.1:${port}/health`)).ok);
+  });
+  assert.ok(child.exitCode !== null || child.signalCode !== null, "teardown waited for the child's exit");
 });
 
 test("the coordinator says which session changed, skips events, and notices other machines' agents", () => {

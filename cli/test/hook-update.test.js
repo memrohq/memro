@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { stopCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -20,13 +21,15 @@ const older = "0.0.1+aaaaaaaaaaaa";
 const newer = "999.1.0+bbbbbbbbbbbb";
 const cli = fileURLToPath(new URL("../", import.meta.url));
 
-function fixture(t, version = older) {
+function fixture(t, version = older, beforeRemove) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro upgrade "));
   const previous = process.env;
   process.env = { ...previous, MEMRO_HOME: home, MEMRO_DISABLE_CONFLICT_SCAN: "1" };
   for (const key of ["MEMRO_API_KEY", "MEMRO_API_URL", "MEMRO_LOCAL_PORT",
     "MEMRO_AUTO_UPDATE", "MEMRO_DISABLE_AUTO_UPDATE"]) delete process.env[key];
-  t.after(() => {
+  t.after(async () => {
+    // Windows locks the replacement's working directory until it exits.
+    await beforeRemove?.();
     process.env = previous;
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -255,9 +258,9 @@ test("a partially received claim drains before restart and its lease is saved", 
 });
 
 test("installed coordinator starts a real hidden replacement with its port, identity and leases", async (t) => {
-  const { hooks } = fixture(t);
-  const installed = await import(pathToFileURL(path.join(hooks, "memro-local.mjs")).href);
   let child;
+  const { hooks } = fixture(t, older, () => stopCoordinator(child));
+  const installed = await import(pathToFileURL(path.join(hooks, "memro-local.mjs")).href);
   const s = await installed.serve({ cloud: null, port: 0, restart: port => { child = installed.restartCoordinator(port); } });
   try {
     s.coordinator.routes["POST /coordination/claim"]({ resource: "repo/a", session_id: "keep" });
@@ -272,12 +275,6 @@ test("installed coordinator starts a real hidden replacement with its port, iden
     assert.ok((await r.json()).claims.some(c => c.session_id === "keep"));
   } finally {
     s.close();
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.ref();
-      const exited = once(child, "exit");
-      child.kill();
-      await exited;
-    }
   }
 });
 

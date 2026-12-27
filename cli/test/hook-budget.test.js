@@ -12,6 +12,13 @@ import { run } from "../src/hook.js";
 // Hook logs and state go to a temporary home, never the developer's real ~/.memro.
 process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-budget-home-"));
 
+// The slow-Git and SessionEnd cases also run against the suite home.
+test.before(() => {
+  const settings = path.join(process.env.MEMRO_HOME, ".memro");
+  fs.mkdirSync(settings, { recursive: true });
+  fs.writeFileSync(path.join(settings, "local.json"), '{"enabled":false}');
+});
+
 const stalledFetch = (_url, { signal } = {}) => new Promise((_resolve, reject) => {
   const abort = () => reject(signal.reason || new Error("stalled request aborted"));
   if (signal?.aborted) abort();

@@ -6,16 +6,14 @@
 // message each other, and nothing is sent anywhere but 127.0.0.1.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { coordinatorHome } from "../test-support/coordinator.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-offline-"));
-process.env.HOME = home;
-process.env.USERPROFILE = home;
+const home = coordinatorHome(test, "memro-offline-");
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 delete process.env.MEMRO_API_KEY;
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // refuse at once instead of waiting in line for the holder
@@ -152,7 +150,7 @@ test("offline: status and rules answer from this machine and contact nobody", as
 test("status calls a key invalid only when the server refuses it, not when the server is down", async () => {
   const connected = path.join(home, "connected");
   fs.mkdirSync(connected, { recursive: true });
-  const env = { ...process.env, HOME: connected, USERPROFILE: connected, MEMRO_API_KEY: "memro_sk_test" };
+  const env = { ...process.env, HOME: connected, USERPROFILE: connected, MEMRO_HOME: connected, MEMRO_API_KEY: "memro_sk_test" };
   const down = await runRecorded(env, 503, "status", "--local");
   assert.match(down.stdout, /couldn't check \(the API returned 503\)/);
   assert.doesNotMatch(down.stdout, /not valid/);

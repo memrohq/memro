@@ -9,7 +9,7 @@ import path from "node:path";
 import "../test-support/workspace-env.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-board-accuracy-"));
-process.env.HOME = home;
+process.env.MEMRO_HOME = process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });

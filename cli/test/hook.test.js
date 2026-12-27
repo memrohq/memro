@@ -18,7 +18,7 @@ isolateGit(TEST_DIR);
 const HOME = path.join(TEST_DIR, "home");
 fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false }));
-process.env.HOME = HOME;
+process.env.MEMRO_HOME = process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
