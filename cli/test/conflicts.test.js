@@ -256,7 +256,7 @@ test("cloud scan uses a detached worker and one lock per session", () => {
   }
 });
 
-test("detached cloud scan delivers a same-function conflict before the peer commits", async () => {
+test("detached cloud scan delivers a same-function conflict before the peer commits", async (t) => {
   const { repo, worktrees } = setup("cloud-background-worker", { uncommittedSession: "agent-b", multiFile: false });
   const source = (value) => `package main\n\nfunc Start() string {\n  return "${value}"\n}\n`;
   fs.writeFileSync(path.join(worktrees["agent-a"].dir, "src", "service.go"), source("agent-a"));
@@ -323,7 +323,10 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
       scheduleScan({ input, cfg, session, tool, state }) {
         assert.equal(startCloudConflictScan({ input, cfg, session, tool, state, spawnImpl(command, args, options) {
           // Keep the real child and worker, but retain it so the test can await completion.
-          const child = spawn(command, args, { ...options, detached: false });
+          // Bound both startup and delivery. A hung worker must also settle
+          // workerDone so the fixture releases its gate and closes the server.
+          const child = spawn(command, args, { ...options, detached: false,
+            signal: t.signal, timeout: 60_000, killSignal: "SIGKILL" });
           workerDone = new Promise((resolve, reject) => {
             child.once("error", reject);
             child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`conflict worker exited ${code}`)));
