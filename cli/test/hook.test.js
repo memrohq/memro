@@ -2326,6 +2326,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     fs.mkdirSync(hooks, { recursive: true });
     assert.equal(await recoveryNote({}, session, { tasks: [] }), null, "nothing to recover");
     fs.writeFileSync(path.join(hooks, "task-claude-code_abc.txt"), "Fix the inbox");
+    writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-repo-"));
     const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
@@ -2347,6 +2348,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.doesNotMatch(note, /done\.js/);
     fs.rmSync(repo, { recursive: true, force: true });
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
+    assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
     assert.doesNotMatch(note, /tsk_2|tsk_3/);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
