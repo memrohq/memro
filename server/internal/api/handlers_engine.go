@@ -5,6 +5,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -160,12 +161,20 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	resp, err := s.engine.Search(r.Context(), search, a.TenantID)
+	searchCtx, timings := engine.WithTimings(r.Context())
+	searchStart := time.Now()
+	resp, err := s.engine.Search(searchCtx, search, a.TenantID)
 	if err != nil {
 		slog.Error("search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Search operation failed")
 		return
 	}
+	// Per-stage times, so a slow recall shows where it spent the time (#492).
+	stages := timings.Header()
+	if stages != "" {
+		stages += ", "
+	}
+	w.Header().Set("Server-Timing", stages+fmt.Sprintf("search;dur=%.1f", float64(time.Since(searchStart).Microseconds())/1000))
 	metrics.SearchesTotal.Inc()
 	s.audit(r, a, "memory.search", nil)
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)

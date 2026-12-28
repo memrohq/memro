@@ -90,6 +90,9 @@ sse = SseServerTransport("/messages/")
 
 # Context variables for request-scoped state
 current_session_id: ContextVar[str] = ContextVar("session_id", default="default")
+# The connection's tool set (?tools=developer in its MCP URL, written by
+# memro connect); empty means MEMRO_MCP_TOOLS, then every tool (#512).
+current_tools: ContextVar[str] = ContextVar("tools", default="")
 
 # Every window of a tool shares the connection's session (?session_id=claude-code),
 # so the Memro hooks fill in the window's own holder, the one they claim files
@@ -250,10 +253,23 @@ async def list_tools() -> list[Tool]:
     unique: dict[str, Tool] = {}
     for tool in _all_tools():
         unique.setdefault(tool.name, tool)
-    # MEMRO_MCP_TOOLS=recall,remember lists only those: every listed tool's
-    # definition is read again on each model call (~5k tokens for all of them).
-    keep = {t.strip() for t in os.getenv("MEMRO_MCP_TOOLS", "").split(",") if t.strip()}
-    return [t for t in unique.values() if not keep or t.name in keep]
+    # MEMRO_MCP_TOOLS=recall,remember lists only those, or names a profile:
+    # every listed tool's definition is read again on each model call (~5k
+    # tokens for all of them).
+    names = [t.strip() for t in (current_tools.get() or os.getenv("MEMRO_MCP_TOOLS", "")).split(",") if t.strip()]
+    if not names or "full" in names:
+        return list(unique.values())
+    keep = set().union(*(TOOL_PROFILES.get(t, {t}) for t in names))
+    return [t for t in unique.values() if t.name in keep]
+
+
+# Named tool sets for MEMRO_MCP_TOOLS (#492). "full", or nothing set, is every tool.
+TOOL_PROFILES: dict[str, set[str]] = {}
+TOOL_PROFILES["lite"] = {"recall", "remember", "update_memory"}
+TOOL_PROFILES["developer"] = TOOL_PROFILES["lite"] | {
+    "pre_action_check", "claim_task", "heartbeat_task", "release_task", "handoff_task",
+    "get_active_work", "log_intent",
+}
 
 
 # A memory's type, for the remember tools. No default: an omitted type lets the
@@ -322,7 +338,7 @@ def _all_tools() -> list[Tool]:
                     "token_budget": {
                         "type": "integer",
                         "description": "Return the best-ranked memories that fit in about this many tokens, "
-                                       "skipping superseded and duplicate ones. Limit defaults to 50 when set.",
+                                       "skipping superseded and duplicate ones. Limit defaults to about one memory per 30 tokens when set.",
                     },
                 },
                 "required": ["query"],
@@ -568,6 +584,10 @@ def _fit_context_budget(contexts: list, budget: int) -> list:
     return out
 
 
+# Validity labels the API returns with a search result; MCP passes on the set ones.
+STALE_FIELDS = ("fact_status", "valid_from", "valid_until", "inactive_reason")
+
+
 def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolResult:
     """Executes one tool. Runs in a worker thread: the SDK is synchronous."""
     if name == "remember":
@@ -593,8 +613,12 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             budget = max(0, int(args.get("token_budget") or 0))
         except (TypeError, ValueError):
             budget = 0
-        default = MAX_LIMIT if budget else (5 if name == "recall" else 15)
+        # A budget fits roughly one memory per 60 tokens. Ask for twice that,
+        # since superseded and duplicate ones are skipped, but not always
+        # MAX_LIMIT (#492: 50 results for a 500-token budget).
+        default = min(MAX_LIMIT, max(10, budget // 30)) if budget else (5 if name == "recall" else 15)
         context_mode = args.get("context_mode")
+        api_start = time.monotonic()
         response = agent.client.search(agent_id=agent.agent_id, private_key=agent._private_key,
                                        query=args.get("query"), limit=_limit(args, default),
                                        memory_type=args.get("type"), resolve_conflicts=True,
@@ -602,6 +626,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        min_similarity=args.get("min_similarity"),
                                        project_id=args.get("project_id"),
                                        return_response=bool(context_mode))
+        _timing.api_ms = (time.monotonic() - api_start) * 1000
         results = response.get("results", []) if isinstance(response, dict) else response
         contexts = response.get("contexts", []) if isinstance(response, dict) else []
         if args.get("min_similarity") is None:
@@ -615,7 +640,9 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
-                  **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {})}
+                  **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {}),
+                  # Whether a fact still holds, so an agent can tell old from current.
+                  **{k: r[k] for k in STALE_FIELDS if r.get(k) not in (None, "", "active")}}
                  for r in results]
         if context_mode and isinstance(response, dict):
             payload = {"contexts": _fit_context_budget(contexts, budget)} if budget else {
@@ -781,15 +808,29 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
     return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Unknown tool: {name}")])
 
 
+_timing = threading.local()
+
+
+def _timed_tool(agent: Agent, session_id: str, name: str, args: dict) -> tuple[CallToolResult, str]:
+    """Runs a tool and says how long its API call took, when it made one."""
+    _timing.api_ms = None
+    result = _run_tool(agent, session_id, name, args)
+    return result, "" if _timing.api_ms is None else f" | api_ms={_timing.api_ms:.0f}"
+
+
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> CallToolResult:
     """Runs a tool as the connection's agent, off the event loop so one slow
     API call does not stall other users' requests."""
     try:
         agent = current_request_agent()
-        logger.info(f"Tool call: {name} | agent={agent.agent_id[:12]}")
+        started = time.monotonic()
         # to_thread copies the context, so the caller's IP is still forwarded.
-        return await asyncio.to_thread(_run_tool, agent, current_session_id.get(), name, arguments or {})
+        result = await asyncio.to_thread(_timed_tool, agent, current_session_id.get(), name, arguments or {})
+        # Time only, never the query (#492: trace where a slow recall spends it).
+        logger.info("Tool call: %s | agent=%s | total_ms=%.0f%s", name, agent.agent_id[:12],
+                    (time.monotonic() - started) * 1000, result[1])
+        return result[0]
     except MemroError as e:
         return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Memro API error {e.status_code}: {e.message}")])
     except AuthRequired as e:
@@ -841,10 +882,12 @@ class AuthMiddleware:
         t_ip = current_client_ip.set(client_ip)
         t_sid = current_session_id.set(session_id or "default")
         t_auth = current_auth_info.set({"agent_id": agent_id, "token": token})
-        
+        t_tools = current_tools.set(params.get("tools", [""])[0][:500])
+
         try:
             await self.app(scope, receive, send)
         finally:
+            current_tools.reset(t_tools)
             current_auth_info.reset(t_auth)
             current_session_id.reset(t_sid)
             current_client_ip.reset(t_ip)
@@ -886,8 +929,12 @@ def _unauthorized(message: str) -> JSONResponse:
 async def _authenticate_request():
     """Resolve the caller's agent, or return an error response."""
     auth = current_auth_info.get()
+    started = time.monotonic()
     try:
-        return await asyncio.to_thread(resolve_agent, auth.get("agent_id"), auth.get("token")), None
+        agent = await asyncio.to_thread(resolve_agent, auth.get("agent_id"), auth.get("token"))
+        if (ms := (time.monotonic() - started) * 1000) >= 100:
+            logger.info("Slow credential check | auth_ms=%.0f", ms)  # a cache miss, or a slow API
+        return agent, None
     except AuthRequired as e:
         return None, _unauthorized(str(e))
     except MemroError as e:
