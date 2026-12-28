@@ -112,6 +112,8 @@ Usage
                              a decision); kept as a project memory when the task ends
   npx memro-cli embeddings list
                              Check local embedding options without downloading a model
+  npx memro-cli local up|down|status
+                             Manage the single-user Docker server on this computer
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -1893,6 +1895,12 @@ function formatPath(filePath, scope, cwd) {
 /** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
 async function local(opts) {
   const [action = "status"] = opts.args;
+  if (action === "up" || action === "down" || (action === "status" && fs.existsSync(path.join(memroHome(), ".memro", "stack", "settings.json")))) {
+    if (opts.args.length > 1 || opts.key || opts.apiExplicit) throw Error("Usage: memro local up|down|status");
+    const { localStack } = await import("./local-stack.js");
+    ui.line(await localStack(action));
+    if (action !== "status") return;
+  }
   const settings = readLocal();
   if (action === "on" || action === "off") {
     fs.mkdirSync(path.dirname(localFile()), { recursive: true });
@@ -1977,7 +1985,7 @@ export async function main(argv) {
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();
   const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
-    ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() }).catch(() => "") : null;
+    ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() || !!readCredentials(CREDENTIALS(), false)?.local_stack }).catch(() => "") : null;
   const result = await runCommand(opts);
   const line = await notice;
   if (line) console.error(`\n${ui.c.dim(line)}`);

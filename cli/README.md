@@ -40,6 +40,35 @@ If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.
 
+### Preview the single-user Docker server
+
+Use this for the Go API, local PostgreSQL and a persistent task board.
+This preview needs a trusted image built from a server checkout containing
+`memro-api local-init`. The 0.1.14 image predates that command. From the
+repository root, with Docker Compose v2 and the CLI installed, run
+
+```sh
+docker build -t memro-local:dev server
+export MEMRO_LOCAL_IMAGE=memro-local:dev
+memro local up
+memro local status
+memro remember "Use pnpm for this project"
+memro recall pnpm
+memro agents
+memro local down
+```
+
+The first start may download images. The server listens on a loopback port,
+uses keyword search, and keeps its database and files in named Docker
+volumes. Starting again reuses the same identity and data. Back up the
+volumes and your Memro credentials together. Keep the local keychain entry
+if one was created.
+
+Setup refuses to replace an existing connection. To try it separately,
+set `MEMRO_HOME` to an empty private directory for all of these commands,
+and unset `MEMRO_API_KEY` and `MEMRO_API_URL`. This preview connects the
+CLI only. It leaves agent configuration and offline journals unchanged.
+
 ## Repository rules
 
 ```bash
