@@ -36,7 +36,7 @@ func (e *Engine) useHNSW(ctx context.Context, q domain.SearchQuery, tenant uuid.
  WHERE agent_id=$1 AND tenant_id=$2 AND term=''::bytea
  AND ($4::text='' OR project IN (''::bytea,memro_keyword_key($4)))`
 	var large bool
-	err := e.pool.QueryRow(ctx, size, q.AgentID, tenant, e.hnswMinDocuments, q.ProjectID).Scan(&large)
+	err := e.rlspool.QueryRow(ctx, size, q.AgentID, tenant, e.hnswMinDocuments, q.ProjectID).Scan(&large)
 	return err == nil && large
 }
 
@@ -79,7 +79,7 @@ func (e *Engine) iterativeScans(ctx context.Context) bool {
 		return *enabled
 	}
 	var enabled bool
-	err := e.pool.QueryRow(ctx, `SELECT string_to_array(substring(extversion FROM '^[0-9]+[.][0-9]+'), '.')::int[] >= ARRAY[0,8]
+	err := e.rlspool.QueryRow(ctx, `SELECT string_to_array(substring(extversion FROM '^[0-9]+[.][0-9]+'), '.')::int[] >= ARRAY[0,8]
  FROM pg_extension WHERE extname='vector'`).Scan(&enabled)
 	if err != nil {
 		return false
@@ -107,32 +107,27 @@ func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant 
 		} // semanticIDs retries short pages exactly
 	}
 	sql, args := vectorCandidateQuery(q, tenant, vec, e.embed.Model(), limit, indexed, e.hnswHalfvec)
-	if !indexed {
-		rows, err := e.pool.Query(ctx, sql, args...)
-		if err != nil {
-			return nil, false, fmt.Errorf("semantic search: %w", err)
+	var ids []uuid.UUID
+	var positive bool
+	// The search and local index setting use the same scoped transaction.
+	// Within reuses the transaction when hybrid recall has already opened one.
+	err := e.rlspool.Within(ctx, func(txCtx context.Context) error {
+		if indexed {
+			if _, err := e.rlspool.Exec(txCtx, "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)"); err != nil {
+				return err
+			}
 		}
-		return vectorIDs(rows, trusted)
-	}
-	// The batch shares one implicit transaction. A local set_config avoids
-	// the warning emitted by SET LOCAL outside an explicit BEGIN.
-	batch := &pgx.Batch{}
-	batch.Queue("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
-	batch.Queue(sql, args...)
-	results := e.pool.SendBatch(ctx, batch)
-	defer results.Close()
-	if _, err := results.Exec(); err != nil {
-		return nil, false, err
-	}
-	rows, err := results.Query()
+		rows, err := e.rlspool.Query(txCtx, sql, args...)
+		if err != nil {
+			return fmt.Errorf("semantic search: %w", err)
+		}
+		ids, positive, err = vectorIDs(rows, trusted)
+		return err
+	})
 	if err != nil {
 		return nil, false, err
 	}
-	ids, positive, err := vectorIDs(rows, trusted)
-	if err != nil {
-		return nil, false, err
-	}
-	return ids, positive, results.Close()
+	return ids, positive, nil
 }
 
 // Prefer supported facts only on distance ties, after the bounded index

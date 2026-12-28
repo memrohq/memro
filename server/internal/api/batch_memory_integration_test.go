@@ -89,7 +89,7 @@ func TestBatchMemoryIngest(t *testing.T) {
 		}
 
 		// Verify DB count
-		count, err := e.st.CountMemories(t.Context(), a.id)
+		count, err := e.st.CountMemories(t.Context(), a.id, domain.DefaultTenantID)
 		if err != nil {
 			t.Fatalf("CountMemories: %v", err)
 		}
@@ -137,7 +137,7 @@ func TestBatchMemoryIngest(t *testing.T) {
 		e.must(400, code, b, "empty content should fail batch")
 
 		// Ensure nothing was committed to DB
-		count, err := e.st.CountMemories(t.Context(), a.id)
+		count, err := e.st.CountMemories(t.Context(), a.id, domain.DefaultTenantID)
 		if err != nil {
 			t.Fatalf("CountMemories: %v", err)
 		}
@@ -244,7 +244,7 @@ func TestBatchMemoryCopyAtomicity(t *testing.T) {
 	if err := e.st.InsertMemories(ctx, []*domain.Memory{m, m}); err == nil {
 		t.Fatal("duplicate ID should fail the whole batch")
 	}
-	if n, err := e.st.CountMemories(ctx, a.id); err != nil || n != 0 {
+	if n, err := e.st.CountMemories(ctx, a.id, domain.DefaultTenantID); err != nil || n != 0 {
 		t.Fatalf("partial batch persisted: count=%d err=%v", n, err)
 	}
 	second := *m
@@ -347,7 +347,7 @@ func TestOfflineRetryAfterLostResponse(t *testing.T) {
 	if send(false, first)[0] != saved || len(receipts) != 1 || receipts[0].Content != "" {
 		t.Fatal("missing archived receipt")
 	}
-	if count, err := e.st.CountMemories(t.Context(), a.id); err != nil || count != 1 {
+	if count, err := e.st.CountMemories(t.Context(), a.id, domain.DefaultTenantID); err != nil || count != 1 {
 		t.Fatalf("archived memory was recreated: %d %v", count, err)
 	}
 	// Simulate a second uploader winning after the preflight receipt check.

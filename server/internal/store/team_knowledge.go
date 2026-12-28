@@ -19,7 +19,8 @@ import (
 // memories into a team and project scope. The guarded update makes concurrent
 // promotions fail instead of changing a memory twice.
 func (s *Store) PromotePersonalMemoryToTeam(ctx context.Context, id uuid.UUID, agentID string, tenantID, teamID uuid.UUID, projectID, reason string) (*domain.Memory, error) {
-	tag, err := s.Pool.Exec(ctx, `UPDATE memories
+	ctx = memoryTeamScope(ctx, tenantID, agentID, &teamID)
+	tag, err := s.RLS.Exec(ctx, `UPDATE memories
 		SET team_id=$4, project_id=$5,
 			metadata=(CASE WHEN jsonb_typeof(metadata)='object' THEN metadata ELSE '{}'::jsonb END) || jsonb_build_object('team_share_reason',$6::text)
 		WHERE id=$1 AND agent_id=$2 AND tenant_id=$3 AND team_id IS NULL AND memory_type <> 'profile'`,
@@ -63,7 +64,8 @@ func lockShareOwner(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.UU
 // together. Undo only touches this author's rows still in the specified batch.
 func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant, user, team uuid.UUID, req ShareRequest, audit AuditRecord, allowed func(string) bool) (SharePreview, error) {
 	out := SharePreview{Projects: map[string]int{}, Sample: []string{}}
-	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+	ctx = memoryTeamScope(ctx, tenant, agent, &team)
+	err := pgx.BeginFunc(ctx, s.RLS, func(tx pgx.Tx) error {
 		if req.Undo != uuid.Nil {
 			if err := lockShareOwner(ctx, tx, agent, tenant); err != nil {
 				return err

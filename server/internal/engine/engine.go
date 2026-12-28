@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -42,6 +43,7 @@ type Engine struct {
 	hnswHalfvec           bool
 	iterative             atomic.Pointer[bool]
 	pool                  *pgxpool.Pool
+	rlspool               *db.RLSPool
 	embed                 *embed.Provider
 	indexer               Indexer
 	cache                 *ResultCache
@@ -53,7 +55,7 @@ type Engine struct {
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
-	return &Engine{pool: pool, embed: provider, indexer: indexer, cache: NewResultCache(), now: time.Now}
+	return &Engine{pool: pool, rlspool: db.NewRLSPool(pool), embed: provider, indexer: indexer, cache: NewResultCache(), now: time.Now}
 }
 
 func (e *Engine) Cache() *ResultCache { return e.cache }
@@ -105,6 +107,11 @@ func (e *Engine) hybridCandidates(ctx, modelCtx context.Context, q domain.Search
 // memories, however old. Semantic and keyword candidates are combined with
 // Reciprocal Rank Fusion (fuseRRF).
 func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, error) {
+	var teamID *uuid.UUID
+	if q.Team != nil {
+		teamID = &q.Team.ID
+	}
+	ctx = db.WithRLSScope(ctx, tenantID, q.AgentID, teamID)
 	start := e.now()
 	q = atSearchTime(q, start)
 	reference := start
@@ -159,84 +166,91 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	var hits []keywordHit
 	modelCtx, cancelModel := e.embeddingContext(ctx)
 	defer cancelModel()
-	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
+	parallel := mode == "hybrid" && e.embed != nil && e.embed.Enabled()
+	if parallel {
 		vec, hits, err = e.hybridCandidates(ctx, modelCtx, q, tenantID, depth)
-	} else {
-		if mode != "keyword" {
-			vec = e.queryEmbedding(modelCtx, q.Query)
-		}
-		if mode != "semantic" || vec == nil {
-			hits, err = e.keywordHits(ctx, q, tenantID, depth)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	var semantic []uuid.UUID
-	var positiveSimilarity bool
-	if vec != nil {
-		semantic, positiveSimilarity, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
 		if err != nil {
 			return nil, err
 		}
+	} else if mode != "keyword" {
+		vec = e.queryEmbedding(modelCtx, q.Query)
 	}
-	keyword := make([]uuid.UUID, len(hits))
-	for i, h := range hits {
-		keyword[i] = h.id
-		trusted[h.id] = h.trusted
-	}
-	if q.QueryDecomposition {
-		modelAvailable := vec != nil
-		for _, part := range decomposeQuery(q.Query) {
-			subQuery := q
-			subQuery.Query = part
-			if modelAvailable {
-				partVector := e.queryEmbedding(modelCtx, part)
-				modelAvailable = partVector != nil
-				// A partial decomposition should be retried after recovery.
-				if !modelAvailable {
-					cacheable = false
-				}
-				if partVector != nil {
-					ids, positive, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
-					if searchErr != nil {
-						return nil, searchErr
+
+	var order []uuid.UUID
+	var scores, selectionScores map[uuid.UUID]float32
+	var reranked bool
+	rank := func(ctx context.Context) error {
+		if !parallel && (mode != "semantic" || vec == nil) {
+			var err error
+			hits, err = e.keywordHits(ctx, q, tenantID, depth)
+			if err != nil {
+				return err
+			}
+		}
+		var semantic []uuid.UUID
+		var positiveSimilarity bool
+		if vec != nil {
+			var err error
+			semantic, positiveSimilarity, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
+			if err != nil {
+				return err
+			}
+		}
+		keyword := make([]uuid.UUID, len(hits))
+		for i, h := range hits {
+			keyword[i] = h.id
+			trusted[h.id] = h.trusted
+		}
+		if q.QueryDecomposition {
+			modelAvailable := vec != nil
+			for _, part := range decomposeQuery(q.Query) {
+				subQuery := q
+				subQuery.Query = part
+				if modelAvailable {
+					partVector := e.queryEmbedding(modelCtx, part)
+					modelAvailable = partVector != nil
+					if !modelAvailable {
+						cacheable = false
 					}
-					positiveSimilarity = positiveSimilarity || positive
-					semantic = append(semantic, ids...)
+					if partVector != nil {
+						ids, positive, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
+						if searchErr != nil {
+							return searchErr
+						}
+						positiveSimilarity = positiveSimilarity || positive
+						semantic = append(semantic, ids...)
+					}
 				}
-			}
-			if mode != "semantic" || vec == nil {
-				kw, searchErr := e.keywordHits(ctx, subQuery, tenantID, depth)
-				if searchErr != nil {
-					return nil, searchErr
-				}
-				for _, h := range kw {
-					trusted[h.id] = h.trusted
-					keyword = append(keyword, h.id)
+				if mode != "semantic" || vec == nil {
+					kw, searchErr := e.keywordHits(ctx, subQuery, tenantID, depth)
+					if searchErr != nil {
+						return searchErr
+					}
+					for _, h := range kw {
+						trusted[h.id] = h.trusted
+						keyword = append(keyword, h.id)
+					}
 				}
 			}
 		}
-	}
-	// RRF preserves input order on ties. During backfill the only
-	// indexed facts may be unrelated. Give lexical matches the tie
-	// when no query vector found a positive cosine similarity.
-	first, second := semantic, keyword
-	if !positiveSimilarity {
-		first, second = keyword, semantic
-	}
-	order, scores := fuseRRF(first, second, depth*2)
-	selectionScores := scores
-	reranked := false
-	if e.reranker != nil && len(order) > 0 {
-		rerankedOrder, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
-		if rerankErr != nil {
-			slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
-		} else {
-			order = rerankedOrder
-			selectionScores = rerankScores
-			reranked = true
+		// During backfill, prefer a keyword hit on ties if all vectors were unrelated.
+		first, second := semantic, keyword
+		if !positiveSimilarity {
+			first, second = keyword, semantic
 		}
+		order, scores = fuseRRF(first, second, depth*2)
+		selectionScores = scores
+		if e.reranker != nil && len(order) > 0 {
+			rerankedOrder, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
+			if rerankErr != nil {
+				slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
+			} else {
+				order = rerankedOrder
+				selectionScores = rerankScores
+				reranked = true
+			}
+		}
+		return nil
 	}
 	perSession := q.PerSession
 	if perSession <= 0 && q.AdaptiveDiversity && DetectQueryIntent(q.Query) == "aggregation" {
@@ -253,79 +267,112 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if prior {
 		shortlist = depth
 	}
-	meta, err := e.selectionMetadata(ctx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
-	if err != nil {
-		return nil, err
-	}
-	if len(meta.own) > 0 && len(meta.own) < len(order) {
-		if reranked {
-			preferProject(order, meta.own, scores, selectionScores)
-		} else {
-			preferProject(order, meta.own, selectionScores)
-		}
-	}
-	preferEvidence(order, selectionScores, trusted)
-	switch {
-	case q.MMRDiversity:
-		order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
-	case perSession > 0:
-		order = pickDiverse(order, meta.group, shortlist, perSession)
-	case len(order) > shortlist:
-		order = order[:shortlist]
-	}
-
-	results, err := e.loadResults(ctx, order, scores, vec)
-	if err != nil {
-		return nil, err
-	}
-	if q.MinSimilarity > 0 && vec != nil {
-		filtered := results[:0]
-		for _, result := range results {
-			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
-				filtered = append(filtered, result)
-			}
-		}
-		results = filtered
-	}
-
+	var results []domain.SearchResult
 	var graphDiag *domain.GraphDiagnostics
-	if q.GraphMode != "" {
-		results, graphDiag = e.ExpandGraph(ctx, q, tenantID, results)
-	}
-
-	if len(results) > 0 {
-		var resultIDs []uuid.UUID
-		for _, r := range results {
-			if id, err := uuid.Parse(r.MemoryID); err == nil {
-				resultIDs = append(resultIDs, id)
+	resolve := func(txCtx context.Context) error {
+		if len(results) > 0 {
+			var resultIDs []uuid.UUID
+			for _, r := range results {
+				if id, err := uuid.Parse(r.MemoryID); err == nil {
+					resultIDs = append(resultIDs, id)
+				}
 			}
-		}
-		relations, hasUpdates, relErr := e.activeUpdates(ctx, q, tenantID, resultIDs, reference)
-		if relErr != nil {
-			return nil, relErr
-		}
-		intent := DetectQueryIntent(q.Query)
-		if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
-			cacheable = false
-		}
-		if q.ResolveContradictions && !prior {
-			// Intent-aware demotion:
-			// - "historical": user wants past state, do not demote superseded memories
-			// - "evolution": user wants both past and present, do not demote superseded memories
-			// - "aggregation": items are cumulative events, do not demote
-			// - "current" / default: demote superseded memories so current truth surfaces first
-			if intent != "historical" && intent != "evolution" && intent != "aggregation" {
-				for i := range results {
-					if results[i].IsSuperseded {
-						results[i].Score *= 0.2
+			relations, hasUpdates, relErr := e.activeUpdates(txCtx, q, tenantID, resultIDs, reference)
+			if relErr != nil {
+				return relErr
+			}
+			intent := DetectQueryIntent(q.Query)
+			if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
+				cacheable = false
+			}
+			if q.ResolveContradictions && !prior {
+				// Intent-aware demotion:
+				// - "historical": user wants past state, do not demote superseded memories
+				// - "evolution": user wants both past and present, do not demote superseded memories
+				// - "aggregation": items are cumulative events, do not demote
+				// - "current" / default: demote superseded memories so current truth surfaces first
+				if intent != "historical" && intent != "evolution" && intent != "aggregation" {
+					for i := range results {
+						if results[i].IsSuperseded {
+							results[i].Score *= 0.2
+						}
+					}
+					if q.Order == "" || q.Order == "score" {
+						sort.SliceStable(results, func(i, j int) bool {
+							return results[i].Score > results[j].Score
+						})
 					}
 				}
-				if q.Order == "" || q.Order == "score" {
-					sort.SliceStable(results, func(i, j int) bool {
-						return results[i].Score > results[j].Score
-					})
+			}
+		}
+		return nil
+	}
+	load := func(txCtx context.Context) error {
+		meta, err := e.selectionMetadata(txCtx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
+		if err != nil {
+			return err
+		}
+		if len(meta.own) > 0 && len(meta.own) < len(order) {
+			if reranked {
+				preferProject(order, meta.own, scores, selectionScores)
+			} else {
+				preferProject(order, meta.own, selectionScores)
+			}
+		}
+		preferEvidence(order, selectionScores, trusted)
+		switch {
+		case q.MMRDiversity:
+			order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
+		case perSession > 0:
+			order = pickDiverse(order, meta.group, shortlist, perSession)
+		case len(order) > shortlist:
+			order = order[:shortlist]
+		}
+
+		results, err = e.loadResults(txCtx, order, scores, vec)
+		if err != nil {
+			return err
+		}
+		if q.MinSimilarity > 0 && vec != nil {
+			filtered := results[:0]
+			for _, result := range results {
+				if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
+					filtered = append(filtered, result)
 				}
 			}
+			results = filtered
+		}
+
+		if q.GraphMode != "" {
+			return nil
+		}
+		return resolve(txCtx)
+	}
+	// Keep connections free while waiting for a model. Ordinary recall has
+	// finished embedding by now, so ranking and hydration can share one scope.
+	if q.QueryDecomposition || e.reranker != nil {
+		if err := rank(ctx); err != nil {
+			return nil, err
+		}
+		err = e.rlspool.Within(ctx, load)
+	} else {
+		err = e.rlspool.Within(ctx, func(txCtx context.Context) error {
+			if err := rank(txCtx); err != nil {
+				return err
+			}
+			return load(txCtx)
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if q.GraphMode != "" {
+		// A graph deadline can close the pgx connection. Commit the base
+		// recall first so the fallback and update check have a usable scope.
+		results, graphDiag = e.ExpandGraph(ctx, q, tenantID, results)
+		if err := resolve(ctx); err != nil {
+			return nil, err
 		}
 	}
 
@@ -427,7 +474,7 @@ func (e *Engine) rerank(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	defer since(ctx, "rerank", time.Now())
 	n := min(50, len(order))
 	ids := order[:n]
-	rows, err := e.pool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
+	rows, err := e.rlspool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -518,7 +565,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	ctxArgs := []any{ids, q.AgentID, tenantID, q.ProjectID}
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
-	rows, err := e.pool.Query(ctx, `
+	rows, err := e.rlspool.Query(ctx, `
 		WITH visible AS NOT MATERIALIZED (
 			SELECT m.* FROM memories m
 			WHERE `+ctxOwner+`
@@ -692,7 +739,7 @@ func (e *Engine) selectionMetadata(ctx context.Context, order []uuid.UUID, proje
 	if len(order) == 0 || (!groups && (project == "" || len(order) == 1)) {
 		return meta, nil
 	}
-	rows, err := e.pool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
+	rows, err := e.rlspool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
  CASE WHEN $3 THEN COALESCE(session_id::text,'f:' || file_id::text,'m:' || id::text) ELSE '' END,
  CASE WHEN $4 THEN content ELSE '' END
  FROM memories WHERE id = ANY($1)`, order, project, groups, mmr)
@@ -942,7 +989,7 @@ const searchableFilter = `
 // searchableFilter, memory type, project) allow.
 func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	args := []any{q.AgentID, tenantID, ids}
-	rows, err := e.pool.Query(ctx, `SELECT m.id FROM memories m
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id FROM memories m
 		WHERE `+ownerClause(q, &args)+` AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args)+candidateUpdatesFilter(q, &args, false), args...)
 	if err != nil {
 		return nil, err
@@ -1026,7 +1073,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 	args := []any{q.AgentID, tenant, e.embed.Model()}
 	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
 	var pending bool
-	err := e.pool.QueryRow(ctx, `SELECT EXISTS (
+	err := e.rlspool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM memories m WHERE `+scope+` AND NOT EXISTS (
 			SELECT 1 FROM memory_embeddings v WHERE v.memory_id=m.id AND v.model=$3))`, args...).Scan(&pending)
 	return pending, err
@@ -1142,7 +1189,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank, bool_or(c.trusted) AS trusted
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
 	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, shortlist, bm25K1, bm25B)
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
 	}
@@ -1166,8 +1213,12 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 	if len(ids) == 0 {
 		return results, nil
 	}
-	if _, err := e.pool.Exec(ctx, `UPDATE memories SET access_count = COALESCE(access_count, 0) + 1,
-		last_accessed_at = NOW() WHERE id = ANY($1)`, ids); err != nil {
+	// Tracking shares the recall transaction. Skip busy counters so a row
+	// lock cannot time out the update and abort hydration of all results.
+	if _, err := e.rlspool.Exec(ctx, `UPDATE memories SET access_count = COALESCE(access_count, 0) + 1,
+		last_accessed_at = NOW() WHERE id IN (
+			SELECT m.id FROM memories m WHERE m.id = ANY($1) ORDER BY m.id FOR UPDATE SKIP LOCKED
+		)`, ids); err != nil {
 		slog.Warn("access tracking failed", "err", err)
 	}
 	var model string
@@ -1176,7 +1227,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		qvec = pgvector.NewVector(vec)
 		model = e.embed.Model()
 	}
-	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
 			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
 			`+attributionColumns+`,COALESCE(m.saved_by,'')
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
@@ -1421,7 +1472,7 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 			COALESCE(m.is_atomic, false),m.valid_from,m.valid_until,COALESCE(m.fact_status,''), %s, `+attributionColumns+`
 		FROM memories m%s `+authorJoins+` WHERE %s ORDER BY %s LIMIT $%d`, simExpr, join, where, order, len(args))
 
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("temporal search: %w", err)
 	}
@@ -1537,7 +1588,7 @@ func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID,
 }
 
 func (e *Engine) relationsTouching(ctx context.Context, ids []uuid.UUID) ([]domain.Relation, error) {
-	rows, err := e.pool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
+	rows, err := e.rlspool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
 		FROM memory_relations WHERE source_memory_id = ANY($1) OR target_memory_id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
@@ -1561,7 +1612,7 @@ func (e *Engine) relationsTouching(ctx context.Context, ids []uuid.UUID) ([]doma
 // ResolveConflict picks the more trustworthy of two memories owned by the
 // agent, weighing recency, access frequency and stored confidence.
 func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID uuid.UUID, a, b uuid.UUID) (*domain.ResolutionResult, error) {
-	rows, err := e.pool.Query(ctx, `SELECT id, created_at, COALESCE(access_count, 0), COALESCE(confidence, 1.0)
+	rows, err := e.rlspool.Query(ctx, `SELECT id, created_at, COALESCE(access_count, 0), COALESCE(confidence, 1.0)
 		FROM memories WHERE id IN ($1, $2) AND agent_id = $3 AND tenant_id = $4`, a, b, agentID, tenantID)
 	if err != nil {
 		return nil, err
@@ -1608,9 +1659,10 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 }
 
 func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var patterns []string
 
-	tx, err := e.pool.Begin(ctx)
+	tx, err := e.rlspool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1699,8 +1751,9 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 // --- Timeline -------------------------------------------------------------------
 
 func (e *Engine) Timeline(ctx context.Context, agentID string, tenantID uuid.UUID, memoryID uuid.UUID) (*domain.MemoryTimeline, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var owned bool
-	if err := e.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)
+	if err := e.rlspool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)
 		OR EXISTS (SELECT 1 FROM audit_log WHERE resource_id = $4 AND agent_id = $2 AND tenant_id = $3)`,
 		memoryID, agentID, tenantID, memoryID.String()).Scan(&owned); err != nil {
 		return nil, err
@@ -1708,7 +1761,7 @@ func (e *Engine) Timeline(ctx context.Context, agentID string, tenantID uuid.UUI
 	if !owned {
 		return nil, ErrNotFound
 	}
-	rows, err := e.pool.Query(ctx, `SELECT created_at, action, COALESCE(resource_id, '') FROM audit_log
+	rows, err := e.rlspool.Query(ctx, `SELECT created_at, action, COALESCE(resource_id, '') FROM audit_log
 		WHERE resource_id = $1 AND tenant_id = $2 AND agent_id = $3 ORDER BY created_at ASC`, memoryID.String(), tenantID, agentID)
 	if err != nil {
 		return nil, err
@@ -1745,13 +1798,14 @@ type Chain struct {
 
 // MemoryChain returns a memory plus every memory linked to it by a relation.
 func (e *Engine) MemoryChain(ctx context.Context, agentID string, tenantID uuid.UUID, id uuid.UUID) (*Chain, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var root ChainItem
-	err := e.pool.QueryRow(ctx, `SELECT id::TEXT, content FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`,
+	err := e.rlspool.QueryRow(ctx, `SELECT id::TEXT, content FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`,
 		id, agentID, tenantID).Scan(&root.MemoryID, &root.Content)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	rows, err := e.pool.Query(ctx, `SELECT m.id::TEXT, m.content,
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id::TEXT, m.content,
 		CASE WHEN r.relation_type = 'associated' AND r.metadata->>'basis' = $4 THEN $4::text ELSE r.relation_type END,
 		COALESCE(r.confidence, 1.0)::REAL
 		FROM memory_relations r
@@ -1788,9 +1842,10 @@ type TemporalStats struct {
 }
 
 func (e *Engine) TemporalStats(ctx context.Context, agentID string, tenantID uuid.UUID) (*TemporalStats, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	st := &TemporalStats{MemoryTypesDistribution: map[string]int64{}}
 	var first, last *time.Time
-	err := e.pool.QueryRow(ctx, `SELECT COUNT(*),
+	err := e.rlspool.QueryRow(ctx, `SELECT COUNT(*),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '1 day'),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '7 days'),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '30 days'),
@@ -1803,7 +1858,7 @@ func (e *Engine) TemporalStats(ctx context.Context, agentID string, tenantID uui
 	if st.TotalMemories > 1 && first != nil && last != nil {
 		st.AverageDaysBetweenMemories = float64(int(last.Sub(*first).Hours()/24)) / float64(st.TotalMemories)
 	}
-	rows, err := e.pool.Query(ctx, `SELECT memory_type, COUNT(*) FROM memories WHERE agent_id = $1 AND tenant_id = $2 GROUP BY memory_type`, agentID, tenantID)
+	rows, err := e.rlspool.Query(ctx, `SELECT memory_type, COUNT(*) FROM memories WHERE agent_id = $1 AND tenant_id = $2 GROUP BY memory_type`, agentID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1835,10 +1890,11 @@ type ConflictAnalysis struct {
 }
 
 func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID uuid.UUID) (*ConflictAnalysis, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var a ConflictAnalysis
 	// Include candidate IDs for mee_resolve without returning memory text.
 	var possible []byte
-	err := e.pool.QueryRow(ctx, `
+	err := e.rlspool.QueryRow(ctx, `
 		WITH conflicts AS (
 			SELECT r.source_memory_id, r.target_memory_id, r.created_at,
 				COALESCE(r.confidence, 1.0)::REAL AS confidence,
@@ -1872,6 +1928,8 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 // lookup bypass the result cache. Shared searches already bypass it.
 func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
 	var rev uuid.UUID
+	// This lookup touches only agent_identities, which is not RLS-protected;
+	// keep it a single statement instead of opening a memory-scoped transaction.
 	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
 		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
 	return rev, err == nil

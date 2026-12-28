@@ -6,15 +6,30 @@ package engine_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/engine"
 	"github.com/memrohq/memro/server/internal/testdb"
 )
+
+// Simulate the connection loss pgx can incur upon cancellation of the
+// optional graph read without relying on scheduler timing or locking a table.
+type dropGraphConnection struct{}
+
+func (dropGraphConnection) TraceQueryStart(ctx context.Context, c *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence") {
+		_ = c.PgConn().Close(ctx)
+	}
+	return ctx
+}
+func (dropGraphConnection) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestExpandGraph(t *testing.T) {
 	pool := testdb.Pool(t)
@@ -72,6 +87,26 @@ func TestExpandGraph(t *testing.T) {
 			MemoryType: "episodic",
 		}
 	}
+
+	t.Run("graph connection loss preserves base recall", func(t *testing.T) {
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = dropGraphConnection{}
+		broken, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer broken.Close()
+		result, err := engine.New(broken, nil, dummyIndexer{}).Search(ctx, domain.SearchQuery{
+			AgentID: agentID, Query: "number content", Limit: 5, Mode: "keyword",
+			GraphMode: "bounded", GraphRetrievalEnabled: true,
+		}, tenantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Results) == 0 || result.Graph == nil || result.Graph.Reason != "edge_fetch_error" {
+			t.Fatalf("expected graph fallback with base results, got %+v", result)
+		}
+	})
 
 	// 1. When GraphRetrievalEnabled = false, returns unchanged results with reason="disabled"
 	qDisabled := domain.SearchQuery{

@@ -82,7 +82,7 @@ func (m *Manager) CompleteAuthorization(ctx context.Context, providerName string
 
 // List returns the agent's connections with sync statistics.
 func (m *Manager) List(ctx context.Context, agentID string) ([]Connection, error) {
-	rows, err := m.deps.Pool.Query(ctx, `SELECT `+connectionColumns+`,
+	rows, err := m.deps.Store.RLS.Query(ctx, `SELECT `+connectionColumns+`,
 			(SELECT COUNT(*) FROM connector_sources s WHERE s.connection_id = c.id AND s.enabled),
 			(SELECT COUNT(*) FROM connector_sources s WHERE s.connection_id = c.id),
 			(SELECT COUNT(*) FROM memories mm WHERE mm.connection_id = c.id),
@@ -209,6 +209,11 @@ func (m *Manager) Disconnect(ctx context.Context, agentID string, id uuid.UUID, 
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	if deleteMemories {
+		if _, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true), set_config('memro.team_id','',true)`, c.TenantID.String(), c.AgentID); err != nil {
+			return 0, err
+		}
+	}
 	deleted := 0
 	if deleteMemories {
 		tag, err := tx.Exec(ctx, `DELETE FROM memories WHERE connection_id = $1 AND agent_id = $2`, id, agentID)

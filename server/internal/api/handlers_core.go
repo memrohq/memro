@@ -763,6 +763,9 @@ func (s *Server) prepareMemoryGrowth(w http.ResponseWriter, r *http.Request, a A
 // fires side effects. It writes the error response and returns false on failure.
 func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) (*domain.Memory, bool) {
 	ctx := r.Context()
+	// Duplicate checks run before prepareMemory stamps the owner and provenance.
+	// RLS still needs the authenticated owner scope for this preflight read.
+	m.AgentID, m.TenantID = a.ID, a.TenantID
 	duplicate, err := s.store.FindDuplicateMemory(ctx, m)
 	if err != nil {
 		slog.Error("check duplicate memory", "err", err)
@@ -797,7 +800,7 @@ func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *
 // allowWrite asks the quota policy whether the agent may add n memories and
 // writes the error response when it may not.
 func (s *Server) allowWrite(w http.ResponseWriter, r *http.Request, a Agent, n int) bool {
-	current, err := s.store.CountMemories(r.Context(), a.ID)
+	current, err := s.store.CountMemories(r.Context(), a.ID, a.TenantID)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to store memory")
 		return false
@@ -1001,7 +1004,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	if ok && purge && fileID != nil {
 		// The file goes with the last memory made from it; archived memories keep theirs.
-		if path, err := s.store.DeleteOrphanFile(r.Context(), *fileID, a.ID); err != nil {
+		if path, err := s.store.DeleteOrphanFile(r.Context(), *fileID, a.ID, a.TenantID); err != nil {
 			slog.Warn("delete orphan file", "err", err)
 		} else if path != "" {
 			if err := s.files.Remove(path); err != nil {
@@ -1185,7 +1188,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err, "Internal server error")
 		return
 	}
-	nodes, err := s.store.CountMemories(ctx, a.ID)
+	nodes, err := s.store.CountMemories(ctx, a.ID, a.TenantID)
 	if err != nil {
 		serverError(w, err, "Internal server error")
 		return

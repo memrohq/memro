@@ -35,8 +35,9 @@ type AdminOverview struct {
 // shortcut: whole-table counts per load, fine for a staff page; precompute
 // once the memories table is large enough to make it slow.
 func (s *Store) AdminOverview(ctx context.Context) (AdminOverview, error) {
+	ctx = systemMemoryScope(ctx, "platform admin overview")
 	var o AdminOverview
-	err := s.Pool.QueryRow(ctx, `SELECT
+	err := s.RLS.QueryRow(ctx, `SELECT
 		(SELECT COUNT(*) FROM users),
 		(SELECT COUNT(*) FROM platform_admins),
 		(SELECT COUNT(*) FROM tenants WHERE id <> '00000000-0000-0000-0000-000000000000'),
@@ -72,7 +73,8 @@ type AdminUser struct {
 // Agents and storage are their own (personal) agents, not organisations'.
 // shortcut: correlated counts over at most 500 rows, fine for staff use.
 func (s *Store) AdminUsers(ctx context.Context, q string) ([]AdminUser, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT u.id, u.email, u.created_at,
+	ctx = systemMemoryScope(ctx, "platform admin user list")
+	rows, err := s.RLS.Query(ctx, `SELECT u.id, u.email, u.created_at,
 			(SELECT MAX(created_at) FROM sessions se WHERE se.user_id = u.id),
 			(SELECT COUNT(*) FROM agent_identities a WHERE a.user_id = u.id),
 			(SELECT COUNT(*) FROM memories m JOIN agent_identities a ON a.id = m.agent_id WHERE a.user_id = u.id),
@@ -343,6 +345,7 @@ type AdminUserDetail struct {
 }
 
 func (s *Store) AdminUserDetail(ctx context.Context, id uuid.UUID) (*AdminUserDetail, error) {
+	ctx = systemMemoryScope(ctx, "platform admin user detail")
 	var d AdminUserDetail
 	err := s.Pool.QueryRow(ctx, `SELECT u.id, u.email, u.created_at, u.suspended_at, u.suspended_reason, u.memory_cap,
 			(SELECT MAX(created_at) FROM sessions se WHERE se.user_id = u.id),
@@ -355,7 +358,7 @@ func (s *Store) AdminUserDetail(ctx context.Context, id uuid.UUID) (*AdminUserDe
 	if d.Orgs, err = s.Memberships(ctx, id); err != nil {
 		return nil, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT a.id, a.created_at, COUNT(m.id), `+storedTokensExpr+`
+	rows, err := s.RLS.Query(ctx, `SELECT a.id, a.created_at, COUNT(m.id), `+storedTokensExpr+`
 		FROM agent_identities a LEFT JOIN memories m ON m.agent_id = a.id
 		WHERE a.user_id = $1 GROUP BY a.id, a.created_at ORDER BY a.created_at`, id)
 	if err != nil {

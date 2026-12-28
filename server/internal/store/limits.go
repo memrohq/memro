@@ -76,14 +76,16 @@ const storedTokensExpr = `COALESCE(SUM((octet_length(content) + 3) / 4), 0)::BIG
 // limit); keep a running total if paid plans get hard limits in the millions.
 func (s *Store) TenantStoredTokens(ctx context.Context, tenantID uuid.UUID) (int64, error) {
 	var n int64
-	err := s.Pool.QueryRow(ctx, `SELECT `+storedTokensExpr+` FROM memories WHERE tenant_id = $1`, tenantID).Scan(&n)
+	ctx = systemMemoryScope(ctx, "tenant-wide stored-token quota")
+	err := s.RLS.QueryRow(ctx, `SELECT `+storedTokensExpr+` FROM memories WHERE tenant_id = $1`, tenantID).Scan(&n)
 	return n, err
 }
 
 // AgentStoredTokens is one agent's stored text in tokens.
-func (s *Store) AgentStoredTokens(ctx context.Context, agentID string) (int64, error) {
+func (s *Store) AgentStoredTokens(ctx context.Context, agentID string, tenantID uuid.UUID) (int64, error) {
+	ctx = memoryScope(ctx, tenantID, agentID)
 	var n int64
-	err := s.Pool.QueryRow(ctx, `SELECT `+storedTokensExpr+` FROM memories WHERE agent_id = $1`, agentID).Scan(&n)
+	err := s.RLS.QueryRow(ctx, `SELECT `+storedTokensExpr+` FROM memories WHERE agent_id = $1 AND tenant_id=$2`, agentID, tenantID).Scan(&n)
 	return n, err
 }
 
@@ -171,7 +173,8 @@ func (s *Store) ClaimTrialDomain(ctx context.Context, tx pgx.Tx, domain string, 
 // shortcut: one GROUP BY over all tenant memories per run (hourly); move to
 // a running total per agent once that takes more than a few seconds.
 func (s *Store) SnapshotStoredTokens(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO usage_monthly (tenant_id, agent_id, month, metric, value)
+	ctx = systemMemoryScope(ctx, "hourly stored-token snapshot")
+	_, err := s.RLS.Exec(ctx, `INSERT INTO usage_monthly (tenant_id, agent_id, month, metric, value)
 		SELECT tenant_id, agent_id, date_trunc('month', NOW() AT TIME ZONE 'UTC')::date, 'stored_tokens_held', `+storedTokensExpr+`
 		FROM memories WHERE tenant_id <> '00000000-0000-0000-0000-000000000000'
 		GROUP BY tenant_id, agent_id
@@ -202,7 +205,8 @@ func (s *Store) AdminTenants(ctx context.Context) ([]AdminTenant, error) {
 
 // adminTenants is AdminTenants, or just the one organisation when id is set.
 func (s *Store) adminTenants(ctx context.Context, id *uuid.UUID) ([]AdminTenant, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT t.id, t.name, t.created_at, t.created_by IS NOT NULL,
+	ctx = systemMemoryScope(ctx, "platform tenant list and memory totals")
+	rows, err := s.RLS.Query(ctx, `SELECT t.id, t.name, t.created_at, t.created_by IS NOT NULL,
 			l.plan, l.max_stored_tokens_per_user, l.max_stored_tokens_total, l.max_queries_monthly, l.max_members,
 			l.allow_images, l.trial_ends_at, l.trial_notice, l.updated_at,
 			(SELECT `+storedTokensExpr+` FROM memories m WHERE m.tenant_id = t.id),

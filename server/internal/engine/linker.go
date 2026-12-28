@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/metrics"
 )
@@ -58,8 +59,9 @@ func (e *Engine) LinkOnSave(ctx context.Context, m *domain.Memory, cfg LinkerCon
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	ctx = db.WithRLSScope(ctx, m.TenantID, m.AgentID, m.TeamID)
 
-	if err := linkEntities(ctx, e.pool, m, cfg, nil, ""); err != nil {
+	if err := linkEntities(ctx, e.rlspool, m, cfg, nil, ""); err != nil {
 		slog.Warn("save-time graph linking failed (best-effort)", "memory_id", m.ID, "err", err)
 	}
 }

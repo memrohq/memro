@@ -109,7 +109,7 @@ func (e *Engine) activeUpdates(ctx context.Context, q domain.SearchQuery, tenant
 	sql := `SELECT r.source_memory_id,r.target_memory_id,m.id IS NOT NULL
  FROM memory_relations r LEFT JOIN memories m ON m.id=r.source_memory_id AND ` + ownerClause(q, &args) + searchableFilter + queryFilter(q, &args) + `
  WHERE r.relation_type='updates' AND r.target_memory_id=ANY($3)`
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, false, err
 	}
