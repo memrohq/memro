@@ -57,10 +57,10 @@ function oneTypo(a, b) {
 }
 
 /** How well a stored word stands in for a query word it isn't equal to: its start, or one typo. */
-function nearness(q, word) {
+function nearness(q, word, allowTypo) {
   if (q.length < 4 || word.length < 4) return 0;
   if (word.startsWith(q) || q.startsWith(word)) return 0.6;
-  return q.length >= 5 && /^\p{L}+$/u.test(q) && oneTypo(q, word) ? 0.5 : 0;
+  return allowTypo && oneTypo(q, word) ? 0.5 : 0;
 }
 
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
@@ -119,7 +119,7 @@ export function createSearch() {
       const scores = new Float64Array(docs.length);
       const matched = new Float64Array(docs.length);
       const counts = new Float64Array(docs.length);
-      const weights = new Float64Array(docs.length);
+      let weights;
       for (const q of wanted) {
         // Most queries match literally. Only walk the vocabulary for misses,
         // and never compare every document with every similar word.
@@ -130,12 +130,19 @@ export function createSearch() {
         }
         const exact = having > 0;
         if (!exact) {
+          if (q.length < 4) continue;
           const near = new Map();
+          const allowTypo = q.length >= 5 && /^\p{L}+$/u.test(q);
+          weights ??= new Float64Array(docs.length);
           weights.fill(0);
           for (let i = 0; i < docs.length; i++) {
             for (const [word, n] of docs[i].counts) {
-              if (!near.has(word)) near.set(word, nearness(q, word));
-              const weight = near.get(word);
+              let weight = near.get(word);
+              if (weight === undefined) {
+                weight = nearness(q, word, allowTypo);
+                near.set(word, weight);
+              }
+              if (!weight) continue;
               counts[i] += n * weight;
               weights[i] = Math.max(weights[i], weight);
             }
@@ -152,20 +159,55 @@ export function createSearch() {
           matched[i] += weight;
         }
       }
-      const hits = [];
-      let low = Infinity, high = 0;
-      for (let i = 0; i < docs.length; i++) {
-        if (!scores[i]) continue;
-        hits.push(i);
-        low = Math.min(low, scores[i]);
-        high = Math.max(high, scores[i]);
+      // Apply the project boost over the full score range before selecting hits.
+      if (project) {
+        let low = Infinity, high = 0;
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          low = Math.min(low, scores[i]);
+          high = Math.max(high, scores[i]);
+        }
+        for (let i = 0; i < scores.length; i++) {
+          if (scores[i] && visible[i].project_id === project) {
+            scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
+          }
+        }
       }
-      // Match the Go engine's preferProject boost without hiding a strong global hit.
-      if (project) for (const i of hits) {
-        if (visible[i].project_id === project) scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
-      }
-      hits.sort((a, b) => scores[b] - scores[a] || String(visible[b].created_at).localeCompare(String(visible[a].created_at)));
+      const compare = (a, b) => scores[b] - scores[a]
+        || String(visible[b].created_at).localeCompare(String(visible[a].created_at)) || a - b;
+      const hits = bestHits(scores, limit, compare);
       return hits.slice(0, limit).map(i => ({ ...visible[i], similarity: matched[i] / wanted.length }));
     },
   };
+}
+
+// Keep the worst retained hit at the root, so most candidates cost one
+// comparison. Scan newest insertions first for append-only histories.
+// The comparator includes the original position to preserve stable ties.
+function bestHits(scores, limit, compare) {
+  const hits = [];
+  if (!Number.isInteger(limit) || limit <= 0 || limit >= scores.length) {
+    for (let i = 0; i < scores.length; i++) if (scores[i]) hits.push(i);
+    return hits.sort(compare);
+  }
+  for (let i = scores.length - 1; i >= 0; i--) {
+    if (!scores[i]) continue;
+    if (hits.length < limit) {
+      hits.push(i);
+      // A descending array is already a max heap.
+      if (hits.length === limit) hits.sort((a, b) => compare(b, a));
+      continue;
+    }
+    if (compare(i, hits[0]) >= 0) continue;
+    let parent = 0;
+    while (2 * parent + 1 < limit) {
+      let worse = 2 * parent + 1;
+      if (worse + 1 < limit && compare(hits[worse + 1], hits[worse]) > 0) worse++;
+      if (compare(i, hits[worse]) >= 0) break;
+      hits[parent] = hits[worse];
+      parent = worse;
+    }
+    hits[parent] = i;
+  }
+  return hits.sort(compare);
 }
