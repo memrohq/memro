@@ -21,7 +21,7 @@ for trial in 1 2 3; do
       echo
       echo "## Trial $trial with $reserve reserved"
       echo
-      sed -n '/^SCALE | \(stage\|---\|mixed\)/s/^SCALE //p' "$log"
+      awk '/^SCALE [|] (stage|---|mixed)/ {sub(/^SCALE /, ""); print}' "$log"
     } >> "$report"
   done
 done

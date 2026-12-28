@@ -44,3 +44,15 @@ Each uncached recall used seven SQL statements, versus one on a cache hit. All t
 ## Write reserve comparison
 
 On a branch containing the search limiter from #521, run `bench/scale/reserve.sh` with the same disposable database URL, or select the reserve comparison checkbox on the workflow. This option always uses 10K rows, 512 dimensions, 210 agents and 20 connections. It compares no limiter with 15 search slots (five reserved) three times each, alternating the order between pairs. The script configures the engine directly and fails if the limiter is missing. Each burst uses a fresh test database. See the step summary or the printed local report path.
+
+### Paired runner results
+
+[CI job 161400293728](https://github.com/memrohq/memro/actions/runs/52194060931/job/161400293728) combined the #518 harness with #521 at b5e05a80. The comparison step passed. A subsequent formatting check failed in config/config.go. Each cell shows p95 in milliseconds for no reserve → five reserved connections.
+
+| Trial | Recall | Save | Claim |
+|---|---:|---:|---:|
+| 1 | 309.8 → 300.1 | 105.7 → 99.4 | 105.4 → 104.1 |
+| 2 | 302.8 → 291.1 | 94.0 → 98.3 | 103.9 → 100.9 |
+| 3 | 316.2 → 292.2 | 99.4 → 95.3 | 102.3 → 106.5 |
+
+Recall p95 fell in all three pairs. Save and claim results changed direction between trials. The 50 ms mixed-save target remains unmet. Keep the limit opt-in while investigating contention.
