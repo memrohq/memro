@@ -639,7 +639,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
   sessionRepoIDs.set(session, repoId);
   sessionRepoNames.set(session, repoName);
-  const changed = snapshot.files;
+  const changed = ownChanges(snapshot.files, session, checkout);
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
@@ -686,7 +686,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),
     now: String(details.now || (details.newPrompt ? "" : previous.now) || "").slice(0, 140),
     now_at: details.now ? new Date(now).toISOString() : (details.newPrompt ? "" : previous.now_at || ""),
-    results: { commits, files_changed: changed.length, prs, tests },
+    results: { commits, files_changed: snapshot.error ? null : changed.length, prs, tests },
+    ...(snapshot.error ? { git_error: redactTask(snapshot.error) } : {}),
     conflicts,
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
     summary: String(details.summary || previous.summary || "").slice(0, 400),
@@ -726,7 +727,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    changed_files: changed, changed_files_at: changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
+    changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
     test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   try {
     const result = await call(cfg, "/coordination/claim", {
@@ -837,11 +838,27 @@ function commandOf(input) {
     tool_input: args.cmd && !args.command ? { ...args, command: args.cmd } : args });
 }
 
-const isTestCommand = (command = "") => /\bnode(?:\.exe)?["']?\s+--test\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:go test|pytest|python(?:3)?\s+-m\s+pytest|cargo test|dart test|flutter test|jest|vitest|playwright test|mvn test|gradle test)\b/i.test(command);
+// Only the program a command runs counts, not words in its arguments (#491):
+// `memro plan a.dart test/b.dart`, `rg "flutter test"` and `cat vitest.md` are not tests.
+const TEST_PROGRAM = /^(?:node(?:\.exe)?(?:\s+(?:--import|--require|-r|--loader|--experimental-loader|--env-file)\s+\S+|\s+-[^\s]+)*?\s+--test\b|(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test\b|(?:go|cargo|dart|flutter|deno|mvn|mvnw|gradle|gradlew|swift)(?:\.\w+)?\s+test\b|pytest\b|py\.test\b|python[\d.]*(?:\.exe)?\s+-m\s+pytest\b|jest\b|vitest\b|playwright\s+test\b)/i;
+// What runs a program without being it: variables, wrappers with their options
+// (`timeout --signal=TERM 60`, `nice -n 5`, `npx --no-install`), shell keywords.
+const RUNS_PROGRAM = /^(?:\w+=\S*\s+|(?:env|time|command|exec|xvfb-run|npx|bunx|pnpm\s+(?:exec|dlx)|yarn\s+(?:exec|dlx)|uv\s+run|poetry\s+run|pipenv\s+run)(?:\s+-[^\s]+)*\s+|nice(?:\s+-n\s+\S+|\s+-[^\s]+)*\s+|timeout(?:\s+-[^\s]+)*\s+\S+\s+|(?:then|do|else|elif|!)\s+|[({]\s*)/i;
+export function isTestCommand(command = "") {
+  // Quoted text is one word: a quoted program path still names the program,
+  // and separators or test words inside quoted arguments count for nothing.
+  const plain = String(command).replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g, (_q, a, b) => (a ?? b).replace(/[\s;&|]+/g, ""));
+  return plain.split(/&&|\|\||[;&|\n]/).some((part) => {
+    let program = part.trim();
+    for (let next = program.replace(RUNS_PROGRAM, ""); next !== program; next = program.replace(RUNS_PROGRAM, "")) program = next;
+    return TEST_PROGRAM.test(program.replace(/^\S*[\\/](?=\S)/, "")); // ./node_modules/.bin/vitest is vitest
+  });
+}
 
 function testStatus(input, previous) {
-  const command = commandOf(input).replace(/\s+/g, " ").trim();
-  const isTest = isTestCommand(command);
+  const raw = commandOf(input);
+  const command = raw.replace(/\s+/g, " ").trim();
+  const isTest = isTestCommand(raw); // newlines separate commands: keep them for detection
   const old = previous.test || { command: "", ok: null, at: "" };
   if (!isTest) return old;
   const response = input.tool_response ?? input.tool_result ?? input.output;
@@ -1429,6 +1446,27 @@ function writeEdits(session, list) {
   } catch { /* the commit check then misses this edit */ }
 }
 
+/** A checkout's changed files that are this session's (#491): in a worktree
+ * several agents share, a file another session on this machine edited, and
+ * this one didn't, is theirs. Files nobody's edits name (the person's, or a
+ * script's) stay with every session. */
+export function ownChanges(files, session, checkout) {
+  if (!files.length || !checkout) return files;
+  const here = normalizedCheckout(checkout);
+  const dir = path.join(memroHome(), ".memro", "hooks");
+  const own = path.basename(editsFile(session));
+  const mine = new Set(readEdits(session).filter((e) => normalizedCheckout(e.checkout) === here).map((e) => e.resource));
+  const theirs = new Set();
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.startsWith("edits-") && n.endsWith(".json") && n !== own); } catch { return files; }
+  for (const n of names) {
+    try {
+      for (const e of JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))) if (normalizedCheckout(e.checkout) === here) theirs.add(e.resource);
+    } catch { /* a ledger being rewritten: counted next time */ }
+  }
+  return theirs.size ? files.filter((f) => mine.has(f.path) || !theirs.has(f.path)) : files;
+}
+
 const touchedFile = (session) => path.join(memroHome(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
 const readTouched = (session) => { try { return JSON.parse(fs.readFileSync(touchedFile(session), "utf8")); } catch { return []; } };
 function writeTouched(session, list) {
@@ -1784,6 +1822,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const event = input.hook_event_name;
   if (event === "PostToolUse") {
     const now = activityStep(input, tool);
+    // Committed files are no longer this session's uncommitted edits: drop them
+    // now, not at Stop, so other sessions are credited with later changes (#491).
+    if (coordination.gitCommandSegments(commandOf(input), input.cwd).some((invocation) => gitOperation(invocation) === "commit")) {
+      try { pruneEdits(session); } catch { /* pruned again at Stop */ }
+    }
     await refreshToolStatus(input, cfg, session, tool, now, workspaceFor);
     // What the agent tells the user between tool calls (the lines a terminal
     // shows), then this tool call as a step. Every call is shared: PreToolUse

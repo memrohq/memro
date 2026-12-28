@@ -78,7 +78,7 @@ function describe(session, { status: claim, files, holdHost }) {
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
     task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
-    changed: unique(changed), files: unique(files), results: status.results || {}, symbols: symbolSummary(status),
+    changed: unique(changed), files: unique(files), results: status.results || {}, git_error: text(status.git_error).slice(0, 200), symbols: symbolSummary(status),
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
     reported: !!claim?.resource, quota: status.quota,
   };
@@ -165,6 +165,7 @@ function renderAgent(a, now) {
   if (a.step && a.step !== a.task) lines.push("Last step  " + a.step);
   if (a.changed.length) lines.push("Changed  " + a.changed.join(", "));
   else if (Number.isInteger(a.results.files_changed) && a.results.files_changed > 0) lines.push("Changed  " + a.results.files_changed);
+  else if (a.results.files_changed === null && a.git_error) lines.push("Changed  unknown (" + a.git_error + ")");
   if (a.symbols) lines.push("Symbols  " + a.symbols);
   if (a.files.length) lines.push("Holds  " + a.files.join(", "));
   const last = a.results.last_pr;
