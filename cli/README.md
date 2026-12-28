@@ -4,6 +4,30 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 > ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
 
+## Run locally without an account
+
+With the CLI installed, run `memro offline --yes` to set up detected tools.
+To install with no network at all, copy the repository's `cli/` folder
+to a computer with Node.js 18 or newer. From the folder containing `cli/`, run
+
+```bash
+node cli/bin/memro.js offline --yes
+node cli/bin/memro.js remember "This project uses pnpm"
+node cli/bin/memro.js recall pnpm
+```
+
+Restart your agent to load the local MCP server. Use `--client codex,claude-code`
+instead of `--yes` to choose specific tools. No npm install, database setup or
+Memro account is required. Memro keeps this memory on this computer. Your
+agent may still send its context to its own model provider. Existing account
+connections are preserved and must be disconnected before switching modes.
+
+If another user already runs a coordinator on port 47817, set the environment
+variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
+remembers that port for subsequent sessions.
+
+## Repository rules
+
 ```bash
 # No account: keep this repo's rules in .memro/rules.md
 npx memro-cli init
