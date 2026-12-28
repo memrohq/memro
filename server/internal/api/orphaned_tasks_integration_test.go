@@ -26,9 +26,14 @@ func TestOrphanedTasksTellTheCreator(t *testing.T) {
 		_ = json.Unmarshal(b, &task)
 		return task.ID
 	}
-	gone, alive := create("codex:gone"), create("codex:alive")
+	gone, alive, synced, person := create("codex:gone"), create("codex:alive"), create("codex:synced"), create("person:00000000-0000-0000-0000-000000000001")
 	code, b := taskCall(e, key, "codex:alive", "POST", "/coordination/claim", map[string]any{"resource": "agents/codex:alive", "intent": "working", "ttl_seconds": 600})
 	e.must(200, code, b, "a live status")
+	// Codex on #525: an agent seen only through its machine's synced presence is live too.
+	if _, err := e.st.Pool.Exec(t.Context(), `INSERT INTO coordination_presence (scope_key, machine_id, session, resource, updated_at)
+		SELECT scope_key, 'mac', 'codex:synced', 'agents/codex:synced', NOW() FROM coordination_tasks WHERE id = $1`, synced); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_tasks SET updated_at = NOW() - INTERVAL '2 hours'`); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +47,8 @@ func TestOrphanedTasksTellTheCreator(t *testing.T) {
 		t.Fatalf("reported %d tasks, want only the one whose agent is gone", n)
 	}
 	got := inbox()
-	if !strings.Contains(got, gone) || !strings.Contains(got, "codex:gone, which has had no live status") || strings.Contains(got, alive) {
+	if !strings.Contains(got, gone) || !strings.Contains(got, "codex:gone, which has had no live status") || strings.Contains(got, alive) ||
+		strings.Contains(got, synced) || strings.Contains(got, person) {
 		t.Fatalf("creator inbox = %s", got)
 	}
 	if n := api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute); n != 0 {
