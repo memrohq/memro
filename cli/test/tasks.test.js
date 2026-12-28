@@ -347,3 +347,14 @@ test("task commands name the agent's session; an agent can request changes but n
   assert.ok(requests.every(({ init }) => init.headers.Authorization === "Bearer agent-fake" && init.headers["X-Session-Id"] === "claude-code:lead"));
   await assert.rejects(taskCommand(["approve", "t-1"], deps), /signed in as yourself/);
 });
+
+test("task add passes the requested base and test command through the CLI parser", async () => {
+  const { parseArgs } = await import("../src/cli.js");
+  const args = ["add", "Rank recall", "--brief", "Prefer this project", "--base", "release", "--test", "npm test"];
+  const opts = parseArgs(["task", ...args, "--from", "codex:abcd1234"]);
+  assert.deepEqual(opts.args, args);
+  assert.equal(opts.from, "codex:abcd1234");
+  const land = parseArgs(["land", "--base", "release", "--test", "npm test"]);
+  assert.equal(land.base, "release");
+  assert.equal(land.test, "npm test");
+});
