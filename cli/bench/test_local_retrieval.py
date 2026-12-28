@@ -1,13 +1,44 @@
 # Copyright 2026 Memro (https://memro.co), subal@memro.co
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from local_retrieval import exchanges, require_space, score, summary
+from local_retrieval import Stack, exchanges, isolated_stack, require_space, score, summary
 
 
 class LocalRetrievalTest(unittest.TestCase):
+    @patch.dict(os.environ, MEMRO_LOCAL_IMAGE="fixture")
+    def test_cleanup_failure_keeps_private_files(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "private"
+            with patch("tempfile.mkdtemp", return_value=str(root)), patch.object(Stack, "start"), \
+                    patch.object(Stack, "run", side_effect=RuntimeError("offline")), \
+                    patch("sys.stderr", new_callable=io.StringIO) as errors:
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    with isolated_stack("cli") as stack:
+                        stack.dir.mkdir(parents=True)
+                        (stack.dir / "compose.json").write_text("private-value")
+                        (stack.dir / "settings.json").write_text('{"project":"memro-0123456789abcdef"}')
+                self.assertTrue((stack.dir / "settings.json").exists())
+                self.assertEqual((stack.dir / "compose.json").read_text(), "private-value")
+                self.assertIn(str(root), errors.getvalue())
+                self.assertNotIn("private-value", errors.getvalue())
+
+    @patch.dict(os.environ, MEMRO_LOCAL_IMAGE="fixture")
+    def test_partial_start_cleans_up_after_successful_down(self):
+        with patch.object(Stack, "start", side_effect=RuntimeError("startup")), \
+                patch.object(Stack, "close", autospec=True) as close:
+            with self.assertRaisesRegex(RuntimeError, "startup"):
+                with isolated_stack("cli"):
+                    self.fail("startup failed")
+            close.assert_called_once()
+            self.assertFalse(close.call_args.args[0].home.exists())
+
     def test_answer_in_assistant_marks_each_piece(self):
         q = {"question_id": "one", "haystack_session_ids": ["a", "b"],
              "haystack_dates": ["2025/06/12 (Thu) 12:05", "2025/06/13 (Fri) 12:05"],

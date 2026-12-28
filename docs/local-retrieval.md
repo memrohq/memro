@@ -136,3 +136,19 @@ run without starting Docker, pass `--summarize local-retrieval.jsonl`.
 | 1192316e | 234 | 0.0% | 100.0% |
 | 129d1232 | 227 | 66.7% | 66.7% |
 | 184da446 | 239 | 100.0% | 100.0% |
+
+### Recover a failed teardown
+
+If Compose cannot remove the benchmark stack, the runner prints the private
+temporary directory to stderr. Keep its contents private. After Docker recovers,
+set `root` to that exact directory and run the following in a subshell.
+
+```sh
+(
+  cd "$root/.memro/stack" || exit 1
+  project=$(python3 -c 'import json,re,sys; p=json.load(open("settings.json"))["project"]; sys.exit(1) if not re.fullmatch("memro-[0-9a-f]{16}",p) else print(p)') &&
+    docker compose -p "$project" -f compose.json down --volumes
+)
+```
+
+Only after this succeeds, remove the retained benchmark directory.

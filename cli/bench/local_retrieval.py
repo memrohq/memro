@@ -3,6 +3,7 @@
 
 """Paired LongMemEval retrieval using an isolated local CPU stack. No answer model."""
 import argparse
+from contextlib import contextmanager
 import datetime
 import hashlib
 import http.client
@@ -15,6 +16,7 @@ import secrets
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -177,6 +179,25 @@ class Stack:
         return row
 
 
+@contextmanager
+def isolated_stack(cli):
+    root = Path(tempfile.mkdtemp(prefix="memro-eval-"))
+    stack = None
+    try:
+        stack = Stack(root, cli)
+        stack.start()
+        yield stack
+    finally:
+        if stack is not None:
+            try:
+                stack.close()
+            except BaseException:
+                print(f"Cleanup failed. Private stack files retained at {root}. "
+                      "See docs/local-retrieval.md for recovery.", file=sys.stderr)
+                raise
+        shutil.rmtree(root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sources = parser.add_mutually_exclusive_group(required=True)
@@ -202,18 +223,13 @@ def main():
     if args.questions > len(available):
         parser.error(f"only {len(available)} questions have marked evidence")
     rows = []
-    with tempfile.TemporaryDirectory(prefix="memro-eval-") as root:
-        stack = Stack(Path(root), args.cli.resolve())
-        try:
-            stack.start()
-            for qid in available[:args.questions]:
-                q = data[qid]
-                pairs = list(exchanges(q))
-                row = stack.measure(q, pairs, len(rows), args.wait)
-                print(json.dumps(row), flush=True)
-                rows.append(row)
-        finally:
-            stack.close()
+    with isolated_stack(args.cli.resolve()) as stack:
+        for qid in available[:args.questions]:
+            q = data[qid]
+            pairs = list(exchanges(q))
+            row = stack.measure(q, pairs, len(rows), args.wait)
+            print(json.dumps(row), flush=True)
+            rows.append(row)
     print(json.dumps({"questions": len(rows), "summary": summary(rows)}))
 
 
