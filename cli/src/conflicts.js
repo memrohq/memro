@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
-import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
+import { encodePlan, firstPlanPrompt, promptPlans, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
 import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
@@ -1014,7 +1014,7 @@ function localSettings() {
   catch { return {}; }
 }
 
-async function activeCoordination(cfg, session) {
+async function activeCoordination(cfg, session, repoID = "") {
   const local = localSettings();
   const localUrl = local.enabled && local.port && local.token ? `http://127.0.0.1:${local.port}` : "";
   const deadline = Date.now() + 300;
@@ -1023,7 +1023,7 @@ async function activeCoordination(cfg, session) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
-      const response = await fetch(`${base}/coordination/active`, {
+      const response = await fetch(`${base}/coordination/active${repoID ? "?repo_id=" + encodeURIComponent(repoID) : ""}`, {
         headers: { Authorization: `Bearer ${token}`, "X-Session-Id": session },
         signal: AbortSignal.timeout(remaining),
       });
@@ -1198,19 +1198,21 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
   const advice = [conflictAdvice(session, notices), staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
-  const claims = suppliedClaims || [];
   if (!showPlan) return appendPromptContext(ctx, advice);
-  const cwd = input.cwd || process.cwd();
-  const paths = await pathsMentionedInPrompt(task, input.cwd);
-  const repoID = planRepoKey("", cwd);
-  // The task names files: publish them as this agent's plan (inferred) so others
-  // see it before anyone edits, instead of asking the agent to run a command.
-  let inferred = false;
-  if (paths.length) {
+  const plans = await promptPlans(task, input.cwd);
+  const guidance = await Promise.all(plans.map(async ({ cwd, label, paths }) => {
+    const repoID = planRepoKey("", cwd);
+    // The hook's active snapshot covers its starting repo. A child project
+    // may have a different access scope and needs its own snapshot.
+    const snapshot = label && !repoID.startsWith("local")
+      ? activeCoordination(cfg, session, repoID) : null;
+    let inferred = false;
     try { inferred = await publishPlan({ cfg, session, repoID, paths, cwd }); } catch { /* advisory */ }
-  }
-  const guidance = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred });
-  return appendPromptContext(ctx, [guidance, advice].filter(Boolean).join("\n\n"));
+    const claims = snapshot ? (await snapshot).claims || [] : suppliedClaims || [];
+    const note = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred });
+    return label && note ? `[${label}] ${note}` : note;
+  }));
+  return appendPromptContext(ctx, [...guidance, advice].filter(Boolean).join("\n\n"));
 }
 
 function isEditOrShellTool(name = "") {
@@ -1260,13 +1262,14 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
  * on the agent's own plan resource; the local coordinator first, then the cloud.
  * Returns whether it was recorded. Never slows the prompt by more than ~0.5 s. */
 export async function publishInferredPlan({ cfg, session, repoID, paths, cwd }) {
-  const key = crypto.createHash("sha256").update(`${repoID}\0${session}`).digest("hex").slice(0, 24);
+  const key = crypto.createHash("sha256").update(`${repoID}\0${session}\0${cwd}`).digest("hex").slice(0, 24);
   const [branch, top] = await Promise.all([
     runAsync(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 500 }).catch(() => ""),
     runAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: 500 }).catch(() => ""),
   ]);
   const checkout = top ? `${top.replace(/\\/g, "/")}@${os.hostname()}` : "";
-  const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session, ttl_seconds: 7200,
+  const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session,
+    ...(!repoID.startsWith("local") && { repo_id: repoID }), ttl_seconds: 7200,
     intent: encodePlan({ paths, branch, checkout, inferred: true }) });
   const local = localSettings();
   const targets = [

@@ -85,7 +85,8 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
     const resource = resourceOf(claim).replace(/\\/g, "/");
     const plan = decodePlan(reasonOf(claim));
     if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
-    if (!plan && repoID && claim.repo_id && claim.repo_id !== repoID) continue;
+    const claimRepo = claim.repo_id || claim.status?.repo_id;
+    if (!plan && repoID && claimRepo && claimRepo !== repoID) continue;
     // An agent's status carries what it has actually changed (repo/path names):
     // planned files are compared with real changes too, not only with plans.
     const changed = resource.startsWith("agents/") && Array.isArray(claim.status?.changed_files)
@@ -144,9 +145,16 @@ export async function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
     .flatMap((part) => part.match(/(?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+|\b[\w.-]+\.(?:dart|js|jsx|ts|tsx|go|py|rs|md|yml|yaml|json|toml|sql|css|html)\b/g) || [])
     .map((file) => file.replace(/\.+$/, ""));
   if (!candidates.length) return [];
-  let root = path.resolve(cwd);
-  while (path.dirname(root) !== root && !fs.existsSync(path.join(root, ".git"))) root = path.dirname(root);
-  if (!fs.existsSync(path.join(root, ".git"))) root = path.resolve(cwd);
+  const top = gitRoot(path.resolve(cwd));
+  const root = top || path.resolve(cwd);
+  const branches = top ? await branchNames(top) : new Set();
+  const files = normalizePlanPaths(candidates, root).filter((file) => !branches.has(file))
+    .map((file) => fs.existsSync(path.resolve(cwd, file)) ? path.resolve(cwd, file) : path.resolve(root, file))
+    .filter((file) => fs.existsSync(file));
+  return normalizePlanPaths(files, root);
+}
+
+async function branchNames(root) {
   const branches = new Set();
   try {
     const refs = await new Promise((resolve) => execFile("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
@@ -157,10 +165,51 @@ export async function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
       if (ref.startsWith("refs/remotes/")) branches.add(ref.replace(/^refs\/remotes\/[^/]+\//, ""));
     }
   } catch { /* outside Git, existing paths still count */ }
-  const files = normalizePlanPaths(candidates, root).filter((file) => !branches.has(file))
-    .map((file) => fs.existsSync(path.resolve(cwd, file)) ? path.resolve(cwd, file) : path.resolve(root, file))
-    .filter((file) => fs.existsSync(file));
-  return normalizePlanPaths(files, root);
+  return branches;
+}
+
+// A prompt may originate above several checkouts or inside a subdirectory.
+// Never publish scratch paths or follow a workspace symlink out of the tree.
+export async function promptPlans(prompt, cwd = process.cwd()) {
+  const paths = await pathsMentionedInPrompt(prompt, cwd);
+  if (!paths.length) return [];
+  const root = gitRoot(path.resolve(cwd));
+  const base = root || path.resolve(cwd);
+  let realBase;
+  try { realBase = fs.realpathSync(base); } catch { return []; }
+  const groups = new Map();
+  for (const file of paths) {
+    if (file.split("/").includes(".git")) continue;
+    const absolute = path.resolve(base, file);
+    try {
+      if (!inside(realBase, fs.realpathSync(absolute))) continue;
+    } catch { continue; }
+    const top = gitRoot(absolute);
+    if (!top || !inside(base, top)) continue;
+    // Bound Git and network fan-out independently of prompt length.
+    if (!groups.has(top) && groups.size >= 4) continue;
+    if (!groups.has(top)) groups.set(top, []);
+    groups.get(top).push(absolute);
+  }
+  const plans = await Promise.all([...groups].map(async ([top, files]) => {
+    const branches = top === root ? new Set() : await branchNames(top);
+    return { cwd: top, label: path.relative(base, top).replace(/\\/g, "/"),
+      paths: normalizePlanPaths(files, top).filter((file) => !branches.has(file)) };
+  }));
+  return plans.filter((plan) => plan.paths.length);
+}
+
+function inside(base, file) {
+  const relative = path.relative(base, file);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function gitRoot(dir) {
+  while (!fs.existsSync(path.join(dir, ".git"))) {
+    if (path.dirname(dir) === dir) return "";
+    dir = path.dirname(dir);
+  }
+  return dir;
 }
 
 const promptFile = (session, home = memroHome()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);

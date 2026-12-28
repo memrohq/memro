@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "../src/child.js";
 
-import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, planRoots, pathsOverlap } from "../src/plan.js";
+import { decodePlan, encodePlan, firstPlanPrompt, normalizePlanPaths, pathsMentionedInPrompt, planLeaseIdentity, planOverlaps, planPrompt, planRepoKey, planRoots, promptPlans, pathsOverlap } from "../src/plan.js";
 
 test("inferred plans use only existing checkout paths and ignore context, punctuation and branch refs", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "plan-inference-"));
@@ -144,4 +144,27 @@ test("plan from a folder of repos groups each path by its repo (#492)", () => {
   assert.deepEqual(normalizePlanPaths(planRoots(["api", "api/..cache/x.js", "api/../web/y.js"], top).get(api), api), [".", "..cache/x.js"]);
   assert.equal(pathsOverlap(".", "src/a.js"), true);
   fs.rmSync(top, { recursive: true, force: true });
+});
+
+test("inferred workspace plans skip branch names, Git internals and symlinks leaving the workspace", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "plan-parent-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = path.join(root, "workspace");
+  const child = path.join(base, "repo");
+  fs.mkdirSync(path.join(child, "feature"), { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: child });
+  execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base"], { cwd: child });
+  execFileSync("git", ["branch", "feature/work"], { cwd: child });
+  fs.writeFileSync(path.join(child, "feature", "work"), "");
+  fs.writeFileSync(path.join(child, "service.js"), "");
+  fs.writeFileSync(path.join(root, "private.js"), "");
+  fs.symlinkSync(root, path.join(child, "external"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(await promptPlans("Edit repo/feature/work repo/.git/config repo/external/private.js repo/service.js", base),
+    [{ cwd: child, label: "repo", paths: ["service.js"] }]);
+});
+
+test("a status scoped to a different repository cannot warn on a same-name file", () => {
+  const claims = [{ resource: "agents/codex:other", session_id: "codex:other",
+    status: { repo_id: "other", changed_files: [{ path: "shop/src/cart.js" }] } }];
+  assert.deepEqual(planOverlaps({ claims, repoID: "mine", repo: "shop", paths: ["src/cart.js"] }), []);
 });
