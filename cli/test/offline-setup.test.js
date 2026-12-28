@@ -128,3 +128,45 @@ test("a folder or a plain file named like a tool is not that tool", async (t) =>
     assert.equal(onPath("memro-real-tool"), true);
   }
 });
+
+// What developers hit setting up locally (#571): each case runs the real CLI.
+test("without a terminal or flags, connect says what to pass instead of hanging", (t) => {
+  const { run } = offlineHome(t);
+  const output = run("connect", "--offline");
+  assert.match(output, /pass --yes|--client/);
+});
+
+test("an account key in the environment is never replaced by offline mode", (t) => {
+  const { env } = offlineHome(t);
+  const output = execFileSync(process.execPath, [bin, "connect", "--offline", "--client", "codex"],
+    { env: { ...env, MEMRO_API_KEY: "memro_sk_existing" }, cwd: env.HOME, encoding: "utf8", timeout: 30000 });
+  assert.match(output, /connected to a Memro account/);
+  assert.ok(!fs.existsSync(path.join(env.HOME, ".memro", "credentials.json")), "credentials were written");
+});
+
+test("running connect twice sets each tool up once", (t) => {
+  const { env, run } = offlineHome(t);
+  run("connect", "--offline", "--client", "codex");
+  run("connect", "--offline", "--client", "codex");
+  const config = fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8");
+  assert.equal(config.match(/^\[mcp_servers\.memro\]/gm)?.length, 1, config);
+  const hooks = fs.readFileSync(path.join(env.CODEX_HOME, "hooks.json"), "utf8");
+  for (const event of Object.keys(JSON.parse(hooks).hooks || {})) {
+    const commands = JSON.parse(hooks).hooks[event].flatMap((h) => h.hooks || []).map((h) => h.command).filter((c) => /memro/.test(c));
+    assert.equal(new Set(commands).size, commands.length, `${event} has a duplicate Memro hook`);
+  }
+});
+
+test("a broken tool config is reported, kept, and does not stop the other tools", (t) => {
+  const { env, run } = offlineHome(t);
+  fs.mkdirSync(env.CODEX_HOME, { recursive: true });
+  const broken = "this is [not valid toml\n";
+  fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), broken);
+  fs.mkdirSync(path.join(env.HOME, ".gemini"), { recursive: true });
+  fs.writeFileSync(path.join(env.HOME, ".gemini", "settings.json"), "{}");
+  let output = "";
+  try { output = run("connect", "--offline", "--client", "codex,gemini"); } catch (err) { output = String(err.stdout) + String(err.stderr); }
+  assert.match(output, /Gemini CLI\s+Local memory/, output);
+  const kept = fs.readdirSync(env.CODEX_HOME).filter((f) => f.startsWith("config.toml")).map((f) => fs.readFileSync(path.join(env.CODEX_HOME, f), "utf8"));
+  assert.ok(kept.includes(broken), "the broken config was lost: " + fs.readdirSync(env.CODEX_HOME).join(", "));
+});
