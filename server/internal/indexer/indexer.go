@@ -8,6 +8,7 @@ package indexer
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -42,24 +43,43 @@ type Indexer struct {
 	queue    chan task
 	wg       sync.WaitGroup
 
+	// Count queued, buffered and in-flight writes. Direct edits can overlap
+	// an older write to the same memory. Only backfill skips outstanding IDs.
+	mu      sync.Mutex
+	pending map[uuid.UUID]int
+
 	// OnIndexed, if set, is called with each agent whose memories just got
 	// embeddings, so cached search results that predate them are dropped.
 	OnIndexed func(agentID string)
 }
 
 func New(s *store.Store, p *embed.Provider) *Indexer {
-	return &Indexer{store: s, provider: p, queue: make(chan task, queueCapacity)}
+	return &Indexer{store: s, provider: p, queue: make(chan task, queueCapacity), pending: make(map[uuid.UUID]int)}
 }
 
 func (ix *Indexer) Enqueue(memoryID uuid.UUID, agentID string, tenantID uuid.UUID, content string) {
+	ix.enqueue(task{memoryID, agentID, tenantID, content}, false)
+}
+
+func (ix *Indexer) enqueue(t task, backfill bool) bool {
 	if !ix.provider.Enabled() {
-		return
+		return false
+	}
+	ix.mu.Lock()
+	if backfill && ix.pending[t.memoryID] > 0 {
+		ix.mu.Unlock()
+		return false
 	}
 	select {
-	case ix.queue <- task{memoryID, agentID, tenantID, content}:
+	case ix.queue <- t:
+		ix.pending[t.memoryID]++
+		ix.mu.Unlock()
 		metrics.EmbeddingQueue.Inc()
+		return true
 	default:
-		slog.Warn("embedding queue full; memory will be embedded by backfill", "memory_id", memoryID)
+		ix.mu.Unlock()
+		slog.Warn("embedding queue full; memory will be embedded by backfill", "memory_id", t.memoryID)
+		return false
 	}
 }
 
@@ -124,6 +144,14 @@ func (ix *Indexer) Run(ctx context.Context) {
 func (ix *Indexer) process(ctx context.Context, tasks []task) {
 	defer metrics.EmbeddingQueue.Sub(float64(len(tasks)))
 	ix.embed(ctx, tasks)
+	ix.mu.Lock()
+	for _, t := range tasks {
+		ix.pending[t.memoryID]--
+		if ix.pending[t.memoryID] == 0 {
+			delete(ix.pending, t.memoryID)
+		}
+	}
+	ix.mu.Unlock()
 }
 
 // embed embeds a batch; if the provider refuses it, each half is tried on its own,
@@ -165,16 +193,24 @@ func (ix *Indexer) embed(ctx context.Context, tasks []task) {
 
 // backfill queues memories that have no embedding for the current model.
 func (ix *Indexer) backfill(ctx context.Context) {
+	// A worker can finish between the database snapshot and enqueue.
+	// Keep its ID for this scan, without holding the mutex across I/O.
+	ix.mu.Lock()
+	busy := maps.Clone(ix.pending)
+	ix.mu.Unlock()
 	pending, err := ix.store.MemoriesNeedingEmbedding(ctx, ix.provider.Model(), batchSize*10)
 	if err != nil {
 		slog.Error("embedding backfill query failed", "err", err)
 		return
 	}
+	queued := 0
 	for _, p := range pending {
-		ix.Enqueue(p.MemoryID, p.AgentID, p.TenantID, p.Content)
+		if busy[p.MemoryID] == 0 && ix.enqueue(task{p.MemoryID, p.AgentID, p.TenantID, p.Content}, true) {
+			queued++
+		}
 	}
-	if len(pending) > 0 {
-		slog.Info("queued memories for embedding backfill", "count", len(pending))
+	if queued > 0 {
+		slog.Info("queued memories for embedding backfill", "count", queued)
 	}
 }
 
