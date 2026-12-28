@@ -75,20 +75,22 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 	}
 	var cursor int64
 	if resume != "" {
-		cursor, err = strconv.ParseInt(resume, 10, 64)
-		if err != nil || cursor < 0 {
+		parsed, err := strconv.ParseInt(resume, 10, 64)
+		if err != nil || parsed < 0 {
 			httpError(w, http.StatusBadRequest, "Last-Event-ID must be a non-negative cursor")
 			return
 		}
+		cursor = parsed
 	}
 	ch, done := s.stream.subscribeScopes(scopes)
 	defer done()
 	if resume == "" {
-		cursor, err = s.store.LatestCoordinationPushIDForScopes(r.Context(), scopes)
+		latest, err := s.store.LatestCoordinationPushIDForScopes(r.Context(), scopes)
 		if err != nil {
 			httpError(w, http.StatusInternalServerError, "Failed to read stream cursor")
 			return
 		}
+		cursor = latest
 	}
 	// The lifetime holds even if a slow reader blocks a write or a query is in progress.
 	end := time.Now().Add(maxStreamLifetime)
