@@ -162,8 +162,20 @@ func TestScale(t *testing.T) {
 		}
 		return r.Results, nil
 	}
+	save := func(a owner, i int, kind domain.MemoryType) error {
+		now := time.Now()
+		return st.InsertMemory(ctx, &domain.Memory{ID: uuid.New(), AgentID: a.id, TenantID: a.tenant, Content: fmt.Sprintf("fixture record %d", i), MemoryType: kind, Visibility: "private", CreatedAt: now, DocumentDate: now, LastAccessedAt: now, Confidence: 1})
+	}
 	if probe {
 		neighbors := setting("SCALE_NEIGHBORS", min(size, 10000))
+		waves := 0
+		if os.Getenv("SCALE_WAVES") != "" {
+			waves = setting("SCALE_WAVES", 100)
+			if agents > neighbors || size/neighbors < k {
+				t.Fatal("bursts require one neighbor per worker and at least ten rows per neighbor")
+			}
+		}
+		owners := make([]owner, neighbors)
 		// The other owners have closer vectors and identical keywords. Check
 		// IDs against the original account even when content looks identical.
 		rows, err := pool.Query(ctx, "SELECT id::text FROM memories WHERE tenant_id=$1 AND agent_id=$2", small.tenant, small.id)
@@ -204,10 +216,47 @@ func TestScale(t *testing.T) {
 			if i < size%neighbors {
 				count++
 			}
+			owners[i] = a
 			seed(a, count, 0)
 		}
 		exec("ANALYZE memories; ANALYZE memory_embeddings; ANALYZE memory_keyword_stats")
 		run("after")
+		if waves > 0 {
+			before := pool.Stat()
+			fmt.Printf("BURST pool=%d reserve=%s\n", cfg.MaxConns, reserve)
+			tenantBursts(t, waves, agents, func(round, i int) error {
+				if i == agents {
+					eng.Cache().InvalidateAgent(small.id)
+					results, err := search(small, "shard25", "hybrid")
+					if err != nil {
+						return err
+					}
+					for _, r := range results {
+						if !slices.Contains(allowed, r.MemoryID) {
+							return fmt.Errorf("unexpected foreground memory %s", r.MemoryID)
+						}
+					}
+					return nil
+				}
+				a := owners[i]
+				switch i % 3 {
+				case 0:
+					eng.Cache().InvalidateAgent(a.id)
+					_, err := search(a, "shard25", "hybrid")
+					return err
+				case 1:
+					return save(a, round, domain.Semantic)
+				default:
+					res, err := st.ClaimLease(ctx, "tenant:"+a.tenant.String(), fmt.Sprintf("board/wave%d.go", round), a.id, "codex:"+a.id, "benchmark", time.Minute)
+					if err == nil && !res.Granted {
+						return fmt.Errorf("claim denied")
+					}
+					return err
+				}
+			})
+			after := pool.Stat()
+			fmt.Printf("BURST acquisitions=%d waited=%d total_empty_wait=%s\n", after.AcquireCount()-before.AcquireCount(), after.EmptyAcquireCount()-before.EmptyAcquireCount(), after.EmptyAcquireWaitTime()-before.EmptyAcquireWaitTime())
+		}
 		return
 	}
 	// Force an exact reference even when expression indexes exist.
@@ -225,10 +274,6 @@ func TestScale(t *testing.T) {
 			}
 		}
 		fmt.Printf("SCALE recall@%d %s %d/%d\n", k, a.id, hits, k)
-	}
-	save := func(a owner, i int, kind domain.MemoryType) error {
-		now := time.Now()
-		return st.InsertMemory(ctx, &domain.Memory{ID: uuid.New(), AgentID: a.id, TenantID: a.tenant, Content: fmt.Sprintf("fixture record %d", i), MemoryType: kind, Visibility: "private", CreatedAt: now, DocumentDate: now, LastAccessedAt: now, Confidence: 1})
 	}
 	// Known updates point from two new notes to the two closest older notes.
 	// Measure raw exposure separately from stale facts passed off as current.
