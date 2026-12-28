@@ -829,8 +829,8 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
 const AGAIN = Symbol("again");
 
 // Codex runs new hooks only after the person approves them once (#568).
-const codexHooksNote = (opts, targets) =>
-  opts.hooks && targets.some((c) => c.id === "codex") ? ["In Codex, run /hooks once and approve Memro's hooks, or coordination stays off there."] : [];
+const codexHooksNote = (hooked) =>
+  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro's hooks, or coordination stays off there."] : [];
 
 /** The local MCP server and optional hooks share one machine coordinator. */
 function connectOffline(opts, { targets, scope, cwd }) {
@@ -845,11 +845,15 @@ function connectOffline(opts, { targets, scope, cwd }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
   const stdio = opts.memory && installLocalMCP();
+  const hooked = new Set();
   const what = opts.memory && opts.hooks ? "Local memory and coordination" : opts.memory ? "Local memory" : "Local coordination";
   for (const c of targets) {
     try {
       if (opts.memory) c.add({ stdio }, { scope, cwd });
-      if (opts.hooks && HOOK_TARGETS[c.id]) installHooks({ scope, cwd, tool: c.id });
+      if (opts.hooks && HOOK_TARGETS[c.id]) {
+        installHooks({ scope, cwd, tool: c.id });
+        hooked.add(c.id);
+      }
       const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);
       if (file) {
         const block = (scope === "project" ? PROJECT_BLOCK : BLOCK)
@@ -867,7 +871,7 @@ function connectOffline(opts, { targets, scope, cwd }) {
   ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
   if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
-    ...(ok ? [...codexHooksNote(opts, targets), CONNECT_STAR] : []));
+    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
 }
 
 async function connect(opts) {
@@ -893,7 +897,7 @@ async function connect(opts) {
       const where = await pickOne([
         { label: "Only on this computer", hint: "No account. Nothing leaves this machine", summary: "This computer only", value: "local" },
         { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
-      ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false ? 1 : 0 });
+      ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? 1 : 0 });
       if (where && where !== BACK) opts.offline = where.value === "local";
       return where;
     }, { asks: true }),
@@ -967,9 +971,11 @@ async function connect(opts) {
     // Coordination runs in hooks: a tool without them would get nothing.
     const skipped = targets.filter((c) => !HOOK_TARGETS[c.id]);
     if (skipped.length && opts.clients) throw new Error(`${skipped.map((c) => c.name).join(", ")} can't coordinate without memory: ${skipped.length === 1 ? "it has" : "they have"} no hooks.`);
+    if (skipped.length) ui.warn(`Skipping ${skipped.map((c) => c.name).join(", ")}: coordination needs hooks, which ${skipped.length === 1 ? "it doesn't" : "they don't"} have.`);
     targets.splice(0, targets.length, ...targets.filter((c) => HOOK_TARGETS[c.id]));
   }
-  if (targets.length === 0 && !opts.yes) return ui.cancelled("No tools selected. Nothing changed.");
+  // Coordination only with no tool to coordinate: stop before any sign-in or key.
+  if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
   ui.info("Join your team first, then choose it on the approval page.");
@@ -1047,6 +1053,7 @@ async function connect(opts) {
   const gitTracked = scope === "project" && isGitTracked(cwd);
   let ok = 0;
   let usedEnvKey = false;
+  const hooked = new Set();
   for (const c of targets) {
     try {
       const envKey = Boolean(opts.envKey && c.supportsEnvKey);
@@ -1075,7 +1082,11 @@ async function connect(opts) {
           ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
         } else {
           const file = installHooks({ scope, cwd, tool: c.id });
-          if (!opts.memory) ok++;
+          hooked.add(c.id);
+          if (!opts.memory) {
+            ok++;
+            usedEnvKey ||= envKey;
+          }
           const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
           ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.memory ? "agent reporting" : "coordination"}${trust}`);
         }
@@ -1102,7 +1113,7 @@ async function connect(opts) {
   ui.outro(
     ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "Nothing was configured.",
     "Manage or revoke the key in the dashboard → API keys.",
-    ...(ok ? [...codexHooksNote(opts, targets), CONNECT_STAR] : []),
+    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []),
   );
 }
 

@@ -77,9 +77,7 @@ test("coordination only refuses a tool without hooks before any account step", (
 
 test("connect --ssh --dry-run still starts", (t) => {
   const { run } = offlineHome(t);
-  let out = "";
-  try { out = run("connect", "--ssh", "buildbox", "--dry-run"); } catch (err) { out = String(err.stdout) + String(err.stderr); }
-  assert.doesNotMatch(out, /before initialization/);
+  assert.match(run("connect", "--ssh", "buildbox", "--dry-run"), /Would check Node\.js on buildbox/);
 });
 
 test("moving an offline machine to an account without memory keeps its memories here", async (t) => {
@@ -98,16 +96,16 @@ test("moving an offline machine to an account without memory keeps its memories 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const api = `http://127.0.0.1:${server.address().port}`;
-  await new Promise((resolve) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex", "--no-memory"],
-    { env, cwd: env.HOME, timeout: 30000 }, resolve));
+  const connect = (...args) => new Promise((resolve, reject) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex", ...args],
+    { env, cwd: env.HOME, timeout: 30000, encoding: "utf8" }, (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))));
+  assert.match(await connect("--no-memory"), /Offline memories stay on this machine/);
   assert.ok(!posted.some((p) => p.includes("/memories/batch")), "offline memories were uploaded: " + posted.join(", "));
   assert.ok(fs.existsSync(notes), "the offline memory file was moved");
 
   // A sign-in saves the account, so the machine no longer looks offline. A later
   // connect with memory must still move what was kept back.
   fs.writeFileSync(path.join(env.HOME, ".memro", "credentials.json"), JSON.stringify({ api_url: api, mcp_url: api + "/mcp", agent_id: "agent-1", api_key: "memro_sk_test" }));
-  await new Promise((resolve) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex"],
-    { env, cwd: env.HOME, timeout: 30000 }, resolve));
+  assert.match(await connect(), /Moved 1 offline memory into your account/);
   assert.ok(posted.some((p) => p.includes("/memories/batch")), "kept memories were never moved: " + posted.join(", "));
   assert.ok(!fs.existsSync(notes), "the moved file is set aside so it is never sent twice");
 });
@@ -178,4 +176,36 @@ test("a tool that is installed but doesn't start gets a reinstall hint", (t) => 
   fs.writeFileSync(path.join(tools, "codex.cmd"), "@exit /b 1\r\n");
   const output = run("connect", "--offline", "--client", "codex");
   assert.match(output, /Codex is installed but doesn't start\. Reinstall it with: npm install -g @openai\/codex/);
+});
+
+async function fakeAccount(t) {
+  const http = await import("node:http");
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.method + " " + req.url);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(req.url.startsWith("/auth/whoami") ? { agent_id: "agent-1", auth: "api_key" } : {}));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { api: `http://127.0.0.1:${server.address().port}`, seen };
+}
+const runAsync = (env, ...args) => new Promise((resolve, reject) => execFile(process.execPath, [bin, ...args],
+  { env, cwd: env.HOME, timeout: 30000, encoding: "utf8" }, (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))));
+
+test("no /hooks reminder when Codex's hooks were not installed", async (t) => {
+  const { env } = offlineHome(t);
+  const { api } = await fakeAccount(t);
+  const output = await runAsync(env, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex");
+  assert.match(output, /Agent reporting needs the same key/);
+  assert.doesNotMatch(output, /run \/hooks once/);
+});
+
+test("coordination only with nothing to coordinate stops before signing in", async (t) => {
+  const { env } = offlineHome(t);
+  for (const f of ["codex", "codex.cmd"]) fs.rmSync(path.join(env.PATH.split(path.delimiter)[0], f));
+  const { api, seen } = await fakeAccount(t);
+  const output = await runAsync({ ...env, MEMRO_NO_CLAUDE_CLI: "1" }, "connect", "--api", api, "--yes", "--no-memory");
+  assert.match(output, /No tools selected\. Nothing changed\./);
+  assert.deepEqual(seen, [], "it contacted the server");
 });
