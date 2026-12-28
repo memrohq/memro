@@ -206,9 +206,10 @@ const codex = {
     const scope = typeof opts === "string" ? opts : (opts?.scope || "user");
     const cwd = opts?.cwd || process.cwd();
     if (scope === "project") {
-      return exists(cwd, ".codex") || exists(cwd, "AGENTS.md") || exists(process.env.CODEX_HOME || path.join(home(), ".codex"));
+      return exists(cwd, ".codex") || exists(cwd, "AGENTS.md") || exists(process.env.CODEX_HOME || path.join(home(), ".codex")) || onPath("codex");
     }
-    return exists(process.env.CODEX_HOME || path.join(home(), ".codex"));
+    // Installed but never run has no ~/.codex yet (#568).
+    return exists(process.env.CODEX_HOME || path.join(home(), ".codex")) || onPath("codex");
   },
   rules: (scope = "user", cwd = process.cwd()) => {
     return scope === "project"
@@ -757,7 +758,7 @@ export const CLIENTS = [
     name: "Gemini CLI",
     aliases: ["gemini"],
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".gemini", "settings.json") : path.join(home(), ".gemini", "settings.json")),
-    detect: (scope, cwd) => (scope === "project" ? exists(cwd, ".gemini") || exists(home(), ".gemini", "settings.json") : exists(home(), ".gemini", "settings.json")),
+    detect: (scope, cwd) => (scope === "project" ? exists(cwd, ".gemini") || exists(home(), ".gemini", "settings.json") || onPath("gemini") : exists(home(), ".gemini", "settings.json") || onPath("gemini")),
     entry: ({ mcpUrl, apiKey }) => ({ httpUrl: mcpUrl, headers: bearer(apiKey) }),
     rules: (scope, cwd) => (scope === "project" ? path.join(cwd, "GEMINI.md") : path.join(home(), ".gemini", "GEMINI.md")),
   }),
