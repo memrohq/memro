@@ -584,8 +584,19 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Session neighbors use created_at, which PostgreSQL stores to microseconds.
+	// Preserve the input order even on clocks with coarser resolution. Keep
+	// document and event dates intact: turn order is not evidence of recency.
+	var previous time.Time
 	for _, m := range memories {
 		stamp(r, a, m)
+		if m.SessionID != nil {
+			created := time.Now().UTC().Truncate(time.Microsecond)
+			if !created.After(previous) {
+				created = previous.Add(time.Microsecond)
+			}
+			m.CreatedAt, m.LastAccessedAt, previous = created, created, created
+		}
 	}
 	if err := s.store.InsertMemories(r.Context(), memories); err != nil {
 		slog.Error("store batch memories", "err", err, "count", len(memories))
