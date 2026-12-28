@@ -5,11 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomInt } from "node:crypto";
 import { spawnSync } from "./child.js";
+import { ensureWeights, modelEnvironment, modelService, selectModel } from "./local-model.js";
 import { memroHome } from "./home.js";
 import { readCredentials, writeCredentials } from "./keychain.js";
 
-export function composeSpec({ image, password, port }) {
-  return {
+export function composeSpec({ image, password, port }, selection = { choice: "keywords" }, env = {}) {
+  const spec = {
     services: {
       db: {
         image: "pgvector/pgvector:pg16",
@@ -23,7 +24,7 @@ export function composeSpec({ image, password, port }) {
         environment: {
           DATABASE_URL: "postgres://postgres:" + password + "@db:5432/postgres?sslmode=disable",
           MIGRATE_ON_STARTUP: "true", BASE_URL: "http://127.0.0.1:" + port,
-          FILE_STORAGE_PATH: "/data/files", OPENAI_API_KEY: "", VOYAGE_API_KEY: "",
+          FILE_STORAGE_PATH: "/data/files", ...modelEnvironment(selection, env),
           EMBEDDING_QUERY_TIMEOUT_MS: "500",
         },
         depends_on: { db: { condition: "service_healthy" } },
@@ -32,6 +33,15 @@ export function composeSpec({ image, password, port }) {
     },
     volumes: { database: {}, files: {} },
   };
+  if (selection.choice === "local") {
+    spec.networks = { models: { internal: true } };
+    spec.services.backend.networks = ["default", "models"];
+    spec.services.embedder = modelService();
+  }
+  if (selection.choice === "ollama" && process.platform === "linux") {
+    spec.services.backend.extra_hosts = ["host.docker.internal:host-gateway"];
+  }
+  return spec;
 }
 
 function runDocker(args, options) {
@@ -51,7 +61,7 @@ function runDocker(args, options) {
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const token = () => randomBytes(32).toString("base64url");
 
-export async function localStack(action, { home = memroHome(), env = process.env, docker = runDocker } = {}) {
+export async function localStack(action, { home = memroHome(), env = process.env, docker = runDocker, ...modelOptions } = {}) {
   const dir = path.join(home, ".memro", "stack");
   if (action === "status") return manage(action, home, env, docker);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -62,11 +72,11 @@ export async function localStack(action, { home = memroHome(), env = process.env
     if (err.code !== "EEXIST") throw err;
     throw Error("Local setup already in progress. If interrupted, verify the PID in " + lock + " before removing that file.");
   }
-  try { return manage(action, home, env, docker); }
+  try { return await manage(action, home, env, docker, modelOptions); }
   finally { fs.unlinkSync(lock); }
 }
 
-function manage(action, home, env, docker) {
+async function manage(action, home, env, docker, optionsModel = {}) {
   const root = path.join(home, ".memro");
   const dir = path.join(root, "stack");
   const state = path.join(dir, "settings.json");
@@ -96,7 +106,7 @@ function manage(action, home, env, docker) {
     docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], options);
   if (!/^(unix:\/\/\/|npipe:\/\/\/\/\.\/pipe\/)/.test(endpoint)) throw Error("Select a local Docker socket to keep Memro on this computer.");
   const config = saved || { project: "memro-" + randomBytes(8).toString("hex"), port: randomInt(20000, 49000), password: token(), image };
-  if (!saved) fs.writeFileSync(state, JSON.stringify(config), { flag: "wx", mode: 0o600 });
+
   const api = "http://127.0.0.1:" + config.port;
   const spec = path.join(dir, "compose.json");
   const compose = (args, extra = {}) => docker(["compose", "--project-name", config.project, "--file", spec, ...args], { ...options, ...extra });
@@ -110,6 +120,23 @@ function manage(action, home, env, docker) {
     if (fs.existsSync(spec)) compose(["down"], { timeout: 90000 });
     return "Stopped local Memro. Data volumes preserved.";
   }
+  const { choice, discover, choose, weights = ensureWeights, notify = () => {} } = optionsModel;
+  const previous = saved && (saved.embeddings || "keywords");
+  if (previous && choice && previous !== choice) throw Error("This installation already has an embedding choice. Changing models needs a rebuild.");
+  let selection = await selectModel({ choice: previous || choice, env, discover, choose });
+  config.embeddings = selection.choice;
+  if (!saved || (selection.model && !config.ollamaModel)) {
+    if (selection.model) config.ollamaModel = selection.model;
+    fs.writeFileSync(state + ".new", JSON.stringify(config), { mode: 0o600 });
+    fs.renameSync(state + ".new", state);
+  }
+  if (selection.choice === "ollama" && config.ollamaModel && config.ollamaModel !== selection.model) {
+    selection = { choice: "keywords" };
+  }
+  if (selection.choice === "openai" || selection.choice === "voyage") {
+    notify("Using " + selection.choice + " sends memory text off this machine and can incur API charges.");
+  }
+  if (!modelEnvironment(selection, env).EMBEDDING_PROVIDER) selection = { choice: "keywords" };
   const current = ownsActive() ? active : parked;
   if (!fs.existsSync(current)) {
     if (fs.existsSync(spec)) throw Error("Restore the original local Memro credentials before restarting.");
@@ -117,8 +144,25 @@ function manage(action, home, env, docker) {
   }
   const creds = readCredentials(current);
   if (creds?.local_stack !== config.project || creds.api_url !== api || !creds.api_key) throw Error("Unlock the original local Memro credentials to continue.");
-  fs.writeFileSync(spec, JSON.stringify(composeSpec({ ...config, image })), { mode: 0o600 });
-  compose(["up", "-d", "--wait", "--wait-timeout", "100"], { timeout: 300000 });
+  const writeSpec = () => {
+    fs.writeFileSync(spec + ".new", JSON.stringify(composeSpec(config, selection, env)), { mode: 0o600 });
+    fs.renameSync(spec + ".new", spec);
+  };
+  if (selection.choice === "local") {
+    try {
+      await weights(dir);
+      writeSpec();
+      compose(["up", "-d", "--wait", "--wait-timeout", "90", "embedder"], { timeout: 300000 });
+    } catch {
+      if (fs.existsSync(spec)) {
+        try { compose(["rm", "--stop", "--force", "embedder"], { timeout: 30000 }); } catch { /* model may not exist */ }
+      }
+      notify("Local model unavailable. Continuing with keywords. Run local up to retry.");
+      selection = { choice: "keywords" };
+    }
+  }
+  writeSpec();
+  compose(["up", "-d", "--wait", "--wait-timeout", "100", "backend"], { timeout: 300000 });
   const id = compose(["exec", "-T", "-e", "MEMRO_LOCAL_INIT=1", "backend", "memro-api", "local-init"], { input: creds.api_key + "\n", timeout: 20000 });
   if (!/^[0-9a-f]{64}$/.test(id) || (creds.agent_id && creds.agent_id !== id)) throw Error("Could not initialize the original local identity.");
   if (current === parked) {
@@ -129,5 +173,6 @@ function manage(action, home, env, docker) {
     fs.copyFileSync(parked, active, fs.constants.COPYFILE_EXCL);
     fs.unlinkSync(parked);
   }
-  return "Local Memro running at " + api + " (keyword search). Run memro board to see agents.";
+  const mode = selection.choice === "keywords" ? "keyword search" : selection.choice + " with keyword fallback";
+  return "Local Memro running at " + api + " (" + mode + "). Run memro board to see agents.";
 }

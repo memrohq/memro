@@ -112,7 +112,8 @@ Usage
                              a decision); kept as a project memory when the task ends
   npx memro-cli embeddings list
                              Check local embedding options without downloading a model
-  npx memro-cli local up|down|status
+  npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
+  npx memro-cli local down|status
                              Manage the single-user Docker server on this computer
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
@@ -196,6 +197,11 @@ export function parseArgs(argv) {
     if (a === "--" && opts.command === "run") {
       opts.passthrough = argv.slice(i + 1); // the agent's own flags
       break;
+    } else if (a === "--embeddings" && opts.command === "local") {
+      opts.embeddings = argv[++i];
+      if (!opts.embeddings || !["keywords", "local", "ollama", "openai", "voyage"].includes(opts.embeddings)) {
+        throw Error("Choose --embeddings keywords|local|ollama|openai|voyage");
+      }
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
     } else if (a === "--listen" && opts.command === "run") {
@@ -2007,7 +2013,10 @@ async function local(opts) {
       targets = await chooseTargets(opts);
       if (!targets) return ui.cancelled();
     }
-    ui.line(await localStack(action));
+    if (action !== "up" && opts.embeddings) throw Error("Use --embeddings with local up.");
+    ui.line(await localStack(action, { choice: opts.embeddings,
+      choose: interactive() && !opts.yes ? async (items, options) => (await pickOne(items, options))?.value : null,
+      notify: message => ui.warn(message) }));
     if (targets.length) {
       const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
       if (installed) ui.line("Restart configured tools to load local Memro.");
