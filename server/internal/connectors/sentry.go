@@ -262,7 +262,7 @@ func (p *sentryProvider) syncProject(ctx context.Context, c *conn, projectSlug s
 	}
 	for i := range issues {
 		// Unchanged since the last store: skip the latest-event fetch.
-		meta, err := p.m.storedMeta(ctx, c.ID, "issue:"+issues[i].ID)
+		meta, err := p.m.storedMeta(ctx, c, "issue:"+issues[i].ID)
 		if err != nil {
 			return err
 		}

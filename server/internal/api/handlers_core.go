@@ -675,6 +675,9 @@ func (s *Server) prepareMemory(w http.ResponseWriter, r *http.Request, a Agent, 
 // fires side effects. It writes the error response and returns false on failure.
 func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, action string) (*domain.Memory, bool) {
 	ctx := r.Context()
+	// Duplicate checks run before prepareMemory stamps the owner and provenance.
+	// RLS still needs the authenticated owner scope for this preflight read.
+	m.AgentID, m.TenantID = a.ID, a.TenantID
 	duplicate, err := s.store.FindDuplicateMemory(ctx, m)
 	if err != nil {
 		slog.Error("check duplicate memory", "err", err)

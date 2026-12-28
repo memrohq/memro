@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/metrics"
 )
@@ -143,6 +144,11 @@ func (e *Engine) rerankHybridResults(hybridResults []domain.SearchResult, edges 
 // It is strictly budgeted, tenant- and agent-scoped, and protects Recall@5 by never
 // displacing the top 5 hybrid results.
 func (e *Engine) ExpandGraph(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, hybridResults []domain.SearchResult) ([]domain.SearchResult, *domain.GraphDiagnostics) {
+	var teamID *uuid.UUID
+	if q.Team != nil {
+		teamID = &q.Team.ID
+	}
+	ctx = db.WithRLSScope(ctx, tenantID, q.AgentID, teamID)
 	defer since(ctx, "graph", time.Now())
 	if !q.GraphRetrievalEnabled {
 		return hybridResults, &domain.GraphDiagnostics{Applied: false, Reason: "disabled"}
@@ -415,7 +421,7 @@ func (e *Engine) fetchScopedEdges(ctx context.Context, seeds []uuid.UUID, tenant
 		}
 		args := []any{q.AgentID, tenantID, frontier, GraphMaxEdges - len(allEdges)}
 		scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
-		rows, err := e.pool.Query(ctx, `
+		rows, err := e.rlspool.Query(ctx, `
             SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
 			FROM memory_relations
 			WHERE (source_memory_id = ANY($3) OR target_memory_id = ANY($3))

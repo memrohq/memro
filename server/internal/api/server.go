@@ -31,6 +31,7 @@ import (
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/auth"
 	"github.com/memrohq/memro/server/internal/connectors"
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/email"
 	"github.com/memrohq/memro/server/internal/embed"
@@ -530,6 +531,12 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), agentKey, agent)
+		var teamID *uuid.UUID
+		if agent.Team != nil {
+			id := agent.Team.ID
+			teamID = &id
+		}
+		ctx = db.WithRLSScope(ctx, agent.TenantID, agent.ID, teamID)
 		ctx = context.WithValue(ctx, bodyKey, raw)
 		r = r.WithContext(ctx)
 		r.Body = io.NopCloser(bytes.NewReader(raw))

@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -36,6 +37,7 @@ type Indexer interface {
 
 type Engine struct {
 	pool     *pgxpool.Pool
+	rlspool  *db.RLSPool
 	embed    *embed.Provider
 	indexer  Indexer
 	cache    *ResultCache
@@ -47,7 +49,7 @@ type Engine struct {
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
-	return &Engine{pool: pool, embed: provider, indexer: indexer, cache: NewResultCache(), now: time.Now}
+	return &Engine{pool: pool, rlspool: db.NewRLSPool(pool), embed: provider, indexer: indexer, cache: NewResultCache(), now: time.Now}
 }
 
 func (e *Engine) Cache() *ResultCache { return e.cache }
@@ -88,6 +90,11 @@ func (e *Engine) hybridCandidates(ctx context.Context, q domain.SearchQuery, ten
 // memories, however old. Semantic and keyword candidates are combined with
 // Reciprocal Rank Fusion (fuseRRF).
 func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID) (*domain.SearchResponse, error) {
+	var teamID *uuid.UUID
+	if q.Team != nil {
+		teamID = &q.Team.ID
+	}
+	ctx = db.WithRLSScope(ctx, tenantID, q.AgentID, teamID)
 	start := e.now()
 	q = atSearchTime(q, start)
 	reference := start
@@ -381,7 +388,7 @@ func (e *Engine) rerank(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	defer since(ctx, "rerank", time.Now())
 	n := min(50, len(order))
 	ids := order[:n]
-	rows, err := e.pool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
+	rows, err := e.rlspool.Query(ctx, `SELECT id, content FROM memories WHERE id = ANY($1) AND agent_id = $2 AND tenant_id = $3`, ids, q.AgentID, tenantID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -465,7 +472,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	ctxArgs := []any{ids, q.AgentID, tenantID, q.ProjectID}
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
-	rows, err := e.pool.Query(ctx, `
+	rows, err := e.rlspool.Query(ctx, `
 		WITH visible AS NOT MATERIALIZED (
 			SELECT m.* FROM memories m
 			WHERE `+ctxOwner+`
@@ -639,7 +646,7 @@ func (e *Engine) selectionMetadata(ctx context.Context, order []uuid.UUID, proje
 	if len(order) == 0 || (!groups && (project == "" || len(order) == 1)) {
 		return meta, nil
 	}
-	rows, err := e.pool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
+	rows, err := e.rlspool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
  CASE WHEN $3 THEN COALESCE(session_id::text,'f:' || file_id::text,'m:' || id::text) ELSE '' END,
  CASE WHEN $4 THEN content ELSE '' END
  FROM memories WHERE id = ANY($1)`, order, project, groups, mmr)
@@ -878,7 +885,7 @@ const searchableFilter = `
 // searchableFilter, memory type, project) allow.
 func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	args := []any{q.AgentID, tenantID, ids}
-	rows, err := e.pool.Query(ctx, `SELECT m.id FROM memories m
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id FROM memories m
 		WHERE `+ownerClause(q, &args)+` AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args)+candidateUpdatesFilter(q, &args, false), args...)
 	if err != nil {
 		return nil, err
@@ -962,7 +969,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 	args := []any{q.AgentID, tenant, e.embed.Model()}
 	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
 	var pending bool
-	err := e.pool.QueryRow(ctx, `SELECT EXISTS (
+	err := e.rlspool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM memories m WHERE `+scope+` AND NOT EXISTS (
 			SELECT 1 FROM memory_embeddings v WHERE v.memory_id=m.id AND v.model=$3))`, args...).Scan(&pending)
 	return pending, err
@@ -974,7 +981,7 @@ func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID
 	sql := `SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
 		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args, true) + `
 		ORDER BY e.embedding <=> $3 LIMIT $5`
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("semantic search: %w", err)
 	}
@@ -1053,7 +1060,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank, bool_or(c.trusted) AS trusted
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
 	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, scope, bm25K1, bm25B, candidateUpdatesFilter(q, &args, false))
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
 	}
@@ -1077,7 +1084,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 	if len(ids) == 0 {
 		return results, nil
 	}
-	if _, err := e.pool.Exec(ctx, `UPDATE memories SET access_count = COALESCE(access_count, 0) + 1,
+	if _, err := e.rlspool.Exec(ctx, `UPDATE memories SET access_count = COALESCE(access_count, 0) + 1,
 		last_accessed_at = NOW() WHERE id = ANY($1)`, ids); err != nil {
 		slog.Warn("access tracking failed", "err", err)
 	}
@@ -1087,7 +1094,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		qvec = pgvector.NewVector(vec)
 		model = e.embed.Model()
 	}
-	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
 			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
 			CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END,COALESCE(m.saved_by,'')
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
@@ -1329,7 +1336,7 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 			COALESCE(m.is_atomic, false),m.valid_from,m.valid_until,COALESCE(m.fact_status,''), %s
 		FROM memories m%s WHERE %s ORDER BY %s LIMIT $%d`, simExpr, join, where, order, len(args))
 
-	rows, err := e.pool.Query(ctx, sql, args...)
+	rows, err := e.rlspool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("temporal search: %w", err)
 	}
@@ -1445,7 +1452,7 @@ func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID,
 }
 
 func (e *Engine) relationsTouching(ctx context.Context, ids []uuid.UUID) ([]domain.Relation, error) {
-	rows, err := e.pool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
+	rows, err := e.rlspool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
 		FROM memory_relations WHERE source_memory_id = ANY($1) OR target_memory_id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
@@ -1469,7 +1476,7 @@ func (e *Engine) relationsTouching(ctx context.Context, ids []uuid.UUID) ([]doma
 // ResolveConflict picks the more trustworthy of two memories owned by the
 // agent, weighing recency, access frequency and stored confidence.
 func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID uuid.UUID, a, b uuid.UUID) (*domain.ResolutionResult, error) {
-	rows, err := e.pool.Query(ctx, `SELECT id, created_at, COALESCE(access_count, 0), COALESCE(confidence, 1.0)
+	rows, err := e.rlspool.Query(ctx, `SELECT id, created_at, COALESCE(access_count, 0), COALESCE(confidence, 1.0)
 		FROM memories WHERE id IN ($1, $2) AND agent_id = $3 AND tenant_id = $4`, a, b, agentID, tenantID)
 	if err != nil {
 		return nil, err
@@ -1516,11 +1523,12 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 }
 
 func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var patterns []string
 	evolved := 0
 	involved := []uuid.UUID{}
 
-	tx, err := e.pool.Begin(ctx)
+	tx, err := e.rlspool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1668,8 +1676,9 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 // --- Timeline -------------------------------------------------------------------
 
 func (e *Engine) Timeline(ctx context.Context, agentID string, tenantID uuid.UUID, memoryID uuid.UUID) (*domain.MemoryTimeline, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var owned bool
-	if err := e.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)
+	if err := e.rlspool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)
 		OR EXISTS (SELECT 1 FROM audit_log WHERE resource_id = $4 AND agent_id = $2 AND tenant_id = $3)`,
 		memoryID, agentID, tenantID, memoryID.String()).Scan(&owned); err != nil {
 		return nil, err
@@ -1677,7 +1686,7 @@ func (e *Engine) Timeline(ctx context.Context, agentID string, tenantID uuid.UUI
 	if !owned {
 		return nil, ErrNotFound
 	}
-	rows, err := e.pool.Query(ctx, `SELECT created_at, action, COALESCE(resource_id, '') FROM audit_log
+	rows, err := e.rlspool.Query(ctx, `SELECT created_at, action, COALESCE(resource_id, '') FROM audit_log
 		WHERE resource_id = $1 AND tenant_id = $2 AND agent_id = $3 ORDER BY created_at ASC`, memoryID.String(), tenantID, agentID)
 	if err != nil {
 		return nil, err
@@ -1714,13 +1723,14 @@ type Chain struct {
 
 // MemoryChain returns a memory plus every memory linked to it by a relation.
 func (e *Engine) MemoryChain(ctx context.Context, agentID string, tenantID uuid.UUID, id uuid.UUID) (*Chain, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var root ChainItem
-	err := e.pool.QueryRow(ctx, `SELECT id::TEXT, content FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`,
+	err := e.rlspool.QueryRow(ctx, `SELECT id::TEXT, content FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`,
 		id, agentID, tenantID).Scan(&root.MemoryID, &root.Content)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	rows, err := e.pool.Query(ctx, `SELECT m.id::TEXT, m.content,
+	rows, err := e.rlspool.Query(ctx, `SELECT m.id::TEXT, m.content,
 		CASE WHEN r.relation_type = 'associated' AND r.metadata->>'basis' = $4 THEN $4::text ELSE r.relation_type END,
 		COALESCE(r.confidence, 1.0)::REAL
 		FROM memory_relations r
@@ -1757,9 +1767,10 @@ type TemporalStats struct {
 }
 
 func (e *Engine) TemporalStats(ctx context.Context, agentID string, tenantID uuid.UUID) (*TemporalStats, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	st := &TemporalStats{MemoryTypesDistribution: map[string]int64{}}
 	var first, last *time.Time
-	err := e.pool.QueryRow(ctx, `SELECT COUNT(*),
+	err := e.rlspool.QueryRow(ctx, `SELECT COUNT(*),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '1 day'),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '7 days'),
 			COUNT(*) FILTER (WHERE COALESCE(document_date, created_at) >= NOW() - INTERVAL '30 days'),
@@ -1772,7 +1783,7 @@ func (e *Engine) TemporalStats(ctx context.Context, agentID string, tenantID uui
 	if st.TotalMemories > 1 && first != nil && last != nil {
 		st.AverageDaysBetweenMemories = float64(int(last.Sub(*first).Hours()/24)) / float64(st.TotalMemories)
 	}
-	rows, err := e.pool.Query(ctx, `SELECT memory_type, COUNT(*) FROM memories WHERE agent_id = $1 AND tenant_id = $2 GROUP BY memory_type`, agentID, tenantID)
+	rows, err := e.rlspool.Query(ctx, `SELECT memory_type, COUNT(*) FROM memories WHERE agent_id = $1 AND tenant_id = $2 GROUP BY memory_type`, agentID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1804,10 +1815,11 @@ type ConflictAnalysis struct {
 }
 
 func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID uuid.UUID) (*ConflictAnalysis, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	var a ConflictAnalysis
 	// Include candidate IDs for mee_resolve without returning memory text.
 	var possible []byte
-	err := e.pool.QueryRow(ctx, `
+	err := e.rlspool.QueryRow(ctx, `
 		WITH conflicts AS (
 			SELECT r.source_memory_id, r.target_memory_id, r.created_at,
 				COALESCE(r.confidence, 1.0)::REAL AS confidence,
@@ -1841,7 +1853,7 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 // lookup bypass the result cache. Shared searches already bypass it.
 func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
 	var rev uuid.UUID
-	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
+	err := e.rlspool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
 		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
 	return rev, err == nil
 }

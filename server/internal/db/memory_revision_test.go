@@ -102,6 +102,66 @@ func TestMemoryRevisionPerStatement(t *testing.T) {
 	check(0, "DELETE FROM memories WHERE tenant_id = $1", tenant)
 }
 
+func TestMemoryRLSScopesReads(t *testing.T) {
+	pool, tenant, a, b := revisionFixture(t)
+	ctx := t.Context()
+	role := "memro_rls_test_" + uuid.NewString()[:8]
+	if _, err := pool.Exec(ctx, `CREATE ROLE `+role+` NOLOGIN`); err != nil {
+		t.Skipf("database user cannot create an isolated RLS test role: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DROP OWNED BY `+role); err != nil {
+			t.Error(err)
+		}
+		if _, err := pool.Exec(context.Background(), `DROP ROLE `+role); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := pool.Exec(ctx, `GRANT SELECT ON memories, memory_embeddings TO `+role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, insertMemories, tenant, a, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, insertMemories, tenant, b, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
+		SELECT id, tenant_id, agent_id, 'rls-test', 2, '[1,2]' FROM memories WHERE tenant_id=$1`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+role); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM memories`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("unscoped memory read returned %d rows, want 0", n)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true)`, tenant.String(), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM memories`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("owner-scoped memory read returned %d rows, want 1", n)
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM memory_embeddings`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("owner-scoped embedding read returned %d rows, want 1", n)
+	}
+}
+
 const writers = 4
 const writesPerWorker = 50
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/metrics"
 )
 
@@ -72,6 +73,7 @@ type graphViewRelation struct {
 
 // MemoryGraph returns the agent's newest memories (at most limit) as a graph.
 func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.UUID, limit int) (*GraphView, error) {
+	ctx = db.WithRLSScope(ctx, tenantID, agentID, nil)
 	if limit <= 0 {
 		limit = GraphViewDefaultLimit
 	}
@@ -87,7 +89,7 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		return nil, err
 	}
 	defer release()
-	rows, err := e.pool.Query(ctx, `SELECT id, content, memory_type, COALESCE(confidence, 1.0)::REAL,
+	rows, err := e.rlspool.Query(ctx, `SELECT id, content, memory_type, COALESCE(confidence, 1.0)::REAL,
 			COALESCE(entity_tags, '{}'), session_id, COALESCE(event_date, document_date, created_at)
 		FROM memories
 		WHERE agent_id = $1 AND tenant_id = $2
@@ -120,7 +122,7 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 	}
 	var rels []graphViewRelation
 	if len(ids) > 0 {
-		rrows, err := e.pool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type FROM memory_relations
+		rrows, err := e.rlspool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type FROM memory_relations
 			WHERE tenant_id = $1 AND source_memory_id = ANY($2) AND target_memory_id = ANY($2)`, tenantID, ids)
 		if err != nil {
 			return nil, err

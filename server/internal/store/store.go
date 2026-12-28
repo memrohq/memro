@@ -17,14 +17,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 )
 
 type Store struct {
 	Pool *pgxpool.Pool
+	RLS  *db.RLSPool
 }
 
-func New(pool *pgxpool.Pool) *Store { return &Store{Pool: pool} }
+func New(pool *pgxpool.Pool) *Store { return &Store{Pool: pool, RLS: db.NewRLSPool(pool)} }
 
 func (s *Store) Ping(ctx context.Context) error {
 	_, err := s.Pool.Exec(ctx, "SELECT 1")
@@ -310,7 +312,7 @@ func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentI
 func (s *Store) TeamMemoryOwner(ctx context.Context, id, teamID uuid.UUID) (string, uuid.UUID, bool, error) {
 	var agentID string
 	var tenantID uuid.UUID
-	err := s.Pool.QueryRow(ctx, `SELECT agent_id, tenant_id FROM memories WHERE id = $1 AND team_id = $2`, id, teamID).Scan(&agentID, &tenantID)
+	err := s.RLS.QueryRow(ctx, `SELECT agent_id, tenant_id FROM memories WHERE id = $1 AND team_id = $2`, id, teamID).Scan(&agentID, &tenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", uuid.Nil, false, nil
 	}
@@ -525,7 +527,8 @@ type memoryWriter interface {
 }
 
 func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
-	return insertMemory(ctx, s.Pool, m)
+	ctx = memoryScope(ctx, m.TenantID, m.AgentID)
+	return insertMemory(ctx, s.RLS, m)
 }
 
 func memoryValues(m *domain.Memory) []any {
@@ -561,7 +564,8 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 	}
 	// COPY is one atomic statement. A batch of separate INSERTs would still
 	// lock and rewrite each owner's revision once per memory.
-	_, err := s.Pool.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+	ctx = memoryScope(ctx, memories[0].TenantID, memories[0].AgentID)
+	_, err := s.RLS.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
 		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
 		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
@@ -574,11 +578,16 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 
 func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) {
 	var n int
-	err := s.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM memories WHERE agent_id = $1`, agentID).Scan(&n)
+	err := s.RLS.QueryRow(ctx, `SELECT COUNT(*) FROM memories WHERE agent_id = $1`, agentID).Scan(&n)
 	return n, err
 }
 
 func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
+	var teamID *uuid.UUID
+	if len(team) > 0 && team[0] != nil {
+		teamID = &team[0].ID
+	}
+	ctx = memoryTeamScope(ctx, tenantID, agentID, teamID)
 	args := []any{agentID, tenantID}
 	owner := "(agent_id = $1 AND tenant_id = $2)"
 	if len(team) > 0 && team[0] != nil { // and what the agent's team shares (ADR 0045)
@@ -599,7 +608,7 @@ func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.
 	}
 	args = append(args, limit)
 	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
-	return collectMemories(s.Pool.Query(ctx, q, args...))
+	return collectMemories(s.RLS.Query(ctx, q, args...))
 }
 
 // ListRules returns the rules the memory hooks saved for a repo (metadata
@@ -608,12 +617,17 @@ func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.
 // a rule promoted to the team reaches every member's agents in that project,
 // while a member's unpromoted rules stay theirs.
 func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
+	var teamID *uuid.UUID
+	if len(team) > 0 && team[0] != nil {
+		teamID = &team[0].ID
+	}
+	ctx = memoryTeamScope(ctx, tenantID, agentID, teamID)
 	args := []any{agentID, tenantID, repo, limit}
 	owner := "(agent_id = $1 AND tenant_id = $2)"
 	if len(team) > 0 && team[0] != nil {
 		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
 	}
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+	return collectMemories(s.RLS.Query(ctx, `SELECT `+memoryColumns+` FROM memories
 		WHERE `+owner+` AND metadata->>'source' = 'memro-hook' AND metadata->>'repo' = $3
 		ORDER BY created_at DESC LIMIT $4`, args...))
 }
@@ -623,6 +637,7 @@ func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUI
 // delete or an update) later. Purged memories are gone from both tables.
 // shortcut: a memory archived and later restored counts as known while it was archived; track restores if that matters.
 func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, asOf time.Time, limit int) ([]domain.Memory, error) {
+	ctx = memoryScope(ctx, tenantID, agentID)
 	q := `SELECT ` + memoryColumns + ` FROM (
 		SELECT * FROM memories WHERE agent_id = $1 AND tenant_id = $2 AND created_at <= $3
 		UNION ALL
@@ -644,24 +659,27 @@ func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID u
 	}
 	args = append(args, limit)
 	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
-	return collectMemories(s.Pool.Query(ctx, q, args...))
+	return collectMemories(s.RLS.Query(ctx, q, args...))
 }
 
 func (s *Store) AllMemories(ctx context.Context, agentID string, tenantID uuid.UUID) ([]domain.Memory, error) {
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+	ctx = memoryScope(ctx, tenantID, agentID)
+	return collectMemories(s.RLS.Query(ctx, `SELECT `+memoryColumns+` FROM memories
 		WHERE agent_id = $1 AND tenant_id = $2 ORDER BY created_at DESC`, agentID, tenantID))
 }
 
 func (s *Store) GetMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (*domain.Memory, error) {
-	m, err := scanMemory(s.Pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories
+	ctx = memoryScope(ctx, tenantID, agentID)
+	m, err := scanMemory(s.RLS.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories
 		WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`, id, agentID, tenantID))
 	return nilIfNoRows(&m, err)
 }
 
 // DeleteMemory deletes a memory and returns the file it was made from, if any.
 func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (bool, *uuid.UUID, error) {
+	ctx = memoryScope(ctx, tenantID, agentID)
 	var fileID *uuid.UUID
-	err := s.Pool.QueryRow(ctx, `DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING file_id`,
+	err := s.RLS.QueryRow(ctx, `DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING file_id`,
 		id, agentID, tenantID).Scan(&fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil, nil
@@ -672,11 +690,12 @@ func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, 
 // --- Embeddings ---------------------------------------------------------------
 
 func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantID uuid.UUID, agentID, model string, vec []float32) error {
+	ctx = memoryScope(ctx, tenantID, agentID)
 	// Match the identity deletion cascade's lock order before taking the
 	// memory FK. The revision trigger updates this owner after the insert.
 	// KEY SHARE permits revision updates but waits for a concurrent delete,
 	// so a job whose owner disappeared becomes a no-op.
-	_, err := s.Pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
+	_, err := s.RLS.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
 		SELECT m.id, m.tenant_id, m.agent_id, $4, $5, $6
 		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
 		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
@@ -697,7 +716,8 @@ type PendingEmbedding struct {
 // MemoriesNeedingEmbedding returns memories with no embedding for the
 // current model, e.g. after a model change or a failed embedding call.
 func (s *Store) MemoriesNeedingEmbedding(ctx context.Context, model string, limit int) ([]PendingEmbedding, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id, m.agent_id, m.tenant_id, m.content FROM memories m
+	ctx = systemMemoryScope(ctx, "embedding backfill across all memory owners")
+	rows, err := s.RLS.Query(ctx, `SELECT m.id, m.agent_id, m.tenant_id, m.content FROM memories m
 		LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = $1
 		WHERE e.memory_id IS NULL ORDER BY m.created_at DESC LIMIT $2`, model, limit)
 	if err != nil {
@@ -747,7 +767,7 @@ func (s *Store) InsertFile(ctx context.Context, f *File) error {
 // returns its path ("" if the file is still in use or already gone).
 func (s *Store) DeleteOrphanFile(ctx context.Context, fileID uuid.UUID, agentID string) (string, error) {
 	var path string
-	err := s.Pool.QueryRow(ctx, `DELETE FROM files f WHERE f.id = $1 AND f.agent_id = $2
+	err := s.RLS.QueryRow(ctx, `DELETE FROM files f WHERE f.id = $1 AND f.agent_id = $2
 		AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.file_id = f.id)
 		AND NOT EXISTS (SELECT 1 FROM memory_archive a WHERE a.memory->>'file_id' = f.id::text) RETURNING f.file_path`, fileID, agentID).Scan(&path)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -922,7 +942,8 @@ func (s *Store) RecordMany(ctx context.Context, recs []AuditRecord) error {
 // leaves every search and listing but can be restored. It returns the archived
 // row and the memory's file, if any.
 func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
-	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, archivedBy, reason)
+	ctx = memoryScope(ctx, tenantID, agentID)
+	return archiveMemory(ctx, s.RLS, id, agentID, tenantID, archivedBy, reason)
 }
 
 func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
@@ -950,7 +971,8 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 	if id == m.ID {
 		return false, errors.New("replacement needs a new memory id")
 	}
-	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+	ctx = memoryScope(ctx, m.TenantID, m.AgentID)
+	err := pgx.BeginFunc(ctx, s.RLS, func(tx pgx.Tx) error {
 		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
@@ -969,7 +991,8 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 // RestoreMemory puts an archived memory back. It returns the restored memory,
 // or nil when the agent has no such archived memory.
 func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (*domain.Memory, error) {
-	tx, err := s.Pool.Begin(ctx)
+	ctx = memoryScope(ctx, tenantID, agentID)
+	tx, err := s.RLS.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1047,8 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 // it empties the content kept in its audit rows. The audit rows themselves
 // stay, so the history shows that something was purged.
 func (s *Store) PurgeMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (bool, *uuid.UUID, error) {
-	tx, err := s.Pool.Begin(ctx)
+	ctx = memoryScope(ctx, tenantID, agentID)
+	tx, err := s.RLS.Begin(ctx)
 	if err != nil {
 		return false, nil, err
 	}

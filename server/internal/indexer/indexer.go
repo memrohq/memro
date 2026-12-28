@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/metrics"
 	"github.com/memrohq/memro/server/internal/store"
@@ -225,7 +226,8 @@ func RunGraphMaintenance(ctx context.Context, s *store.Store) {
 			return
 		case <-t.C:
 		}
-		if _, err := s.Pool.Exec(ctx, `UPDATE memories m SET relationship_types = COALESCE(r.types, '{}')
+		bypass := db.WithRLSBypass(ctx, "system:memro", "refreshing derived relationship types")
+		if _, err := s.RLS.Exec(bypass, `UPDATE memories m SET relationship_types = COALESCE(r.types, '{}')
 			FROM (SELECT target_memory_id AS id, ARRAY_AGG(DISTINCT relation_type) AS types
 			      FROM memory_relations GROUP BY target_memory_id) r
 			WHERE m.id = r.id AND m.relationship_types IS DISTINCT FROM r.types`); err != nil {
