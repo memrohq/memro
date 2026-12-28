@@ -179,3 +179,49 @@ func BenchmarkEvolution(b *testing.B) {
 		})
 	}
 }
+
+func TestEvolveSkipsBusyUpkeepGeneration(t *testing.T) {
+	f := newEvolveFixture(t)
+	f.insert("The library has a courtyard", "semantic", time.Now())
+	f.insert("Oranges grow in Florida", "semantic", time.Now())
+	const pending = "SELECT count(*) FROM memory_upkeep WHERE agent_id=$1 AND tenant_id=$2"
+	if n := f.count(pending); n != 2 {
+		t.Fatalf("queued %d jobs, want 2", n)
+	}
+
+	// Hold a replacement generation open as the embedding trigger does.
+	writer, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(f.ctx)
+	var generation uuid.UUID
+	err = writer.QueryRow(f.ctx, `UPDATE memory_upkeep SET generation=gen_random_uuid()
+		WHERE memory_id=(SELECT memory_id FROM memory_upkeep WHERE agent_id=$1 AND tenant_id=$2 ORDER BY queued_at,memory_id LIMIT 1)
+		RETURNING generation`, f.agent, f.tenant).Scan(&generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(f.ctx, 3*time.Second)
+	defer cancel()
+	if _, err := f.eng.Evolve(ctx, f.agent, f.tenant); err != nil {
+		t.Fatalf("evolve while writer holds queue row: %v", err)
+	}
+	if err := writer.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remaining uuid.UUID
+	if err := f.pool.QueryRow(f.ctx, "SELECT generation FROM memory_upkeep WHERE agent_id=$1 AND tenant_id=$2", f.agent, f.tenant).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(pending); n != 1 || remaining != generation {
+		t.Fatalf("got %d pending jobs, want only the replacement generation", n)
+	}
+	if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(pending); n != 0 {
+		t.Fatalf("%d jobs left after retry", n)
+	}
+}

@@ -117,9 +117,17 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 		}
 		metrics.GraphEdgesCreated.WithLabelValues("updates").Add(float64(tag.RowsAffected()))
 	}
-	// A simultaneous edit or embedding completion must remain queued.
-	_, err := tx.Exec(ctx, `DELETE FROM memory_upkeep j USING unnest($1::uuid[],$2::uuid[]) AS done(id,version)
- WHERE j.memory_id=done.id AND j.generation=done.version`, ids, versions)
+	// An embedding writer may already own the queue row and need locks
+	// held by this transaction. Leave busy rows for the next turn and
+	// acknowledge only the generation we actually processed.
+	_, err := tx.Exec(ctx, `WITH ready AS MATERIALIZED (
+ SELECT j.memory_id,j.generation FROM memory_upkeep j
+ JOIN unnest($1::uuid[],$2::uuid[]) AS done(id,version)
+ ON j.memory_id=done.id AND j.generation=done.version
+ FOR UPDATE OF j SKIP LOCKED
+)
+DELETE FROM memory_upkeep j USING ready
+ WHERE j.memory_id=ready.memory_id AND j.generation=ready.generation`, ids, versions)
 	return patterns, err
 }
 
