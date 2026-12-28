@@ -1623,7 +1623,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
 
-	links, err := linkChanged(ctx, tx, jobs, linkUntil)
+	links, err := e.linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err
 	}

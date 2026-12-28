@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/memrohq/memro/server/internal/embed"
+	"github.com/memrohq/memro/server/internal/engine"
 )
 
 const queued = "SELECT count(*) FROM memory_upkeep WHERE agent_id=$1 AND tenant_id=$2"
 
 func TestUpkeepRechecksVectorNeighboursAndIgnoresReads(t *testing.T) {
 	f := newEvolveFixture(t)
+	f.eng = engine.New(f.pool, embed.New("openai", "fixture", "", "", "", 1), dummyIndexer{})
 	now := time.Now()
 	f.insert("I love spicy food", "profile", now.Add(-time.Hour), "project")
 	f.insert("I love spicy food", "profile", now.Add(-time.Hour), "other")
@@ -48,6 +52,13 @@ func TestUpkeepRechecksVectorNeighboursAndIgnoresReads(t *testing.T) {
  AND m.content='I love spicy food' AND n.content='I hate spicy food'`
 	if f.count(targets) != 0 {
 		t.Fatal("fixture must place original outside keyword shortlist")
+	}
+	exec(`INSERT INTO memory_embeddings(memory_id,tenant_id,agent_id,model,dims,embedding)
+ SELECT id,tenant_id,agent_id,'candidate',2,'[1,0]' FROM memories WHERE agent_id=$1 AND content IN ('I love spicy food','I hate spicy food')`)
+	exec(`DELETE FROM memory_upkeep WHERE memory_id IN (SELECT id FROM memories WHERE agent_id=$1 AND content='I love spicy food')`)
+	run()
+	if f.count(targets) != 0 {
+		t.Fatal("staged model changed active upkeep rankings")
 	}
 	exec(`INSERT INTO memory_embeddings(memory_id,tenant_id,agent_id,model,dims,embedding)
  SELECT id,tenant_id,agent_id,'fixture',2,'[1,0]' FROM memories WHERE agent_id=$1 AND content IN ('I love spicy food','I hate spicy food')`)

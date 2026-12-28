@@ -32,7 +32,7 @@ WITH eligible AS NOT MATERIALIZED (
  SELECT m.id FROM memory_embeddings src
  JOIN memory_embeddings v ON v.agent_id=$1 AND v.tenant_id=$2 AND v.dims=src.dims AND v.model=src.model
  JOIN eligible m ON m.id=v.memory_id
- WHERE src.memory_id=$3 AND src.agent_id=$1 AND src.tenant_id=$2
+ WHERE src.memory_id=$3 AND src.agent_id=$1 AND src.tenant_id=$2 AND src.model=$10
  ORDER BY v.embedding <=> src.embedding LIMIT $5
 )
 SELECT id,content,created_at,document_date,event_date,entity_tags,valid_from,valid_until,COALESCE(fact_status,''),agent_id,project_id
@@ -83,9 +83,15 @@ func changedMemories(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.U
 	return jobs, probe.Close()
 }
 
-func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob, linkUntil time.Time) ([]string, error) {
+func (e *Engine) linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob, linkUntil time.Time) ([]string, error) {
 	cfg := DefaultLinkerConfig()
 	cfg.Enabled, cfg.UpdatesOnly = true, true
+	// During a rebuild, both models can have vectors for the same fact.
+	// Never combine their distance rankings into one shortlist.
+	var model string
+	if e.embed != nil {
+		model = e.embed.Model()
+	}
 	seen := make(map[[2]uuid.UUID]bool)
 	var patterns []string
 	var sources, targets []uuid.UUID
@@ -119,7 +125,7 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob, linkUntil tim
 		ids = append(ids, m.ID)
 		versions = append(versions, jobs[i].generation)
 		if (m.MemoryType == domain.Profile || m.MemoryType == domain.Semantic || m.MemoryType == domain.Episodic) && m.Confidence > 0.3 && candidateConfirmed(m.FactStatus, "") {
-			if err := linkEntities(ctx, tx, m, cfg, collect); err != nil {
+			if err := linkEntities(ctx, tx, m, cfg, collect, model); err != nil {
 				return nil, err
 			}
 		}

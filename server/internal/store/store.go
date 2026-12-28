@@ -681,7 +681,7 @@ func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantI
 		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
 		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
 		FOR KEY SHARE OF a
-		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
+		ON CONFLICT (memory_id, model) DO UPDATE SET dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
 	return err
