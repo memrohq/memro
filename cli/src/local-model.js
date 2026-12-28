@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { discoverEmbeddings } from "./embedding-choices.js";
+import { discoverEmbeddings, embeddingItems } from "./embedding-choices.js";
 
 const weights = "bge-small-en-v1.5-q8_0.gguf";
 const url = "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/d32f8c040ea3b516330eeb75b72bcc2d3a780ab7/" + weights;
@@ -16,13 +16,7 @@ export async function selectModel({ choice, env = process.env, discover = discov
   if (!choice || choice === "ollama") {
     const found = await discover({ env, preferredModel });
     if (!choice && choose) {
-      const items = [
-        ...(found.ollamaModel ? [{ value: "ollama", label: "Ollama on this computer", hint: found.ollamaModel }] : []),
-        { value: "local", label: "Download a small local model", hint: "BGE Q8 plus a CPU runtime" },
-        { value: "keywords", label: "Keywords only", hint: "no model download" },
-        ...(found.openaiKey ? [{ value: "openai", label: "OpenAI", hint: "text leaves this machine and API charges apply" }] : []),
-        ...(found.voyageKey ? [{ value: "voyage", label: "Voyage AI", hint: "text leaves this machine and API charges apply" }] : []),
-      ];
+      const items = embeddingItems(found);
       choice = await choose(items, { title: "How should Memro search memories?" });
       if (!choice) throw Error("Local setup cancelled.");
     }

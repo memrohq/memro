@@ -61,6 +61,39 @@ function runDocker(args, options) {
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const token = () => randomBytes(32).toString("base64url");
 
+function requireLocalDocker(env, docker, options) {
+  const endpoint = env.DOCKER_HOST && !env.DOCKER_CONTEXT ? env.DOCKER_HOST :
+    docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], options);
+  if (!/^(unix:\/\/\/|npipe:\/\/\/\/\.\/pipe\/)/.test(endpoint)) throw Error("Select a local Docker socket to keep Memro on this computer.");
+}
+
+// Discovery is read-only. Check the context before speaking to a daemon.
+export function localServerOption({ env = process.env, home = memroHome(env), docker = runDocker } = {}) {
+  const state = path.join(home, ".memro", "stack", "settings.json");
+  const saved = fs.existsSync(state) ? read(state) : null;
+  if (!(saved?.image || env.MEMRO_LOCAL_IMAGE)) {
+    return { available: false, reason: "Full setup needs a local server image (MEMRO_LOCAL_IMAGE)." };
+  }
+  try {
+    const options = { cwd: home, env: { ...env, COMPOSE_DISABLE_ENV_FILE: "1" }, timeout: 1500 };
+    requireLocalDocker(env, docker, options);
+    docker(["compose", "version", "--short"], options);
+    docker(["info", "--format", "{{.ServerVersion}}"], options);
+  } catch {
+    return { available: false, reason: "Local Docker with Compose v2 unavailable." };
+  }
+  return { available: true, saved: saved && (saved.embeddings || "keywords") };
+}
+
+// The caller owns tool selection and the feature flags for each tool.
+// Wait for local-init to succeed before installing hooks or MCP entries.
+export async function runLocalUp({ targets, scope, cwd, embeddings, install, notify }, options = {}) {
+  if (targets.length && typeof install !== "function") throw Error("Missing local tool installer.");
+  const message = await localStack("up", { ...options, choice: embeddings, notify });
+  const installed = targets.length ? install({ targets, scope, cwd, preserveRemote: true }) : 0;
+  return { message, installed };
+}
+
 export async function localStack(action, { home = memroHome(), env = process.env, docker = runDocker, ...modelOptions } = {}) {
   const dir = path.join(home, ".memro", "stack");
   if (action === "status") return manage(action, home, env, docker);
@@ -102,9 +135,7 @@ async function manage(action, home, env, docker, optionsModel = {}) {
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("COMPOSE_")));
   childEnv.COMPOSE_DISABLE_ENV_FILE = "1";
   const options = { cwd: dir, env: childEnv, timeout: 10000 };
-  const endpoint = env.DOCKER_HOST && !env.DOCKER_CONTEXT ? env.DOCKER_HOST :
-    docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], options);
-  if (!/^(unix:\/\/\/|npipe:\/\/\/\/\.\/pipe\/)/.test(endpoint)) throw Error("Select a local Docker socket to keep Memro on this computer.");
+  requireLocalDocker(env, docker, options);
   const config = saved || { project: "memro-" + randomBytes(8).toString("hex"), port: randomInt(20000, 49000), password: token(), image };
 
   const api = "http://127.0.0.1:" + config.port;

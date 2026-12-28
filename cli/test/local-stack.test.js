@@ -166,3 +166,23 @@ test("status distinguishes a stopped model container from a running one", async 
   const docker = (args, opts) => args.includes("ps") ? "backend\ndb\nembedder" : options.docker(args, opts);
   assert.match(await localStack("status", { ...options, docker }), /bge-small-en-v1.5-q8_0/);
 });
+
+test("guided local startup installs selected tools only after server initialization", async t => {
+  const { runLocalUp } = await import("../src/local-stack.js");
+  const { options, file } = fixture(t);
+  const targets = [{ id: "codex" }];
+  const setup = { targets, scope: "project", cwd: options.home, embeddings: "keywords",
+    install({ targets: selected, scope, cwd, preserveRemote }) {
+      assert.equal(selected, targets);
+      assert.equal(scope, "project");
+      assert.equal(cwd, options.home);
+      assert.ok(preserveRemote);
+      assert.equal(JSON.parse(fs.readFileSync(file)).agent_id, "b".repeat(64));
+      return 1;
+    } };
+  await assert.rejects(runLocalUp(setup, { ...options, docker: () => { throw Error("offline"); } }), /offline/);
+  assert.equal(fs.existsSync(file), false);
+  const result = await runLocalUp(setup, options);
+  assert.equal(result.installed, 1);
+  assert.match(result.message, /keyword search/);
+});

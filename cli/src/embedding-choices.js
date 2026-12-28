@@ -43,11 +43,26 @@ export async function discoverEmbeddings({ fetchImpl = fetch, env = process.env,
   };
 }
 
+// The launcher and the connect wizard must offer the same supported models.
+// Never place a paid provider first, even if a key is already present.
+export function embeddingItems({ ollamaModel, openaiKey, voyageKey }) {
+  const items = [
+    ...(ollamaModel ? [{ value: "ollama", label: "Ollama on this computer", hint: ollamaModel + " (recommended)" }] : []),
+    { value: "local", label: "Download a small local model" + (ollamaModel ? "" : " (recommended)"),
+      hint: "36.8 MB BGE Q8 plus a CPU container" },
+    { value: "keywords", label: "Keywords only", hint: "No model or download" },
+  ];
+  for (const [value, label, available] of [["openai", "OpenAI", openaiKey], ["voyage", "Voyage AI", voyageKey]]) {
+    if (available) items.push({ value, label, hint: "Sends memory and query text to " + label + ". API charges may apply." });
+  }
+  return items;
+}
+
 export function formatChoices({ ollamaModel, suggestion, openaiKey, voyageKey }) {
   const key = present => present ? "key detected" : "key required";
   return [
     "Embedding options for the local server",
-    "  local     Small local model, download required on first use",
+    "  local     Small local model, 36.8 MB download plus a CPU container",
     "  ollama    " + (ollamaModel || "No supported local embedding model detected"),
     "  openai    " + key(openaiKey) + ", text leaves this computer for OpenAI",
     "  voyage    " + key(voyageKey) + ", text leaves this computer for Voyage AI",
