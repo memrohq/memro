@@ -110,6 +110,8 @@ Usage
   npx memro-cli note <text> [--kind decision|question|tried]
                              Add a line to this task's working memory (default:
                              a decision); kept as a project memory when the task ends
+  npx memro-cli embeddings list
+                             Check local embedding options without downloading a model
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -269,7 +271,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["agent", "events", "send", "note", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1971,6 +1973,7 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();
   const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
