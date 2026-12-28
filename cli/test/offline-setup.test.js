@@ -102,6 +102,14 @@ test("moving an offline machine to an account without memory keeps its memories 
     { env, cwd: env.HOME, timeout: 30000 }, resolve));
   assert.ok(!posted.some((p) => p.includes("/memories/batch")), "offline memories were uploaded: " + posted.join(", "));
   assert.ok(fs.existsSync(notes), "the offline memory file was moved");
+
+  // A sign-in saves the account, so the machine no longer looks offline. A later
+  // connect with memory must still move what was kept back.
+  fs.writeFileSync(path.join(env.HOME, ".memro", "credentials.json"), JSON.stringify({ api_url: api, mcp_url: api + "/mcp", agent_id: "agent-1", api_key: "memro_sk_test" }));
+  await new Promise((resolve) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex"],
+    { env, cwd: env.HOME, timeout: 30000 }, resolve));
+  assert.ok(posted.some((p) => p.includes("/memories/batch")), "kept memories were never moved: " + posted.join(", "));
+  assert.ok(!fs.existsSync(notes), "the moved file is set aside so it is never sent twice");
 });
 
 test("a folder or a plain file named like a tool is not that tool", async (t) => {

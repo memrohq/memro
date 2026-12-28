@@ -1006,13 +1006,15 @@ async function connect(opts) {
     }
   }
   enableLocalCoordination();
-  if (wasOffline && creds?.api_key && opts.memory) await importOffline(creds);
-  else if (wasOffline && creds?.api_key) {
-    // Coordination only: the offline memories stay here, and the coordinator
-    // restarts to sync with the account. Running connect with memory moves them later.
+  // Offline memories move only with memory on, from a later connect too: the
+  // file stays until it is moved, then it is renamed so nothing is sent twice.
+  const pendingMemories = fs.existsSync(memoryFile());
+  if (creds?.api_key && opts.memory && (wasOffline || pendingMemories)) await importOffline(creds);
+  else if (creds?.api_key && (wasOffline || pendingMemories)) {
+    // Coordination only: the coordinator restarts to sync with the account.
     const { pid } = readLocal();
     if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ } }
-    ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
+    if (pendingMemories) ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
   }
   ui.gap();
   ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
