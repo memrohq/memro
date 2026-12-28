@@ -49,7 +49,7 @@ export function embeddingItems({ ollamaModel, openaiKey, voyageKey }) {
   const items = [
     ...(ollamaModel ? [{ value: "ollama", label: "Ollama on this computer", hint: ollamaModel + " (recommended)" }] : []),
     { value: "local", label: "Download a small local model" + (ollamaModel ? "" : " (recommended)"),
-      hint: "36.8 MB BGE Q8 plus a CPU container" },
+      hint: "36.8 MB BGE Q8 from Hugging Face plus a llama.cpp CPU container" },
     { value: "keywords", label: "Keywords only", hint: "No model or download" },
   ];
   for (const [value, label, available] of [["openai", "OpenAI", openaiKey], ["voyage", "Voyage AI", voyageKey]]) {

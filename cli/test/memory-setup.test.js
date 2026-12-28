@@ -3,6 +3,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { chooseMemorySetup } from "../src/memory-setup.js";
 import { localServerOption } from "../src/local-stack.js";
 
@@ -96,4 +99,34 @@ test("a missing runtime and a cancelled download choice have no setup side effec
   assert.equal(localServerOption({ home: fakeHome, env: { MEMRO_LOCAL_IMAGE: "fixture" },
     docker: () => { throw Error("unavailable"); } }).available, false);
   assert.equal(await chooseMemorySetup({ ...options, discover: async () => ({}) }), null);
+});
+
+test("repeat setup offers only storage that can reuse the active connection", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-choice-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = path.join(home, ".memro");
+  fs.mkdirSync(path.join(root, "stack"), { recursive: true });
+  const credentials = path.join(root, "credentials.json");
+  const state = path.join(root, "stack", "settings.json");
+  const env = { MEMRO_LOCAL_IMAGE: "fixture" };
+  const server = docker => () => localServerOption({ home, env, docker });
+  fs.writeFileSync(credentials, JSON.stringify({ mode: "local" }));
+  const light = setup("light");
+  await chooseMemorySetup({ ...light.options, server: server(unused) });
+  assert.deepEqual(light.prompts[0].items.map(i => i.value), ["light"]);
+  assert.match(light.prompts[0].items[0].hint, /MEMRO_HOME/);
+  const project = "memro-0123456789abcdef";
+  fs.writeFileSync(credentials, JSON.stringify({ local_stack: project, api_key: "fixture" }));
+  fs.writeFileSync(state, JSON.stringify({ project, image: "fixture", port: 22000, password: "a".repeat(43), embeddings: "keywords" }));
+  const active = setup("docker");
+  await chooseMemorySetup({ ...active.options, server: server(() => "unix:///var/run/docker.sock") });
+  assert.deepEqual(active.prompts[0].items.map(i => i.value), ["docker"]);
+  await assert.rejects(chooseMemorySetup({ where: "local", choose: unused,
+    server: server(() => { throw Error("offline"); }) }), /Docker/);
+  fs.writeFileSync(state, '{"password":"sensitive');
+  await assert.rejects(chooseMemorySetup({ where: "local", choose: unused, server: server(unused) }),
+    { message: /Restore the original local server settings/ });
+  fs.unlinkSync(credentials);
+  assert.equal(server(unused)().available, false);
+  assert.equal(fs.readFileSync(state, "utf8"), '{"password":"sensitive');
 });

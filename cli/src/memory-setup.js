@@ -19,7 +19,9 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
   const docker = { value: "docker", label: "Full local server · Docker",
     hint: option.saved ? "Reuse existing data and " + (providerName(option.saved) || option.saved) + " search" :
       "PostgreSQL and optional model search" };
-  const storage = await choose(option.available ? (option.saved ? [docker, light] : [light, docker]) : [light],
+  const choices = option.active ? [docker] : !option.available ? [light]
+    : option.saved ? [docker, light] : [light, docker];
+  const storage = await choose(choices,
     { title: "Where should your memories live?" });
   if (!storage) return null;
   if (storage === "light") {
