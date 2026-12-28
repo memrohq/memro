@@ -206,3 +206,140 @@ func TestEvolveLeavesLongTranscriptsIntact(t *testing.T) {
 		t.Fatalf("short events summarized %d times", n)
 	}
 }
+
+func TestEvolveRecurringLessons(t *testing.T) {
+	f := newEvolveFixture(t)
+	const lesson = "Lesson: Run migrations before starting the billing workers."
+	const other = "Lesson: Never run migrations before starting the billing workers."
+	const summaries = "SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"
+	const edges = "SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id WHERE m.agent_id=$1 AND m.tenant_id=$2 AND r.relation_type='derives'"
+	at := time.Now().Add(-time.Hour)
+	add := func(number int, text, project string) {
+		f.insert(fmt.Sprintf("Incident %d resolved.\n%s", number, text), "episodic", at.Add(time.Duration(number)*time.Second), project)
+	}
+	run := func() {
+		t.Helper()
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1, lesson, "shop")
+	add(2, lesson, "shop")
+	add(3, other, "shop")
+	add(4, lesson, "other")
+	run()
+	if f.count(summaries) != 0 || f.count(edges) != 0 {
+		t.Fatal("different projects and a negated lesson must not count toward repetition")
+	}
+	add(5, lesson, "shop")
+	run()
+	if f.count(summaries+" AND project_id='shop' AND content='"+lesson+"' AND source='evolve' AND author_type='system' AND visibility='private'") != 1 {
+		t.Fatal("expected one exact, attributed lesson without the incident details")
+	}
+	if f.count(edges) != 3 || f.count(edges+" AND m.project_id='shop' AND m.content LIKE '%"+lesson+"' AND m.confidence=1") != 3 {
+		t.Fatal("the three supporting incidents must remain intact and individually linked")
+	}
+	add(6, lesson, "shop")
+	run()
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 4 || f.count(queued) != 0 {
+		t.Fatal("new evidence should attach to the same lesson and the queue should drain")
+	}
+}
+
+func TestRecurringLessonNeedsDistinctCurrentEvidence(t *testing.T) {
+	f := newEvolveFixture(t)
+	const summaries = "SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"
+	const edges = "SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id WHERE m.agent_id=$1 AND m.tenant_id=$2 AND r.relation_type='derives'"
+	at := time.Now().Add(-time.Hour)
+	add := func(context, lesson string) { f.insert(context+"\nLesson: "+lesson, "episodic", at, "operations") }
+	run := func() {
+		t.Helper()
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		add("Replay of incident A", "Limit exports to 1000 rows.")
+	}
+	add("Incident B", "Limit exports to 1000 rows.")
+	add("Incident C", "Limit exports to 5000 rows.")
+	add("Incident D", "Limit exports to 1000 rows.")
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO memory_relations(id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
+		SELECT gen_random_uuid(), $2, newer.id, old.id, 'updates', 1, $1 FROM memories newer, memories old
+		WHERE newer.agent_id=$1 AND old.agent_id=$1 AND newer.content LIKE 'Incident C%' AND old.content LIKE 'Incident D%'`, f.agent, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if f.count(summaries) != 0 {
+		t.Fatal("replays, different numbers or a replaced episode counted as corroboration")
+	}
+	add("Incident E", "Limit exports to 1000 rows.")
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 5 {
+		t.Fatal("expected three distinct observations and their replay history")
+	}
+	if _, err := f.pool.Exec(f.ctx, `UPDATE memories SET valid_until=now() WHERE agent_id=$1 AND memory_type='semantic'`, f.agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"F", "G", "H"} {
+		add("Incident "+id, "Limit exports to 1000 rows.")
+	}
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 5 {
+		t.Fatal("expired lesson revived or received new evidence")
+	}
+}
+
+func TestRecurringLessonsResumeAtBatchBoundary(t *testing.T) {
+	f := newEvolveFixture(t)
+	add := func(round int) {
+		for i := range 18 {
+			f.insert(fmt.Sprintf("Run %d finished.\nLesson: Use isolated fixture %d.", round, i), "episodic", time.Now().Add(-time.Minute), "shop")
+		}
+	}
+	run := func() {
+		t.Helper()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MemoriesEvolved > 50 {
+			t.Fatalf("exceeded work bound: %d", result.MemoriesEvolved)
+		}
+	}
+	add(1)
+	add(2)
+	run()
+	add(3)
+	for range 4 {
+		run()
+	}
+	if got := f.count("SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"); got != 18 {
+		t.Fatalf("got %d lessons, want all 18 after crossing the 50-episode batch boundary", got)
+	}
+	if f.count(queued) != 0 {
+		t.Fatal("upkeep did not drain")
+	}
+}
+
+// Same source load on both versions. The older engine builds a chronological
+// digest. The lesson-aware engine links the incidents to one reusable line.
+func BenchmarkRepeatedLesson(b *testing.B) {
+	f := newEvolveFixture(b)
+	at := time.Now().Add(-time.Hour)
+	for round := 0; b.Loop(); round++ {
+		b.StopTimer()
+		for i := range 8 {
+			f.insert(fmt.Sprintf("Worker %d run %d completed.\nLesson: Run migrations before starting the billing workers.", i, round), "episodic", at, "billing")
+		}
+		b.StartTimer()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.MemoriesEvolved != 8 {
+			b.Fatalf("linked %d of 8 sources", result.MemoriesEvolved)
+		}
+	}
+}
