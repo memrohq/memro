@@ -22,7 +22,7 @@ const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
     content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
-  tool("recall", "Find local memories by keyword.", {
+  tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
     token_budget: { type: "integer", minimum: 16, maximum: 1000000,
       description: "Fit whole results in about N tokens (4 UTF-8 bytes each). Increase if budget_exceeded." },

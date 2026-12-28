@@ -60,3 +60,11 @@ test("CLI accepts embeddings list and rejects unknown actions before probing", a
   assert.deepEqual(parseArgs(["embeddings", "list"]).args, ["list"]);
   await assert.rejects(main(["embeddings", "oops"]), /Usage: memro embeddings list/);
 });
+
+test("Light accepts a named model only and rejects unknown downloads", async () => {
+  const { main, parseArgs } = await import("../src/cli.js");
+  const args = ["embeddings", "use", "local", "--model", "bge-small-en-v1.5", "--yes"];
+  assert.deepEqual(parseArgs(args).args, args.slice(1, -1));
+  await assert.rejects(main(["embeddings", "use", "local"]), /Usage/);
+  await assert.rejects(main(["embeddings", "use", "local", "--model", "https:\/\/example.invalid"]), /Unknown local model/);
+});

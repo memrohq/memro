@@ -113,6 +113,8 @@ Usage
                              a decision); kept as a project memory when the task ends
   npx memro-cli embeddings list
                              Check local embedding options without downloading a model
+  npx memro-cli embeddings use local --model <name> [--yes]
+                             Switch the Light model and rebuild its index in the background
   npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
   npx memro-cli local down|status
                              Manage the single-user Docker server on this computer
@@ -1048,7 +1050,18 @@ async function connect(opts) {
       return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
         ...(installed ? codexHooksNote(localHooks) : []));
     }
-    ui.line("Run memro embeddings list to check model options, or connect again to revisit setup.");
+    const { configureLight } = await import("./light-search.js");
+    const root = path.dirname(memoryFile());
+    const config = answers.setup.config;
+    try {
+      if (config.provider === "local") ui.info("Checking the local model and downloading missing files…");
+      await configureLight(root, config);
+    } catch (error) {
+      if (config.provider !== "local") throw error;
+      await configureLight(root, { provider: "keywords" });
+      ui.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
+    }
+    ui.line("Run connect again to change memory search.");
   }
   // A running stack has local credentials. Shortcuts and coordination-only
   // setup skip the search picker, but must still stay on this machine.
@@ -2171,6 +2184,29 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings" && opts.args[0] === "use") {
+    const [, provider, flag, name] = opts.args;
+    if (provider !== "local" || flag !== "--model" || !name || opts.args.length !== 4) {
+      throw Error("Usage: memro embeddings use local --model <name> [--yes]");
+    }
+    const { localModel } = await import("./light-model.js");
+    const profile = localModel(name);
+    if (!offline()) throw Error("Choose Light storage in memro connect first.");
+    const { sqliteAvailable } = await import("./light-store.js");
+    if (!sqliteAvailable()) throw Error("Update Node to enable node:sqlite first.");
+    const detail = profile.model + " · " + (profile.bytes / 1e6).toFixed(1) + " MB from Hugging Face and jsDelivr";
+    if (!opts.yes) {
+      if (!interactive()) throw Error(detail + ". Pass --yes to download and use this model.");
+      const answer = await pickOne([{ value: "use", label: "Download and use this model" },
+        { value: "cancel", label: "Cancel" }], { title: detail });
+      if (answer?.value !== "use") return ui.cancelled("Nothing changed.");
+    }
+    const { configureLight } = await import("./light-search.js");
+    await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
+    const target = await offlineCoordinator();
+    return ui.line(target ? "Reindexing in the background. Keyword search stays available."
+      : "Model saved. Reindexing will begin when the local coordinator starts.");
+  }
   if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();

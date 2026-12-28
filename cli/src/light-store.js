@@ -64,9 +64,15 @@ export function openLightStore(file) {
     const add = db.prepare("INSERT INTO notes(record) VALUES(?)");
     const insert = item => add.run(JSON.stringify(item)).lastInsertRowid;
     migrate(db, file, insert);
-    const records = () => db.prepare("SELECT record FROM notes WHERE exported=0 ORDER BY seq").all()
-      .map(row => JSON.parse(row.record));
-    return { db, insert, records, close: () => db.close() };
+    const sequences = [];
+    const records = () => {
+      sequences.length = 0;
+      return db.prepare("SELECT seq, record FROM notes WHERE exported=0 ORDER BY seq").all().map(row => {
+        sequences.push(row.seq);
+        return JSON.parse(row.record);
+      });
+    };
+    return { db, insert, records, sequences, close: () => db.close() };
   } catch (err) {
     db.close();
     throw err;

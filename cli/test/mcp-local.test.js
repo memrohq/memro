@@ -113,6 +113,26 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.equal(body(restarted).results[0].id, body(saved).id);
   const { pid, port } = readLocal();
   assert.ok(pid > 0 && pid !== process.pid);
+  if (process.env.MEMRO_TEST_LIGHT_ASSETS && (await import("../src/light-store.js")).sqliteAvailable()) {
+    const { modelDir } = await import("../src/light-model.js");
+    const root = path.join(home, ".memro");
+    fs.cpSync(process.env.MEMRO_TEST_LIGHT_ASSETS, modelDir(root), { recursive: true });
+    const change = [cli, "embeddings", "use", "local", "--model", "bge-small-en-v1.5"];
+    await run(entry.args, call("remember", { project_id: "ship", content: "never deploy on Fridays" }));
+    const output = execFileSync(process.execPath, [...change, "--yes"], options);
+    assert.match(output, /background/);
+    const end = Date.now() + 30000;
+    let found;
+    while (Date.now() < end) {
+      const [, , recalled] = await run(entry.args, call("recall", { query: "when can we release?", project_id: "ship" }));
+      found = body(recalled);
+      if (found.results.length) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(found.search_mode, "hybrid");
+    assert.equal(found.results[0]?.content, "never deploy on Fridays");
+    assert.equal(readLocal().pid, pid, "the same installed coordinator picks up changes");
+  }
   fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true, maxRetries: 10 });
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {

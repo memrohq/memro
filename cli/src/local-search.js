@@ -71,6 +71,11 @@ function isoTime(date) {
 
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
 
+// A correction's UUID is provenance, never part of its search text.
+export function searchableContent(content) {
+  return content.replace(CORRECTION, "");
+}
+
 // Only explicit replacement evidence can hide a fact. A correction in a
 // different project or an inactive record must not suppress a visible note.
 function currentItems(items, docs, project, now) {
@@ -150,7 +155,7 @@ export function createSearch({ immutable = false } = {}) {
   }
   function append(item) {
     const i = docs.length;
-    const all = terms(item.content.replace(CORRECTION, ""));
+    const all = terms(searchableContent(item.content));
     const counts = new Map();
     for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
     for (const [word, count] of counts) {
@@ -201,7 +206,7 @@ export function createSearch({ immutable = false } = {}) {
         await new Promise((next) => setImmediate(next));
       }
     },
-    rank(items, query, { project = "", limit = Infinity, now = Date.now() } = {}) {
+    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic } = {}) {
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
       const wanted = telling.length ? telling : unique;
@@ -280,6 +285,22 @@ export function createSearch({ immutable = false } = {}) {
           if (scores[i] && items[i].project_id === project) {
             scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
           }
+        }
+      }
+      // Fuse partial BM25 matches and cosine on comparable scales. Keep
+      // full lexical coverage first, and never resurrect a hidden note.
+      if (semantic) {
+        let peak = 0;
+        for (const score of scores) if (score > peak) peak = score;
+        for (let i = 0; i < docs.length; i++) {
+          if (!visible[i]) continue;
+          const cosine = semantic[i];
+          const meaning = cosine >= 0.47 ? Math.min(1, cosine) : 0;
+          if (!scores[i] && !meaning) continue;
+          const exact = matched[i] === wanted.length;
+          scores[i] = (exact ? 3 : 0) + scores[i] / (peak || 1) + meaning
+            + (project && items[i].project_id === project ? 0.1 : 0);
+          if (!matched[i]) matched[i] = meaning * wanted.length;
         }
       }
       const compare = (a, b) => scores[b] - scores[a]

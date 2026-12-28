@@ -1252,7 +1252,7 @@ async function memoriesAbout(cfg, session, { resource, top, remote }) {
     if (Array.isArray(saved)) seen = saved;
   } catch { /* first lookup */ }
   if (seen.includes(lookup)) return [];
-  const { results } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
+  const { results } = await call(cfg, `/search?${new URLSearchParams({ query: resource, ...(cfg?.localOnly && { mode: "keyword" }), limit: "10", ...(project && { project_id: project }) })}`);
   if (!Array.isArray(results)) return [];
   // A path query embeds mostly as its repo's name, so similarity alone let any
   // memory about the repo (or another project) through: keep only memories that
