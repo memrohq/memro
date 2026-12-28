@@ -5,6 +5,8 @@ package engine_test
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,7 +30,7 @@ type evolveFixture struct {
 }
 
 // newEvolveFixture gives a fresh agent in a fresh tenant on the test database.
-func newEvolveFixture(t *testing.T) evolveFixture {
+func newEvolveFixture(t testing.TB) evolveFixture {
 	t.Helper()
 	pool := testdb.Pool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -141,5 +143,39 @@ func TestEvolveKeepsProjectsApart(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM memory_relations r JOIN memories m ON m.id = r.source_memory_id
 		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND r.relation_type = 'updates'`); n != 0 {
 		t.Fatalf("BainUP's billing contact updated RunTheory's (%d edges)", n)
+	}
+}
+
+func BenchmarkEvolution(b *testing.B) {
+	for _, size := range []int{50, 150, 300} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			f := newEvolveFixture(b)
+			for i := range size {
+				// Distinct services in a single project, plus ten corrected owners.
+				f.insert(fmt.Sprintf("Service example%c%c owner is Alice", 'a'+i/26, 'a'+i%26), "semantic", time.Now().Add(-time.Duration(i+1)*time.Hour))
+			}
+			for i := range 10 {
+				f.insert(fmt.Sprintf("Service examplea%c owner is Bob", 'a'+i), "semantic", time.Now().Add(-time.Duration(i+1)*time.Minute))
+			}
+			for range 2 {
+				if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for b.Loop() {
+				b.StopTimer()
+				if _, err := f.pool.Exec(f.ctx, `UPDATE memories SET content=content WHERE agent_id=$1 AND content LIKE '%Bob'`, f.agent); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(result.PatternsIdentified) != 10 {
+					b.Fatalf("got %d conflicts", len(result.PatternsIdentified))
+				}
+			}
+		})
 	}
 }

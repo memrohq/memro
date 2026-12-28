@@ -82,29 +82,31 @@ func resolveAt(at time.Time, results []domain.SearchResult, relations []domain.R
 // An update can point outside the shortlist. Verify the source against the
 // same permission, project and time constraints before exposing its ID.
 func (e *Engine) activeUpdates(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, ids []uuid.UUID, at time.Time) ([]domain.Relation, bool, error) {
-	edges, err := e.relationsTouching(ctx, ids)
-	if err != nil {
-		return nil, false, err
-	}
-	var sources []uuid.UUID
-	for _, r := range edges {
-		if r.Type == domain.RelUpdates {
-			sources = append(sources, r.From)
-		}
-	}
-	if len(sources) == 0 {
-		return nil, false, nil
-	}
+	// Only incoming updates can supersede a shortlisted ID. Keep an
+	// inactive source as a cache veto: a future fact may take effect without a write.
 	q.ValidAt = &at
-	allowed, err := e.searchableIDs(ctx, q, tenant, sources)
+	args := []any{q.AgentID, tenant, ids}
+	sql := `SELECT r.source_memory_id,r.target_memory_id,m.id IS NOT NULL
+ FROM memory_relations r LEFT JOIN memories m ON m.id=r.source_memory_id AND ` + ownerClause(q, &args) + searchableFilter + queryFilter(q, &args) + `
+ WHERE r.relation_type='updates' AND r.target_memory_id=ANY($3)`
+	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, false, err
 	}
+	defer rows.Close()
 	var active []domain.Relation
-	for _, r := range edges {
-		if r.Type == domain.RelUpdates && allowed[r.From] {
+	found := false
+	for rows.Next() {
+		var r domain.Relation
+		var allowed bool
+		if err := rows.Scan(&r.From, &r.To, &allowed); err != nil {
+			return nil, false, err
+		}
+		found = true
+		if allowed {
+			r.Type = domain.RelUpdates
 			active = append(active, r)
 		}
 	}
-	return active, true, nil
+	return active, found, rows.Err()
 }
