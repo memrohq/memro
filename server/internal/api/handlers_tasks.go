@@ -216,10 +216,13 @@ func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text st
 	}
 	// The time keeps each round its own message: the store merges a repeat of
 	// the same text within ten minutes, and the reader skips one it has read.
-	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s (%s)", t.ID, title, text, t.UpdatedAt.UTC().Format("15:04:05 UTC")))
-	if len(msg) > 1000 {
-		msg = msg[:1000] + "…"
+	stamp := t.UpdatedAt.UTC().Format("2006-01-02 15:04:05.000000 UTC")
+	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s", t.ID, title, text))
+	suffix := " (" + stamp + ")"
+	if limit := 1000 - len(suffix) - len("…"); len(msg) > limit {
+		msg = strings.ToValidUTF8(msg[:limit], "") + "…"
 	}
+	msg += suffix
 	if _, err := s.store.LogIntent(r.Context(), t.ScopeKey, "inbox/"+to, a.ID, from, msg, 2*time.Hour, false); err != nil {
 		slog.Warn("task notice not delivered", "task", t.ID, "err", err)
 		return
@@ -788,7 +791,11 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 	s.changed(scope)
 	switch t.State {
 	case "review_required":
-		s.taskNotice(r, a, t, taskCreator(t), "is ready for review: `npx memro-cli task approve "+t.ID+"` or `npx memro-cli task changes "+t.ID+" \"<what to fix>\"`.")
+		notice := "is ready for review. A person must approve."
+		if t.Review == "agent" {
+			notice = "is ready for review. Request changes with `npx memro-cli task changes " + t.ID + " \"<what to fix>\"`, or ask a person to approve."
+		}
+		s.taskNotice(r, a, t, taskCreator(t), notice)
 	case "failed", "completed":
 		s.taskNotice(r, a, t, taskCreator(t), t.State+".")
 	}
