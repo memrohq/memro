@@ -781,7 +781,8 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       content: m.content, memory_type: m.memory_type || "semantic",
       ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
       ...(m.created_at ? { document_date: m.created_at } : {}),
-      metadata: { source: "offline" },
+      ...(m.session_id && { session_id: m.session_id }),
+      metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
     }));
     if (!items.length) continue;
     const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
@@ -1753,7 +1754,10 @@ async function remember(opts) {
   if (!content) throw new Error('Usage: npx memro-cli remember "<a fact worth keeping>"');
   const { api, key } = account(opts);
   const project = repoIdentity(process.cwd());
-  const res = await request(api, "/memory", { method: "POST", key, json: { content, memory_type: "semantic", ...(project && { project_id: project }) } });
+  let by;
+  try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
+  const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
+  const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, memory_type: "semantic", ...(project && { project_id: project }) } });
   if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
   console.log(offline() ? "Remembered on this machine." : "Remembered.");
   const { stored, limit } = res.data || {};

@@ -19,7 +19,7 @@ const tool = (name, description, properties, required = []) => ({
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
-    content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id,
+    content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
   tool("recall", "Find local memories by keyword.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
@@ -90,7 +90,7 @@ async function call(name, args, session) {
   }
   const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");
   const project_id = args.project_id || projectOf();
-  if (name === "remember") return request("/memory", { content: args.content, memory_type: args.type, project_id });
+  if (name === "remember") return request("/memory", { content: args.content, memory_type: args.type, project_id, saved_by: args.holder_session || session, session_id: session.slice(4) });
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.
   const found = await request("/search?" + new URLSearchParams({

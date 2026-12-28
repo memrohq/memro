@@ -51,7 +51,7 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   });
   const resource = "shop/src/cart.js";
   const [init, list, saved, lease, board, released] = await run(entry.args,
-    call("remember", { content: "Invoices round to whole cents", project_id: "shop" }),
+    call("remember", { content: "Invoices round to whole cents", project_id: "shop", holder_session: "codex:1234abcd" }),
     call("claim_task", { resource, intent: "fix totals" }), call("get_active_work"), call("release_task", { resource }));
   assert.equal(init.result.protocolVersion, "2025-06-18");
   assert.equal(list.result.tools.length, 5);
@@ -64,6 +64,8 @@ test("offline connect installs a local MCP server and new sessions recall acknow
     call("recall", { query: "invoices", project_id: "other" }), call("remember", { content: " " }),
     call("recall", { query: "invoices" }), call("remember", { content: "x".repeat(10001) }));
   assert.equal(body(hit).results[0].content, "Invoices round to whole cents");
+  assert.equal(body(hit).results[0].saved_by, "codex:1234abcd");
+  assert.match(body(hit).results[0].session_id, /^[0-9a-f-]{36}$/);
   assert.deepEqual(body(miss).results, []);
   assert.equal(invalid.result.isError, true);
   assert.equal(oversized.result.isError, true);

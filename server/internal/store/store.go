@@ -483,7 +483,7 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, '')`
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, '')`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
@@ -491,7 +491,7 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy)
 	if err != nil {
 		return m, err
 	}
@@ -543,15 +543,15 @@ func memoryValues(m *domain.Memory) []any {
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
 		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, nullable(m.Source),
-		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus),
+		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus), nullable(m.SavedBy),
 	}
 }
 
 func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
 	_, err := db.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`, memoryValues(m)...)
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status, saved_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`, memoryValues(m)...)
 	return err
 }
 
@@ -565,7 +565,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
 		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
-		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status",
+		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status", "saved_by",
 	}, pgx.CopyFromSlice(len(memories), func(i int) ([]any, error) {
 		return memoryValues(memories[i]), nil
 	}))

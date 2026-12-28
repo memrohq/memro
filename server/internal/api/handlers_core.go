@@ -86,8 +86,35 @@ func auditedMemory(m *domain.Memory) map[string]any {
 	return map[string]any{"content": m.Content, "memory_type": m.MemoryType, "visibility": m.Visibility, "document_date": m.DocumentDate, "event_date": m.EventDate, "valid_from": m.ValidFrom, "valid_until": m.ValidUntil, "fact_status": m.FactStatus}
 }
 
+// A display label supplied by the client, never an authentication claim.
+// Never expose fallback signing keys or raw MCP transport identifiers.
+var originLabel = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,40}:[a-zA-Z0-9._@-]{1,100}$`)
+
+func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
+	var fields struct {
+		Session string `json:"agent_session"`
+	}
+	_ = json.Unmarshal(metadata, &fields)
+	label := r.Header.Get("X-Session-Id")
+	if label == "" {
+		label = fields.Session
+	}
+	if !originLabel.MatchString(label) || strings.HasPrefix(label, "key:") || strings.HasPrefix(label, "sig:") || strings.HasPrefix(label, "mcp:") || redactAuditText(label) != label {
+		return ""
+	}
+	return coordinationSession(r, a, label)
+}
+
 // stamp records where a new memory came from, unless the caller set it.
 func stamp(r *http.Request, a Agent, m *domain.Memory) {
+	if m.SavedBy == "" {
+		m.SavedBy = originSession(r, a, m.Metadata)
+	}
+	if m.SavedBy != "" && m.SessionID == nil {
+		// Match MCP's stable UUID for callers with only a window label.
+		id := uuid.NewSHA1(uuid.NameSpaceURL, []byte("memro/session/"+m.SavedBy))
+		m.SessionID = &id
+	}
 	if m.Source == "" {
 		m.Source = requestSource(r, a)
 	}
@@ -931,6 +958,8 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 	if !s.prepareMemory(w, r, a, m) {
 		return
 	}
+	m.SavedBy = originSession(r, a, nil)
+	m.SessionID = old.SessionID
 	changed, err := s.store.ReplaceMemory(r.Context(), id, m, req.Reason)
 	if err != nil {
 		slog.Error("replace memory", "err", err)
