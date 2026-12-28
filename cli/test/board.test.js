@@ -30,6 +30,21 @@ test("machines uses newest live rows, folds host casing, and counts each state o
   assert.match(view, /0\.1\.18\+123456789abc/);
 });
 
+test("only working reports older than ten minutes are marked stale", () => {
+  const minute = 60_000;
+  const old = lease("codex:old", {}, 42 * minute);
+  const rows = agentRows([old, lease("codex:live", {}, 10 * minute)]);
+  assert.match(renderAgents(rows, now), /working · stale 42m(?! ago)/);
+  assert.match(renderMachines(rows, now, current), /1 working, 1 working \(stale\)/);
+  assert.match(renderAgents(agentRows([lease("codex:s", {}, 10 * minute + 1)]), now), /working · stale 10m/);
+  for (const claim of [lease("codex:s", {}, 10 * minute), { ...old, heartbeat_at: undefined },
+    lease("codex:s", { state: "idle" }, 42 * minute), lease("codex:s", { state: "waiting_for_you" }, 42 * minute)]) {
+    const row = agentRows([claim]);
+    assert.doesNotMatch(renderAgents(row, now), /stale/);
+    assert.doesNotMatch(renderMachines(row, now, current), /stale/);
+  }
+});
+
 test("hook versions distinguish missing data, different builds, outdated and newer releases", async () => {
   assert.match(await boardVersion(), /^\d+\.\d+\.\d+(\+[0-9a-f]{12})?$/);
   const view = (hook) => renderMachines(agentRows([lease("codex:s", { hook })]), now, current);
