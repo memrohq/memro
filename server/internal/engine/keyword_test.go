@@ -104,3 +104,56 @@ func TestKeywordSearchRanksRareWordsFirst(t *testing.T) {
 		t.Fatalf("unexpected keyword fallback: %+v", results)
 	}
 }
+
+// A generic word can fill the whole shortlist before the only distinctive
+// term in the question. Append the relevant note after the common ones.
+func TestKeywordRareTermSurvivesCandidateLimit(t *testing.T) {
+	f := newEvolveFixture(t)
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO memories
+		(id,agent_id,tenant_id,content,memory_type,visibility,created_at,document_date,entity_tags,confidence,last_accessed_at,project_id)
+		SELECT gen_random_uuid(),$1,$2,'Deployment log number '||i,'semantic','private',now(),now(),'{}',1,now(),'billing'
+		FROM generate_series(1,6000) i`, f.agent, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	f.insert("Zirconium is for unrelated work", "semantic", time.Now(), "other")
+	const target = "Zirconium controls billing retries"
+	f.insert(target, "semantic", time.Now(), "billing")
+	q := domain.SearchQuery{AgentID: f.agent, ProjectID: "billing", Query: "deployment zirconium", Mode: "keyword", Limit: 10}
+	resp, err := f.eng.Search(f.ctx, q, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 10 || resp.Results[0].Content != target {
+		t.Fatalf("rare match missing at rank one, got %d results", len(resp.Results))
+	}
+	seen := map[string]bool{}
+	for _, hit := range resp.Results {
+		if seen[hit.Content] || hit.Content == "Zirconium is for unrelated work" {
+			t.Fatalf("duplicate or out-of-scope result: %s", hit.Content)
+		}
+		seen[hit.Content] = true
+	}
+
+	// Historical searches compute document frequencies from visible rows.
+	// An expired note must not sneak back through the reserved slots.
+	at := time.Now().UTC()
+	f.insert("Moonstone expired", "semantic", at.Add(-2*time.Hour), "billing")
+	if _, err := f.pool.Exec(f.ctx, "UPDATE memories SET valid_until=$1 WHERE agent_id=$2 AND content='Moonstone expired'", at.Add(-time.Hour), f.agent); err != nil {
+		t.Fatal(err)
+	}
+	const current = "Deployment uses moonstone"
+	f.insert(current, "semantic", at.Add(-time.Hour), "billing")
+	q.ValidAt, q.Query = &at, "deployment moonstone"
+	resp, err = f.eng.Search(f.ctx, q, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 10 || resp.Results[0].Content != current {
+		t.Fatalf("expected current moonstone first among ten results, got %d", len(resp.Results))
+	}
+	for _, hit := range resp.Results[1:] {
+		if hit.Content == current || hit.Content == "Moonstone expired" {
+			t.Fatalf("duplicate or expired hit: %s", hit.Content)
+		}
+	}
+}

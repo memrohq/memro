@@ -1013,9 +1013,9 @@ const bm25K1, bm25B = 1.2, 0.75
 // any-word match ranked memories sharing common words first (LongMemEval);
 // all-words matching avoided that but found little. Personal searches use
 // transactional document frequencies. Other scopes count the exact visible set.
-// shortcut: scores at most 5,000 matching memories, taken in no particular
-// order; past that a very common word can crowd out the best match. Drop
-// common words from the match first if agents grow that large.
+// When the sum of term frequencies could overflow the shortlist, reserve
+// up to 256 of its 5,000 places for the rarest terms. Fill the remainder
+// with ordinary any-word matches. The same visibility rules apply to both.
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	defer since(ctx, "keyword", time.Now())
 	args := []any{q.AgentID, tenantID, q.Query, limit}
@@ -1040,19 +1040,36 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
  AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
  FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w)`, scope)
 	}
+	visible := scope + candidateUpdatesFilter(q, &args, false)
+	match := `SELECT m.id, COALESCE(m.author_type IN ('user','verifier'),false) AS trusted, memro_tsv(m.content) AS tsv
+		FROM memories m WHERE ` + visible + ` AND memro_tsv(m.content) @@ `
+	anyWord := match + `(SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)`
+	shortlist := `cand AS (` + anyWord + ` LIMIT 5000)`
+	// A single alphanumeric word cannot crowd out another term.
+	if strings.IndexFunc(strings.TrimSpace(q.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) >= 0 {
+		shortlist = `rare AS MATERIALIZED (
+			SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS terms
+			FROM (SELECT w, sum(df) OVER () AS total, sum(df) OVER (ORDER BY df,w) AS budget
+			      FROM frequencies WHERE df>0) ranked
+			WHERE total>5000 AND budget<=256),
+		priority AS MATERIALIZED (` + match + `(SELECT terms FROM rare)
+			AND (SELECT terms FROM rare) IS NOT NULL LIMIT 256),
+		cand AS (
+			SELECT * FROM priority
+			UNION ALL
+			(` + anyWord + ` AND NOT EXISTS (SELECT 1 FROM priority p WHERE p.id=m.id)
+			 LIMIT (SELECT 5000-count(*) FROM priority)))`
+	}
 	sql := fmt.Sprintf(`WITH `+counts+`,
  weights AS (
  SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
  FROM frequencies t, corpus c WHERE t.df > 0),
-	cand AS (
-		SELECT m.id, COALESCE(m.author_type IN ('user','verifier'),false) AS trusted, memro_tsv(m.content) AS tsv FROM memories m WHERE %[1]s %[4]s
-		  AND memro_tsv(m.content) @@ (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)
-		LIMIT 5000),
+	%[1]s,
 	dl AS MATERIALIZED (SELECT GREATEST(avg(length(tsv)), 1) AS avg FROM cand)
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank, bool_or(c.trusted) AS trusted
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
-	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, scope, bm25K1, bm25B, candidateUpdatesFilter(q, &args, false))
+	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, shortlist, bm25K1, bm25B)
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
