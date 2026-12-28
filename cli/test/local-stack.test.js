@@ -1,0 +1,103 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { localStack, composeSpec } from "../src/local-stack.js";
+
+function fixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stack-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, ".memro", "credentials.json");
+  const calls = [];
+  const options = { home, env: { MEMRO_LOCAL_IMAGE: "test/server:dev" },
+    docker(args, opts) {
+      calls.push({ args, opts });
+      if (args[0] === "context") return "unix:///var/run/docker.sock";
+      if (args.includes("exec")) return "b".repeat(64);
+      if (args.includes("ps")) return "backend\ndb";
+      return "";
+    } };
+  return { file, calls, options };
+}
+
+test("local up never replaces a cloud or offline connection", async t => {
+  const { file, calls, options } = fixture(t);
+  fs.mkdirSync(path.dirname(file));
+  for (const value of ['{"mode":"local"}','{"api_key":"old"}','bad json']) {
+    fs.writeFileSync(file, value);
+    await assert.rejects(localStack("up", options), /connection/);
+    assert.equal(fs.readFileSync(file, "utf8"), value);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("local stack keeps the database private and the API on loopback", () => {
+  const spec = composeSpec({ image: "test/server:dev", password: "test", port: 30002 });
+  assert.equal(spec.services.db.ports, undefined);
+  assert.deepEqual(spec.services.backend.ports, ["127.0.0.1:30002:8081"]);
+  assert.ok(spec.volumes.database && spec.volumes.files);
+  assert.equal(spec.services.backend.environment.OPENAI_API_KEY, "");
+});
+
+test("up/down/up reuses the key, keeps volumes and parks credentials while stopped", async t => {
+  const { file, calls, options } = fixture(t);
+  await localStack("up", options);
+  const creds = JSON.parse(fs.readFileSync(file));
+  assert.match(creds.api_url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(creds.agent_id, "b".repeat(64));
+  assert.match(creds.api_key, /^memro_sk_[\w-]{43}$/);
+  assert.match(await localStack("status", options), /running/);
+  await localStack("down", options);
+  assert.equal(fs.existsSync(file), false);
+  await localStack("up", options);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), creds);
+  assert.equal(calls.some(c => c.args.includes("--volumes") || c.args.includes("-v")), false);
+  for (const { args, opts } of calls) {
+    assert.ok(!JSON.stringify(args).includes(creds.api_key));
+    if (args.includes("exec")) assert.equal(opts.input.trim(), creds.api_key);
+  }
+});
+
+test("failed bootstrap leaves credentials inactive and retry uses the original key", async t => {
+  const { file, calls, options } = fixture(t);
+  const docker = options.docker;
+  await assert.rejects(localStack("up", { ...options, docker(args, opts) {
+    const out = docker(args, opts);
+    return args.includes("exec") ? "invalid" : out;
+  }}), /initializ/);
+  assert.equal(fs.existsSync(file), false);
+  await localStack("up", options);
+  const inputs = calls.filter(c => c.args.includes("exec")).map(c => c.opts.input);
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[0], inputs[1]);
+});
+
+test("remote Docker hosts and ambient account credentials are refused", async t => {
+  const { options } = fixture(t);
+  await assert.rejects(localStack("up", { ...options, docker: () => "ssh://elsewhere" }), /local Docker/);
+  for (const name of ["MEMRO_API_KEY", "MEMRO_API_URL"]) {
+    await assert.rejects(localStack("up", { ...options, env: { ...options.env, [name]: "ambient" } }), /MEMRO_API/);
+  }
+});
+
+test("missing key does not generate a replacement for an existing database", async t => {
+  const { options, file, calls } = fixture(t);
+  await localStack("up", options);
+  fs.unlinkSync(file);
+  calls.length = 0;
+  await assert.rejects(localStack("up", options), /original local Memro credentials/);
+  assert.ok(!calls.some(c => c.args.includes("exec")));
+});
+
+test("another setup cannot race a local startup", async t => {
+  const { options, file } = fixture(t);
+  const dir = path.join(path.dirname(file), "stack");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "operation.lock"), "123");
+  await assert.rejects(localStack("up", options), /already in progress/);
+  assert.equal(fs.readFileSync(path.join(dir, "operation.lock"), "utf8"), "123");
+});
