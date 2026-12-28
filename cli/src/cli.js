@@ -55,6 +55,7 @@ Usage
                              --no-qr prints the approval link without a QR code
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
+  memro offline --yes             Set up local memory for detected tools, no account
   npx memro-cli connect --offline
                              No account and no network: agents on this machine see
                              each other, are warned before editing the same file and
@@ -173,6 +174,7 @@ Options
 `;
 
 export function parseArgs(argv) {
+  if (argv[0] === "offline") argv = ["connect", "--offline", ...argv.slice(1)];
   const opts = { command: null, clients: null, yes: false, api: null, apiExplicit: false, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
@@ -270,6 +272,7 @@ export function parseArgs(argv) {
   if (projectFlag && scopeFlagValue === "user") {
     throw new Error('Conflicting scope arguments: cannot combine "--project" with "--scope user".');
   }
+  if (opts.offline && opts.sshHost) throw new Error("Offline setup cannot use --ssh.");
   if (opts.sshDryRun && !opts.sshHost) throw new Error("--dry-run needs `connect --ssh <host>`.");
 
   opts.scopeExplicit = projectFlag || Boolean(scopeFlagValue);
@@ -424,7 +427,7 @@ async function offlineRequest(route, method, json) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
   const target = await offlineCoordinator();
-  if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Try again, or run `npx memro-cli doctor`." } };
+  if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Run memro doctor. If another user has the port, set MEMRO_LOCAL_PORT to a free port and retry." } };
   const res = await fetch(target.url + route, {
     method,
     headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
@@ -824,8 +827,9 @@ function connectOffline(opts, { targets, scope, cwd }) {
     }
   }
   ui.gap();
-  ui.line(ui.c.dim("Offline: no account, and nothing leaves this machine. `memro agents` and `memro send` work here."));
+  ui.line(ui.c.dim("Offline: no account. Memro stores memory on this machine. `memro agents` and `memro send` work here."));
   ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
+  if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
     ...(ok ? [CONNECT_STAR] : []));
 }
@@ -836,7 +840,7 @@ async function connect(opts) {
     const api = opts.apiExplicit ? opts.api : savedAPI;
     return connectSSH(opts, { api, token: personToken(api), requestFn: request });
   }
-  ui.intro("Memro connect", host(opts.api));
+  ui.intro("Memro connect", opts.offline ? "On this computer" : host(opts.api));
   ui.gap();
 
   // Ask where to set up unless a flag already said so.
@@ -1924,7 +1928,7 @@ export async function main(argv) {
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();
   const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
-    ? updateNotice({ current: cliVersion(), offline: offline() }).catch(() => "") : null;
+    ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() }).catch(() => "") : null;
   const result = await runCommand(opts);
   const line = await notice;
   if (line) console.error(`\n${ui.c.dim(line)}`);
