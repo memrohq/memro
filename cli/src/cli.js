@@ -422,9 +422,14 @@ async function offlineCoordinator({ installed = false } = {}) {
       if (!fs.existsSync(script)) installHookFiles(hooks);
     }
     // Windows keeps the child’s working directory locked until it exits.
+    const env = { ...process.env, MEMRO_HOME: memroHome() };
+    // An observer cannot choose the saved account's daemon credentials.
+    if (installed) {
+      for (const key of Object.keys(env)) if (/^MEMRO_API_(KEY|URL)$/i.test(key)) delete env[key];
+    }
     const child = spawn(process.execPath, [script], {
       cwd: path.parse(script).root, detached: true, stdio: "ignore",
-      env: { ...process.env, MEMRO_HOME: memroHome() },
+      env,
     });
     child.on("error", () => {});
     child.unref();

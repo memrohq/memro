@@ -366,18 +366,18 @@ test("on start, this machine's claims made through the cloud are taken over and 
   const cloud = async (url, init = {}) => {
     if (url.endsWith("/coordination/active")) {
       return { ok: true, json: async () => ({ claims: [
-        { resource: "agents/codex:win", session_id: "codex:win", reason: "working [C:/work@this-host]", status, repo_id: "repo1", expires_at: later },
-        { resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
+        { lease_id: "agent-id", resource: "agents/codex:win", session_id: "codex:win", reason: "working [C:/work@this-host]", status, repo_id: "repo1", expires_at: later },
+        { lease_id: "file-id", resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
         { resource: "r/theirs.js", session_id: "codex:bb", reason: "editing [/w@other-host]", expires_at: later },
         { resource: "r/synced.js", session_id: "x", reason: "editing [/w@this-host]", expires_at: later, machine: "m9" },
       ] }) };
     }
-    released.push(JSON.parse(init.body).resource);
+    released.push(JSON.parse(init.body).lease_id);
     return { ok: true, json: async () => ({}) };
   };
   const c = createCoordinator();
-  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 2);
-  assert.deepEqual(released, ["agents/codex:win", "r/mine.js"]);
+  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host", () => true), 2);
+  assert.deepEqual(released, ["agent-id", "file-id"]);
   const agent = c.syncPayload("this-host").payload.leases.find((p) => p.session === "codex:win");
   assert.deepEqual(agent.status, status);
   assert.equal(agent.repo_id, "repo1");
@@ -468,4 +468,25 @@ test("an unreadable memory file is kept aside, never overwritten", async (t) => 
   assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
   mem.remember({ content: "a fresh start" });
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 1);
+});
+
+test("cloud adoption retains the remote copy until a checkpoint succeeds", async () => {
+  const released = [];
+  const row = { resource: "repo/shared", lease_id: "old", session_id: "worker", reason: "edit [repo@host]",
+    expires_at: new Date(Date.now() + 60000).toISOString() };
+  const cloud = async (url, init) => {
+    if (url.endsWith("/active")) return { ok: true, json: async () => ({ claims: [row] }) };
+    released.push(JSON.parse(init.body));
+    return { ok: true };
+  };
+  const adopt = save => adoptCloudClaims({ api: "https://api.test", apiKey: "fixture" }, createCoordinator(), cloud, "host", save);
+  await adopt(() => false);
+  assert.deepEqual(released, []);
+  await adopt(() => true);
+  assert.equal(released.length, 1);
+  assert.equal(released[0].lease_id, "old");
+  assert.equal(released[0].resource, undefined);
+  delete row.lease_id;
+  await adopt(() => true);
+  assert.equal(released.length, 1);
 });

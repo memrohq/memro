@@ -14,12 +14,12 @@ const states = new Map([
 export function runtimeRows(claims) {
   const rows = new Map();
   for (const c of claims) {
-    if (!c.session_id || c.resource !== "agents/" + c.session_id) continue;
+    if (c.machine || !c.session_id || c.resource !== "agents/" + c.session_id) continue;
     const s = c.status || {};
     const current = rows.get(c.session_id);
     if (current && (c.released_at || Date.parse(current.updated_at) > Date.parse(c.heartbeat_at))) continue;
     rows.set(c.session_id, {
-      session: c.session_id, state: states.get(s.state) || "unknown",
+      session: c.session_id, run_id: c.lease_id || null, state: states.get(s.state) || "unknown",
       machine: s.machine || c.machine || "local", updated_at: c.heartbeat_at,
       parent_session: c.parent_session || s.parent_session || null,
       task: s.task || "", waiting_reason: s.waiting_reason || null,
@@ -27,7 +27,7 @@ export function runtimeRows(claims) {
     });
   }
   for (const c of claims) {
-    if (!c.released_at && !/^(agents|plans)\//.test(c.resource)) rows.get(c.session_id)?.files.push(c.resource);
+    if (!c.machine && !c.released_at && !/^(agents|plans)\//.test(c.resource)) rows.get(c.session_id)?.files.push(c.resource);
   }
   return rows;
 }
@@ -59,7 +59,12 @@ export function runtimeFeed(readClaims) {
     if (!readers.size) return;
     const next = snapshot();
     for (const [id, agent] of next) {
-      const prior = previous.get(id);
+      let prior = previous.get(id);
+      // Release and reacquire may be coalesced into a single refresh.
+      if (prior && prior.run_id !== agent.run_id) {
+        publish("agent.disconnected", { ...prior, state: "disconnected" });
+        prior = null;
+      }
       if (!prior) publish("agent.registered", agent);
       if (prior?.state !== agent.state) {
         publish(agent.state === "working" ? "agent.started" : "agent." + agent.state, agent);
