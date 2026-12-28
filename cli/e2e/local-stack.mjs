@@ -12,11 +12,14 @@ import { fileURLToPath } from "node:url";
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stack-smoke-"));
 const dir = path.join(home, ".memro", "stack");
-const env = { ...process.env, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off", MEMRO_NO_UPDATE_CHECK: "1" };
-env.CODEX_HOME = path.join(home, ".codex");
-delete env.MEMRO_HOOKS_DIR;
-delete env.MEMRO_API_KEY;
-delete env.MEMRO_API_URL;
+// Inherit Docker context and PATH, never the caller's agent or Memro identity.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  !/^(MEMRO_|HERDR_|CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID|OPENAI_API_KEY|VOYAGE_API_KEY)/.test(name)));
+Object.assign(env, { MEMRO_HOME: home, MEMRO_KEYCHAIN: "off", MEMRO_NO_UPDATE_CHECK: "1",
+  CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config") });
+for (const name of ["MEMRO_LOCAL_IMAGE", "MEMRO_E2E_LOCAL_MODEL"]) {
+  if (process.env[name]) env[name] = process.env[name];
+}
 const opts = { cwd: home, env, encoding: "utf8", timeout: 330000 };
 const run = (...args) => execFileSync(process.execPath, [cli, ...args], opts);
 const credentials = () => JSON.parse(fs.readFileSync(path.join(home, ".memro", "credentials.json")));
@@ -56,6 +59,12 @@ try {
     ["claim_task", file], ["get_active_work"]);
   assert.ok(found.results.some(item => item.memory_id === memory.id));
   assert.match(found.results[0].saved_by, /^mcp-window:/);
+  const [small, enough] = window(
+    ["recall", { query: "Freight", project_id: "shop", token_budget: 16 }],
+    ["recall", { query: "Freight", project_id: "shop", token_budget: 512 }]);
+  assert.deepEqual(small, { results: [], budget_exceeded: true });
+  assert.equal(enough.results[0].memory_id, memory.id);
+  assert.equal(enough.results[0].saved_by, found.results[0].saved_by);
   const [other] = window(["recall", { query: "Freight", project_id: "other" }]);
   assert.equal(other.results.length, 0);
   assert.equal(conflict.granted, false);
@@ -64,10 +73,11 @@ try {
     ["release_task", { resource: "repo/other.go" }]);
   assert.ok(held.granted && released.released);
   run("remember", "Quartz invoice deployment uses pnpm");
+  // Do not reuse a pooled socket across Compose down/up.
   const claim = async session_id => {
     const res = await fetch(first.api_url + "/coordination/claim", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
-      headers: { Authorization: "Bearer " + first.api_key, "Content-Type": "application/json" },
+      headers: { Connection: "close", Authorization: "Bearer " + first.api_key, "Content-Type": "application/json" },
       body: JSON.stringify({ session_id, resource: "repo/invoice.go", intent: "edit" }),
     });
     assert.ok(res.ok);
@@ -100,10 +110,69 @@ try {
     assert.equal(await claim("codex:gamma"), false);
     console.log("Verified keyword fallback and claim conflict with the model stopped.");
   }
+  // Exercise installed hooks against the local API across a server restart.
+  const lead = "claude-code:aaaa1111", worker = "codex:bbbb2222";
+  const task = (session, ...args) => JSON.parse(run("task", "--from", session, ...args));
+  const assigned = task(lead, "add", "Check invoice delivery", "--repo", "shop", "--base", "main",
+    "--brief", "Validate invoices", "--assign", worker);
+  assert.equal(assigned.assignee, worker);
   run("local", "down");
   assert.match(run("local", "status"), /stopped/);
   run("local", "up");
   assert.equal(credentials().agent_id, first.agent_id);
+  function hook(session, event) {
+    const [tool, id] = session.split(":");
+    const input = JSON.stringify({ session_id: id + "-1234-4321-9876-123456789012", cwd: home,
+      hook_event_name: event, ...(event === "SessionStart" ? { source: "compact" } :
+        { tool_name: "Read", tool_input: { file_path: "README.md" } }) });
+    const raw = execFileSync(process.execPath, [path.join(path.dirname(entry), "memro-hook.mjs"), tool],
+      { ...opts, input, timeout: 15000 });
+    const reply = JSON.parse(raw || "{}");
+    return (event === "Stop" ? reply.systemMessage : reply.hookSpecificOutput?.additionalContext) || "";
+  }
+  assert.ok(hook(worker, "Stop").includes(assigned.id), "worker missed the assignment after restart");
+  task(worker, "done", assigned.id, "--note", "Invoice delivery verified");
+  assert.ok(hook(lead, "PreToolUse").includes("Invoice delivery verified"), "lead missed the result");
+  assert.ok(!hook(lead, "PreToolUse").includes("Invoice delivery verified"), "duplicate delivery");
+  console.log("Verified local task pickup after restart and one-time result delivery.");
+  // Simulate the dispatcher's API calls without running a model. Use the real
+  // CLI and installed hooks for the reviewer and the compacted worker.
+  const review = task(lead, "add", "Rank catalog items", "--repo", "shop", "--base", "main",
+    "--brief", "Adjust catalog order", "--assign", worker, "--machine", "host-a", "--review", "agent");
+  async function post(route, body) {
+    const res = await fetch(first.api_url + "/coordination/" + route, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+      headers: { Connection: "close", Authorization: "Bearer " + first.api_key, "X-Session-Id": worker, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.ok(res.ok, route + " returned " + res.status);
+    return res.json();
+  }
+  await post("workers", { worker_id: "stack-test", machine: "host-a", repos: ["shop"], slots_free: 1,
+    tools: [{ kind: "codex", model: "test", can_commit: true, sandbox: "gvisor" }] });
+  const route = "tasks/" + review.id;
+  const claimed = await post(route + "/claim", { machine: "host-a", session: worker, idempotency_key: "stack-claim" });
+  const { attempt_id } = claimed.attempt;
+  async function submit(commit) {
+    await post(route + "/transition", { to: "running", attempt_id });
+    const tests = { command: "go test ./...", status: "passed", exit_code: 0, summary: "passed" };
+    const verification = { commit, base: "base123", is_descendant: true, diff_files: ["rank.go"], tests,
+      verified_by: "memrod@host-a", at: new Date().toISOString() };
+    await post(route + "/transition", { to: "review_required", attempt_id,
+      result: { branch: "codex/rank", commit, tests, summary: "ready", verification } });
+    assert.ok(hook(lead, "PreToolUse").includes(review.id + " (Rank catalog items) is ready for review"));
+  }
+  await submit("abc123");
+  const feedback = "Prefer items in stock";
+  task(lead, "changes", review.id, feedback);
+  assert.ok(hook(worker, "PreToolUse").includes(feedback), "missing reviewer message");
+  const recovered = hook(worker, "SessionStart");
+  assert.ok(recovered.includes(feedback) && recovered.includes("abc123"), "lost correction after compaction");
+  await submit("def456");
+  const revised = hook(worker, "SessionStart");
+  assert.ok(!revised.includes(feedback) && revised.includes("def456") && revised.includes("review_required"),
+    "incorrect recovery after correction");
+  console.log("Verified local review, correction recovery and resubmission.");
   if (localModel) {
     assert.match(run("local", "status"), /bge-small-en-v1.5-q8_0/);
     await waitForVectors(3);

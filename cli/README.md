@@ -95,6 +95,18 @@ journals stay unchanged. When using a custom `MEMRO_HOME`, launch your tools
 with that same environment. Without a terminal, omit `--client` and `--yes`
 to start the CLI server alone.
 
+For a local handoff, use the session IDs from `memro agents`. A worker
+can pick up an assignment after a server restart, and the assigning agent
+receives the completion note through its hooks. For tasks dispatched with
+`--review agent`, the assigning agent can request changes. The worker's
+session recovers the latest correction after compaction. The local API key
+cannot grant human approval.
+
+To test from the repository root with `MEMRO_LOCAL_IMAGE` set, run
+`node cli/e2e/local-stack.mjs`. It uses a temporary home, a separate
+Compose project and keyword search. It simulates worker transitions and
+checks the installed hooks and MCP tools without calling a model.
+
 ## Repository rules
 
 ```bash
