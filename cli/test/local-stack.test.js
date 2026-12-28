@@ -133,3 +133,36 @@ test("a cloud choice is disclosed and never persists a provider key to disk", as
   assert.match(await localStack("up", options), /keyword search/);
   await assert.rejects(localStack("up", { ...options, choice: "openai" }), /rebuild/);
 });
+
+test("restart finds the original Ollama model even after the tag order changes", async t => {
+  const { options, file } = fixture(t);
+  const { discoverEmbeddings } = await import("../src/embedding-choices.js");
+  const original = "nomic-embed-text:latest";
+  const inspected = [];
+  let names = [original];
+  const discover = opts => discoverEmbeddings({ ...opts, fetchImpl: async (url, request) => {
+    if (url.endsWith("/api/tags")) return Response.json({ models: names.map(name => ({ name })) });
+    inspected.push(JSON.parse(request.body).model);
+    return Response.json({ capabilities: ["embedding"] });
+  } });
+  const up = () => localStack("up", { ...options, discover });
+  await up();
+  await localStack("down", options);
+  names = [...Array.from({ length: 6 }, (_, i) => "bge-m3:v" + i), original];
+  assert.match(await up(), /ollama with keyword fallback/);
+  const spec = JSON.parse(fs.readFileSync(path.join(path.dirname(file), "stack", "compose.json")));
+  assert.equal(spec.services.backend.environment.EMBEDDING_MODEL, original);
+  assert.match(await localStack("status", options), /nomic-embed-text:latest/);
+  names.pop();
+  assert.match(await up(), /keyword search/);
+  assert.match(await localStack("status", options), /keyword search.*local up.*ollama/i);
+  assert.deepEqual(inspected, [original, original]);
+});
+
+test("status distinguishes a stopped model container from a running one", async t => {
+  const { options } = fixture(t);
+  await localStack("up", { ...options, choice: "local", weights: async () => {} });
+  assert.match(await localStack("status", options), /embedder stopped.*local up/i);
+  const docker = (args, opts) => args.includes("ps") ? "backend\ndb\nembedder" : options.docker(args, opts);
+  assert.match(await localStack("status", { ...options, docker }), /bge-small-en-v1.5-q8_0/);
+});

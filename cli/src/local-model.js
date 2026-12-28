@@ -12,9 +12,9 @@ const digest = "ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514
 const bytes = 36806944;
 const localName = "bge-small-en-v1.5-q8_0";
 
-export async function selectModel({ choice, env = process.env, discover = discoverEmbeddings, choose } = {}) {
+export async function selectModel({ choice, env = process.env, discover = discoverEmbeddings, choose, preferredModel } = {}) {
   if (!choice || choice === "ollama") {
-    const found = await discover({ env });
+    const found = await discover({ env, preferredModel });
     if (!choice && choose) {
       const items = [
         ...(found.ollamaModel ? [{ value: "ollama", label: "Ollama on this computer", hint: found.ollamaModel }] : []),
