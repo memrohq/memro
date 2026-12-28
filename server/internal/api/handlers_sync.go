@@ -99,6 +99,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range req.Leases {
 		item := &req.Leases[i]
+		item.Status = withoutTrust(item.Status) // a relayed status can't prove a trust level
 		if item.ParentSession == "" {
 			var status struct {
 				ParentSession string `json:"parent_session"`
@@ -127,6 +128,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	historyByScope := map[string][]store.Presence{}
 	for i := range req.History {
 		item := &req.History[i]
+		item.Status = withoutTrust(item.Status)
 		if item.ParentSession == "" {
 			var status struct {
 				ParentSession string `json:"parent_session"`
