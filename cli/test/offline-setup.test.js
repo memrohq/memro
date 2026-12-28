@@ -229,9 +229,10 @@ test("connect --ssh passes --tools to the remote machine", (t) => {
 });
 
 test("disconnecting an offline machine mentions no key or dashboard", (t) => {
-  const { run } = offlineHome(t);
+  const { env, run } = offlineHome(t);
   run("connect", "--offline", "--client", "codex");
-  const output = run("disconnect", "--yes");
-  assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in/);
-  assert.doesNotMatch(output, /dashboard|Revoke/);
+  const output = execFileSync(process.execPath, [bin, "disconnect", "--yes"],
+    { env: { ...env, MEMRO_API_KEY: "memro_sk_in_env" }, cwd: env.HOME, encoding: "utf8", timeout: 30000 });
+  assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in ~\/\.memro/);
+  assert.doesNotMatch(output, /dashboard|Revoke/, "a key in the environment doesn't make this an account");
 });
