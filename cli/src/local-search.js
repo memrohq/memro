@@ -63,48 +63,116 @@ function nearness(q, word, allowTypo) {
   return allowTypo && oneTypo(q, word) ? 0.5 : 0;
 }
 
+function isoTime(date) {
+  if (typeof date !== "string" || date.length !== 24) return NaN;
+  const time = Date.parse(date);
+  return Number.isFinite(time) && new Date(time).toISOString() === date ? time : NaN;
+}
+
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
 
 // Only explicit replacement evidence can hide a fact. A correction in a
 // different project or an inactive record must not suppress a visible note.
-function currentItems(items, project, now) {
+function currentItems(items, docs, project, now) {
+  let size = 0, length = 0, temporal = false;
   const replaced = new Map();
-  const visible = items.filter((m) => {
-    if (project && m.project_id && m.project_id !== project) return false;
+  const visible = new Uint8Array(items.length);
+  const dates = new Float64Array(items.length);
+  const lengths = new Uint32Array(items.length);
+  let iso = true;
+  items.forEach((m, i) => {
+    if (m.valid_from || m.valid_until) temporal = true;
+    if (project && m.project_id && m.project_id !== project) return;
     if (m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason ||
         m.fact_status === "planned" || m.fact_status === "cancelled" ||
-        (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return false;
+        (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return;
     const target = m.replaces || CORRECTION.exec(m.content)?.[1].toLowerCase();
     if (target && target !== m.id) {
       if (!replaced.has(target)) replaced.set(target, new Set());
       replaced.get(target).add(m.project_id || "");
     }
-    return true;
+    visible[i] = 1;
+    lengths[i] = docs[i].length;
+    // The coordinator emits fixed-width ISO UTC dates. Imported dates may
+    // use other formats, so keep the old locale comparator for those.
+    if (iso) {
+      const date = m.created_at;
+      const time = date === docs[i].date ? docs[i].time : isoTime(date);
+      if (Number.isFinite(time)) dates[i] = time;
+      else iso = false;
+    }
   });
-  return replaced.size ? visible.filter(m => !replaced.get(m.id)?.has(m.project_id || "")) : visible;
+  if (replaced.size) items.forEach((m, i) => {
+    if (replaced.get(m.id)?.has(m.project_id || "")) visible[i] = 0;
+  });
+  for (let i = 0; i < docs.length; i++) {
+    if (!visible[i]) continue;
+    size++;
+    length += docs[i].length;
+  }
+  return { dates: iso ? dates : null, lengths, visible, size, average: length / size || 1, temporal, items, project };
 }
 
 /** Rank items by their content. Each result has `similarity`: the share of the
  * query's words found, 0 to 1, which the hooks compare with a threshold. */
-export function createSearch() {
-  const cache = new Map(); // id -> { content, counts, length }, so a query doesn't read every memory again
-  const indexed = (item) => {
-    let entry = cache.get(item.id);
-    if (entry?.content !== item.content) {
-      const all = terms(item.content.replace(CORRECTION, ""));
-      const counts = new Map();
-      for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
-      entry = { content: item.content, counts, length: all.length };
-      cache.set(item.id, entry);
+export function createSearch({ immutable = false } = {}) {
+  // The local coordinator replaces the array on every write. Mutable
+  // callers instead get a fresh visibility check on every search.
+  let snapshot;
+  const starts = new Map(), ends = new Map();
+  function addWord(index, key, word) {
+    const list = index.get(key);
+    if (list) list.push(word);
+    else index.set(key, [word]);
+  }
+  // For a one-edit query of length >= 5, including adjacent swaps,
+  // either the first two or last two UTF-16 units survive. Both prefix
+  // directions also share the first pair. Always verify with nearness.
+  function* candidates(q, typo) {
+    const start = q.slice(0, 2);
+    yield* starts.get(start) || [];
+    if (typo) for (const word of ends.get(q.slice(-2)) || []) {
+      if (!word.startsWith(start)) yield word;
     }
-    return entry;
-  };
+  }
+  // Postings refer to array positions, never memory IDs. The coordinator
+  // appends on save. Edits, reorders and removals invalidate the index.
+  const docs = [], postings = new Map(), repeated = new Set();
+  function clear() {
+    docs.length = 0;
+    postings.clear();
+    repeated.clear();
+    starts.clear();
+    ends.clear();
+    snapshot = undefined;
+  }
+  function append(item) {
+    const i = docs.length;
+    const all = terms(item.content.replace(CORRECTION, ""));
+    const counts = new Map();
+    for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
+    for (const [word, count] of counts) {
+      if (count > 1) repeated.add(word);
+      const found = postings.get(word);
+      // Most names and IDs occur once. Store their offset directly.
+      if (found === undefined) {
+        postings.set(word, i);
+        if (word.length >= 4) {
+          addWord(starts, word.slice(0, 2), word);
+          addWord(ends, word.slice(-2), word);
+        }
+      } else if (typeof found === "number") postings.set(word, [found, i]);
+      else found.push(i);
+    }
+    docs.push({ content: item.content, counts, length: all.length, date: item.created_at, time: isoTime(item.created_at) });
+  }
   return {
-    forget: (id) => cache.delete(id),
+    forget: clear,
     /** Read memories ahead of the first query, a few at a time: the coordinator answers file claims in the same process. */
     async warm(items, step = 50) {
-      for (let i = 0; i < items.length; i += step) {
-        items.slice(i, i + step).forEach(indexed);
+      if (docs.length) return;
+      for (let i = 0; i < items.length && docs.length === i; i += step) {
+        items.slice(i, i + step).forEach(append);
         await new Promise((next) => setImmediate(next));
       }
     },
@@ -113,49 +181,65 @@ export function createSearch() {
       const telling = unique.filter((t) => !STOP.has(t));
       const wanted = telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
-      const visible = currentItems(items, project, now);
-      const docs = visible.map(indexed);
-      const average = docs.reduce((sum, d) => sum + d.length, 0) / docs.length || 1;
-      const scores = new Float64Array(docs.length);
-      const matched = new Float64Array(docs.length);
-      const counts = new Float64Array(docs.length);
-      let weights;
+      if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
+        if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
+        while (docs.length < items.length) append(items[docs.length]);
+        snapshot = currentItems(items, docs, project, now);
+      }
+      const { dates, lengths, visible, size, average } = snapshot;
+      if (!size) return [];
+      const eligible = offsets => typeof offsets === "number" ? (visible[offsets] ? [offsets] : [])
+        : size === docs.length ? offsets : offsets.filter(i => visible[i]);
+      // Rank is synchronous. Reuse the scratch space for the next query.
+      const scores = snapshot.scores ??= new Float64Array(docs.length);
+      const matched = snapshot.matched ??= new Float64Array(docs.length);
+      scores.fill(0);
+      matched.fill(0);
       for (const q of wanted) {
-        // Most queries match literally. Only walk the vocabulary for misses,
-        // and never compare every document with every similar word.
-        let having = 0;
-        for (let i = 0; i < docs.length; i++) {
-          counts[i] = docs[i].counts.get(q) || 0;
-          if (counts[i]) having++;
-        }
-        const exact = having > 0;
-        if (!exact) {
+        let word = q, weight = 1, near;
+        let hits = eligible(postings.get(q) ?? []);
+        if (!hits.length) {
           if (q.length < 4) continue;
-          const near = new Map();
           const allowTypo = q.length >= 5 && /^\p{L}+$/u.test(q);
-          weights ??= new Float64Array(docs.length);
-          weights.fill(0);
-          for (let i = 0; i < docs.length; i++) {
-            for (const [word, n] of docs[i].counts) {
-              let weight = near.get(word);
-              if (weight === undefined) {
-                weight = nearness(q, word, allowTypo);
-                near.set(word, weight);
-              }
-              if (!weight) continue;
-              counts[i] += n * weight;
-              weights[i] = Math.max(weights[i], weight);
+          for (const candidate of candidates(q, allowTypo)) {
+            const w = nearness(q, candidate, allowTypo);
+            if (!w) continue;
+            const matches = eligible(postings.get(candidate));
+            if (!matches.length) continue;
+            if (!near && !hits.length) {
+              word = candidate;
+              weight = w;
+              hits = matches;
+              continue;
             }
-            if (counts[i]) having++;
+            // Several spellings can occur in one document.
+            if (!near) {
+              near = new Map([[word, weight]]);
+              hits = new Set(hits);
+            }
+            near.set(candidate, w);
+            for (const i of matches) hits.add(i);
           }
+          if (near) hits = [...hits];
+          if (!hits.length) continue;
         }
-        if (!having) continue;
-        const rarity = Math.log(1 + (docs.length - having + 0.5) / (having + 0.5));
-        for (let i = 0; i < docs.length; i++) {
-          const count = counts[i];
-          if (!count) continue;
-          const weight = exact ? 1 : weights[i];
-          scores[i] += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * docs[i].length / average));
+        const rarity = Math.log(1 + (size - hits.length + 0.5) / (hits.length + 0.5));
+        const single = !repeated.has(word);
+        for (let j = 0; j < hits.length; j++) {
+          const i = hits[j];
+          let count = 0;
+          if (!near) count = single ? weight : docs[i].counts.get(word) * weight;
+          else {
+            // Keep the original term order for floating-point ties.
+            weight = 0;
+            for (const [term, n] of docs[i].counts) {
+              const w = near.get(term);
+              if (!w) continue;
+              count += n * w;
+              weight = Math.max(weight, w);
+            }
+          }
+          scores[i] += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * lengths[i] / average));
           matched[i] += weight;
         }
       }
@@ -168,15 +252,15 @@ export function createSearch() {
           high = Math.max(high, scores[i]);
         }
         for (let i = 0; i < scores.length; i++) {
-          if (scores[i] && visible[i].project_id === project) {
+          if (scores[i] && items[i].project_id === project) {
             scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
           }
         }
       }
       const compare = (a, b) => scores[b] - scores[a]
-        || String(visible[b].created_at).localeCompare(String(visible[a].created_at)) || a - b;
+        || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const hits = bestHits(scores, limit, compare);
-      return hits.slice(0, limit).map(i => ({ ...visible[i], similarity: matched[i] / wanted.length }));
+      return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
     },
   };
 }
