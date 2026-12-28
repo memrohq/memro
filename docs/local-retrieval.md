@@ -10,7 +10,7 @@ must be downloaded on first use.
 ```sh
 MEMRO_LOCAL_IMAGE=memro-local:dev python3 cli/bench/local_retrieval.py \
   --data /path/to/longmemeval_s_cleaned.json \
-  --cli /path/to/cli/bin/memro.js --questions 10 > local-retrieval.jsonl
+  --cli /path/to/cli/bin/memro.js --questions 10 --wait 180 > local-retrieval.jsonl
 ```
 
 The script creates a temporary Memro home and Compose project, disables the
@@ -48,6 +48,52 @@ use nearest rank. With ten samples, p95 and p99 are both the maximum.
 python3 -B -m unittest discover -s cli/bench -p test_local_retrieval.py
 ```
 
+## Ten-question CPU run, 29 December 2026
+
+All 2,338 exchanges had matching 384-dimensional vectors. Both modes
+recovered the same mean share of evidence at ten. Hybrid found at least
+one piece of evidence for an extra question, but missed some evidence on
+two questions that keyword search covered completely. The small sample
+does not establish a better default or measure generated answer quality.
+
+| Metric | Keyword | Hybrid |
+| --- | ---: | ---: |
+| Evidence recall at 1 | 35.0% | 20.0% |
+| Evidence recall at 5 | 61.7% | 43.3% |
+| Evidence recall at 10 | 61.7% | 61.7% |
+| Questions with a hit at 10 | 7/10 | 8/10 |
+| Mean returned characters | 24,621.5 | 24,026.4 |
+| First search p50 | 132.94 ms | 167.77 ms |
+| First search p95 and p99 | 517.85 ms | 354.86 ms |
+| Repeat p50 | 9.66 ms | 9.36 ms |
+| Repeat p95 and p99 | 422.29 ms | 259.47 ms |
+
+Eight immediate repeats per mode recorded cache hits. In hybrid first
+searches the median keyword stage took 112.4 ms, embedding 23.3 ms, vector
+lookup 3.5 ms and result loading 25.4 ms. Some stages overlap. The keyword
+stage is the biggest measured contributor to median hybrid latency here.
+
+Docker Desktop on a shared ARM64 Mac ran pgvector 16 and the pinned local
+BGE small English Q8 model. The CLI was fee4be314. The server used 5493f1651
+with the consolidation, embedding, lock and upkeep budget changes from
+549581e38, dce343a6, f1fa24e06 and c63e7666. The indexing timeout was 180
+seconds per question. After ingestion, indexing took 65.3 to 158.1 seconds
+per question. Other work on the host varied during measurement.
+
+PostgreSQL recorded zero deadlocks. Periodic log samples showed no upkeep
+deadline failures but at least 190 warnings from the separate best-effort
+save-time graph linker. Successful vector coverage does not prove graph
+completeness. A preceding attempt without duplicate backfill suppression
+or the upkeep time budget stalled at 111 of 239 vectors on question five
+after 180 seconds. That incomplete comparison is excluded.
+
+Recompute the table from the [per-question measurements](benchmarks/local-cpu-10.jsonl)
+without starting Docker.
+
+```sh
+python3 cli/bench/local_retrieval.py --summarize docs/benchmarks/local-cpu-10.jsonl
+```
+
 ## Five-question pilot, 28 December 2026
 
 The ten-question run stopped after five completed questions because the
@@ -77,7 +123,9 @@ English Q8 model (384 dimensions), CLI 865609734 and server 5493f1651 with
 the consolidation and embedding changes from 549581e3 and 7d5271d1.
 The pilot waited up to 150 seconds for indexing. Stage headers, complete
 coverage checks and disk guards were added after the run. The harness now
-requires 3 GiB free before starting and stops below 2 GiB during indexing.
+requires 5 GiB free before starting and stops below 4 GiB during ingestion
+and indexing. New runs also sample the test database’s cumulative deadlock
+counter after each question. Older logs omit that field.
 Check Docker VM free space separately. To recompute results from a partial
 run without starting Docker, pass `--summarize local-retrieval.jsonl`.
 

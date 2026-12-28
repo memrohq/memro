@@ -57,6 +57,8 @@ def summary(rows):
     if any(not row["hybrid"].get("scored_vectors", 0) for row in rows):
         raise ValueError("no vector scores on one or more hybrid queries")
     out = {}
+    if all("db_deadlocks_total" in row for row in rows):
+        out["db_deadlocks_total"] = max(row["db_deadlocks_total"] for row in rows)
     for mode in ("keyword", "hybrid"):
         metrics = [row[mode] for row in rows]
         out[mode] = {k: round(statistics.mean(row[k] for row in metrics), 4)
@@ -67,7 +69,7 @@ def summary(rows):
     return out
 
 
-def require_space(directory, gib=2):
+def require_space(directory, gib=4):
     # This guards the local temp filesystem. Docker's VM can have a separate limit.
     if shutil.disk_usage(directory).free < gib * 1024**3:
         raise RuntimeError(f"less than {gib} GiB free on the temporary filesystem; stopping")
@@ -138,6 +140,7 @@ class Stack:
         agent = self.identity()
         start = time.monotonic()
         for i in range(0, len(pairs), 100):
+            require_space(self.home)
             batch = [item for item, _ in pairs[i:i+100]]
             if self.request("/memories/batch", {"memories": batch})["count"] != len(batch):
                 raise RuntimeError("incomplete save")
@@ -167,6 +170,10 @@ class Stack:
                                             "first_ms": round(1000*(second-first), 3),
                                             "repeat_ms": round(1000*(end-second), 3),
                                             "scored_vectors": sum(h.get("similarity") is not None for h in hits)}
+        # The database belongs to this run. Count all deadlocks, including
+        # retries that were invisible at the HTTP boundary.
+        row["db_deadlocks_total"] = int(self.sql(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database();"))
         return row
 
 
@@ -186,7 +193,7 @@ def main():
             parser.error("duplicate question IDs")
         print(json.dumps({"questions": len(rows), "summary": summary(rows)}))
         return
-    require_space(tempfile.gettempdir(), 3)
+    require_space(tempfile.gettempdir(), 5)
     if args.questions < 1 or not math.isfinite(args.wait) or args.wait <= 0:
         parser.error("questions and wait must be positive")
     selected = json.loads((ROOT / "bench/longmemeval/subset_100.json").read_text())

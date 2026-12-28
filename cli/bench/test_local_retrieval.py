@@ -35,16 +35,20 @@ class LocalRetrievalTest(unittest.TestCase):
             metrics = score({"a"}, [{"content": "a" if x == 1 else "b"}])
             metrics.update(first_ms=x, repeat_ms=x/2, scored_vectors=1)
             rows.append({"keyword": metrics, "hybrid": metrics, "saved": 1, "vectors": 1})
+        self.assertNotIn("db_deadlocks_total", summary(rows))
+        for row, count in zip(rows, [0, 1, 1, 2]):
+            row["db_deadlocks_total"] = count
+        self.assertEqual(summary(rows)["db_deadlocks_total"], 2)
         result = summary(rows)["hybrid"]
         self.assertEqual(result["first_ms"], {"p50": 2, "p95": 4, "p99": 4})
         self.assertEqual(result["recall@10"], 0.25)
 
     @patch("local_retrieval.shutil.disk_usage")
     def test_disk_guard(self, usage):
-        usage.return_value.free = 2 * 1024**3
+        usage.return_value.free = 4 * 1024**3
         require_space(".")
         with self.assertRaisesRegex(RuntimeError, "GiB"):
-            require_space(".", 3)
+            require_space(".", 5)
 
     def test_fallback_cannot_be_scored_as_hybrid(self):
         with self.assertRaisesRegex(ValueError, "vector scores"):
