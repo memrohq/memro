@@ -1478,8 +1478,13 @@ func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID u
 
 // Bounds on one Evolve run, so its cost doesn't grow with the agent's history.
 const (
-	maxEvolveEpisodes = 50  // episodes folded into one consolidated memory
-	maxEvolveFacts    = 300 // queued changes per manual run
+	maxEvolveEpisodes = 50 // episodes folded into one consolidated memory
+	// Consolidation concatenates verbatim. Keep long conversations as
+	// independent sources with full confidence instead of duplicating them
+	// or truncating corrections. Even a full group fits one API memory.
+	summaryPrefix   = "Consolidated Summary: "
+	maxEpisodeChars = (10000-len(summaryPrefix))/maxEvolveEpisodes - len("; ")
+	maxEvolveFacts  = 300 // queued changes per manual run
 )
 
 // Evolve consolidates recent episodic memories into one semantic memory per
@@ -1543,6 +1548,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 			SELECT id, content, created_at, project_id, count(*) OVER (PARTITION BY project_id) AS group_size FROM memories m
 			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
               AND team_id IS NULL AND COALESCE(project_id,'')=ANY($4::text[])
+              AND char_length(content) <= $5
 			  AND (fact_status IS NULL OR fact_status='confirmed')
                   AND valid_from IS NULL AND valid_until IS NULL
                   AND COALESCE(event_date, document_date, created_at) <= NOW()
@@ -1550,7 +1556,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
 			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
 			 ) recent WHERE group_size >= 3
- ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects)
+ ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects, maxEpisodeChars)
 	if err != nil {
 		return nil, err
 	}
@@ -1594,7 +1600,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		}
 		episodeIDs := g.ids
 		id := uuid.New()
-		consolidated := "Consolidated Summary: " + strings.Join(g.contents, "; ")
+		consolidated := summaryPrefix + strings.Join(g.contents, "; ")
 		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types, project_id)
 			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}', NULLIF($5, ''))`,
