@@ -60,7 +60,7 @@ func TestPercentiles(t *testing.T) {
 
 func TestScale(t *testing.T) {
 	if os.Getenv("SCALE_ROWS") == "" {
-		t.Skip("use bench/scale/run.sh")
+		return // opt in via bench/scale/run.sh
 	}
 	ctx := t.Context()
 	must := func(err error) {
@@ -84,6 +84,11 @@ func TestScale(t *testing.T) {
 		t.Fatal("use bench/scale/run.sh to select a profile directory")
 	}
 	cfg := testdb.Pool(t).Config()
+	reserve := os.Getenv("SCALE_WRITE_RESERVE")
+	if reserve != "" {
+		// Match the server pool default for the paired 0/5 comparison only.
+		cfg.MaxConns = 20
+	}
 	calls := new(counter)
 	cfg.ConnConfig.Tracer = calls
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -129,6 +134,20 @@ func TestScale(t *testing.T) {
 	defer host.Close()
 	provider := embed.New("openai", "fixture", "fixture", "", host.URL, agents+n+8)
 	eng := engine.New(pool, provider, nil)
+	if reserve != "" {
+		limiter, ok := any(eng).(interface{ SetSearchLimit(int, time.Duration) })
+		if !ok {
+			t.Fatal("reserve comparison requires the search limiter from #521")
+		}
+		switch reserve {
+		case "0":
+			limiter.SetSearchLimit(0, 3*time.Second)
+		case "5":
+			limiter.SetSearchLimit(int(cfg.MaxConns)-5, 3*time.Second)
+		default:
+			t.Fatal("SCALE_WRITE_RESERVE must be 0 or 5")
+		}
+	}
 	const k = 10
 	search := func(a owner, query, mode string) ([]domain.SearchResult, error) {
 		r, err := eng.Search(ctx, domain.SearchQuery{AgentID: a.id, ProjectID: "board", Mode: mode, Query: query, Limit: k, ResolveContradictions: true}, a.tenant)
@@ -271,6 +290,10 @@ func TestScale(t *testing.T) {
 			return err
 		}
 	})
+	if reserve != "" {
+		// Limit this comparison to the mixed burst, without unrelated evolution.
+		return
+	}
 	// On branches with incremental upkeep, benchmark a settled catalog.
 	// Seed/import backlog is unrelated to the three new episodes per turn.
 	worker, hasWorker := any(eng).(interface{ RunUpkeep(context.Context) })

@@ -40,3 +40,7 @@ These runs used main at 1cc05a1de on a shared Apple Silicon Mac, Docker PostgreS
 | [1M](scale-1000000.md) | 10 | 1820.60 | 2094.24 | 0.50 | 2.44 | 95.71 |
 
 Each uncached recall used seven SQL statements, versus one on a cache hit. All three runs returned 10/10 exact matches for each probe and marked both historical notes as superseded. Mixed insert p95 exceeded 50 ms in every burst. The 100K run also had unusually high cached latency, which warrants repeating on an idle host. The pre-incremental evolution path compares a bounded shortlist of recent facts. Equal timestamps within seed batches can change which pairs it considers, so its SQL count is workload-dependent.
+
+## Write reserve comparison
+
+On a branch containing the search limiter from #521, run `bench/scale/reserve.sh` with the same disposable database URL, or select the reserve comparison checkbox on the workflow. This option always uses 10K rows, 512 dimensions, 210 agents and 20 connections. It compares no limiter with 15 search slots (five reserved) three times each, alternating the order between pairs. The script configures the engine directly and fails if the limiter is missing. Each burst uses a fresh test database. See the step summary or the printed local report path.
