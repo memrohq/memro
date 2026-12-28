@@ -66,6 +66,19 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 	return v
 }
 
+func (e *Engine) hybridCandidates(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, depth int) ([]float32, []keywordHit, error) {
+	embedCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ready := make(chan []float32, 1)
+	go func() { ready <- e.queryEmbedding(embedCtx, q.Query) }()
+	hits, err := e.keywordHits(ctx, q, tenantID, depth)
+	if err != nil {
+		cancel()
+	}
+	// Join on failure too so no model request outlives its caller.
+	return <-ready, hits, err
+}
+
 // --- Search -----------------------------------------------------------------
 
 // Search runs hybrid semantic + keyword search over all of an agent's
@@ -101,26 +114,34 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	// strong match from one side can still beat weak matches from the other.
 	depth := min(max(q.Limit*5, 50), 100)
 
-	var semantic, keyword []uuid.UUID
+	// Hybrid retrieval can start BM25 while the embedding is in flight.
+	// Keep both database queries sequential to use one connection at a time.
 	var vec []float32
-	if mode != "keyword" {
-		vec = e.queryEmbedding(ctx, q.Query)
+	var hits []keywordHit
+	var err error
+	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
+		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
+	} else {
+		if mode != "keyword" {
+			vec = e.queryEmbedding(ctx, q.Query)
+		}
+		if mode != "semantic" || vec == nil {
+			hits, err = e.keywordHits(ctx, q, tenantID, depth)
+		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	var semantic []uuid.UUID
 	if vec != nil {
-		ids, err := e.semanticIDs(ctx, q, tenantID, vec, depth)
+		semantic, err = e.semanticIDs(ctx, q, tenantID, vec, depth)
 		if err != nil {
 			return nil, err
 		}
-		semantic = ids
 	}
-	if mode != "semantic" || vec == nil {
-		kw, err := e.keywordHits(ctx, q, tenantID, depth)
-		if err != nil {
-			return nil, err
-		}
-		for _, h := range kw {
-			keyword = append(keyword, h.id)
-		}
+	keyword := make([]uuid.UUID, len(hits))
+	for i, h := range hits {
+		keyword[i] = h.id
 	}
 	if q.QueryDecomposition {
 		for _, part := range decomposeQuery(q.Query) {
@@ -179,7 +200,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			perSession = 3
 		}
 	}
-	order, err := e.diversify(ctx, order, selectionScores, q.Limit, perSession, q.MMRDiversity)
+	order, err = e.diversify(ctx, order, selectionScores, q.Limit, perSession, q.MMRDiversity)
 	if err != nil {
 		return nil, err
 	}
@@ -948,18 +969,21 @@ const bm25K1, bm25B = 1.2, 0.75
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	args := []any{q.AgentID, tenantID, q.Query, limit}
 	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
+	// Compute each document frequency once. With stale planner statistics,
+	// inlining dl can rescan all candidates for every matching word.
 	sql := fmt.Sprintf(`WITH corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
+	frequencies AS MATERIALIZED (
+		SELECT w, (SELECT count(*) FROM memories m WHERE %[1]s
+			AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
+		FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w),
 	weights AS (
 		SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
-		FROM (SELECT w, (SELECT count(*) FROM memories m WHERE %[1]s
-			AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
-			FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w) t, corpus c
-		WHERE t.df > 0),
+		FROM frequencies t, corpus c WHERE t.df > 0),
 	cand AS (
 		SELECT m.id, memro_tsv(m.content) AS tsv FROM memories m WHERE %[1]s
 		  AND memro_tsv(m.content) @@ (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)
 		LIMIT 5000),
-	dl AS (SELECT GREATEST(avg(length(tsv)), 1) AS avg FROM cand)
+	dl AS MATERIALIZED (SELECT GREATEST(avg(length(tsv)), 1) AS avg FROM cand)
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
