@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -74,5 +75,73 @@ func TestFullQueueDoesNotReserveDroppedMemory(t *testing.T) {
 	<-ix.queue
 	if !ix.enqueue(second, true) {
 		t.Fatal("dropped task was not eligible for backfill")
+	}
+}
+
+func TestBackfillAdvancesPastOutstandingPage(t *testing.T) {
+	pool := testdb.Pool(t)
+	st := store.New(pool)
+	ctx := t.Context()
+	agent, tenant := uuid.NewString(), domain.DefaultTenantID
+	if err := st.CreateIdentity(ctx, agent, nil, tenant); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(context.Background(), "DELETE FROM agent_identities WHERE id=$1", agent)
+	// More rows than one scan, deliberately tied on creation time.
+	const page = 10 * batchSize
+	if _, err := pool.Exec(ctx, `INSERT INTO memories(id,agent_id,tenant_id,content,memory_type,visibility,created_at)
+ SELECT gen_random_uuid(),$1,$2,'fact '||i,'semantic','private',now() FROM generate_series(1,$3::int) i`, agent, tenant, page+1); err != nil {
+		t.Fatal(err)
+	}
+	ix := New(st, embed.New("openai", "fixture", "local-only", "", "http://127.0.0.1", 0))
+	defer func() { metrics.EmbeddingQueue.Sub(float64(len(ix.queue))) }()
+	ix.backfill(ctx)
+	if got := len(ix.queue); got != page {
+		t.Fatalf("first pass queued %d", got)
+	}
+	ix.backfill(ctx)
+	if got := len(ix.queue); got != page+1 {
+		t.Fatalf("second pass queued %d total, outstanding first page blocked remaining jobs", got)
+	}
+	// Simulate a failed first job, then wrap and retry it.
+	failed := <-ix.queue
+	metrics.EmbeddingQueue.Dec()
+	delete(ix.pending, failed.memoryID)
+	ix.backfill(ctx)
+	if len(ix.queue) != page+1 || ix.pending[failed.memoryID] != 1 {
+		t.Fatal("did not revisit a failed job on wrap")
+	}
+}
+
+func TestBackfillDoesNotBlockLiveWrites(t *testing.T) {
+	pool := testdb.Pool(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "LOCK TABLE memory_embeddings IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 1)
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer model.Close()
+	ix := New(store.New(pool), embed.New("openai", "fixture", "local-only", "", model.URL, 0))
+	ix.Enqueue(uuid.New(), "fresh", domain.DefaultTenantID, "live write")
+	done := make(chan struct{})
+	go func() { defer close(done); ix.Run(ctx) }()
+	defer func() { cancel(); tx.Rollback(context.Background()); <-done }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a blocked backfill query stalled a live embedding")
 	}
 }
