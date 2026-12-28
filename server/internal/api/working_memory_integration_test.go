@@ -55,10 +55,22 @@ func TestWorkingMemory(t *testing.T) {
 	if got := read(other, "shop@feat/coupons"); len(got.Lines) != 0 {
 		t.Fatalf("another account read it: %+v", got)
 	}
-	code, b = call(key, "POST", "/coordination/working-memory/finish", map[string]any{"key": "shop@feat/coupons"})
+	code, b = call(key, "POST", "/coordination/working-memory/finish", map[string]any{"key": "shop@feat/coupons", "project_id": "github.com/acme/shop"})
 	e.must(200, code, b, "finish")
-	if !strings.Contains(string(b), `"finished_at":"`) {
-		t.Fatalf("finish = %s", b)
+	if !strings.Contains(string(b), `"finished_at":"`) || !strings.Contains(string(b), `"promoted":1`) {
+		t.Fatalf("finish promotes the one decision: %s", b)
+	}
+	var content, project, source string
+	if err := e.st.Pool.QueryRow(t.Context(), `SELECT content, project_id, metadata->>'source' FROM memories WHERE metadata->>'key' = 'shop@feat/coupons'`).Scan(&content, &project, &source); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(content, "Use integer cents") || project != "github.com/acme/shop" || source != "working_memory" {
+		t.Fatalf("promoted memory: %q %q %q", content, project, source)
+	}
+	code, b = call(key, "POST", "/coordination/working-memory/finish", map[string]any{"key": "shop@feat/coupons", "project_id": "github.com/acme/shop"})
+	e.must(200, code, b, "finish again")
+	if !strings.Contains(string(b), `"promoted":0`) {
+		t.Fatalf("a second finish promotes nothing: %s", b)
 	}
 	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE working_memory SET expires_at = NOW() - INTERVAL '1 second'`); err != nil {
 		t.Fatal(err)

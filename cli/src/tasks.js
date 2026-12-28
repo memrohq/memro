@@ -58,7 +58,7 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
 /** Parse and execute the public task command against /coordination/tasks. */
 // `session` names the agent running the command, so the server can tell it
 // when a task it handed out is done and tell its worker the review (#492).
-export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", fetchImpl = fetch, out = console.log } = {}) {
+export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -226,7 +226,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     const result = await call(`/${encodeURIComponent(id)}/finish`, { method: "POST", json });
     // The task's working memory (ADR 0056) goes a few days after it ends.
     if (/^tsk_\w+$/.test(id)) await fetchImpl(`${api}/coordination/working-memory/finish`, {
-      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ key: id }),
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ key: id, ...(project ? { project_id: project } : {}) }),
     }).catch(() => {});
     out(result);
     return result;
