@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "../src/child.js";
+import { execFile, execFileSync } from "../src/child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -98,7 +98,6 @@ test("moving an offline machine to an account without memory keeps its memories 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const api = `http://127.0.0.1:${server.address().port}`;
-  const { execFile } = await import("node:child_process");
   await new Promise((resolve) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex", "--no-memory"],
     { env, cwd: env.HOME, timeout: 30000 }, resolve));
   assert.ok(!posted.some((p) => p.includes("/memories/batch")), "offline memories were uploaded: " + posted.join(", "));
