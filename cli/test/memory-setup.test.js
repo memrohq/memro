@@ -30,15 +30,16 @@ test("Cloud leaves search to the service without probing local software", async 
   assert.match(answer.disclosure, /Memro Cloud/);
 });
 
-test("a computer without Docker can use a local file without probing models", async () => {
-  const { prompts, options } = setup("light");
-  const answer = await chooseMemorySetup({ ...options, discover: unused,
+test("a computer without Docker can use a local file without starting services", async () => {
+  const { prompts, options } = setup("light", "keywords");
+  const answer = await chooseMemorySetup({ ...options,
     server: () => ({ available: false, reason: "Docker unavailable" }) });
   assert.equal(answer.storage, "light");
   assert.equal(answer.embeddings, "keywords");
   assert.deepEqual(prompts[0].items.map(item => item.value), ["light"]);
   assert.match(prompts[0].items[0].hint, /Docker unavailable/);
-  assert.equal(prompts.length, 1);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].items[0].value, "keywords");
 });
 
 test("storage and search can both be cancelled without starting anything", async () => {
@@ -63,10 +64,10 @@ test("search choices describe the download and disclose provider data flows", as
   }
 });
 
-test("no keys or Ollama means only local download and keyword options", async () => {
+test("missing keys are explained and Ollama is hidden without a model", async () => {
   const { prompts, options } = setup("docker", "keywords");
   await chooseMemorySetup({ ...options, discover: async () => ({}) });
-  assert.deepEqual(prompts[1].items.map(i => i.value), ["local", "keywords"]);
+  assert.deepEqual(prompts[1].items.filter(i => !i.needs).map(i => i.value), ["local", "keywords"]);
 });
 
 test("Docker detection never contacts a remote engine or pulls an image", () => {
@@ -111,7 +112,7 @@ test("repeat setup offers only storage that can reuse the active connection", as
   const env = { MEMRO_LOCAL_IMAGE: "fixture" };
   const server = docker => () => localServerOption({ home, env, docker });
   fs.writeFileSync(credentials, JSON.stringify({ mode: "local" }));
-  const light = setup("light");
+  const light = setup("light", "keywords");
   await chooseMemorySetup({ ...light.options, server: server(unused) });
   assert.deepEqual(light.prompts[0].items.map(i => i.value), ["light"]);
   assert.match(light.prompts[0].items[0].hint, /MEMRO_HOME/);
