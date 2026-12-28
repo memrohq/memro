@@ -14,6 +14,7 @@
 // makes. ~/.memro/local.json holds its port and token; `memro local on|off`
 // sets "enabled".
 
+import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -261,7 +262,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         l.pid = 0;
       } else if (t - l.parentSince >= 1000) l.pid = candidate;
     }
-    if (fresh || intent) changed(session);
+    if (fresh || intent || status) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
     if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
@@ -462,10 +463,17 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       return true;
     } catch { return false; }
   };
+  const feed = runtimeFeed(() => c.routes["GET /coordination/active"]({})[1].claims);
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
-    onChange: (session) => { saveTimer ||= setTimeout(save, 200); if (session !== null) conflictMonitor?.changed({ session }); },
+    onChange: (session) => {
+      saveTimer ||= setTimeout(save, 200);
+      if (session !== null) {
+        conflictMonitor?.changed({ session });
+        feed.changed();
+      }
+    },
   });
   const syncMode = createSyncModeController();
   let lastSync = { status: null, reason: "no cloud sync attempted yet" };
@@ -482,9 +490,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   const memory = cloud ? null : createLocalMemory();
   const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
   const server = http.createServer(async (req, res) => {
-    openRequests++;
+    // A watch must not keep the old coordinator alive across an account change.
+    const watch = req.method === "GET" && req.url === "/coordination/runtime/stream";
+    if (!watch) openRequests++;
     res.once("close", () => {
-      openRequests--;
+      if (!watch) openRequests--;
       if (pendingRestart) checkForUpdate();
     });
     const send = (code, body) => {
@@ -503,6 +513,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
+    if (watch) return feed.subscribe(res);
     if (req.method === "POST" && url.pathname === "/coordination/conflicts/changed") {
       let session = "";
       let raw = "";
@@ -745,6 +756,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(homeTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
+    feed.close();
     server.close(after);
     server.closeIdleConnections?.();
   }

@@ -69,6 +69,10 @@ Usage
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
+  memro agent list           Local coordinator snapshot as JSON
+  memro agent inspect <id>   Session state, current task and file claims
+  memro agent wait <id> --until blocked|idle|working|completed|failed|stopped|disconnected
+  memro events --watch       Live runtime transitions as JSON lines
   npx memro-cli agents       Show tasks, branches, files and results by machine
   npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
                              and review from the CLI; reuses the desktop app's sign-in
@@ -260,7 +264,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1940,6 +1944,15 @@ async function runCommand(opts) {
     case "status": return status(opts);
     case "doctor": return doctor(opts);
     case "disconnect": return disconnect(opts);
+    case "events":
+    case "agent": {
+      if ((opts.command === "events") !== (opts.args[0] === "--watch")) throw Error("Use memro events --watch.");
+      const { agentCommand } = await import("./agent-events.js");
+      return agentCommand(opts.args, async () => {
+        if (!readLocal().enabled) throw Error("Enable local coordination with memro local on or memro connect --offline.");
+        return await offlineCoordinator() && readLocal();
+      });
+    }
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
