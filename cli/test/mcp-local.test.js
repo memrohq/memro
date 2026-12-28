@@ -136,3 +136,52 @@ test("recall budgets include UTF-8, JSON escapes and provenance without merging 
     assert.ok(Buffer.byteLength(JSON.stringify(packed)) <= 4 * budget);
   }
 });
+
+test("Docker MCP refuses other accounts, stale ports and redirects without exposing the key", async t => {
+  const { createServer } = await import("node:http");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-mcp-stack-"));
+  const folder = path.join(home, ".memro");
+  fs.mkdirSync(path.join(folder, "stack"), { recursive: true });
+  const env = { ...process.env, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off" };
+  delete env.MEMRO_API_KEY;
+  delete env.MEMRO_API_URL;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(302, { location: "/unexpected" });
+    res.end();
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const api_url = "http://127.0.0.1:" + port;
+  const api_key = "test-only-never-echo";
+  const settings = path.join(folder, "stack", "settings.json");
+  const credentials = path.join(folder, "credentials.json");
+  const probe = () => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [cli, "mcp"], { env, cwd: home, timeout: 15000 }, (err, out) => {
+      if (err) return reject(err);
+      resolve(out);
+    });
+    child.stdin.end(JSON.stringify({ jsonrpc: "2.0", id: 1, ...call("get_active_work") }) + "\n");
+  });
+  async function refused() {
+    const out = await probe();
+    assert.equal(JSON.parse(out).result.isError, true);
+    assert.ok(!out.includes(api_key));
+  }
+  fs.writeFileSync(credentials, JSON.stringify({ api_url, api_key }));
+  await refused();
+  fs.writeFileSync(credentials, JSON.stringify({ api_url, api_key, local_stack: "one" }));
+  for (const value of [{ port, project: "two" }, { port: port + 1, project: "one" }]) {
+    fs.writeFileSync(settings, JSON.stringify(value));
+    await refused();
+  }
+  assert.deepEqual(requests, []);
+  fs.writeFileSync(settings, JSON.stringify({ port, project: "one" }));
+  await refused();
+  assert.deepEqual(requests, ["/coordination/active"]);
+});

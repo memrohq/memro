@@ -40,6 +40,73 @@ If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.
 
+### Preview the single-user Docker server
+
+Use this for the Go API, local PostgreSQL and a persistent task board.
+This preview needs a trusted image built from a server checkout containing
+`memro-api local-init`. The 0.1.14 image predates that command. From the
+repository root, with Docker Compose v2 and the CLI installed, run
+
+```sh
+docker build -t memro-local:dev server
+export MEMRO_LOCAL_IMAGE=memro-local:dev
+memro local up --client codex,claude-code --embeddings local
+memro local status
+memro remember "Use pnpm for this project"
+memro recall pnpm
+memro agents
+memro local down
+```
+
+The first start may download images. The server listens on a loopback port and
+keeps its database and files in named Docker
+volumes. Starting again reuses the same identity and data. Back up the
+volumes and your Memro credentials together. Keep the local keychain entry
+if one was created.
+
+Choose a search option at first startup with `--embeddings`. Interactive
+setup asks once. With no prompt and no flag, Memro looks for a supported
+embedding model installed in Ollama, then falls back to keyword search.
+
+| Option | What happens |
+| --- | --- |
+| `keywords` | PostgreSQL text search, no embedding model or external API |
+| `local` | Downloads a checksum-verified [BGE small English Q8 model](https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf) (36.8 MB) and a pinned [llama.cpp](https://github.com/ggml-org/llama.cpp) CPU container. The model has no published port. |
+| `ollama` | Uses a supported installed local model via the Docker host bridge. Ollama must be reachable from Docker. |
+| `openai` or `voyage` | Sends memory and query text to the chosen provider and may incur charges. Set `OPENAI_API_KEY` or `VOYAGE_API_KEY` respectively at startup. Docker administrators can inspect the container environment. |
+
+A key in the environment never selects a cloud provider automatically.
+If the model is unavailable, saves and keyword search continue. Run
+`memro local up` again to retry the saved choice. The indexer backfills
+missing vectors. Ollama restarts reuse the saved model even if the installed
+model list changes order. `memro local status` reports the configured model,
+a keyword-only startup or a stopped model container. It does not send a
+test query to the provider. Switching an existing installation to another model is
+not supported in this preview.
+
+Setup refuses to replace an existing connection. To try it separately,
+set `MEMRO_HOME` to an empty private directory for all of these commands,
+and unset `MEMRO_API_KEY` and `MEMRO_API_URL`.
+
+Choose tools interactively or use `--client`. The installed MCP server reads
+the local credential when a tool runs. Agent configuration contains no API
+key. Restart configured tools after setup. Existing remote entries and offline
+journals stay unchanged. When using a custom `MEMRO_HOME`, launch your tools
+with that same environment. Without a terminal, omit `--client` and `--yes`
+to start the CLI server alone.
+
+For a local handoff, use the session IDs from `memro agents`. A worker
+can pick up an assignment after a server restart, and the assigning agent
+receives the completion note through its hooks. For tasks dispatched with
+`--review agent`, the assigning agent can request changes. The worker's
+session recovers the latest correction after compaction. The local API key
+cannot grant human approval.
+
+To test from the repository root with `MEMRO_LOCAL_IMAGE` set, run
+`node cli/e2e/local-stack.mjs`. It uses a temporary home, a separate
+Compose project and keyword search. It simulates worker transitions and
+checks the installed hooks and MCP tools without calling a model.
+
 ## Repository rules
 
 ```bash
