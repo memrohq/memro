@@ -120,7 +120,7 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   // so falling back to a package-local coordinator cannot pass this test.
   const source = fs.readFileSync(entry, "utf8").replace("port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT", "port: 0");
   assert.match(source, /serve\(\{ port: 0/);
-  fs.writeFileSync(entry, source + '\nfs.writeFileSync("launched", "yes");\n');
+  fs.writeFileSync(entry, source + '\nfs.writeFileSync(new URL("./launched", import.meta.url), "yes");\n');
   const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
     { cwd: home, env: { ...process.env, MEMRO_DISABLE_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 15000 });
   assert.deepEqual(JSON.parse(output), []);

@@ -415,7 +415,8 @@ async function offlineCoordinator({ installed = false } = {}) {
       script = path.join(hooks, "memro-local.mjs");
       if (!fs.existsSync(script)) installHookFiles(hooks);
     }
-    const child = spawn(process.execPath, [script], { cwd: path.dirname(script), detached: true, stdio: "ignore" });
+    // Windows keeps the child’s working directory locked until it exits.
+    const child = spawn(process.execPath, [script], { cwd: path.parse(script).root, detached: true, stdio: "ignore" });
     child.on("error", () => {});
     child.unref();
     for (let i = 0; i < 20 && !target; i++) {
