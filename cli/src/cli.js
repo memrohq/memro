@@ -13,6 +13,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSession
 
 import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
+import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
@@ -818,24 +819,27 @@ function enableLocalCoordination() {
  * the account. Claims and statuses sync on their own once it runs again;
  * messages expire within hours, so they stay behind. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
-  let memories = [];
-  try { memories = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* nothing remembered offline */ }
-  if (!Array.isArray(memories)) memories = [];
+  const transfer = pendingTransfer(file);
+  const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
+  if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
   let moved = 0;
-  for (let i = 0; i < memories.length; i += 500) {
-    const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
-      content: m.content, memory_type: m.memory_type || "semantic",
-      ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
-      ...(m.created_at ? { document_date: m.created_at } : {}),
-      ...(m.session_id && { session_id: m.session_id }),
-      metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
-    }));
-    if (!items.length) continue;
-    const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
-    if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
-    moved += items.length;
-  }
-  if (memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
+  try {
+    for (let i = 0; i < memories.length; i += 500) {
+      const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
+        content: m.content, memory_type: m.memory_type || "semantic",
+        ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
+        ...(m.created_at ? { document_date: m.created_at } : {}),
+        ...(m.session_id && { session_id: m.session_id }),
+        metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
+      }));
+      if (!items.length) continue;
+      const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
+      if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
+      transfer?.acknowledge(i + 500);
+      moved += items.length;
+    }
+  } finally { transfer?.close(); }
+  if (!transfer && memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
   if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
   out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
   return moved;
@@ -1107,7 +1111,7 @@ async function connect(opts) {
   enableLocalCoordination();
   // Offline memories move only with memory on, from a later connect too: the
   // file stays until it is moved, then it is renamed so nothing is sent twice.
-  const pendingMemories = fs.existsSync(memoryFile());
+  const pendingMemories = hasPendingMemories(memoryFile());
   if (creds?.api_key && opts.memory && (wasOffline || pendingMemories)) await importOffline(creds);
   else if (creds?.api_key && (wasOffline || pendingMemories)) {
     // Coordination only: the coordinator restarts to sync with the account.

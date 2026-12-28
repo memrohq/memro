@@ -111,7 +111,9 @@ test("local MCP-style saves can explicitly correct an earlier memory across rest
   const reopened = createLocalMemory({ file });
   assert.deepEqual(reopened.search({ query: "dollars", project_id: "shop" })[1].results, []);
   assert.equal(reopened.search({ query: "invoices", project_id: "shop" })[1].results.length, 1);
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 3);
+  assert.equal(reopened.search({ query: "euros", project_id: "bank" })[1].results.length, 1);
+  store.close();
+  reopened.close();
 });
 
 test("bounded ranking matches a full stable sort after project boosts and corrections", () => {

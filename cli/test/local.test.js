@@ -539,7 +539,7 @@ test("offline memory never drops anything, however many there are", async () => 
   assert.equal(saved.stored, 6001);
   assert.equal(mem.search({ query: "number0" })[1].results[0].id, "m0", "the oldest is still there");
   assert.equal(createLocalMemory({ file }).search({ query: "newest" })[1].results[0].content, "the newest one", "and the newest survives a restart");
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 6001);
+  assert.equal(createLocalMemory({ file }).search({ query: "number5999" })[1].results[0].id, "m5999");
   assert.equal(fs.existsSync(file + ".tmp"), false);
 });
 
@@ -554,7 +554,7 @@ test("an unreadable memory file is kept aside, never overwritten", async (t) => 
   const mem = createLocalMemory({ file, now: () => 42 });
   assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
   mem.remember({ content: "a fresh start" });
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 1);
+  assert.equal(createLocalMemory({ file }).search({ query: "fresh" })[1].results.length, 1);
 });
 
 test("cloud adoption retains the remote copy until a checkpoint succeeds", async () => {
