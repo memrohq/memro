@@ -57,7 +57,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 	vec[0] = 1
 	q := domain.SearchQuery{AgentID: small.String(), ProjectID: "wanted"}
 	const k = 10
-	ids, err := e.semanticIDs(ctx, q, small, vec, k)
+	ids, err := e.semanticIDs(ctx, q, small, vec, k, make(map[uuid.UUID]bool))
 	if err != nil || len(ids) != k {
 		t.Fatalf("small tenant got %d of %d: %v", len(ids), k, err)
 	}
@@ -71,7 +71,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 		}
 		previous = n
 	}
-	if ids, err := e.semanticIDs(ctx, q, small, vec, 20); err != nil || len(ids) != 15 {
+	if ids, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
 		t.Fatalf("expected all 15 eligible rows, got %d: %v", len(ids), err)
 	}
 	if installed != e.iterativeScans(ctx) {
@@ -94,7 +94,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 		t.Fatal("other tenants cannot contribute to account size")
 	}
 	e.SetHNSWMinDocuments(1)
-	if ids, err := e.semanticIDs(ctx, q, small, vec, 20); err != nil || len(ids) != 15 {
+	if ids, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
 		t.Fatalf("filtered index fallback got %d: %v", len(ids), err)
 	}
 	tx, err := pool.Begin(ctx)

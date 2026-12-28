@@ -974,14 +974,14 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
 	defer since(ctx, "vector", time.Now())
 	if e.useHNSW(ctx, q, tenantID, len(vec)) {
-		ids, err := e.queryVectors(ctx, q, tenantID, vec, limit, true)
+		ids, err := e.queryVectors(ctx, q, tenantID, vec, limit, true, trusted)
 		if err != nil || len(ids) >= limit {
 			return ids, err
 		}
 		// A selective tenant/project filter can exhaust the iterative scan.
 		// Repeat exactly with identical scope instead of returning a short page.
 	}
-	return e.queryVectors(ctx, q, tenantID, vec, limit, false)
+	return e.queryVectors(ctx, q, tenantID, vec, limit, false, trusted)
 }
 
 type keywordHit struct {

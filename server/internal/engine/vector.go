@@ -42,16 +42,16 @@ func vectorQuery(q domain.SearchQuery, tenant uuid.UUID, vec []float32, model st
 	from := ` FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE ` + where
 	if !indexed {
 		// The uncast expression cannot use the approximate expression index.
-		return "SELECT m.id" + from + " ORDER BY e.embedding <=> $3 LIMIT $5", args
+		return "SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance" + from + " ORDER BY e.embedding <=> $3 LIMIT $5", args
 	}
 	// Use constants from the supported dimension list even for generic plans.
 	// Relaxed scans may emit candidates out of order. Re-sort the bounded
 	// materialized result with a distinct expression (also required on PG17).
 	return fmt.Sprintf(`WITH nearest AS MATERIALIZED (
- SELECT m.id, e.embedding::vector(%[1]d) <=> $3::vector AS distance %[2]s
+ SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false) AS trusted, e.embedding::vector(%[1]d) <=> $3::vector AS distance %[2]s
  AND e.dims=%[1]d AND vector_dims(e.embedding)=%[1]d
  ORDER BY e.embedding::vector(%[1]d) <=> $3::vector LIMIT $5
- ) SELECT id FROM nearest ORDER BY distance + 0`, len(vec), from), args
+ ) SELECT id,trusted,distance FROM nearest ORDER BY distance + 0`, len(vec), from), args
 }
 
 // Cache only a successful capability check. A cancelled first request
@@ -70,14 +70,14 @@ func (e *Engine) iterativeScans(ctx context.Context) bool {
 	return enabled
 }
 
-func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, vec []float32, limit int, indexed bool) ([]uuid.UUID, error) {
+func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, vec []float32, limit int, indexed bool, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
 	sql, args := vectorQuery(q, tenant, vec, e.embed.Model(), limit, indexed)
 	if !indexed {
 		rows, err := e.pool.Query(ctx, sql, args...)
 		if err != nil {
 			return nil, fmt.Errorf("semantic search: %w", err)
 		}
-		return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		return vectorIDs(rows, trusted)
 	}
 	// SET LOCAL applies only to this batch's implicit transaction.
 	batch := &pgx.Batch{}
@@ -92,9 +92,31 @@ func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant 
 	if err != nil {
 		return nil, err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	ids, err := vectorIDs(rows, trusted)
 	if err != nil {
 		return nil, err
 	}
 	return ids, results.Close()
+}
+
+// Prefer supported facts only on distance ties, after the bounded index
+// scan. A second ORDER BY key inside nearest would prevent HNSW use.
+func vectorIDs(rows pgx.Rows, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
+	distances := make(map[uuid.UUID]float64)
+	ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
+		var id uuid.UUID
+		var supported bool
+		var distance float64
+		if err := row.Scan(&id, &supported, &distance); err != nil {
+			return id, err
+		}
+		trusted[id] = supported
+		distances[id] = distance
+		return id, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	preferEvidence(ids, distances, trusted)
+	return ids, nil
 }

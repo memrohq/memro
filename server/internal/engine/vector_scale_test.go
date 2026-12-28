@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
+
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/testdb"
 )
@@ -86,7 +86,7 @@ func TestVectorCrossover(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+				ids, err := vectorIDs(rows, make(map[uuid.UUID]bool))
 				if err != nil {
 					t.Fatal(err)
 				}
