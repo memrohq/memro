@@ -23,6 +23,8 @@ const tools = [
   }, ["content"]),
   tool("recall", "Find local memories by keyword.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
+    token_budget: { type: "integer", minimum: 16, maximum: 1000000,
+      description: "Fit whole results in about N tokens (4 UTF-8 bytes each). Increase if budget_exceeded." },
   }, ["query"]),
   tool("get_active_work", "List local agents, claims and intents.", {}),
   tool("claim_task", "Claim a file or task on this machine.", {
@@ -90,6 +92,37 @@ function conversationID(label) {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
+// Count the complete compact JSON, including attribution, escaping and commas.
+// Never cut a fact in half: a later sentence may qualify or negate it.
+export function fitRecallBudget(rows, budget) {
+  const results = [];
+  const seen = new Set();
+  let remaining = budget * 4 - Buffer.byteLength('{"results":[]}');
+  const costs = [];
+  for (const row of rows) {
+    if (row.is_superseded || row.superseded_by) continue;
+    const key = JSON.stringify([row.project_id, row.memory_type, row.saved_by, row.content]);
+    if (seen.has(key)) continue;
+    const bytes = Buffer.byteLength(JSON.stringify(row));
+    costs.push(bytes);
+    seen.add(key);
+    remaining -= bytes + (results.length ? 1 : 0);
+    results.push(row);
+  }
+  if (remaining >= 0) return { results };
+
+  // Only reserve the warning when something actually has to be omitted.
+  remaining = budget * 4 - Buffer.byteLength('{"results":[],"budget_exceeded":true}');
+  const kept = [];
+  for (let i = 0; i < results.length; i++) {
+    const bytes = costs[i] + (kept.length ? 1 : 0);
+    if (bytes > remaining) continue;
+    remaining -= bytes;
+    kept.push(results[i]);
+  }
+  return { results: kept, budget_exceeded: true };
+}
+
 async function call(name, args, session) {
   validate(name, args);
   if (name === "get_active_work") return request("/coordination/active");
@@ -106,11 +139,13 @@ async function call(name, args, session) {
   }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.
+  // Match hosted recall's bounded shortlist and respect an explicit limit.
+  const limit = args.limit ?? Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30)));
   const found = await request("/search?" + new URLSearchParams({
-    query: args.query, limit: String(args.limit ?? 10), project_id: project_id || session,
+    query: args.query, limit: String(limit), project_id: project_id || session,
   }));
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  return found;
+  return args.token_budget ? fitRecallBudget(found.results, args.token_budget) : found;
 }
 
 export async function serveMCP() {

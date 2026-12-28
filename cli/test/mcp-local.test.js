@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { execFile, execFileSync } from "../src/child.js";
 import { readLocal, serve } from "../src/local.js";
 import { readServer } from "../src/doctor.js";
+import { fitRecallBudget } from "../src/mcp-local.js";
 import { CLIENTS } from "../src/clients.js";
 
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
@@ -82,6 +83,28 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.equal(oversized.result.isError, true);
   assert.deepEqual(body(globalOnly).results, []);
 
+  // A top-ranked long note must not crowd out shorter complete facts.
+  const note = "東京 " + "zirconium ".repeat(900);
+  const fact = '東京 zirconium code is "A1"';
+  const args = { query: "zirconium", project_id: "shop" };
+  const [, , , , , full, small, tiny, invalidBudget] = await run(entry.args,
+    call("remember", { content: fact, project_id: "shop", holder_session: "codex:1234abcd" }),
+    call("remember", { content: fact, project_id: "shop", holder_session: "codex:1234abcd" }),
+    call("remember", { content: note, project_id: "shop" }),
+    call("recall", args), call("recall", { ...args, token_budget: 200 }),
+    call("recall", { ...args, token_budget: 16 }), call("recall", { ...args, token_budget: -1 }));
+  assert.equal(body(full).results.length, 3);
+  assert.equal(body(full).results[0].content, note.trim());
+  assert.deepEqual(body(small).results.map(row => row.content), [fact]);
+  assert.equal(body(small).results[0].saved_by, "codex:1234abcd");
+  assert.ok(body(small).results[0].id);
+  assert.equal(body(small).budget_exceeded, true);
+  const size = response => Buffer.byteLength(response.result.content[0].text);
+  t.diagnostic(`Local recall fixture: ${size(full)} bytes full, ${size(small)} bytes budgeted`);
+  assert.ok(size(small) <= 4 * 200);
+  assert.deepEqual(body(tiny), { results: [], budget_exceeded: true });
+  assert.equal(invalidBudget.result.isError, true);
+
   // Restart from the installed entry point with no CLI or package lookup.
   // Reuse this fixture's ephemeral port and remove its home at teardown.
   server.close();
@@ -98,4 +121,18 @@ test("offline connect installs a local MCP server and new sessions recall acknow
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.fail("the coordinator outlived its deleted test home");
+});
+
+test("recall budgets include UTF-8, JSON escapes and provenance without merging distinct facts", () => {
+  const base = { content: '東京 "A"\n'.repeat(5), project_id: "shop", saved_by: "agent-a" };
+  const rows = [base, { ...base, content: base.content.toLowerCase() },
+    { ...base, project_id: "" }, { ...base, saved_by: "agent-b" }];
+  const exact = Math.ceil(Buffer.byteLength(JSON.stringify({ results: rows })) / 4);
+  const candidates = [{ ...base, is_superseded: true, content: "obsolete" }, ...rows, { ...base }];
+  assert.deepEqual(fitRecallBudget(candidates, exact), { results: rows });
+  for (let budget = 16; budget < exact; budget++) {
+    const packed = fitRecallBudget(candidates, budget);
+    assert.equal(packed.budget_exceeded, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(packed)) <= 4 * budget);
+  }
 });
