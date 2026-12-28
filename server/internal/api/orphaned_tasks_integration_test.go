@@ -34,7 +34,7 @@ func TestOrphanedTasksTellTheCreator(t *testing.T) {
 		SELECT scope_key, 'mac', 'codex:synced', 'agents/codex:synced', NOW() FROM coordination_tasks WHERE id = $1`, synced); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_tasks SET updated_at = NOW() - INTERVAL '2 hours'`); err != nil {
+	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_tasks SET updated_at = NOW() - INTERVAL '2 hours' WHERE id = ANY($1)`, []string{gone, alive, synced, person}); err != nil {
 		t.Fatal(err)
 	}
 	inbox := func() string {
@@ -43,15 +43,25 @@ func TestOrphanedTasksTellTheCreator(t *testing.T) {
 		return string(b)
 	}
 
-	if n := api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute); n != 1 {
-		t.Fatalf("reported %d tasks, want only the one whose agent is gone", n)
+	// Other tests share the database: check this test's tasks, not the total.
+	reported := func(id string) int {
+		var n int
+		if err := e.st.Pool.QueryRow(t.Context(), `SELECT count(*) FROM coordination_task_events WHERE task_id = $1 AND event_type = 'assignee_gone'`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute)
+	if reported(gone) != 1 || reported(alive)+reported(synced)+reported(person) != 0 {
+		t.Fatalf("reported gone=%d alive=%d synced=%d person=%d, want only the gone one", reported(gone), reported(alive), reported(synced), reported(person))
 	}
 	got := inbox()
 	if !strings.Contains(got, gone) || !strings.Contains(got, "codex:gone, which has had no live status") || strings.Contains(got, alive) ||
 		strings.Contains(got, synced) || strings.Contains(got, person) {
 		t.Fatalf("creator inbox = %s", got)
 	}
-	if n := api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute); n != 0 {
-		t.Fatalf("reported again: %d", n)
+	api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute)
+	if reported(gone) != 1 {
+		t.Fatalf("reported again: %d", reported(gone))
 	}
 }
