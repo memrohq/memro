@@ -207,7 +207,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         const at = now();
         const status = { ...l.status, state: "crashed", event_at_ms: at, state_since: iso(at), waiting_reason: null,
           summary: l.status.summary || "Agent process exited unexpectedly." };
-        history = [...history.filter((item) => item.resource !== l.resource), { resource: l.resource, session: l.session,
+        history = [...history.filter((item) => item.resource !== l.resource), { lease_id: l.id, resource: l.resource, session: l.session,
           since: iso(l.created), released_at: iso(at), repo_id: l.repo_id || "", sync_mode: syncMode,
           intent: shareIntents ? `crashed` : "crashed", status: shareIntents ? status : lifecycleStatus(status) }].slice(-500);
         drop(l.resource);
@@ -288,7 +288,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (!l || l.session !== session) return [404, "Active lease not found or not owned by caller"];
     if (resource.startsWith("agents/") && l.status && ["finished", "stopped", "crashed"].includes(l.status.state)) {
       history = [...history.filter((item) => item.resource !== resource), {
-        resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
+        lease_id: l.id, resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
         intent: shareIntents ? l.intent : l.status.state,
         status: shareIntents ? l.status : lifecycleStatus(l.status),
       }].slice(-500);
@@ -311,7 +311,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function active() {
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
-    const finished = history.filter(h => !h.resumed).map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
+    const finished = history.filter(h => !h.resumed).map((h) => ({ lease_id: h.lease_id, agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
@@ -413,6 +413,24 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return true;
   }
 
+  function endSession(session, observed) {
+    // A terminal probe awaited a process outside the coordinator. Only
+    // complete the exact local lease and heartbeat that it observed.
+    const current = alive(leases.get(observed.resource));
+    if (!current || observed.machine || current.id !== observed.lease_id || current.session !== session ||
+        iso(current.heartbeat) !== observed.heartbeat_at || observed.resource !== "agents/" + session) return;
+    const at = now();
+    const status = { ...current.status, state: "finished", event_at_ms: at, state_since: iso(at), ended_how: "terminal closed" };
+    const [, result] = claim({ resource: observed.resource, session_id: session, repo_id: current.repo_id || "",
+      intent: "finished · terminal closed", status, ttl_seconds: 7200 });
+    if (!result.granted || result.ignored) return;
+    for (const held of live()) {
+      if (held.session === session && !held.resource.startsWith("agents/")) {
+        release({ resource: held.resource, session_id: session });
+      }
+    }
+  }
+
   const snapshot = () => { trimHistory(); return { leases: live(), history, handoffs: [...handoffs], events: events.slice() }; };
   const setSyncMode = (mode) => {
     if (mode !== "fast" && mode !== "batch") return;
@@ -420,7 +438,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     syncMode = mode;
     changed(null);
   };
-  return { routes, syncPayload, controllableRuns, adopt, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
+  return { routes, syncPayload, controllableRuns, adopt, endSession, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
     projectRepoIDs: () => remote.project_repo_ids || [] };
 }
 
@@ -461,14 +479,22 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
   let saveTimer = null;
   let conflictMonitor = null;
-  const save = () => {
+  const save = (durable = false) => {
     clearTimeout(saveTimer);
     saveTimer = null;
     try {
       const file = stateFile();
       const tmp = file + ".tmp-" + process.pid;
-      fs.writeFileSync(tmp, JSON.stringify(c.snapshot()), { mode: 0o600 });
+      const fd = fs.openSync(tmp, "w", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(c.snapshot()));
+        if (durable) fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, file);
+      if (durable && process.platform !== "win32") {
+        const dir = fs.openSync(path.dirname(file), "r");
+        try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+      }
       return true;
     } catch { return false; }
   };
@@ -553,15 +579,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     getClaims: () => c.routes["GET /coordination/active"]({})[1].claims,
     cloud,
     fetchImpl,
-    async endSession(session, claim) {
-      const status = { ...(claim.status || {}), state: "finished", event_at_ms: Date.now(), state_since: new Date().toISOString(), ended_how: "terminal closed" };
-      c.routes["POST /coordination/claim"]({ resource: claim.resource, session_id: session, repo_id: claim.repo_id || "",
-        intent: "finished · terminal closed", status, ttl_seconds: 7200 });
-      const claims = c.routes["GET /coordination/active"]({})[1].claims;
-      for (const held of claims.filter((item) => item.session_id === session && !String(item.resource).startsWith("agents/"))) {
-        c.routes["POST /coordination/release"]({ resource: held.resource, session_id: session, status: "completed" });
-      }
-    },
+    endSession: c.endSession,
     setConflicts(session, conflicts) {
       persistConflicts(session, conflicts);
       const claims = c.routes["GET /coordination/active"]({})[1].claims;
@@ -789,7 +807,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (latest.enabled && (keyChanged || hookUpdatesEnabled(latest)) && latest.pid === process.pid) restart(boundPort);
     });
   }
-  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl);
+  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl, os.hostname(), () => save(true));
   if (restart) {
     updateTimer = setInterval(checkForUpdate, 1000);
     updateTimer.unref?.();
@@ -829,26 +847,32 @@ const checkoutTag = (intent = "") =>
 /** While the coordinator was down, this machine's hooks claimed through the
  * cloud. Take those claims over and release the cloud copies, so each file is
  * held in one place. Claims are this machine's when their checkout is on this host. */
-export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.hostname()) {
+export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.hostname(), checkpoint) {
   const headers = { Authorization: `Bearer ${cloud.apiKey}`, "Content-Type": "application/json; charset=utf-8" };
   let claims = [];
   try {
     const res = await fetchImpl(`${cloud.api}/coordination/active`, { headers, signal: AbortSignal.timeout(5000) });
     if (res.ok) ({ claims = [] } = await res.json());
   } catch { return 0; }
-  let adopted = 0;
+  const adopted = [];
   for (const cl of claims) {
     if (cl.machine || !checkoutTag(cl.reason).endsWith(`@${host}`)) continue; // another machine's, or one synced as presence
     const expires = Date.parse(cl.expires_at);
     if (!c.adopt({ resource: cl.resource, session: cl.session_id, intent: cl.reason, expires, status: cl.status, repo_id: cl.repo_id, parent_session: cl.parent_session })) continue;
-    adopted++;
+    adopted.push(cl);
+  }
+  // One durable snapshot for the entire transfer. On failure leave the
+  // cloud copies intact. Never release a replacement by resource name.
+  if (!adopted.length || !checkpoint?.()) return adopted.length;
+  for (const cl of adopted) {
+    if (!cl.lease_id) continue;
     await fetchImpl(`${cloud.api}/coordination/release`, {
       method: "POST", headers: { ...headers, "X-Session-Id": cl.session_id },
-      body: JSON.stringify({ resource: cl.resource, session_id: cl.session_id, status: "completed" }),
+      body: JSON.stringify({ lease_id: cl.lease_id, repo_id: cl.repo_id, session_id: cl.session_id, status: "completed" }),
       signal: AbortSignal.timeout(5000),
     }).catch(() => {});
   }
-  return adopted;
+  return adopted.length;
 }
 
 /** The cloud key memro connect saved, like the hook's loadConfig. */

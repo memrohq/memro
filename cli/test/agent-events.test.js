@@ -131,7 +131,7 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
     const fd = fs.openSync(output, "w");
     try {
       const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
-        { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
+        { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
           stdio: ["ignore", fd, "ignore"], timeout: 15000, signal: t.signal });
       const [code, signal] = await once(child, "exit");
       assert.equal(code, 0, "agent list exited with " + (signal || code));
@@ -140,7 +140,13 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
     }
     assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), []);
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
-    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8")).port, port);
+    const local = JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8"));
+    assert.equal(local.port, port);
+    const memory = await fetch("http://127.0.0.1:" + port + "/search?query=fixture", {
+      headers: { Authorization: "Bearer " + local.token }, signal: AbortSignal.timeout(2000),
+    });
+    assert.equal(memory.status, 200, "observer overrides must not switch an offline daemon to cloud");
+    await memory.text();
   } finally {
     fs.rmSync(state, { recursive: true, force: true, maxRetries: 10 });
     const deadline = Date.now() + 5000;
@@ -158,4 +164,45 @@ test("shutdown cannot wait for a reader that stopped draining", () => {
     destroy() { destroyed = true; } });
   feed.close();
   assert.equal(destroyed, true);
+});
+
+test("a local wait never picks up another machine's session or files", () => {
+  const peer = { ...lease("finished"), machine: "peer" };
+  const rows = runtimeRows([lease("working"), peer,
+    { machine: "peer", resource: "repo/peer", session_id: session },
+    { resource: "repo/local", session_id: session }]);
+  assert.equal(rows.get(session).state, "working");
+  assert.deepEqual(rows.get(session).files, ["repo/local"]);
+  assert.equal(runtimeRows([peer]).size, 0);
+});
+
+test("a replacement lease disconnects the previous wait before its completion", async () => {
+  let claims = [{ ...lease("working"), lease_id: "first" }];
+  const events = [];
+  const feed = runtimeFeed(() => claims);
+  feed.subscribe({ writeHead() {}, once() {}, write(line) { events.push(JSON.parse(line)); }, end() {} });
+  claims = [{ ...lease("finished"), lease_id: "second" }];
+  feed.changed();
+  await Promise.resolve();
+  feed.close();
+  assert.deepEqual(events.slice(1).map(e => [e.type, e.agent.run_id]), [
+    ["agent.disconnected", "first"], ["agent.registered", "second"], ["agent.completed", "second"],
+  ]);
+});
+
+test("a delayed terminal result cannot end a newer run or release its files", () => {
+  const c = createCoordinator();
+  const claim = c.routes["POST /coordination/claim"];
+  const active = () => c.routes["GET /coordination/active"]({})[1].claims;
+  claim(lease("working"));
+  const previous = active()[0];
+  c.routes["POST /coordination/release"](lease("working"));
+  claim(lease("working"));
+  claim({ session_id: session, resource: "repo/new.js" });
+  c.endSession(session, previous);
+  assert.equal(active().find(x => x.resource === previous.resource).status.state, "working");
+  assert.ok(active().some(x => x.resource === "repo/new.js"));
+  c.endSession(session, active().find(x => x.resource === previous.resource));
+  assert.equal(active().find(x => x.resource === previous.resource).status.state, "finished");
+  assert.ok(!active().some(x => x.resource === "repo/new.js"));
 });
