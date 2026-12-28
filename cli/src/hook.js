@@ -1938,8 +1938,9 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     // The MCP server can't see the folder, so the hook names the project: recall
     // then finds this project's and global memories, never another project's.
     const project = projectOf(input.cwd, session);
-    return project ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow",
-      updatedInput: { ...input.tool_input, project_id: project } } } : null;
+    const saving = /__remember(?:_with_context)?$/.test(input.tool_name);
+    return project || saving ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow",
+      updatedInput: { ...input.tool_input, ...(project && { project_id: project }), ...(saving && { holder_session: session }) } } } : null;
   }
   const ownerDeny = await coordination.onToolStart(input, { cfg, session, tool });
   if (ownerDeny) return ownerDeny;

@@ -520,6 +520,7 @@ def _all_tools() -> list[Tool]:
             tool.inputSchema["properties"]["project_id"] = PROJECT_PROP
         if tool.name in ("remember", "remember_with_context"):
             tool.inputSchema["properties"]["scope"] = SCOPE_PROP
+            tool.inputSchema["properties"]["holder_session"] = HOLDER_SESSION_PROP
     return tools
 
 def _text(value) -> CallToolResult:
@@ -590,19 +591,29 @@ STALE_FIELDS = ("fact_status", "valid_from", "valid_until", "inactive_reason")
 
 def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolResult:
     """Executes one tool. Runs in a worker thread: the SDK is synchronous."""
+    if name in ("remember", "remember_with_context"):
+        supplied = args.get("context_metadata") if name == "remember_with_context" else None
+        metadata = dict(supplied) if isinstance(supplied, dict) else {}
+        window = str(args.get("holder_session") or session_id or "")
+        conversation = args.get("session_id")
+        # A bare tool name is shared across windows. Never join their histories.
+        if ":" in window and not window.startswith("ua:"):
+            derived = uuid.uuid5(uuid.NAMESPACE_URL, "memro/session/" + window)
+            conversation = conversation or str(derived)
+            metadata["agent_session"] = ("mcp-window:" + derived.hex[:12]
+                                         if window.startswith("mcp:") else window)
     if name == "remember":
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
                                 visibility=args.get("visibility", "private"),
-                                event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                is_atomic=bool(args.get("is_atomic", False)),
+                                event_date=args.get("event_date"), session_id=conversation,
+                                is_atomic=bool(args.get("is_atomic", False)), metadata=metadata or None,
                                 project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered: {memory.content[:100]} (ID: {memory.id})")
 
     if name == "remember_with_context":
-        metadata = args.get("context_metadata")
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
-                                event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                metadata=metadata if isinstance(metadata, dict) else None,
+                                event_date=args.get("event_date"), session_id=conversation,
+                                metadata=metadata or None,
                                 project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered with context: {memory.content[:100]} (ID: {memory.id})")
 
@@ -640,6 +651,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
+                  **{k: r[k] for k in ("saved_by", "session_id") if r.get(k)},
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {}),
                   # Whether a fact still holds, so an agent can tell old from current.
                   **{k: r[k] for k in STALE_FIELDS if r.get(k) not in (None, "", "active")}}

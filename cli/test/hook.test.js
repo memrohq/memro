@@ -2122,7 +2122,9 @@ test("project: a folder that isn't a git repo saves to global memory and writes 
   assert.equal(projectOf(path.join(folder, "src")), "");
   assert.ok(!fs.existsSync(path.join(folder, ".memro")), "nothing is written into a plain folder");
   serve(() => ({ granted: true }));
-  assert.equal(await memoryCall(folder), null, "remember goes through without a project");
+  const saved = (await memoryCall(folder)).hookSpecificOutput.updatedInput;
+  assert.equal(saved.project_id, undefined);
+  assert.match(saved.holder_session, /^claude-code:proj1234/);
 });
 
 test("project: a plain folder marked with .memro/project keeps its memory apart, from any subfolder", async () => {

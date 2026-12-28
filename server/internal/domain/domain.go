@@ -53,6 +53,7 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	ID                uuid.UUID       `json:"id"`
 	AgentID           string          `json:"agent_id"`
@@ -209,6 +210,7 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
+	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`
@@ -263,6 +265,7 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
+	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`

@@ -78,10 +78,13 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
     } catch { /* Windows can't open a folder; its rename is already durable */ }
   };
   return {
-    remember({ content, memory_type: type = "semantic", project_id: project = "" }) {
+    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
-      const item = { id: crypto.randomUUID(), content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
+      const item = { id: crypto.randomUUID(),
+        ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
+        ...(typeof session_id === "string" && /^[0-9a-f-]{36}$/i.test(session_id) && { session_id }),
+        content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       items = [...items, item];
       save();

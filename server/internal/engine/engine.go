@@ -466,7 +466,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
-		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,'')
+		SELECT m.id, m.session_id, m.content, m.memory_type, m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,'')
 		FROM memories m JOIN context_ids c ON c.id = m.id
 		WHERE `+ctxOwner+`
 		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
@@ -482,7 +482,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		var item domain.ContextItem
 		var created time.Time
 		var eventDate, documentDate *time.Time
-		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus); err != nil {
+		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus, &item.SavedBy); err != nil {
 			return nil, err
 		}
 		item.MemoryID = id.String()
@@ -1063,7 +1063,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 	}
 	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, m.document_date,
 			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
-			CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END
+			CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END,COALESCE(m.saved_by,'')
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
 		LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
 		LEFT JOIN users u ON u.id = ai.user_id
@@ -1080,7 +1080,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.SavedBy); err != nil {
 			return nil, err
 		}
 		r.MemoryID = id.String()
