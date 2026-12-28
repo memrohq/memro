@@ -119,3 +119,12 @@ test("promptText asks a question and returns trimmed text", async () => {
   assert.equal(await prom, "memro_sk_prompt_test");
 });
 
+
+test("left and backspace go back a step only when the caller allows it", async () => {
+  const { reduce, reduceSingle, initialState, initialSingleState } = await import("../src/picker.js");
+  for (const name of ["left", "backspace"]) {
+    assert.equal(reduceSingle({ ...initialSingleState([{ label: "a" }, { label: "b" }]), canBack: true }, { name }).back, true);
+    assert.equal(reduce({ ...initialState([{ label: "a" }]), canBack: true }, { name }).back, true);
+    assert.equal(reduceSingle(initialSingleState([{ label: "a" }]), { name }).back, undefined, "the first question has no back");
+  }
+});

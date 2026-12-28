@@ -133,7 +133,7 @@ Then tell an agent *"Remember that we deploy on Tuesdays"*, open a new session i
 npx memro-cli connect --offline
 ```
 
-Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. Later, `npx memro-cli connect` moves everything into an account.
+Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. In Codex, run `/hooks` once and approve Memro's hooks. Later, `npx memro-cli connect` moves everything into an account.
 </details>
 
 <details>

@@ -43,8 +43,16 @@ export function orcaCli(has) {
 /** An executable called `cmd` on PATH (checked on disk, nothing is run). */
 export function onPath(cmd) {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  // A folder or a plain file with the tool's name is not the tool.
+  const runnable = (file) => {
+    try {
+      if (!fs.statSync(file).isFile()) return false;
+      if (process.platform !== "win32") fs.accessSync(file, fs.constants.X_OK);
+      return true;
+    } catch { return false; }
+  };
   return (process.env.PATH || "").split(path.delimiter).filter(Boolean)
-    .some((dir) => exts.some((ext) => fs.existsSync(path.join(dir, cmd + ext))));
+    .some((dir) => exts.some((ext) => runnable(path.join(dir, cmd + ext))));
 }
 
 // `npx t3` installs T3 without putting it on PATH. Use its newest version.
