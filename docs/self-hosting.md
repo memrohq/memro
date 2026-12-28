@@ -47,6 +47,22 @@ cosign verify ghcr.io/memrohq/memro-dashboard:0.1.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
+### Single-user initialization for local launchers
+
+After migrations, a launcher with container access can run
+`docker compose exec -T -e MEMRO_LOCAL_INIT=1 backend memro-api local-init`.
+This requires a server build containing the command. The launcher must first
+persist a fresh random API key in its private credential store, then pipe it
+to stdin (the prefix `memro_sk_` followed by 32 random bytes encoded as
+unpadded base64url). Never put the key in command arguments or Compose files.
+
+The command creates a personal account, identity and hashed API key in one
+transaction and prints the public agent ID. It requires an empty account
+database. Retrying with the same active key returns the same ID. A different
+or revoked key cannot take over an existing installation. Back up the local
+credential along with the database volume. This does not enable web sign-in
+or email delivery, and there is no HTTP bootstrap endpoint.
+
 ## Configuration
 
 All settings are environment variables. The common ones:
