@@ -342,4 +342,5 @@ func TestScale(t *testing.T) {
 	defer heap.Close()
 	runtime.GC()
 	must(pprof.WriteHeapProfile(heap))
+	runtime.KeepAlive(eng) // Include live engine caches in the post-GC snapshot.
 }

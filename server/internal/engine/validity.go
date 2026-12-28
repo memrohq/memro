@@ -134,11 +134,15 @@ func (e *Engine) activeUpdates(ctx context.Context, q domain.SearchQuery, tenant
 // candidateUpdatesFilter runs before the retrieval limit, so a superseded
 // top hit cannot crowd out its replacement. Reuse the same permissions and
 // validity checks for the source. Discovery and history keep their labels.
-func candidateUpdatesFilter(q domain.SearchQuery, args *[]any) string {
+func candidateUpdatesFilter(q domain.SearchQuery, args *[]any, semantic bool) string {
 	if !q.ResolveContradictions || q.ValidAt == nil || q.AllTimes || q.FactStatus != "" || DetectQueryIntent(q.Query) != "current" {
 		return ""
 	}
 	source := ownerClause(q, args) + searchableFilter + queryFilter(q, args)
+	if semantic {
+		// Match semanticIDs' dimension and model parameters. A pending embedding cannot replace a vector hit.
+		source += ` AND EXISTS (SELECT 1 FROM memory_embeddings rv WHERE rv.memory_id=m.id AND rv.dims=$4 AND rv.model=$6)`
+	}
 	return ` AND NOT EXISTS (
  SELECT 1 FROM memory_relations rel
  JOIN (SELECT m.id, COALESCE(m.valid_from,m.event_date,m.document_date,m.created_at) AS effective

@@ -65,7 +65,18 @@ test("offline connect installs a local MCP server and new sessions recall acknow
     call("recall", { query: "invoices" }), call("remember", { content: "x".repeat(10001) }));
   assert.equal(body(hit).results[0].content, "Invoices round to whole cents");
   assert.equal(body(hit).results[0].saved_by, "codex:1234abcd");
-  assert.match(body(hit).results[0].session_id, /^[0-9a-f-]{36}$/);
+  assert.equal(body(hit).results[0].session_id, "7b2f7911-206b-508b-80fc-8db398593a25");
+  const [, , , , , lookup] = await run([cli, "mcp"],
+    call("remember", { content: "Currency taxes round down", holder_session: "codex:1234abcd" }),
+    call("remember", { content: "Default currency is USD" }), call("remember", { content: "Currency code is uppercase" }),
+    call("recall", { query: "currency" }));
+  const rows = body(lookup).results;
+  const same = rows.find(row => row.content.includes("taxes"));
+  assert.equal(same.session_id, body(hit).results[0].session_id);
+  const fallback = rows.filter(row => row.saved_by?.startsWith("mcp-window:"));
+  assert.equal(fallback.length, 2);
+  assert.ok(fallback[0].session_id);
+  assert.equal(fallback[0].session_id, fallback[1].session_id);
   assert.deepEqual(body(miss).results, []);
   assert.equal(invalid.result.isError, true);
   assert.equal(oversized.result.isError, true);

@@ -83,7 +83,7 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       if (!text) return [400, "content is required"];
       const item = { id: crypto.randomUUID(),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
-        ...(typeof session_id === "string" && /^[0-9a-f-]{36}$/i.test(session_id) && { session_id }),
+        ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
         content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       items = [...items, item];

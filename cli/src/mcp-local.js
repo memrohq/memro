@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID, createHmac } from "node:crypto";
+import { randomUUID, createHmac, createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { spawn } from "./child.js";
@@ -80,6 +80,16 @@ function validate(name, args) {
   }
 }
 
+// UUIDv5, URL namespace. Match the server and Python MCP for the same window.
+function conversationID(label) {
+  const bytes = createHash("sha1").update(Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex"))
+    .update("memro/session/" + label).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 0x50;
+  bytes[8] = (bytes[8] & 63) | 0x80;
+  const hex = bytes.toString("hex");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 async function call(name, args, session) {
   validate(name, args);
   if (name === "get_active_work") return request("/coordination/active");
@@ -90,7 +100,10 @@ async function call(name, args, session) {
   }
   const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");
   const project_id = args.project_id || projectOf();
-  if (name === "remember") return request("/memory", { content: args.content, memory_type: args.type, project_id, saved_by: args.holder_session || session, session_id: session.slice(4) });
+  if (name === "remember") {
+    const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
+    return request("/memory", { content: args.content, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
+  }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.
   const found = await request("/search?" + new URLSearchParams({
@@ -101,7 +114,7 @@ async function call(name, args, session) {
 }
 
 export async function serveMCP() {
-  const session = "mcp:" + randomUUID();
+  const session = "mcp-window:" + randomUUID();
   const reply = (id, fields) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...fields }) + "\n");
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of lines) {
