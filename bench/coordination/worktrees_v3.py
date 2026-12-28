@@ -16,6 +16,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -114,7 +115,11 @@ def run_arm(level, arm, run_number, seed):
         Path(filename).chmod(stat.S_IWRITE)
         function(filename)
 
-    shutil.rmtree(root, onexc=remove_readonly)
+    # onexc is Python 3.12+; onerror passes the same first two arguments.
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(root, onexc=remove_readonly)
+    else:
+        shutil.rmtree(root, onerror=remove_readonly)
     return result
 
 
