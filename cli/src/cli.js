@@ -932,8 +932,8 @@ async function connect(opts) {
   const answers = {};
   let scope, cwd, targets;
   const memoryStep = Object.assign(async (back) => {
-    memoryStep.asks = Boolean(opts.memory && (opts.offline || localServer));
-    if (!memoryStep.asks) {
+    memoryStep.asks = false;
+    if (!opts.memory || !(opts.offline || localServer)) {
       delete answers.setup;
       return true;
     }
@@ -941,6 +941,7 @@ async function connect(opts) {
     const setup = await chooseMemorySetup({
       where: "local", previous: answers.setup, backToken: BACK, info: message => ui.info(message),
       choose: async (items, options) => {
+        memoryStep.asks = true;
         const result = await pickOne(items, { back, ...options });
         return result === BACK ? BACK : result?.value;
       },
@@ -1061,7 +1062,6 @@ async function connect(opts) {
       await configureLight(root, { provider: "keywords" });
       ui.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
     }
-    ui.line("Run connect again to change memory search.");
   }
   // A running stack has local credentials. Shortcuts and coordination-only
   // setup skip the search picker, but must still stay on this machine.

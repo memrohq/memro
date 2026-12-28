@@ -17,20 +17,26 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
   }
   if (where !== "local") throw Error("Choose local or cloud storage.");
   const option = server();
-  const light = { value: "light", label: "Light · local file",
-    hint: "No Docker or account needed." + (option.available ? "" : " " + option.reason) };
-  const docker = { value: "docker", label: "Full local server · Docker",
+  const light = { value: "light", label: "Simple: saved on this computer, nothing to install" };
+  const docker = { value: "docker", label: "Full server: needs Docker",
     hint: option.saved ? "Reuse existing data and " + (providerName(option.saved) || option.saved) + " search" :
       "PostgreSQL and optional model search" };
   const choices = option.active ? [docker] : !option.available ? [light]
     : option.saved ? [docker, light] : [light, docker];
+  const fixed = choices.length === 1;
   let found;
   let storage = previous?.storage, embeddings = previous?.embeddings;
   // Returning from Tools resumes the last question. A saved server model
   // is fixed until a rebuild, so only its storage question was shown.
-  let resume = choices.some(i => i.value === storage) && !(storage === "docker" && option.saved);
+  let resume = choices.some(i => i.value === storage)
+    && !(storage === "docker" && option.saved) && !(storage === "light" && !sqlite());
+  if (fixed) {
+    storage = choices[0].value;
+    if (!resume) info(storage === "docker" ? "Memories stay on your local server."
+      : ["Memories stay in a file on this computer.", option.reason].filter(Boolean).join(" "));
+  }
   for (;;) {
-    if (!resume) {
+    if (!fixed && !resume) {
       storage = await choose(choices, { title: "Where should your memories live?",
         defaultIndex: Math.max(0, choices.findIndex(i => i.value === storage)) });
       if (!storage || storage === backToken) return storage;
@@ -43,8 +49,9 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
     }
     let available;
     if (storage === "light" && !sqlite()) {
-      info("Update Node to a version with node:sqlite enabled (22.13+ or 24 LTS) for search by meaning.");
-      available = [{ value: "keywords", label: "Keywords only", hint: "No download or account" }];
+      info("Memro will search by keyword. Update Node to 22.13 or later to search by meaning.");
+      embeddings = "keywords";
+      break;
     } else {
       found = await discover();
       available = embeddingItems(found);
@@ -62,12 +69,15 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
         ];
       }
       const missing = [!found.openaiKey && "OPENAI_API_KEY", !found.voyageKey && "VOYAGE_API_KEY"].filter(Boolean);
-      if (missing.length) info("To use your own API key, set " + missing.join(" or ") + " before connect.");
+      if (storage === "docker" && missing.length) info("To use your own API key, set " + missing.join(" or ") + " before connect.");
     }
-    const choice = await choose(available, { title: "How should Memro search memories?", back: true,
+    const choice = await choose(available, { title: "How should Memro search memories?", ...(!fixed && { back: true }),
       defaultIndex: Math.max(0, available.findIndex(i => i.value === embeddings)) });
     if (!choice) return null;
-    if (choice === backToken) continue;
+    if (choice === backToken) {
+      if (fixed) return backToken;
+      continue;
+    }
     if (!available.some(item => item.value === choice)) throw Error("Unavailable search option.");
     embeddings = choice;
     break;
