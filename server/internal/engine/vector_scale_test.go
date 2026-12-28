@@ -1,11 +1,12 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build vector_scale
+
 package engine
 
 import (
 	"math/rand/v2"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -16,12 +17,9 @@ import (
 	"github.com/memrohq/memro/server/internal/testdb"
 )
 
-// Run separately with MEMRO_VECTOR_SCALE=1 against the disposable test database.
+// Run separately with go test -tags vector_scale -run TestVectorCrossover against the disposable test database.
 // Compare the exact top ten with the 50 candidates a limit-10 recall can rerank.
 func TestVectorCrossover(t *testing.T) {
-	if os.Getenv("MEMRO_VECTOR_SCALE") != "1" {
-		t.Skip("opt-in vector experiment")
-	}
 	ctx := t.Context()
 	pool := testdb.Pool(t)
 	tx, err := pool.Begin(ctx)
