@@ -159,3 +159,15 @@ test("a running keyword coordinator reindexes old and newly saved notes after op
       assert.deepEqual(memory.search({ query: "when can we release?" })[1].results, []);
     } finally { await memory.close(); }
   });
+
+test("a marginal cosine cannot swamp a stronger partial keyword match", () => {
+  const notes = [
+    { id: "strong", content: "ledger ledger ledger" },
+    { id: "weak", content: "ledger with more details" },
+    { id: "distant", content: "other material" },
+  ];
+  const top = cosine => createSearch().rank(notes, "ledger ship", { semantic: [0, cosine, 0] })[0].id;
+  assert.equal(top(0), "strong");
+  assert.equal(top(0.471), "strong");
+  assert.equal(top(0.95), "weak");
+});

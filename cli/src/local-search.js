@@ -6,6 +6,7 @@
 // Words only: "release day" doesn't find "deploy on Tuesdays". Copied next to
 // the hooks with local.js, so it imports nothing.
 
+const SEMANTIC_FLOOR = 0.47;
 const K1 = 1.2;
 const B = 0.75;
 const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}ー]+/gu;
@@ -295,10 +296,13 @@ export function createSearch({ immutable = false } = {}) {
         for (let i = 0; i < docs.length; i++) {
           if (!visible[i]) continue;
           const cosine = semantic[i];
-          const meaning = cosine >= 0.47 ? Math.min(1, cosine) : 0;
+          const meaning = cosine > SEMANTIC_FLOOR ? Math.min(1, cosine) : 0;
           if (!scores[i] && !meaning) continue;
           const exact = matched[i] === wanted.length;
-          scores[i] = (exact ? 3 : 0) + scores[i] / (peak || 1) + meaning
+          // A cosine just above the acceptance threshold should contribute
+          // only a small boost, not a discontinuous half of the BM25 range.
+          const boost = meaning ? (meaning - SEMANTIC_FLOOR) / (1 - SEMANTIC_FLOOR) : 0;
+          scores[i] = (exact ? 3 : 0) + scores[i] / (peak || 1) + boost
             + (project && items[i].project_id === project ? 0.1 : 0);
           if (!matched[i]) matched[i] = meaning * wanted.length;
         }
