@@ -116,13 +116,27 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   installHookFiles(dir);
   fs.writeFileSync(path.join(home, ".memro", "local.json"), '{"enabled":true}');
   const entry = path.join(dir, "memro-local.mjs");
-  // Use a kernel-assigned port in this isolated home. Mark the entry point
-  // so falling back to a package-local coordinator cannot pass this test.
-  const source = fs.readFileSync(entry, "utf8").replace("port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT", "port: 0");
-  assert.match(source, /serve\(\{ port: 0/);
-  fs.writeFileSync(entry, source + '\nfs.writeFileSync(new URL("./launched", import.meta.url), "yes");\n');
+  // Keep the installed implementation, but give its entry point a single
+  // request lifetime and a free port. No detached process survives the test.
+  fs.renameSync(entry, path.join(dir, "coordinator.mjs"));
+  fs.writeFileSync(entry, `
+    import { serve } from "./coordinator.mjs";
+    import fs from "node:fs";
+    setTimeout(() => process.exit(1), 15000).unref();
+    const local = await serve({ port: 0, cloud: null });
+    local.server.on("request", (req, res) => {
+      if (req.url !== "/coordination/runtime/stream") return;
+      res.once("close", () => {
+        local.close();
+        process.once("exit", code => fs.writeFileSync(new URL("./closed", import.meta.url), String(code)));
+      });
+    });
+  `);
   const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
     { cwd: home, env: { ...process.env, MEMRO_DISABLE_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 15000 });
   assert.deepEqual(JSON.parse(output), []);
-  assert.equal(fs.readFileSync(path.join(dir, "launched"), "utf8"), "yes");
+  const closed = path.join(dir, "closed");
+  const deadline = Date.now() + 4000;
+  while (!fs.existsSync(closed) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fs.readFileSync(closed, "utf8"), "0");
 });
