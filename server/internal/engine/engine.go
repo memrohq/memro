@@ -43,6 +43,7 @@ type Engine struct {
 	reranker Reranker
 	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
 	slotWait time.Duration
+	owners   *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -112,7 +113,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		}
 	}
 	metrics.SearchCacheMisses.Inc()
-	release, err := e.acquire(ctx)
+	release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
 	if err != nil {
 		return nil, err
 	}
