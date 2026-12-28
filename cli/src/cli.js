@@ -839,6 +839,11 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
   return moved;
 }
 
+// The tool set a tool already uses, so connecting again keeps a lite or full choice.
+function toolsIn(file) {
+  try { return new URL(readServer(file)?.url).searchParams.get("tools"); } catch { return null; }
+}
+
 // A connect step that asks its own question again.
 const AGAIN = Symbol("again");
 
@@ -1128,7 +1133,7 @@ async function connect(opts) {
     try {
       const envKey = Boolean(opts.envKey && c.supportsEnvKey);
       if (opts.memory) {
-        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools) }, { scope, cwd });
+        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd))) }, { scope, cwd });
         ok++;
         usedEnvKey ||= envKey;
       }

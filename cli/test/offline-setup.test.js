@@ -209,3 +209,21 @@ test("coordination only with nothing to coordinate stops before signing in", asy
   assert.match(output, /No tools selected\. Nothing changed\./);
   assert.deepEqual(seen, [], "it contacted the server");
 });
+
+test("connecting again keeps the tool set chosen with --tools", async (t) => {
+  const { env } = offlineHome(t);
+  const { api } = await fakeAccount(t);
+  const key = { ...env, MEMRO_API_KEY: "memro_sk_test" };
+  await runAsync(key, "connect", "--api", api, "--client", "codex", "--tools", "lite");
+  const tools = () => fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8").match(/tools=(\w+)/)?.[1];
+  assert.equal(tools(), "lite");
+  await runAsync(key, "connect", "--api", api, "--client", "codex");
+  assert.equal(tools(), "lite", "a plain reconnect reset the tool set");
+  await runAsync(key, "connect", "--api", api, "--client", "codex", "--tools", "full");
+  assert.equal(tools(), "full");
+});
+
+test("connect --ssh passes --tools to the remote machine", (t) => {
+  const { run } = offlineHome(t);
+  assert.match(run("connect", "--ssh", "buildbox", "--dry-run", "--tools", "lite"), /connect --yes --tools lite on the remote host/);
+});
