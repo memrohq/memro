@@ -73,13 +73,13 @@ func BenchmarkRecallStages(b *testing.B) {
 	})
 	b.Run("vector", func(b *testing.B) {
 		for b.Loop() {
-			if ids, err := e.semanticIDs(ctx, q, tenant, vec, 50); err != nil || len(ids) != 50 {
+			if ids, err := e.semanticIDs(ctx, q, tenant, vec, 50, make(map[uuid.UUID]bool)); err != nil || len(ids) != 50 {
 				b.Fatal(len(ids), err)
 			}
 		}
 	})
 	b.Run("rerankWithoutInference", func(b *testing.B) {
-		ids, err := e.semanticIDs(ctx, q, tenant, vec, 50)
+		ids, err := e.semanticIDs(ctx, q, tenant, vec, 50, make(map[uuid.UUID]bool))
 		if err != nil {
 			b.Fatal(err)
 		}

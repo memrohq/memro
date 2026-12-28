@@ -360,7 +360,10 @@ func isAutoType(s string) bool {
 
 func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
-	var req createMemoryRequest
+	var req struct {
+		createMemoryRequest
+		TestTaskID string `json:"test_task_id"`
+	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
@@ -419,7 +422,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	if req.IsAtomic != nil {
 		m.IsAtomic = *req.IsAtomic
 	}
-	project, err := memoryProject(req, memType)
+	project, err := memoryProject(req.createMemoryRequest, memType)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
@@ -430,6 +433,26 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.TeamID = a.teamFor(m)
+	if req.TestTaskID != "" {
+		ta, ok := s.taskAgent(w, r, a)
+		if !ok || !s.taskReadAllowed(w, ta) {
+			return
+		}
+		task, err := s.store.GetTask(r.Context(), coordinationScope(ta), req.TestTaskID)
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "task not found")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to read test evidence", err)
+			return
+		}
+		if !task.VerifiesTestSummary(m.Content) {
+			httpError(w, 400, "content must match the trusted passing test summary")
+			return
+		}
+		m.AuthorType = "verifier"
+	}
 	saved, ok := s.saveMemory(w, r, a, m, "memory.create")
 	if !ok {
 		return
