@@ -61,7 +61,9 @@ func TestEmbeddingOwnerAndRevision(t *testing.T) {
 		}
 	}
 	var got string
-	if err := s.Pool.QueryRow(ctx, "SELECT model FROM memory_embeddings WHERE memory_id=$1", id).Scan(&got); err != nil || got != "replacement" || revision() != before {
+	if err := s.Pool.QueryRow(ctx, `SELECT model FROM memory_embeddings
+        WHERE memory_id=$1 AND model='replacement'
+          AND NOT EXISTS (SELECT 1 FROM memory_embeddings WHERE memory_id=$1 AND model='mismatched')`, id).Scan(&got); err != nil || got != "replacement" || revision() != before {
 		t.Fatalf("model=%q err=%v", got, err)
 	}
 }
