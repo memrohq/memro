@@ -1002,7 +1002,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
-	GROUP BY c.id ORDER BY rank DESC LIMIT $4`, scope, bm25K1, bm25B)
+	GROUP BY c.id ORDER BY rank DESC, c.id LIMIT $4`, scope, bm25K1, bm25B)
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
