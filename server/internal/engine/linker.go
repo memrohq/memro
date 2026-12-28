@@ -84,6 +84,19 @@ type linkDB interface {
 // The synchronous path keeps the existing save budget. Upkeep also uses the
 // stored vector, once available, without requesting another embedding.
 func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, collect func(uuid.UUID, uuid.UUID, float32, json.RawMessage)) error {
+	// In updates-only mode a paragraph can only produce a possible update.
+	// possibleUpdateScope requires a shared project or matching dated titles.
+	// Without either on this side no candidate can qualify. Full graph mode
+	// still needs the lookup for shared entity associations.
+	if cfg.UpdatesOnly {
+		if !candidateConfirmed(m.FactStatus, "") {
+			return nil
+		}
+		if (m.ProjectID == nil || *m.ProjectID == "") && hasDecisionParagraph(m.Content) && !titleDate.MatchString(m.Content) {
+			return nil
+		}
+	}
+
 	var specificTags []string
 	for _, tag := range m.EntityTags {
 		t := strings.ToLower(strings.TrimSpace(tag))
