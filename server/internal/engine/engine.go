@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -187,18 +185,6 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			reranked = true
 		}
 	}
-	if q.ProjectID != "" && len(order) > 1 {
-		maps := []map[uuid.UUID]float32{selectionScores}
-		if reranked {
-			maps = []map[uuid.UUID]float32{scores, selectionScores}
-		}
-		boosted, err := e.preferProject(ctx, q, tenantID, order, maps...)
-		if err != nil {
-			return nil, err
-		}
-		order = boosted
-	}
-	preferEvidence(order, selectionScores, trusted)
 	perSession := q.PerSession
 	if perSession <= 0 && q.AdaptiveDiversity && DetectQueryIntent(q.Query) == "aggregation" {
 		if q.AggregatePerSession > 0 {
@@ -214,9 +200,25 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if prior {
 		shortlist = depth
 	}
-	order, err = e.diversify(ctx, order, selectionScores, shortlist, perSession, q.MMRDiversity)
+	meta, err := e.selectionMetadata(ctx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
 	if err != nil {
 		return nil, err
+	}
+	if len(meta.own) > 0 && len(meta.own) < len(order) {
+		if reranked {
+			preferProject(order, meta.own, scores, selectionScores)
+		} else {
+			preferProject(order, meta.own, selectionScores)
+		}
+	}
+	preferEvidence(order, selectionScores, trusted)
+	switch {
+	case q.MMRDiversity:
+		order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
+	case perSession > 0:
+		order = pickDiverse(order, meta.group, shortlist, perSession)
+	case len(order) > shortlist:
+		order = order[:shortlist]
 	}
 
 	results, err := e.loadResults(ctx, order, scores, vec)
@@ -616,18 +618,54 @@ func abs32(v float32) float32 {
 	return v
 }
 
-// preferProject lifts the current project's candidates in each score map and
-// returns order sorted by the last map, the one selection uses.
-func (e *Engine) preferProject(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, order []uuid.UUID, maps ...map[uuid.UUID]float32) ([]uuid.UUID, error) {
-	// The candidates are already the ones this caller may see, a teammate's included.
-	rows, err := e.pool.Query(ctx, `SELECT id FROM memories WHERE id = ANY($1) AND project_id = $2`, order, q.ProjectID)
+type selectionMetadata struct {
+	own            []uuid.UUID
+	group, content map[uuid.UUID]string
+}
+
+// Project ranking and diversification inspect the same bounded candidate
+// list. Only lexical diversity (MMR) needs the text of unselected memories.
+func (e *Engine) selectionMetadata(ctx context.Context, order []uuid.UUID, project string, groups, mmr bool) (selectionMetadata, error) {
+	var meta selectionMetadata
+	if len(order) == 0 || (!groups && (project == "" || len(order) == 1)) {
+		return meta, nil
+	}
+	rows, err := e.pool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
+ CASE WHEN $3 THEN COALESCE(session_id::text,'f:' || file_id::text,'m:' || id::text) ELSE '' END,
+ CASE WHEN $4 THEN content ELSE '' END
+ FROM memories WHERE id = ANY($1)`, order, project, groups, mmr)
 	if err != nil {
-		return nil, err
+		return meta, err
 	}
-	own, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
-	if err != nil || len(own) == 0 || len(own) == len(order) {
-		return order, err
+	defer rows.Close()
+	if groups {
+		meta.group = make(map[uuid.UUID]string, len(order))
 	}
+	if mmr {
+		meta.content = make(map[uuid.UUID]string, len(order))
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		var own bool
+		var group, text string
+		if err := rows.Scan(&id, &own, &group, &text); err != nil {
+			return meta, err
+		}
+		if own {
+			meta.own = append(meta.own, id)
+		}
+		if groups {
+			meta.group[id] = group
+		}
+		if mmr {
+			meta.content[id] = text
+		}
+	}
+	return meta, rows.Err()
+}
+
+// Adjust each score map, then sort by the map used for selection.
+func preferProject(order, own []uuid.UUID, maps ...map[uuid.UUID]float32) {
 	for _, m := range maps {
 		lo, hi := m[order[0]], m[order[0]]
 		for _, id := range order {
@@ -640,47 +678,7 @@ func (e *Engine) preferProject(ctx context.Context, q domain.SearchQuery, tenant
 		}
 	}
 	selection := maps[len(maps)-1]
-	out := slices.Clone(order)
-	sort.SliceStable(out, func(i, j int) bool { return selection[out[i]] > selection[out[j]] })
-	return out, nil
-}
-
-func (e *Engine) diversify(ctx context.Context, order []uuid.UUID, scores map[uuid.UUID]float32, limit, perSession int, useMMR bool) ([]uuid.UUID, error) {
-	if len(order) <= limit && perSession <= 0 && !useMMR {
-		return order, nil
-	}
-	if perSession <= 0 && !useMMR {
-		if len(order) > limit {
-			order = order[:limit]
-		}
-		return order, nil
-	}
-	group := map[uuid.UUID]string{}
-	content := map[uuid.UUID]string{}
-	rows, err := e.pool.Query(ctx, `SELECT id,
-		COALESCE(session_id::text, 'f:' || file_id::text, 'm:' || id::text), content
-		FROM memories WHERE id = ANY($1)`, order)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id uuid.UUID
-		var g, text string
-		if err := rows.Scan(&id, &g, &text); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		group[id] = g
-		content[id] = text
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if useMMR {
-		return pickMMR(order, group, content, scores, limit, perSession), nil
-	}
-	return pickDiverse(order, group, limit, perSession), nil
+	sort.SliceStable(order, func(i, j int) bool { return selection[order[i]] > selection[order[j]] })
 }
 
 const mmrRelevanceWeight = 0.72
