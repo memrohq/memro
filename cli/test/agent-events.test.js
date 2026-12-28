@@ -110,33 +110,41 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   const { default: path } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
   const { execFileSync } = await import("../src/child.js");
-  const { installHookFiles } = await import("../src/clients.js");
   const home = coordinatorHome(t, "memro-runtime-launch-");
-  const dir = path.join(home, ".memro", "hooks");
-  installHookFiles(dir);
-  fs.writeFileSync(path.join(home, ".memro", "local.json"), '{"enabled":true}');
-  const entry = path.join(dir, "memro-local.mjs");
-  // Keep the installed implementation, but give its entry point a single
-  // request lifetime and a free port. No detached process survives the test.
-  fs.renameSync(entry, path.join(dir, "coordinator.mjs"));
-  fs.writeFileSync(entry, `
-    import { serve } from "./coordinator.mjs";
-    import fs from "node:fs";
-    setTimeout(() => process.exit(1), 15000).unref();
-    const local = await serve({ port: 0, cloud: null });
-    local.server.on("request", (req, res) => {
-      if (req.url !== "/coordination/runtime/stream") return;
-      res.once("close", () => {
-        local.close();
-        process.once("exit", code => fs.writeFileSync(new URL("./closed", import.meta.url), String(code)));
-      });
-    });
-  `);
-  const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
-    { cwd: home, env: { ...process.env, MEMRO_DISABLE_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 15000 });
-  assert.deepEqual(JSON.parse(output), []);
-  const closed = path.join(dir, "closed");
-  const deadline = Date.now() + 4000;
-  while (!fs.existsSync(closed) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(fs.readFileSync(closed, "utf8"), "0");
+  const state = path.join(home, ".memro");
+  const dir = path.join(state, "hooks");
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "local.json"), '{"enabled":true}');
+  // Run the real installed entry point. Reserve an ephemeral port in the
+  // test process and release it immediately before starting the CLI.
+  const { createServer } = await import("node:net");
+  const probe = createServer();
+  await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const health = "http://127.0.0.1:" + port + "/health";
+  try {
+    const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
+      { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
+        encoding: "utf8", timeout: 15000 });
+    assert.deepEqual(JSON.parse(output), []);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8")).port, port);
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true, maxRetries: 10 });
+    const deadline = Date.now() + 5000;
+    while (await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null)) {
+      assert.ok(Date.now() < deadline, "coordinator outlived its temporary home");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+});
+
+test("shutdown cannot wait for a reader that stopped draining", () => {
+  let destroyed = false;
+  const feed = runtimeFeed(() => []);
+  feed.subscribe({ writeHead() {}, once() {}, write() { this.writableNeedDrain = true; },
+    destroy() { destroyed = true; } });
+  feed.close();
+  assert.equal(destroyed, true);
 });

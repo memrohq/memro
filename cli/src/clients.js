@@ -528,6 +528,9 @@ export function installHookFiles(hooks, { automatic = false } = {}) {
   if (!unlock) return false;
   try {
     if (!needsInstall()) return false;
+    // The installed coordinator imports .js modules even without an MCP client.
+    const manifest = path.join(hooks, "package.json");
+    if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
     const files = HOOK_MODULES.map((name) => [name, fs.readFileSync(new URL(name, import.meta.url))]);
     files.push(["memro-local.mjs", fs.readFileSync(new URL("./local.js", import.meta.url))]);
     for (const [name, data] of files) writeFileSafely(path.join(hooks, name), data);

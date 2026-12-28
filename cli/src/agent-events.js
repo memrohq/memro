@@ -93,7 +93,10 @@ export function runtimeFeed(readClaims) {
     const pending = [...readers];
     readers.clear();
     previous.clear();
-    for (const res of pending) res.end();
+    for (const res of pending) {
+      if (res.writableNeedDrain) res.destroy();
+      else res.end();
+    }
   }
   return { subscribe, changed, close };
 }

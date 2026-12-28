@@ -416,7 +416,10 @@ async function offlineCoordinator({ installed = false } = {}) {
       if (!fs.existsSync(script)) installHookFiles(hooks);
     }
     // Windows keeps the child’s working directory locked until it exits.
-    const child = spawn(process.execPath, [script], { cwd: path.parse(script).root, detached: true, stdio: "ignore" });
+    const child = spawn(process.execPath, [script], {
+      cwd: path.parse(script).root, detached: true, stdio: "ignore",
+      env: { ...process.env, MEMRO_HOME: memroHome() },
+    });
     child.on("error", () => {});
     child.unref();
     for (let i = 0; i < 20 && !target; i++) {
