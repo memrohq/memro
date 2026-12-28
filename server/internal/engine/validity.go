@@ -110,3 +110,20 @@ func (e *Engine) activeUpdates(ctx context.Context, q domain.SearchQuery, tenant
 	}
 	return active, found, rows.Err()
 }
+
+// candidateUpdatesFilter runs before the retrieval limit, so a superseded
+// top hit cannot crowd out its replacement. Reuse the same permissions and
+// validity checks for the source. Discovery and history keep their labels.
+func candidateUpdatesFilter(q domain.SearchQuery, args *[]any) string {
+	if !q.ResolveContradictions || q.ValidAt == nil || q.AllTimes || q.FactStatus != "" || DetectQueryIntent(q.Query) != "current" {
+		return ""
+	}
+	source := ownerClause(q, args) + searchableFilter + queryFilter(q, args)
+	return ` AND NOT EXISTS (
+ SELECT 1 FROM memory_relations rel
+ JOIN (SELECT m.id, COALESCE(m.valid_from,m.event_date,m.document_date,m.created_at) AS effective
+       FROM memories m WHERE ` + source + `) replacement ON replacement.id=rel.source_memory_id
+ WHERE rel.target_memory_id=m.id AND rel.relation_type='updates'
+ AND replacement.id<>m.id
+ AND replacement.effective >= COALESCE(m.valid_from,m.event_date,m.document_date,m.created_at))`
+}
