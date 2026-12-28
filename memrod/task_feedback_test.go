@@ -22,12 +22,11 @@ func TestDispatcherCorrectionFeedback(t *testing.T) {
 	const earlier = `{"type":"review_decision","to":"changes_requested","attempt_id":"att_current","note":"old instructions"}`
 	for _, tc := range []struct {
 		name, events, want string
-		missing            bool
 	}{
-		{"latest round", earlier + `,{"type":"review_decision","to":"changes_requested","attempt_id":"att_current","note":"fix tests"},{"type":"plan_registered","note":"ignore"}`, "fix tests", false},
-		{"empty note supersedes old instructions", earlier + `,{"type":"review_decision","to":"changes_requested","attempt_id":"att_current","note":""}`, "", false},
-		{"only prior attempt", `{"type":"review_decision","to":"changes_requested","attempt_id":"att_old","note":"from another attempt"}`, "", true},
-		{"approval is not feedback", `{"type":"review_decision","to":"approved","attempt_id":"att_current","note":"looks good"}`, "", true},
+		{"latest round", earlier + `,{"type":"review_decision","to":"changes_requested","attempt_id":"att_current","note":"fix tests"},{"type":"plan_registered","note":"ignore"}`, "fix tests"},
+		{"empty note supersedes old instructions", earlier + `,{"type":"review_decision","to":"changes_requested","attempt_id":"att_current","note":""}`, ""},
+		{"only prior attempt", `{"type":"review_decision","to":"changes_requested","attempt_id":"att_old","note":"from another attempt"}`, ""},
+		{"approval is not feedback", `{"type":"review_decision","to":"approved","attempt_id":"att_current","note":"looks good"}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +38,7 @@ func TestDispatcherCorrectionFeedback(t *testing.T) {
 			defer srv.Close()
 			d := taskCoordinator{m: &memro{api: srv.URL, key: "test", client: srv.Client()}, attemptID: "att_current", workerSession: "codex:worker"}
 			got, err := d.latestReviewNote(t.Context(), "tsk_test")
-			if got != tc.want || (err != nil) != tc.missing {
+			if got != tc.want || err != nil {
 				t.Fatalf("got %q, %v", got, err)
 			}
 		})
@@ -47,6 +46,11 @@ func TestDispatcherCorrectionFeedback(t *testing.T) {
 }
 
 func TestDispatcherRetriesCorrectionAfterFeedbackOutage(t *testing.T) {
+	t.Run("matching decision", func(t *testing.T) { checkCorrectionRetry(t, true) })
+	t.Run("no matching decision", func(t *testing.T) { checkCorrectionRetry(t, false) })
+}
+
+func checkCorrectionRetry(t *testing.T, hasDecision bool) {
 	home := t.TempDir()
 	t.Setenv("MEMRO_HOME", home)
 	t.Setenv("HOME", home)
@@ -57,7 +61,7 @@ func TestDispatcherRetriesCorrectionAfterFeedbackOutage(t *testing.T) {
 	defer func() { taskSend, dispatchEvery = oldSend, oldInterval }()
 	dispatchEvery = time.Millisecond
 	taskSend = func(_ context.Context, to, text, from string) error {
-		if to != "codex:worker" || !strings.Contains(text, "correct the ranking") || strings.Contains(text, "private-value") {
+		if to != "codex:worker" || strings.Contains(text, "correct the ranking") != hasDecision || strings.Contains(text, "private-value") || (!hasDecision && strings.Contains(text, "Reviewer requested")) {
 			return fmt.Errorf("unexpected correction for %s: %s", to, text)
 		}
 		return os.WriteFile(filepath.Join(memroDir("worktrees"), "repo-task-tsk_test", "ranking.txt"), []byte("fixed"), 0600)
@@ -71,6 +75,10 @@ func TestDispatcherRetriesCorrectionAfterFeedbackOutage(t *testing.T) {
 		case "/coordination/tasks/tsk_test/events":
 			if reads.Add(1) == 1 {
 				http.Error(w, "try later", 503)
+				return
+			}
+			if !hasDecision {
+				io.WriteString(w, `{"events":[]}`)
 				return
 			}
 			io.WriteString(w, `{"events":[{"type":"review_decision","attempt_id":"att_current","to":"changes_requested","note":"correct the ranking token=private-value"}]}`)

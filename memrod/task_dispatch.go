@@ -430,7 +430,8 @@ func (d taskCoordinator) latestReviewNote(ctx context.Context, id string) (strin
 			return redactTask(event.Note), nil
 		}
 	}
-	return "", errors.New("no change request for the current attempt")
+	// Older histories can lack attempt IDs. Retry only a failed fetch.
+	return "", nil
 }
 
 func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd string, out io.Writer) error {
