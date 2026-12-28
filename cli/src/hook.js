@@ -1362,7 +1362,73 @@ async function waitingTasks(cfg, session, tool, cwd) {
 
 /** After a context compaction, what this window was doing (#492): its task,
  * the files it changed and hasn't committed, and the tasks it was given. */
-export async function recoveryNote(cfg, session, { tasks: listed } = {}) {
+// Working memory (ADR 0056): one record per task, or per repo and branch,
+// that a compacted or new session, or another agent, reads to carry on.
+const WM_KEY = /^(tsk_\w{1,64}|[\w.-]{1,100}@[\w./-]{1,200})$/;
+export async function workingKey(session, cwd) {
+  if (/^tsk_\w+$/.test(process.env.MEMRO_TASK_ID || "")) return process.env.MEMRO_TASK_ID;
+  const state = readState(session);
+  const repo = state.repo || await repoOfAsync(cwd);
+  const branch = state.branch || await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD");
+  const key = repo && branch && branch !== "HEAD" ? `${repo}@${branch}` : "";
+  return WM_KEY.test(key) && !key.includes("..") ? key : "";
+}
+
+/** The lines a finished turn adds: a new goal, a changed test result, and
+ * what the agent said at the end. One call per turn. */
+export function turnLines(session, summary) {
+  const state = readState(session);
+  const lines = [...(state.wm_pending || [])];
+  const test = state.test;
+  if (test?.command && test.ok !== null && test.ok !== undefined && test.at && test.at !== state.wm_test_at) {
+    lines.push({ kind: "test", text: `${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}` });
+  }
+  if (summary) lines.push({ kind: "step", text: summary.slice(0, 300) });
+  return { lines, test_at: test?.at };
+}
+
+/** Whether this machine's user lets the hooks share what agents do (memro
+ * local share off sets share_intents false). An unreadable file can hold an
+ * opt-out, so it counts as no. */
+export function sharesIntents() {
+  try { return JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", "local.json"), "utf8")).share_intents !== false; }
+  catch (err) { return err.code === "ENOENT"; }
+}
+
+async function saveTurn(cfg, session, cwd, summary) {
+  if (!sharesIntents()) return; // prompts, tests and replies stay on this machine
+  const { lines, test_at } = turnLines(session, summary);
+  const key = lines.length ? await workingKey(session, cwd) : "";
+  if (!key) return;
+  const saved = await call(cfg, "/coordination/working-memory", { key, repo: readState(session).repo || "", lines: lines.slice(-10) }, session, INBOX_TIMEOUT_MS).catch(() => null);
+  if (saved) writeState(session, { ...readState(session), wm_pending: [], wm_test_at: test_at });
+}
+
+/** A record's goal, decisions and latest lines, within about 300 tokens. */
+export function workingNote(wm, { others = false, session = "" } = {}) {
+  const lines = (wm?.lines || []).filter((l) => !others || l.session !== session);
+  if (!lines.length) return "";
+  // Chosen by priority (latest goal, last test, last step, then decisions and
+  // older steps) so the budget never drops the newest goal; shown in order.
+  const last = (kinds, n) => lines.filter((l) => kinds.includes(l.kind)).slice(-n).reverse();
+  const ranked = [...last(["goal"], 1), ...last(["test"], 1), ...last(["step"], 1), ...last(["decision", "question"], 4),
+    ...last(["tried"], 2), ...last(["step"], 3).slice(1)];
+  const text = (l) => `- ${l.kind}: ${terminalText(l.text).replace(/\s+/g, " ").slice(0, 200)}${l.session && l.session !== session ? ` (${terminalText(l.session).slice(0, 60)})` : ""}`;
+  const picked = new Set();
+  let size = 0;
+  for (const l of ranked) {
+    const t = text(l);
+    if (picked.has(l) || size + t.length > 1200) continue;
+    picked.add(l);
+    size += t.length;
+  }
+  return lines.filter((l) => picked.has(l)).map(text).join("\n");
+}
+
+const fetchWorking = async (cfg, session, key) => key
+  ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
+
+export async function recoveryNote(cfg, session, { tasks: listed, working, cwd } = {}) {
   const OPEN = new Set(["ready", "queued", "running", "blocked", "waiting_for_input", "changes_requested", "review_required", "needs_attention"]);
   const tasks = listed ?? (await call(cfg, `/coordination/tasks?assignee=${encodeURIComponent(session)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks ?? [];
   const mine = tasks.filter((t) => t.assignee === session && OPEN.has(t.state)).slice(0, 5);
@@ -1372,7 +1438,9 @@ export async function recoveryNote(cfg, session, { tasks: listed } = {}) {
   const test = readState(session).test;
   const ran = test?.command && test.ok !== null && test.ok !== undefined
     ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
-  if (!task && !files.length && !mine.length && !ran) return null;
+  const wm = working !== undefined ? working : await fetchWorking(cfg, session, await workingKey(session, cwd || process.cwd()));
+  const earlier = workingNote(wm, { session });
+  if (!task && !files.length && !mine.length && !ran && !earlier) return null;
   const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
   const note = [
     `Memro, after compaction: you are ${session}.`,
@@ -1380,6 +1448,7 @@ export async function recoveryNote(cfg, session, { tasks: listed } = {}) {
     files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
     ran && line(ran),
     ...mine.map((t) => `Memro task ${t.id} (${t.state}): ${line(t.title)}. When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`),
+    earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
 }
@@ -1621,7 +1690,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
   const notice = event === "Notification" &&
     (["idle_prompt", "auth_success"].includes(input.notification_type) || /waiting for your input/i.test(input.message || ""));
   const compacting = event === "SessionStart" && input.source === "compact";
-  if (compacting && cfg && TASK_TOOLS[tool]) return recoveryNote(cfg, session);
+  if (compacting && cfg && TASK_TOOLS[tool]) return recoveryNote(cfg, session, { cwd: input.cwd });
   if (event === "UserPromptSubmit") {
     const task = isTaskPrompt(first(input.prompt, input.user_prompt));
     if (task) input = { ...input, is_wake: true };
@@ -1637,12 +1706,17 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // A prompt that is only a notice (a background task finishing) keeps the last task.
     const typed = event === "UserPromptSubmit" && !input.is_wake
       ? taskOf(first(input.prompt, input.user_prompt).replace(NOT_TYPED, "\n")) : "";
+    if (typed && typed !== readTask(session) && sharesIntents()) {
+      const st = readState(session);
+      writeState(session, { ...st, wm_pending: [...(st.wm_pending || []), { kind: "goal", text: typed }].slice(-5) });
+    }
     if (typed) writeTask(session, typed);
     const task = readTask(session);
     const said = event === "UserPromptSubmit" && humanPrompt(input) ? [{ kind: "prompt", text: String(input.prompt || "").replace(NOT_TYPED, "\n").trim() }]
       : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: sayOnce(session, input.last_assistant_message || transcriptText(input, tool)) }]
       : [];
-    const shared = shareActivity(cfg, session, said);
+    const shared = Promise.all([shareActivity(cfg, session, said),
+      event === "Stop" && !input.stop_hook_active && cfg ? saveTurn(cfg, session, input.cwd, lastMessageOf(input, tool)).catch(() => {}) : null]);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
       eventAt, newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
@@ -1656,6 +1730,13 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // messages on an event that cannot inject them into the model context.
     if (event === "SessionStart" || event === "PermissionRequest" || event === "Interrupt" || input.status_only) {
       await Promise.all([status, shared]);
+      // A new session on a branch someone already worked on hears what they did (ADR 0056).
+      if (event === "SessionStart" && cfg && TASK_TOOLS[tool] && !input.status_only) {
+        const key = await workingKey(session, input.cwd || process.cwd());
+        const earlier = workingNote(await fetchWorking(cfg, session, key), { others: true, session });
+        return earlier ? { hookSpecificOutput: { hookEventName: "SessionStart",
+          additionalContext: `Memro: earlier work on ${key} by other sessions (working memory):\n${earlier}` } } : null;
+      }
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
       await reapClosedTerminals(cfg, active?.claims || [], session);

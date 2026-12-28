@@ -329,6 +329,10 @@ test("task done and task link call the finish and update endpoints", async () =>
     { method: "PUT", url: "/coordination/tasks/t3", body: { pr_url: PR } },
   ]);
   await assert.rejects(taskCommand(["link", "t3", "not-a-pr"], opts), /Usage: memro task link/);
+  calls.length = 0;
+  await taskCommand(["done", "tsk_abc"], opts);
+  assert.deepEqual(calls.map((c) => c.url), ["/coordination/tasks/tsk_abc/finish", "/coordination/working-memory/finish"]);
+  assert.deepEqual(calls[1].body, { key: "tsk_abc" });
 });
 
 test("task commands name the agent's session; an agent can request changes but not approve (#492)", async () => {
