@@ -941,9 +941,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   // A test's coordinator outlived its temporary MEMRO_HOME and kept running (#457):
   // with its home gone there is nothing to serve or save, so it exits.
   if (onHomeGone) {
-    const home = path.join(memroHome(), ".memro");
+    // local.json holds the only credentials for reaching this coordinator.
+    // Its removal also lets Windows release SQLite before deleting the home.
+    const registration = localFile();
     homeTimer = setInterval(() => {
-      if (fs.existsSync(home)) return;
+      try { fs.statSync(registration); return; }
+      catch (err) { if (err.code !== "ENOENT") return; }
       close();
       onHomeGone();
     }, 1000);

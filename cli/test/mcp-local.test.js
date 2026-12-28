@@ -25,6 +25,7 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   let server;
   t.after(() => {
     server?.close();
+    fs.rmSync(path.join(home, ".memro", "local.json"), { force: true });
     process.env = previous;
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 });
   });
@@ -133,14 +134,14 @@ test("offline connect installs a local MCP server and new sessions recall acknow
     assert.equal(found.results[0]?.content, "never deploy on Fridays");
     assert.equal(readLocal().pid, pid, "the same installed coordinator picks up changes");
   }
-  fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true, maxRetries: 10 });
+  fs.rmSync(path.join(home, ".memro", "local.json"), { force: true });
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
     if (!health) return;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  assert.fail("the coordinator outlived its deleted test home");
+  assert.fail("the coordinator outlived its registration");
 });
 
 test("recall budgets include UTF-8, JSON escapes and provenance without merging distinct facts", () => {
