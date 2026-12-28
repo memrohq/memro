@@ -114,7 +114,7 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	wm, first, err := s.store.FinishWorkingMemory(r.Context(), coordinationScope(a), req.Key)
+	wm, err := s.store.FinishWorkingMemory(r.Context(), coordinationScope(a), req.Key)
 	if err != nil {
 		serverError(w, err, "Failed to finish working memory")
 		return
@@ -124,27 +124,30 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A finished task's decisions outlive it as project memories (ADR 0056);
-	// the rest of the record expires. Only the first finish promotes.
+	// the rest of the record expires. Every finish promotes, and decisions
+	// already saved come back as duplicates, so a failed promotion (quota, a
+	// database error) is retried by finishing again (Codex on #517).
 	promoted := 0
-	if first {
-		for _, l := range wm.Lines {
-			if l.Kind != "decision" {
-				continue
-			}
-			now := time.Now().UTC()
-			m := &domain.Memory{
-				ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: l.Text,
-				MemoryType: domain.Semantic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
-				Confidence: 1, EntityTags: extract.Entities(l.Text), RelationshipTypes: []string{},
-			}
-			m.Metadata, _ = json.Marshal(map[string]string{"source": "working_memory", "key": req.Key, "session": l.Session})
-			if project != "" {
-				m.ProjectID = &project
-			}
-			m.TeamID = a.teamFor(m)
-			if _, ok := s.saveMemory(w, r, a, m, "memory.promote"); !ok {
-				return
-			}
+	for _, l := range wm.Lines {
+		if l.Kind != "decision" {
+			continue
+		}
+		now := time.Now().UTC()
+		m := &domain.Memory{
+			ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: l.Text,
+			MemoryType: domain.Semantic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
+			Confidence: 1, EntityTags: extract.Entities(l.Text), RelationshipTypes: []string{},
+		}
+		m.Metadata, _ = json.Marshal(map[string]string{"source": "working_memory", "key": req.Key, "session": l.Session})
+		if project != "" {
+			m.ProjectID = &project
+		}
+		m.TeamID = a.teamFor(m)
+		saved, ok := s.saveMemory(w, r, a, m, "memory.promote")
+		if !ok {
+			return
+		}
+		if !saved.Deduplicated {
 			promoted++
 		}
 	}

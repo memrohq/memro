@@ -108,19 +108,25 @@ func (s *Store) GetWorkingMemory(ctx context.Context, scope, key string) (*Worki
 }
 
 // FinishWorkingMemory marks a task done: its record expires WorkingMemoryAfterEnd
-// later. first is true only for the call that finished it, so its decisions
-// are promoted once.
-func (s *Store) FinishWorkingMemory(ctx context.Context, scope, key string) (w *WorkingMemory, first bool, err error) {
-	if w, err = s.GetWorkingMemory(ctx, scope, key); err != nil || w == nil {
-		return w, false, err
+// later. The lines are read in the same locked update, so a line appended at
+// the same moment is either in the result or after the finish, never lost
+// between a read and the update. nil when there is no live record.
+func (s *Store) FinishWorkingMemory(ctx context.Context, scope, key string) (*WorkingMemory, error) {
+	w := &WorkingMemory{Key: key}
+	var raw []byte
+	err := s.Pool.QueryRow(ctx, `UPDATE working_memory SET finished_at = COALESCE(finished_at, NOW()),
+		expires_at = LEAST(expires_at, NOW() + make_interval(secs => $3))
+		WHERE scope_key = $1 AND key = $2 AND expires_at > NOW()
+		RETURNING repo, lines, updated_at, finished_at`,
+		scope, key, WorkingMemoryAfterEnd.Seconds()).Scan(&w.Repo, &raw, &w.UpdatedAt, &w.FinishedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	err = s.Pool.QueryRow(ctx, `UPDATE working_memory w SET finished_at = COALESCE(w.finished_at, NOW()),
-		expires_at = LEAST(w.expires_at, NOW() + make_interval(secs => $3))
-		FROM (SELECT finished_at FROM working_memory WHERE scope_key = $1 AND key = $2 FOR UPDATE) before
-		WHERE w.scope_key = $1 AND w.key = $2
-		RETURNING w.finished_at, before.finished_at IS NULL`,
-		scope, key, WorkingMemoryAfterEnd.Seconds()).Scan(&w.FinishedAt, &first)
-	return w, first, err
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(raw, &w.Lines)
+	return w, nil
 }
 
 // DeleteExpiredWorkingMemory removes records past their expiry.
