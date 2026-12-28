@@ -1999,6 +1999,65 @@ test("memory: explicit paths for other files do not crowd out the edited file", 
     "Memro remembers this about memro/src/b.js:\n- undated: Use the current parser in ./src/b.js.\n- undated: Update memro/src/b.js.\n- undated: memro's b.js retries twice.");
 });
 
+test("memory: obsolete, future and cancelled notes do not displace current file guidance", async () => {
+  const stale = [{ is_superseded: true }, { superseded_by: "new" }, { inactive_reason: "expired" },
+    { fact_status: "planned" }, { fact_status: "cancelled" }, { valid_until: "2001-01-01T00:00:00Z" },
+    { valid_from: "2999-01-01T00:00:00Z" }];
+  serve((route) => route.startsWith("/search") ? { results: [
+    ...stale.map((fields) => ({ ...fields, content: "money.js uses floats", similarity: 0.99 })),
+    { content: "money.js uses integer cents", similarity: 0.7, fact_status: "confirmed" },
+  ] } : { granted: true });
+  const note = (await handle(edit(inRepo("money.js")), cfg)).hookSpecificOutput.additionalContext;
+  assert.match(note, /integer cents/);
+  assert.doesNotMatch(note, /floats/);
+});
+
+test("memory: retry failed searches and show a cross-file note once unless its text changes", async () => {
+  let tries = 0;
+  serve((route) => {
+    if (!route.startsWith("/search")) return { granted: true };
+    if (++tries === 1) throw new Error("temporary outage");
+    return { results: [{ memory_id: "one", similarity: 0.95, content: "x.js y.js z.js use " + (tries === 4 ? "bytes" : "cents") }] };
+  });
+  const read = async (file) => (await handle(edit(inRepo(file)), cfg))?.hookSpecificOutput?.additionalContext || "";
+  assert.doesNotMatch(await read("x.js"), /cents/);
+  assert.match(await read("x.js"), /cents/);
+  assert.doesNotMatch(await read("y.js"), /cents/);
+  assert.match(await read("z.js"), /bytes/);
+  assert.equal(tries, 4);
+});
+
+test("memory: editing from a parent workspace scopes identical file names to the actual repository", async (t) => {
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "shared.js is generated", similarity: 0.8 }] } : { granted: true });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "memro-multi-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  for (const id of ["alpha", "beta"]) {
+    const repo = path.join(parent, id);
+    fs.mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:" + id + "/shared.git"], { cwd: repo });
+    pinFile(repo, id);
+    const out = await handle(edit(path.join(repo, "shared.js"), { cwd: parent }), cfg);
+    assert.match(out?.hookSpecificOutput?.additionalContext || "", /shared.js is generated/);
+  }
+  assert.deepEqual(searches().map((s) => s.project_id), ["alpha", "beta"]);
+});
+
+test("memory: lookup fingerprints isolate credentials, omit plaintext and expire at SessionEnd", async () => {
+  const file = inRepo("separate.js");
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "separate.js rounds totals", similarity: 0.8 }] } : { granted: true });
+  for (const account of [cfg, { ...cfg, apiKey: "another-test-account" }]) {
+    assert.match((await handle(edit(file), account)).hookSpecificOutput.additionalContext, /rounds totals/);
+  }
+  const hooks = path.join(HOME, ".memro", "hooks");
+  const receipts = fs.readdirSync(hooks).filter((name) => name.endsWith(".json.files"));
+  assert.equal(receipts.length, 1);
+  const receipt = path.join(hooks, receipts[0]);
+  assert.doesNotMatch(fs.readFileSync(receipt, "utf8"), /another-test-account|memro_sk_test|rounds totals|separate.js/);
+  await handle({ hook_event_name: "SessionEnd", session_id: "abcdef123456", cwd: TEST_DIR }, cfg);
+  assert.equal(fs.existsSync(receipt), false);
+});
+
 test("memory: each file is looked up once per session, and again in a new session", async () => {
   serve((route) => route.startsWith("/search") ? { results: [{ content: "c.js is generated", similarity: 0.7 }] } : { granted: true });
   await handle(edit(inRepo("c.js")), cfg);
@@ -2426,4 +2485,52 @@ test("working memory: a turn adds its goal, a changed test and its last words; t
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
   }
+});
+
+test("compaction restores the latest correction for the active pool attempt even after inbox delivery", async (t) => {
+  const session = "codex:recover";
+  const old = process.env.MEMRO_TASK_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.MEMRO_TASK_ID;
+    else process.env.MEMRO_TASK_ID = old;
+  });
+  process.env.MEMRO_TASK_ID = "tsk_pool";
+  const assigned = Array.from({ length: 6 }, (_, i) => ({
+    id: "tsk_" + i, state: "queued", title: "Later", assignee: session,
+  }));
+  const pool = { id: "tsk_pool", title: "Correct the invoice", assignee: "any:codex", state: "changes_requested",
+    attempt: { attempt_id: "current", worker: { session } } };
+  const decision = { type: "review_decision", to: "changes_requested", attempt_id: "current" };
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(url);
+    const data = url.includes("?assignee=") ? { tasks: assigned } : url.endsWith("/events") ? { events: [
+      { ...decision, note: "Old correction" },
+      { ...decision, note: "Use cents\nfor totals\x07" },
+      { ...decision, attempt_id: "other", note: "Different attempt" },
+    ] } : pool;
+    return { ok: true, json: async () => data };
+  });
+  const recover = async () => (await recoveryNote({ api: "https://example.test" }, session, { working: null })).hookSpecificOutput.additionalContext;
+  const note = await recover();
+  assert.match(note, /tsk_pool .*Use cents for totals/);
+  assert.doesNotMatch(note, /Old correction|Different attempt|\x07|task done tsk_pool|tsk_4|tsk_5/);
+  assert.equal(urls.filter((url) => url.endsWith("/tsk_pool/events")).length, 1);
+  pool.attempt.worker.session = "codex:other";
+  assert.doesNotMatch(await recover(), /tsk_pool|Use cents/);
+  assert.equal(urls.filter((url) => url.endsWith("/events")).length, 1);
+});
+
+test("compaction prioritizes in-flight work and avoids invalid finish instructions", async () => {
+  const session = "codex:resume";
+  const tasks = ["queued", "ready", "running", "waiting_for_input", "review_required", "changes_requested"]
+    .map((state) => ({ state, id: "tsk_" + state, title: state, assignee: session }));
+  tasks[3].question = { text: "Which region?" };
+  tasks[4].result = { commit: "abcdef123456789", tests: { status: "passed" } };
+  const note = (await recoveryNote({}, session, { tasks, working: null })).hookSpecificOutput.additionalContext;
+  assert.match(note, /tsk_review_required .*abcdef12.*passed/);
+  assert.match(note, /tsk_waiting_for_input .*Which region/);
+  assert.match(note, /tsk_changes_requested /);
+  assert.match(note, /tsk_running /);
+  assert.doesNotMatch(note, /tsk_queued|task done tsk_(running|waiting_for_input|review_required|changes_requested)/);
 });

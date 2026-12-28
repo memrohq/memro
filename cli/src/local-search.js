@@ -57,10 +57,31 @@ function oneTypo(a, b) {
 }
 
 /** How well a stored word stands in for a query word it isn't equal to: its start, or one typo. */
-function nearness(q, word) {
+function nearness(q, word, allowTypo) {
   if (q.length < 4 || word.length < 4) return 0;
   if (word.startsWith(q) || q.startsWith(word)) return 0.6;
-  return q.length >= 5 && /^\p{L}+$/u.test(q) && oneTypo(q, word) ? 0.5 : 0;
+  return allowTypo && oneTypo(q, word) ? 0.5 : 0;
+}
+
+const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
+
+// Only explicit replacement evidence can hide a fact. A correction in a
+// different project or an inactive record must not suppress a visible note.
+function currentItems(items, project, now) {
+  const replaced = new Map();
+  const visible = items.filter((m) => {
+    if (project && m.project_id && m.project_id !== project) return false;
+    if (m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason ||
+        m.fact_status === "planned" || m.fact_status === "cancelled" ||
+        (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return false;
+    const target = m.replaces || CORRECTION.exec(m.content)?.[1].toLowerCase();
+    if (target && target !== m.id) {
+      if (!replaced.has(target)) replaced.set(target, new Set());
+      replaced.get(target).add(m.project_id || "");
+    }
+    return true;
+  });
+  return replaced.size ? visible.filter(m => !replaced.get(m.id)?.has(m.project_id || "")) : visible;
 }
 
 /** Rank items by their content. Each result has `similarity`: the share of the
@@ -70,7 +91,7 @@ export function createSearch() {
   const indexed = (item) => {
     let entry = cache.get(item.id);
     if (entry?.content !== item.content) {
-      const all = terms(item.content);
+      const all = terms(item.content.replace(CORRECTION, ""));
       const counts = new Map();
       for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
       entry = { content: item.content, counts, length: all.length };
@@ -87,39 +108,106 @@ export function createSearch() {
         await new Promise((next) => setImmediate(next));
       }
     },
-    rank(items, query) {
+    rank(items, query, { project = "", limit = Infinity, now = Date.now() } = {}) {
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
       const wanted = telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
-      const docs = items.map((item) => ({ item, ...indexed(item) }));
+      const visible = currentItems(items, project, now);
+      const docs = visible.map(indexed);
       const average = docs.reduce((sum, d) => sum + d.length, 0) / docs.length || 1;
-      const found = docs.map(() => ({ score: 0, matched: 0 }));
-      const vocabulary = new Set(docs.flatMap((d) => [...d.counts.keys()]));
+      const scores = new Float64Array(docs.length);
+      const matched = new Float64Array(docs.length);
+      const counts = new Float64Array(docs.length);
+      let weights;
       for (const q of wanted) {
-        // Words close to this one count only when no memory has the word itself.
-        const matches = vocabulary.has(q) ? [[q, 1]] : [...vocabulary].map((w) => [w, nearness(q, w)]).filter(([, weight]) => weight);
-        if (!matches.length) continue;
-        const hits = docs.map((d) => {
-          let count = 0, weight = 0;
-          for (const [w, near] of matches) {
-            const n = d.counts.get(w);
-            if (n) { count += n * near; weight = Math.max(weight, near); }
+        // Most queries match literally. Only walk the vocabulary for misses,
+        // and never compare every document with every similar word.
+        let having = 0;
+        for (let i = 0; i < docs.length; i++) {
+          counts[i] = docs[i].counts.get(q) || 0;
+          if (counts[i]) having++;
+        }
+        const exact = having > 0;
+        if (!exact) {
+          if (q.length < 4) continue;
+          const near = new Map();
+          const allowTypo = q.length >= 5 && /^\p{L}+$/u.test(q);
+          weights ??= new Float64Array(docs.length);
+          weights.fill(0);
+          for (let i = 0; i < docs.length; i++) {
+            for (const [word, n] of docs[i].counts) {
+              let weight = near.get(word);
+              if (weight === undefined) {
+                weight = nearness(q, word, allowTypo);
+                near.set(word, weight);
+              }
+              if (!weight) continue;
+              counts[i] += n * weight;
+              weights[i] = Math.max(weights[i], weight);
+            }
+            if (counts[i]) having++;
           }
-          return { count, weight };
-        });
-        const having = hits.filter((h) => h.count).length;
+        }
+        if (!having) continue;
         const rarity = Math.log(1 + (docs.length - having + 0.5) / (having + 0.5));
-        hits.forEach(({ count, weight }, i) => {
-          if (!count) return;
-          found[i].score += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * docs[i].length / average));
-          found[i].matched += weight;
-        });
+        for (let i = 0; i < docs.length; i++) {
+          const count = counts[i];
+          if (!count) continue;
+          const weight = exact ? 1 : weights[i];
+          scores[i] += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * docs[i].length / average));
+          matched[i] += weight;
+        }
       }
-      return docs.map((d, i) => ({ item: d.item, score: found[i].score, similarity: found[i].matched / wanted.length }))
-        .filter((r) => r.score > 0)
-        .sort((a, b) => b.score - a.score || String(b.item.created_at).localeCompare(String(a.item.created_at)))
-        .map(({ item, similarity }) => ({ ...item, similarity }));
+      // Apply the project boost over the full score range before selecting hits.
+      if (project) {
+        let low = Infinity, high = 0;
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          low = Math.min(low, scores[i]);
+          high = Math.max(high, scores[i]);
+        }
+        for (let i = 0; i < scores.length; i++) {
+          if (scores[i] && visible[i].project_id === project) {
+            scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
+          }
+        }
+      }
+      const compare = (a, b) => scores[b] - scores[a]
+        || String(visible[b].created_at).localeCompare(String(visible[a].created_at)) || a - b;
+      const hits = bestHits(scores, limit, compare);
+      return hits.slice(0, limit).map(i => ({ ...visible[i], similarity: matched[i] / wanted.length }));
     },
   };
+}
+
+// Keep the worst retained hit at the root, so most candidates cost one
+// comparison. Scan newest insertions first for append-only histories.
+// The comparator includes the original position to preserve stable ties.
+function bestHits(scores, limit, compare) {
+  const hits = [];
+  if (!Number.isInteger(limit) || limit <= 0 || limit >= scores.length) {
+    for (let i = 0; i < scores.length; i++) if (scores[i]) hits.push(i);
+    return hits.sort(compare);
+  }
+  for (let i = scores.length - 1; i >= 0; i--) {
+    if (!scores[i]) continue;
+    if (hits.length < limit) {
+      hits.push(i);
+      // A descending array is already a max heap.
+      if (hits.length === limit) hits.sort((a, b) => compare(b, a));
+      continue;
+    }
+    if (compare(i, hits[0]) >= 0) continue;
+    let parent = 0;
+    while (2 * parent + 1 < limit) {
+      let worse = 2 * parent + 1;
+      if (worse + 1 < limit && compare(hits[worse + 1], hits[worse]) > 0) worse++;
+      if (compare(i, hits[worse]) >= 0) break;
+      hits[parent] = hits[worse];
+      parent = worse;
+    }
+    hits[parent] = i;
+  }
+  return hits.sort(compare);
 }

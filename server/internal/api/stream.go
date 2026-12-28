@@ -31,22 +31,35 @@ type broker struct {
 }
 
 func (b *broker) subscribe(scopeKey string) (<-chan struct{}, func()) {
+	return b.subscribeScopes([]string{scopeKey})
+}
+
+func (b *broker) subscribeScopes(scopeKeys []string) (<-chan struct{}, func()) {
 	b.start()
 	ch := make(chan struct{}, 1)
 	b.mu.Lock()
 	if b.subs == nil {
 		b.subs = map[string]map[chan struct{}]struct{}{}
 	}
-	if b.subs[scopeKey] == nil {
-		b.subs[scopeKey] = map[chan struct{}]struct{}{}
+	unique := make(map[string]struct{}, len(scopeKeys))
+	for _, scopeKey := range scopeKeys {
+		if _, exists := unique[scopeKey]; exists {
+			continue
+		}
+		unique[scopeKey] = struct{}{}
+		if b.subs[scopeKey] == nil {
+			b.subs[scopeKey] = map[chan struct{}]struct{}{}
+		}
+		b.subs[scopeKey][ch] = struct{}{}
 	}
-	b.subs[scopeKey][ch] = struct{}{}
 	b.mu.Unlock()
 	return ch, func() {
 		b.mu.Lock()
-		delete(b.subs[scopeKey], ch)
-		if len(b.subs[scopeKey]) == 0 {
-			delete(b.subs, scopeKey)
+		for scopeKey := range unique {
+			delete(b.subs[scopeKey], ch)
+			if len(b.subs[scopeKey]) == 0 {
+				delete(b.subs, scopeKey)
+			}
 		}
 		b.mu.Unlock()
 	}

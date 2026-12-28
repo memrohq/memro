@@ -71,6 +71,9 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 		t.Helper()
 		tool, id, _ := strings.Cut(session, ":")
 		input := map[string]any{"session_id": id + "-1234-4321-9876-123456789012", "hook_event_name": event, "cwd": homes[session]}
+		if event == "SessionStart" {
+			input["source"] = "compact"
+		}
 		if event == "PreToolUse" {
 			input["tool_name"] = "Read"
 			input["tool_input"] = map[string]string{"file_path": "README.md"}
@@ -144,7 +147,15 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 	submit("abc123")
 	task(lead, "changes", review.ID, "Prefer the active repository")
 	expectOnce(worker, review.ID+" (Rank local facts) needs changes: Prefer the active repository")
+	// The worker has consumed the message. A compacted session should
+	// recover the feedback only while that revision still needs changes.
+	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || strings.Contains(got, "task done "+review.ID) {
+		t.Fatalf("lost correction after compaction: %s", got)
+	}
 	submit("def456")
+	if got := hook(worker, "SessionStart"); strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "def456") || !strings.Contains(got, "review_required") {
+		t.Fatalf("incorrect review after resubmission: %s", got)
+	}
 	denied, body := taskCall(e, owner.key, lead, "POST", path+"/review", map[string]any{"decision": "approve", "attempt_id": attempt})
 	e.must(403, denied, body, "creator cannot approve the corrected commit")
 	code, b := humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"decision": "approve", "attempt_id": attempt, "note": "Confirmed correction"})

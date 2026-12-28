@@ -16,6 +16,18 @@
 
 **Memro is long-term memory and coordination for coding agents.** Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
 
+**Try it in one line.** With an account, for every machine and teammate:
+
+```bash
+npx memro-cli connect
+```
+
+Or with no account, where nothing leaves your machine:
+
+```bash
+npx memro-cli connect --offline
+```
+
 | | Without Memro | With Memro |
 |---|---|---|
 | **Memory** | Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |

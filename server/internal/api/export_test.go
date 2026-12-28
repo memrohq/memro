@@ -7,4 +7,6 @@ package api
 var (
 	RecheckDomains = (*Server).recheckDomains
 	AdvanceTrials  = (*Server).advanceTrials
+	// One pass of the orphaned-task check (#515), for tests.
+	ReportOrphanedTasks = (*Server).reportOrphanedTasks
 )

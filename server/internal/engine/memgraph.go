@@ -82,7 +82,7 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		return g, nil
 	}
 	metrics.GraphViewCacheMisses.Inc()
-	release, err := e.acquire(ctx)
+	release, err := e.acquireSearch(ctx, tenantID, agentID)
 	if err != nil {
 		return nil, err
 	}

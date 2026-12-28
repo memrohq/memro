@@ -110,6 +110,8 @@ Usage
   npx memro-cli note <text> [--kind decision|question|tried]
                              Add a line to this task's working memory (default:
                              a decision); kept as a project memory when the task ends
+  npx memro-cli embeddings list
+                             Check local embedding options without downloading a model
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -269,7 +271,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["agent", "events", "send", "note", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -1321,11 +1323,19 @@ async function planIn(opts, cwd) {
   if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload });
   if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);
   console.log(`Plan shared for ${branch}: ${paths.join(", ")}`);
+  // The plan lease belongs to the worktree, while edit hooks use the
+  // caller's runtime session. Neither is a competing agent.
+  let caller = "";
+  try {
+    const from = senderOf(opts.from, opts.env);
+    if (from !== "user") caller = from;
+  } catch { /* an unknown caller still sees all other sessions */ }
+  const activeRoute = "/coordination/active" + (repoID ? "?repo_id=" + encodeURIComponent(repoID) : "");
   let active = null;
   const coordinator = readLocal();
   if (coordinator.enabled && coordinator.port && coordinator.token) {
     try {
-      const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
+      const response = await fetch(`http://127.0.0.1:${coordinator.port}${activeRoute}`, {
         headers: { Authorization: `Bearer ${coordinator.token}`, "X-Session-Id": identity.session },
         signal: AbortSignal.timeout(1500),
       });
@@ -1333,10 +1343,10 @@ async function planIn(opts, cwd) {
     } catch { /* fall back to the cloud's last synchronized view */ }
   }
   if (!active) {
-    const response = await request(api, "/coordination/active", { key });
+    const response = await request(api, activeRoute, { key });
     if (response.ok) active = response.data;
   }
-  const overlaps = planOverlaps({ paths, claims: active?.claims || [], session: identity.session, repo: repoOf(cwd), repoID: planRepo });
+  const overlaps = planOverlaps({ paths, claims: active?.claims || [], session: identity.session, caller, repo: repoOf(cwd), repoID: planRepo });
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
     console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate via memro send.`);
@@ -1971,6 +1981,7 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();
   const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)

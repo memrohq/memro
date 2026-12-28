@@ -37,6 +37,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readSeen, seenFile } from "./inbox-seen.js";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText, workingNote } from "./task-pickup.js";
@@ -378,6 +379,11 @@ export const resourceFor = (file, cwd) => locate(file, cwd).resource;
 
 /** The lease name for a file and the checkout it is in (<folder>@<host>). */
 export function locate(file, cwd = process.cwd()) {
+  const { resource, checkout } = fileLocation(file, cwd);
+  return { resource, checkout };
+}
+
+function fileLocation(file, cwd = process.cwd()) {
   const abs = path.resolve(cwd, file);
   let dir = path.dirname(abs);
   while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir); // Write may create folders
@@ -386,7 +392,7 @@ export function locate(file, cwd = process.cwd()) {
   if (!top) return { resource: posix(abs), checkout };
   // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
   // Git gives the folder's place in the repo itself, accounting for path aliases.
-  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout };
+  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout, top, remote: info.remote };
 }
 
 /** Lease names use forward slashes on every OS. */
@@ -542,10 +548,6 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
   return res.status === 204 ? null : res.json();
 }
-
-/** Inbox message ids this window has already seen, kept next to the hook. */
-const seenFile = (session) => path.join(memroHome(), ".memro", "hooks", `seen-${session.replace(/[^\w-]/g, "_")}.json`);
-const readSeen = (session) => { try { return JSON.parse(fs.readFileSync(seenFile(session), "utf8")); } catch { return []; } };
 
 // The window's current task, kept beside the hook so Stop and Notification
 // statuses still say what the agent was doing.
@@ -925,7 +927,10 @@ export const repoOf = (cwd = process.cwd()) => {
  * checkout path and remote credentials. Repositories without a remote remain
  * local-only for adaptive sync. */
 export function repoIdentity(cwd = process.cwd()) {
-  const remote = git(cwd, "remote", "get-url", "origin");
+  return remoteIdentity(git(cwd, "remote", "get-url", "origin"));
+}
+
+function remoteIdentity(remote) {
   if (!remote) return "";
   let host = "", repoPath = "";
   try {
@@ -1231,9 +1236,24 @@ const namesPath = (file) => new RegExp(
   `(?:^|[^\\w./\\\\-])(?:\\./)?${escapeRe(file)}(?![\\w/\\\\-]|\\.[\\w.-])`, "i",
 );
 
-/** What Memro holds about a file, shown the first time a session edits it, dated. */
-async function memoriesAbout(cfg, resource, project = "") {
-  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
+// Keep file recall separate from task and handoff receipts. Persist only
+// fingerprints, so a note can span several files without copying its text.
+const fileReceipts = (session) => notesFile(session) + ".files";
+const fingerprint = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+
+async function memoriesAbout(cfg, session, { resource, top, remote }) {
+  const project = readProjectFile(top) || remoteIdentity(remote) || projectOf(top, session);
+  const scope = fingerprint(cfg.api, cfg.apiKey, project);
+  const lookup = fingerprint(scope, "file", resource);
+  const receipt = fileReceipts(session);
+  let seen = [];
+  try {
+    const saved = JSON.parse(fs.readFileSync(receipt, "utf8"));
+    if (Array.isArray(saved)) seen = saved;
+  } catch { /* first lookup */ }
+  if (seen.includes(lookup)) return [];
+  const { results } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
+  if (!Array.isArray(results)) return [];
   // A path query embeds mostly as its repo's name, so similarity alone let any
   // memory about the repo (or another project) through: keep only memories that
   // name the file, by its path or by its file name next to the repo's name.
@@ -1244,8 +1264,24 @@ async function memoriesAbout(cfg, resource, project = "") {
   const basename = namesPath(path.posix.basename(resource));
   const about = (text) => exact.some((re) => re.test(text)) || (basename.test(text) && names(text, repo));
   // Below 0.3 a hit is noise even when it names the file; rules are shown at every prompt already.
-  return results.filter((m) => (m.similarity ?? 0) >= 0.3 && !m.content.startsWith("Rule for ") && about(m.content))
-    .slice(0, 3).map((m) => `${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
+  const now = Date.now();
+  const notes = [];
+  for (const m of results) {
+    if (m.is_superseded || m.superseded_by || m.inactive_reason || ["planned", "cancelled"].includes(m.fact_status) ||
+        Date.parse(m.valid_from) > now || Date.parse(m.valid_until) <= now) continue;
+    if (!Number.isFinite(m.similarity) || m.similarity < 0.3 || typeof m.content !== "string" || m.content.startsWith("Rule for ") || !about(m.content)) continue;
+    const key = fingerprint(scope, "note", m.content);
+    if (seen.includes(key)) continue;
+    seen.push(key);
+    notes.push(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
+    if (notes.length === 3) break;
+  }
+  // A failed request must leave the next edit free to retry.
+  try {
+    fs.mkdirSync(path.dirname(receipt), { recursive: true });
+    fs.writeFileSync(receipt, JSON.stringify([...seen, lookup].slice(-400)));
+  } catch { /* a read-only home can show notes again */ }
+  return notes;
 }
 
 /** Who else works in this repo right now, for the agent to plan around before
@@ -1409,25 +1445,54 @@ const fetchWorking = async (cfg, session, key) => key
   ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
 
 export async function recoveryNote(cfg, session, { tasks: listed, working, cwd } = {}) {
-  const OPEN = new Set(["ready", "queued", "running", "blocked", "waiting_for_input", "changes_requested", "review_required", "needs_attention"]);
-  const tasks = listed ?? (await call(cfg, `/coordination/tasks?assignee=${encodeURIComponent(session)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks ?? [];
-  const mine = tasks.filter((t) => t.assignee === session && OPEN.has(t.state)).slice(0, 5);
+  const priority = ["changes_requested", "running", "waiting_for_input", "review_required", "needs_attention", "blocked", "ready", "queued"];
+  const current = /^tsk_\w+$/.test(process.env.MEMRO_TASK_ID || "") ? process.env.MEMRO_TASK_ID : "";
+  const get = (path) => call(cfg, path, undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
+  // Pool tasks keep their pool assignee. Only restore one when this session
+  // actually owns its attempt, even if an old task ID survived a restart.
+  const [assigned, active, wm] = await Promise.all([
+    listed ?? get(`/coordination/tasks?assignee=${encodeURIComponent(session)}`).then((r) => r?.tasks ?? []),
+    current && !listed ? get(`/coordination/tasks/${current}`) : null,
+    working !== undefined ? working : workingKey(session, cwd || process.cwd()).then((key) => fetchWorking(cfg, session, key)),
+  ]);
+  const tasks = active?.id === current ? [active, ...assigned.filter((t) => t.id !== current)] : assigned;
+  const rank = (t) => t.id === current ? -1 : priority.indexOf(t.state);
+  const mine = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session)
+    .sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+  // Inbox delivery is one-shot. Recover one correction from the durable
+  // history, never a previous attempt's review or an unrelated event.
+  const correction = mine.find((t) => t.state === "changes_requested" && t.attempt?.attempt_id);
+  const history = correction && await get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`);
+  const decision = history?.events?.findLast((e) => e.type === "review_decision" && e.to === "changes_requested" &&
+    e.attempt_id === correction.attempt.attempt_id);
   try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
   const files = [...new Set(readEdits(session).map((e) => e.resource).filter(Boolean))].slice(0, 20);
   const task = readTask(session);
   const test = readState(session).test;
   const ran = test?.command && test.ok !== null && test.ok !== undefined
     ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
-  const wm = working !== undefined ? working : await fetchWorking(cfg, session, await workingKey(session, cwd || process.cwd()));
   const earlier = workingNote(wm, { session });
   if (!task && !files.length && !mine.length && !ran && !earlier) return null;
   const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
+  const describe = (t) => {
+    const parts = [`Memro task ${t.id} (${t.state}): ${line(t.title)}.`];
+    if (t === correction && decision?.note) parts.push(`Reviewer feedback: ${line(decision.note)}`);
+    if (t.state === "waiting_for_input" && t.question?.text) parts.push(`Question: ${line(t.question.text)}`);
+    if (t.blocked_reason) parts.push(`Blocked: ${line(t.blocked_reason)}`);
+    if (["review_required", "changes_requested"].includes(t.state) && t.result) {
+      if (t.result.commit) parts.push(`Submitted commit: ${line(t.result.commit).slice(0, 12)}`);
+      if (t.result.tests?.status) parts.push(`Reported tests: ${line(t.result.tests.status)}`);
+    }
+    if (["ready", "queued"].includes(t.state)) parts.push(`When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`);
+    else parts.push(`Inspect: \`npx memro-cli task show ${t.id}\`.`);
+    return parts.join(" ");
+  };
   const note = [
     `Memro, after compaction: you are ${session}.`,
     task && `Your task: ${line(task)}`,
     files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
     ran && line(ran),
-    ...mine.map((t) => `Memro task ${t.id} (${t.state}): ${line(t.title)}. When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`),
+    ...mine.map(describe),
     earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
@@ -1657,6 +1722,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
+    fs.rmSync(fileReceipts(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
     fs.rmSync(overlapsFile(session), { force: true });
@@ -2014,10 +2080,10 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     if (verdict?.deny) return deny(verdict.deny);
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
-    const { resource } = locate(file, input.cwd);
-    // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
-    if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource, projectOf(input.cwd, session)).catch(() => []);
+    const location = fileLocation(file, input.cwd);
+    if (location.top) {
+      const { resource } = location;
+      const known = await memoriesAbout(cfg, session, location).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }

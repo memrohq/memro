@@ -26,6 +26,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
+import { readSeen } from "./inbox-seen.js";
+import { startMessageWake } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { createSearch } from "./local-search.js";
@@ -33,9 +35,24 @@ import { createSearch } from "./local-search.js";
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
 const SYNC_FAST_MS = 250;
+const TASK_RETRY_MS = Number(process.env.MEMRO_TASK_RETRY_MS) || 5000;
 const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for 30 s
 const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
+const STREAM_RETRY_INITIAL_MS = 500;
+const STREAM_RETRY_MAX_MS = 30_000;
+
+export function nextStreamRetry(delay) {
+  return Math.min(STREAM_RETRY_MAX_MS, Math.max(STREAM_RETRY_INITIAL_MS, Number(delay) || STREAM_RETRY_INITIAL_MS) * 2);
+}
+
+export function createStreamRetryBackoff() {
+  let delay = STREAM_RETRY_INITIAL_MS;
+  return {
+    failed() { const current = delay; delay = nextStreamRetry(delay); return current; },
+    connected() { delay = STREAM_RETRY_INITIAL_MS; },
+  };
+}
 
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
@@ -93,9 +110,9 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
     },
     search({ query = "", limit = "10", project_id: project = "" }) {
       // This project's memories and global ones, never another project's (ADR 0044).
-      const visible = items.filter((m) => !m.project_id || !project || m.project_id === project);
-      const results = index.rank(visible, query)
-        .slice(0, Math.min(Math.max(Number(limit) || 10, 1), 50));
+      const results = index.rank(items, query, {
+        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50),
+      });
       return [200, { results }];
     },
   };
@@ -150,13 +167,24 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .filter((p) => String(p.resource || "").startsWith("agents/"))
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
+export function messageWakeTargets(intents = [], runs = [], seenBySession = new Map()) {
+  const idle = new Map(runs.filter((run) => run.state === "idle" && run.workspace?.verified === true)
+    .map((run) => [run.session_id, run]));
+  const targets = new Set();
+  for (const item of intents) {
+    const target = /^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1];
+    if (target && idle.has(target) && !seenBySession.get(target)?.has(item.id)) targets.add(target);
+  }
+  return [...targets].map((session) => idle.get(session));
+}
+
 // Keep version and platform visible without publishing tasks or checkout data.
 function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, platform, hook, parent_session }) {
   return { v, state, state_since, ...(Number.isSafeInteger(event_at_ms) && { event_at_ms }), tool, machine, platform, hook: typeof hook === "string" ? hook : "unknown",
     ...(parent_session ? { parent_session } : {}) };
 }
 
-export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, isProcessAlive = (pid) => {
+export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, onMessages = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
   const leases = new Map(); // resource → lease
@@ -229,7 +257,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
     ...(l.parent_session ? { parent_session: l.parent_session } : {}),
-    ...(l.status ? { status: l.status } : {}),
+    // An agent writes its own status here: it can't vouch for its trust level (ADR 0055).
+    ...(l.status ? { status: (({ trust, ...rest }) => rest)(l.status) } : {}),
   });
 
   function staleAgent(resource, session, status, lease) {
@@ -357,6 +386,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ].filter(Boolean))].slice(0, 100);
     const payload = {
       machine_id: machine,
+      host: os.hostname(), // tasks are pinned by hostname (#544)
       changed,
       project_ids: projectIDs,
       leases: liveLeases.map((l) => ({
@@ -379,6 +409,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         if (!eventsDiscarded) events = events.slice(payload.events.length);
         if (changed && sentRevision === revision) dirty = false;
         const before = agentsFingerprint(remote.presence);
+        onMessages(answer?.intents || []);
         remote = { presence: answer?.presence || [], intents: answer?.intents || [], project_repo_ids: answer?.project_repo_ids || [] };
         // Another machine's agent (a teammate's too) changed its files or state: rescan this machine's agents against it.
         if (agentsFingerprint(remote.presence) !== before) onChange(undefined);
@@ -470,7 +501,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
-  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = startMessageWake } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -499,6 +530,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     } catch { return false; }
   };
   const feed = runtimeFeed(() => c.routes["GET /coordination/active"]({})[1].claims);
+  const pendingMessageWakes = new Map();
+  const settledMessageWakes = new Map();
+  let messageWakeBusy = false;
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
@@ -508,6 +542,44 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         conflictMonitor?.changed({ session });
         feed.changed();
       }
+    },
+    onMessages: (intents) => {
+      const runs = c.controllableRuns(machine, {});
+      const localSessions = new Set(runs.map((run) => run.session_id));
+      const currentIDs = new Set(intents.map((item) => item.id).filter(Boolean));
+      for (const item of intents) {
+        const target = /^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1];
+        if (target && localSessions.has(target) && item.id && !settledMessageWakes.has(item.id)) pendingMessageWakes.set(item.id, item);
+      }
+      const seenBySession = new Map();
+      for (const [id, item] of pendingMessageWakes) {
+        const target = /^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1];
+        if (!currentIDs.has(id) || !localSessions.has(target)) {
+          pendingMessageWakes.delete(id);
+          continue;
+        }
+        if (!seenBySession.has(target)) seenBySession.set(target, new Set(readSeen(target)));
+        if (seenBySession.get(target).has(id)) pendingMessageWakes.delete(id);
+      }
+      if (messageWakeBusy || !pendingMessageWakes.size) return;
+      const pending = [...pendingMessageWakes.values()];
+      const idleTargets = new Set(messageWakeTargets(pending, runs, seenBySession).map((run) => run.session_id));
+      const candidateIntents = pending.filter((item) => idleTargets.has(/^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1]));
+      if (!candidateIntents.length) return;
+      messageWakeBusy = true;
+      void startMessageWakeWorker({ intents: candidateIntents, runs, local: { url: `http://127.0.0.1:${boundPort}`, token } }).then((outcomes) => {
+        const byID = new Map((Array.isArray(outcomes) ? outcomes : []).map((outcome) => [outcome.id, outcome.status]));
+        for (const item of candidateIntents) {
+          const status = byID.get(item.id) || "unknown";
+          pendingMessageWakes.delete(item.id);
+          if (!["not-issued", "rejected"].includes(status)) settledMessageWakes.set(item.id, status);
+        }
+      }).catch(() => {
+        for (const item of candidateIntents) {
+          pendingMessageWakes.delete(item.id);
+          settledMessageWakes.set(item.id, "unknown");
+        }
+      }).finally(() => { messageWakeBusy = false; });
     },
   });
   const syncMode = createSyncModeController();
@@ -624,6 +696,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   };
   // Agents that were already idle when a task was assigned to them (#311).
   let wakeBusy = false;
+  let tasksReadyAt = null;
+  let taskWakeAt = 0;
   const wakeAgents = async () => {
     if (!cloud || closing || wakeBusy || !startsTasks()) return;
     const runs = c.controllableRuns(machine, {}).filter((run) => run.state === "idle" && run.workspace?.verified === true);
@@ -637,6 +711,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   const streamTasks = new Map();
   const streamControllers = new Map();
   const streamCursors = new Map();
+  const streamRetryBackoffs = new Map();
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -674,6 +749,13 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         done(answer);
         if (answer?.commands_queued) runnerDue = true;
         void runCommands();
+        // A ready task waits for an agent here: start it now, not at the next timed check (#544).
+        // shortcut: retried every few seconds while it waits, since only the pickup knows whether a run took it.
+        if (answer?.tasks_ready_at && (answer.tasks_ready_at !== tasksReadyAt || Date.now() - taskWakeAt >= TASK_RETRY_MS) && !wakeBusy) {
+          tasksReadyAt = answer.tasks_ready_at;
+          taskWakeAt = Date.now();
+          void wakeAgents();
+        }
         lastSync = { status: res.status, reason: rejectedEventsStatus == null ? "" : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events succeeded` };
         offline = false;
         last = Date.now();
@@ -717,6 +799,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (!desired.has(repoID)) break;
       const controller = new AbortController();
       streamControllers.set(streamKey, controller);
+      const backoff = streamRetryBackoffs.get(streamKey) || createStreamRetryBackoff();
+      streamRetryBackoffs.set(streamKey, backoff);
+      let connected = false;
       try {
         const query = new URLSearchParams({ machine_id: machine });
         if (repoID) query.set("repo_id", repoID);
@@ -728,6 +813,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
           signal: controller.signal,
         });
         if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
+        connected = true;
+        backoff.connected();
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
@@ -749,7 +836,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       finally {
         if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
       }
-      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) await wait(500);
+      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) {
+        await wait(connected ? STREAM_RETRY_INITIAL_MS : backoff.failed());
+      }
     }
   };
   function ensureStreams() {

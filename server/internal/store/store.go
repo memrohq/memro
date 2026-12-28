@@ -672,8 +672,15 @@ func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, 
 // --- Embeddings ---------------------------------------------------------------
 
 func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantID uuid.UUID, agentID, model string, vec []float32) error {
+	// Match the identity deletion cascade's lock order before taking the
+	// memory FK. The revision trigger updates this owner after the insert.
+	// KEY SHARE permits revision updates but waits for a concurrent delete,
+	// so a job whose owner disappeared becomes a no-op.
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
-		SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM memories WHERE id = $1)
+		SELECT m.id, m.tenant_id, m.agent_id, $4, $5, $6
+		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
+		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
+		FOR KEY SHARE OF a
 		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
@@ -875,11 +882,12 @@ type AuditRecord struct {
 	After      any
 	Reason     string
 	RequestID  string
+	Trust      string // person, declared, authenticated, isolated (ADR 0055)
 }
 
 const auditInsert = `INSERT INTO audit_log (agent_id, tenant_id, action, resource_id, ip_addr, actor_type, source,
-		before, after, reason, request_id)
-	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''))`
+		before, after, reason, request_id, trust)
+	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''),NULLIF($12,''))`
 
 func (r AuditRecord) args() []any {
 	js := func(v any) any {
@@ -890,7 +898,7 @@ func (r AuditRecord) args() []any {
 		return b
 	}
 	return []any{r.AgentID, r.TenantID, r.Action, r.ResourceID, r.IP, r.ActorType, r.Source,
-		js(r.Before), js(r.After), r.Reason, r.RequestID}
+		js(r.Before), js(r.After), r.Reason, r.RequestID, r.Trust}
 }
 
 func (s *Store) Record(ctx context.Context, r AuditRecord) error {

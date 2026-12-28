@@ -22,6 +22,20 @@ Memro account is required. Memro keeps this memory on this computer. Your
 agent may still send its context to its own model provider. Existing account
 connections are preserved and must be disconnected before switching modes.
 
+Offline recall gives a boost to matches in the current project. To correct
+a fact through the local MCP server, copy its ID from the `remember` or
+`recall` result. Start the new memory with `Replaces <id>: `, followed by
+the corrected fact. Use the full UUID without angle brackets. Offline search
+hides the original only within the same project and keeps it on disk.
+Ordinary text similarities never establish a correction.
+
+For smaller agent prompts, pass `token_budget` to the local MCP `recall`
+tool, for example `{"query":"invoice","token_budget":500}`. Memro estimates
+four UTF-8 bytes per token, including JSON and attribution. It skips duplicate
+and oversized results and returns whole facts in rank order. If you see
+`budget_exceeded: true`, increase the budget or omit it to see longer notes.
+An explicit `limit` bounds the candidates searched before packing.
+
 If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.

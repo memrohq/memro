@@ -76,12 +76,16 @@ const resourceOf = (claim) => claim?.resource || "";
 const reasonOf = (claim) => claim?.reason || claim?.intent || "";
 
 /** Compare a task plan with live plans and current file claims in the same repo. */
-export function planOverlaps({ paths, claims = [], session = "", repo = "", repoID = "" }) {
+export function planOverlaps({ paths, claims = [], session = "", caller = "", repo = "", repoID = "" }) {
   const mine = normalizePlanPaths(paths);
   const found = new Map();
+  const now = Date.now();
   for (const claim of claims) {
     const other = sessionOf(claim);
-    if (!other || other === session) continue;
+    if (!other || other === session || other === caller || claim.released_at || Date.parse(claim.expires_at) <= now) continue;
+    // Ended status cards remain in the local board's history. Ignore the
+    // card itself, preserving any separate, still-live file leases.
+    if (resourceOf(claim).startsWith("agents/") && ["finished", "stopped", "crashed"].includes(claim.status?.state)) continue;
     const resource = resourceOf(claim).replace(/\\/g, "/");
     const plan = decodePlan(reasonOf(claim));
     if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
