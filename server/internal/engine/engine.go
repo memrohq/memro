@@ -1486,10 +1486,10 @@ const (
 // project and links contradicting profile/semantic memories with "updates"
 // relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
-	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, false)
+	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, time.Time{})
 }
 
-func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, background bool) (*domain.EvolutionResult, error) {
+func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
 	var patterns []string
 	evolved := 0
 	involved := []uuid.UUID{}
@@ -1502,7 +1502,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 
 	// Serialize the timer and explicit runs across server replicas.
 	key := "upkeep:" + tenantID.String() + ":" + agentID
-	if background {
+	if !linkUntil.IsZero() {
 		// Another replica can drain this owner. Don't spend our tick waiting.
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, key).Scan(&locked); err != nil {
@@ -1614,7 +1614,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
 
-	links, err := linkChanged(ctx, tx, jobs)
+	links, err := linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err
 	}
