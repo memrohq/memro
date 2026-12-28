@@ -50,7 +50,7 @@ repository root, with Docker Compose v2 and the CLI installed, run
 ```sh
 docker build -t memro-local:dev server
 export MEMRO_LOCAL_IMAGE=memro-local:dev
-memro local up --client codex,claude-code
+memro local up --client codex,claude-code --embeddings local
 memro local status
 memro remember "Use pnpm for this project"
 memro recall pnpm
@@ -58,11 +58,28 @@ memro agents
 memro local down
 ```
 
-The first start may download images. The server listens on a loopback port,
-uses keyword search, and keeps its database and files in named Docker
+The first start may download images. The server listens on a loopback port and
+keeps its database and files in named Docker
 volumes. Starting again reuses the same identity and data. Back up the
 volumes and your Memro credentials together. Keep the local keychain entry
 if one was created.
+
+Choose a search option at first startup with `--embeddings`. Interactive
+setup asks once. With no prompt and no flag, Memro looks for a supported
+embedding model installed in Ollama, then falls back to keyword search.
+
+| Option | What happens |
+| --- | --- |
+| `keywords` | PostgreSQL text search, no embedding model or external API |
+| `local` | Downloads a checksum-verified [BGE small English Q8 model](https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf) (36.8 MB) and a pinned [llama.cpp](https://github.com/ggml-org/llama.cpp) CPU container. The model has no published port. |
+| `ollama` | Uses a supported installed local model via the Docker host bridge. Ollama must be reachable from Docker. |
+| `openai` or `voyage` | Sends memory and query text to the chosen provider and may incur charges. Set `OPENAI_API_KEY` or `VOYAGE_API_KEY` respectively at startup. Docker administrators can inspect the container environment. |
+
+A key in the environment never selects a cloud provider automatically.
+If the model is unavailable, saves and keyword search continue. Run
+`memro local up` again to retry the saved choice. The indexer backfills
+missing vectors. Switching an existing installation to another model is
+not supported in this preview.
 
 Setup refuses to replace an existing connection. To try it separately,
 set `MEMRO_HOME` to an empty private directory for all of these commands,

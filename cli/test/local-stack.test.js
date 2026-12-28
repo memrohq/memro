@@ -101,3 +101,35 @@ test("another setup cannot race a local startup", async t => {
   await assert.rejects(localStack("up", options), /already in progress/);
   assert.equal(fs.readFileSync(path.join(dir, "operation.lock"), "utf8"), "123");
 });
+
+test("model failure starts keyword search and retries only the requested model on restart", async t => {
+  const { options, file, calls } = fixture(t);
+  const warnings = [];
+  const load = () => JSON.parse(fs.readFileSync(path.join(path.dirname(file), "stack", "compose.json")));
+  const message = await localStack("up", { ...options, choice: "local", notify: value => warnings.push(value),
+    weights: async () => { throw Error("offline"); } });
+  assert.match(message, /keyword search/);
+  assert.equal(warnings.length, 1);
+  assert.ok(!load().services.embedder);
+  await localStack("down", options);
+  await localStack("up", { ...options, weights: async () => {} });
+  const spec = load();
+  assert.equal(spec.services.backend.environment.EMBEDDING_BASE_URL, "http://embedder:8080");
+  assert.equal(spec.services.embedder.ports, undefined);
+  assert.equal(spec.networks.models.internal, true);
+  assert.ok(calls.some(call => call.args.includes("embedder")));
+});
+
+test("a cloud choice is disclosed and never persists a provider key to disk", async t => {
+  const { options, file } = fixture(t);
+  const warnings = [];
+  await localStack("up", { ...options, choice: "voyage", env: { ...options.env, VOYAGE_API_KEY: "private-key" },
+    notify: value => warnings.push(value) });
+  assert.match(warnings[0], /charges/);
+  for (const name of ["settings.json", "compose.json"]) {
+    assert.doesNotMatch(fs.readFileSync(path.join(path.dirname(file), "stack", name), "utf8"), /private-key/);
+  }
+  await localStack("down", options);
+  assert.match(await localStack("up", options), /keyword search/);
+  await assert.rejects(localStack("up", { ...options, choice: "openai" }), /rebuild/);
+});

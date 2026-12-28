@@ -24,7 +24,9 @@ try {
   const remote = path.join(home, ".claude.json");
   const original = JSON.stringify({ mcpServers: { memro: { type: "http", url: "https://example.invalid/mcp" } } });
   fs.writeFileSync(remote, original);
-  run("local", "up", "--client", "codex,claude-code");
+  const localModel = env.MEMRO_E2E_LOCAL_MODEL === "1";
+  const started = run("local", "up", "--client", "codex,claude-code", "--embeddings", localModel ? "local" : "keywords");
+  if (localModel) assert.match(started, /local with keyword fallback/);
   assert.equal(fs.readFileSync(remote, "utf8"), original);
   assert.ok(fs.existsSync(path.join(env.CODEX_HOME, "hooks.json")));
   assert.match(fs.readFileSync(path.join(env.CODEX_HOME, "AGENTS.md"), "utf8"), /recall/);
@@ -71,10 +73,40 @@ try {
   };
   assert.equal(await claim("codex:alpha"), true);
   assert.equal(await claim("codex:beta"), false);
+  const { project } = JSON.parse(fs.readFileSync(path.join(dir, "settings.json")));
+  async function waitForVectors(expected) {
+    const deadline = Date.now() + 15000;
+    let vectors;
+    do {
+      vectors = execFileSync("docker", ["compose", "-p", project, "-f", path.join(dir, "compose.json"),
+        "exec", "-T", "db", "psql", "-U", "postgres", "-Atc",
+        "SELECT count(*) FROM memory_embeddings WHERE model='bge-small-en-v1.5-q8_0' AND dims=384"], opts).trim();
+      if (vectors === String(expected)) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } while (Date.now() < deadline);
+    assert.equal(vectors, String(expected));
+  }
+  if (localModel) {
+    await waitForVectors(2);
+    const [semantic] = window(["recall", { query: "delivery fees", project_id: "shop" }]);
+    assert.ok(semantic.results.some(item => item.memory_id === memory.id && item.similarity > 0));
+    console.log("Verified two 384-dimensional vectors and a semantic-only match.");
+    execFileSync("docker", ["compose", "-p", project, "-f", path.join(dir, "compose.json"), "stop", "embedder"], opts);
+    run("remember", "Zircon recovery protocol");
+    assert.match(run("recall", "Zircon"), /Zircon recovery protocol/);
+    assert.equal(await claim("codex:gamma"), false);
+    console.log("Verified keyword fallback and claim conflict with the model stopped.");
+  }
   run("local", "down");
   assert.match(run("local", "status"), /stopped/);
   run("local", "up");
   assert.equal(credentials().agent_id, first.agent_id);
+  if (localModel) {
+    await waitForVectors(3);
+    const [backfilled] = window(["recall", { query: "disaster restoration" }]);
+    assert.ok(backfilled.results.some(item => item.content === "Zircon recovery protocol" && item.similarity > 0));
+    console.log("Verified semantic recall of a note written during the outage.");
+  }
   assert.ok(window(["recall", { query: "Freight", project_id: "shop" }])[0].results.some(item => item.memory_id === memory.id));
   assert.match(run("recall", "Quartz"), /Quartz invoice deployment uses pnpm/);
   console.log("Local stack passed tool setup, MCP sessions, project isolation, competing claims, restart and recall.");
