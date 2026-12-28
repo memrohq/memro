@@ -56,7 +56,7 @@ async function drain() {
   busy = true;
   try {
     while (queries.length || recent.length || cursor > 0 || deferred.length) {
-      if (queries.length) {
+      if (queries.length && !(workerData.cached && cursor > 0)) {
         const { id, query, deadline } = queries.shift();
         // A timed-out search has already returned keywords. Do not send a
         // stale query to an external provider or delay the next live request.
@@ -87,7 +87,7 @@ async function drain() {
       // Yield between records so a long import cannot starve a search.
       await new Promise(resolve => setImmediate(resolve));
     }
-    parentPort.postMessage({ ready: true, count: indexed });
+    parentPort.postMessage({ ready: true, count: indexed, length: sequences.length });
   } finally { busy = false; }
 }
 parentPort.on("message", message => {

@@ -3,6 +3,7 @@
 
 // MEMRO_TEST_LIGHT_ASSETS points at a verified offline cache. The fixture
 // directory is private, never an existing user's Memro home.
+import { execFileSync } from "../src/child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,7 @@ function exchanges(q) {
 }
 
 async function ready(memory, size) {
+  if (!memory.workerRunning && size) await memory.search({ query: "benchmark warmup" });
   const until = Date.now() + 3600000;
   while (memory.indexed < size && Date.now() < until) await delay(30);
   assert.equal(memory.indexed, size, "all vectors must be available");
@@ -143,7 +145,7 @@ async function intents() {
   } finally { await memory.close(); }
 }
 
-async function scale(size) {
+async function fixture(size) {
   const store = openLightStore(file);
   const { model, version, dims } = localProfile;
   const insert = store.db.prepare("INSERT INTO vectors VALUES(?,?,?,?, 'ready',?)");
@@ -164,14 +166,25 @@ async function scale(size) {
   }
   store.db.exec("COMMIT");
   store.close();
-  const scan = [], recall = [], repeated = [];
+  const scan = [];
   for (let i = -5; i < 50; i++) {
     const start = performance.now();
     assert.equal((await matrix.scores(query)).length, size);
     if (i >= 0) scan.push(performance.now() - start);
   }
   await matrix.close();
+  fs.copyFileSync(lightDatabase(file), lightDatabase(process.argv[4]), fs.constants.COPYFILE_EXCL);
+  console.log(JSON.stringify(stats(scan)));
+}
+
+async function scale(size) {
+  // Keep synthetic vectors, the standalone scan and their high-water mark
+  // out of the coordinator process entirely.
+  const scan = JSON.parse(execFileSync(process.execPath, [process.argv[1], "fixture", String(size), file], { encoding: "utf8" }));
+  const recall = [], repeated = [];
   const memory = createLocalMemory({ file });
+  assert.equal(memory.workerRunning, false);
+  const startupRSSMiB = mb(process.memoryUsage.rss());
   try {
     await ready(memory, size);
     for (let i = -5; i < 50; i++) {
@@ -186,7 +199,10 @@ async function scale(size) {
       if (i >= 0) repeated.push(performance.now() - again);
       assert.deepEqual(repeat, result);
     }
-    console.log({ size, scan: stats(scan), recall: stats(recall), repeated: stats(repeated), peakRSSMiB: mb(process.resourceUsage().maxRSS * 1024),
+    const end = Date.now();
+    while (memory.workerRunning && Date.now() - end < 75000) await delay(250);
+    assert.equal(memory.workerRunning, false, "worker did not exit after idle timeout");
+    console.log({ size, scan, startupRSSMiB, idleRSSMiB: mb(process.memoryUsage.rss()), idleSeconds: (Date.now() - end) / 1000, recall: stats(recall), repeated: stats(repeated), peakRSSMiB: mb(process.resourceUsage().maxRSS * 1024),
       databaseMiB: mb(fs.statSync(lightDatabase(file)).size) });
   } finally { await memory.close(); }
 }
@@ -195,7 +211,8 @@ try {
   assert.ok(assets, "Set MEMRO_TEST_LIGHT_ASSETS to the verified model directory");
   fs.cpSync(assets, modelDir(root, localProfile.model), { recursive: true });
   await configureLight(root, { provider: "local", model: localProfile.model }, async () => {});
-  if (process.argv[2] === "intents") await intents();
+  if (process.argv[2] === "fixture") await fixture(Number(process.argv[3]));
+  else if (process.argv[2] === "intents") await intents();
   else if (process.argv[2] === "evidence") await evidence(process.argv[3]);
   else await scale(Number(process.argv[2] || 10000));
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

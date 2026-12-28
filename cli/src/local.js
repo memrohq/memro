@@ -64,7 +64,7 @@ const WARN_AT = 50000;
 
 /** Local POST /memory and GET /search. Keyword search stays synchronous
  * for hooks. Optional model inference runs in a separate worker. */
-export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
+export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
   let items = [];
   if (fs.existsSync(file)) {
     const raw = fs.readFileSync(file, "utf8");
@@ -79,7 +79,7 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
   }
   const store = sqliteAvailable() ? openLightStore(file) : null;
   if (store) items = store.records();
-  const semantic = store && lightSearch(file, store.sequences);
+  const semantic = store && lightSearch(file, store, idleMs);
   // One small, private repeat result per coordinator. Only cache complete
   // local indexes. Imported validity windows require a fresh clock check.
   const temporal = items.some(m => m.valid_from || m.valid_until);
@@ -106,6 +106,7 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
   };
   return {
     close() { store?.close(); return semantic?.close(); },
+    get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
       const text = typeof content === "string" ? content.trim() : "";

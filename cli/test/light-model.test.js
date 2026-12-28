@@ -99,7 +99,10 @@ test("real WASM offline recall, restart, immutable corrections and model separat
     for (const round of [0, 1]) {
       const memory = createLocalMemory({ file });
       try {
-        if (!round) memory.remember({ content: "ledger tables use PostgreSQL", project_id: "repo" });
+        if (round) {
+          assert.equal(memory.workerRunning, false);
+          await memory.search(query);
+        } else memory.remember({ content: "ledger tables use PostgreSQL", project_id: "repo" });
         const until = Date.now() + 15000;
         while (memory.indexed < 2 && Date.now() < until) await delay(20);
         assert.equal(memory.indexed, 2);
@@ -171,3 +174,38 @@ test("a marginal cosine cannot swamp a stronger partial keyword match", () => {
   assert.equal(top(0.471), "strong");
   assert.equal(top(0.95), "weak");
 });
+
+test("the model sleeps between requests and wakes on save or semantic search",
+  { skip: !process.env.MEMRO_TEST_LIGHT_ASSETS || !sqliteAvailable(), timeout: 30000 }, async t => {
+    const root = fixture(t);
+    const file = path.join(root, "local-memory.json");
+    fs.cpSync(process.env.MEMRO_TEST_LIGHT_ASSETS, modelDir(root), { recursive: true });
+    await configureLight(root, { provider: "local" }, async () => {});
+    const memory = createLocalMemory({ file, idleMs: 200 });
+    async function waitFor(condition) {
+      const deadline = Date.now() + 8000;
+      while (!condition() && Date.now() < deadline) await delay(10);
+      assert.ok(condition());
+    }
+    try {
+      assert.equal(memory.workerRunning, false);
+      memory.remember({ content: "never deploy on Fridays" });
+      await waitFor(() => memory.indexed === 1);
+      await waitFor(() => !memory.workerRunning);
+      memory.search({ query: "deploy", mode: "keyword" });
+      assert.equal(memory.workerRunning, false);
+      const query = { query: "when can we release?" };
+      // A cold model may exceed the one-second deadline on a busy host.
+      // The triggering query wakes it even if that call uses keywords.
+      const first = memory.search(query);
+      assert.equal(memory.workerRunning, true);
+      await first;
+      await waitFor(() => memory.indexed === 1);
+      const [, result] = await memory.search(query);
+      assert.equal(result.search_mode, "hybrid");
+      assert.equal(result.results[0].content, "never deploy on Fridays");
+      await waitFor(() => !memory.workerRunning);
+      memory.remember({ content: "ledger tables use PostgreSQL" });
+      await waitFor(() => memory.indexed === 2);
+    } finally { await memory.close(); }
+  });
