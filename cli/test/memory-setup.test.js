@@ -165,3 +165,31 @@ test("Light explains full-server requirements without offering unavailable provi
   assert.deepEqual(prompts[1].items.map(i => i.value), ["keywords"]);
   assert.match(lines.join(" "), /36.8 MB.*Ollama.*OpenAI.*Voyage/);
 });
+
+test("local server shortcuts keep using local tools without a cloud login", async t => {
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-reconnect-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const root = path.join(home, ".memro");
+  fs.mkdirSync(path.join(root, "stack"), { recursive: true });
+  const project = "memro-0123456789abcdef";
+  const saved = JSON.stringify({ local_stack: project, api_key: "fixture", api_url: "http://127.0.0.1:22000" });
+  const credentials = path.join(root, "credentials.json");
+  fs.writeFileSync(credentials, saved);
+  fs.writeFileSync(path.join(root, "stack", "settings.json"), JSON.stringify({ project, port: 22000 }));
+  const guard = path.join(home, "guard.cjs");
+  fs.writeFileSync(guard, 'global.fetch = () => { throw Error("unexpected network request"); };');
+  for (const args of [["--no-memory"], []]) {
+    const output = execFileSync(process.execPath, ["--require", guard,
+      fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "connect", "--client", "codex", ...args], {
+      cwd: home, encoding: "utf8", timeout: 30000, env: {
+        HOME: home, USERPROFILE: home, MEMRO_HOME: home, CODEX_HOME: path.join(home, ".codex"),
+        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      },
+    });
+    assert.doesNotMatch(output, /api\.memro\.co|Join your team/);
+    assert.equal(fs.readFileSync(credentials, "utf8"), saved);
+    assert.equal(fs.existsSync(path.join(home, ".codex", "config.toml")), !args.length);
+  }
+});

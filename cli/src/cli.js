@@ -902,9 +902,9 @@ async function connect(opts) {
   const ask = interactive() && !opts.yes && !opts.clients;
   const saved = loadCredentials();
   const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
-  const hasAccount = Boolean(saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
+  const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
-  ui.intro("Memro connect", opts.offline ? "On this computer" : askWhere ? "" : host(opts.api));
+  ui.intro("Memro connect", opts.offline || localServer ? "On this computer" : askWhere ? "" : host(opts.api));
   ui.gap();
   // The questions run as steps: ←/Backspace goes back one with its answer kept.
   // Nothing is written until the last one, so going back is always safe.
@@ -1031,6 +1031,13 @@ async function connect(opts) {
         ...(installed ? codexHooksNote(opts, targets) : []));
     }
     ui.line("Run memro embeddings list to check model options, or connect again to revisit setup.");
+  }
+  // A running stack has local credentials. Shortcuts and coordination-only
+  // setup skip the search picker, but must still stay on this machine.
+  if (localServer) {
+    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true });
+    return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
+      ...(installed ? codexHooksNote(opts, targets) : []));
   }
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
