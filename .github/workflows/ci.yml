@@ -40,6 +40,11 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
+      - name: Compare write reserve on the integration branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MEMRO_TEST_DATABASE_URL: postgres://memro:memro@localhost:5432/memro
+        run: ../bench/scale/reserve.sh
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go test -race -v ./... 2>&1 | tee test.log; test "${PIPESTATUS[0]}" -eq 0
