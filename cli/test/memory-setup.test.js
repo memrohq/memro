@@ -67,7 +67,7 @@ test("search choices describe the download and disclose provider data flows", as
 test("missing keys are explained and Ollama is hidden without a model", async () => {
   const { prompts, options } = setup("docker", "keywords");
   await chooseMemorySetup({ ...options, discover: async () => ({}) });
-  assert.deepEqual(prompts[1].items.filter(i => !i.needs).map(i => i.value), ["local", "keywords"]);
+  assert.deepEqual(prompts[1].items.map(i => i.value), ["local", "keywords"]);
 });
 
 test("Docker detection never contacts a remote engine or pulls an image", () => {
@@ -130,4 +130,38 @@ test("repeat setup offers only storage that can reuse the active connection", as
   fs.unlinkSync(credentials);
   assert.equal(server(unused)().available, false);
   assert.equal(fs.readFileSync(state, "utf8"), '{"password":"sensitive');
+});
+
+test("Back from search revisits storage, then returns to What without installing", async () => {
+  const backToken = Symbol("back");
+  const answers = ["light", backToken, backToken];
+  const titles = [];
+  const result = await chooseMemorySetup({ where: "local", backToken, server: () => ({ available: true }),
+    discover: async () => ({}), choose(items, options) {
+      titles.push(options.title);
+      if (titles.length === 2) assert.deepEqual(items.map(i => i.value), ["keywords"]);
+      return answers.shift();
+    } });
+  assert.equal(result, backToken);
+  assert.equal(titles.length, 3);
+  assert.equal(titles[0], titles[2]);
+});
+
+test("Back from Tools returns to search with the previous answer selected", async () => {
+  const previous = { storage: "docker", embeddings: "keywords" };
+  const result = await chooseMemorySetup({ ...setup().options, previous,
+    choose(items, { title, defaultIndex }) {
+      assert.match(title, /search memories/);
+      assert.equal(items[defaultIndex].value, "keywords");
+      return null;
+    } });
+  assert.equal(result, null);
+});
+
+test("Light explains full-server requirements without offering unavailable providers", async () => {
+  const lines = [];
+  const { prompts, options } = setup("light", "keywords");
+  await chooseMemorySetup({ ...options, info: text => lines.push(text) });
+  assert.deepEqual(prompts[1].items.map(i => i.value), ["keywords"]);
+  assert.match(lines.join(" "), /36.8 MB.*Ollama.*OpenAI.*Voyage/);
 });

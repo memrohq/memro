@@ -9,7 +9,7 @@ const providerName = choice => choice === "openai" ? "OpenAI" : choice === "voya
 // Collect choices only. Do not write a config, pull weights or start services
 // until the user finishes tool selection.
 export async function chooseMemorySetup({ where, choose, server = localServerOption, discover = discoverEmbeddings,
-  previous, backToken = Symbol("back"), warn = () => {} }) {
+  previous, backToken = Symbol("back"), info = () => {} }) {
   if (where === "cloud") {
     return { storage: "cloud", embeddings: "managed", disclosure: "Memories and searches go to Memro Cloud." };
   }
@@ -40,36 +40,20 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
     }
     const found = await discover();
     const items = embeddingItems(found);
-    const keyword = items.find(i => i.value === "keywords");
+    let available = items;
     if (storage === "light") {
-      items.splice(items.indexOf(keyword), 1);
-      items.unshift(keyword);
+      available = items.filter(i => i.value === "keywords");
+      info("Light searches locally by keyword. Full server options include a small model (36.8 MB download)" +
+        (found.ollamaModel ? ", Ollama (" + found.ollamaModel + ")" : "") + ", OpenAI or Voyage AI with your own key.");
+    } else {
+      const missing = [!found.openaiKey && "OPENAI_API_KEY", !found.voyageKey && "VOYAGE_API_KEY"].filter(Boolean);
+      if (missing.length) info("To use your own API key, set " + missing.join(" or ") + " before connect.");
     }
-    for (const [value, name, key] of [["openai", "OpenAI", "OPENAI_API_KEY"], ["voyage", "Voyage AI", "VOYAGE_API_KEY"]]) {
-      if (!items.some(i => i.value === value)) items.push({ value, label: name + " · own key", hint: "Requires " + key, needs: key });
-    }
-    if (storage === "light") {
-      for (const item of items) if (item !== keyword) {
-        item.label = item.label.replace(" (recommended)", "");
-        item.hint = "Full server required · " + item.hint;
-      }
-    }
-    const choice = await choose(items, { title: "How should Memro search memories?", back: true,
-      defaultIndex: Math.max(0, items.findIndex(i => i.value === embeddings)) });
+    const choice = await choose(available, { title: "How should Memro search memories?", back: true,
+      defaultIndex: Math.max(0, available.findIndex(i => i.value === embeddings)) });
     if (!choice) return null;
     if (choice === backToken) continue;
-    const selected = items.find(item => item.value === choice);
-    if (!selected) throw Error("Unavailable search option.");
-    if (storage === "light" && choice !== "keywords") {
-      warn(option.available ? "Choose Full local server for model search." : option.reason);
-      resume = !option.available;
-      continue;
-    }
-    if (selected.needs) {
-      warn("Set " + selected.needs + " before running connect, or choose another search method.");
-      resume = true;
-      continue;
-    }
+    if (!available.some(item => item.value === choice)) throw Error("Unavailable search option.");
     embeddings = choice;
     break;
   }

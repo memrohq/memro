@@ -900,7 +900,9 @@ async function connect(opts) {
   }
   // A new machine chooses between this computer and an account (#571).
   const ask = interactive() && !opts.yes && !opts.clients;
-  const hasAccount = Boolean(loadCredentials()?.api_key || process.env.MEMRO_API_KEY || opts.key);
+  const saved = loadCredentials();
+  const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
+  const hasAccount = Boolean(saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
   ui.intro("Memro connect", opts.offline ? "On this computer" : askWhere ? "" : host(opts.api));
   ui.gap();
@@ -910,10 +912,31 @@ async function connect(opts) {
   const askWhat = ask && opts.memory && opts.hooks;
   const answers = {};
   let scope, cwd, targets;
+  const memoryStep = Object.assign(async (back) => {
+    memoryStep.asks = Boolean(opts.memory && (opts.offline || localServer));
+    if (!memoryStep.asks) {
+      delete answers.setup;
+      return true;
+    }
+    const { chooseMemorySetup } = await import("./memory-setup.js");
+    const setup = await chooseMemorySetup({
+      where: "local", previous: answers.setup, backToken: BACK, info: message => ui.info(message),
+      choose: async (items, options) => {
+        const result = await pickOne(items, { back, ...options });
+        return result === BACK ? BACK : result?.value;
+      },
+    });
+    if (!setup || setup === BACK) {
+      delete answers.setup;
+      return setup || null;
+    }
+    answers.setup = setup;
+    return true;
+  }, { asks: true });
   const steps = [
     askWhere && Object.assign(async (back) => {
       const where = await pickOne([
-        { label: "Only on this computer", hint: "No account. Nothing leaves this machine", summary: "This computer only", value: "local" },
+        { label: "Only on this computer", hint: "No account. Choose local search or an API provider", summary: "This computer only", value: "local" },
         { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
       ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? 1 : 0 });
       if (where && where !== BACK) opts.offline = where.value === "local";
@@ -969,6 +992,7 @@ async function connect(opts) {
       ui.warn("Pick memory, coordination or both.");
       return AGAIN;
     }, { asks: true }),
+    ask && memoryStep,
     // Choose first, so cancelling never creates an API key.
     Object.assign(async (back) => (targets = await chooseTargets(opts, cwd, { back })), { asks: true }),
   ].filter(Boolean);
@@ -994,6 +1018,20 @@ async function connect(opts) {
   }
   // Coordination only with no tool to coordinate: stop before any sign-in or key.
   if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
+  if (answers.setup) {
+    ui.info(answers.setup.disclosure);
+    if (answers.setup.storage === "docker") {
+      const { runLocalUp } = await import("./local-stack.js");
+      const { message, installed } = await runLocalUp({
+        targets, scope, cwd, embeddings: answers.setup.embeddings,
+        install: options => installLocalTools(opts, options), notify: message => ui.warn(message),
+      });
+      ui.line(message);
+      return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
+        ...(installed ? codexHooksNote(opts, targets) : []));
+    }
+    ui.line("Run memro embeddings list to check model options, or connect again to revisit setup.");
+  }
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
   ui.info("Join your team first, then choose it on the approval page.");
