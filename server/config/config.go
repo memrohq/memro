@@ -15,14 +15,14 @@ import (
 )
 
 type Config struct {
-	Port             int
-	BaseURL          string
-	DatabaseURL      string
-	DBMaxConns       int32
+	Port        int
+	BaseURL     string
+	DatabaseURL string
+	DBMaxConns  int32
 	// DBWriteReserve connections are kept for writes: uncached searches use
 	// at most DBMaxConns - DBWriteReserve at once (#520).
-	DBWriteReserve int
-	SearchQueueWait time.Duration
+	DBWriteReserve   int
+	SearchQueueWait  time.Duration
 	DBMinConns       int32
 	MigrateOnStartup bool
 
