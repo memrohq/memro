@@ -544,9 +544,13 @@ def _limit(args: dict, default: int) -> int:
         return default
 
 
+def _json_bytes(item: dict) -> int:
+    return len(json.dumps(item, separators=(",", ":"), default=str, ensure_ascii=False).encode("utf-8"))
+
+
 def _tokens(item: dict) -> int:
     # shortcut: ~4 UTF-8 bytes per token, off by ~20% for non-English text; use a real tokenizer if budgets must be exact.
-    return len(json.dumps(item, separators=(",", ":"), default=str, ensure_ascii=False).encode("utf-8")) // 4 + 1
+    return _json_bytes(item) // 4 + 1
 
 
 def _fit_budget(items: list, budget: int) -> list:
@@ -565,24 +569,41 @@ def _fit_budget(items: list, budget: int) -> list:
     return out
 
 
-def _fit_context_budget(contexts: list, budget: int) -> list:
-    """Keep newest-first session groups, trimming chronological items to budget."""
-    out, seen, used = [], set(), 0
-    for context in contexts:
-        kept = []
-        for item in context.get("items", []):
-            key = " ".join(item.get("content", "").lower().split())
-            if not key or key in seen:
+def _fit_context_budget(contexts: list, budget: int, rank: dict[str, int] | None = None) -> list:
+    """Spend on matches first, then add neighbors only to sessions with a retained hit."""
+    # Account for the compact response, including session metadata and commas.
+    remaining = 4 * budget - 1 - _json_bytes({"contexts": []})
+    seen = set()
+    selected = [set() for _ in contexts]
+    groups = 0
+    for matches in (True, False):
+        for context, kept in zip(contexts, selected):
+            if not matches and not kept:
                 continue
-            cost = _tokens(item)
-            if used + cost > budget:
-                continue
-            seen.add(key)
-            used += cost
-            kept.append(item)
-        if kept:
-            out.append({**context, "items": kept})
-    return out
+            items = context.get("items", [])
+            indices = [i for i, item in enumerate(items) if item.get("matched", True) == matches]
+            if matches and rank is not None:
+                indices = [i for i in indices if items[i].get("memory_id") in rank]
+                indices.sort(key=lambda i: rank[items[i]["memory_id"]])
+            for index in indices:
+                item = items[index]
+                key = " ".join(item.get("content", "").lower().split())
+                if not key or key in seen or item.get("is_superseded") or item.get("superseded_by"):
+                    continue
+                cost = _json_bytes(item)
+                if kept:
+                    cost += 1
+                else:
+                    cost += _json_bytes({**context, "items": []}) + int(groups > 0)
+                if cost > remaining:
+                    continue
+                remaining -= cost
+                if not kept:
+                    groups += 1
+                kept.add(index)
+                seen.add(key)
+    return [{**context, "items": [item for i, item in enumerate(context["items"]) if i in kept]}
+            for context, kept in zip(contexts, selected) if kept]
 
 
 # Validity labels the API returns with a search result; MCP passes on the set ones.
@@ -647,6 +668,10 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             # A session is kept only for a match that cleared the floor.
             kept = {r["memory_id"] for r in results}
             contexts = [c for c in contexts if any(i.get("matched") and i.get("memory_id") in kept for i in c.get("items", []))]
+        if budget and context_mode and isinstance(response, dict):
+            rank = {r["memory_id"]: i for i, r in enumerate(results) if not r.get("is_superseded")}
+            payload = {"contexts": _fit_context_budget(contexts, budget, rank)}
+            return _text(json.dumps(payload, separators=(",", ":"), default=str, ensure_ascii=False))
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
@@ -658,9 +683,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                   **{k: r[k] for k in STALE_FIELDS if r.get(k) not in (None, "", "active")}}
                  for r in results]
         if context_mode and isinstance(response, dict):
-            payload = {"contexts": _fit_context_budget(contexts, budget)} if budget else {
-                "results": items, "contexts": contexts,
-            }
+            payload = {"results": items, "contexts": contexts}
         else:
             payload = _fit_budget(items, budget) if budget else items
         # Keep the complete response shape without spending context on indentation.
