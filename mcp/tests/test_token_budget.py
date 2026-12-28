@@ -132,3 +132,61 @@ def test_connection_chooses_its_tools(monkeypatch):
         srv.current_tools.reset(token)
     assert "claim_task" in names and "export_memories" not in names
     assert len({t.name for t in asyncio.run(srv.list_tools())}) > 20  # no ?tools=: every tool
+
+
+def test_session_budget_reserves_matches_before_neighbors_and_counts_the_envelope():
+    first = {"memory_id": "m1", "content": "Current plan is 東京.", "matched": True,
+             "evidence": "user", "saved_by": "codex:12345678"}
+    second = {"memory_id": "m2", "content": "Run the review on Tuesday.", "matched": True}
+    neighbor = {"memory_id": "n", "content": "Previous discussion " * 4, "matched": False}
+    contexts = [{"session_id": "new", "latest_at": "2026-12-01", "items": [neighbor, first]},
+                {"session_id": "old", "latest_at": "2026-11-01", "items": [second]}]
+    expected = {"contexts": [{**contexts[0], "items": [first]}, contexts[1]]}
+    data = {"results": [hit(1, first["content"], .9), hit(2, second["content"], .8)], "contexts": contexts}
+    budget = srv._tokens(expected)
+    result, _ = recall(data, context_mode="session", token_budget=budget)
+    assert result == expected
+    assert srv._tokens(result) <= budget
+    full, _ = recall(data, context_mode="session", token_budget=500)
+    assert full == {"contexts": contexts}
+
+
+def test_no_neighbor_only_groups_or_filtered_matches_in_budgeted_sessions():
+    weak = {**hit(1, "Weak match", .9), "similarity": .01}
+    current = hit(2, "Current answer " * 30, .8)
+    items = [{"memory_id": "m1", "content": weak["content"], "matched": True},
+             {"memory_id": "n", "content": "A tiny neighbor", "matched": False},
+             {"memory_id": "old", "content": "Old answer", "is_superseded": True, "matched": False},
+             {"memory_id": "m2", "content": current["content"], "matched": True}]
+    data = {"results": [weak, current], "contexts": [{"session_id": "s", "items": items}]}
+    result, _ = recall(data, context_mode="session", token_budget=80)
+    assert result == {"contexts": []}
+    full, _ = recall(data, context_mode="session", token_budget=500)
+    assert full["contexts"][0]["items"] == [items[1], items[3]]
+
+
+def test_session_budget_uses_rank_within_a_session_then_restores_chronology():
+    early = {"memory_id": "m1", "content": "Earlier answer", "matched": True}
+    late = {"memory_id": "m2", "content": "Best answer", "matched": True}
+    data = {"results": [hit(2, late["content"], .9), hit(1, early["content"], .7)],
+            "contexts": [{"session_id": "s", "items": [early, late]}]}
+    expected = {"contexts": [{"session_id": "s", "items": [late]}]}
+    result, _ = recall(data, context_mode="session", token_budget=srv._tokens(expected) + 2)
+    assert result == expected
+    result, _ = recall(data, context_mode="session", token_budget=200)
+    assert result["contexts"][0]["items"] == [early, late]
+
+
+def test_many_sessions_fit_the_estimated_output_budget():
+    contexts = [
+        {"session_id": f"sess-{n}", "latest_at": "2026-12-28T00:00:00Z",
+         "items": [{"memory_id": f"{n}-{k}", "content": f"Discussion {n} {k}. " * (2 if k == 1 else 6),
+                    "matched": k == 1} for k in range(3)]}
+        for n in range(10)
+    ]
+    for budget in (100, 250, 500, 1000):
+        kept = srv._fit_context_budget(contexts, budget)
+        assert srv._tokens({"contexts": kept}) <= budget
+        assert kept and all(any(i["matched"] for i in c["items"]) for c in kept)
+        if budget >= 500:
+            assert len(kept) == len(contexts)
