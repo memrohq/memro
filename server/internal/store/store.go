@@ -875,11 +875,12 @@ type AuditRecord struct {
 	After      any
 	Reason     string
 	RequestID  string
+	Trust      string // person, declared, authenticated, isolated (ADR 0055)
 }
 
 const auditInsert = `INSERT INTO audit_log (agent_id, tenant_id, action, resource_id, ip_addr, actor_type, source,
-		before, after, reason, request_id)
-	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''))`
+		before, after, reason, request_id, trust)
+	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''),NULLIF($12,''))`
 
 func (r AuditRecord) args() []any {
 	js := func(v any) any {
@@ -890,7 +891,7 @@ func (r AuditRecord) args() []any {
 		return b
 	}
 	return []any{r.AgentID, r.TenantID, r.Action, r.ResourceID, r.IP, r.ActorType, r.Source,
-		js(r.Before), js(r.After), r.Reason, r.RequestID}
+		js(r.Before), js(r.After), r.Reason, r.RequestID, r.Trust}
 }
 
 func (s *Store) Record(ctx context.Context, r AuditRecord) error {
