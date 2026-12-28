@@ -14,6 +14,7 @@
 // makes. ~/.memro/local.json holds its port and token; `memro local on|off`
 // sets "enabled".
 
+import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -188,6 +189,12 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     }
   };
   const add = (l) => {
+    // Keep the previous run for history sync, but never use its terminal
+    // state as the outcome of a later run with the same session ID.
+    if (l.resource.startsWith("agents/")) {
+      const old = history.find(h => h.resource === l.resource && h.session === l.session);
+      if (old) old.resumed = true;
+    }
     leases.set(l.resource, l);
     for (const f of foldersOf(l.resource)) (below.get(f) || below.set(f, new Set()).get(f)).add(l.resource);
   };
@@ -264,7 +271,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         l.pid = 0;
       } else if (t - l.parentSince >= 1000) l.pid = candidate;
     }
-    if (fresh || intent) changed(session);
+    if (fresh || intent || status) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     const h = handoffs.get(resource);
     if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
@@ -304,7 +311,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function active() {
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
-    const finished = history.map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
+    const finished = history.filter(h => !h.resumed).map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
@@ -465,10 +472,17 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       return true;
     } catch { return false; }
   };
+  const feed = runtimeFeed(() => c.routes["GET /coordination/active"]({})[1].claims);
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
-    onChange: (session) => { saveTimer ||= setTimeout(save, 200); if (session !== null) conflictMonitor?.changed({ session }); },
+    onChange: (session) => {
+      saveTimer ||= setTimeout(save, 200);
+      if (session !== null) {
+        conflictMonitor?.changed({ session });
+        feed.changed();
+      }
+    },
   });
   const syncMode = createSyncModeController();
   let lastSync = { status: null, reason: "no cloud sync attempted yet" };
@@ -485,9 +499,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   const memory = cloud ? null : createLocalMemory();
   const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
   const server = http.createServer(async (req, res) => {
-    openRequests++;
+    // A watch must not keep the old coordinator alive across an account change.
+    const watch = req.method === "GET" && req.url === "/coordination/runtime/stream";
+    if (!watch) openRequests++;
     res.once("close", () => {
-      openRequests--;
+      if (!watch) openRequests--;
       if (pendingRestart) checkForUpdate();
     });
     const send = (code, body) => {
@@ -506,6 +522,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     }
     // Only the hooks (which read the token from local.json) may call it, not web pages.
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, "Missing or wrong local token");
+    if (watch) return feed.subscribe(res);
     if (req.method === "POST" && url.pathname === "/coordination/conflicts/changed") {
       let session = "";
       let raw = "";
@@ -748,6 +765,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(homeTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
+    feed.close();
     server.close(after);
     server.closeIdleConnections?.();
   }

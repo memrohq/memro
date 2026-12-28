@@ -481,7 +481,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
-  "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
+  "agent-events.js", "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "contracts.js",
   "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js",
 ]);
@@ -533,6 +533,9 @@ export function installHookFiles(hooks, { automatic = false } = {}) {
   if (!unlock) return false;
   try {
     if (!needsInstall()) return false;
+    // The installed coordinator imports .js modules even without an MCP client.
+    const manifest = path.join(hooks, "package.json");
+    if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
     const files = HOOK_MODULES.map((name) => [name, fs.readFileSync(new URL(name, import.meta.url))]);
     files.push(["memro-local.mjs", fs.readFileSync(new URL("./local.js", import.meta.url))]);
     for (const [name, data] of files) writeFileSafely(path.join(hooks, name), data);

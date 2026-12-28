@@ -70,6 +70,10 @@ Usage
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
+  memro agent list           Local coordinator snapshot as JSON
+  memro agent inspect <id>   Session state, current task and file claims
+  memro agent wait <id> --until blocked|idle|working|completed|failed|stopped|disconnected
+  memro events --watch       Live runtime transitions as JSON lines
   npx memro-cli agents       Show tasks, branches, files and results by machine
   npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
                              and review from the CLI; reuses the desktop app's sign-in
@@ -262,7 +266,7 @@ export function parseArgs(argv) {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -399,7 +403,7 @@ const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", 
 const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
 
 /** The local coordinator for an offline machine, started if it isn't running. */
-async function offlineCoordinator() {
+async function offlineCoordinator({ installed = false } = {}) {
   const reach = async () => {
     const { port, token } = readLocal();
     if (!port || !token) return null;
@@ -408,7 +412,17 @@ async function offlineCoordinator() {
   };
   let target = await reach();
   if (!target) {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("./local.js", import.meta.url))], { detached: true, stdio: "ignore" });
+    let script = fileURLToPath(new URL("./local.js", import.meta.url));
+    if (installed) {
+      const hooks = path.dirname(HOOK_FILE());
+      script = path.join(hooks, "memro-local.mjs");
+      if (!fs.existsSync(script)) installHookFiles(hooks);
+    }
+    // Windows keeps the child’s working directory locked until it exits.
+    const child = spawn(process.execPath, [script], {
+      cwd: path.parse(script).root, detached: true, stdio: "ignore",
+      env: { ...process.env, MEMRO_HOME: memroHome() },
+    });
     child.on("error", () => {});
     child.unref();
     for (let i = 0; i < 20 && !target; i++) {
@@ -1948,6 +1962,15 @@ async function runCommand(opts) {
     case "status": return status(opts);
     case "doctor": return doctor(opts);
     case "disconnect": return disconnect(opts);
+    case "events":
+    case "agent": {
+      if ((opts.command === "events") !== (opts.args[0] === "--watch")) throw Error("Use memro events --watch.");
+      const { agentCommand } = await import("./agent-events.js");
+      return agentCommand(opts.args, async () => {
+        if (!readLocal().enabled) throw Error("Enable local coordination with memro local on or memro connect --offline.");
+        return await offlineCoordinator({ installed: true }) && readLocal();
+      });
+    }
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);
