@@ -446,6 +446,7 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
 * `--no-hooks`: Do not add the hooks. Besides claiming each file before it is edited, they save rules you state in a prompt ("never…", "always…", "from now on…") and show a repo's saved rules at every prompt. They go into `.memro/rules.md` in the repo: edit it by hand or with `npx memro-cli rules` (`rules edit <n> <text>`, `rules delete <n>`, and `rules import` for rules saved in your account earlier), and commit it to share them.
 * `--no-memory`: Set up coordination only, without the memory tools.
+* `--tools lite|developer|full`: Which Memro tools agents see (default `developer`). `lite` is only `recall`, `remember` and `update_memory`: about 1,700 tokens of tool definitions per model call instead of about 5,200 for all of them.
 * `--staging`, `--local` or `--api <url>`: Target another Memro server (e.g. self-hosted: `--api https://memro.example.com`).
 
 **Update notice.** Once a day, quick commands (`status`, `doctor`, `agents`, `send`, …) ask npm for the latest `memro-cli` and, if it's newer, end with one line saying so. It never runs offline (`connect --offline`), in CI, or when output isn't a terminal. Turn it off with `MEMRO_NO_UPDATE_CHECK=1` (or `NO_UPDATE_NOTIFIER=1`).

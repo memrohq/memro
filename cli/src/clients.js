@@ -44,12 +44,13 @@ const authHeader = ({ apiKey, envKey }) => (envKey ? `Bearer \${${KEY_ENV}}` : `
  * set to list (?tools=). The hosted MCP
  * is stateless, so this is how it tells tools on the same key apart when they
  * claim work (memro ADR 0019): each tool is its own lease holder. */
-export function withSession(mcpUrl, sessionId) {
+export function withSession(mcpUrl, sessionId, tools) {
   const u = new URL(mcpUrl);
   if (!u.searchParams.has("session_id")) u.searchParams.set("session_id", sessionId);
   // The developer tool set: memory plus claims, handoffs and active work, about
-  // half the tokens of all 26 tools on every model call (#512).
-  if (!u.searchParams.has("tools")) u.searchParams.set("tools", MCP_TOOLS);
+  // half the tokens of all 26 tools on every model call (#512). --tools picks another.
+  if (tools) u.searchParams.set("tools", tools);
+  else if (!u.searchParams.has("tools")) u.searchParams.set("tools", MCP_TOOLS);
   return u.toString();
 }
 export const MCP_TOOLS = "developer";

@@ -181,6 +181,9 @@ Options
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
   --no-hooks                 Skip agent reporting and file coordination hooks
   --no-memory                Skip the memory tools (coordination only)
+  --tools lite|developer|full
+                             Which Memro tools agents see (default developer): lite is
+                             recall, remember and update_memory, the fewest tokens per call
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
@@ -233,6 +236,9 @@ export function parseArgs(argv) {
       opts.hooks = false;
     } else if (a === "--no-memory") {
       opts.memory = false;
+    } else if (a === "--tools") {
+      opts.tools = argv[++i];
+      if (!["lite", "developer", "full"].includes(opts.tools)) throw new Error("--tools needs lite, developer or full");
     } else if (a === "--no-qr" && opts.command === "connect") {
       opts.noQR = true;
     } else if (a === "--env-key") {
@@ -833,6 +839,11 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
   return moved;
 }
 
+// The tool set a tool already uses, so connecting again keeps a lite or full choice.
+function toolsIn(file) {
+  try { return new URL(readServer(file)?.url).searchParams.get("tools"); } catch { return null; }
+}
+
 // A connect step that asks its own question again.
 const AGAIN = Symbol("again");
 
@@ -1122,7 +1133,7 @@ async function connect(opts) {
     try {
       const envKey = Boolean(opts.envKey && c.supportsEnvKey);
       if (opts.memory) {
-        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id) }, { scope, cwd });
+        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd))) }, { scope, cwd });
         ok++;
         usedEnvKey ||= envKey;
       }
