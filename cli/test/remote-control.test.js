@@ -161,3 +161,29 @@ test("memro-cli local remote changes only its own setting", async () => {
 });
 
 test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
+
+test("a ready task for an idle agent here starts at the next sync, once per change (#544)", async (t) => {
+  settings({ start_tasks: true });
+  let readyAt = null;
+  const pickups = [];
+  const syncs = [];
+  const s = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "key" },
+    startRunner: async (options, script) => { if (script === "./task-pickup.js") pickups.push(options.runs.map((run) => run.session_id)); return true; },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/coordination/sync")) { syncs.push(JSON.parse(init.body)); return Response.json({ presence: [], intents: [], tasks_ready_at: readyAt }); }
+      return Response.json({ claims: [] });
+    } });
+  t.after(() => s.close());
+  claim(s.coordinator, "idle", { workspace: { verified: true } });
+  const sync = async () => { const n = syncs.length; await s.tick(true); await until(() => syncs.length > n); await new Promise((r) => setTimeout(r, 20)); };
+  await sync();
+  assert.equal(pickups.length, 0, "no ready task");
+  readyAt = "2026-12-28T17:00:00Z";
+  await sync();
+  assert.deepEqual(pickups, [[session]]);
+  await sync();
+  assert.equal(pickups.length, 1, "the same task change wakes once");
+  readyAt = "2026-12-28T17:00:05Z";
+  await sync();
+  assert.equal(pickups.length, 2);
+});

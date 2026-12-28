@@ -693,6 +693,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   };
   // Agents that were already idle when a task was assigned to them (#311).
   let wakeBusy = false;
+  let tasksReadyAt = null;
   const wakeAgents = async () => {
     if (!cloud || closing || wakeBusy || !startsTasks()) return;
     const runs = c.controllableRuns(machine, {}).filter((run) => run.state === "idle" && run.workspace?.verified === true);
@@ -744,6 +745,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         done(answer);
         if (answer?.commands_queued) runnerDue = true;
         void runCommands();
+        // A ready task for an agent here changed: start it now, not at the next timed check (#544).
+        if (answer?.tasks_ready_at && answer.tasks_ready_at !== tasksReadyAt && !wakeBusy) {
+          tasksReadyAt = answer.tasks_ready_at;
+          void wakeAgents();
+        }
         lastSync = { status: res.status, reason: rejectedEventsStatus == null ? "" : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events succeeded` };
         offline = false;
         last = Date.now();
