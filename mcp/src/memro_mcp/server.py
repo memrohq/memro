@@ -652,6 +652,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
                   **{k: r[k] for k in ("saved_by", "session_id") if r.get(k)},
+                  **({"evidence": r["evidence"]} if r.get("evidence") else {}),
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {}),
                   # Whether a fact still holds, so an agent can tell old from current.
                   **{k: r[k] for k in STALE_FIELDS if r.get(k) not in (None, "", "active")}}

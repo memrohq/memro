@@ -210,7 +210,8 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
-	SavedBy string `json:"saved_by,omitempty"`
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`
@@ -265,7 +266,8 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
-	SavedBy string `json:"saved_by,omitempty"`
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`

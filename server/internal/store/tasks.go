@@ -1744,3 +1744,10 @@ func (s *Store) TaskEvents(ctx context.Context, scope, id string) ([]TaskEvent, 
 	}
 	return out, rows.Err()
 }
+
+// VerifiesTestSummary binds evidence to the verifier's actual words on the
+// current result. A worker's own report cannot confer trust on a memory.
+func (t *Task) VerifiesTestSummary(content string) bool {
+	return t != nil && (t.State == "approved" || t.State == "landing" || t.State == "landed" || t.State == "review_required") &&
+		verifiedTaskResult(t, t.Result) && !t.Result.Verification.SelfReported && strings.TrimSpace(content) != "" && content == t.Result.Verification.Tests.Summary
+}
