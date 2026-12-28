@@ -50,7 +50,7 @@ repository root, with Docker Compose v2 and the CLI installed, run
 ```sh
 docker build -t memro-local:dev server
 export MEMRO_LOCAL_IMAGE=memro-local:dev
-memro local up
+memro local up --client codex,claude-code
 memro local status
 memro remember "Use pnpm for this project"
 memro recall pnpm
@@ -66,8 +66,14 @@ if one was created.
 
 Setup refuses to replace an existing connection. To try it separately,
 set `MEMRO_HOME` to an empty private directory for all of these commands,
-and unset `MEMRO_API_KEY` and `MEMRO_API_URL`. This preview connects the
-CLI only. It leaves agent configuration and offline journals unchanged.
+and unset `MEMRO_API_KEY` and `MEMRO_API_URL`.
+
+Choose tools interactively or use `--client`. The installed MCP server reads
+the local credential when a tool runs. Agent configuration contains no API
+key. Restart configured tools after setup. Existing remote entries and offline
+journals stay unchanged. When using a custom `MEMRO_HOME`, launch your tools
+with that same environment. Without a terminal, omit `--client` and `--yes`
+to start the CLI server alone.
 
 ## Repository rules
 

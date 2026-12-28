@@ -7,6 +7,7 @@ import { randomUUID, createHmac, createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { spawn } from "./child.js";
+import { readCredentials } from "./keychain.js";
 import { memroHome } from "./home.js";
 
 const installed = import.meta.url.endsWith("/memro-mcp.mjs");
@@ -47,7 +48,30 @@ async function target() {
 }
 
 async function request(route, body) {
-  if (process.env.MEMRO_API_KEY || settings("credentials.json").mode !== "local") throw Error("Run memro connect --offline first.");
+  if (process.env.MEMRO_API_KEY) throw Error("Local MCP does not use environment API keys.");
+  const file = path.join(memroHome(), ".memro", "credentials.json");
+  const creds = readCredentials(file, false);
+  if (creds?.local_stack) {
+    const stack = settings("stack/settings.json");
+    const active = creds.api_key ? creds : readCredentials(file);
+    if (!Number.isInteger(stack.port) || stack.port < 1 || stack.port > 65535 ||
+        stack.project !== creds.local_stack || creds.api_url !== "http://127.0.0.1:" + stack.port ||
+        active?.local_stack !== stack.project || active?.api_url !== creds.api_url || !active?.api_key) {
+      throw Error("Local server credentials unavailable. Run memro local status.");
+    }
+    const headers = { Authorization: "Bearer " + active.api_key, "Content-Type": "application/json" };
+    if (route === "/memory") {
+      const { saved_by, ...memory } = body;
+      body = { ...memory, metadata: { agent_session: saved_by } };
+    }
+    const res = await fetch(creds.api_url + route, {
+      method: body ? "POST" : "GET", headers, redirect: "error",
+      signal: AbortSignal.timeout(30000), body: body && JSON.stringify(body),
+    });
+    if (!res.ok) throw Error("Local server returned " + res.status);
+    return res.json();
+  }
+  if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
   let local = await target();
   if (!local) {
     const script = fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url));
