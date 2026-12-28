@@ -104,8 +104,10 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
         content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
-      items = [...items, item];
+      const previous = items;
+      items = [...previous, item];
       save();
+      index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
     search({ query = "", limit = "10", project_id: project = "" }) {

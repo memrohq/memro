@@ -76,9 +76,11 @@ const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-
 function currentItems(items, docs, project, now) {
   let size = 0, length = 0, temporal = false;
   const replaced = new Map();
-  const visible = new Uint8Array(items.length);
-  const dates = new Float64Array(items.length);
-  const lengths = new Uint32Array(items.length);
+  // Leave space for ordinary appends between full visibility passes.
+  const capacity = items.length + Math.max(64, Math.ceil(items.length / 16));
+  const visible = new Uint8Array(capacity);
+  const dates = new Float64Array(capacity);
+  const lengths = new Uint32Array(capacity);
   let iso = true;
   items.forEach((m, i) => {
     if (m.valid_from || m.valid_until) temporal = true;
@@ -110,7 +112,7 @@ function currentItems(items, docs, project, now) {
     size++;
     length += docs[i].length;
   }
-  return { dates: iso ? dates : null, lengths, visible, size, average: length / size || 1, temporal, items, project };
+  return { dates: iso ? dates : null, lengths, visible, replaced, size, length, average: length / size || 1, temporal, items, project };
 }
 
 /** Rank items by their content. Each result has `similarity`: the share of the
@@ -168,6 +170,29 @@ export function createSearch({ immutable = false } = {}) {
   }
   return {
     forget: clear,
+    // Only the coordinator knows the new array is exactly [...previous, item].
+    // A correction can affect older rows. Defer those and all temporal cases
+    // to the normal full visibility pass on the next query.
+    appended(previous, items) {
+      const view = snapshot;
+      const i = previous.length;
+      if (!immutable || view?.items !== previous || view.temporal || items.length !== i + 1 ||
+          docs.length !== i || i >= view.visible.length) return;
+      const item = items[i];
+      if (item.replaces || CORRECTION.test(item.content) || item.valid_from || item.valid_until ||
+          item.is_superseded || item.superseded_by || item.replaced_by || item.inactive_reason || item.fact_status) return;
+      append(item);
+      view.items = items;
+      if ((view.project && item.project_id && item.project_id !== view.project) ||
+          view.replaced.get(item.id)?.has(item.project_id || "")) return;
+      view.visible[i] = 1;
+      view.lengths[i] = docs[i].length;
+      view.length += docs[i].length;
+      view.size++;
+      view.average = view.length / view.size || 1;
+      if (view.dates && Number.isFinite(docs[i].time)) view.dates[i] = docs[i].time;
+      else view.dates = null;
+    },
     /** Read memories ahead of the first query, a few at a time: the coordinator answers file claims in the same process. */
     async warm(items, step = 50) {
       if (docs.length) return;
@@ -191,8 +216,8 @@ export function createSearch({ immutable = false } = {}) {
       const eligible = offsets => typeof offsets === "number" ? (visible[offsets] ? [offsets] : [])
         : size === docs.length ? offsets : offsets.filter(i => visible[i]);
       // Rank is synchronous. Reuse the scratch space for the next query.
-      const scores = snapshot.scores ??= new Float64Array(docs.length);
-      const matched = snapshot.matched ??= new Float64Array(docs.length);
+      const scores = (snapshot.scores ??= new Float64Array(visible.length)).subarray(0, docs.length);
+      const matched = (snapshot.matched ??= new Float64Array(visible.length)).subarray(0, docs.length);
       scores.fill(0);
       matched.fill(0);
       for (const q of wanted) {
