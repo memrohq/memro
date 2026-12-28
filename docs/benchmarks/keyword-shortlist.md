@@ -17,20 +17,26 @@ Keyword stage only, 10,000 notes per database, 60 samples per query. Values are 
 
 | Query | Baseline | Reserved slots |
 |---|---:|---:|
-| shard25 | 2.44 / 3.11 / 4.87 | 3.79 / 7.35 / 12.81 |
-| shard25 missing | 2.46 / 2.94 / 3.16 | 4.12 / 6.87 / 8.16 |
-| deployment report | 53.79 / 88.21 / 126.20 | 54.13 / 64.53 / 71.40 |
-| deployment shard25 | 52.12 / 71.15 / 72.78 | 49.95 / 51.69 / 52.21 |
+| shard25 | 2.44 / 3.11 / 4.87 | 3.04 / 3.94 / 4.48 |
+| shard25 missing | 2.46 / 2.94 / 3.16 | 3.65 / 5.08 / 6.26 |
+| deployment report | 53.79 / 88.21 / 126.20 | 58.17 / 71.93 / 78.43 |
+| deployment shard25 | 52.12 / 71.15 / 72.78 | 68.85 / 90.34 / 95.17 |
 
-The goal is recall quality. The shared host varied even for the single-word control, which skips reservation. Selective queries slowed down. The mixed-term query allocated 20,287 versus 16,709 Go bytes per operation. EXPLAIN ANALYZE on the selective two-word query showed a bitmap index scan and hash anti join in 2.52 ms. A discarded NOT IN variant scanned all 10,000 rows in 72.31 ms.
+The goal is recall quality. The extra lookup has a cost. The mixed-term query allocated 20,158 versus 16,709 Go bytes per operation. The shared host varied even for the single-word control, which skips reservation.
 
-Two [scale](engine-scale.md) comparisons ran in opposite orders with 10,000 rows, 32 dimensions, 10 samples and a 210-agent burst. Both versions scored 10/10 on both exact-vector probes and exposed zero stale notes in the top ten. These probes check ordering and scope. The regression test above checks rare-term relevance.
+## End-to-end check
 
-| Stage | Baseline p95 ms, runs 1 / 2 | Reserved p95 ms, runs 1 / 2 |
+Run the [scale benchmark](engine-scale.md) with 10,000 rows, 32 dimensions, 100 samples and a burst of 210 agents. Both versions scored 10/10 for both exact-vector probes and exposed zero stale notes in the top ten. These probes check ordering and scope. The regression test above checks rare-term relevance.
+
+| Stage | Baseline p50 / p95 / p99 ms | Reserved p50 / p95 / p99 ms |
 |---|---:|---:|
-| Cold | 14.71 / 15.47 | 71.92 / 74.48 |
-| Warm | 14.25 / 14.72 | 15.38 / 17.66 |
-| Cached | 0.43 / 0.44 | 0.45 / 1.19 |
-| Mixed burst | 219.32 / 214.47 | 421.51 / 210.66 |
+| cold | 21.399 / 28.708 / 34.064 | 19.057 / 25.406 / 29.805 |
+| warm | 17.703 / 21.341 / 30.353 | 14.060 / 15.558 / 17.424 |
+| cached | 0.326 / 0.621 / 0.732 | 0.302 / 0.403 / 0.487 |
+| save | 1.873 / 3.065 / 4.120 | 0.838 / 1.261 / 1.373 |
+| mixed recall | 253.532 / 275.490 / 275.927 | 175.576 / 186.758 / 188.608 |
+| mixed save | 74.707 / 104.664 / 106.392 | 45.017 / 69.279 / 71.888 |
+| mixed claim | 76.256 / 108.038 / 109.194 | 47.970 / 71.306 / 74.574 |
+| mixed | 95.020 / 271.567 / 275.581 | 60.115 / 184.634 / 187.139 |
 
-Cold p95 was the slowest of ten calls each time. The increase warrants a longer isolated replay before rollout. Uncached recall still used seven SQL statements and cached recall one. The first candidate Go CPU profile attributed 150 of 450 sampled ms cumulatively to contradiction detection. That profile excludes PostgreSQL and cannot explain the cold tail on its own.
+An earlier version applied the 5,000-row limit only after excluding reserved rows. Cold p95 reached 185.61 ms against 92.16 ms on a loaded machine. Limiting the ordinary matches before exclusion also bounds the input to that join. In a separate 100-query replay this version measured 28.54 ms cold p95. Machine load changed between runs, so these numbers cannot establish a speedup. Uncached recall still used seven SQL statements and cached recall one.

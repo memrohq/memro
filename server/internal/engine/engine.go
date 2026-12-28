@@ -1047,6 +1047,9 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	shortlist := `cand AS (` + anyWord + ` LIMIT 5000)`
 	// A single alphanumeric word cannot crowd out another term.
 	if strings.IndexFunc(strings.TrimSpace(q.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) >= 0 {
+		// Bound the ordinary scan before the anti join. At most len(priority)
+		// rows can overlap, so 5,000 ordinary matches always suffice to fill
+		// the remaining slots. Moving the limit outside regressed cold recall.
 		shortlist = `rare AS MATERIALIZED (
 			SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS terms
 			FROM (SELECT w, sum(df) OVER () AS total, sum(df) OVER (ORDER BY df,w) AS budget
@@ -1057,7 +1060,8 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 		cand AS (
 			SELECT * FROM priority
 			UNION ALL
-			(` + anyWord + ` AND NOT EXISTS (SELECT 1 FROM priority p WHERE p.id=m.id)
+			(SELECT ordinary.* FROM (` + anyWord + ` LIMIT 5000) ordinary
+			 WHERE NOT EXISTS (SELECT 1 FROM priority p WHERE p.id=ordinary.id)
 			 LIMIT (SELECT 5000-count(*) FROM priority)))`
 	}
 	sql := fmt.Sprintf(`WITH `+counts+`,
