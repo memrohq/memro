@@ -45,6 +45,9 @@ func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusNotFound, "Not found")
 		return
 	}
+	if busy(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("view end user", "what", what, "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to load memories")
