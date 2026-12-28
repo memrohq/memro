@@ -616,6 +616,17 @@ func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
 	}
 	return t, nil
 }
+
+// TasksReadyAt is when a ready task this machine's agents could start last
+// changed, so the machine starts it now instead of at its next timed check (#544).
+// Tasks are pinned by hostname, as task pickup checks them.
+func (s *Store) TasksReadyAt(ctx context.Context, scope, host string, sessions []string) (*time.Time, error) {
+	var at *time.Time
+	err := s.Pool.QueryRow(ctx, `SELECT MAX(updated_at) FROM coordination_tasks WHERE scope_key=$1 AND state='ready'
+		AND ((assignee = ANY($3) AND (COALESCE(machine,'')='' OR lower(machine)=lower($2)))
+			OR (assignee LIKE 'any:%' AND $2<>'' AND lower(machine)=lower($2)))`, scope, host, sessions).Scan(&at)
+	return at, err
+}
 func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, machine string) ([]Task, error) {
 	// Only tasks whose lease already ran out need the locked expiry check.
 	rows, err := s.Pool.Query(ctx, `SELECT t.id FROM coordination_tasks t

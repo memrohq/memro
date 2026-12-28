@@ -25,6 +25,7 @@ const (
 func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MachineID   string                    `json:"machine_id"`
+		Host        string                    `json:"host"`
 		Changed     bool                      `json:"changed"`
 		Reconnected bool                      `json:"reconnected"`
 		ProjectIDs  []string                  `json:"project_ids"`
@@ -336,7 +337,15 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		// The sync itself worked. The next one asks again.
 		slog.Error("check queued commands", "err", err)
 	}
-	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents, "commands_queued": commandsQueued,
+	sessions := make([]string, 0, len(req.Leases))
+	for _, lease := range req.Leases {
+		sessions = append(sessions, lease.Session)
+	}
+	tasksReadyAt, err := s.store.TasksReadyAt(r.Context(), teamScope, strings.TrimSpace(req.Host), sessions)
+	if err != nil {
+		slog.Error("check ready tasks", "err", err)
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents, "commands_queued": commandsQueued, "tasks_ready_at": tasksReadyAt,
 		"project_repo_ids": projectRepoIDs, "denied_repo_ids": denied})
 }
 
