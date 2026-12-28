@@ -123,13 +123,17 @@ export function planOverlaps({ paths, claims = [], session = "", caller = "", re
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
 const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
-export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false, showHint = () => true }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
   // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
-  const notes = inferred
-    ? [`Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`]
-    : [];
+  const notes = [];
+  if (inferred) {
+    const hint = "If you'll work elsewhere, update it with `npx memro-cli plan <paths...>`; files stay free to edit.";
+    const names = normalizePlanPaths(paths).join(", ");
+    notes.push(showHint(hint) ? `Memro noted the paths this task names as your plan, so other agents see them: ${names}. ${hint}`
+      : `Memro plan: ${names}`);
+  }
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
     const who = oneLine(row.session), branch = oneLine(row.branch);

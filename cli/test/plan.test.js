@@ -168,3 +168,11 @@ test("a status scoped to a different repository cannot warn on a same-name file"
     status: { repo_id: "other", changed_files: [{ path: "shop/src/cart.js" }] } }];
   assert.deepEqual(planOverlaps({ claims, repoID: "mine", repo: "shop", paths: ["src/cart.js"] }), []);
 });
+
+test("suppressing a repeated plan hint preserves the paths and live overlaps", () => {
+  const note = planPrompt({ session: "codex:me", paths: ["cart.js"], repo: "shop", inferred: true,
+    showHint: () => false, claims: [{ session_id: "codex:peer", resource: "shop/cart.js" }] });
+  assert.match(note, /Memro plan: cart.js/);
+  assert.match(note, /codex:peer/);
+  assert.doesNotMatch(note, /memro-cli plan/);
+});

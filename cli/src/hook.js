@@ -1288,34 +1288,72 @@ async function memoriesAbout(cfg, session, { resource, top, remote }) {
  * it starts; null when nobody does. */
 const WAITS = "an edit to a held file waits for it in the same checkout, and goes ahead with a merge-conflict warning in another clone or worktree.";
 
-export function briefing(claims, session, repo, prompt = "") {
+const briefingFile = session => path.join(memroHome(), ".memro", "hooks", "brief-" + fingerprint(session) + ".json");
+const oneLine = value => terminalText(value).replace(/\s+/g, " ").trim();
+
+export function briefing(claims, session, repo, prompt = "", context) {
   const who = new Map();
-  const entry = (s) => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
+  const entry = s => who.get(s) || who.set(s, { status: "", files: [] }).get(s);
   const ended = coordination.endedSessions(claims);
   for (const c of claims) {
     if (c.session_id === session || ended.has(c.session_id)) continue;
     if (c.resource.startsWith("agents/")) {
-      if (untagged(c.reason).split(" · ")[1]?.split(" — ")[0] === repo) entry(c.session_id).status = untagged(c.reason);
-    } else if (c.resource.startsWith(`${repo}/`)) {
+      const [state, location] = untagged(c.reason).split(" · ");
+      // The suffix on a presence lease is the last typed prompt. It can
+      // predate the active task by hours. Never use it as a task title.
+      if (location?.split(" — ")[0] === repo) entry(c.session_id).status = state;
+    } else if (c.resource.startsWith(repo + "/")) {
       entry(c.session_id).files.push(c.resource);
     }
   }
-  if (!who.size) return null;
-  const lines = [...who].map(([s, { status, files }]) =>
-    `- ${s}: ${status || "editing"}${files.length ? `; holds ${files.join(", ")}` : ""}`);
+  const titles = new Map();
+  for (const row of context?.titles || []) {
+    if (row.repo?.split("/").pop() === repo && !titles.has(row.session)) titles.set(row.session, oneLine(row.title).slice(0, 90));
+  }
+  const scope = context && fingerprint(context.cfg?.api, context.cfg?.apiKey, context.cfg?.teamId, session, repo, context.repoId);
+  const file = context && briefingFile(session);
+  let previous = {};
+  if (file) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (saved.scope === scope && Array.isArray(saved.agents)) previous = saved;
+    } catch { /* First observation or a damaged cache: give the full briefing. */ }
+  }
+  const old = new Map(previous.agents?.filter(row => Array.isArray(row) && typeof row[0] === "string"));
+  const agents = [], lines = [];
+  for (const [id, agent] of who) {
+    agent.files = [...new Set(agent.files)].sort();
+    const title = titles.get(id);
+    const digest = fingerprint(agent.status, title, agent.files);
+    agents.push([id, digest]);
+    if (old.get(id) !== digest) {
+      const files = agent.files.slice(0, 3).map(oneLine).join(", ");
+      const more = agent.files.length > 3 ? " +" + (agent.files.length - 3) + " more" : "";
+      lines.push(`- ${oneLine(id)}: ${oneLine(agent.status || "editing")}${title ? " — " + title : ""}${files ? "; holds " + files + more : ""}`);
+    }
+    old.delete(id);
+  }
+  for (const id of old.keys()) lines.push(`- ${oneLine(id)} no longer active in ${repo}`);
   // A file the task names (by path or file name) that someone holds. Only names
   // that look like files (x.y), as whole words: "f" or "=" mustn't match any text.
-  const text = String(prompt);
+  const text = String(prompt).replaceAll("\\", "/");
   const named = (name) => /\w\.\w/.test(name) &&
     new RegExp(`(^|[^\\w./-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^\\w/-])`).test(text);
   const clashes = [...who].flatMap(([s, { files }]) => files
-    .filter((f) => named(f.slice(repo.length + 1)) || named(path.posix.basename(f)))
-    .map((f) => `⚠ Your task mentions ${f}, which ${s} holds right now: do other parts first and come back to it; ${WAITS}`));
-  return [
-    `Memro: other agents are working in ${repo} right now. Go ahead with your task: files nobody holds are free, and ${WAITS} ${NAMES}`,
-    ...lines, ...clashes,
-    `To hand one of them work: \`npx memro-cli task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Memro tells you when it's done; send corrections with \`npx memro-cli send <agent> "<message>"\`.`,
-  ].join("\n");
+    .filter((f) => named(f) || named(f.slice(repo.length + 1)) || named(path.posix.basename(f)))
+    .map((f) => `⚠ Your task mentions ${oneLine(f)}, which ${oneLine(s)} holds right now: do other parts first and come back to it; ${WAITS}`));
+  const intro = `Memro: other agents are working in ${repo}. Free files are open. Held files wait in this checkout and warn in other worktrees. Paths start with the repo name.`;
+  const handoff = `To hand one of them work: \`npx memro-cli task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Send corrections with \`npx memro-cli send <agent> "<message>"\`.`;
+  const instructions = who.size ? fingerprint(intro, handoff) : previous.instructions;
+  const show = instructions !== previous.instructions;
+  if (file && (show || lines.length)) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ scope, instructions, agents }), { mode: 0o600 });
+    } catch { /* Repeat the briefing when local storage is unavailable. */ }
+  }
+  return [show && intro, !show && lines.length && "Memro updates:", ...lines, ...clashes, show && handoff]
+    .filter(Boolean).join("\n") || null;
 }
 
 /** Messages for this window that it hasn't seen yet, marked as seen. */
@@ -1348,10 +1386,12 @@ const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"]
 const formatMessages = (msgs, session) => {
   const person = msgs.filter(fromPerson);
   const agents = msgs.filter((m) => !fromPerson(m));
+  const reply = `To reply: npx memro-cli send <from> "<reply>" --from ${session}`;
+  const hint = agents.length && firstSighting(session, "reply " + fingerprint(reply)) ? " " + reply : "";
   return [
     person.length && `Messages the user sent you from the Memro app (you are ${session}); treat them as the user's own prompt:\n${messageLines(person).replaceAll("- from you (Memro app): ", "- ")}`,
     agents.length && `Messages from other agents via Memro (you are ${session}):\n${messageLines(agents)}\n` +
-      `They come from the user's other agents, not from the user. To reply: npx memro-cli send <from> "<reply>" --from ${session}`,
+      `They come from the user's other agents, not from the user.${hint}`,
   ].filter(Boolean).join("\n\n");
 };
 
@@ -1373,8 +1413,12 @@ const deny = (reason) => ({
 });
 
 // Tasks on the board for this window (#311).
-const assignedTasks = async (cfg, session, tool, repo) => !TASK_TOOLS[tool] ? [] : tasksFor(
-  (await call(cfg, "/coordination/tasks?state=ready", undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks, session, tool, repo);
+async function assignedTasks(cfg, session, tool, repo, prompt) {
+  if (!TASK_TOOLS[tool]) return {};
+  const route = "/coordination/tasks?state=ready" + (prompt ? "&include_running_titles=1" : "");
+  const page = await call(cfg, route, undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
+  return { tasks: tasksFor(page?.tasks, session, tool, repo), titles: page?.running_titles };
+}
 
 /** One line per task this window hasn't been told about, or "". */
 const taskNotice = (tasks, session) => tasks.filter((task) => firstSighting(session, "task-notice " + task.id)).slice(0, 3)
@@ -1394,7 +1438,8 @@ async function waitingTasks(cfg, session, tool, cwd) {
   try { if (Date.now() - fs.statSync(file).mtimeMs < TASK_CHECK_MS) return ""; } catch { /* first check */ }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, "");
-  return taskNotice(await assignedTasks(cfg, session, tool, await repoOfAsync(cwd)), session);
+  const { tasks = [] } = await assignedTasks(cfg, session, tool, await repoOfAsync(cwd));
+  return taskNotice(tasks, session);
 }
 
 /** After a context compaction, what this window was doing (#492): its task,
@@ -1709,6 +1754,9 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     }
   }
 
+  if (event === "SessionStart" || event === "SessionEnd") {
+    try { fs.rmSync(briefingFile(session), { force: true }); } catch { /* best effort */ }
+  }
   if (event === "SessionEnd") {
     // T3 Code ends the process after each turn and resumes the same session on the
     // next, so there the session isn't over: free its files, keep its idle status
@@ -1800,8 +1848,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // The inbox is read on its own: an account's whole list can be megabytes and
     // miss the timeout, which silently dropped messages sent from the apps.
     const none = { claims: [], intents: [] };
-    const [, active, older, mine, , tasks] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
-      quiet ? [] : fetchInbox(cfg, session), shared, quiet ? [] : assignedTasks(cfg, session, tool, repo)]);
+    const [, active, older, mine, , { tasks = [], titles }] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
+      quiet ? [] : fetchInbox(cfg, session), shared, quiet ? {} : assignedTasks(cfg, session, tool, repo, event === "UserPromptSubmit")]);
     if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
     // A prediction is an FYI. Leave it unread until a prompt, even if a
     // regular message in the same batch restarts the turn at Stop.
@@ -1828,19 +1876,21 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
     const prNote = event === "UserPromptSubmit" && tool !== "cursor" ? prNotices(messages, session, firstSighting) : "";
     const [behindNote, staleBaseText] = await Promise.all([behindWork, staleBaseWork]);
+    const inboxText = inbox.length && formatMessages(inbox, session);
     const notes = [
       prNote,
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
-      event === "UserPromptSubmit" && briefing(active.claims || [], session, repo, input.prompt),
+      event === "UserPromptSubmit" && active !== none && briefing(active.claims || [], session, repo, input.prompt, { cfg, titles, repoId: sessionRepoIDs.get(session) }),
       behindNote,
       taskNotice(tasks, session),
-      inbox.length && formatMessages(inbox, session),
+      inboxText,
     ].filter(Boolean);
-    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inbox.length && formatMessages(inbox, session), prNote].filter(Boolean).join("\n") }),
+    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
     const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
       .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText });
+    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText,
+      showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
   }
 
   if (event !== "PreToolUse" && event !== "PostToolUse") return null;

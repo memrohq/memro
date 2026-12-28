@@ -284,7 +284,15 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 			taskInternalError(w, "Failed to list tasks", err)
 			return
 		}
-		writeRedactedJSON(w, 200, map[string]any{"tasks": tasks})
+		page := map[string]any{"tasks": tasks}
+		q := r.URL.Query()
+		if q.Get("include_running_titles") == "1" && q.Get("state") == "ready" && q.Get("repo") == "" && q.Get("assignee") == "" && q.Get("machine") == "" {
+			// Optional context must not prevent pickup of ready tasks.
+			if titles, err := s.store.RunningTaskTitles(r.Context(), scope); err == nil {
+				page["running_titles"] = titles
+			}
+		}
+		writeRedactedJSON(w, 200, page)
 		return
 	}
 	if !s.taskWriteAllowed(w, a) {
