@@ -44,10 +44,25 @@ type upkeepJob struct {
 }
 
 func changedMemories(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.UUID, limit int) ([]upkeepJob, error) {
-	rows, err := tx.Query(ctx, `SELECT j.generation,m.id,m.content,m.memory_type,m.created_at,m.document_date,m.event_date,
+	// Skip busy jobs even if they fill a whole turn. Roll back the probe
+	// before processing: writers must never wait on these row locks while
+	// we consolidate or link. The owner advisory lock predates the savepoint.
+	// Batch the probe and rollback to keep this to one round trip.
+	var batch pgx.Batch
+	batch.Queue("SAVEPOINT upkeep_probe")
+	batch.Queue(`SELECT j.generation,m.id,m.content,m.memory_type,m.created_at,m.document_date,m.event_date,
  m.entity_tags,m.valid_from,m.valid_until,COALESCE(m.fact_status,''),m.project_id,m.team_id,COALESCE(m.confidence,1)
  FROM memory_upkeep j JOIN memories m ON m.id=j.memory_id AND m.agent_id=j.agent_id AND m.tenant_id=j.tenant_id
- WHERE j.agent_id=$1 AND j.tenant_id=$2 ORDER BY j.queued_at,j.memory_id LIMIT $3`, agent, tenant, limit)
+ WHERE j.agent_id=$1 AND j.tenant_id=$2 ORDER BY j.queued_at,j.memory_id LIMIT $3
+ FOR UPDATE OF j SKIP LOCKED`, agent, tenant, limit)
+	batch.Queue("ROLLBACK TO SAVEPOINT upkeep_probe")
+	batch.Queue("RELEASE SAVEPOINT upkeep_probe")
+	probe := tx.SendBatch(ctx, &batch)
+	defer probe.Close()
+	if _, err := probe.Exec(); err != nil {
+		return nil, err
+	}
+	rows, err := probe.Query()
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +77,10 @@ func changedMemories(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.U
 		}
 		jobs = append(jobs, j)
 	}
-	return jobs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return jobs, probe.Close()
 }
 
 func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, error) {
@@ -117,6 +135,10 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 		}
 		metrics.GraphEdgesCreated.WithLabelValues("updates").Add(float64(tag.RowsAffected()))
 	}
+	return patterns, acknowledgeUpkeep(ctx, tx, ids, versions)
+}
+
+func acknowledgeUpkeep(ctx context.Context, tx pgx.Tx, ids, versions []uuid.UUID) error {
 	// An embedding writer may already own the queue row and need locks
 	// held by this transaction. Leave busy rows for the next turn and
 	// acknowledge only the generation we actually processed.
@@ -128,7 +150,7 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 )
 DELETE FROM memory_upkeep j USING ready
  WHERE j.memory_id=ready.memory_id AND j.generation=ready.generation`, ids, versions)
-	return patterns, err
+	return err
 }
 
 // Round-robin by owner, with a small batch and a deadline per turn.
