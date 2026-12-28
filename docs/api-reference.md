@@ -218,6 +218,8 @@ is relevant. `similarity` is the cosine similarity between the query and the
 memory (absent when either has no embedding). Set `min_similarity` (or the
 server's `SEARCH_MIN_SIMILARITY`) to abstain from lower-scoring hits. The
 threshold defaults to 0 until calibrated for the configured embedding model.
+It applies only when a query vector is available. Keyword-only searches and
+fallback during a model outage can return hits without a similarity score.
 
 `context_mode=session` adds a `contexts` array. Each item groups matched turns
 with their nearest neighboring turns, timestamps, and supersession markers;

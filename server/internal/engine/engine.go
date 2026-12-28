@@ -175,6 +175,10 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			if modelAvailable {
 				partVector := e.queryEmbedding(modelCtx, part)
 				modelAvailable = partVector != nil
+				// A partial decomposition should be retried after recovery.
+				if !modelAvailable {
+					cacheable = false
+				}
 				if partVector != nil {
 					ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
 					if searchErr != nil {
@@ -248,7 +252,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if err != nil {
 		return nil, err
 	}
-	if q.MinSimilarity > 0 {
+	if q.MinSimilarity > 0 && vec != nil {
 		filtered := results[:0]
 		for _, result := range results {
 			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {

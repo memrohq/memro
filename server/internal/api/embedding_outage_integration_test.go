@@ -30,7 +30,7 @@ func TestEmbeddingOutageAndBackfill(t *testing.T) {
 	if id == "" {
 		t.Fatal("missing memory id")
 	}
-	for _, path := range []string{"/search?query=Quartz&mode=hybrid", "/search?query=Quartz&mode=semantic", "/search/temporal?query=Quartz"} {
+	for _, path := range []string{"/search?query=Quartz&mode=hybrid&min_similarity=0.4", "/search?query=Quartz&mode=semantic", "/search/temporal?query=Quartz"} {
 		code, b := e.do(&a, "v2", "GET", path, nil, nil)
 		e.must(200, code, b, path)
 		if !strings.Contains(string(b), id) {
@@ -119,5 +119,35 @@ func TestStalledModelLeavesTimeForKeywordRecall(t *testing.T) {
 	case <-stopped:
 	case <-ctx.Done():
 		t.Fatal("stalled model request was not cancelled")
+	}
+}
+
+func TestPartialDecompositionRetriesAfterRecovery(t *testing.T) {
+	e := setup(t)
+	a := newAgent(t)
+	e.register(a)
+	e.remember(a, "Quartz invoice deploy", "semantic")
+	e.waitEmbedded(a, 1)
+	healthy := fakeEmbeddings()
+	defer healthy.Close()
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		healthy.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer model.Close()
+	eng := engine.New(e.st.Pool, embed.New("openai", "fake-64", "test-key", "", model.URL, 100), nil)
+	q := domain.SearchQuery{AgentID: a.id, Query: "Quartz invoice deploy and polar shipping export", Mode: "hybrid", QueryDecomposition: true, Limit: 10}
+	for i, want := range []int32{2, 4, 4} {
+		res, err := eng.Search(t.Context(), q, domain.DefaultTenantID)
+		if err != nil || len(res.Results) == 0 {
+			t.Fatalf("search %d: %+v, %v", i, res, err)
+		}
+		if n := calls.Load(); n != want {
+			t.Fatalf("search %d: got %d total model calls, want %d", i, n, want)
+		}
 	}
 }
