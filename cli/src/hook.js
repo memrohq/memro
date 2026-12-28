@@ -37,6 +37,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readSeen, seenFile } from "./inbox-seen.js";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText } from "./task-pickup.js";
@@ -541,10 +542,6 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
   return res.status === 204 ? null : res.json();
 }
-
-/** Inbox message ids this window has already seen, kept next to the hook. */
-const seenFile = (session) => path.join(memroHome(), ".memro", "hooks", `seen-${session.replace(/[^\w-]/g, "_")}.json`);
-const readSeen = (session) => { try { return JSON.parse(fs.readFileSync(seenFile(session), "utf8")); } catch { return []; } };
 
 // The window's current task, kept beside the hook so Stop and Notification
 // statuses still say what the agent was doing.

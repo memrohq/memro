@@ -20,6 +20,12 @@ func (s *Store) PublishCoordinationPush(ctx context.Context, scope string) (int6
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	// Sequence IDs are allocated before commit. Serialize short publish
+	// transactions so a stream cannot advance past an event still invisible
+	// in another scope.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('coordination-push',0))`); err != nil {
+		return 0, err
+	}
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO coordination_push_events(scope_key) VALUES($1) RETURNING id`, scope).Scan(&id); err != nil {
 		return 0, err

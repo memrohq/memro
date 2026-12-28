@@ -42,12 +42,14 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 	}
 	scopeSet := map[string]struct{}{coordinationScope(a): {}}
 	repoScopes := make(map[string]string, len(repoIDs))
+	repoIDsNormalized := make([]string, 0, len(repoIDs))
 	for _, rawID := range repoIDs {
 		id, valid := projectRepoID(rawID)
 		if !valid {
 			httpError(w, http.StatusBadRequest, "repo_ids must be canonical 64-character repository identities")
 			return
 		}
+		repoIDsNormalized = append(repoIDsNormalized, id)
 		scope, _, ok := s.coordinationProjectScope(w, r, a, id)
 		if !ok {
 			return
@@ -55,6 +57,7 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 		scopeSet[scope] = struct{}{}
 		repoScopes[id] = scope
 	}
+	repoIDs = repoIDsNormalized
 	scopes := make([]string, 0, len(scopeSet))
 	for scope := range scopeSet {
 		found, err := s.store.MachineSyncedRecently(r.Context(), scope, machine)

@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 // Isolate HOME so tests never touch the real ~/.memro.
 const HOME = coordinatorHome(test, "memro-local-test-");
-const { adoptCloudClaims, createCoordinator, createSyncModeController, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { adoptCloudClaims, createCoordinator, createSyncModeController, messageWakeTargets, nextStreamRetry, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { messageWakeOutcomes } = await import("../src/message-wake.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
 
@@ -421,6 +422,41 @@ test("the coordinator says which session changed, skips events, and notices othe
   assert.deepEqual(seen, ["s1", null, undefined], "a new remote agent status rescans everyone once");
   c.syncPayload("m1").done({ presence: [{ ...teammate, status: { ...teammate.status, changed_files: [{ path: "repo/b.js", lines: ["1-1"] }] } }] });
   assert.equal(seen.length, 4, "a remote agent's new files rescan again");
+});
+
+test("new inbox messages wake only idle verified sessions once", () => {
+  const idle = { session_id: "codex:idle", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
+  const working = { session_id: "codex:working", state: "working", workspace: { verified: true, kind: "herdr", id: "pane-b" } };
+  const unverified = { session_id: "codex:unverified", state: "idle", workspace: { verified: false, kind: "herdr", id: "pane-c" } };
+  const delivered = [];
+  const seen = new Map([[idle.session_id, new Set()]]);
+  const c = createCoordinator({ onMessages: (intents) => {
+    delivered.push(...messageWakeTargets(intents, [idle, working, unverified], seen));
+    for (const item of intents) if (item.resource === `inbox/${idle.session_id}`) seen.get(idle.session_id).add(item.id);
+  } });
+  const messages = [
+    { id: "m1", resource: "inbox/codex:idle" },
+    { id: "m2", resource: "inbox/codex:working" },
+    { id: "m3", resource: "inbox/codex:unverified" },
+    { id: "m4", resource: "inbox/codex:idle" },
+  ];
+  c.syncPayload("machine").done({ intents: messages });
+  c.syncPayload("machine").done({ intents: messages });
+  assert.deepEqual(delivered, [idle], "working and unverified sessions stay untouched, and duplicate/seen messages wake once");
+});
+
+test("message wake worker keeps unissued deliveries retryable", () => {
+  const run = { session_id: "codex:idle", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
+  const intents = [{ id: "m1", resource: "inbox/codex:idle" }];
+  assert.deepEqual(messageWakeOutcomes(intents, [run], () => null), [{ id: "m1", status: "not-issued" }]);
+  assert.deepEqual(messageWakeOutcomes(intents, [run], () => ({ status: "applied" })), [{ id: "m1", status: "applied" }]);
+});
+
+test("stream reconnect backoff doubles to 30 seconds", () => {
+  const delays = [nextStreamRetry(500), nextStreamRetry(1000), nextStreamRetry(2000)];
+  assert.deepEqual(delays, [1000, 2000, 4000]);
+  assert.equal(nextStreamRetry(15_000), 30_000);
+  assert.equal(nextStreamRetry(30_000), 30_000);
 });
 
 test("offline memory keeps this project's and global facts, never another project's", async () => {
