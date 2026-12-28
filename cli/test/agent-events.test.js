@@ -4,8 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { coordinatorHome } from "../test-support/coordinator.js";
-import { agentCommand, runtimeEvents, runtimeRows } from "../src/agent-events.js";
-import { serve } from "../src/local.js";
+import { agentCommand, runtimeEvents, runtimeFeed, runtimeRows } from "../src/agent-events.js";
+import { createCoordinator, serve } from "../src/local.js";
 import { parseArgs } from "../src/cli.js";
 
 const session = "codex:demo";
@@ -78,4 +78,51 @@ test("a live session wins over its old history and a file hold alone is not disc
   assert.deepEqual(rows.get(session).files, ["repo/y"]);
   assert.deepEqual(parseArgs(["agent", "wait", session, "--until", "completed"]).args, ["wait", session, "--until", "completed"]);
   assert.deepEqual(parseArgs(["events", "--watch"]).args, ["--watch"]);
+});
+
+test("expired resumed session never falls back to its previous completion", () => {
+  let at = Date.now();
+  const now = () => at;
+  const c = createCoordinator({ now });
+  c.routes["POST /coordination/claim"](lease("finished"));
+  c.routes["POST /coordination/release"](lease("finished"));
+  at += 1000;
+  c.routes["POST /coordination/claim"]({ ...lease("working"), ttl_seconds: 1 });
+  at += 2000;
+  const restarted = createCoordinator({ now, initial: c.snapshot() });
+  assert.equal(runtimeRows(restarted.routes["GET /coordination/active"]({})[1].claims).has(session), false);
+  assert.equal(restarted.syncPayload("dev").payload.history.length, 1);
+});
+
+test("shutdown cancels a queued update before ending subscribers", async () => {
+  let claims = [], writes = 0;
+  const feed = runtimeFeed(() => claims);
+  feed.subscribe({ writeHead() {}, once() {}, write() { writes++; }, end() {} });
+  claims = [lease("working")];
+  feed.changed();
+  feed.close();
+  await Promise.resolve();
+  assert.equal(writes, 1);
+});
+
+test("agent list cold-starts the installed restart-capable coordinator", { timeout: 20000 }, async t => {
+  const { default: fs } = await import("node:fs");
+  const { default: path } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { execFileSync } = await import("../src/child.js");
+  const { installHookFiles } = await import("../src/clients.js");
+  const home = coordinatorHome(t, "memro-runtime-launch-");
+  const dir = path.join(home, ".memro", "hooks");
+  installHookFiles(dir);
+  fs.writeFileSync(path.join(home, ".memro", "local.json"), '{"enabled":true}');
+  const entry = path.join(dir, "memro-local.mjs");
+  // Use a kernel-assigned port in this isolated home. Mark the entry point
+  // so falling back to a package-local coordinator cannot pass this test.
+  const source = fs.readFileSync(entry, "utf8").replace("port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT", "port: 0");
+  assert.match(source, /serve\(\{ port: 0/);
+  fs.writeFileSync(entry, source + '\nfs.writeFileSync("launched", "yes");\n');
+  const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
+    { cwd: home, env: { ...process.env, MEMRO_DISABLE_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 15000 });
+  assert.deepEqual(JSON.parse(output), []);
+  assert.equal(fs.readFileSync(path.join(dir, "launched"), "utf8"), "yes");
 });

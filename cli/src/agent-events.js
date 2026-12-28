@@ -88,7 +88,14 @@ export function runtimeFeed(readClaims) {
     queued = true;
     queueMicrotask(() => { queued = false; refresh(); });
   }
-  return { subscribe, changed, close() { clearTimeout(timer); for (const res of readers) res.end(); } };
+  function close() {
+    clearTimeout(timer);
+    const pending = [...readers];
+    readers.clear();
+    previous.clear();
+    for (const res of pending) res.end();
+  }
+  return { subscribe, changed, close };
 }
 
 export async function* runtimeEvents({ port, token }, signal) {

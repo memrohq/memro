@@ -186,6 +186,12 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     }
   };
   const add = (l) => {
+    // Keep the previous run for history sync, but never use its terminal
+    // state as the outcome of a later run with the same session ID.
+    if (l.resource.startsWith("agents/")) {
+      const old = history.find(h => h.resource === l.resource && h.session === l.session);
+      if (old) old.resumed = true;
+    }
     leases.set(l.resource, l);
     for (const f of foldersOf(l.resource)) (below.get(f) || below.set(f, new Set()).get(f)).add(l.resource);
   };
@@ -302,7 +308,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function active() {
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
-    const finished = history.map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
+    const finished = history.filter(h => !h.resumed).map((h) => ({ agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map((p) => ({
       agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,

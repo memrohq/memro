@@ -400,7 +400,7 @@ const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", 
 const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
 
 /** The local coordinator for an offline machine, started if it isn't running. */
-async function offlineCoordinator() {
+async function offlineCoordinator({ installed = false } = {}) {
   const reach = async () => {
     const { port, token } = readLocal();
     if (!port || !token) return null;
@@ -409,7 +409,13 @@ async function offlineCoordinator() {
   };
   let target = await reach();
   if (!target) {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("./local.js", import.meta.url))], { detached: true, stdio: "ignore" });
+    let script = fileURLToPath(new URL("./local.js", import.meta.url));
+    if (installed) {
+      const hooks = path.dirname(HOOK_FILE());
+      script = path.join(hooks, "memro-local.mjs");
+      if (!fs.existsSync(script)) installHookFiles(hooks);
+    }
+    const child = spawn(process.execPath, [script], { cwd: path.dirname(script), detached: true, stdio: "ignore" });
     child.on("error", () => {});
     child.unref();
     for (let i = 0; i < 20 && !target; i++) {
@@ -1950,7 +1956,7 @@ async function runCommand(opts) {
       const { agentCommand } = await import("./agent-events.js");
       return agentCommand(opts.args, async () => {
         if (!readLocal().enabled) throw Error("Enable local coordination with memro local on or memro connect --offline.");
-        return await offlineCoordinator() && readLocal();
+        return await offlineCoordinator({ installed: true }) && readLocal();
       });
     }
     case "machines":
