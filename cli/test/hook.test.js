@@ -2350,6 +2350,12 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
     assert.doesNotMatch(note, /tsk_2|tsk_3/);
+  } finally {
+    if (oldHome === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = oldHome;
+  }
+});
+
 test("only the program a command runs makes it a test run (#491)", () => {
   for (const c of ["npm test", "cd cli && npm test", "FOO=1 go test ./...", "timeout 60 cargo test", "npx vitest run",
     "./node_modules/.bin/vitest", "node --test test/a.test.js", "uv run pytest -q", "python3 -m pytest", "flutter test",
