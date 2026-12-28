@@ -64,12 +64,12 @@ test("an abrupt exit retains acknowledged memories and rolls back a partial writ
 test("a rejected write is never visible to recall", sqlite, t => {
   const file = fixture(t);
   const memory = createLocalMemory({ file });
-  t.after(() => memory.close());
   const second = openLightStore(file);
   second.db.exec("CREATE TRIGGER reject BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'disk full'); END");
   second.close();
   assert.throws(() => memory.remember({ content: "rejected" }), /disk full/);
   assert.deepEqual(memory.search({ query: "rejected" })[1].results, []);
+  memory.close();
 });
 
 test("cloud upgrade transfers SQLite rows once and retries only failed batches", sqlite, async t => {
