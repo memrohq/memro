@@ -850,20 +850,20 @@ function connectOffline(opts, { targets, scope, cwd }) {
   }
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
-  const ok = installLocalTools(opts, { targets, scope, cwd });
+  const hooked = new Set();
+  const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
   ui.gap();
   ui.line(ui.c.dim("Offline: no account. Memro stores memory on this machine. `memro agents` and `memro send` work here."));
   ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
   if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
-    ...(ok ? [...codexHooksNote(opts, targets), CONNECT_STAR] : []));
+    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
 }
 
-function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false }) {
+function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set() }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
   const stdio = opts.memory && installLocalMCP();
-  const hooked = new Set();
   const what = opts.memory && opts.hooks ? "Local memory and coordination" : opts.memory ? "Local memory" : "Local coordination";
   for (const c of targets) {
     try {
@@ -1018,26 +1018,27 @@ async function connect(opts) {
   }
   // Coordination only with no tool to coordinate: stop before any sign-in or key.
   if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
+  const localHooks = new Set();
   if (answers.setup) {
     ui.info(answers.setup.disclosure);
     if (answers.setup.storage === "docker") {
       const { runLocalUp } = await import("./local-stack.js");
       const { message, installed } = await runLocalUp({
         targets, scope, cwd, embeddings: answers.setup.embeddings,
-        install: options => installLocalTools(opts, options), notify: message => ui.warn(message),
+        install: options => installLocalTools(opts, { ...options, hooked: localHooks }), notify: message => ui.warn(message),
       });
       ui.line(message);
       return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-        ...(installed ? codexHooksNote(opts, targets) : []));
+        ...(installed ? codexHooksNote(localHooks) : []));
     }
     ui.line("Run memro embeddings list to check model options, or connect again to revisit setup.");
   }
   // A running stack has local credentials. Shortcuts and coordination-only
   // setup skip the search picker, but must still stay on this machine.
   if (localServer) {
-    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true });
+    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, hooked: localHooks });
     return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-      ...(installed ? codexHooksNote(opts, targets) : []));
+      ...(installed ? codexHooksNote(localHooks) : []));
   }
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
