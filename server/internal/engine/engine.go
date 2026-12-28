@@ -214,80 +214,87 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if prior {
 		shortlist = depth
 	}
-	meta, err := e.selectionMetadata(ctx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
-	if err != nil {
-		return nil, err
-	}
-	if len(meta.own) > 0 && len(meta.own) < len(order) {
-		if reranked {
-			preferProject(order, meta.own, scores, selectionScores)
-		} else {
-			preferProject(order, meta.own, selectionScores)
-		}
-	}
-	preferEvidence(order, selectionScores, trusted)
-	switch {
-	case q.MMRDiversity:
-		order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
-	case perSession > 0:
-		order = pickDiverse(order, meta.group, shortlist, perSession)
-	case len(order) > shortlist:
-		order = order[:shortlist]
-	}
-
-	results, err := e.loadResults(ctx, order, scores, vec)
-	if err != nil {
-		return nil, err
-	}
-	if q.MinSimilarity > 0 {
-		filtered := results[:0]
-		for _, result := range results {
-			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
-				filtered = append(filtered, result)
-			}
-		}
-		results = filtered
-	}
-
+	var results []domain.SearchResult
 	var graphDiag *domain.GraphDiagnostics
-	if q.GraphMode != "" {
-		results, graphDiag = e.ExpandGraph(ctx, q, tenantID, results)
-	}
-
-	if len(results) > 0 {
-		var resultIDs []uuid.UUID
-		for _, r := range results {
-			if id, err := uuid.Parse(r.MemoryID); err == nil {
-				resultIDs = append(resultIDs, id)
+	err = e.rlspool.Within(ctx, func(txCtx context.Context) error {
+		meta, err := e.selectionMetadata(txCtx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
+		if err != nil {
+			return err
+		}
+		if len(meta.own) > 0 && len(meta.own) < len(order) {
+			if reranked {
+				preferProject(order, meta.own, scores, selectionScores)
+			} else {
+				preferProject(order, meta.own, selectionScores)
 			}
 		}
-		relations, hasUpdates, relErr := e.activeUpdates(ctx, q, tenantID, resultIDs, reference)
-		if relErr != nil {
-			return nil, relErr
+		preferEvidence(order, selectionScores, trusted)
+		switch {
+		case q.MMRDiversity:
+			order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
+		case perSession > 0:
+			order = pickDiverse(order, meta.group, shortlist, perSession)
+		case len(order) > shortlist:
+			order = order[:shortlist]
 		}
-		intent := DetectQueryIntent(q.Query)
-		if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
-			cacheable = false
+
+		results, err = e.loadResults(txCtx, order, scores, vec)
+		if err != nil {
+			return err
 		}
-		if q.ResolveContradictions && !prior {
-			// Intent-aware demotion:
-			// - "historical": user wants past state, do not demote superseded memories
-			// - "evolution": user wants both past and present, do not demote superseded memories
-			// - "aggregation": items are cumulative events, do not demote
-			// - "current" / default: demote superseded memories so current truth surfaces first
-			if intent != "historical" && intent != "evolution" && intent != "aggregation" {
-				for i := range results {
-					if results[i].IsSuperseded {
-						results[i].Score *= 0.2
+		if q.MinSimilarity > 0 {
+			filtered := results[:0]
+			for _, result := range results {
+				if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
+					filtered = append(filtered, result)
+				}
+			}
+			results = filtered
+		}
+
+		if q.GraphMode != "" {
+			results, graphDiag = e.ExpandGraph(txCtx, q, tenantID, results)
+		}
+
+		if len(results) > 0 {
+			var resultIDs []uuid.UUID
+			for _, r := range results {
+				if id, err := uuid.Parse(r.MemoryID); err == nil {
+					resultIDs = append(resultIDs, id)
+				}
+			}
+			relations, hasUpdates, relErr := e.activeUpdates(txCtx, q, tenantID, resultIDs, reference)
+			if relErr != nil {
+				return relErr
+			}
+			intent := DetectQueryIntent(q.Query)
+			if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
+				cacheable = false
+			}
+			if q.ResolveContradictions && !prior {
+				// Intent-aware demotion:
+				// - "historical": user wants past state, do not demote superseded memories
+				// - "evolution": user wants both past and present, do not demote superseded memories
+				// - "aggregation": items are cumulative events, do not demote
+				// - "current" / default: demote superseded memories so current truth surfaces first
+				if intent != "historical" && intent != "evolution" && intent != "aggregation" {
+					for i := range results {
+						if results[i].IsSuperseded {
+							results[i].Score *= 0.2
+						}
+					}
+					if q.Order == "" || q.Order == "score" {
+						sort.SliceStable(results, func(i, j int) bool {
+							return results[i].Score > results[j].Score
+						})
 					}
 				}
-				if q.Order == "" || q.Order == "score" {
-					sort.SliceStable(results, func(i, j int) bool {
-						return results[i].Score > results[j].Score
-					})
-				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if q.TemporalWeight > 0 {
@@ -1853,7 +1860,9 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 // lookup bypass the result cache. Shared searches already bypass it.
 func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
 	var rev uuid.UUID
-	err := e.rlspool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
+	// This lookup touches only agent_identities, which is not RLS-protected;
+	// keep it a single statement instead of opening a memory-scoped transaction.
+	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
 		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
 	return rev, err == nil
 }

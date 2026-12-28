@@ -15,6 +15,7 @@ import (
 )
 
 type rlsScopeKey struct{}
+type rlsTxKey struct{ pool *RLSPool }
 
 // RLSScope is the tenant and agent visible to a single database transaction.
 // TeamID allows the team rows already authorized by the API middleware.
@@ -44,11 +45,35 @@ func scopeFrom(ctx context.Context) (RLSScope, bool) {
 	return s, ok
 }
 
+func txFrom(ctx context.Context, pool *RLSPool) pgx.Tx {
+	tx, _ := ctx.Value(rlsTxKey{pool: pool}).(pgx.Tx)
+	return tx
+}
+
 // RLSPool runs each operation in a transaction after setting a transaction-
 // local tenant/agent scope. Code without a scope sees no rows under FORCE RLS.
 type RLSPool struct{ pool *pgxpool.Pool }
 
 func NewRLSPool(pool *pgxpool.Pool) *RLSPool { return &RLSPool{pool: pool} }
+
+// Within starts one scoped transaction for several related operations. Calls
+// made through this RLSPool with the callback context reuse that transaction,
+// so tenant settings are applied once for the whole operation.
+func (p *RLSPool) Within(ctx context.Context, fn func(context.Context) error) error {
+	if txFrom(ctx, p) != nil {
+		return fn(ctx)
+	}
+	tx, err := p.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	txCtx := context.WithValue(ctx, rlsTxKey{pool: p}, tx)
+	if err := fn(txCtx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
 func (p *RLSPool) begin(ctx context.Context) (pgx.Tx, error) {
 	tx, err := p.pool.Begin(ctx)
@@ -92,6 +117,9 @@ func (p *RLSPool) begin(ctx context.Context) (pgx.Tx, error) {
 }
 
 func (p *RLSPool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if tx := txFrom(ctx, p); tx != nil {
+		return tx.Exec(ctx, sql, args...)
+	}
 	tx, err := p.begin(ctx)
 	if err != nil {
 		return pgconn.CommandTag{}, err
@@ -105,6 +133,9 @@ func (p *RLSPool) Exec(ctx context.Context, sql string, args ...any) (pgconn.Com
 }
 
 func (p *RLSPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if tx := txFrom(ctx, p); tx != nil {
+		return tx.Query(ctx, sql, args...)
+	}
 	tx, err := p.begin(ctx)
 	if err != nil {
 		return nil, err
@@ -118,6 +149,9 @@ func (p *RLSPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows,
 }
 
 func (p *RLSPool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if tx := txFrom(ctx, p); tx != nil {
+		return tx.QueryRow(ctx, sql, args...)
+	}
 	tx, err := p.begin(ctx)
 	if err != nil {
 		return errorRow{err: err}
@@ -125,9 +159,17 @@ func (p *RLSPool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	return rlsRow{row: tx.QueryRow(ctx, sql, args...), tx: tx, ctx: ctx}
 }
 
-func (p *RLSPool) Begin(ctx context.Context) (pgx.Tx, error) { return p.begin(ctx) }
+func (p *RLSPool) Begin(ctx context.Context) (pgx.Tx, error) {
+	if txFrom(ctx, p) != nil {
+		return nil, errors.New("cannot begin an RLS transaction inside Within")
+	}
+	return p.begin(ctx)
+}
 
 func (p *RLSPool) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, src pgx.CopyFromSource) (int64, error) {
+	if tx := txFrom(ctx, p); tx != nil {
+		return tx.CopyFrom(ctx, table, columns, src)
+	}
 	tx, err := p.begin(ctx)
 	if err != nil {
 		return 0, err
