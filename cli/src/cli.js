@@ -834,11 +834,26 @@ function connectOffline(opts, { targets, scope, cwd }) {
   }
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
+  const ok = installLocalTools(opts, { targets, scope, cwd });
+  ui.gap();
+  ui.line(ui.c.dim("Offline: no account. Memro stores memory on this machine. `memro agents` and `memro send` work here."));
+  ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
+  if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
+  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
+    ...(ok ? [CONNECT_STAR] : []));
+}
+
+function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
   const stdio = installLocalMCP();
   for (const c of targets) {
     try {
+      const existing = preserveRemote && readServer(c.file(scope, cwd));
+      if (existing && !existing.offline) {
+        ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
+        continue;
+      }
       c.add({ stdio }, { scope, cwd });
       if (opts.hooks && HOOK_TARGETS[c.id]) installHooks({ scope, cwd, tool: c.id });
       const file = opts.instructions && c.rules?.(scope, cwd);
@@ -853,12 +868,7 @@ function connectOffline(opts, { targets, scope, cwd }) {
       ui.fail(c.name.padEnd(width), err.message);
     }
   }
-  ui.gap();
-  ui.line(ui.c.dim("Offline: no account. Memro stores memory on this machine. `memro agents` and `memro send` work here."));
-  ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
-  if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
-  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
-    ...(ok ? [CONNECT_STAR] : []));
+  return ok;
 }
 
 async function connect(opts) {
@@ -1898,7 +1908,18 @@ async function local(opts) {
   if (action === "up" || action === "down" || (action === "status" && fs.existsSync(path.join(memroHome(), ".memro", "stack", "settings.json")))) {
     if (opts.args.length > 1 || opts.key || opts.apiExplicit) throw Error("Usage: memro local up|down|status");
     const { localStack } = await import("./local-stack.js");
+    let targets = [];
+    if (action === "up" && (opts.clients || opts.yes || interactive())) {
+      if (opts.scope === "project") throw Error("Local server setup uses user scope. Omit --project.");
+      targets = await chooseTargets(opts);
+      if (!targets) return ui.cancelled();
+    }
     ui.line(await localStack(action));
+    if (targets.length) {
+      const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
+      if (installed) ui.line("Restart configured tools to load local Memro.");
+    }
+    if (action === "up" && interactive()) await agents(opts);
     if (action !== "status") return;
   }
   const settings = readLocal();
