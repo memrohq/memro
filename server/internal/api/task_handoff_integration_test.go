@@ -31,7 +31,7 @@ func inbox(t *testing.T, e *env, key, session string) string {
 // work back with changes; the worker hears the review. Approval stays a person's.
 func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	e := setup(t)
-	_, owner := e.newTeam()
+	team, owner := e.newTeam()
 	const lead, worker = "claude-code:lead", "codex:worker"
 
 	// Done: the creator is told, with the PR.
@@ -81,5 +81,33 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	e.must(200, status, b, "the creating agent sends it back")
 	if got := inbox(t, e, owner.key, worker); !strings.Contains(got, task.ID+" (Rank recall) needs changes: rank by repo first.") {
 		t.Fatalf("worker inbox after changes = %q", got)
+	}
+
+	// A correction is a second review round, even if both arrive within one second.
+	path := "/coordination/tasks/" + task.ID
+	status, b = taskCall(e, owner.key, worker, "POST", path+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
+	e.must(200, status, b, "resume correction")
+	result["commit"] = "def456"
+	verification["commit"] = "def456"
+	result["summary"] = "ranked by repo first"
+	status, b = taskCall(e, owner.key, worker, "POST", path+"/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": result})
+	e.must(200, status, b, "submit correction")
+	notices := inbox(t, e, owner.key, lead)
+	if strings.Count(notices, task.ID+" (Rank recall) is ready for review") != 2 {
+		t.Errorf("missing second review: %q", notices)
+	}
+	if strings.Contains(notices, "task approve") {
+		t.Errorf("instructed the agent to approve: %q", notices)
+	}
+	status, b = review(lead, "approve")
+	e.must(403, status, b, "creator still cannot approve correction")
+	status, b = humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
+	e.must(200, status, b, "person approves correction")
+	if got := inbox(t, e, owner.key, worker); !strings.Contains(got, task.ID+" (Rank recall) was approved: verified correction.") {
+		t.Fatalf("missing verdict: %q", got)
+	}
+	var approved string
+	if err := e.st.Pool.QueryRow(t.Context(), "SELECT approved_commit FROM coordination_task_attempts WHERE id=$1", attempt).Scan(&approved); err != nil || approved != "def456" {
+		t.Fatalf("approved %q: %v", approved, err)
 	}
 }
