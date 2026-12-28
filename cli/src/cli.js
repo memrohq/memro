@@ -875,8 +875,8 @@ async function connect(opts) {
   }
   // A new machine chooses between this computer and an account (#571).
   const ask = interactive() && !opts.yes && !opts.clients;
-  const account = Boolean(loadCredentials()?.api_key || process.env.MEMRO_API_KEY || opts.key);
-  const askWhere = ask && !opts.offline && !opts.apiExplicit && !account;
+  const hasAccount = Boolean(loadCredentials()?.api_key || process.env.MEMRO_API_KEY || opts.key);
+  const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
   ui.intro("Memro connect", opts.offline ? "On this computer" : askWhere ? "" : host(opts.api));
   ui.gap();
   if (askWhere) {
@@ -947,6 +947,12 @@ async function connect(opts) {
   // Choose first, so cancelling never creates an API key.
   const targets = await chooseTargets(opts, cwd);
   if (!targets) return ui.cancelled();
+  if (!opts.memory) {
+    // Coordination runs in hooks: a tool without them would get nothing.
+    const skipped = targets.filter((c) => !HOOK_TARGETS[c.id]);
+    if (skipped.length && opts.clients) throw new Error(`${skipped.map((c) => c.name).join(", ")} can't coordinate without memory: ${skipped.length === 1 ? "it has" : "they have"} no hooks.`);
+    targets.splice(0, targets.length, ...targets.filter((c) => HOOK_TARGETS[c.id]));
+  }
   if (targets.length === 0 && !opts.yes) return ui.cancelled("No tools selected. Nothing changed.");
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
@@ -1000,7 +1006,14 @@ async function connect(opts) {
     }
   }
   enableLocalCoordination();
-  if (wasOffline && creds?.api_key) await importOffline(creds);
+  if (wasOffline && creds?.api_key && opts.memory) await importOffline(creds);
+  else if (wasOffline && creds?.api_key) {
+    // Coordination only: the offline memories stay here, and the coordinator
+    // restarts to sync with the account. Running connect with memory moves them later.
+    const { pid } = readLocal();
+    if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ } }
+    ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
+  }
   ui.gap();
   ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
@@ -1019,10 +1032,11 @@ async function connect(opts) {
   for (const c of targets) {
     try {
       const envKey = Boolean(opts.envKey && c.supportsEnvKey);
-      ok++;
-      if (!opts.memory) ui.ok(c.name.padEnd(width), "coordination only");
-      if (opts.memory) c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id) }, { scope, cwd });
-      usedEnvKey ||= opts.memory && envKey;
+      if (opts.memory) {
+        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id) }, { scope, cwd });
+        ok++;
+        usedEnvKey ||= envKey;
+      }
       const configFile = c.file(scope, cwd);
       let note = envKey ? `reads $${KEY_ENV}` : "";
       if (opts.memory && !envKey && gitTracked && ensureGitIgnored(configFile, cwd).added) note = "added to .gitignore (holds your key)";
@@ -1043,8 +1057,9 @@ async function connect(opts) {
           ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
         } else {
           const file = installHooks({ scope, cwd, tool: c.id });
+          if (!opts.memory) ok++;
           const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
-          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  agent reporting${trust}`);
+          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.memory ? "agent reporting" : "coordination"}${trust}`);
         }
       }
       if (opts.memory && opts.instructions && c.rules) {

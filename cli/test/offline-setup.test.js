@@ -69,3 +69,55 @@ test("connect --offline --no-memory sets up coordination only", (t) => {
   const config = path.join(env.CODEX_HOME, "config.toml");
   assert.ok(!fs.existsSync(config) || !/memro-mcp/.test(fs.readFileSync(config, "utf8")), "no memory tools");
 });
+
+test("coordination only refuses a tool without hooks before any account step", (t) => {
+  const { run } = offlineHome(t);
+  assert.throws(() => run("connect", "--offline", "--client", "zed", "--no-memory"), /Zed can't coordinate without memory/);
+});
+
+test("connect --ssh --dry-run still starts", (t) => {
+  const { run } = offlineHome(t);
+  let out = "";
+  try { out = run("connect", "--ssh", "buildbox", "--dry-run"); } catch (err) { out = String(err.stdout) + String(err.stderr); }
+  assert.doesNotMatch(out, /before initialization/);
+});
+
+test("moving an offline machine to an account without memory keeps its memories here", async (t) => {
+  const { env } = offlineHome(t);
+  fs.mkdirSync(path.join(env.HOME, ".memro"), { recursive: true });
+  fs.writeFileSync(path.join(env.HOME, ".memro", "credentials.json"), JSON.stringify({ mode: "local" }));
+  const notes = path.join(env.HOME, ".memro", "local-memory.json");
+  fs.writeFileSync(notes, JSON.stringify([{ content: "We never deploy on Fridays." }]));
+  const http = await import("node:http");
+  const posted = [];
+  const server = http.createServer((req, res) => {
+    posted.push(req.method + " " + req.url);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(req.url.startsWith("/auth/whoami") ? { agent_id: "agent-1", auth: "api_key" } : {}));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const api = `http://127.0.0.1:${server.address().port}`;
+  const { execFile } = await import("node:child_process");
+  await new Promise((resolve) => execFile(process.execPath, [bin, "connect", "--api", api, "--key", "memro_sk_test", "--client", "codex", "--no-memory"],
+    { env, cwd: env.HOME, timeout: 30000 }, resolve));
+  assert.ok(!posted.some((p) => p.includes("/memories/batch")), "offline memories were uploaded: " + posted.join(", "));
+  assert.ok(fs.existsSync(notes), "the offline memory file was moved");
+});
+
+test("a folder or a plain file named like a tool is not that tool", async (t) => {
+  const { onPath } = await import("../src/workspace.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "onpath "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
+  fs.mkdirSync(path.join(dir, "memro-folder-tool"));
+  fs.writeFileSync(path.join(dir, "memro-plain-tool"), "", { mode: 0o644 });
+  fs.writeFileSync(path.join(dir, "memro-real-tool"), "#!/bin/sh\n", { mode: 0o755 });
+  const saved = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => { process.env.PATH = saved; });
+  assert.equal(onPath("memro-folder-tool"), false);
+  if (process.platform !== "win32") {
+    assert.equal(onPath("memro-plain-tool"), false);
+    assert.equal(onPath("memro-real-tool"), true);
+  }
+});
