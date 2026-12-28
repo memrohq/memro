@@ -383,6 +383,9 @@ func (s *Server) reason(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, a, "mee.reason", nil)
 	res, err := s.engine.Reason(r.Context(), a.ID, a.TenantID, req.Query, project)
+	if busy(w, err) { // Reason searches too (Codex on #521)
+		return
+	}
 	if err != nil {
 		slog.Error("reason", "err", err)
 		serverError(w, err, "Internal server error")
