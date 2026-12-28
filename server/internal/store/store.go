@@ -672,8 +672,15 @@ func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, 
 // --- Embeddings ---------------------------------------------------------------
 
 func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantID uuid.UUID, agentID, model string, vec []float32) error {
+	// Match the identity deletion cascade's lock order before taking the
+	// memory FK. The revision trigger updates this owner after the insert.
+	// KEY SHARE permits revision updates but waits for a concurrent delete,
+	// so a job whose owner disappeared becomes a no-op.
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
-		SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM memories WHERE id = $1)
+		SELECT m.id, m.tenant_id, m.agent_id, $4, $5, $6
+		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
+		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
+		FOR KEY SHARE OF a
 		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
