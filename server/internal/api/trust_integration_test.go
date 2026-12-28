@@ -63,8 +63,17 @@ func TestRelayedStatusHasNoTrust(t *testing.T) {
 	h := map[string]string{"Authorization": "Bearer " + key, "X-Session-Id": "local:mac"}
 	code, b := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"machine_id": "mac",
 		"leases": []any{map[string]any{"session": "codex:relayed", "resource": "agents/codex:relayed", "intent": "working",
-			"status": map[string]any{"state": "working", "trust": "authenticated"}}}}), h)
+			"status": map[string]any{"state": "working", "trust": "authenticated"}}},
+		"history": []any{map[string]any{"session": "codex:history", "resource": "agents/codex:history", "intent": "finished",
+			"status": map[string]any{"state": "finished", "trust": "isolated", "tests": json.Number("12345678901234567891")}}}}), h)
 	e.must(200, code, b, "sync")
+	var stored string
+	if err := e.st.Pool.QueryRow(t.Context(), `SELECT status::text FROM coordination_leases WHERE holder_session='codex:history'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, `"trust"`) || !strings.Contains(stored, "12345678901234567891") {
+		t.Fatalf("relayed history card = %s, want no trust and its other fields intact", stored)
+	}
 	code, b = e.do(nil, "", "GET", "/coordination/active", nil, map[string]string{"Authorization": "Bearer " + key})
 	e.must(200, code, b, "active")
 	if strings.Contains(string(b), `"trust"`) {

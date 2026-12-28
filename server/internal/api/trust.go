@@ -26,16 +26,17 @@ func trustLevel(a Agent) string {
 }
 
 // withTrust sets the status's trust field to the server's own value, replacing
-// whatever the client put there. A status that isn't a JSON object is kept.
+// whatever the client put there. Other fields are kept byte for byte. A status
+// that isn't a JSON object has no trust field and is kept.
 func withTrust(status json.RawMessage, level string) json.RawMessage {
-	var fields map[string]any
+	var fields map[string]json.RawMessage
 	if json.Unmarshal(status, &fields) != nil || fields == nil {
 		return status
 	}
-	fields["trust"] = level
+	fields["trust"], _ = json.Marshal(level)
 	out, err := json.Marshal(fields)
 	if err != nil {
-		return status
+		return nil // never keep a client-written trust
 	}
 	return out
 }
@@ -44,7 +45,7 @@ func withTrust(status json.RawMessage, level string) json.RawMessage {
 // one relayed by a machine's local coordinator in a sync batch, which carries
 // whatever each agent wrote (Codex on #534). The board then shows no badge.
 func withoutTrust(status json.RawMessage) json.RawMessage {
-	var fields map[string]any
+	var fields map[string]json.RawMessage
 	if json.Unmarshal(status, &fields) != nil || fields == nil {
 		return status
 	}
@@ -54,7 +55,7 @@ func withoutTrust(status json.RawMessage) json.RawMessage {
 	delete(fields, "trust")
 	out, err := json.Marshal(fields)
 	if err != nil {
-		return status
+		return nil // never keep a client-written trust
 	}
 	return out
 }
