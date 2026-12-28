@@ -15,14 +15,22 @@ for (const n of [1000, 10000, 50000]) {
   const current = createSearch(), old = baseline?.createSearch();
   await current.warm(items);
   await old?.warm(items);
-  for (const query of ["invoice123 deployment", "invoice123", "deplyoment"]) {
-    if (old) assert.deepEqual(current.rank(items, query), old.rank(items, query));
+  // Exercise an import whose timestamps are out of insertion order as well
+  // as the append-only case where a full sort can exploit sorted runs.
+  const imported = items.map((item, i) => ({ ...item, created_at: items[i * 7919 % n].created_at }));
+  for (const [query, corpus] of [["invoice123 deployment", items], ["invoice123", items],
+    ["deplyoment", items], ["deployment shard12", imported]]) {
+    if (old) {
+      const reference = old.rank(corpus, query);
+      assert.deepEqual(current.rank(corpus, query), reference);
+      assert.deepEqual(current.rank(corpus, query, { limit: 10 }), reference.slice(0, 10));
+    }
     for (const [name, ranker] of [["baseline", old], ["current", current]]) {
       if (!ranker) continue;
       const times = [];
       for (let i = -3; i < 20; i++) {
         const start = performance.now();
-        const hits = ranker.rank(items, query, { limit: 10 }).slice(0, 10);
+        const hits = ranker.rank(corpus, query, { limit: 10 }).slice(0, 10);
         const ms = performance.now() - start;
         assert.ok(hits.length);
         if (i >= 0) times.push(ms);
