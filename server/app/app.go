@@ -172,6 +172,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	srv.ListenForChanges()
 	go srv.RunHourlyJobs(ctx)
 	go srv.RunStuckMonitor(ctx)
+	go srv.RunOrphanedTasks(ctx)
 	go srv.RunRequestLog(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.Port),
