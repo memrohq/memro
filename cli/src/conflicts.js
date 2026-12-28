@@ -1189,7 +1189,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], showHint, staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -1209,7 +1209,7 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
     let inferred = false;
     try { inferred = await publishPlan({ cfg, session, repoID, paths, cwd }); } catch { /* advisory */ }
     const claims = snapshot ? (await snapshot).claims || [] : suppliedClaims || [];
-    const note = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred });
+    const note = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred, showHint });
     return label && note ? `[${label}] ${note}` : note;
   }));
   return appendPromptContext(ctx, [...guidance, advice].filter(Boolean).join("\n\n"));

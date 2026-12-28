@@ -117,6 +117,30 @@ func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
 		"to": "running", "attempt_id": claimed.Attempt.AttemptID,
 	})
 	e.must(200, status, body, "start assigned task")
+	_, outsider := e.newTeam()
+	for _, check := range []struct {
+		key, query string
+		want       bool
+	}{
+		{owner.key, "&include_running_titles=1", true},
+		{owner.key, "", false},
+		{outsider.key, "&include_running_titles=1", false},
+	} {
+		code, data := taskCall(e, check.key, "codex:reader", "GET", "/coordination/tasks?state=ready"+check.query, nil)
+		e.must(200, code, data, "ready tasks with optional active titles")
+		var page struct {
+			Titles []struct{ Session, Repo, Title string } `json:"running_titles"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			t.Fatal(err)
+		}
+		if (len(page.Titles) > 0) != check.want || strings.Contains(string(data), "assign before dispatch") {
+			t.Fatalf("unexpected title or leaked brief: %s", data)
+		}
+		if check.want && (page.Titles[0].Session != "codex:runner" || page.Titles[0].Repo != "memro" || page.Titles[0].Title != "unassigned task") {
+			t.Fatalf("wrong active task: %s", data)
+		}
+	}
 	status, body = taskCall(e, owner.key, "codex:creator", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
 		"assignee": "codex:other",
 	})

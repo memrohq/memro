@@ -1359,7 +1359,7 @@ test("a prompt is briefed on other agents in the same repo, with clashes flagged
   ];
   const note = briefing(claims, "claude-code:me", "shop", "Add a discount to src/cart.js");
   assert.match(note, /other agents are working in shop/);
-  assert.match(note, /- codex:1: working · shop — refactor cart; holds shop\/src\/cart\.js/);
+  assert.match(note, /- codex:1: working; holds shop\/src\/cart\.js/);
   assert.match(note, /⚠ Your task mentions shop\/src\/cart\.js, which codex:1 holds/);
   assert.ok(!note.includes("claude-code:2") && !note.includes("claude-code:me"));
   assert.equal(briefing(claims.slice(2), "claude-code:me", "shop", ""), null);
@@ -2107,7 +2107,7 @@ test("memory: the briefing names agents at work, not ones that finished", () => 
   assert.equal(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(idle, "2026-12-12T08:00:00Z")], "claude-code:me", "shop", ""), null);
   // ...but a session resumed after it finished is at work again.
   const working = { ...idle, reason: "working · shop — resumed [/a@h]" };
-  assert.match(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(working, "2026-12-12T08:09:00Z")], "claude-code:me", "shop", ""), /claude-code:2: working · shop — resumed/);
+  assert.match(briefing([at(claims[1], "2026-12-12T08:05:00Z"), at(working, "2026-12-12T08:09:00Z")], "claude-code:me", "shop", ""), /claude-code:2: working/);
 });
 
 // Project-scoped memory (ADR 0044): the MCP server can't see the folder, so
@@ -2533,4 +2533,67 @@ test("compaction prioritizes in-flight work and avoids invalid finish instructio
   assert.match(note, /tsk_changes_requested /);
   assert.match(note, /tsk_running /);
   assert.doesNotMatch(note, /tsk_queued|task done tsk_(running|waiting_for_input|review_required|changes_requested)/);
+});
+
+for (const tool of ["claude-code", "codex"]) test(tool + " prompt deltas repeat relevant holds, use live titles, and recover after compaction", async () => {
+  const cwd = path.join(TEST_DIR, "delta-" + tool);
+  fs.mkdirSync(cwd, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd });
+  execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd });
+  let claims = [
+    { session_id: "codex:peer", resource: "agents/codex:peer", reason: "working · shop — stale prompt" },
+    { session_id: "codex:peer", resource: "shop/cart.js" },
+    { session_id: "codex:second", resource: "shop/foo.js" },
+  ];
+  let title = "Checkout totals";
+  serve(route => route === "/coordination/active" ? { claims, intents: [] } :
+    route === "/coordination/tasks" ? { tasks: [], running_titles: [
+      { session: "codex:peer", repo: "acme/shop", title },
+      { session: "codex:second", repo: "other", title: "wrong scope" },
+    ] } : { granted: true });
+  const base = { session_id: "abcdef99-1234", cwd };
+  const ask = async (prompt = "continue", config = cfg) =>
+    (await handle({ ...base, hook_event_name: "UserPromptSubmit", prompt }, config, tool))?.hookSpecificOutput?.additionalContext || "";
+  const initial = await ask();
+  assert.match(initial, /Checkout totals/);
+  assert.doesNotMatch(initial, /stale prompt|wrong scope/);
+  claims.reverse();
+  assert.equal(await ask(), "");
+  for (const path of ["cart.js", "cart.js", "shop/cart.js", "shop\\cart.js"]) {
+    const clash = await ask("edit " + path);
+    assert.match(clash, /Your task mentions shop\/cart.js, which codex:peer holds/);
+    assert.doesNotMatch(clash, /codex:second|To hand one/);
+  }
+  title = "Fix subtotal";
+  assert.match(await ask(), /Fix subtotal/);
+  claims = claims.filter(c => c.resource !== "shop/cart.js");
+  assert.match(await ask(), /codex:peer/);
+  assert.equal(await ask(), "");
+  assert.match(await ask("continue", { ...cfg, apiKey: "different" }), /Fix subtotal/);
+  assert.match(await ask(), /Fix subtotal/);
+  assert.equal(await ask(), "");
+  await handle({ ...base, hook_event_name: "SessionStart", source: "compact" }, cfg, tool);
+  const restored = await ask();
+  assert.match(restored, /other agents are working/);
+  assert.match(restored, /codex:peer: working — Fix subtotal/);
+  assert.match(restored, /codex:second: editing; holds shop\/foo.js/);
+  assert.equal(await ask(), "");
+  claims = [];
+  assert.match(await ask(), /codex:peer/);
+  assert.equal(await ask(), "");
+});
+
+test("only the inbox reply command is suppressed on later agent messages", async () => {
+  let id = "one";
+  const session_id = "dddd1111-1234";
+  serve(route => route === "/coordination/active" ? { claims: [], intents: [
+    { id, session_id: "codex:agent", resource: "inbox/claude-code:dddd1111", intent: "message " + id },
+  ] } : { granted: true });
+  const ask = async () => (await handle(ev("UserPromptSubmit", { session_id, prompt: "continue" }), cfg)).hookSpecificOutput.additionalContext;
+  assert.match(await ask(), /To reply:/);
+  id = "two";
+  const next = await ask();
+  assert.match(next, /message two/);
+  assert.match(next, /not from the user/);
+  assert.doesNotMatch(next, /To reply:/);
 });
