@@ -134,3 +134,47 @@ test("bounded ranking matches a full stable sort after project boosts and correc
     }
   }
 });
+
+test("cached terms follow project, time, edits and reordered rows without hiding fuzzy hits", async () => {
+  const search = createSearch();
+  const items = [
+    { id: "global", content: "deployments" },
+    { id: "bank", content: "deployment", project_id: "bank" },
+    { id: "alt", content: "deplyoment", project_id: "shop", valid_until: "2026-02-01" },
+  ];
+  await search.warm(items);
+  const ids = (project, month) => search.rank(items, "deplyoment",
+    { project, now: Date.parse("2026-" + month + "-10") }).map(m => m.id);
+  assert.deepEqual(ids("shop", "01"), ["alt"]);
+  assert.deepEqual(ids("shop", "02"), ["global"]);
+  assert.deepEqual(ids("", "02"), ["global", "bank"]);
+  items.reverse();
+  assert.deepEqual(ids("", "02"), ["bank", "global"]);
+  items[1].content = "different";
+  assert.deepEqual(ids("bank", "02"), ["global"]);
+  search.forget("global");
+  items.pop();
+  assert.deepEqual(ids("bank", "02"), []);
+  items.push({ id: "next", content: "deployment" });
+  assert.deepEqual(ids("bank", "02"), ["next"]);
+});
+
+test("prefix and typo buckets preserve multiple spellings, leading edits and swaps", () => {
+  const items = ["router", "routed", "routes", "routez", "routezz", "routez router routed"].map((content, id) => ({ content, id }));
+  const search = createSearch({ immutable: true });
+  assert.deepEqual(search.rank(items, "routeq").map(m => m.id).sort(), [0, 1, 2, 3, 5]);
+  for (const query of ["xouter", "outer", "oruter", "ruoter", "routre", "rxouter"]) {
+    assert.ok(search.rank(items, query).some(m => m.id === 0), query);
+  }
+});
+
+test("immutable histories invalidate visibility across writes, corrections, time and projects", () => {
+  const search = createSearch({ immutable: true });
+  const items = [{ id: "first", content: "invoice", project_id: "shop" }];
+  const updated = [...items, { id: "second", replaces: "first", content: "refund", project_id: "shop", valid_from: "2026-05-01" }];
+  assert.equal(search.rank(items, "invoice").length, 1);
+  assert.equal(search.rank(items, "invoice", { project: "bank" }).length, 0);
+  assert.equal(search.rank(updated, "invoice", { now: 0 }).length, 1);
+  assert.equal(search.rank(updated, "invoice", { now: Date.parse("2026-06-01") }).length, 0);
+  assert.equal(search.rank(updated, "refund", { now: 0 }).length, 0);
+});

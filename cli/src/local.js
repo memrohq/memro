@@ -75,7 +75,7 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       items = [];
     }
   }
-  const index = createSearch();
+  const index = createSearch({ immutable: true }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
   // A save is acknowledged only once it is on disk: the new file is flushed before
   // it replaces the old one, and the folder after, so a crash keeps one or the other.
