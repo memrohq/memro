@@ -65,7 +65,7 @@ func changedMemories(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.U
 	return jobs, rows.Err()
 }
 
-func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, error) {
+func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob, linkUntil time.Time) ([]string, error) {
 	cfg := DefaultLinkerConfig()
 	cfg.Enabled, cfg.UpdatesOnly = true, true
 	seen := make(map[[2]uuid.UUID]bool)
@@ -87,6 +87,10 @@ func linkChanged(ctx context.Context, tx pgx.Tx, jobs []upkeepJob) ([]string, er
 	var ids, versions []uuid.UUID
 	episodes := 0
 	for i := range jobs {
+		// Always attempt one job. Only acknowledge jobs that actually ran.
+		if i > 0 && !linkUntil.IsZero() && !time.Now().Before(linkUntil) {
+			break
+		}
 		m := &jobs[i].memory
 		if m.MemoryType == domain.Episodic {
 			episodes++
@@ -136,6 +140,9 @@ func (e *Engine) RunUpkeep(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		// Leave two seconds for the last lookup, relation writes and commit.
+		// Manual Evolve calls have no soft cutoff.
+		linkUntil := time.Now().Add(3 * time.Second)
 		turn, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := e.pool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep WHERE (tenant_id,agent_id)>($1,$2) ORDER BY tenant_id,agent_id LIMIT 1`, tenant, agent).Scan(&tenant, &agent)
 		if err == pgx.ErrNoRows && tenant != uuid.Nil {
@@ -148,7 +155,7 @@ func (e *Engine) RunUpkeep(ctx context.Context) {
 			continue
 		}
 		if err == nil {
-			_, err = e.evolve(turn, agent, tenant, 8, true)
+			_, err = e.evolve(turn, agent, tenant, 8, linkUntil)
 		}
 		cancel()
 		if err != nil && ctx.Err() == nil {
