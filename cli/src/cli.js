@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -958,6 +958,11 @@ async function connect(opts) {
     i = result === BACK ? previous(i) : result === AGAIN ? i : i + 1;
   }
   if (!opts.memory && !opts.hooks) return ui.cancelled("Nothing selected. Nothing changed.");
+  // Set up anyway, since the config works once the tool is fixed, but say so now.
+  for (const c of targets) {
+    const problem = startProblem(c.id);
+    if (problem) ui.warn(problem);
+  }
   if (!opts.memory) {
     // Coordination runs in hooks: a tool without them would get nothing.
     const skipped = targets.filter((c) => !HOOK_TARGETS[c.id]);

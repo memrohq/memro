@@ -170,3 +170,12 @@ test("a broken tool config is reported, kept, and does not stop the other tools"
   const kept = fs.readdirSync(env.CODEX_HOME).filter((f) => f.startsWith("config.toml")).map((f) => fs.readFileSync(path.join(env.CODEX_HOME, f), "utf8"));
   assert.ok(kept.includes(broken), "the broken config was lost: " + fs.readdirSync(env.CODEX_HOME).join(", "));
 });
+
+test("a tool that is installed but doesn't start gets a reinstall hint", (t) => {
+  const { env, run } = offlineHome(t);
+  const tools = env.PATH.split(path.delimiter)[0];
+  fs.writeFileSync(path.join(tools, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(tools, "codex.cmd"), "@exit /b 1\r\n");
+  const output = run("connect", "--offline", "--client", "codex");
+  assert.match(output, /Codex is installed but doesn't start\. Reinstall it with: npm install -g @openai\/codex/);
+});
