@@ -45,6 +45,14 @@ export function nextStreamRetry(delay) {
   return Math.min(STREAM_RETRY_MAX_MS, Math.max(STREAM_RETRY_INITIAL_MS, Number(delay) || STREAM_RETRY_INITIAL_MS) * 2);
 }
 
+export function createStreamRetryBackoff() {
+  let delay = STREAM_RETRY_INITIAL_MS;
+  return {
+    failed() { const current = delay; delay = nextStreamRetry(delay); return current; },
+    connected() { delay = STREAM_RETRY_INITIAL_MS; },
+  };
+}
+
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
 export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
@@ -669,7 +677,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   const streamTasks = new Map();
   const streamControllers = new Map();
   const streamCursors = new Map();
-  const streamRetryDelays = new Map();
+  const streamRetryBackoffs = new Map();
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -750,6 +758,8 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (!desired.has(repoID)) break;
       const controller = new AbortController();
       streamControllers.set(streamKey, controller);
+      const backoff = streamRetryBackoffs.get(streamKey) || createStreamRetryBackoff();
+      streamRetryBackoffs.set(streamKey, backoff);
       let connected = false;
       try {
         const query = new URLSearchParams({ machine_id: machine });
@@ -763,7 +773,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         });
         if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
         connected = true;
-        streamRetryDelays.set(streamKey, STREAM_RETRY_INITIAL_MS);
+        backoff.connected();
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
@@ -786,9 +796,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
       }
       if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) {
-        const delay = connected ? STREAM_RETRY_INITIAL_MS : streamRetryDelays.get(streamKey) || STREAM_RETRY_INITIAL_MS;
-        await wait(delay);
-        if (!connected) streamRetryDelays.set(streamKey, nextStreamRetry(delay));
+        await wait(connected ? STREAM_RETRY_INITIAL_MS : backoff.failed());
       }
     }
   };

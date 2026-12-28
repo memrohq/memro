@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 // Isolate HOME so tests never touch the real ~/.memro.
 const HOME = coordinatorHome(test, "memro-local-test-");
-const { adoptCloudClaims, createCoordinator, createSyncModeController, messageWakeTargets, nextStreamRetry, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { adoptCloudClaims, createCoordinator, createSyncModeController, messageWakeTargets, nextStreamRetry, createStreamRetryBackoff, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
 const { messageWakeOutcomes } = await import("../src/message-wake.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
@@ -457,6 +457,10 @@ test("stream reconnect backoff doubles to 30 seconds", () => {
   assert.deepEqual(delays, [1000, 2000, 4000]);
   assert.equal(nextStreamRetry(15_000), 30_000);
   assert.equal(nextStreamRetry(30_000), 30_000);
+  const backoff = createStreamRetryBackoff();
+  assert.deepEqual([backoff.failed(), backoff.failed(), backoff.failed()], [500, 1000, 2000]);
+  backoff.connected();
+  assert.equal(backoff.failed(), 500, "a successful response resets the refused-stream backoff");
 });
 
 test("offline memory keeps this project's and global facts, never another project's", async () => {
