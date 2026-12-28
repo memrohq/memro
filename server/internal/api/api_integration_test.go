@@ -106,11 +106,14 @@ func newAgent(t *testing.T) agent {
 }
 
 func setup(t *testing.T, customize ...func(*api.Deps)) *env {
-	pool := testdb.Pool(t)
-	ctx, cancel := context.WithCancel(context.Background())
 	fake := fakeEmbeddings()
 	t.Cleanup(fake.Close)
+	return setupWithEmbeddingURL(t, fake.URL, customize...)
+}
 
+func setupWithEmbeddingURL(t *testing.T, baseURL string, customize ...func(*api.Deps)) *env {
+	pool := testdb.Pool(t)
+	ctx, cancel := context.WithCancel(context.Background())
 	cfg := config.Load()
 	cfg.RateLimitMax, cfg.RateLimitWindow = 10_000, time.Minute
 	cfg.MemorySoftCap, cfg.MaxBodyBytes = 1000, 10_000_000
@@ -118,7 +121,7 @@ func setup(t *testing.T, customize ...func(*api.Deps)) *env {
 	cfg.FileStoragePath = t.TempDir()
 
 	st := store.New(pool)
-	prov := embed.New("openai", "fake-64", "test-key", "", fake.URL, 100)
+	prov := embed.New("openai", "fake-64", "test-key", "", baseURL, 100)
 	ix := indexer.New(st, prov)
 	files, _ := filestore.NewLocal(cfg.FileStoragePath)
 	cfg.BaseURL = "http://example.test"
