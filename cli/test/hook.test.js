@@ -1999,6 +1999,65 @@ test("memory: explicit paths for other files do not crowd out the edited file", 
     "Memro remembers this about memro/src/b.js:\n- undated: Use the current parser in ./src/b.js.\n- undated: Update memro/src/b.js.\n- undated: memro's b.js retries twice.");
 });
 
+test("memory: obsolete, future and cancelled notes do not displace current file guidance", async () => {
+  const stale = [{ is_superseded: true }, { superseded_by: "new" }, { inactive_reason: "expired" },
+    { fact_status: "planned" }, { fact_status: "cancelled" }, { valid_until: "2001-01-01T00:00:00Z" },
+    { valid_from: "2999-01-01T00:00:00Z" }];
+  serve((route) => route.startsWith("/search") ? { results: [
+    ...stale.map((fields) => ({ ...fields, content: "money.js uses floats", similarity: 0.99 })),
+    { content: "money.js uses integer cents", similarity: 0.7, fact_status: "confirmed" },
+  ] } : { granted: true });
+  const note = (await handle(edit(inRepo("money.js")), cfg)).hookSpecificOutput.additionalContext;
+  assert.match(note, /integer cents/);
+  assert.doesNotMatch(note, /floats/);
+});
+
+test("memory: retry failed searches and show a cross-file note once unless its text changes", async () => {
+  let tries = 0;
+  serve((route) => {
+    if (!route.startsWith("/search")) return { granted: true };
+    if (++tries === 1) throw new Error("temporary outage");
+    return { results: [{ memory_id: "one", similarity: 0.95, content: "x.js y.js z.js use " + (tries === 4 ? "bytes" : "cents") }] };
+  });
+  const read = async (file) => (await handle(edit(inRepo(file)), cfg))?.hookSpecificOutput?.additionalContext || "";
+  assert.doesNotMatch(await read("x.js"), /cents/);
+  assert.match(await read("x.js"), /cents/);
+  assert.doesNotMatch(await read("y.js"), /cents/);
+  assert.match(await read("z.js"), /bytes/);
+  assert.equal(tries, 4);
+});
+
+test("memory: editing from a parent workspace scopes identical file names to the actual repository", async (t) => {
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "shared.js is generated", similarity: 0.8 }] } : { granted: true });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "memro-multi-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  for (const id of ["alpha", "beta"]) {
+    const repo = path.join(parent, id);
+    fs.mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:" + id + "/shared.git"], { cwd: repo });
+    pinFile(repo, id);
+    const out = await handle(edit(path.join(repo, "shared.js"), { cwd: parent }), cfg);
+    assert.match(out?.hookSpecificOutput?.additionalContext || "", /shared.js is generated/);
+  }
+  assert.deepEqual(searches().map((s) => s.project_id), ["alpha", "beta"]);
+});
+
+test("memory: lookup fingerprints isolate credentials, omit plaintext and expire at SessionEnd", async () => {
+  const file = inRepo("separate.js");
+  serve((route) => route.startsWith("/search") ? { results: [{ content: "separate.js rounds totals", similarity: 0.8 }] } : { granted: true });
+  for (const account of [cfg, { ...cfg, apiKey: "another-test-account" }]) {
+    assert.match((await handle(edit(file), account)).hookSpecificOutput.additionalContext, /rounds totals/);
+  }
+  const hooks = path.join(HOME, ".memro", "hooks");
+  const receipts = fs.readdirSync(hooks).filter((name) => name.endsWith(".json.files"));
+  assert.equal(receipts.length, 1);
+  const receipt = path.join(hooks, receipts[0]);
+  assert.doesNotMatch(fs.readFileSync(receipt, "utf8"), /another-test-account|memro_sk_test|rounds totals|separate.js/);
+  await handle({ hook_event_name: "SessionEnd", session_id: "abcdef123456", cwd: TEST_DIR }, cfg);
+  assert.equal(fs.existsSync(receipt), false);
+});
+
 test("memory: each file is looked up once per session, and again in a new session", async () => {
   serve((route) => route.startsWith("/search") ? { results: [{ content: "c.js is generated", similarity: 0.7 }] } : { granted: true });
   await handle(edit(inRepo("c.js")), cfg);

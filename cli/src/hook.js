@@ -379,6 +379,11 @@ export const resourceFor = (file, cwd) => locate(file, cwd).resource;
 
 /** The lease name for a file and the checkout it is in (<folder>@<host>). */
 export function locate(file, cwd = process.cwd()) {
+  const { resource, checkout } = fileLocation(file, cwd);
+  return { resource, checkout };
+}
+
+function fileLocation(file, cwd = process.cwd()) {
   const abs = path.resolve(cwd, file);
   let dir = path.dirname(abs);
   while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir); // Write may create folders
@@ -387,7 +392,7 @@ export function locate(file, cwd = process.cwd()) {
   if (!top) return { resource: posix(abs), checkout };
   // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
   // Git gives the folder's place in the repo itself, accounting for path aliases.
-  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout };
+  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout, top, remote: info.remote };
 }
 
 /** Lease names use forward slashes on every OS. */
@@ -922,7 +927,10 @@ export const repoOf = (cwd = process.cwd()) => {
  * checkout path and remote credentials. Repositories without a remote remain
  * local-only for adaptive sync. */
 export function repoIdentity(cwd = process.cwd()) {
-  const remote = git(cwd, "remote", "get-url", "origin");
+  return remoteIdentity(git(cwd, "remote", "get-url", "origin"));
+}
+
+function remoteIdentity(remote) {
   if (!remote) return "";
   let host = "", repoPath = "";
   try {
@@ -1228,9 +1236,24 @@ const namesPath = (file) => new RegExp(
   `(?:^|[^\\w./\\\\-])(?:\\./)?${escapeRe(file)}(?![\\w/\\\\-]|\\.[\\w.-])`, "i",
 );
 
-/** What Memro holds about a file, shown the first time a session edits it, dated. */
-async function memoriesAbout(cfg, resource, project = "") {
-  const { results = [] } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
+// Keep file recall separate from task and handoff receipts. Persist only
+// fingerprints, so a note can span several files without copying its text.
+const fileReceipts = (session) => notesFile(session) + ".files";
+const fingerprint = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+
+async function memoriesAbout(cfg, session, { resource, top, remote }) {
+  const project = readProjectFile(top) || remoteIdentity(remote) || projectOf(top, session);
+  const scope = fingerprint(cfg.api, cfg.apiKey, project);
+  const lookup = fingerprint(scope, "file", resource);
+  const receipt = fileReceipts(session);
+  let seen = [];
+  try {
+    const saved = JSON.parse(fs.readFileSync(receipt, "utf8"));
+    if (Array.isArray(saved)) seen = saved;
+  } catch { /* first lookup */ }
+  if (seen.includes(lookup)) return [];
+  const { results } = await call(cfg, `/search?${new URLSearchParams({ query: resource, limit: "10", ...(project && { project_id: project }) })}`);
+  if (!Array.isArray(results)) return [];
   // A path query embeds mostly as its repo's name, so similarity alone let any
   // memory about the repo (or another project) through: keep only memories that
   // name the file, by its path or by its file name next to the repo's name.
@@ -1241,8 +1264,24 @@ async function memoriesAbout(cfg, resource, project = "") {
   const basename = namesPath(path.posix.basename(resource));
   const about = (text) => exact.some((re) => re.test(text)) || (basename.test(text) && names(text, repo));
   // Below 0.3 a hit is noise even when it names the file; rules are shown at every prompt already.
-  return results.filter((m) => (m.similarity ?? 0) >= 0.3 && !m.content.startsWith("Rule for ") && about(m.content))
-    .slice(0, 3).map((m) => `${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
+  const now = Date.now();
+  const notes = [];
+  for (const m of results) {
+    if (m.is_superseded || m.superseded_by || m.inactive_reason || ["planned", "cancelled"].includes(m.fact_status) ||
+        Date.parse(m.valid_from) > now || Date.parse(m.valid_until) <= now) continue;
+    if (!Number.isFinite(m.similarity) || m.similarity < 0.3 || typeof m.content !== "string" || m.content.startsWith("Rule for ") || !about(m.content)) continue;
+    const key = fingerprint(scope, "note", m.content);
+    if (seen.includes(key)) continue;
+    seen.push(key);
+    notes.push(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
+    if (notes.length === 3) break;
+  }
+  // A failed request must leave the next edit free to retry.
+  try {
+    fs.mkdirSync(path.dirname(receipt), { recursive: true });
+    fs.writeFileSync(receipt, JSON.stringify([...seen, lookup].slice(-400)));
+  } catch { /* a read-only home can show notes again */ }
+  return notes;
 }
 
 /** Who else works in this repo right now, for the agent to plan around before
@@ -1683,6 +1722,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
+    fs.rmSync(fileReceipts(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
     fs.rmSync(overlapsFile(session), { force: true });
@@ -2040,10 +2080,10 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     if (verdict?.deny) return deny(verdict.deny);
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
-    const { resource } = locate(file, input.cwd);
-    // Outside a repo the name is an absolute path (a scratch file): memories found for it are noise.
-    if (!/^(\/|[A-Za-z]:\/)/.test(resource) && firstSighting(session, `memories ${resource}`)) {
-      const known = await memoriesAbout(cfg, resource, projectOf(input.cwd, session)).catch(() => []);
+    const location = fileLocation(file, input.cwd);
+    if (location.top) {
+      const { resource } = location;
+      const known = await memoriesAbout(cfg, session, location).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }
