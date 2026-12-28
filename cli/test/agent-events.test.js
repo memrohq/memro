@@ -109,7 +109,8 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   const { default: fs } = await import("node:fs");
   const { default: path } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
-  const { execFileSync } = await import("../src/child.js");
+  const { spawn } = await import("../src/child.js");
+  const { once } = await import("node:events");
   const home = coordinatorHome(t, "memro-runtime-launch-");
   const state = path.join(home, ".memro");
   const dir = path.join(state, "hooks");
@@ -124,10 +125,20 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   await new Promise(resolve => probe.close(resolve));
   const health = "http://127.0.0.1:" + port + "/health";
   try {
-    const output = execFileSync(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
-      { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
-        encoding: "utf8", timeout: 15000 });
-    assert.deepEqual(JSON.parse(output), []);
+    // The CLI starts a detached grandchild. Wait for the CLI's exit, not EOF
+    // on a pipe that a Windows descendant could keep open until home cleanup.
+    const output = path.join(home, "list.json");
+    const fd = fs.openSync(output, "w");
+    try {
+      const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
+        { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
+          stdio: ["ignore", fd, "ignore"], timeout: 15000, signal: t.signal });
+      const [code, signal] = await once(child, "exit");
+      assert.equal(code, 0, "agent list exited with " + (signal || code));
+    } finally {
+      fs.closeSync(fd);
+    }
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), []);
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
     assert.equal(JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8")).port, port);
   } finally {
