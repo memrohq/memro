@@ -1,0 +1,157 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//go:build handoff_e2e
+
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Run with go test -tags handoff_e2e after npm ci in cli/. Each hook is a fresh
+// process. Only the test server and each agent's own home survive between turns.
+func TestHandoffThroughCLIAndHooks(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	const lead = "claude-code:aaaa1111"
+	const worker = "codex:bbbb2222"
+	cli, err := filepath.Abs("../../../cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	homes := map[string]string{lead: t.TempDir(), worker: t.TempDir()}
+	for _, home := range homes {
+		dir := filepath.Join(home, ".memro")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "local.json"), []byte(`{"enabled":false}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(session, script string, input []byte, args ...string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "node", append([]string{filepath.Join(cli, script)}, args...)...)
+		cmd.Dir = homes[session]
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"), "SystemRoot=" + os.Getenv("SystemRoot"),
+			"HOME=" + cmd.Dir, "USERPROFILE=" + cmd.Dir, "MEMRO_HOME=" + cmd.Dir,
+			"MEMRO_API_URL=" + e.srv.URL, "MEMRO_API_KEY=" + owner.key, "MEMRO_DISABLE_AUTO_UPDATE=1",
+		}
+		cmd.Stdin = bytes.NewReader(input)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		b, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s %s: %v %s", script, session, err, strings.ReplaceAll(stderr.String(), owner.key, "[test key]"))
+		}
+		return b
+	}
+	task := func(session string, args ...string) taskView {
+		t.Helper()
+		b := run(session, "bin/memro.js", nil, append([]string{"task", "--from", session}, args...)...)
+		var v taskView
+		if err := json.Unmarshal(b, &v); err != nil || v.ID == "" {
+			t.Fatalf("invalid task response %s", b)
+		}
+		return v
+	}
+	hook := func(session, event string) string {
+		t.Helper()
+		tool, id, _ := strings.Cut(session, ":")
+		input := map[string]any{"session_id": id + "-1234-4321-9876-123456789012", "hook_event_name": event, "cwd": homes[session]}
+		if event == "PreToolUse" {
+			input["tool_name"] = "Read"
+			input["tool_input"] = map[string]string{"file_path": "README.md"}
+		}
+		b := run(session, "src/hook.js", j(input), tool)
+		if len(b) == 0 {
+			return ""
+		}
+		var reply struct {
+			SystemMessage      string
+			HookSpecificOutput struct{ AdditionalContext string }
+		}
+		if err := json.Unmarshal(b, &reply); err != nil {
+			t.Fatal(err)
+		}
+		if event == "Stop" {
+			return reply.SystemMessage
+		}
+		return reply.HookSpecificOutput.AdditionalContext
+	}
+	expectOnce := func(session, needle string) {
+		t.Helper()
+		if got := hook(session, "PreToolUse"); strings.Count(got, needle) != 1 {
+			t.Fatalf("%s missing %q in %q", session, needle, got)
+		}
+		if got := hook(session, "PreToolUse"); strings.Contains(got, needle) {
+			t.Fatalf("%s repeated %q", session, needle)
+		}
+	}
+	// A direct assignment is picked up by the worker at the end of its turn.
+	direct := task(lead, "add", "Check delivery", "--repo", "memro", "--base", "release", "--test", "npm test", "--brief", "Check inbox delivery", "--assign", worker)
+	if direct.Assignee != worker {
+		t.Fatalf("assigned %q", direct.Assignee)
+	}
+	var command string
+	if err := e.st.Pool.QueryRow(t.Context(), "SELECT test_command FROM coordination_tasks WHERE id=$1", direct.ID).Scan(&command); err != nil || command != "npm test" || direct.Base != "release" {
+		t.Fatalf("unexpected task settings %q %q: %v", direct.Base, command, err)
+	}
+	if got := hook(worker, "Stop"); !strings.Contains(got, direct.ID) {
+		t.Fatalf("worker missed assignment: %q, state %s", got, direct.State)
+	}
+	task(worker, "done", direct.ID, "--pr", "https://github.com/memrohq/memro/pull/9", "--note", "Delivery checked")
+	expectOnce(lead, direct.ID+" (Check delivery) is done")
+	// The reviewed workflow uses the worker API for the attempt and CLI for feedback.
+	review := task(lead, "add", "Rank local facts", "--repo", "memro", "--base", "main", "--brief", "Improve recall ranking", "--assign", worker, "--machine", "host-a", "--review", "agent")
+	registerTaskWorker(e, owner.key, "host-a", "hook-runner", 2)
+	path := "/coordination/tasks/" + review.ID
+	post := func(route string, body map[string]any) []byte {
+		t.Helper()
+		code, b := taskCall(e, owner.key, worker, "POST", path+route, body)
+		e.must(200, code, b, route)
+		return b
+	}
+	var claimed taskView
+	if err := json.Unmarshal(post("/claim", map[string]any{"machine": "host-a", "session": worker, "idempotency_key": "hooks-claim"}), &claimed); err != nil {
+		t.Fatal(err)
+	}
+	if claimed.Attempt == nil {
+		t.Fatal("claim did not start an attempt")
+	}
+	attempt := claimed.Attempt.AttemptID
+	submit := func(commit string) {
+		t.Helper()
+		post("/transition", map[string]any{"to": "running", "attempt_id": attempt})
+		tests := map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}
+		verification := map[string]any{"commit": commit, "base": "base123", "is_descendant": true, "diff_files": []string{"a.go"}, "tests": tests, "verified_by": "memrod@host-a", "at": "2026-12-22T04:22:00Z"}
+		result := map[string]any{"branch": "codex/rank", "commit": commit, "tests": tests, "summary": "ready", "verification": verification}
+		post("/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": result})
+		expectOnce(lead, review.ID+" (Rank local facts) is ready for review")
+	}
+	submit("abc123")
+	task(lead, "changes", review.ID, "Prefer the active repository")
+	expectOnce(worker, review.ID+" (Rank local facts) needs changes: Prefer the active repository")
+	submit("def456")
+	denied, body := taskCall(e, owner.key, lead, "POST", path+"/review", map[string]any{"decision": "approve", "attempt_id": attempt})
+	e.must(403, denied, body, "creator cannot approve the corrected commit")
+	code, b := humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"decision": "approve", "attempt_id": attempt, "note": "Confirmed correction"})
+	e.must(200, code, b, "human approval")
+	expectOnce(worker, review.ID+" (Rank local facts) was approved: Confirmed correction")
+	var commit string
+	if err := e.st.Pool.QueryRow(t.Context(), "SELECT approved_commit FROM coordination_task_attempts WHERE id=$1", attempt).Scan(&commit); err != nil || commit != "def456" {
+		t.Fatalf("approved %q: %v", commit, err)
+	}
+}

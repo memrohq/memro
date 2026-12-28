@@ -237,12 +237,12 @@ export function parseArgs(argv) {
     } else if (a === "--key") {
       opts.key = argv[++i];
       if (!opts.key || opts.key.startsWith("-")) throw new Error("--key requires an API key (memro_sk_...)");
-    } else if (a === "--test") {
+    } else if (a === "--test" && opts.command !== "task") {
       opts.test = argv[++i];
       if (!opts.test) throw new Error("--test needs the command that runs your tests, such as \"npm test\"");
     } else if (a === "--done" && opts.command === "land") {
       opts.done = true;
-    } else if (a === "--base") {
+    } else if (a === "--base" && opts.command !== "task") {
       opts.base = argv[++i];
       if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
     } else if (a === "--staging") {
