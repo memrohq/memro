@@ -78,7 +78,7 @@ function describe(session, { status: claim, files, holdHost }) {
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
     task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
-    changed: unique(changed), files: unique(files), results: status.results || {}, git_error: text(status.git_error).slice(0, 200), symbols: symbolSummary(status),
+    changed: unique(changed), files: unique(files), results: status.results || {}, trust: ["authenticated", "isolated"].includes(status.trust) ? status.trust : "", git_error: text(status.git_error).slice(0, 200), symbols: symbolSummary(status),
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
     reported: !!claim?.resource, quota: status.quota,
   };
@@ -157,7 +157,8 @@ const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-
 function renderAgent(a, now) {
   const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
   const updated = staleWorking(a, now) ? "stale " + elapsed(a.at, now) : a.at && age(a.at, now);
-  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, state + (a.local ? " (local hook)" : ""), updated,
+  // Shown only when the server verified more than a name the agent chose (ADR 0055).
+  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, a.trust && "identity " + a.trust, state + (a.local ? " (local hook)" : ""), updated,
     a.sync && "sync " + a.sync].filter(Boolean).join(" · ")];
   if (a.task) lines.push("Task  " + a.task);
   if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));

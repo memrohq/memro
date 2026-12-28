@@ -55,7 +55,7 @@ func (s *Server) auditRecord(r *http.Request, a Agent, action string, resourceID
 	ip := s.clientIP(r)
 	return store.AuditRecord{AgentID: a.ID, TenantID: a.TenantID, Action: action, ResourceID: resourceID, IP: &ip,
 		ActorType: authorType(a), Source: requestSource(r, a), Before: before, After: after, Reason: reason,
-		RequestID: r.Header.Get("X-Request-Id")}
+		RequestID: r.Header.Get("X-Request-Id"), Trust: trustLevel(a)}
 }
 
 var reSource = regexp.MustCompile(`^[a-z0-9][a-z0-9:/._-]{0,39}$`)
