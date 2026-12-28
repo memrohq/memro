@@ -30,7 +30,9 @@ try {
   assert.equal(fs.readFileSync(remote, "utf8"), original);
   assert.ok(fs.existsSync(path.join(env.CODEX_HOME, "hooks.json")));
   assert.match(fs.readFileSync(path.join(env.CODEX_HOME, "AGENTS.md"), "utf8"), /recall/);
-  assert.match(run("local", "status"), /Local server running/);
+  const status = run("local", "status");
+  assert.match(status, /Local server running/);
+  assert.match(status, localModel ? /bge-small-en-v1.5-q8_0/ : /keyword search/);
   const first = credentials();
   const config = fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8");
   assert.match(config, /memro-mcp.mjs/);
@@ -92,6 +94,7 @@ try {
     assert.ok(semantic.results.some(item => item.memory_id === memory.id && item.similarity > 0));
     console.log("Verified two 384-dimensional vectors and a semantic-only match.");
     execFileSync("docker", ["compose", "-p", project, "-f", path.join(dir, "compose.json"), "stop", "embedder"], opts);
+    assert.match(run("local", "status"), /embedder stopped/i);
     run("remember", "Zircon recovery protocol");
     assert.match(run("recall", "Zircon"), /Zircon recovery protocol/);
     assert.equal(await claim("codex:gamma"), false);
@@ -102,6 +105,7 @@ try {
   run("local", "up");
   assert.equal(credentials().agent_id, first.agent_id);
   if (localModel) {
+    assert.match(run("local", "status"), /bge-small-en-v1.5-q8_0/);
     await waitForVectors(3);
     const [backfilled] = window(["recall", { query: "disaster restoration" }]);
     assert.ok(backfilled.results.some(item => item.content === "Zircon recovery protocol" && item.similarity > 0));

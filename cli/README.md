@@ -78,7 +78,10 @@ embedding model installed in Ollama, then falls back to keyword search.
 A key in the environment never selects a cloud provider automatically.
 If the model is unavailable, saves and keyword search continue. Run
 `memro local up` again to retry the saved choice. The indexer backfills
-missing vectors. Switching an existing installation to another model is
+missing vectors. Ollama restarts reuse the saved model even if the installed
+model list changes order. `memro local status` reports the configured model,
+a keyword-only startup or a stopped model container. It does not send a
+test query to the provider. Switching an existing installation to another model is
 not supported in this preview.
 
 Setup refuses to replace an existing connection. To try it separately,

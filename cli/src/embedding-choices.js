@@ -6,7 +6,7 @@
 const origin = "http://127.0.0.1:11434";
 const localModel = /^(?:nomic-embed-text|mxbai-embed-large|all-minilm|bge-m3|embeddinggemma|qwen3-embedding)(?::[a-zA-Z0-9._-]+)?$/;
 
-async function installedModel(fetchImpl) {
+async function installedModel(fetchImpl, preferredModel) {
   const signal = AbortSignal.timeout(1000);
   async function metadata(path, body) {
     const response = await fetchImpl(origin + path, {
@@ -20,6 +20,7 @@ async function installedModel(fetchImpl) {
     const tags = await metadata("/api/tags");
     if (!Array.isArray(tags?.models)) return null;
     const candidates = tags.models.filter(m => typeof m?.name === "string" && localModel.test(m.name)
+      && (!preferredModel || m.name === preferredModel)
       && !/cloud/i.test(m.name) && !m.remote_host && !m.remote_model);
     for (const { name } of candidates.slice(0, 5)) {
       const info = await metadata("/api/show", { model: name });
@@ -32,8 +33,8 @@ async function installedModel(fetchImpl) {
   return null;
 }
 
-export async function discoverEmbeddings({ fetchImpl = fetch, env = process.env } = {}) {
-  const ollamaModel = await installedModel(fetchImpl);
+export async function discoverEmbeddings({ fetchImpl = fetch, env = process.env, preferredModel } = {}) {
+  const ollamaModel = await installedModel(fetchImpl, preferredModel);
   return {
     ollamaModel,
     suggestion: ollamaModel ? "ollama" : "local",

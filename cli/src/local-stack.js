@@ -113,7 +113,21 @@ async function manage(action, home, env, docker, optionsModel = {}) {
   if (action === "status") {
     if (!fs.existsSync(spec)) return "Local server setup incomplete.";
     const running = compose(["ps", "--services", "--filter", "status=running"]).split(/\s+/);
-    return running.includes("backend") && running.includes("db") ? "Local server running at " + api : "Local server stopped or incomplete.";
+    if (!running.includes("backend") || !running.includes("db")) return "Local server stopped or incomplete.";
+    const summary = "Local server running at " + api + ". ";
+    if (!ownsActive()) return summary + "Local credentials inactive. Run memro local up to finish setup.";
+    // Report configuration only. Probing a provider can send text or incur charges.
+    const backend = read(spec).services.backend.environment;
+    const choice = saved.embeddings || "keywords";
+    if (choice === "keywords") return summary + "Using keyword search.";
+    if (!backend.EMBEDDING_PROVIDER) {
+      return summary + "Using keyword search. Run memro local up to retry " + choice + ".";
+    }
+    if (choice === "local" && !running.includes("embedder")) {
+      return summary + "Local embedder stopped. Keyword search available. Run memro local up to retry.";
+    }
+    const model = backend.EMBEDDING_MODEL ? " (" + backend.EMBEDDING_MODEL + ")" : "";
+    return summary + "Configured for " + choice + model + " with keyword fallback.";
   }
   if (action === "down") {
     if (ownsActive()) fs.renameSync(active, parked);
@@ -123,7 +137,7 @@ async function manage(action, home, env, docker, optionsModel = {}) {
   const { choice, discover, choose, weights = ensureWeights, notify = () => {} } = optionsModel;
   const previous = saved && (saved.embeddings || "keywords");
   if (previous && choice && previous !== choice) throw Error("This installation already has an embedding choice. Changing models needs a rebuild.");
-  let selection = await selectModel({ choice: previous || choice, env, discover, choose });
+  let selection = await selectModel({ choice: previous || choice, env, discover, choose, preferredModel: saved?.ollamaModel });
   config.embeddings = selection.choice;
   if (!saved || (selection.model && !config.ollamaModel)) {
     if (selection.model) config.ollamaModel = selection.model;
