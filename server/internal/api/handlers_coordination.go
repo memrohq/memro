@@ -146,6 +146,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	hasStatus := strings.HasPrefix(req.Resource, "agents/") && len(req.Status) > 0
+	if hasStatus {
+		req.Status = withTrust(req.Status, trustLevel(agent)) // the board shows it; the client can't set it
+	}
 	var result *store.ClaimResult
 	var err error
 	if hasStatus {

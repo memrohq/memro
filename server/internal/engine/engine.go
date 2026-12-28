@@ -43,6 +43,7 @@ type Engine struct {
 	reranker Reranker
 	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
 	slotWait time.Duration
+	owners   *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -112,7 +113,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		}
 	}
 	metrics.SearchCacheMisses.Inc()
-	release, err := e.acquire(ctx)
+	release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
 	if err != nil {
 		return nil, err
 	}
@@ -465,26 +466,28 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
 	rows, err := e.pool.Query(ctx, `
-		WITH hits AS (
-			SELECT id, session_id, created_at FROM memories
+		WITH visible AS NOT MATERIALIZED (
+			SELECT m.* FROM memories m
+			WHERE `+ctxOwner+`
+			  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
+			  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		), hits AS (
+			SELECT id, session_id, created_at FROM visible
 			WHERE id = ANY($1) AND session_id IS NOT NULL
 		), context_ids AS (
 			SELECT id FROM hits
 			UNION
 			SELECT neighbor.id FROM hits h
 			CROSS JOIN LATERAL (
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
 				 ORDER BY m.created_at DESC LIMIT 1)
 				UNION
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
 		SELECT m.id, m.session_id, m.content, m.memory_type, COALESCE(m.author_type,''), m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,'')
-		FROM memories m JOIN context_ids c ON c.id = m.id
-		WHERE `+ctxOwner+`
-		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
-		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		FROM visible m JOIN context_ids c ON c.id = m.id
 		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("session context: %w", err)
@@ -1478,18 +1481,23 @@ func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID u
 
 // Bounds on one Evolve run, so its cost doesn't grow with the agent's history.
 const (
-	maxEvolveEpisodes = 50  // episodes folded into one consolidated memory
-	maxEvolveFacts    = 300 // queued changes per manual run
+	maxEvolveEpisodes = 50 // episodes folded into one consolidated memory
+	// Consolidation concatenates verbatim. Keep long conversations as
+	// independent sources with full confidence instead of duplicating them
+	// or truncating corrections. Even a full group fits one API memory.
+	summaryPrefix   = "Consolidated Summary: "
+	maxEpisodeChars = (10000-len(summaryPrefix))/maxEvolveEpisodes - len("; ")
+	maxEvolveFacts  = 300 // queued changes per manual run
 )
 
 // Evolve consolidates recent episodic memories into one semantic memory per
 // project and links contradicting profile/semantic memories with "updates"
 // relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
-	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, false)
+	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, time.Time{})
 }
 
-func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, background bool) (*domain.EvolutionResult, error) {
+func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
 	var patterns []string
 	evolved := 0
 	involved := []uuid.UUID{}
@@ -1502,7 +1510,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 
 	// Serialize the timer and explicit runs across server replicas.
 	key := "upkeep:" + tenantID.String() + ":" + agentID
-	if background {
+	if !linkUntil.IsZero() {
 		// Another replica can drain this owner. Don't spend our tick waiting.
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`, key).Scan(&locked); err != nil {
@@ -1543,6 +1551,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 			SELECT id, content, created_at, project_id, count(*) OVER (PARTITION BY project_id) AS group_size FROM memories m
 			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
               AND team_id IS NULL AND COALESCE(project_id,'')=ANY($4::text[])
+              AND char_length(content) <= $5
 			  AND (fact_status IS NULL OR fact_status='confirmed')
                   AND valid_from IS NULL AND valid_until IS NULL
                   AND COALESCE(event_date, document_date, created_at) <= NOW()
@@ -1550,7 +1559,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
 			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
 			 ) recent WHERE group_size >= 3
- ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects)
+ ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects, maxEpisodeChars)
 	if err != nil {
 		return nil, err
 	}
@@ -1594,7 +1603,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		}
 		episodeIDs := g.ids
 		id := uuid.New()
-		consolidated := "Consolidated Summary: " + strings.Join(g.contents, "; ")
+		consolidated := summaryPrefix + strings.Join(g.contents, "; ")
 		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types, project_id)
 			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}', NULLIF($5, ''))`,
@@ -1614,7 +1623,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
 
-	links, err := linkChanged(ctx, tx, jobs)
+	links, err := linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err
 	}

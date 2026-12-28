@@ -77,3 +77,12 @@ func TestMemoryUpdateDetectionDefaultsOn(t *testing.T) {
 		t.Fatal("MEMORY_UPDATE_DETECTION=false should disable save-time checks")
 	}
 }
+
+func TestOwnerSearchLimit(t *testing.T) {
+	for input, want := range map[string]int{"": 0, "-1": 0, "bad": 0, "3": 3} {
+		t.Setenv("SEARCH_OWNER_LIMIT", input)
+		if got := Load().SearchOwnerLimit; got != want {
+			t.Errorf("%q: got %d want %d", input, got, want)
+		}
+	}
+}

@@ -113,3 +113,24 @@ test("local MCP-style saves can explicitly correct an earlier memory across rest
   assert.equal(reopened.search({ query: "invoices", project_id: "shop" })[1].results.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 3);
 });
+
+test("bounded ranking matches a full stable sort after project boosts and corrections", () => {
+  const search = createSearch();
+  const items = Array.from({ length: 1024 }, (_, i) => ({
+    id: String(i),
+    content: ["invoice fee", "invoice fee fee", "invoice tax", "fee refund", "invoice fee tax"][i % 5],
+    created_at: new Date(1700000000000 + (i * 7919 % 23) * 1000).toISOString(),
+    project_id: ["shop", "", "shop", "bank"][i % 4],
+    ...(i % 31 === 0 && { inactive_reason: "obsolete" }),
+    ...(i % 17 === 0 && i > 4 && { replaces: String(i - 4) }),
+  }));
+  for (const project of ["", "shop", "bank"]) {
+    for (const query of ["fee", "invoiec", "invoice tax fee", "refund", "missing"]) {
+      const all = search.rank(items, query, { project });
+      for (const limit of [0, 1, 2, 5, 10, 49, 50, 5000]) {
+        assert.deepEqual(search.rank(items, query, { project, limit }), all.slice(0, limit),
+          JSON.stringify({ query, project, limit }));
+      }
+    }
+  }
+});

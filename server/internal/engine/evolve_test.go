@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,5 +178,31 @@ func BenchmarkEvolution(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestEvolveLeavesLongTranscriptsIntact(t *testing.T) {
+	f := newEvolveFixture(t)
+	at := time.Now().Add(-time.Hour)
+	for i := range 4 {
+		f.insert(fmt.Sprintf("Transcript %d: %s", i, strings.Repeat("word ", 1800)), "episodic", at.Add(time.Duration(i)*time.Second))
+	}
+	for i := range 3 {
+		f.insert(fmt.Sprintf("Short event %d", i), "episodic", at.Add(time.Duration(i+10)*time.Second))
+	}
+	for range 2 {
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const base = `SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2`
+	if n := f.count(base + ` AND char_length(content)>10000`); n != 0 {
+		t.Fatalf("%d generated memories exceed the API content limit", n)
+	}
+	if n := f.count(base + ` AND memory_type='episodic' AND content LIKE 'Transcript %' AND confidence=1`); n != 4 {
+		t.Fatalf("%d long source memories kept their confidence", n)
+	}
+	if n := f.count(base + ` AND content='Consolidated Summary: Short event 0; Short event 1; Short event 2'`); n != 1 {
+		t.Fatalf("short events summarized %d times", n)
 	}
 }
