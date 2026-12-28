@@ -109,9 +109,9 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
     },
     search({ query = "", limit = "10", project_id: project = "" }) {
       // This project's memories and global ones, never another project's (ADR 0044).
-      const visible = items.filter((m) => !m.project_id || !project || m.project_id === project);
-      const results = index.rank(visible, query)
-        .slice(0, Math.min(Math.max(Number(limit) || 10, 1), 50));
+      const results = index.rank(items, query, {
+        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50),
+      });
       return [200, { results }];
     },
   };

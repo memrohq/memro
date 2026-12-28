@@ -3,6 +3,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createSearch, stem } from "../src/local-search.js";
 
 const FACTS = [
@@ -58,4 +61,55 @@ test("a changed memory is read again, and warming gives way to other work", asyn
   assert.ok(turns > 0, "timers ran while it was reading");
   assert.equal(search.rank([item], "redis").length, 1);
   assert.equal(search.rank([{ ...item, content: "uses postgres" }], "redis").length, 0);
+});
+
+test("project preference applies before the limit and never rescues obsolete facts", () => {
+  const items = [
+    { id: "a", content: "invoice limits", project_id: "shop", created_at: "2025-01-01" },
+    { id: "b", content: "invoice limits", created_at: "2026-01-01" },
+    ...[{ is_superseded: true }, { superseded_by: "a" }, { replaced_by: "a" }, { inactive_reason: "expired" }]
+      .map((fields, i) => ({ ...fields, id: "old" + i, project_id: "shop", content: "invoice limits", created_at: "2026-02-01" })),
+  ];
+  const index = createSearch();
+  assert.deepEqual(index.rank(items, "invoice", { project: "shop", limit: 1 }).map(m => m.id), ["a"]);
+  assert.deepEqual(index.rank(items, "invoice").map(m => m.id), ["b", "a"]);
+});
+
+test("a visible same-project replacement suppresses only the target in its own scope", () => {
+  const search = createSearch();
+  const old = { id: "old", content: "deploy on Friday", project_id: "shop" };
+  const update = { id: "new", content: "deploy on Monday", project_id: "shop", replaces: old.id };
+  assert.deepEqual(search.rank([old, update], "deploy").map(m => m.id), ["new"]);
+  for (const other of [{ project_id: "bank" }, { fact_status: "cancelled" }, { valid_from: "2999-01-01" }]) {
+    assert.equal(search.rank([old, { ...update, ...other }], "Friday")[0].id, "old");
+  }
+});
+
+test("limited results preserve complete ranking, stable ties and fuzzy similarity", () => {
+  const search = createSearch();
+  const items = Array.from({ length: 300 }, (_, i) => ({
+    id: String(i), content: ["deploy cartTotal", "deployment cartTotal", "deploy invoices", "deploys invoice"][i % 4],
+    created_at: "2026-01-0" + (i % 7 + 1),
+  }));
+  for (const query of ["deploy", "invoiec", "cartTotal deploy", "deploym invoices"]) {
+    const all = search.rank(items, query);
+    for (const limit of [1, 10, 50]) assert.deepEqual(search.rank(items, query, { limit }), all.slice(0, limit));
+  }
+});
+
+test("local MCP-style saves can explicitly correct an earlier memory across restart", async (t) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-correction-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "local-memory.json");
+  const store = createLocalMemory({ file });
+  const save = (project_id, content) => store.remember({ project_id, content })[1].id;
+  const id = save("shop", "Invoices round to dollars");
+  save("bank", `Replaces ${id}: Invoices round to euros`);
+  assert.equal(store.search({ query: "dollars" })[1].results.length, 1);
+  save("shop", `Replaces ${id}: Invoices round to cents`);
+  const reopened = createLocalMemory({ file });
+  assert.deepEqual(reopened.search({ query: "dollars", project_id: "shop" })[1].results, []);
+  assert.equal(reopened.search({ query: "invoices", project_id: "shop" })[1].results.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 3);
 });
