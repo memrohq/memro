@@ -56,3 +56,11 @@ On a branch containing the search limiter from #521, run `bench/scale/reserve.sh
 | 3 | 316.2 → 292.2 | 99.4 → 95.3 | 102.3 → 106.5 |
 
 Recall p95 fell in all three pairs. Save and claim results changed direction between trials. The 50 ms mixed-save target remains unmet. Keep the limit opt-in while investigating contention.
+
+## Search isolation by memory owner
+
+`SEARCH_OWNER_LIMIT` caps concurrent uncached searches and memory graphs per server process. Zero (the default) disables the cap. A positive value shares an allowance across the identities of each organization. Personal identities in the default tenant each have their own allowance. Multiple server replicas enforce their limits independently.
+
+For example, with `DB_MAX_CONNECTIONS=20`, `DB_WRITE_RESERVE=5` and `SEARCH_OWNER_LIMIT=3`, at most 15 searches pass the global gate at once. Any one organization can have three searches running or waiting at that gate. Its fourth cache miss gets HTTP 503 with Retry-After immediately. Cached results still require a revision lookup before either gate. This protects capacity from bursts by individual owners. It does not reserve a connection for each owner or prevent many distinct owners from saturating the pool.
+
+Compare peer latency and rejection counts under a skewed workload before enabling this setting. A burst with one search per owner cannot measure the effect of this cap.

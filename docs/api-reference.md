@@ -220,8 +220,14 @@ server's `SEARCH_MIN_SIMILARITY`) to abstain from lower-scoring hits. The
 threshold defaults to 0 until calibrated for the configured embedding model.
 
 `context_mode=session` adds a `contexts` array. Each item groups matched turns
-with their nearest neighboring turns, timestamps, and supersession markers;
-the ordinary `results` array remains unchanged.
+with the nearest visible turn before and after each match, timestamps and
+supersession markers. Access, project and validity filters apply before
+neighbor selection. The ordinary `results` array remains unchanged.
+
+New batch saves preserve the supplied order of turns within a session.
+This does not change the dates of the underlying events or documents.
+Older imports whose turns have identical creation timestamps have no
+recoverable order within that timestamp.
 
 Covers all of the agent's memories, however old. Identical searches are cached for up to 5 minutes;
 the cache is cleared when the agent's memories change.
