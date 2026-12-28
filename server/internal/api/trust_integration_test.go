@@ -54,3 +54,23 @@ func TestTrustLevels(t *testing.T) {
 		t.Fatalf("audit trust = %q, %v", trust, err)
 	}
 }
+
+// Codex on #534: a status relayed by a machine's local coordinator can't prove a level.
+func TestRelayedStatusHasNoTrust(t *testing.T) {
+	e := setup(t)
+	owner := e.person("")
+	key := e.personalKey(owner)
+	h := map[string]string{"Authorization": "Bearer " + key, "X-Session-Id": "local:mac"}
+	code, b := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{"machine_id": "mac",
+		"leases": []any{map[string]any{"session": "codex:relayed", "resource": "agents/codex:relayed", "intent": "working",
+			"status": map[string]any{"state": "working", "trust": "authenticated"}}}}), h)
+	e.must(200, code, b, "sync")
+	code, b = e.do(nil, "", "GET", "/coordination/active", nil, map[string]string{"Authorization": "Bearer " + key})
+	e.must(200, code, b, "active")
+	if strings.Contains(string(b), `"trust"`) {
+		t.Fatalf("relayed status kept a trust level: %s", b)
+	}
+	if !strings.Contains(string(b), "codex:relayed") {
+		t.Fatalf("relayed agent missing: %s", b)
+	}
+}

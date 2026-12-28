@@ -39,3 +39,22 @@ func withTrust(status json.RawMessage, level string) json.RawMessage {
 	}
 	return out
 }
+
+// withoutTrust removes a trust field from a status the server can't verify:
+// one relayed by a machine's local coordinator in a sync batch, which carries
+// whatever each agent wrote (Codex on #534). The board then shows no badge.
+func withoutTrust(status json.RawMessage) json.RawMessage {
+	var fields map[string]any
+	if json.Unmarshal(status, &fields) != nil || fields == nil {
+		return status
+	}
+	if _, ok := fields["trust"]; !ok {
+		return status
+	}
+	delete(fields, "trust")
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return status
+	}
+	return out
+}
