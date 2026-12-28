@@ -104,3 +104,43 @@ func TestKeywordSearchRanksRareWordsFirst(t *testing.T) {
 		t.Fatalf("unexpected keyword fallback: %+v", results)
 	}
 }
+
+// A partial index may contain only an unrelated vector. A newly saved
+// keyword hit should still win a one-result tie until it has its own vector.
+func TestHybridTieDuringPartialIndexing(t *testing.T) {
+	f := newEvolveFixture(t)
+	f.insert("Freight invoices", "semantic", time.Now(), "shop")
+	f.insert("Warehouse dispatch", "semantic", time.Now(), "shop")
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
+	}))
+	defer host.Close()
+	eng := engine.New(f.pool, embed.New("openai", "fixture", "test", "", host.URL, 8), nil)
+	for _, tc := range []struct{ vector, mode, want string }{
+		{"[0,1]", "hybrid", "Warehouse dispatch"},
+		{"[-1,0]", "", "Warehouse dispatch"},
+		{"[0,1]", "semantic", "Freight invoices"},
+		{"[1,0]", "hybrid", "Freight invoices"},
+	} {
+		if _, err := f.pool.Exec(f.ctx, `DELETE FROM memory_embeddings WHERE agent_id=$1`, f.agent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.pool.Exec(f.ctx, `INSERT INTO memory_embeddings(memory_id,tenant_id,agent_id,model,dims,embedding)
+ SELECT id,tenant_id,agent_id,'fixture',2,$2::text::vector FROM memories WHERE agent_id=$1 AND content='Freight invoices'`, f.agent, tc.vector); err != nil {
+			t.Fatal(err)
+		}
+		for _, limit := range []int{1, 2} {
+			q := domain.SearchQuery{AgentID: f.agent, ProjectID: "shop", Query: "Warehouse", Mode: tc.mode, Limit: limit}
+			resp, err := eng.Search(f.ctx, q, f.tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Results) == 0 || resp.Results[0].Content != tc.want {
+				t.Errorf("mode %q vector %s limit %d: want %q first, got %+v", tc.mode, tc.vector, limit, tc.want, resp.Results)
+			}
+			if tc.mode != "semantic" && limit == 2 && len(resp.Results) != 2 {
+				t.Error("tie-breaking dropped a candidate")
+			}
+		}
+	}
+}
