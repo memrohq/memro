@@ -2535,8 +2535,8 @@ test("compaction prioritizes in-flight work and avoids invalid finish instructio
   assert.doesNotMatch(note, /tsk_queued|task done tsk_(running|waiting_for_input|review_required|changes_requested)/);
 });
 
-test("prompt deltas repeat relevant holds, use live titles, and recover after compaction", async () => {
-  const cwd = path.join(TEST_DIR, "delta");
+for (const tool of ["claude-code", "codex"]) test(tool + " prompt deltas repeat relevant holds, use live titles, and recover after compaction", async () => {
+  const cwd = path.join(TEST_DIR, "delta-" + tool);
   fs.mkdirSync(cwd, { recursive: true });
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd });
   execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/shop.git"], { cwd });
@@ -2553,7 +2553,7 @@ test("prompt deltas repeat relevant holds, use live titles, and recover after co
     ] } : { granted: true });
   const base = { session_id: "abcdef99-1234", cwd };
   const ask = async (prompt = "continue", config = cfg) =>
-    (await handle({ ...base, hook_event_name: "UserPromptSubmit", prompt }, config))?.hookSpecificOutput?.additionalContext || "";
+    (await handle({ ...base, hook_event_name: "UserPromptSubmit", prompt }, config, tool))?.hookSpecificOutput?.additionalContext || "";
   const initial = await ask();
   assert.match(initial, /Checkout totals/);
   assert.doesNotMatch(initial, /stale prompt|wrong scope/);
@@ -2572,8 +2572,12 @@ test("prompt deltas repeat relevant holds, use live titles, and recover after co
   assert.match(await ask("continue", { ...cfg, apiKey: "different" }), /Fix subtotal/);
   assert.match(await ask(), /Fix subtotal/);
   assert.equal(await ask(), "");
-  await handle({ ...base, hook_event_name: "SessionStart", source: "compact" }, cfg);
-  assert.match(await ask(), /other agents are working/);
+  await handle({ ...base, hook_event_name: "SessionStart", source: "compact" }, cfg, tool);
+  const restored = await ask();
+  assert.match(restored, /other agents are working/);
+  assert.match(restored, /codex:peer: working — Fix subtotal/);
+  assert.match(restored, /codex:second: editing; holds shop\/foo.js/);
+  assert.equal(await ask(), "");
   claims = [];
   assert.match(await ask(), /codex:peer/);
   assert.equal(await ask(), "");
