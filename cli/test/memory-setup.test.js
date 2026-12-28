@@ -167,7 +167,7 @@ test("Light explains full-server requirements without offering unavailable provi
 });
 
 test("local server shortcuts keep using local tools without a cloud login", async t => {
-  const { execFileSync } = await import("node:child_process");
+  const { execFileSync } = await import("../src/child.js");
   const { fileURLToPath } = await import("node:url");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-reconnect-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
