@@ -201,7 +201,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			perSession = 3
 		}
 	}
-	order, err = e.diversify(ctx, order, selectionScores, q.Limit, perSession, q.MMRDiversity)
+	// A one-result cutoff can hide the previous choice before its
+	// supersession link is loaded. Reuse the bounded retrieval depth.
+	prior := asksPriorChoice(q)
+	shortlist := q.Limit
+	if prior {
+		shortlist = depth
+	}
+	order, err = e.diversify(ctx, order, selectionScores, shortlist, perSession, q.MMRDiversity)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +247,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		if resolveAt(reference, results, relations, intent == "aggregation", IsCountingQuery(q.Query)) || hasUpdates {
 			cacheable = false
 		}
-		if q.ResolveContradictions {
+		if q.ResolveContradictions && !prior {
 			// Intent-aware demotion:
 			// - "historical": user wants past state, do not demote superseded memories
 			// - "evolution": user wants both past and present, do not demote superseded memories
@@ -293,6 +300,18 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			}
 			return ti.After(tj)
 		})
+	}
+
+	if prior {
+		// Keep relevance order among past choices. Never answer a request
+		// for the former choice with the current setting or an unstarted plan.
+		past := results[:0]
+		for _, r := range results {
+			if r.IsSuperseded || r.InactiveReason == "expired" {
+				past = append(past, r)
+			}
+		}
+		results = past[:min(q.Limit, len(past))]
 	}
 
 	var ledger *string

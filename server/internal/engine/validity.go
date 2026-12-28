@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -14,10 +15,29 @@ import (
 	"github.com/memrohq/memro/server/internal/domain"
 )
 
+// A day in prose means the state at the close of that UTC day. PostgreSQL
+// stores microseconds. Explicit API timestamps always win.
+var pastDate = regexp.MustCompile(`(?i)\b(?:what was true on|as of)\s+(\d{4}-\d{2}-\d{2})\b`)
+var priorChoice = regexp.MustCompile(`(?i)\bwhat did (?:we|i|you) use before(?:\s+(?:for|in|on)\b|\s*[?.!]*$)`)
+
+func asksPriorChoice(q domain.SearchQuery) bool {
+	return !q.AllTimes && q.ValidAt == nil && q.FactStatus == "" && (q.Order == "" || q.Order == "score") && priorChoice.MatchString(q.Query)
+}
+
 // Keep discovery broad. Apply the implicit present only to an unambiguous
 // current-state request, never to a substring such as "now" in "know".
 func atSearchTime(q domain.SearchQuery, now time.Time) domain.SearchQuery {
-	if q.ValidAt != nil || q.AllTimes || q.FactStatus != "" || DetectQueryIntent(q.Query) != "current" {
+	if q.ValidAt != nil || q.AllTimes || q.FactStatus != "" {
+		return q
+	}
+	if match := pastDate.FindStringSubmatch(q.Query); match != nil {
+		if day, err := time.Parse(time.DateOnly, match[1]); err == nil {
+			end := day.Add(24*time.Hour - time.Microsecond)
+			q.ValidAt = &end
+		}
+		return q
+	}
+	if DetectQueryIntent(q.Query) != "current" {
 		return q
 	}
 	for _, w := range strings.FieldsFunc(strings.ToLower(q.Query), func(r rune) bool { return !unicode.IsLetter(r) }) {
