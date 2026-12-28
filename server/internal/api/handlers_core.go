@@ -99,6 +99,9 @@ func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
 	if label == "" {
 		label = fields.Session
 	}
+	if label == "" && a.AgentToken != nil {
+		label = a.AgentToken.Session
+	}
 	if !originLabel.MatchString(label) || strings.HasPrefix(label, "key:") || strings.HasPrefix(label, "sig:") || strings.HasPrefix(label, "mcp:") || redactAuditText(label) != label {
 		return ""
 	}
@@ -958,8 +961,6 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 	if !s.prepareMemory(w, r, a, m) {
 		return
 	}
-	m.SavedBy = originSession(r, a, nil)
-	m.SessionID = old.SessionID
 	changed, err := s.store.ReplaceMemory(r.Context(), id, m, req.Reason)
 	if err != nil {
 		slog.Error("replace memory", "err", err)

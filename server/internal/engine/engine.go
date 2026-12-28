@@ -329,7 +329,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	}
 	var contexts []domain.SearchContext
 	if q.ContextMode == "session" {
-		contexts, err = e.buildSessionContexts(ctx, q, tenantID, results, reference)
+		var hasUpdates bool
+		contexts, hasUpdates, err = e.buildSessionContexts(ctx, q, tenantID, results, reference)
+		cacheable = cacheable && !hasUpdates
 		for _, c := range contexts {
 			for _, item := range c.Items {
 				if item.ValidUntil != nil || item.InactiveReason == "upcoming" {
@@ -433,7 +435,7 @@ type contextAccumulator struct {
 // and next memory in the same session. Items are chronological within a
 // session; sessions are newest-first so current values are seen before older
 // states. The ordinary results array remains unchanged for compatibility.
-func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, results []domain.SearchResult, reference time.Time) ([]domain.SearchContext, error) {
+func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, results []domain.SearchResult, reference time.Time) ([]domain.SearchContext, bool, error) {
 	ids := make([]uuid.UUID, 0, len(results))
 	matched := make(map[uuid.UUID]domain.SearchResult, len(results))
 	for _, result := range results {
@@ -445,7 +447,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		matched[id] = result
 	}
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	ctxArgs := []any{ids, q.AgentID, tenantID, q.ProjectID}
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
@@ -473,9 +475,10 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
 		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
-		return nil, fmt.Errorf("session context: %w", err)
+		return nil, false, fmt.Errorf("session context: %w", err)
 	}
 	defer rows.Close()
+	var contextIDs []uuid.UUID
 	bySession := map[uuid.UUID]*contextAccumulator{}
 	for rows.Next() {
 		var id, sessionID uuid.UUID
@@ -483,8 +486,9 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		var created time.Time
 		var eventDate, documentDate *time.Time
 		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus, &item.SavedBy); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		contextIDs = append(contextIDs, id)
 		item.MemoryID = id.String()
 		item.CreatedAt = created.UTC().Format(time.RFC3339Nano)
 		if eventDate != nil {
@@ -512,7 +516,11 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	relations, hasUpdates, err := e.activeUpdates(ctx, q, tenantID, contextIDs, reference)
+	if err != nil {
+		return nil, false, err
 	}
 	accs := make([]*contextAccumulator, 0, len(bySession))
 	for _, acc := range bySession {
@@ -521,7 +529,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 			searchItems[i] = domain.SearchResult{Validity: item.Validity, MemoryID: item.MemoryID, Content: item.Content,
 				CreatedAt: item.CreatedAt, EventDate: item.EventDate, DocumentDate: item.DocumentDate}
 		}
-		resolveAt(reference, searchItems, nil)
+		resolveAt(reference, searchItems, relations)
 		for i, item := range searchItems {
 			acc.context.Items[i].InactiveReason = item.InactiveReason
 			acc.context.Items[i].IsSuperseded = acc.context.Items[i].IsSuperseded || item.IsSuperseded
@@ -549,7 +557,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	for _, acc := range accs {
 		out = append(out, acc.context)
 	}
-	return out, nil
+	return out, hasUpdates, nil
 }
 
 // anyTerms is a full-text query matching memories that contain any of the
@@ -860,7 +868,7 @@ const searchableFilter = `
 func (e *Engine) searchableIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	args := []any{q.AgentID, tenantID, ids}
 	rows, err := e.pool.Query(ctx, `SELECT m.id FROM memories m
-		WHERE `+ownerClause(q, &args)+` AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args), args...)
+		WHERE `+ownerClause(q, &args)+` AND m.id = ANY($3)`+searchableFilter+queryFilter(q, &args)+candidateUpdatesFilter(q, &args, false), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -953,7 +961,7 @@ func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID
 	defer since(ctx, "vector", time.Now())
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
 	sql := `SELECT m.id FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args) + `
+		WHERE ` + ownerClause(q, &args) + ` AND e.dims = $4 AND e.model = $6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args, true) + `
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -1026,7 +1034,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
-	GROUP BY c.id ORDER BY rank DESC, c.id LIMIT $4`, scope, bm25K1, bm25B, candidateUpdatesFilter(q, &args))
+	GROUP BY c.id ORDER BY rank DESC, c.id LIMIT $4`, scope, bm25K1, bm25B, candidateUpdatesFilter(q, &args, false))
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)

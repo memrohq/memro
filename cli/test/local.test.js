@@ -428,6 +428,8 @@ test("offline memory keeps this project's and global facts, never another projec
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
   let t = Date.parse("2026-12-25T10:00:00Z");
   const mem = createLocalMemory({ file, now: () => (t += 1000) });
+  mem.remember({ content: "bad session", session_id: "-".repeat(36), project_id: "bad" });
+  assert.equal(mem.search({ query: "bad", project_id: "bad" })[1].results[0].session_id, undefined);
   mem.remember({ content: "deploys go out on Tuesdays", project_id: "shop" });
   mem.remember({ content: "deploys need a second reviewer", project_id: "bank" });
   mem.remember({ content: "prefer small deploys", project_id: "" });
