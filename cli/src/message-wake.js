@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MESSAGE_WAKE = "You have a new Memro message available in your inbox. Keep working on your current task; only change direction if the user explicitly asks you to.";
 
-export function messageWakeOutcomes(intents = [], runs = [], deliver = deliverToWindow) {
+export async function messageWakeOutcomes(intents = [], runs = [], deliver = deliverToWindow, revalidate = async (run) => run) {
   const idle = new Map(runs.filter((run) => run.state === "idle" && run.workspace?.verified === true)
     .map((run) => [run.session_id, run]));
   const bySession = new Map();
@@ -20,11 +20,37 @@ export function messageWakeOutcomes(intents = [], runs = [], deliver = deliverTo
   }
   const outcomes = [];
   for (const [session, ids] of bySession) {
+    const expected = idle.get(session);
     let status = "not-issued";
-    try { status = deliver(idle.get(session), MESSAGE_WAKE)?.status || status; } catch { status = "not-issued"; }
+    let current = null;
+    try { current = await revalidate(expected); } catch { /* no prompt was sent */ }
+    if (current && current.session_id === expected.session_id && current.run_id === expected.run_id
+        && current.generation === expected.generation && current.state === "idle" && current.workspace?.verified === true) {
+      try { status = deliver(current, MESSAGE_WAKE)?.status || status; } catch { status = "unknown"; }
+    }
     for (const id of ids) outcomes.push({ id, status });
   }
   return outcomes;
+}
+
+async function currentRun(local, expected) {
+  if (typeof local?.url !== "string" || typeof local?.token !== "string") return null;
+  const response = await fetch(`${local.url}/coordination/active`, {
+    headers: { Authorization: `Bearer ${local.token}` },
+    signal: AbortSignal.timeout(1000),
+  });
+  if (!response.ok) return null;
+  const { claims = [] } = await response.json();
+  const claim = claims.find((item) => item.agent === "local" && item.resource === `agents/${expected.session_id}`
+    && item.session_id === expected.session_id && item.lease_id === expected.run_id);
+  if (!claim) return null;
+  return {
+    ...expected,
+    run_id: claim.lease_id,
+    generation: claim.lease_id,
+    state: claim.status?.state,
+    workspace: claim.status?.workspace,
+  };
 }
 
 export function startMessageWake(options, script = "./message-wake.js") {
@@ -50,7 +76,7 @@ async function main(stdin = process.stdin) {
   for await (const chunk of stdin) text += chunk;
   try {
     const options = JSON.parse(text);
-    process.stdout.write(JSON.stringify(messageWakeOutcomes(options.intents, options.runs)));
+    process.stdout.write(JSON.stringify(await messageWakeOutcomes(options.intents, options.runs, deliverToWindow, (run) => currentRun(options.local, run))));
     return 0;
   } catch { return 1; }
 }

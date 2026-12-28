@@ -480,7 +480,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
-  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = startMessageWake } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -502,6 +502,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   };
   const feed = runtimeFeed(() => c.routes["GET /coordination/active"]({})[1].claims);
   const pendingMessageWakes = new Map();
+  const settledMessageWakes = new Map();
   let messageWakeBusy = false;
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
@@ -519,7 +520,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       const currentIDs = new Set(intents.map((item) => item.id).filter(Boolean));
       for (const item of intents) {
         const target = /^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1];
-        if (target && localSessions.has(target) && item.id) pendingMessageWakes.set(item.id, item);
+        if (target && localSessions.has(target) && item.id && !settledMessageWakes.has(item.id)) pendingMessageWakes.set(item.id, item);
       }
       const seenBySession = new Map();
       for (const [id, item] of pendingMessageWakes) {
@@ -537,8 +538,18 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       const candidateIntents = pending.filter((item) => idleTargets.has(/^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1]));
       if (!candidateIntents.length) return;
       messageWakeBusy = true;
-      void startMessageWake({ intents: candidateIntents, runs }).then((outcomes) => {
-        for (const outcome of outcomes || []) if (["applied", "failed"].includes(outcome.status)) pendingMessageWakes.delete(outcome.id);
+      void startMessageWakeWorker({ intents: candidateIntents, runs, local: { url: `http://127.0.0.1:${boundPort}`, token } }).then((outcomes) => {
+        const byID = new Map((Array.isArray(outcomes) ? outcomes : []).map((outcome) => [outcome.id, outcome.status]));
+        for (const item of candidateIntents) {
+          const status = byID.get(item.id) || "unknown";
+          pendingMessageWakes.delete(item.id);
+          if (!["not-issued", "rejected"].includes(status)) settledMessageWakes.set(item.id, status);
+        }
+      }).catch(() => {
+        for (const item of candidateIntents) {
+          pendingMessageWakes.delete(item.id);
+          settledMessageWakes.set(item.id, "unknown");
+        }
       }).finally(() => { messageWakeBusy = false; });
     },
   });

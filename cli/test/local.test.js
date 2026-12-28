@@ -445,11 +445,58 @@ test("new inbox messages wake only idle verified sessions once", () => {
   assert.deepEqual(delivered, [idle], "working and unverified sessions stay untouched, and duplicate/seen messages wake once");
 });
 
-test("message wake worker keeps unissued deliveries retryable", () => {
-  const run = { session_id: "codex:idle", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
+test("message wake worker revalidates identity, generation and idle state before sending", async () => {
+  const run = { session_id: "codex:idle", run_id: "run-1", generation: "run-1", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
   const intents = [{ id: "m1", resource: "inbox/codex:idle" }];
-  assert.deepEqual(messageWakeOutcomes(intents, [run], () => null), [{ id: "m1", status: "not-issued" }]);
-  assert.deepEqual(messageWakeOutcomes(intents, [run], () => ({ status: "applied" })), [{ id: "m1", status: "applied" }]);
+  let deliveries = 0;
+  const stale = { ...run, state: "working" };
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => { deliveries++; return { status: "applied" }; }, async () => stale),
+    [{ id: "m1", status: "not-issued" }]);
+  assert.equal(deliveries, 0, "a run that stopped being idle is not sent a wake");
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => null), [{ id: "m1", status: "not-issued" }]);
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => ({ status: "applied" })), [{ id: "m1", status: "applied" }]);
+});
+
+test("serve does not wake a message twice across repeated syncs after settled or unknown outcomes", async () => {
+  const cases = [
+    { name: "settled", ids: ["m-applied", "m-failed", "m-unknown"], result: (intents) => intents.map((item, i) => ({ id: item.id, status: ["applied", "failed", "unknown"][i] })) },
+    { name: "worker-crash", ids: ["m-crash"], result: () => null },
+  ];
+  for (const scenario of cases) {
+    const intents = scenario.ids.map((id, index) => ({ id, resource: `inbox/codex:${scenario.name}-${index}` }));
+    let workerCalls = 0;
+    let syncCalls = 0;
+    const s = await serve({
+      port: 0,
+      cloud: { api: "https://api.test", apiKey: "memro_sk_test" },
+      fetchImpl: async () => {
+        syncCalls++;
+        return { ok: true, json: async () => ({ presence: [], intents }) };
+      },
+      startMessageWakeWorker: async ({ intents: batch }) => {
+        workerCalls++;
+        return scenario.result(batch);
+      },
+    });
+    try {
+      for (let i = 0; i < scenario.ids.length; i++) {
+        const session = `codex:${scenario.name}-${i}`;
+        call(s.coordinator, "POST /coordination/claim", {
+          resource: `agents/${session}`, session_id: session, intent: "idle",
+          status: { state: "idle", workspace: { verified: true, kind: "herdr", id: `pane-${i}` } },
+        });
+      }
+      await s.tick(true);
+      for (let i = 0; i < 80 && workerCalls === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(workerCalls, 1, "the initial sync starts one worker batch");
+      for (let i = 0; i < 3; i++) {
+        await s.tick(true);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(syncCalls >= 2, "the same inbox intents were returned by repeated syncs");
+      assert.equal(workerCalls, 1, "applied, failed and unknown outcomes are not re-delivered");
+    } finally { s.close(); }
+  }
 });
 
 test("stream reconnect backoff doubles to 30 seconds", () => {
