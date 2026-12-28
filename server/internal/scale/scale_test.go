@@ -80,7 +80,8 @@ func TestScale(t *testing.T) {
 	if size < 1000 || dims < 2 || agents < 3 {
 		t.Fatal("requires >=1000 rows, 2 dimensions and 3 agents")
 	}
-	if os.Getenv("SCALE_OUT") == "" {
+	probe := os.Getenv("SCALE_NEIGHBORS") != ""
+	if !probe && os.Getenv("SCALE_OUT") == "" {
 		t.Fatal("use bench/scale/run.sh to select a profile directory")
 	}
 	cfg := testdb.Pool(t).Config()
@@ -122,7 +123,9 @@ func TestScale(t *testing.T) {
  || array_fill(0::real,ARRAY[$5::int-2]))::vector FROM points`, a.id, a.tenant, start, min(start+9999, count), dims, offset, count)
 		}
 	}
-	seed(big, size, 0)
+	if !probe {
+		seed(big, size, 0)
+	}
 	seed(small, 100, 2)
 	exec("ANALYZE memories; ANALYZE memory_embeddings")
 	vec := make([]float32, dims)
@@ -158,6 +161,54 @@ func TestScale(t *testing.T) {
 			return nil, fmt.Errorf("%s got %d results", a.id, len(r.Results))
 		}
 		return r.Results, nil
+	}
+	if probe {
+		neighbors := setting("SCALE_NEIGHBORS", min(size, 10000))
+		// The other owners have closer vectors and identical keywords. Check
+		// IDs against the original account even when content looks identical.
+		rows, err := pool.Query(ctx, "SELECT id::text FROM memories WHERE tenant_id=$1 AND agent_id=$2", small.tenant, small.id)
+		must(err)
+		allowed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		must(err)
+		run := func(label string) {
+			times := make([]time.Duration, n)
+			for i := -5; i < n; i++ {
+				if i == 0 {
+					calls.Store(0)
+				}
+				eng.Cache().InvalidateAgent(small.id)
+				start := time.Now()
+				results, err := search(small, "shard25", "hybrid")
+				elapsed := time.Since(start)
+				must(err)
+				for _, result := range results {
+					if !slices.Contains(allowed, result.MemoryID) {
+						t.Fatalf("%s: unexpected memory %s", label, result.MemoryID)
+					}
+				}
+				if i >= 0 {
+					times[i] = elapsed
+				}
+			}
+			slices.Sort(times)
+			fmt.Printf("PROBE %s neighbors=%d rows=%d dims=%d samples=%d p50=%.3f p95=%.3f p99=%.3f ms SQL/op=%.2f\n", label, neighbors, size, dims, n, percentile(times, 50), percentile(times, 95), percentile(times, 99), float64(calls.Load())/float64(n))
+		}
+		exec("ANALYZE memory_keyword_stats")
+		run("before")
+		for i := 0; i < neighbors; i++ {
+			a := big
+			if i > 0 {
+				a = makeOwner(fmt.Sprintf("neighbor%d", i))
+			}
+			count := size / neighbors
+			if i < size%neighbors {
+				count++
+			}
+			seed(a, count, 0)
+		}
+		exec("ANALYZE memories; ANALYZE memory_embeddings; ANALYZE memory_keyword_stats")
+		run("after")
+		return
 	}
 	// Force an exact reference even when expression indexes exist.
 	for _, a := range []owner{big, small} {
