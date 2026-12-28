@@ -414,19 +414,23 @@ func decodeTask(raw json.RawMessage) (coordinatedTask, error) {
 func (d taskCoordinator) latestReviewNote(ctx context.Context, id string) (string, error) {
 	var response struct {
 		Events []struct {
-			Type string `json:"type"`
-			Note string `json:"note"`
+			Type      string `json:"type"`
+			AttemptID string `json:"attempt_id"`
+			To        string `json:"to"`
+			Note      string `json:"note"`
 		} `json:"events"`
 	}
 	if err := d.m.call(ctx, "/coordination/tasks/"+id+"/events", nil, d.workerSession, &response); err != nil {
 		return "", err
 	}
 	for i := len(response.Events) - 1; i >= 0; i-- {
-		if response.Events[i].Type == "review_decision" && response.Events[i].Note != "" {
-			return redactTask(response.Events[i].Note), nil
+		event := response.Events[i]
+		if event.Type == "review_decision" && event.AttemptID == d.attemptID && event.To == "changes_requested" {
+			// A blank decision is valid and supersedes earlier instructions.
+			return redactTask(event.Note), nil
 		}
 	}
-	return "", nil
+	return "", errors.New("no change request for the current attempt")
 }
 
 func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd string, out io.Writer) error {
@@ -465,6 +469,18 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 	}
 	d.attemptID = attempt.ID
 	d.workerSession = attempt.Worker.Session
+	brief := t.Title + "\n\n" + t.Brief
+	if changesRequested {
+		// Read feedback before moving to running so the next dispatch
+		// can retry a temporary history failure without losing the review.
+		note, err := d.latestReviewNote(ctx, t.ID)
+		if err != nil {
+			return fmt.Errorf("load review feedback: %w", err)
+		}
+		if note != "" {
+			brief += "\n\nReviewer requested these changes:\n" + note
+		}
+	}
 	failAttempt := func(err error) error {
 		_ = d.transition(ctx, t, "failed", "Worker stopped with a known error.", map[string]any{"summary": "Worker failed; inspect the local dispatcher log."})
 		return err
@@ -505,12 +521,6 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 	}
 	if err := d.transition(ctx, t, "running", "agent started in "+worktree, nil); err != nil {
 		return failAttempt(err)
-	}
-	brief := t.Title + "\n\n" + t.Brief
-	if changesRequested {
-		if note, err := d.latestReviewNote(ctx, t.ID); err == nil && note != "" {
-			brief += "\n\nReviewer requested these changes:\n" + note
-		}
 	}
 	if t.ID != "" {
 		brief += "\n\nMemro task ID: " + t.ID
