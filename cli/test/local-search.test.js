@@ -178,3 +178,32 @@ test("immutable histories invalidate visibility across writes, corrections, time
   assert.equal(search.rank(updated, "invoice", { now: Date.parse("2026-06-01") }).length, 0);
   assert.equal(search.rank(updated, "refund", { now: 0 }).length, 0);
 });
+
+test("appending to a warm snapshot matches a fresh ranking through corrections and project changes", () => {
+  const search = createSearch({ immutable: true });
+  let items = [{ id: "first", content: "invoice", project_id: "shop", created_at: "2026-05-01T00:00:00.000Z" }];
+  const check = (project = "shop", now = 0) => {
+    for (const q of ["invoice", "invoiec refund", "fee", "release"]) {
+      const opts = { now, project, limit: 10 };
+      assert.deepEqual(search.rank(items, q, opts), createSearch().rank(items, q, opts));
+    }
+  };
+  const add = item => {
+    const previous = items;
+    items = [...items, { created_at: "2026-05-02T00:00:00.000Z", ...item }];
+    search.appended(previous, items);
+  };
+  check();
+  for (let n = 0; n < 90; n++) {
+    add({ id: "new" + n, project_id: ["", "shop", "bank"][n % 3], content: n % 2 ? "invoice fee" : "refund refund" });
+    if (n % 29 === 0) check();
+  }
+  check("bank");
+  add({ id: "correction", replaces: "first", project_id: "shop", content: "release" });
+  check();
+  add({ id: "future", valid_from: "2027-05-01", content: "invoice refund" });
+  check();
+  check("shop", Date.UTC(2028, 1));
+  add({ id: "import", content: "invoice", created_at: "2025" });
+  check();
+});
