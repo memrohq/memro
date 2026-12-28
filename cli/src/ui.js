@@ -47,8 +47,9 @@ export const S = {
   ok: "✔",
   radioOn: "●",
   radioOff: "○",
-  checkOn: "◉",
-  checkOff: "○",
+  // Squares for "pick any", dots for "pick one", so the two never look alike.
+  checkOn: "◼",
+  checkOff: "◻",
   cursor: "›",
 };
 

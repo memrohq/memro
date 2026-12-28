@@ -423,6 +423,8 @@ export function checkURL(url, what) {
 
 const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent", "/search", "/memory"]);
 const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
+// What the saved file says, whatever key the environment holds.
+const savedOffline = () => readCredentials(CREDENTIALS(), false)?.mode === "local";
 
 /** The local coordinator for an offline machine, started if it isn't running. */
 async function offlineCoordinator({ installed = false } = {}) {
@@ -2019,7 +2021,7 @@ async function disconnect(opts) {
   if (scope === "user" && !opts.clients && !opts.yes && interactive()) {
     const tools = machineWideTools(cwd);
     if (tools.length) {
-      ui.warn(`This removes Memro from ${tools.map((c) => c.name).join(", ")} on this whole machine, and forgets its key.`);
+      ui.warn(`This removes Memro from ${tools.map((c) => c.name).join(", ")} on this whole machine, and ${savedOffline() ? "turns off offline mode (memories stay on disk)" : "forgets its key"}.`);
       ui.line("Agents running now stop reporting and lose Memro's memory tools. To set up only one project, use connect --project.");
       const choice = await pickOne([{ label: "Remove Memro from this machine", value: true }, { label: "Cancel", value: false }],
         { title: "Disconnect this machine?", defaultIndex: 1 });
@@ -2043,8 +2045,12 @@ async function disconnect(opts) {
     }
   }
   if (scope === "user" && !opts.clients && fs.existsSync(CREDENTIALS())) {
+    const wasOffline = savedOffline();
     removeCredentials(CREDENTIALS());
-    console.log("  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
+    // Offline mode has no key and no dashboard; its memories stay on disk.
+    console.log(wasOffline
+      ? `  ✔ Turned off offline mode. Memories saved on this machine stay in ${tilde(path.dirname(memoryFile()))}.`
+      : "  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
   }
 }
 

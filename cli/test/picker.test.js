@@ -40,8 +40,8 @@ test("a toggles all, enter confirms, escape and ctrl-c cancel", () => {
 test("render shows the selection, the cursor and hints", () => {
   const lines = render(initialState(items), "Pick").map(strip);
   assert.match(lines[0], /Pick/);
-  assert.ok(lines.some((l) => l.includes("› ◉ Claude Code")));
-  assert.ok(lines.some((l) => l.includes("○ Cursor  not detected")));
+  assert.ok(lines.some((l) => l.includes("› ◼ Claude Code")));
+  assert.ok(lines.some((l) => l.includes("◻ Cursor  not detected")));
   assert.match(lines.at(-1), /2 selected/);
 });
 
