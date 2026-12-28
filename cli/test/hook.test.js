@@ -2427,3 +2427,51 @@ test("working memory: a turn adds its goal, a changed test and its last words; t
     else process.env.MEMRO_HOME = oldHome;
   }
 });
+
+test("compaction restores the latest correction for the active pool attempt even after inbox delivery", async (t) => {
+  const session = "codex:recover";
+  const old = process.env.MEMRO_TASK_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.MEMRO_TASK_ID;
+    else process.env.MEMRO_TASK_ID = old;
+  });
+  process.env.MEMRO_TASK_ID = "tsk_pool";
+  const assigned = Array.from({ length: 6 }, (_, i) => ({
+    id: "tsk_" + i, state: "queued", title: "Later", assignee: session,
+  }));
+  const pool = { id: "tsk_pool", title: "Correct the invoice", assignee: "any:codex", state: "changes_requested",
+    attempt: { attempt_id: "current", worker: { session } } };
+  const decision = { type: "review_decision", to: "changes_requested", attempt_id: "current" };
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(url);
+    const data = url.includes("?assignee=") ? { tasks: assigned } : url.endsWith("/events") ? { events: [
+      { ...decision, note: "Old correction" },
+      { ...decision, note: "Use cents\nfor totals\x07" },
+      { ...decision, attempt_id: "other", note: "Different attempt" },
+    ] } : pool;
+    return { ok: true, json: async () => data };
+  });
+  const recover = async () => (await recoveryNote({ api: "https://example.test" }, session, { working: null })).hookSpecificOutput.additionalContext;
+  const note = await recover();
+  assert.match(note, /tsk_pool .*Use cents for totals/);
+  assert.doesNotMatch(note, /Old correction|Different attempt|\x07|task done tsk_pool|tsk_4|tsk_5/);
+  assert.equal(urls.filter((url) => url.endsWith("/tsk_pool/events")).length, 1);
+  pool.attempt.worker.session = "codex:other";
+  assert.doesNotMatch(await recover(), /tsk_pool|Use cents/);
+  assert.equal(urls.filter((url) => url.endsWith("/events")).length, 1);
+});
+
+test("compaction prioritizes in-flight work and avoids invalid finish instructions", async () => {
+  const session = "codex:resume";
+  const tasks = ["queued", "ready", "running", "waiting_for_input", "review_required", "changes_requested"]
+    .map((state) => ({ state, id: "tsk_" + state, title: state, assignee: session }));
+  tasks[3].question = { text: "Which region?" };
+  tasks[4].result = { commit: "abcdef123456789", tests: { status: "passed" } };
+  const note = (await recoveryNote({}, session, { tasks, working: null })).hookSpecificOutput.additionalContext;
+  assert.match(note, /tsk_review_required .*abcdef12.*passed/);
+  assert.match(note, /tsk_waiting_for_input .*Which region/);
+  assert.match(note, /tsk_changes_requested /);
+  assert.match(note, /tsk_running /);
+  assert.doesNotMatch(note, /tsk_queued|task done tsk_(running|waiting_for_input|review_required|changes_requested)/);
+});

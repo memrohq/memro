@@ -1406,25 +1406,54 @@ const fetchWorking = async (cfg, session, key) => key
   ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
 
 export async function recoveryNote(cfg, session, { tasks: listed, working, cwd } = {}) {
-  const OPEN = new Set(["ready", "queued", "running", "blocked", "waiting_for_input", "changes_requested", "review_required", "needs_attention"]);
-  const tasks = listed ?? (await call(cfg, `/coordination/tasks?assignee=${encodeURIComponent(session)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null))?.tasks ?? [];
-  const mine = tasks.filter((t) => t.assignee === session && OPEN.has(t.state)).slice(0, 5);
+  const priority = ["changes_requested", "running", "waiting_for_input", "review_required", "needs_attention", "blocked", "ready", "queued"];
+  const current = /^tsk_\w+$/.test(process.env.MEMRO_TASK_ID || "") ? process.env.MEMRO_TASK_ID : "";
+  const get = (path) => call(cfg, path, undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
+  // Pool tasks keep their pool assignee. Only restore one when this session
+  // actually owns its attempt, even if an old task ID survived a restart.
+  const [assigned, active, wm] = await Promise.all([
+    listed ?? get(`/coordination/tasks?assignee=${encodeURIComponent(session)}`).then((r) => r?.tasks ?? []),
+    current && !listed ? get(`/coordination/tasks/${current}`) : null,
+    working !== undefined ? working : workingKey(session, cwd || process.cwd()).then((key) => fetchWorking(cfg, session, key)),
+  ]);
+  const tasks = active?.id === current ? [active, ...assigned.filter((t) => t.id !== current)] : assigned;
+  const rank = (t) => t.id === current ? -1 : priority.indexOf(t.state);
+  const mine = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session)
+    .sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+  // Inbox delivery is one-shot. Recover one correction from the durable
+  // history, never a previous attempt's review or an unrelated event.
+  const correction = mine.find((t) => t.state === "changes_requested" && t.attempt?.attempt_id);
+  const history = correction && await get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`);
+  const decision = history?.events?.findLast((e) => e.type === "review_decision" && e.to === "changes_requested" &&
+    e.attempt_id === correction.attempt.attempt_id);
   try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
   const files = [...new Set(readEdits(session).map((e) => e.resource).filter(Boolean))].slice(0, 20);
   const task = readTask(session);
   const test = readState(session).test;
   const ran = test?.command && test.ok !== null && test.ok !== undefined
     ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
-  const wm = working !== undefined ? working : await fetchWorking(cfg, session, await workingKey(session, cwd || process.cwd()));
   const earlier = workingNote(wm, { session });
   if (!task && !files.length && !mine.length && !ran && !earlier) return null;
   const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
+  const describe = (t) => {
+    const parts = [`Memro task ${t.id} (${t.state}): ${line(t.title)}.`];
+    if (t === correction && decision?.note) parts.push(`Reviewer feedback: ${line(decision.note)}`);
+    if (t.state === "waiting_for_input" && t.question?.text) parts.push(`Question: ${line(t.question.text)}`);
+    if (t.blocked_reason) parts.push(`Blocked: ${line(t.blocked_reason)}`);
+    if (["review_required", "changes_requested"].includes(t.state) && t.result) {
+      if (t.result.commit) parts.push(`Submitted commit: ${line(t.result.commit).slice(0, 12)}`);
+      if (t.result.tests?.status) parts.push(`Reported tests: ${line(t.result.tests.status)}`);
+    }
+    if (["ready", "queued"].includes(t.state)) parts.push(`When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`);
+    else parts.push(`Inspect: \`npx memro-cli task show ${t.id}\`.`);
+    return parts.join(" ");
+  };
   const note = [
     `Memro, after compaction: you are ${session}.`,
     task && `Your task: ${line(task)}`,
     files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
     ran && line(ran),
-    ...mine.map((t) => `Memro task ${t.id} (${t.state}): ${line(t.title)}. When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`),
+    ...mine.map(describe),
     earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
