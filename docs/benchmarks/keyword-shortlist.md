@@ -2,7 +2,7 @@
 
 An agent searching for `deployment zirconium` missed the only billing note about zirconium after 6,000 deployment logs. The first 5,000 matches can fill up before BM25 sees the important term. On e50b0386f the new regression test failed at rank one. With the reservation the target ranks first, including in a separate historical probe with an expired alternative.
 
-When the sum of document frequencies exceeds 5,000, take the rarest terms whose cumulative frequency fits 256. This conservative upper bound can overcount overlap. The ordinary query fills every remaining slot, excluding IDs already selected. Both paths apply the same access, validity and replacement filters. At most 5,000 distinct rows reach BM25 in one SQL statement. If even the least common term occurs in 257 documents, the original cutoff still applies.
+When the sum of document frequencies exceeds 5,000, take the rarest terms whose cumulative frequency fits 256. This conservative upper bound can overcount overlap. The ordinary query fills every remaining slot, excluding IDs already selected. Both paths apply the same access, validity and replacement filters. At most 5,000 distinct rows reach BM25 in one SQL statement. For current-intent queries that hide superseded facts, count up to 257 eligible matches per term only when overflow is possible. This preserves BM25 weights while preventing 300 superseded matches from disqualifying the only current note. If even the least common term has 257 eligible matches, the original cutoff still applies.
 
 ## Measurements
 

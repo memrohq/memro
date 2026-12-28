@@ -1050,10 +1050,25 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 		// Bound the ordinary scan before the anti join. At most len(priority)
 		// rows can overlap, so 5,000 ordinary matches always suffice to fill
 		// the remaining slots. Moving the limit outside regressed cold recall.
+		// Only current-intent searches can hide rows beyond scope. Keep
+		// BM25 weights unchanged, but count eligible matches for the
+		// reservation. The 257th match already exceeds its entire budget.
+		budget := `SELECT w, sum(df) OVER () AS total, sum(df) OVER (ORDER BY df,w) AS budget
+			      FROM frequencies WHERE df>0`
+		if visible != scope {
+			budget = `WITH eligible_counts AS MATERIALIZED (
+				SELECT f.w, (SELECT count(*) FROM (
+				SELECT 1 FROM memories m WHERE ` + visible + `
+				AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(f.w))
+				LIMIT 257) eligible) AS df
+				FROM frequencies f WHERE f.df>0 AND (SELECT sum(df) FROM frequencies)>5000)
+				SELECT w, (SELECT sum(df) FROM frequencies) AS total,
+				        sum(df) OVER (ORDER BY df,w) AS budget
+				FROM eligible_counts WHERE df>0`
+		}
 		shortlist = `rare AS MATERIALIZED (
 			SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS terms
-			FROM (SELECT w, sum(df) OVER () AS total, sum(df) OVER (ORDER BY df,w) AS budget
-			      FROM frequencies WHERE df>0) ranked
+			FROM (` + budget + `) ranked
 			WHERE total>5000 AND budget<=256),
 		priority AS MATERIALIZED (` + match + `(SELECT terms FROM rare)
 			AND (SELECT terms FROM rare) IS NOT NULL LIMIT 256),

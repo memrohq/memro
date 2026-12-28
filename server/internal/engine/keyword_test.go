@@ -156,4 +156,29 @@ func TestKeywordRareTermSurvivesCandidateLimit(t *testing.T) {
 			t.Fatalf("duplicate or expired hit: %s", hit.Content)
 		}
 	}
+
+	// Superseded rows still contribute to IDF, but must not consume the
+	// reservation for the only eligible match.
+	const replacement = "Zincite controls billing retries"
+	f.insert(replacement, "semantic", at.Add(-time.Minute), "billing")
+	if _, err := f.pool.Exec(f.ctx, `WITH old AS (
+ INSERT INTO memories(id,agent_id,tenant_id,content,memory_type,visibility,created_at,document_date,project_id)
+ SELECT gen_random_uuid(),$1,$2,'Zincite archived '||i,'semantic','private',$3,$3,'billing'
+ FROM generate_series(1,300) i RETURNING id)
+ INSERT INTO memory_relations(id,tenant_id,source_memory_id,target_memory_id,relation_type,created_by)
+ SELECT gen_random_uuid(),$2,m.id,old.id,'updates',$1 FROM old CROSS JOIN memories m
+ WHERE m.agent_id=$1 AND m.content=$4`, f.agent, f.tenant, at.Add(-time.Hour), replacement); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, "ANALYZE memories; ANALYZE memory_relations"); err != nil {
+		t.Fatal(err)
+	}
+	q.Query, q.ResolveContradictions = "current deployment zincite", true
+	resp, err = f.eng.Search(f.ctx, q, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 10 || resp.Results[0].Content != replacement {
+		t.Fatalf("expected current zincite first, got %d results", len(resp.Results))
+	}
 }
