@@ -21,7 +21,7 @@ let tasks, leases, puts, listed;
 
 beforeEach(() => {
   for (const dir of [".memro", "memro"]) {
-    fs.rmSync(path.join(HOME, dir), { recursive: true, force: true });
+    fs.rmSync(path.join(HOME, dir), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
     fs.mkdirSync(path.join(HOME, dir), { recursive: true });
   }
   settings({ start_tasks: true });
