@@ -257,7 +257,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     lease_id: l.id, agent: "local", resource: l.resource, reason: l.intent, session_id: l.session,
     created_at: iso(l.created), heartbeat_at: iso(l.heartbeat), expires_at: iso(l.expires),
     ...(l.parent_session ? { parent_session: l.parent_session } : {}),
-    ...(l.status ? { status: l.status } : {}),
+    // An agent writes its own status here: it can't vouch for its trust level (ADR 0055).
+    ...(l.status ? { status: (({ trust, ...rest }) => rest)(l.status) } : {}),
   });
 
   function staleAgent(resource, session, status, lease) {

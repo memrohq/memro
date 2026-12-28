@@ -486,26 +486,28 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
 	rows, err := e.pool.Query(ctx, `
-		WITH hits AS (
-			SELECT id, session_id, created_at FROM memories
+		WITH visible AS NOT MATERIALIZED (
+			SELECT m.* FROM memories m
+			WHERE `+ctxOwner+`
+			  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
+			  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		), hits AS (
+			SELECT id, session_id, created_at FROM visible
 			WHERE id = ANY($1) AND session_id IS NOT NULL
 		), context_ids AS (
 			SELECT id FROM hits
 			UNION
 			SELECT neighbor.id FROM hits h
 			CROSS JOIN LATERAL (
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
 				 ORDER BY m.created_at DESC LIMIT 1)
 				UNION
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
 		SELECT m.id, m.session_id, m.content, m.memory_type, COALESCE(m.author_type,''), m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,'')
-		FROM memories m JOIN context_ids c ON c.id = m.id
-		WHERE `+ctxOwner+`
-		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
-		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		FROM visible m JOIN context_ids c ON c.id = m.id
 		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("session context: %w", err)
