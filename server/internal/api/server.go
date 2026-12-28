@@ -315,6 +315,9 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /auth/device/approve", s.deviceApprove)
 	protected("POST /auth/pair", s.createPairToken)
 	protected("POST /auth/pair/status", s.pairTokenStatus)
+	protected("POST /agent-tokens", s.createAgentToken)
+	protected("GET /agent-tokens", s.listAgentTokens)
+	protected("DELETE /agent-tokens/{id}", s.revokeAgentToken)
 	protected("GET /api-keys", s.listAPIKeys)
 	protected("POST /api-keys", s.createAPIKey)
 	protected("DELETE /api-keys/{id}", s.revokeAPIKey)
@@ -425,6 +428,9 @@ type Agent struct {
 	EndUser string
 	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
 	RunClaims *workspaceRunClaims
+	// AgentToken is set when a launcher's agent token authenticated the
+	// request (ADR 0055): the key is its launcher's, the session is fixed.
+	AgentToken *store.AgentToken
 	// Team is set when a team key's person is still a member (ADR 0045), with
 	// their role there; the key acts as personal otherwise.
 	Team     *domain.TeamScope
@@ -461,6 +467,10 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				return
 			}
 			httpError(w, status, msg)
+			return
+		}
+		if agent.AgentToken != nil && !agentTokenRoute(r, raw, agent.AgentToken.Session) {
+			httpError(w, http.StatusForbidden, "An agent token can use memory, rules and coordination only")
 			return
 		}
 		if agent.Via == "workspace_run" && !workspaceRunRequestAllowed(r, raw, agent.RunClaims) {
@@ -567,7 +577,22 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		return Agent{ID: identity.ID, UserID: identity.UserID, TenantID: identity.TenantID, Via: "workspace_run", RunClaims: &claims}, raw, 0, ""
 	}
 
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
+	// An agent token authenticates as the key that issued it (ADR 0055).
+	var agentToken *store.AgentToken
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+agentTokenPrefix) {
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if v, ok := s.auth.get("t:" + hash); ok {
+			agentToken = v.(*store.AgentToken)
+		} else if agentToken, err = s.store.AgentTokenByHash(ctx, hash); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		} else if agentToken != nil {
+			s.auth.put("t:"+hash, agentToken, gen)
+		}
+		if agentToken == nil || !time.Now().Before(agentToken.ExpiresAt) {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) || agentToken != nil {
 		type apiKeyOwner struct {
 			id              *domain.AgentIdentity
 			keyID, tenantID uuid.UUID
@@ -575,6 +600,9 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			teamRole        string
 		}
 		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if agentToken != nil {
+			hash = agentToken.ParentKeyHash
+		}
 		var id *domain.AgentIdentity
 		var keyID, tenantID uuid.UUID
 		var team *domain.TeamScope
@@ -606,6 +634,9 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			return Agent{}, nil, http.StatusUnauthorized, "Invalid or revoked API key"
 		}
 		var ext string
+		if id == nil && agentToken != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
 		if id == nil { // tenant-wide key: act as the end user it names (ADR 0025)
 			if ext = r.Header.Get(endUserHeader); !validExternalID(ext) {
 				return Agent{}, nil, http.StatusBadRequest, "Tenant keys must send " + endUserHeader + ": your user's ID (1-128 letters, digits or . _ - : @)"
@@ -622,7 +653,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusNotFound, "End user not found"
 			}
 		}
-		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext}
+		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext, AgentToken: agentToken}
 		if ext == "" { // an end user (ADR 0025) never joins a team
 			a.Team, a.TeamRole = team, teamRole
 		}
