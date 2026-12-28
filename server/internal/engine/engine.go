@@ -966,8 +966,8 @@ const bm25K1, bm25B = 1.2, 0.75
 // memories contain it, repeats count less, and long memories are discounted.
 // Postgres's ts_rank_cd weighs every word alike, so mixed into hybrid search an
 // any-word match ranked memories sharing common words first (LongMemEval);
-// all-words matching avoided that but found little. Document frequencies come
-// from the full-text index, one count per query word.
+// all-words matching avoided that but found little. Personal searches use
+// transactional document frequencies. Other scopes count the exact visible set.
 // shortcut: scores at most 5,000 matching memories, taken in no particular
 // order; past that a very common word can crowd out the best match. Drop
 // common words from the match first if agents grow that large.
@@ -975,16 +975,30 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	defer since(ctx, "keyword", time.Now())
 	args := []any{q.AgentID, tenantID, q.Query, limit}
 	scope := ownerClause(q, &args) + searchableFilter + queryFilter(q, &args)
-	// Compute each document frequency once. With stale planner statistics,
-	// inlining dl can rescan all candidates for every matching word.
-	sql := fmt.Sprintf(`WITH corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
-	frequencies AS MATERIALIZED (
-		SELECT w, (SELECT count(*) FROM memories m WHERE %[1]s
-			AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
-		FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w),
-	weights AS (
-		SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
-		FROM frequencies t, corpus c WHERE t.df > 0),
+	// Keep the candidate-local average length below. Substituting the
+	// full corpus average would change the existing BM25 scores.
+	var counts string
+	if q.Team == nil && q.MemoryType == "" && q.ValidAt == nil && q.FactStatus == "" {
+		bucket := "tenant_id=$2 AND agent_id=$1"
+		if q.ProjectID != "" {
+			// queryFilter appended the project as the last argument.
+			bucket += fmt.Sprintf(" AND project IN (''::bytea,memro_keyword_key($%d))", len(args))
+		}
+		counts = fmt.Sprintf(`corpus AS (SELECT sum(documents)::bigint AS n FROM memory_keyword_stats WHERE %[1]s AND term=''::bytea),
+ frequencies AS MATERIALIZED (
+ SELECT w,(SELECT sum(documents)::bigint FROM memory_keyword_stats WHERE %[1]s AND term=memro_keyword_key(w)) AS df
+ FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w)`, bucket)
+	} else {
+		counts = fmt.Sprintf(`corpus AS (SELECT count(*) AS n FROM memories m WHERE %[1]s),
+ frequencies AS MATERIALIZED (
+ SELECT w, (SELECT count(*) FROM memories m WHERE %[1]s
+ AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
+ FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w)`, scope)
+	}
+	sql := fmt.Sprintf(`WITH `+counts+`,
+ weights AS (
+ SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
+ FROM frequencies t, corpus c WHERE t.df > 0),
 	cand AS (
 		SELECT m.id, memro_tsv(m.content) AS tsv FROM memories m WHERE %[1]s
 		  AND memro_tsv(m.content) @@ (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)
@@ -993,7 +1007,7 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
-	GROUP BY c.id ORDER BY rank DESC LIMIT $4`, scope, bm25K1, bm25B)
+	GROUP BY c.id ORDER BY rank DESC, c.id LIMIT $4`, scope, bm25K1, bm25B)
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
