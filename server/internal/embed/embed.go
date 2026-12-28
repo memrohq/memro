@@ -168,6 +168,13 @@ func (p *Provider) EmbedBatch(ctx context.Context, texts []string) ([][]float32,
 	if !p.Enabled() {
 		return nil, ErrDisabled
 	}
+	if p.LocalBGE() {
+		return p.embedLocalChunks(ctx, texts)
+	}
+	return p.embedInputs(ctx, texts)
+}
+
+func (p *Provider) embedInputs(ctx context.Context, texts []string) ([][]float32, error) {
 	var out struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`

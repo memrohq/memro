@@ -86,11 +86,16 @@ func (ix *Indexer) Run(ctx context.Context) {
 	defer flush.Stop()
 	ix.backfill(ctx)
 
+	// Keep CPU work per deadline bounded. A batch of 100 long exchanges
+	// can time out before any vectors are committed on the local model.
+	local := ix.provider.LocalBGE()
+	var pendingBytes int
 	var pending []task
 	send := func() {
 		if len(pending) > 0 {
 			batches <- pending
 			pending = nil
+			pendingBytes = 0
 		}
 	}
 	for {
@@ -100,7 +105,11 @@ func (ix *Indexer) Run(ctx context.Context) {
 			ix.wg.Wait()
 			return
 		case t := <-ix.queue:
+			if local && pendingBytes+len(t.content) > 8192 {
+				send()
+			}
 			pending = append(pending, t)
+			pendingBytes += len(t.content)
 			if len(pending) >= batchSize {
 				send()
 			}
