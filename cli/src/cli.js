@@ -2043,8 +2043,12 @@ async function disconnect(opts) {
     }
   }
   if (scope === "user" && !opts.clients && fs.existsSync(CREDENTIALS())) {
+    const wasOffline = offline();
     removeCredentials(CREDENTIALS());
-    console.log("  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
+    // Offline mode has no key and no dashboard; its memories stay on disk.
+    console.log(wasOffline
+      ? `  ✔ Turned off offline mode. Memories saved on this machine stay in ${tilde(memoryFile())}.`
+      : "  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
   }
 }
 

@@ -227,3 +227,11 @@ test("connect --ssh passes --tools to the remote machine", (t) => {
   const { run } = offlineHome(t);
   assert.match(run("connect", "--ssh", "buildbox", "--dry-run", "--tools", "lite"), /connect --yes --tools lite on the remote host/);
 });
+
+test("disconnecting an offline machine mentions no key or dashboard", (t) => {
+  const { run } = offlineHome(t);
+  run("connect", "--offline", "--client", "codex");
+  const output = run("disconnect", "--yes");
+  assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in/);
+  assert.doesNotMatch(output, /dashboard|Revoke/);
+});
