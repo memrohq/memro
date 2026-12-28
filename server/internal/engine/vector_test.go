@@ -80,6 +80,23 @@ func TestFilteredVectorSearch(t *testing.T) {
 	if !installed {
 		return
 	}
+	if e.useHNSW(ctx, q, small, len(vec)) {
+		t.Fatal("approximate search should be opt-in")
+	}
+	e.SetHNSWMinDocuments(100)
+	if e.useHNSW(ctx, q, small, len(vec)) {
+		t.Fatal("small project should remain exact")
+	}
+	if !e.useHNSW(ctx, domain.SearchQuery{AgentID: small.String()}, small, len(vec)) {
+		t.Fatal("unfiltered owner should cross threshold")
+	}
+	if e.useHNSW(ctx, q, big, len(vec)) {
+		t.Fatal("other tenants cannot contribute to account size")
+	}
+	e.SetHNSWMinDocuments(1)
+	if ids, err := e.semanticIDs(ctx, q, small, vec, 20); err != nil || len(ids) != 15 {
+		t.Fatalf("filtered index fallback got %d: %v", len(ids), err)
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -18,6 +18,24 @@ import (
 // search for custom dimensions and 3,072-dimensional full-precision models.
 func indexedDimension(n int) bool { return n == 512 || n == 1024 || n == 1536 }
 
+// SetHNSWMinDocuments opts into approximate recall at startup. Leave it
+// disabled until the deployment has compared recall against exact neighbors.
+func (e *Engine) SetHNSWMinDocuments(n int) { e.hnswMinDocuments = n }
+
+func (e *Engine) useHNSW(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, dims int) bool {
+	if e.hnswMinDocuments <= 0 || q.Team != nil || q.MemoryType != "" || q.FactStatus != "" || q.ValidAt != nil || !indexedDimension(dims) || !e.iterativeScans(ctx) {
+		return false
+	}
+	// Reuse the BM25 document counters. A large account may have a tiny
+	// project, and project queries also see global memories.
+	const size = `SELECT COALESCE(sum(documents),0) >= $3 FROM memory_keyword_stats
+ WHERE agent_id=$1 AND tenant_id=$2 AND term=''::bytea
+ AND ($4::text='' OR project IN (''::bytea,memro_keyword_key($4)))`
+	var large bool
+	err := e.pool.QueryRow(ctx, size, q.AgentID, tenant, e.hnswMinDocuments, q.ProjectID).Scan(&large)
+	return err == nil && large
+}
+
 func vectorQuery(q domain.SearchQuery, tenant uuid.UUID, vec []float32, model string, limit int, indexed bool) (string, []any) {
 	args := []any{q.AgentID, tenant, pgvector.NewVector(vec), len(vec), limit, model}
 	where := ownerClause(q, &args) + ` AND e.dims=$4 AND e.model=$6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args, true)

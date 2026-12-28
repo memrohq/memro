@@ -36,16 +36,17 @@ type Indexer interface {
 }
 
 type Engine struct {
-	iterative atomic.Pointer[bool]
-	pool      *pgxpool.Pool
-	embed     *embed.Provider
-	indexer   Indexer
-	cache     *ResultCache
-	now       func() time.Time
-	reranker  Reranker
-	slots     chan struct{} // uncached searches using the database (SetSearchLimit)
-	slotWait  time.Duration
-	owners    *ownerSlots
+	hnswMinDocuments int
+	iterative        atomic.Pointer[bool]
+	pool             *pgxpool.Pool
+	embed            *embed.Provider
+	indexer          Indexer
+	cache            *ResultCache
+	now              func() time.Time
+	reranker         Reranker
+	slots            chan struct{} // uncached searches using the database (SetSearchLimit)
+	slotWait         time.Duration
+	owners           *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -972,7 +973,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 
 func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
 	defer since(ctx, "vector", time.Now())
-	if indexedDimension(len(vec)) && e.iterativeScans(ctx) {
+	if e.useHNSW(ctx, q, tenantID, len(vec)) {
 		ids, err := e.queryVectors(ctx, q, tenantID, vec, limit, true)
 		if err != nil || len(ids) >= limit {
 			return ids, err
