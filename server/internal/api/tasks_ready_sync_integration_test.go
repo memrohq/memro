@@ -17,7 +17,8 @@ func TestSyncReportsReadyTasksForThisMachine(t *testing.T) {
 	readyAt := func(machine, session string) any {
 		t.Helper()
 		status, body := taskCall(e, owner.key, "local:"+machine, "POST", "/coordination/sync", map[string]any{
-			"machine_id": machine,
+			"machine_id": "id-" + machine,
+			"host":       machine,
 			"leases":     []map[string]any{{"resource": "agents/" + session, "session": session, "intent": "idle"}},
 		})
 		e.must(200, status, body, "sync")
@@ -46,5 +47,11 @@ func TestSyncReportsReadyTasksForThisMachine(t *testing.T) {
 	}
 	if at := readyAt("m-here", here); at != first {
 		t.Fatalf("another machine's pool task changed this machine's answer: %v -> %v", first, at)
+	}
+	// A task pinned to another machine is not this machine's, even for its session.
+	status, body = taskCall(e, owner.key, "claude-code:lead0000", "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "Pinned", "brief": "b", "assignee": here, "machine": "m-other"})
+	e.must(201, status, body, "create pinned task")
+	if at := readyAt("m-here", here); at != first {
+		t.Fatalf("a task pinned to another machine woke this one: %v -> %v", first, at)
 	}
 }

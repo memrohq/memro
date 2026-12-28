@@ -25,6 +25,7 @@ const (
 func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MachineID   string                    `json:"machine_id"`
+		Host        string                    `json:"host"`
 		Changed     bool                      `json:"changed"`
 		Reconnected bool                      `json:"reconnected"`
 		ProjectIDs  []string                  `json:"project_ids"`
@@ -340,7 +341,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	for _, lease := range req.Leases {
 		sessions = append(sessions, lease.Session)
 	}
-	tasksReadyAt, err := s.store.TasksReadyAt(r.Context(), teamScope, req.MachineID, sessions)
+	tasksReadyAt, err := s.store.TasksReadyAt(r.Context(), teamScope, strings.TrimSpace(req.Host), sessions)
 	if err != nil {
 		slog.Error("check ready tasks", "err", err)
 	}

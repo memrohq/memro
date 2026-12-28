@@ -35,6 +35,7 @@ import { createSearch } from "./local-search.js";
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
 const SYNC_FAST_MS = 250;
+const TASK_RETRY_MS = Number(process.env.MEMRO_TASK_RETRY_MS) || 5000;
 const SYNC_IDLE_MS = 10000; // heartbeat: the cloud forgets a machine silent for 30 s
 const FAST_GRACE_MS = 5 * 60 * 1000;
 const MAX_EVENTS = 1000;
@@ -384,6 +385,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ].filter(Boolean))].slice(0, 100);
     const payload = {
       machine_id: machine,
+      host: os.hostname(), // tasks are pinned by hostname (#544)
       changed,
       project_ids: projectIDs,
       leases: liveLeases.map((l) => ({
@@ -694,6 +696,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   // Agents that were already idle when a task was assigned to them (#311).
   let wakeBusy = false;
   let tasksReadyAt = null;
+  let taskWakeAt = 0;
   const wakeAgents = async () => {
     if (!cloud || closing || wakeBusy || !startsTasks()) return;
     const runs = c.controllableRuns(machine, {}).filter((run) => run.state === "idle" && run.workspace?.verified === true);
@@ -745,9 +748,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         done(answer);
         if (answer?.commands_queued) runnerDue = true;
         void runCommands();
-        // A ready task for an agent here changed: start it now, not at the next timed check (#544).
-        if (answer?.tasks_ready_at && answer.tasks_ready_at !== tasksReadyAt && !wakeBusy) {
+        // A ready task waits for an agent here: start it now, not at the next timed check (#544).
+        // shortcut: retried every few seconds while it waits, since only the pickup knows whether a run took it.
+        if (answer?.tasks_ready_at && (answer.tasks_ready_at !== tasksReadyAt || Date.now() - taskWakeAt >= TASK_RETRY_MS) && !wakeBusy) {
           tasksReadyAt = answer.tasks_ready_at;
+          taskWakeAt = Date.now();
           void wakeAgents();
         }
         lastSync = { status: res.status, reason: rejectedEventsStatus == null ? "" : `events were rejected with HTTP ${rejectedEventsStatus}; retry without events succeeded` };

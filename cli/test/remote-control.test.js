@@ -14,6 +14,7 @@ import { execFile } from "../src/child.js";
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-remote-control-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
+process.env.MEMRO_TASK_RETRY_MS = "300";
 const { createCoordinator, serve, startRemoteRunner } = await import("../src/local.js");
 const { canonicalJson } = await import("../src/remote-runner.js");
 
@@ -162,7 +163,7 @@ test("memro-cli local remote changes only its own setting", async () => {
 
 test.after(() => fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
 
-test("a ready task for an idle agent here starts at the next sync, once per change (#544)", async (t) => {
+test("a ready task for an agent here starts at the next sync, and again once a busy agent goes idle (#544)", async (t) => {
   settings({ start_tasks: true });
   let readyAt = null;
   const pickups = [];
@@ -174,16 +175,22 @@ test("a ready task for an idle agent here starts at the next sync, once per chan
       return Response.json({ claims: [] });
     } });
   t.after(() => s.close());
-  claim(s.coordinator, "idle", { workspace: { verified: true } });
   const sync = async () => { const n = syncs.length; await s.tick(true); await until(() => syncs.length > n); await new Promise((r) => setTimeout(r, 20)); };
+  claim(s.coordinator, "idle", { workspace: { verified: true } });
   await sync();
+  assert.equal(syncs.at(-1).host, os.hostname(), "tasks are pinned by hostname");
   assert.equal(pickups.length, 0, "no ready task");
   readyAt = "2026-12-28T17:00:00Z";
   await sync();
   assert.deepEqual(pickups, [[session]]);
   await sync();
-  assert.equal(pickups.length, 1, "the same task change wakes once");
+  assert.equal(pickups.length, 1, "the same task is not retried at once");
+  claim(s.coordinator, "working", { workspace: { verified: true } });
   readyAt = "2026-12-28T17:00:05Z";
   await sync();
-  assert.equal(pickups.length, 2);
+  assert.equal(pickups.length, 1, "a working agent is not woken");
+  claim(s.coordinator, "idle", { workspace: { verified: true } });
+  await new Promise((r) => setTimeout(r, 350));
+  await sync();
+  assert.deepEqual(pickups.at(-1), [session], "the waiting task is offered once the agent is idle");
 });
