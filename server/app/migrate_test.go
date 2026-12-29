@@ -29,7 +29,8 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	// Registered first, so it closes after the cleanups below have used it.
+	t.Cleanup(admin.Close)
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	role, password := "memro_app_"+suffix, "pw"+suffix
 	exec := func(sql string) {
@@ -89,5 +90,13 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 	defer owner.Close()
 	if err := owner.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'memories'").Scan(&tables); err != nil || tables != 1 {
 		t.Fatalf("memories table after owner migration: %d, %v", tables, err)
+	}
+	// The runtime role reads the owner's schema once granted, as a deployment does.
+	if _, err := owner.Exec(ctx, "GRANT USAGE ON SCHEMA public TO "+role+"; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "+role); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := limited(owned).QueryRow(ctx, "SELECT count(*) FROM memories").Scan(&n); err != nil {
+		t.Fatalf("limited role reading memories: %v", err)
 	}
 }
