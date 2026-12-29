@@ -171,13 +171,15 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
     const details = row.overlaps.map((x) => x.planned === x.with_path
       ? oneLine(x.planned) : `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
     const who = oneLine(row.session), branch = oneLine(row.branch);
-    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` \`memro send ${who} "<message>"\`.` : "";
+    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`memro send ${who} "<message>"\`.` : "";
     const what = row.plan && row.changed ? "has overlapping plans and active edits"
       : row.changed ? "is already changing overlapping files"
       : row.plan ? "is planning overlapping files" : "has an overlapping claim";
     notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}.${reply}`);
   }
-  notes.push(...fileOrder(overlaps, claims, repo, repoID));
+  const order = fileOrder(overlaps, claims, repo, repoID);
+  if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
+  notes.push(...order);
   return notes.join("\n");
 }
 

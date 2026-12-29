@@ -91,7 +91,7 @@ test("another agent's session, branch and paths can't add lines or commands to t
   assert.doesNotMatch(note, /\n/, "one line per overlap");
   assert.doesNotMatch(note, /\u001b/);
   assert.doesNotMatch(note, /memro send/, "no command suggested for an odd session id");
-  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /memro send codex:ok/);
+  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /Coordinate with `memro send codex:ok/);
 });
 
 test("plan request is shown once per task and returns for a new task", () => {
@@ -202,7 +202,8 @@ test("a plan never awards priority from expired, ambiguous or unrelated evidence
     [hold, {...hold, session_id: "codex:peer"}], [hold, {...hold, session_id: "codex:peer", expires_at: undefined}]]) {
     const note = planPrompt({ repo: "shop", repoID: "r", paths: ["cart.js"], session: "codex:me", claims: [plan, ...claims] });
     assert.match(note, /cart\.js/);
-    assert.doesNotMatch(note, /should go first|Work on another part first/);
+    assert.doesNotMatch(note, /should go first/);
+    assert.equal(note.match(/Work on another part first/g)?.length, 1);
   }
 });
 
@@ -214,5 +215,5 @@ test("file order groups exact holds and leaves the rest of a directory unassigne
   assert.match(note, /codex:peer holds src\/a\.js, src\/b\.js and should go first/);
   assert.doesNotMatch(note, /src\/c\.js/);
   assert.doesNotMatch(planPrompt({ ...options, paths: ["src"] }), /should go first/);
-  assert.doesNotMatch(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), /should go first/);
+  assert.equal(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), "");
 });
