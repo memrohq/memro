@@ -2516,9 +2516,16 @@ test("compaction restores the latest correction for the active pool attempt even
   assert.match(note, /tsk_pool .*Use cents for totals/);
   assert.doesNotMatch(note, /Old correction|Different attempt|\x07|task done tsk_pool|tsk_4|tsk_5/);
   assert.equal(urls.filter((url) => url.endsWith("/tsk_pool/events")).length, 1);
+  pool.state = "running";
+  assert.doesNotMatch(await recover(), /Use cents/);
+  assert.equal(urls.filter((url) => url.endsWith("/events")).length, 1, "ordinary starts skip history");
+  pool.result = { commit: "123abc", tests: { status: "passed" } };
+  assert.match(await recover(), /tsk_pool .*Use cents for totals.*123abc.*Reported tests: passed/);
+  pool.attempt.attempt_id = "retry";
+  assert.doesNotMatch(await recover(), /Use cents|123abc|Reported tests/, "no prior-attempt submission");
   pool.attempt.worker.session = "codex:other";
   assert.doesNotMatch(await recover(), /tsk_pool|Use cents/);
-  assert.equal(urls.filter((url) => url.endsWith("/events")).length, 1);
+  assert.equal(urls.filter((url) => url.endsWith("/events")).length, 3);
 });
 
 test("compaction prioritizes in-flight work and avoids invalid finish instructions", async () => {
