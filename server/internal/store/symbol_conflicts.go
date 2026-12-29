@@ -49,9 +49,24 @@ type usedSymbol struct {
 	UsedIn    string  `json:"used_in"`
 }
 
+// A snapshot is an optional deduplication hint. Malformed metadata must
+// leave the rest of a valid symbol card available for conflict checks.
+type symbolSnapshot string
+
+func (s *symbolSnapshot) UnmarshalJSON(raw []byte) error {
+	*s = ""
+	var digest string
+	if json.Unmarshal(raw, &digest) == nil && len(digest) == 32 {
+		if _, err := hex.DecodeString(digest); err == nil {
+			*s = symbolSnapshot(digest)
+		}
+	}
+	return nil
+}
+
 type symbolCard struct {
 	taskAgentStatus
-	Snapshot    string          `json:"symbol_snapshot"`
+	Snapshot    symbolSnapshot  `json:"symbol_snapshot"`
 	RepoID      string          `json:"repo_id"`
 	Definitions []changedSymbol `json:"changed_symbols"`
 	Uses        []usedSymbol    `json:"used_symbols"`
@@ -213,11 +228,6 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 			strings.TrimSpace(card.Repo) == "" || strings.TrimSpace(card.Branch) == "" {
 			return
 		}
-		if len(card.Snapshot) != 32 {
-			card.Snapshot = ""
-		} else if _, err := hex.DecodeString(card.Snapshot); err != nil {
-			card.Snapshot = ""
-		}
 		card.RepoID = cmp.Or(repoID, card.RepoID)
 		cards[id] = &card
 	}
@@ -239,8 +249,9 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 		}
 		delete(latest, p.Session)
 		// Synced history retains the sender's start time, but release uses
-		// the database clock. A fast sender must not revive the same run.
-		restarted := l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt) && p.Since.After(l.CreatedAt)
+		// the database clock. The sender start is stable within a run but
+		// can move backwards between runs after a clock adjustment.
+		restarted := l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt) && !p.Since.Equal(l.CreatedAt)
 		if !terminalAgentState(statusOf(l.Status).State) || restarted {
 			add(p.Session, p.RepoID, p.Status)
 		}

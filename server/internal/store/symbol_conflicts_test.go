@@ -104,7 +104,11 @@ func TestSymbolConflictsLiveScope(t *testing.T) {
 		skewed := ended
 		skewed.CreatedAt = resumed.Since
 		count(0, []Lease{a}, []Presence{resumed}, skewed)
-		resumed.Since = resumed.Since.Add(time.Second)
+		// A fresh run may start earlier on the same clock after correction.
+		skewed.CreatedAt = now.Add(9 * time.Minute)
+		resumed.Since = now.Add(5 * time.Minute)
+		count(1, []Lease{a}, []Presence{resumed}, skewed)
+		resumed.Since = skewed.CreatedAt.Add(time.Second)
 		count(1, []Lease{a}, []Presence{resumed}, skewed)
 		count(1, []Lease{a}, []Presence{local}, b, ended)
 		ended.ScopeKey = "user:another"
@@ -169,6 +173,13 @@ func TestSymbolConflictsIgnoreIdenticalCommittedSnapshot(t *testing.T) {
 	stamp := func(l Lease, digest string) Lease {
 		l.Status = json.RawMessage(strings.Replace(string(l.Status), `"v":1`, `"v":1,"symbol_snapshot":"`+digest+`"`, 1))
 		return l
+	}
+	for _, invalid := range []string{"123", "true", "{}", "[]", "null"} {
+		bad := a
+		bad.Status = json.RawMessage(strings.Replace(string(a.Status), `"v":1`, `"v":1,"symbol_snapshot":`+invalid, 1))
+		if got := SymbolConflicts(symbolScope, []Lease{bad, b}, nil, nil); len(got) != 1 {
+			t.Errorf("invalid snapshot %s dropped a conflict", invalid)
+		}
 	}
 	digest := strings.Repeat("a", 32)
 	for _, tc := range []struct {
