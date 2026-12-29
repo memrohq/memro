@@ -1,12 +1,15 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build vector_storage
+
 package engine
 
 import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -21,8 +24,14 @@ import (
 // Compare fresh storage layouts using the same memories, vectors and queries.
 // This is an opt-in PostgreSQL microbenchmark, separate from end-to-end recall.
 func TestVectorStorage(t *testing.T) {
-	if os.Getenv("MEMRO_VECTOR_STORAGE") != "1" {
-		t.Skip("set MEMRO_VECTOR_STORAGE=1 on a disposable pgvector database")
+	dims := 512
+	if raw := os.Getenv("MEMRO_VECTOR_DIMS"); raw != "" {
+		switch raw {
+		case "384", "512", "1024", "1536":
+			dims, _ = strconv.Atoi(raw)
+		default:
+			t.Fatalf("unsupported MEMRO_VECTOR_DIMS %q", raw)
+		}
 	}
 	ctx := t.Context()
 	tx, err := testdb.Pool(t).Begin(ctx)
@@ -57,6 +66,9 @@ func TestVectorStorage(t *testing.T) {
 	const samples = 20
 	baseline := make([][]hit, len(sizes)*samples)
 	layouts := []string{"default", "3000"}
+	if os.Getenv("MEMRO_VECTOR_WIDE") == "1" {
+		layouts = append(layouts, "7000")
+	}
 	if os.Getenv("MEMRO_VECTOR_REVERSE") == "1" {
 		slices.Reverse(layouts)
 	}
@@ -65,18 +77,18 @@ func TestVectorStorage(t *testing.T) {
 		// the original relation, including any rows other tests left behind.
 		exec("SAVEPOINT layout")
 		exec("TRUNCATE memory_embeddings")
-		exec("DROP INDEX IF EXISTS memory_embeddings_cosine_512")
+		exec("DROP INDEX IF EXISTS memory_embeddings_cosine_" + strconv.Itoa(dims))
 		if layout == "default" {
 			exec("ALTER TABLE memory_embeddings RESET (toast_tuple_target)")
 		} else {
-			exec("ALTER TABLE memory_embeddings SET (toast_tuple_target=3000)")
+			exec("ALTER TABLE memory_embeddings SET (toast_tuple_target=" + layout + ")")
 		}
 		exec("SELECT setseed(0.31)")
 		start := time.Now()
 		for i, id := range owners {
 			exec(`INSERT INTO memory_embeddings(memory_id,tenant_id,agent_id,model,dims,embedding)
- SELECT m.id,$1,$2,'fixture',512,ARRAY(SELECT (random()-0.5)::real FROM generate_series(1,512) WHERE m.id IS NOT NULL)::vector
- FROM (SELECT id FROM memories WHERE tenant_id=$1 AND agent_id=$2 ORDER BY id LIMIT $3) m`, id, id.String(), sizes[i])
+ SELECT m.id,$1,$2,'fixture',$4,ARRAY(SELECT (random()-0.5)::real FROM generate_series(1,$4::int) WHERE m.id IS NOT NULL)::vector
+ FROM (SELECT id FROM memories WHERE tenant_id=$1 AND agent_id=$2 ORDER BY id LIMIT $3) m`, id, id.String(), sizes[i], dims)
 		}
 		seed := time.Since(start)
 		exec("ANALYZE memory_embeddings")
@@ -94,14 +106,32 @@ func TestVectorStorage(t *testing.T) {
 		if !rls && os.Getenv("MEMRO_REQUIRE_RLS") == "true" {
 			t.Fatal("RLS required on both tables")
 		}
-		t.Logf("layout=%s rls=%t seed=%v heap=%d toast=%d total=%d", layout, rls, seed, heap, toast, total)
+		t.Logf("dims=%d layout=%s rls=%t seed=%v heap=%d toast=%d total=%d", dims, layout, rls, seed, heap, toast, total)
 		for i, id := range owners {
 			exec("SELECT set_config('memro.agent_id',$1,true),set_config('memro.tenant_id',$1,true),set_config('memro.team_id','',true)", id.String())
 			q := domain.SearchQuery{AgentID: id.String(), ProjectID: "board"}
 			rng := rand.New(rand.NewPCG(11, 19))
+			// Measure a read that needs model metadata but no embedding values.
+			// Wider rows can make these scans more expensive.
+			var metadata []time.Duration
+			for j := -1; j < samples; j++ {
+				var count int
+				start := time.Now()
+				err := tx.QueryRow(ctx, `SELECT count(*) FROM memory_embeddings
+                    WHERE tenant_id=$1 AND agent_id=$2 AND model='fixture' AND dims=$3`, id, id.String(), dims).Scan(&count)
+				took := time.Since(start)
+				if err != nil || count != sizes[i] {
+					t.Fatalf("metadata rows=%d: %v", count, err)
+				}
+				if j >= 0 {
+					metadata = append(metadata, took)
+				}
+			}
+			slices.Sort(metadata)
+			t.Logf("metadata dims=%d layout=%s size=%d p50=%v p95=%v", dims, layout, sizes[i], metadata[samples/2-1], metadata[samples*95/100-1])
 			var elapsed []time.Duration
 			for j := -1; j < samples; j++ {
-				vec := make([]float32, 512)
+				vec := make([]float32, dims)
 				for k := range vec {
 					vec[k] = rng.Float32() - 0.5
 				}
@@ -133,7 +163,7 @@ func TestVectorStorage(t *testing.T) {
 				elapsed = append(elapsed, took)
 			}
 			slices.Sort(elapsed)
-			t.Logf("layout=%s size=%d p50=%v p95=%v", layout, sizes[i], elapsed[samples/2-1], elapsed[samples*95/100-1])
+			t.Logf("dims=%d layout=%s size=%d p50=%v p95=%v", dims, layout, sizes[i], elapsed[samples/2-1], elapsed[samples*95/100-1])
 		}
 		exec("ROLLBACK TO layout; RELEASE layout")
 	}
