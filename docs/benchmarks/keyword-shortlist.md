@@ -101,3 +101,26 @@ establish general retrieval quality or production latency. The original query
 missed the answer faster, and the revised engine still exceeded 100 ms p95.
 Background hybrid recall p95 was 217, 261 and 255 ms respectively. Save p99
 was 69, 61 and 140 ms. The tail of write latency warrants further measurement.
+
+### Write volume and tail latency
+
+The rare probe prints `cluster_wal_bytes`, the change in PostgreSQL's write-ahead
+log insertion position during the waves. Use an isolated PostgreSQL instance.
+The value includes background maintenance and activity in other databases on
+that instance. Fixture loading and the two measurement queries are outside
+the timed operations and the reported pool acquisition counts.
+
+A diagnostic replay traced connection acquisition for each of 7,000 saves.
+On the reservation with per-query planning, 45 of the slowest 70 saves fell
+in wave five. Among those 70, median acquisition took 156 ms and median
+total time was 159 ms. Sampling database activity in a separate run found
+access-counter updates waiting on WAL writes, as well as inserts waiting
+for table extension. The slow waves varied between runs.
+
+A disposable-database comparison retained all 71,200 access increments
+(including warmups) and all 100 first-place matches in both cases.
+With the standard indexes the burst generated 255 MB of WAL. Omitting the
+two indexes on access count and last access time in a test database reduced
+that to 48 MB. Save p99 nevertheless rose from 102 to 184 ms in that pair.
+Lower write volume alone did not establish a latency improvement. No index
+or server setting changed in Memro.

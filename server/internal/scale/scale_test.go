@@ -229,6 +229,7 @@ func TestScale(t *testing.T) {
 			foreground := small
 			var target uuid.UUID
 			var first int
+			var startLSN string
 			if rare {
 				count := setting("SCALE_RARE_ROWS", 1000000)
 				if count <= 5000 {
@@ -243,6 +244,9 @@ func TestScale(t *testing.T) {
 				exec(`INSERT INTO memories(id,agent_id,tenant_id,content,memory_type,visibility,project_id)
  VALUES ($1,$2,$3,'Zirconium controls billing retries','semantic','private','board')`, target, foreground.id, foreground.tenant)
 				exec("ANALYZE memories; ANALYZE memory_keyword_stats")
+				// WAL is cluster-wide. Measure only the burst on an isolated
+				// server, outside the timed calls and pool acquisition counts.
+				must(pool.QueryRow(ctx, "SELECT pg_current_wal_insert_lsn()::text").Scan(&startLSN))
 			}
 			before := pool.Stat()
 			fmt.Printf("BURST pool=%d reserve=%s\n", cfg.MaxConns, reserve)
@@ -288,6 +292,9 @@ func TestScale(t *testing.T) {
 			})
 			after := pool.Stat()
 			if rare {
+				var walBytes int64
+				must(pool.QueryRow(ctx, "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::text::pg_lsn)::bigint", startLSN).Scan(&walBytes))
+				fmt.Printf("BURST cluster_wal_bytes=%d\n", walBytes)
 				fmt.Printf("BURST rare rank-one=%d/%d\n", first, waves)
 				if first != waves {
 					t.Errorf("lost rare fact in %d waves", waves-first)
