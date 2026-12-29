@@ -51,7 +51,7 @@ func (s *Store) TaskSuggestions(ctx context.Context, taskScope, scope, repo stri
  )
  SELECT session,coalesce(repo_id,''),coalesce(parent,''),status FROM live
  WHERE NOT EXISTS (SELECT 1 FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id
- WHERE t.scope_key=$3 AND a.status='current' AND a.session=live.session)`, scope, PresenceFresh, taskScope)
+ WHERE t.scope_key=$3 AND a.status='current' AND a.lease_expires_at>now() AND a.session=live.session)`, scope, PresenceFresh, taskScope)
 	if err != nil {
 		return nil, err
 	}

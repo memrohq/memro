@@ -92,6 +92,16 @@ func TestTaskSuggestions(t *testing.T) {
 	if strings.Contains(string(body), "codex:synced") || !strings.Contains(string(body), "codex:direct") {
 		t.Fatalf("busy worker suggested: %s", body)
 	}
+	// Expiry is normally reconciled on task reads. Suggestions must not
+	// depend on a separate reader visiting the expired task first.
+	if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_task_attempts SET lease_expires_at=now()-interval '1 second' WHERE task_id=$1`, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = taskCall(e, member.key, "claude-code:lead", "GET", path, nil)
+	e.must(200, code, body, "expired attempt")
+	if !strings.Contains(string(body), "codex:synced") {
+		t.Fatalf("expired attempt still hides idle session: %s", body)
+	}
 	grantCoordinationProject(t, e, owner, repo, member, false)
 	code, body = taskCall(e, member.key, "claude-code:lead", "GET", path, nil)
 	e.must(403, code, body, "revoked")
