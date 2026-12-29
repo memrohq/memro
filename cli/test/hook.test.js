@@ -2528,6 +2528,43 @@ test("compaction restores the latest correction for the active pool attempt even
   assert.equal(urls.filter((url) => url.endsWith("/events")).length, 3);
 });
 
+test("compaction restores only an unambiguous owned task's working memory", async (t) => {
+  const old = process.env.MEMRO_TASK_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.MEMRO_TASK_ID;
+    else process.env.MEMRO_TASK_ID = old;
+  });
+  delete process.env.MEMRO_TASK_ID;
+  const session = "codex:restored";
+  writeState(session, { repo: "shop", branch: "fix" });
+  const owned = { id: "tsk_active", state: "running", title: "Invoice", assignee: session,
+    attempt: { attempt_id: "att_live", worker: { session } } };
+  const stale = { ...owned, id: "tsk_old", attempt: { attempt_id: "att_new", worker: { session: "codex:other" } } };
+  const tasks = [owned, stale, { id: "tsk_next", state: "ready", title: "Another job", assignee: session }];
+  const keys = [];
+  let missing = false;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const key = new URL(url).searchParams.get("key");
+    if (key) keys.push(key);
+    const data = key ? { lines: missing && key === owned.id ? [] : [{ kind: "decision", text: "Note for " + key }] }
+      : url.includes("?assignee=") ? { tasks } : tasks.find((task) => url.endsWith("/" + task.id));
+    return { ok: true, json: async () => data };
+  });
+  const recover = async () => (await recoveryNote(cfg, session)).hookSpecificOutput.additionalContext;
+  assert.match(await recover(), /Note for tsk_active/);
+  missing = true;
+  assert.match(await recover(), /Note for shop@fix/, "retain branch notes if no task notes exist");
+  missing = false;
+  owned.state = "claimed";
+  process.env.MEMRO_TASK_ID = stale.id;
+  assert.match(await recover(), /Note for tsk_active/);
+  assert.ok(!keys.includes(stale.id), "never fetch a reassigned task's notes");
+  tasks.push({ ...owned, id: "tsk_second" });
+  assert.match(await recover(), /Note for shop@fix/);
+  process.env.MEMRO_TASK_ID = "tsk_second";
+  assert.match(await recover(), /Note for tsk_second/);
+});
+
 test("compaction prioritizes in-flight work and avoids invalid finish instructions", async () => {
   const session = "codex:resume";
   const tasks = ["queued", "ready", "running", "waiting_for_input", "review_required", "changes_requested"]
