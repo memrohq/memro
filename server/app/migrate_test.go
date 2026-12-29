@@ -24,6 +24,11 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 	if base == "" {
 		t.Skip("MEMRO_TEST_DATABASE_URL not set")
 	}
+	// The test swaps the database and user in the URL; a keyword string such
+	// as "host=... dbname=..." has no URL form to edit.
+	if !strings.HasPrefix(base, "postgres://") && !strings.HasPrefix(base, "postgresql://") {
+		t.Skip("needs a postgres:// URL in MEMRO_TEST_DATABASE_URL")
+	}
 	ctx := context.Background()
 	admin, err := pgxpool.New(ctx, base)
 	if err != nil {
@@ -40,7 +45,11 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 		}
 	}
 	exec("CREATE ROLE " + role + " LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '" + password + "'")
-	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP ROLE IF EXISTS "+role) })
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP ROLE IF EXISTS "+role); err != nil {
+			t.Error("drop role:", err)
+		}
+	})
 
 	dsn := func(dbname, user, pass string) string {
 		u, err := url.Parse(base)
@@ -48,6 +57,11 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 			t.Fatal(err)
 		}
 		u.Path = "/" + dbname
+		// A dbname in the query would win over the path and point at the wrong database.
+		q := u.Query()
+		q.Del("dbname")
+		q.Del("database")
+		u.RawQuery = q.Encode()
 		if user != "" {
 			u.User = url.UserPassword(user, pass)
 		}
@@ -58,7 +72,9 @@ func TestMigrateAsOwnerWhileServingAsLimitedRole(t *testing.T) {
 		exec("CREATE DATABASE " + pgx.Identifier{name}.Sanitize() + " TEMPLATE template0")
 		exec("GRANT CONNECT ON DATABASE " + pgx.Identifier{name}.Sanitize() + " TO " + role)
 		t.Cleanup(func() {
-			_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+			if _, err := admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)"); err != nil {
+				t.Error("drop database:", err)
+			}
 		})
 		return name
 	}

@@ -95,4 +95,18 @@ All settings are environment variables. The common ones:
 | `MIGRATE_ON_STARTUP` | `true` | Apply database migrations at start |
 | `CONNECTOR_ENCRYPTION_KEY`, `SLACK_*`, `GITHUB_*` | | Slack and GitHub connectors; see [Connectors](connectors.md#setting-up-the-connectors-self-hosting) |
 
+**Running the server as a limited role.** With `MIGRATE_DATABASE_URL` set to the owner, create the server's role once and grant it what it uses, including tables that later migrations add (run as the owner, here `memro`):
+
+```sql
+CREATE ROLE memro_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '<password>';
+GRANT CONNECT ON DATABASE memro TO memro_app;
+GRANT USAGE ON SCHEMA public TO memro_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO memro_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO memro_app;
+```
+
+Then set `DATABASE_URL` to `memro_app`. Row-level security does not apply to superusers, `BYPASSRLS` roles or the table owner, so this is what makes it take effect.
+
 The full list with comments is in [.env.example](../.env.example).
