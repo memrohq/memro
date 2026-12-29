@@ -197,9 +197,8 @@ func testHandoff(t *testing.T, local bool) {
 	}
 	// Guard against a silent cloud fallback. Both installed hooks must put
 	// an agent card on the team board through their own local coordinator.
-	if local {
-		hook(lead, "UserPromptSubmit")
-		hook(worker, "UserPromptSubmit")
+	waitForCards := func(workerSince int64) {
+		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
 		for {
 			rows, err := e.st.FreshPresence(t.Context(), "team:"+team.String(), "")
@@ -207,19 +206,35 @@ func testHandoff(t *testing.T, local bool) {
 				t.Fatal(err)
 			}
 			machines := map[string]string{}
+			var workerEvent int64
 			for _, row := range rows {
 				if row.Resource == "agents/"+row.Session {
 					machines[row.Session] = row.Machine
+					if row.Session == worker && row.Machine == "codex-machine" {
+						var status struct {
+							EventAt int64 `json:"event_at_ms"`
+						}
+						if err := json.Unmarshal(row.Status, &status); err != nil {
+							t.Fatal(err)
+						}
+						workerEvent = status.EventAt
+					}
 				}
 			}
-			if machines[lead] == "claude-code-machine" && machines[worker] == "codex-machine" {
+			if machines[lead] == "claude-code-machine" && workerEvent >= workerSince {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("missing local agent presence: %v", machines)
+				t.Fatalf("missing fresh local agent presence: %v, worker event %d, need >= %d", machines, workerEvent, workerSince)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+	if local {
+		since := time.Now().UnixMilli()
+		hook(lead, "UserPromptSubmit")
+		hook(worker, "UserPromptSubmit")
+		waitForCards(since)
 	}
 	// A direct assignment is picked up by the worker at the end of its turn.
 	direct := task(lead, "add", "Check delivery", "--repo", "memro", "--base", "release", "--test", "npm test", "--brief", "Check inbox delivery", "--assign", worker)
@@ -279,6 +294,14 @@ func testHandoff(t *testing.T, local bool) {
 	// recover the feedback only while that revision still needs changes.
 	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || strings.Contains(got, "task done "+review.ID) {
 		t.Fatalf("lost correction after compaction: %s", got)
+	}
+	if local {
+		// Compaction reads the recovery note without publishing status. A
+		// new prompt must reach the replacement coordinator. A replayed
+		// card can advance the sync clock but keeps its original event time.
+		since := time.Now().UnixMilli()
+		hook(worker, "UserPromptSubmit")
+		waitForCards(since)
 	}
 	resume()
 	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || !strings.Contains(got, "(running)") {
