@@ -135,69 +135,79 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	trusted := make(map[uuid.UUID]bool)
 	var vec []float32
 	var hits []keywordHit
-	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
+	parallel := mode == "hybrid" && e.embed != nil && e.embed.Enabled()
+	if parallel {
 		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
-	} else {
-		if mode != "keyword" {
-			vec = e.queryEmbedding(ctx, q.Query)
-		}
-		if mode != "semantic" || vec == nil {
-			hits, err = e.keywordHits(ctx, q, tenantID, depth)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	var semantic []uuid.UUID
-	if vec != nil {
-		semantic, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
 		if err != nil {
 			return nil, err
 		}
+	} else if mode != "keyword" {
+		vec = e.queryEmbedding(ctx, q.Query)
 	}
-	keyword := make([]uuid.UUID, len(hits))
-	for i, h := range hits {
-		keyword[i] = h.id
-		trusted[h.id] = h.trusted
-	}
-	if q.QueryDecomposition {
-		for _, part := range decomposeQuery(q.Query) {
-			subQuery := q
-			subQuery.Query = part
-			if mode != "keyword" {
-				partVector := e.queryEmbedding(ctx, part)
-				if partVector != nil {
-					ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
-					if searchErr != nil {
-						return nil, searchErr
+
+	var order []uuid.UUID
+	var scores, selectionScores map[uuid.UUID]float32
+	var reranked bool
+	rank := func(ctx context.Context) error {
+		if !parallel && (mode != "semantic" || vec == nil) {
+			var err error
+			hits, err = e.keywordHits(ctx, q, tenantID, depth)
+			if err != nil {
+				return err
+			}
+		}
+		var semantic []uuid.UUID
+		if vec != nil {
+			var err error
+			semantic, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
+			if err != nil {
+				return err
+			}
+		}
+		keyword := make([]uuid.UUID, len(hits))
+		for i, h := range hits {
+			keyword[i] = h.id
+			trusted[h.id] = h.trusted
+		}
+		if q.QueryDecomposition {
+			for _, part := range decomposeQuery(q.Query) {
+				subQuery := q
+				subQuery.Query = part
+				if mode != "keyword" {
+					partVector := e.queryEmbedding(ctx, part)
+					if partVector != nil {
+						ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
+						if searchErr != nil {
+							return searchErr
+						}
+						semantic = append(semantic, ids...)
 					}
-					semantic = append(semantic, ids...)
 				}
-			}
-			if mode != "semantic" || vec == nil {
-				kw, searchErr := e.keywordHits(ctx, subQuery, tenantID, depth)
-				if searchErr != nil {
-					return nil, searchErr
-				}
-				for _, h := range kw {
-					trusted[h.id] = h.trusted
-					keyword = append(keyword, h.id)
+				if mode != "semantic" || vec == nil {
+					kw, searchErr := e.keywordHits(ctx, subQuery, tenantID, depth)
+					if searchErr != nil {
+						return searchErr
+					}
+					for _, h := range kw {
+						trusted[h.id] = h.trusted
+						keyword = append(keyword, h.id)
+					}
 				}
 			}
 		}
-	}
-	order, scores := fuseRRF(semantic, keyword, depth*2)
-	selectionScores := scores
-	reranked := false
-	if e.reranker != nil && len(order) > 0 {
-		rerankedOrder, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
-		if rerankErr != nil {
-			slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
-		} else {
-			order = rerankedOrder
-			selectionScores = rerankScores
-			reranked = true
+		order, scores = fuseRRF(semantic, keyword, depth*2)
+		selectionScores = scores
+		if e.reranker != nil && len(order) > 0 {
+			rerankedOrder, rerankScores, rerankErr := e.rerank(ctx, q, tenantID, order, scores)
+			if rerankErr != nil {
+				slog.Warn("local cross-encoder failed; keeping hybrid order", "err", rerankErr)
+			} else {
+				order = rerankedOrder
+				selectionScores = rerankScores
+				reranked = true
+			}
 		}
+		return nil
 	}
 	perSession := q.PerSession
 	if perSession <= 0 && q.AdaptiveDiversity && DetectQueryIntent(q.Query) == "aggregation" {
@@ -216,7 +226,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	}
 	var results []domain.SearchResult
 	var graphDiag *domain.GraphDiagnostics
-	err = e.rlspool.Within(ctx, func(txCtx context.Context) error {
+	load := func(txCtx context.Context) error {
 		meta, err := e.selectionMetadata(txCtx, order, q.ProjectID, perSession > 0 || q.MMRDiversity, q.MMRDiversity)
 		if err != nil {
 			return err
@@ -292,7 +302,22 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			}
 		}
 		return nil
-	})
+	}
+	// Keep connections free while waiting for a model. Ordinary recall has
+	// finished embedding by now, so ranking and hydration can share one scope.
+	if q.QueryDecomposition || e.reranker != nil {
+		if err := rank(ctx); err != nil {
+			return nil, err
+		}
+		err = e.rlspool.Within(ctx, load)
+	} else {
+		err = e.rlspool.Within(ctx, func(txCtx context.Context) error {
+			if err := rank(txCtx); err != nil {
+				return err
+			}
+			return load(txCtx)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}

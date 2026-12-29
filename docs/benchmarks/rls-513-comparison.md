@@ -4,9 +4,23 @@ The baseline and RLS run use the same scale harness, current-main base `1a0a46b5
 
 | Memories | Stage | Baseline p50 | Baseline p95 | RLS p50 | RLS p95 | p50 change | p95 change |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 10k | cold recall | 39.388 | 70.602 | 52.042 | 72.420 | +32.1% | +2.6% |
-| 10k | warm recall | 47.561 | 87.964 | 51.900 | 78.576 | +9.1% | -10.7% |
-| 100k | cold recall | 241.515 | 285.507 | 302.444 | 442.583 | +25.2% | +55.0% |
-| 100k | warm recall | 240.342 | 268.152 | 240.212 | 361.549 | -0.1% | +34.8% |
+| 10k | cold recall | 39.388 | 70.602 | 50.285 | 69.350 | +27.7% | -1.8% |
+| 10k | warm recall | 47.561 | 87.964 | 40.926 | 48.350 | -14.0% | -45.0% |
+| 100k | cold recall | 241.515 | 285.507 | 266.322 | 392.750 | +10.3% | +37.6% |
+| 100k | warm recall | 240.342 | 268.152 | 269.621 | 495.271 | +12.2% | +84.7% |
 
-The first RLS implementation wrapped each statement in its own transaction. `RLSPool.Within` now shares one transaction across the multi-statement result phase, and the identity-only revision lookup stays outside RLS. Recall SQL/op fell from 28 to 16 (43%) while remaining above the baseline 7. This single 100-sample run still shows higher recall latency, especially at 100k; repeat the paired benchmark on a production-like host before treating these local timings as a stable cost estimate.
+## Where the statements went
+
+The pgx tracer counts transaction control statements. Initially each of the seven reads ran its own `BEGIN`, one `SELECT` setting all three transaction-local scope values, and `COMMIT`. That added 21 statements, for 28 total.
+
+| Hybrid recall path | Reads | Scoped transactions | SQL/op |
+|---|---:|---:|---:|
+| Baseline | 7 | 0 | 7 |
+| Initial RLS | 7 | 7 | 28 |
+| Share result reads and use the identity table directly | 7 | 3 | 16 |
+| Share vector search with result reads | 7 | 2 | 13 |
+| Result cache hit | 1 | 0 | 1 |
+
+The revision lookup touches only `agent_identities`. Keyword retrieval runs in its own scoped transaction while the embedding request is in flight, so a slow model cannot hold a pool connection. Vector search and result reads then share a second transaction. Decomposition and reranking can require additional model calls and use separate scopes for candidate queries.
+
+Both scales measured 13 SQL/op on cold, warm and small-tenant recall, a 54% reduction from the initial RLS implementation. Both returned 10/10 for each recall check and zero stale top-ten results. Latency remains mixed, particularly the 100k warm p95. These are single local runs, not a reliable estimate of production latency. The scale harness used the PostgreSQL superuser, which bypasses policy evaluation even under FORCE RLS. These runs measure application scoping overhead. The separate non-superuser test checks policy enforcement.

@@ -162,6 +162,60 @@ func TestMemoryRLSScopesReads(t *testing.T) {
 	}
 }
 
+func TestRLSWithinReusesOnlyMatchingScope(t *testing.T) {
+	pool, tenant, a, b := revisionFixture(t)
+	rls := db.NewRLSPool(pool)
+	team := uuid.New()
+	ctx := db.WithRLSScope(t.Context(), tenant, a, &team)
+	stop := errors.New("roll back test write")
+	err := rls.Within(ctx, func(txCtx context.Context) error {
+		var first, second int64
+		var agent, teamSetting string
+		if err := rls.QueryRow(txCtx, `SELECT txid_current(), current_setting('memro.agent_id'),
+			current_setting('memro.team_id')`).Scan(&first, &agent, &teamSetting); err != nil {
+			return err
+		}
+		if agent != a || teamSetting != team.String() {
+			t.Fatalf("unexpected scope %s/%s", agent, teamSetting)
+		}
+		// Rebuilding an equivalent scope (as graph expansion does) is safe.
+		sameTeam := team
+		same := db.WithRLSScope(txCtx, tenant, a, &sameTeam)
+		if err := rls.Within(same, func(inner context.Context) error {
+			return rls.QueryRow(inner, "SELECT txid_current()").Scan(&second)
+		}); err != nil {
+			return err
+		}
+		if first != second {
+			t.Fatalf("nested operation changed transaction: %d -> %d", first, second)
+		}
+		for _, changed := range []context.Context{
+			db.WithRLSScope(txCtx, tenant, b, &team),
+			db.WithRLSScope(txCtx, uuid.New(), a, &team),
+			db.WithRLSScope(txCtx, tenant, a, nil),
+			db.WithRLSBypass(txCtx, "system:test", "scope change"),
+		} {
+			if _, err := rls.Exec(changed, "SELECT 1"); err == nil {
+				t.Fatal("query accepted a different scope inside Within")
+			}
+		}
+		if _, err := rls.Exec(txCtx, insertMemories, tenant, a, 1); err != nil {
+			return err
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("Within returned %v, want callback error", err)
+	}
+	var count int
+	if err := rls.QueryRow(ctx, "SELECT count(*) FROM memories WHERE tenant_id=$1", tenant).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("callback error committed %d memories", count)
+	}
+}
+
 const writers = 4
 const writesPerWorker = 50
 
