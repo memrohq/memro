@@ -113,6 +113,8 @@ function braces(source, go, deadline) {
       check(deadline);
       const start = i;
       if (!go) while (i < limit && modifiers.has(v[i]) && v[i + 1] !== "(") i++;
+      // A generator method's star precedes its name, after any modifiers.
+      if (!go && owner && v[i] === "*") i++;
       const flags = v.slice(start, i);
       const exported = go ? false : owner ? !flags.includes("private") : flags.includes("export");
       if (exported && !owner && v[i] === "{" && end[i]) {
@@ -133,10 +135,16 @@ function braces(source, go, deadline) {
       let parent = owner;
       if (go && keyword === "func" && v[j] === "(" && end[j]) {
         const receiver = v.slice(j + 1, end[j]);
+        // T and *T have different method sets. The receiver variable
+        // itself is local and must not affect the contract.
+        if (receiver.includes("*")) flags.push("*");
         parent = receiver.slice(0, receiver.includes("[") ? receiver.indexOf("[") : undefined).at(-1);
         j = next(j);
       }
-      if (v[j] === "*") j++;
+      if (v[j] === "*") {
+        if (!go && keyword === "function") flags.push("*");
+        j++;
+      }
       const name = v[j++];
       if (!name || !identifier.test(name)) { i = next(i); continue; }
       const visible = go ? publicGo(name) : exported;
@@ -179,7 +187,12 @@ function braces(source, go, deadline) {
         arrow = !expression;
         row.shape = text(j, eq);
         if (v[eq + 1] === "async") row.modifiers += " async";
-        j = expression ? value + (v[value + 1] === "(" ? 1 : 2) : value;
+        j = value;
+        if (expression) {
+          j++;
+          if (v[j] === "*") { row.modifiers += " *"; j++; }
+          if (identifier.test(v[j])) j++; // optional local function name
+        }
       }
       if (!arrow && !expression && !method && keyword !== (go ? "func" : "function")) { i = next(i); continue; }
       const generic = j;
@@ -320,7 +333,7 @@ function compare(file, previous, before, after) {
     const changed = changes.some(change => change !== "body");
     const id = changed && previous === file && row.kind !== "constant" &&
       !changes.includes("removed") && !changes.includes("renamed")
-      ? createHash("sha256").update(JSON.stringify(["memro-contract-v1", file, row.kind, row.name,
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v2", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
@@ -466,7 +479,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v2",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v3",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

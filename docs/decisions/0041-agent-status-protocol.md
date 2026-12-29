@@ -80,7 +80,9 @@ contract change wins when several definitions share that identity.
 
 A changed declaration may include `contract_id`, the first 32 lowercase hex
 digits of SHA-256 over a versioned JSON array of path, kind, name, owner,
-visibility, parameters, result, shape and modifiers. This omits the body.
+visibility, parameters, result, shape and modifiers. Version 2 includes Go
+pointer receivers and JavaScript generator markers in the modifiers. The
+body and receiver variable name are omitted.
 When both branches report the same unambiguous declaration at the same
 path, the board skips that caller warning. Missing or malformed IDs retain
 the warning. This hint never grants permission or changes file claims.

@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v2", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v3", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -215,4 +215,33 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   const logs = fs.readFileSync(path.join(process.env.MEMRO_HOOKS_DIR, "log.jsonl"), "utf8");
   assert.equal(logs.split("budget exhausted").length - 1, 1);
   assert.ok(!logs.includes(root));
+});
+
+test("Go pointer receivers and JavaScript generators change the caller contract", () => {
+  for (const [file, signature] of [
+    ["store.go", "package db\nfunc (s @Store[T]) Get(key string) string { return key }"],
+    ["store.go", "package db\nfunc (@Store) Get(key string) string { return key }"],
+    ["items.js", "export function@ items() {}"],
+    ["items.js", "export class Bucket { async @items() {} }"],
+    ["items.js", "export const items = function@ () {};"],
+    ["items.js", "export const items = function@ iterate() {};"],
+  ]) {
+    const before = signature.replace("@", ""), after = signature.replace("@", "*");
+    const declaration = source => symbolsInFile({ file, after: source }).find(r => r.name === "Get" || r.name === "items");
+    const plain = declaration(before);
+    const [changed] = symbolsInFile({ file, before, after });
+    assert.deepEqual(changed?.changes, ["modifiers"], signature);
+    assert.equal(changed.contract_changed, true);
+    assert.ok(changed.contract_id && plain.contract_id);
+    assert.notEqual(changed.contract_id, plain.contract_id, signature);
+    assert.equal(changed.contract_id, declaration(after).contract_id, signature);
+  }
+});
+
+test("renaming a receiver is quiet and a generator rename keeps its old caller name", () => {
+  const before = "package db\nfunc (s *Store[T]) Get() {}";
+  assert.deepEqual(symbolsInFile({ file: "db.go", before, after: before.replace("s *", "db *") }), []);
+  const [renamed] = symbolsInFile({ file: "items.js", before: "export function* items() {}", after: "export function* entries() {}" });
+  assert.equal(renamed.previous_name, "items");
+  assert.equal(renamed.contract_id, undefined);
 });
