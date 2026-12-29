@@ -161,7 +161,10 @@ var (
 // leaves "Ana is in the design team" alone.
 func changeReplaces(changeRaw, otherRaw string) bool {
 	change, other := cleanText(changeRaw), cleanText(otherRaw)
-	m := reChange.FindStringSubmatch(change)
+	return matchesChange(changeRaw, otherRaw, other, reChange.FindStringSubmatch(change))
+}
+
+func matchesChange(changeRaw, otherRaw, other string, m []string) bool {
 	if m == nil {
 		return false
 	}
@@ -201,7 +204,10 @@ func changeReplaces(changeRaw, otherRaw string) bool {
 // NearDuplicate reports whether two memories say the same thing in nearly the
 // same words: at least three content words each, and 80% of them shared.
 func NearDuplicate(a, b string) bool {
-	wa, wb := contentWords(a), contentWords(b)
+	return nearDuplicateWords(contentWords(a), contentWords(b))
+}
+
+func nearDuplicateWords(wa, wb map[string]bool) bool {
 	if len(wa) < 3 || len(wb) < 3 {
 		return false
 	}
@@ -297,7 +303,64 @@ func DetectContradiction(a, b string) float32 {
 // contradiction if isAggregation is true (since differing numbers across dates in aggregation
 // queries are distinct additive items rather than contradictions).
 func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
-	al, bl := cleanText(a), cleanText(b)
+	left, right := newComparison(a), newComparison(b)
+	return left.contradiction(&right, isAggregation)
+}
+
+// One comparison per result, local to a single recall. Parse each feature
+// only when its rule is reached. A nil match is also worth caching.
+type comparison struct {
+	raw, clean                  string
+	slots                       []factSlot
+	change                      []string
+	negated, positive, negative bool
+	slotted, parsed, quantified bool
+	words                       map[string]bool
+	quantityText                string
+	numbers                     []string
+}
+
+func newComparison(raw string) comparison {
+	return comparison{raw: raw, clean: cleanText(raw)}
+}
+
+func (c *comparison) contentWords() map[string]bool {
+	if c.words == nil {
+		c.words = contentWords(c.raw)
+	}
+	return c.words
+}
+
+func (c *comparison) factSlots() []factSlot {
+	if !c.slotted {
+		c.slots = factSlots(c.clean)
+		c.slotted = true
+	}
+	return c.slots
+}
+
+func (c *comparison) parse() {
+	if c.parsed {
+		return
+	}
+	c.parsed = true
+	c.change = reChange.FindStringSubmatch(c.clean)
+	c.negated = reNegation.MatchString(c.clean)
+	c.positive = rePositive.MatchString(c.clean)
+	c.negative = reNegative.MatchString(c.clean)
+}
+
+func (c *comparison) quantities() {
+	if c.quantified {
+		return
+	}
+	c.quantified = true
+	c.quantityText = reIdentifier.ReplaceAllString(c.clean, " ")
+	c.numbers = reDurationOrNumber.FindAllString(c.quantityText, -1)
+}
+
+func (left *comparison) contradiction(right *comparison, isAggregation bool) float32 {
+	al, bl := left.clean, right.clean
 	if al == bl || al == "" || bl == "" {
 		return 0
 	}
@@ -307,8 +370,8 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	// e.g. "user prefers TypeScript" vs "user prefers Python"
 	// Slots of the same kind are compared; "X is Y" and "X: Y" are one kind, so
 	// "the renewal owner is Marco" and "renewal owner: Ana" meet.
-	for _, sa := range factSlots(al) {
-		for _, sb := range factSlots(bl) {
+	for _, sa := range left.factSlots() {
+		for _, sb := range right.factSlots() {
 			if sa.kind == sb.kind && sa.subj == sb.subj && sa.val != sb.val &&
 				!strings.Contains(sa.val, sb.val) && !strings.Contains(sb.val, sa.val) {
 				return 0.75
@@ -318,13 +381,14 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 
 	// A change statement ("deploys moved to tuesdays") replaces an earlier
 	// statement of where or when the same subject was.
-	if changeReplaces(a, b) || changeReplaces(b, a) {
+	left.parse()
+	right.parse()
+	if matchesChange(left.raw, right.raw, bl, left.change) || matchesChange(right.raw, left.raw, al, right.change) {
 		return 0.75
 	}
 
 	// 2. Direct Negation with common root topic
-	negA, negB := reNegation.MatchString(al), reNegation.MatchString(bl)
-	if negA != negB {
+	if left.negated != right.negated {
 		stripNeg := func(s string) string {
 			return strings.Join(strings.Fields(reNegation.ReplaceAllString(s, " ")), " ")
 		}
@@ -341,9 +405,7 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	}
 
 	// 3. Sentiment / polarity flip
-	aPos, aNeg := rePositive.MatchString(al), reNegative.MatchString(al)
-	bPos, bNeg := rePositive.MatchString(bl), reNegative.MatchString(bl)
-	if (aPos && bNeg) || (aNeg && bPos) {
+	if (left.positive && right.negative) || (left.negative && right.positive) {
 		if sameClaim(al, bl, append(slices.Clone(positiveWords), negativeWords...)) {
 			return 0.7
 		}
@@ -362,9 +424,10 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	// miles at the park") is not enough.
 	// Identifiers ("invoice 1042", "#57") name different things; they aren't
 	// quantities that changed.
-	qa, qb := reIdentifier.ReplaceAllString(al, " "), reIdentifier.ReplaceAllString(bl, " ")
-	numsA := reDurationOrNumber.FindAllString(qa, -1)
-	numsB := reDurationOrNumber.FindAllString(qb, -1)
+	left.quantities()
+	right.quantities()
+	qa, qb := left.quantityText, right.quantityText
+	numsA, numsB := left.numbers, right.numbers
 	if len(numsA) > 0 && len(numsB) > 0 && !slices.ContainsFunc(numsA, func(n string) bool { return slices.Contains(numsB, n) }) {
 		if wordJaccard(reDurationOrNumber.ReplaceAllString(qa, " "), reDurationOrNumber.ReplaceAllString(qb, " ")) >= 0.6 {
 			return 0.75

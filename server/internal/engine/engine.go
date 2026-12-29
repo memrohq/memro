@@ -1198,28 +1198,46 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 		results[oi].SupersededBy = &newer
 	}
 
-	for i := 0; i < len(results); i++ {
-		for j := i + 1; j < len(results); j++ {
-			if hasDecisionParagraph(results[i].Content) || hasDecisionParagraph(results[j].Content) {
-				continue // Do not hide a paragraph based on one suspected change.
+	if len(results) < 2 {
+		return
+	}
+	type candidate struct {
+		comparison
+		at time.Time
+	}
+	var pair [2]candidate
+	facts := pair[:]
+	if len(results) > len(pair) {
+		facts = make([]candidate, len(results))
+	}
+	for i, r := range results {
+		if hasDecisionParagraph(r.Content) {
+			continue
+		}
+		facts[i].at = effectiveTime(r)
+		facts[i].comparison = newComparison(r.Content)
+	}
+	for i := range facts {
+		a := &facts[i]
+		if a.at.IsZero() {
+			continue
+		}
+		for j := i + 1; j < len(facts); j++ {
+			b := &facts[j]
+			if b.at.IsZero() || a.at.Equal(b.at) {
+				continue
 			}
-			conf := DetectContradictionWithIntent(results[i].Content, results[j].Content, agg)
+			conf := a.contradiction(&b.comparison, agg)
 			// A restatement makes the older copy redundant, except when counting
 			// ("how many tanks do I currently have"), where repeats are separate items.
-			if conf >= 0.7 || (!counting && NearDuplicate(results[i].Content, results[j].Content)) {
-				ti := effectiveTime(results[i])
-				tj := effectiveTime(results[j])
-				if !ti.IsZero() && !tj.IsZero() {
-					if ti.Before(tj) {
-						results[i].IsSuperseded = true
-						s := results[j].MemoryID
-						results[i].SupersededBy = &s
-					} else if tj.Before(ti) {
-						results[j].IsSuperseded = true
-						s := results[i].MemoryID
-						results[j].SupersededBy = &s
-					}
+			if conf >= 0.7 || (!counting && nearDuplicateWords(a.contentWords(), b.contentWords())) {
+				older, newer := i, j
+				if a.at.After(b.at) {
+					older, newer = j, i
 				}
+				results[older].IsSuperseded = true
+				id := results[newer].MemoryID
+				results[older].SupersededBy = &id
 			}
 		}
 	}
