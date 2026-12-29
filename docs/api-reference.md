@@ -1120,6 +1120,29 @@ returns 400 and a stale attempt returns 409 with `error: "stale_attempt"`.
 
 `approve` moves to `approved`; `changes` moves to `changes_requested`.
 
+### 🔒 `GET /coordination/tasks/{id}/recover`
+
+Run `memro task recover <id>` to inspect an attempt before deciding whether to
+offer the task back to the worker pool. Requires task read access and, for
+registered repos, project access. Like reading a task, this records overdue
+lease expiry. It never assigns work or applies a recovery decision.
+
+The response includes the task and attempt IDs, heartbeat and lease times,
+remaining attempts, and activity flags. It omits paths, messages and turn text.
+
+- `not_expired` means the task is outside recovery.
+- `check_worker` means a lease or synced presence is live, Memro saw a task turn
+  or reported write conflict within ten minutes, or a matching end report is missing.
+- `review_manually` covers pending questions, exhausted retries and other
+  cases requiring inspection.
+- `likely_abandoned` requires an expired running or claimed attempt, a terminal
+  report on the worker machine since its heartbeat (same session or supervised
+  child tagged with both task and attempt IDs), no live activity
+  or recent task turn, and a remaining retry. Only here is `suggest_retry` true.
+
+Session reports are advisory. Confirm the worker has stopped before using the
+printed retry command. The human-only POST below rechecks the attempt and limit.
+
 ### 🔒 `POST /coordination/tasks/{id}/recover`
 
 Human session only. `attempt_id` must match the attempt shown to the human; a

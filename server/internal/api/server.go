@@ -379,6 +379,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/tasks/{id}/question", s.coordinationTaskQuestion)
 	protected("POST /coordination/tasks/{id}/answer", s.coordinationTaskAnswer)
 	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
+	protected("GET /coordination/tasks/{id}/recover", s.coordinationTaskRecoveryPreview)
 	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
 	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
 	protected("POST /coordination/tasks/{id}/finish", s.coordinationTaskFinish)

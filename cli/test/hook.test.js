@@ -2604,3 +2604,20 @@ test("only the inbox reply command is suppressed on later agent messages", async
   assert.match(next, /not from the user/);
   assert.doesNotMatch(next, /To reply:/);
 });
+
+test("supervised terminal status carries the task and attempt only with intent sharing", async (t) => {
+  for (const [key, value] of Object.entries({ MEMRO_TASK_ID: "tsk_123", MEMRO_ATTEMPT_ID: "att_456" })) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  for (const share of [true, false]) {
+    fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: share }));
+    serve(inbox([]));
+    await handle(ev("SessionEnd"), cfg);
+    const status = calls.find((c) => c.route === "/coordination/claim").body.status;
+    assert.equal(status.state, "finished");
+    assert.equal(status.task_id, share ? "tsk_123" : undefined);
+    assert.equal(status.attempt_id, share ? "att_456" : undefined);
+  }
+});
