@@ -70,6 +70,7 @@ All settings are environment variables. The common ones:
 | Variable | Default | |
 |---|---|---|
 | `DATABASE_URL` | | Postgres with pgvector, required |
+| `MIGRATE_DATABASE_URL` | | Optional. Runs startup migrations as this role (the schema owner), so `DATABASE_URL` can be a role row-level security applies to: not a superuser, no `BYPASSRLS`, not the table owner |
 | `PORT` | `8081` | |
 | `BASE_URL` | `http://localhost:$PORT` | Public URL of the API, used in asset links |
 | `APP_URL` | `http://localhost:5173` | Dashboard URL, used by device login |
