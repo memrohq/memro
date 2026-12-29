@@ -391,19 +391,7 @@ test("task done stays quiet without working memory and a retry never repeats com
     } };
   await taskCommand(["done", "tsk_abc"], opts);
   assert.deepEqual(warnings, []);
-  // Simulate a lost receipt and use exactly the command the operator sees.
-  await taskCommand(["done", "tsk_abc"], { ...opts, fetchImpl: async url => {
-    if (url.endsWith("/working-memory/finish")) throw Error("lost receipt");
-    return jsonResponse({ id: "tsk_abc", state });
-  } });
-  const retry = warnings[0].match(/`memro task ([^`]+)`/)[1].split(" ");
-  assert.doesNotMatch(warnings[0], /acme|shop|fake/);
-  calls.length = 0;
-  for (const change of [{ project: "" }, { project: "other" }, { api: "https://other.test" }]) {
-    await assert.rejects(taskCommand(retry, { ...opts, ...change }), /original project/);
-  }
-  await assert.rejects(taskCommand(["retry-decisions", "tsk_abc"], opts), /Usage/);
-  assert.equal(calls.length, 0);
+  const retry = ["retry-decisions", "tsk_abc"];
   await assert.rejects(taskCommand(retry, opts), /working memory/i);
   missing = false;
   calls.length = 0;

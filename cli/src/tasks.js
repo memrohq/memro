@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import fs from "node:fs";
-import { createHash } from "node:crypto";
 import { spawnSync } from "./child.js";
 
 function defaultTargetBranch(cwd) {
@@ -214,10 +213,6 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
   }
   // Finishing the task notifies its creator. Retry only the separate,
   // deduplicated promotion so a temporary error cannot resend that notice.
-  // Deduplication is project-scoped. A retry from another checkout could
-  // create a second memory there. This checksum catches operator mistakes,
-  // while the API still authorizes each request with the current credentials.
-  const retryContext = () => createHash("sha256").update(JSON.stringify([api, id, project])).digest("hex").slice(0, 24);
   const saveDecisions = async (retry) => {
     const response = await fetchImpl(`${api}/coordination/working-memory/finish`, {
       method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
@@ -234,10 +229,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return receipt;
   };
   if (verb === "retry-decisions") {
-    if (args.length !== 2 || args[0] !== "--context" || !/^tsk_\w+$/.test(id)) {
-      throw new Error("Usage: memro task retry-decisions <id> --context <checksum>");
-    }
-    if (args[1] !== retryContext()) throw new Error("Retry in the original project with the same Memro server and task ID.");
+    if (args.length || !/^tsk_\w+$/.test(id)) throw new Error("Usage: memro task retry-decisions <id>");
     const task = await call(`/${id}`);
     if (!["completed", "cancelled"].includes(task?.state)) throw new Error("Only a finished task can retry saving decisions.");
     const saved = await saveDecisions(true);
@@ -260,7 +252,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     if (/^tsk_\w+$/.test(id)) {
       try { await saveDecisions(false); }
       catch {
-        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`memro task retry-decisions ${id} --context ${retryContext()}\`.`);
+        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`memro task retry-decisions ${id}\`.`);
       }
     }
     out(result);

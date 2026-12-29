@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/auth"
@@ -689,6 +690,15 @@ func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *
 		return nil, false
 	}
 	if err := s.store.InsertMemory(ctx, m); err != nil {
+		// A concurrent finisher can win after the task decision lookup.
+		// Only the insert winner may enqueue, charge, audit or notify.
+		var pgErr *pgconn.PgError
+		if action == "memory.promote" && errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memories_pkey" {
+			if existing, lookupErr := s.store.GetMemory(ctx, m.ID, a.ID, a.TenantID); lookupErr == nil && existing != nil {
+				existing.Deduplicated = true
+				return existing, true
+			}
+		}
 		slog.Error("store memory", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to store memory")
 		return nil, false
