@@ -40,3 +40,64 @@ Run the [scale benchmark](engine-scale.md) with 10,000 rows, 32 dimensions, 100 
 | mixed | 95.020 / 271.567 / 275.581 | 60.115 / 184.634 / 187.139 |
 
 An earlier version applied the 5,000-row limit only after excluding reserved rows. Cold p95 reached 185.61 ms against 92.16 ms on a loaded machine. Limiting the ordinary matches before exclusion also bounds the input to that join. In a separate 100-query replay this version measured 28.54 ms cold p95. Machine load changed between runs, so these numbers cannot establish a speedup. Uncached recall still used seven SQL statements and cached recall one.
+
+## Rank one under concurrent load
+
+The ordinary mixed burst checks page size. This additional probe checks the
+identity of the first result. One account has a backlog of deployment reports
+and a single note about zirconium inserted last. Each wave invalidates that
+account's cache and runs the same keyword search for `deployment zirconium`
+alongside 70 hybrid recalls, 70 saves and 70 claims in 210 other accounts.
+The next wave starts after all 211 operations finish. A missed target fails
+the test after printing the latency and hit counts.
+
+Run from `server` on a disposable database with `MEMRO_TEST_DATABASE_URL` set.
+Keep the same scale test for each version. From this branch, the following
+commands run the current engine and two historical versions without switching
+branches. The original baseline is expected to fail the rank-one check.
+
+```sh
+(
+  export SCALE_NEIGHBORS=210 SCALE_ROWS=12600 SCALE_DIMS=32 SCALE_SAMPLES=5
+  export SCALE_AGENTS=210 SCALE_WRITE_RESERVE=5 SCALE_RARE_ROWS=100000 SCALE_WAVES=100
+  go test -count=1 -run '^TestScale$' -v ./internal/scale
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm "$tmp/engine.go" "$tmp/overlay.json" && rmdir "$tmp"' EXIT
+  for rev in dbff454ba e50b0386f; do
+    git show "${rev}:server/internal/engine/engine.go" > "$tmp/engine.go"
+    printf '{"Replace":{"%s":"%s"}}' "$PWD/internal/engine/engine.go" "$tmp/engine.go" > "$tmp/overlay.json"
+    go test -overlay="$tmp/overlay.json" -count=1 -run '^TestScale$' -v ./internal/scale
+  done
+)
+```
+
+`SCALE_ROWS` counts the background notes. `SCALE_RARE_ROWS` sets the number of
+common matches in the foreground account. Each background account starts with
+60 notes. The fixture uses a local embedding stub, PostgreSQL 17.12 with
+pgvector 0.8.7, and 20 connections with five reserved from recall.
+
+On the same M2, each version ran 100 waves against 100,000 common notes.
+Foreground timings are p50 / p95 / p99 in milliseconds. Throughput includes all
+operations during the waves and excludes fixture setup.
+
+| Engine | Rank one | Foreground ms | Ops/s | Save p95 ms | Claim p95 ms |
+|---|---:|---:|---:|---:|---:|
+| Original e50b0386f | 0/100 | 247 / 321 / 341 | 881 | 41 | 44 |
+| Reservation dbff454ba | 100/100 | 271 / 802 / 863 | 634 | 33 | 37 |
+| Reservation with per-query planning | 100/100 | 236 / 361 / 422 | 904 | 39 | 41 |
+
+Separate runs with PostgreSQL auto_explain reproduced the tail. The slowest
+captured reservation plan used the tenant and agent index, estimated one row,
+and discarded 100,000 notes in the rare lookup. With pgx QueryExecModeExec
+for the multiword path, the slowest captured plan used the text index for
+both lookups. Profiled foreground p95 fell from 800 to 352 ms. This trades
+prepared plan reuse for planning with the current parameters. The ordinary
+lookup still visited about 100,000 index matches. The single-word path keeps
+its existing execution mode.
+
+This is one repeated synthetic query, with a local server and varying host
+load. It measures retention of one known answer under contention. It cannot
+establish general retrieval quality or production latency. The original query
+missed the answer faster, and the revised engine still exceeded 100 ms p95.
+Background hybrid recall p95 was 217, 261 and 255 ms respectively. Save p99
+was 69, 61 and 140 ms. The tail of write latency warrants further measurement.

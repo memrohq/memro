@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -1047,6 +1048,10 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
 	shortlist := `cand AS (` + anyWord + ` LIMIT 5000)`
 	// A single alphanumeric word cannot crowd out another term.
 	if strings.IndexFunc(strings.TrimSpace(q.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) >= 0 {
+		// A generic plan can estimate one match for a large owner and
+		// scan every note for the reserved term. Plan with the actual
+		// scope values, still in one round trip.
+		args = append([]any{pgx.QueryExecModeExec}, args...)
 		// Bound the ordinary scan before the anti join. At most len(priority)
 		// rows can overlap, so 5,000 ordinary matches always suffice to fill
 		// the remaining slots. Moving the limit outside regressed cold recall.
