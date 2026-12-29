@@ -4,6 +4,7 @@
 // Status reads only a bounded, projected cache. The detached process imports
 // the scanners and reads Git objects. It never modifies a session or a lease.
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
@@ -90,7 +91,12 @@ export function symbolStatus({ cwd, mergeBase, head, shared, start = launch }) {
   if (mergeBase === head) return projectSymbols([], []);
   const file = cacheFile(mergeBase, head);
   const hit = cached(file);
-  if (hit) return hit;
+  if (hit) {
+    // A reviewer can have the same commit checked out under another branch.
+    // Bind to the pinned cache key, never to an identifier from the cache body.
+    const symbol_snapshot = createHash("sha256").update("memro-symbols-v1:" + head).digest("hex").slice(0, 32);
+    return { ...hit, symbol_snapshot };
+  }
   if (!start) return {};
   const lock = file + ".lock";
   try {

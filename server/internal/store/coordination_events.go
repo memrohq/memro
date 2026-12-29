@@ -138,6 +138,11 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 // signature and the two sessions, and unlike NotifyConflictPair it never
 // repeats on a timer. A new change to the symbol is a new signature.
 func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID string, c SymbolConflict, currentSessions ...string) (bool, error) {
+	// A name-only match belongs on the board. Leave the notice key free
+	// so a later resolved reference can still notify both sides.
+	if c.Severity == "low" {
+		return false, nil
+	}
 	pair := []string{c.ChangedBy, c.UsedBy}
 	sort.Strings(pair)
 	sum := sha256.Sum256([]byte(strings.Join(append(pair, c.Signature()), "\x00")))

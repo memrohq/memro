@@ -5,6 +5,7 @@ package store
 
 import (
 	"cmp"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -50,6 +51,7 @@ type usedSymbol struct {
 
 type symbolCard struct {
 	taskAgentStatus
+	Snapshot    string          `json:"symbol_snapshot"`
 	RepoID      string          `json:"repo_id"`
 	Definitions []changedSymbol `json:"changed_symbols"`
 	Uses        []usedSymbol    `json:"used_symbols"`
@@ -122,7 +124,10 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 			}
 			for _, d := range index[symbolKey{caller.Repo, u.Name}] {
 				source := cards[d.session]
+				// Symbol samples only describe committed work. Review checkouts
+				// of the same HEAD already contain both sides of the change.
 				if source.Branch == caller.Branch ||
+					(source.Snapshot != "" && source.Snapshot == caller.Snapshot) ||
 					(source.RepoID != "" && caller.RepoID != "" && source.RepoID != caller.RepoID) {
 					continue
 				}
@@ -208,6 +213,11 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 			strings.TrimSpace(card.Repo) == "" || strings.TrimSpace(card.Branch) == "" {
 			return
 		}
+		if len(card.Snapshot) != 32 {
+			card.Snapshot = ""
+		} else if _, err := hex.DecodeString(card.Snapshot); err != nil {
+			card.Snapshot = ""
+		}
 		card.RepoID = cmp.Or(repoID, card.RepoID)
 		cards[id] = &card
 	}
@@ -228,7 +238,10 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 			continue
 		}
 		delete(latest, p.Session)
-		if !terminalAgentState(statusOf(l.Status).State) || (l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt)) {
+		// Synced history retains the sender's start time, but release uses
+		// the database clock. A fast sender must not revive the same run.
+		restarted := l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt) && p.Since.After(l.CreatedAt)
+		if !terminalAgentState(statusOf(l.Status).State) || restarted {
 			add(p.Session, p.RepoID, p.Status)
 		}
 	}
