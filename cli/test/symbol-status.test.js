@@ -36,7 +36,7 @@ function fixture(t) {
 // The worker can miss its scan budget under load. The next prompt retries
 // after the worker's lock expires. Always close the watcher on test timeout.
 async function waitForSymbols(opts, home, prompt, signal) {
-  const directory = path.join(home, ".memro", "symbols", "status-v3");
+  const directory = path.join(home, ".memro", "symbols", "status-v4");
   fs.mkdirSync(directory, { recursive: true });
   const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
   while (!signal.aborted) {
@@ -116,7 +116,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v3", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v4", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -258,4 +258,24 @@ test("a shared declaration keeps its digest through body edits and cache project
   }
   const other = { ...original, contract_id: "b".repeat(32) };
   assert.equal(projectSymbols([original, other, original], []).changed_symbols[0].contract_id, undefined);
+});
+
+test("a renamed receiver still warns when another method shares either name", () => {
+  const method = (name, extra = {}) => ({ name, file: "lib/lib.go", kind: "method",
+    contract_changed: true, contract_id: "a".repeat(32), ...extra });
+  const renamed = method("Save", { previous_name: "Load", contract_id: undefined });
+  const moved = method("Load", { file: "new/lib.go", previous_file: "lib/lib.go", contract_id: undefined });
+  for (const changes of [
+    [method("Load"), renamed, method("Save")],
+    [method("Save"), renamed, method("Load")],
+    [method("Load"), moved, method("Load", { file: "new/lib.go" })],
+  ]) {
+    const { changed_symbols: rows } = projectSymbols(changes, []);
+    assert.equal(rows.find(r => r.file === "lib/lib.go" && r.name === "Load").contract_id, undefined);
+    assert.ok(rows.some(r => r.previous_name === "Load" || r.previous_file === "lib/lib.go"));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
+  const capped = projectSymbols([method("Load"), ...Array.from({ length: 199 }, (_, i) => method("f" + i)), renamed], []);
+  assert.equal(capped.changed_symbols_dropped, 1);
+  assert.equal(capped.changed_symbols[0].contract_id, undefined);
 });
