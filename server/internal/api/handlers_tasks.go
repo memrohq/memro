@@ -593,6 +593,23 @@ func (s *Server) coordinationTaskGet(w http.ResponseWriter, r *http.Request) {
 		taskInternalError(w, "Failed to read task", err)
 		return
 	}
+	if r.URL.Query().Get("suggest") == "true" {
+		scope, project, ok := s.coordinationProjectScope(w, r, a, t.Repo)
+		if !ok {
+			return
+		}
+		repo, details := store.NormalizeRepoID(t.Repo), true
+		if project != nil {
+			repo, details = project.RepoID, project.ShareIntents
+		}
+		suggestions, err := s.store.TaskSuggestions(r.Context(), coordinationScope(a), scope, repo, t, details)
+		if err != nil {
+			taskInternalError(w, "Failed to suggest task receivers", err)
+			return
+		}
+		writeRedactedJSON(w, 200, map[string]any{"task_id": t.ID, "repo": repo, "suggestions": suggestions})
+		return
+	}
 	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskClaim(w http.ResponseWriter, r *http.Request) {

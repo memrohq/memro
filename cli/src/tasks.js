@@ -193,6 +193,13 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
 
   const id = args.shift();
   if (!id) throw new Error(`Usage: memro task ${verb || "<list|show|answer|approve|changes>"} <id> [value]`);
+  if (verb === "suggest") {
+    if (args.length || !/^tsk_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Usage: memro task suggest <id>");
+    const result = await call(`/${encodeURIComponent(id)}?suggest=true`);
+    if (!Array.isArray(result?.suggestions)) throw new Error("This server does not support task suggestions.");
+    out(result);
+    return result;
+  }
   if (verb === "show") {
     const result = await call(`/${encodeURIComponent(id)}`);
     out(result);
