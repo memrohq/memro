@@ -20,6 +20,8 @@ import (
 // and branch ("<repo>@<branch>"), shared in the account's coordination scope
 // like agent status. Lines are short, redacted like task text, and bounded.
 
+const workingMemorySource = "working_memory"
+
 var workingMemoryKey = regexp.MustCompile(`^(tsk_\w{1,64}|[\w.-]{1,100}@[\w./-]{1,200})$`)
 
 var workingKinds = map[string]bool{"goal": true, "decision": true, "tried": true, "test": true, "step": true, "question": true}
@@ -82,7 +84,11 @@ func (s *Server) workingMemoryAppend(w http.ResponseWriter, r *http.Request) {
 		if len(text) > 300 {
 			text = text[:300] + "…"
 		}
-		lines = append(lines, store.WorkingLine{Kind: l.Kind, Text: text, Session: session, At: now})
+		line := store.WorkingLine{Kind: l.Kind, Text: text, Session: session, At: now}
+		if l.Kind == "decision" {
+			line.AuthorType = authorType(a)
+		}
+		lines = append(lines, line)
 	}
 	wm, err := s.store.AppendWorkingMemory(r.Context(), coordinationScope(a), req.Key, req.Repo, lines)
 	if err != nil {
@@ -138,7 +144,15 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 			MemoryType: domain.Semantic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
 			Confidence: 1, EntityTags: extract.Entities(l.Text), RelationshipTypes: []string{},
 		}
-		m.Metadata, _ = json.Marshal(map[string]string{"source": "working_memory", "key": req.Key, "session": l.Session})
+		// An older line has no authenticated author type. A session label
+		// (including "dashboard") alone is never proof of a human decision.
+		m.AuthorType = "agent"
+		if l.AuthorType == "user" {
+			m.AuthorType = "user"
+		}
+		m.Source = workingMemorySource
+		m.SavedBy = safeOriginLabel(l.Session)
+		m.Metadata, _ = json.Marshal(map[string]string{"source": m.Source, "key": req.Key, "session": m.SavedBy})
 		if project != "" {
 			m.ProjectID = &project
 		}
