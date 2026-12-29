@@ -2378,7 +2378,7 @@ test("task text keeps no secrets: named variables, flags and keys", async () => 
   assert.equal(redactTask("fix the token refresh test"), "fix the token refresh test", "plain words stay");
 });
 
-test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async () => {
+test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async (t) => {
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-"));
   try {
@@ -2390,6 +2390,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-repo-"));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
     const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
     g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
     fs.writeFileSync(path.join(repo, "done.js"), "1\n"); g("add", "done.js"); g("commit", "-qm", "base");
@@ -2405,9 +2406,22 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.equal(out.hookSpecificOutput.hookEventName, "SessionStart");
     assert.match(note, /you are claude-code:abc/);
     assert.match(note, /Your task: Fix the inbox/);
+    // A wake can assign work without replacing the previous typed prompt.
+    const active = { id: "tsk_live", assignee: session, state: "running", title: "Rank recall",
+      attempt: { attempt_id: "att_live", worker: { session } } };
+    const resume = async () => (await recoveryNote({}, session, { working: null, tasks: [active] })).hookSpecificOutput.additionalContext;
+    const handoff = await resume();
+    assert.doesNotMatch(handoff, /Your task: Fix the inbox/);
+    assert.match(handoff, /tsk_live .*Rank recall[\s\S]*Last local activity: Fix the inbox/);
+    active.title = "Fix the inbox";
+    assert.equal((await resume()).match(/Fix the inbox/g)?.length, 1, "do not repeat the same task title");
+    const busy = await recoveryNote({}, session, { working: null, tasks: [
+      { ...active, title: "Rank recall" }, { ...active, id: "tsk_second", title: "Index notes",
+        attempt: { ...active.attempt, attempt_id: "att_second" } },
+    ] });
+    assert.match(busy.hookSpecificOutput.additionalContext, /Last local activity: Fix the inbox/);
     assert.match(note, new RegExp(`haven't committed: ${changed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
     assert.doesNotMatch(note, /done\.js/);
-    fs.rmSync(repo, { recursive: true, force: true });
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
     assert.match(note, /working memory:\n- decision: Use integer cents \(codex:x\)/);

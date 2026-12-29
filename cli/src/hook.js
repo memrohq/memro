@@ -1551,12 +1551,15 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     else parts.push(`Inspect: \`npx memro-cli task show ${t.id}\`.`);
     return parts.join(" ");
   };
+  // A wake may leave a previous prompt or plan step in the session file.
+  const hasAssignment = Boolean(selected || attempts.length);
   const note = [
     `Memro, after compaction: you are ${session}.`,
-    task && `Your task: ${line(task)}`,
+    !hasAssignment && task && `Your task: ${line(task)}`,
     files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
     ran && line(ran),
     ...mine.map(describe),
+    hasAssignment && task && !mine.some((t) => line(t.title) === line(task)) && `Last local activity: ${line(task)}`,
     earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
