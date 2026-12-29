@@ -39,7 +39,13 @@ func TestEmbeddingReadPlans(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const dims = 1536
+	dims := 1536
+	candidate := "embedding_read_candidate"
+	if os.Getenv("MEMRO_BENCH_SCOPE_ONCE") == "1" {
+		candidate = "embedding_scope_once"
+		dims = 384
+	}
+	t.Logf("policy=%s dimensions=%d", candidate, dims)
 	const samples = 20
 	exec("DROP INDEX IF EXISTS memory_embeddings_cosine_1536")
 	exec("SELECT setseed(0.31)")
@@ -83,14 +89,14 @@ func TestEmbeddingReadPlans(t *testing.T) {
 	if err := tx.QueryRow(ctx, "SELECT id FROM memories WHERE tenant_id=$1 LIMIT 1", large).Scan(&pointID); err != nil {
 		t.Fatal(err)
 	}
-	policies := []string{"installed", "candidate"}
+	policies := []string{"installed", candidate}
 	if os.Getenv("MEMRO_BENCH_REVERSE") == "1" {
 		slices.Reverse(policies)
 	}
 	for arm, file := range policies {
 		exec("SAVEPOINT arm")
-		if file == "candidate" {
-			patch, err := os.ReadFile("../testdb/testdata/embedding_read_candidate.sql")
+		if file == candidate {
+			patch, err := os.ReadFile("../testdb/testdata/" + file + ".sql")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -103,3 +103,45 @@ With 20 samples per arm, p99 is the slowest observation. The Go CPU
 profile recorded 240 ms of samples over 118 seconds of wall time. It
 excludes PostgreSQL. A follow-up should measure database execution and
 connection waits separately before changing transaction boundaries.
+
+## Evaluating request settings once per statement
+
+A second experiment keeps the correlated team lookup from 0095. Each
+`current_setting` in the two read policies is wrapped in a scalar subquery.
+The PostgreSQL 17 plans show separate InitPlans for these expressions.
+Each executed once or was skipped, including when the policy checked a
+teammate's memory. No setting is cached between requests. The fixture
+rolls back both policy changes and compares the original write checks.
+
+Run these commands from `server` with the disposable database described
+above. The switch selects 384 dimensions so the vectors fit inline.
+Compare the two arms within each run. The 1,536-dimensional results above
+use a different storage layout and a different candidate.
+
+```sh
+export MEMRO_REQUIRE_DB_TESTS=1 MEMRO_RLS_BENCH=1
+export MEMRO_BENCH_TEAM=1 MEMRO_BENCH_SCOPE_ONCE=1
+go test -count=1 -run '^TestEmbeddingPolicyEquivalence$' ./internal/db
+for order in 0 1; do
+  MEMRO_BENCH_REVERSE=$order go test -tags rls_read -count=1 -v \
+    -run '^TestEmbeddingReadPlans$' ./internal/engine
+done
+```
+
+Local PostgreSQL 17 and pgvector on Apple M2, JIT disabled. The paired
+runs used the policies from 13b3dbf24, with 20 timed reads per case.
+Each cell gives installed / candidate p95 in milliseconds.
+
+| Case | Installed first | Candidate first |
+|---|---:|---:|
+| Small owner | 4.47 / 3.65 | 4.26 / 3.82 |
+| Selective project | 4.22 / 3.51 | 4.07 / 3.50 |
+| Large owner | 415 / 318 | 412 / 326 |
+| Whole team | 615 / 576 | 630 / 573 |
+| One teammate embedding | 0.233 / 0.081 | 0.073 / 0.328 |
+
+The large owner's median fell from 347 to 311–313 ms. All 8,000 ranked
+positions across the two runs matched on ID, distance and trust. Single-row
+p95 moved in opposite directions and the median rose from 43–45 to 51 µs.
+This remains an exact SQL benchmark. Test other dimensions, pooled
+concurrency and end-to-end recall before considering a migration.

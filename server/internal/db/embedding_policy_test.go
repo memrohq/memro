@@ -74,20 +74,23 @@ func TestEmbeddingPolicyEquivalence(t *testing.T) {
 	}
 	exec("CREATE ROLE " + role + " NOLOGIN; GRANT SELECT ON memories,memory_embeddings TO " + role)
 	var check string
-	for _, file := range []string{"installed", "candidate"} {
-		if file == "candidate" {
-			patch, err := os.ReadFile("../testdb/testdata/embedding_read_candidate.sql")
+	for _, file := range []string{"installed", "embedding_read_candidate", "embedding_scope_once"} {
+		exec("SAVEPOINT policy")
+		if file != "installed" {
+			patch, err := os.ReadFile("../testdb/testdata/" + file + ".sql")
 			if err != nil {
 				t.Fatal(err)
 			}
 			exec(string(patch))
 		}
 		var expr string
-		if err := tx.QueryRow(ctx, `SELECT pg_get_expr(polwithcheck,polrelid) FROM pg_policy WHERE polrelid='memory_embeddings'::regclass AND polname='memro_embedding_scope'`).Scan(&expr); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT string_agg(pg_get_expr(polwithcheck,polrelid), ';' ORDER BY polname)
+   FROM pg_policy WHERE (polrelid='memory_embeddings'::regclass AND polname='memro_embedding_scope')
+   OR (polrelid='memories'::regclass AND polname='memro_memory_scope')`).Scan(&expr); err != nil {
 			t.Fatal(err)
 		}
 		if check != "" && expr != check {
-			t.Fatal("embedding write check changed")
+			t.Fatal("memory or embedding write check changed")
 		}
 		check = expr
 		for _, tc := range cases {
@@ -110,8 +113,15 @@ func TestEmbeddingPolicyEquivalence(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("%s %s: got %q want %q", file, tc.name, got, tc.want)
 			}
+			if err := tx.QueryRow(ctx, "SELECT COALESCE(string_agg(content,',' ORDER BY content),'') FROM memories WHERE id=ANY($1)", ids).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("%s %s memories: got %q want %q", file, tc.name, got, tc.want)
+			}
 			exec("ROLLBACK TO scope; RELEASE scope")
 		}
+		exec("ROLLBACK TO policy; RELEASE policy")
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
