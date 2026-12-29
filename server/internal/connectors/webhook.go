@@ -66,7 +66,7 @@ func (m *Manager) applyChange(ctx context.Context, tx pgx.Tx, provider string, c
 	if ch.account == "" && ch.source == "" && ch.siteHost == "" {
 		return nil, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT c.id, c.agent_id, c.account_id, c.credentials FROM connector_connections c
+	rows, err := tx.Query(ctx, `SELECT c.id, c.tenant_id, c.agent_id, c.account_id, c.credentials FROM connector_connections c
 		WHERE c.provider = $1 AND c.status = 'active' AND ($2 = '' OR c.account_id = $2)
 			AND ($3 = '' OR EXISTS (SELECT 1 FROM connector_sources s
 				WHERE s.connection_id = c.id AND s.external_id = $3 AND s.enabled))
@@ -81,7 +81,7 @@ func (m *Manager) applyChange(ctx context.Context, tx pgx.Tx, provider string, c
 		c := conn{Connection: Connection{Provider: provider}}
 		var account string
 		var sealed []byte
-		err := row.Scan(&c.ID, &c.AgentID, &account, &sealed)
+		err := row.Scan(&c.ID, &c.TenantID, &c.AgentID, &account, &sealed)
 		c.AccountID = account
 		return struct {
 			connection conn
@@ -107,6 +107,9 @@ func (m *Manager) applyChange(ctx context.Context, tx pgx.Tx, provider string, c
 		if ch.deleteKey != "" {
 			if ch.deletedAt.IsZero() {
 				ch.deletedAt = m.now()
+			}
+			if err := scopeConnection(ctx, tx, &c); err != nil {
+				return nil, err
 			}
 			n, err := deleteItem(ctx, tx, c.ID, ch.deleteKey, ch.deletedAt)
 			if err != nil {

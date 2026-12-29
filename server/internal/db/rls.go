@@ -7,12 +7,40 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// CheckRuntimeRLS runs on the application pool after migrations. A runtime
+// role must not be able to disable the policies by owning the protected tables.
+func CheckRuntimeRLS(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) error {
+	var privileged, owner, enforced bool
+	err := q.QueryRow(ctx, `SELECT r.rolsuper OR r.rolbypassrls,
+  bool_or(pg_has_role(r.oid,c.relowner,'MEMBER')),
+  count(*)=2 AND bool_and(c.relforcerowsecurity AND row_security_active(c.oid))
+  FROM pg_roles r JOIN pg_class c ON c.oid IN ('memories'::regclass,'memory_embeddings'::regclass)
+  WHERE r.rolname=current_user GROUP BY r.oid,r.rolsuper,r.rolbypassrls`).Scan(&privileged, &owner, &enforced)
+	if err != nil {
+		return fmt.Errorf("check memory row security: %w", err)
+	}
+	if privileged || owner || !enforced {
+		return errors.New("memory RLS requires a non-owner runtime role without SUPERUSER or BYPASSRLS and active forced policies on both memory tables")
+	}
+	return nil
+}
+
+// A stable UUID per actor, reason and five-minute UTC bucket lets concurrent
+// replicas share the first committed audit entry. A rollback consumes no slot.
+func bypassAuditID(actor, reason string, at time.Time) uuid.UUID {
+	key := fmt.Sprintf("memro.rls.bypass/%q/%q/%d", actor, reason, at.Unix()/300)
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(key))
+}
 
 type rlsScopeKey struct{}
 type rlsTxKey struct{ pool *RLSPool }
@@ -114,8 +142,8 @@ func (p *RLSPool) begin(ctx context.Context) (pgx.Tx, error) {
 			_ = tx.Rollback(ctx)
 			return nil, err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO audit_log (agent_id, tenant_id, action, actor_type, source, reason)
-			VALUES ($1, $2, 'rls.bypass', 'system', 'database', $3)`, scope.Actor, uuid.Nil, scope.Reason); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO audit_log (agent_id, tenant_id, action, actor_type, source, reason, id)
+			VALUES ($1, $2, 'rls.bypass', 'system', 'database', $3, $4) ON CONFLICT (id) DO NOTHING`, scope.Actor, uuid.Nil, scope.Reason, bypassAuditID(scope.Actor, scope.Reason, time.Now())); err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, fmt.Errorf("audit RLS bypass: %w", err)
 		}
@@ -195,22 +223,14 @@ func (p *RLSPool) Begin(ctx context.Context) (pgx.Tx, error) {
 	return p.begin(ctx)
 }
 
-func (p *RLSPool) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, src pgx.CopyFromSource) (int64, error) {
-	if tx, err := txFrom(ctx, p); err != nil {
-		return 0, err
-	} else if tx != nil {
-		return tx.CopyFrom(ctx, table, columns, src)
-	}
-	tx, err := p.begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	n, err := tx.CopyFrom(ctx, table, columns, src)
-	if err != nil {
-		return n, err
-	}
-	return n, tx.Commit(ctx)
+func (p *RLSPool) InsertMemoryRows(ctx context.Context, columns []string, count int, values func(int) []any) error {
+	return p.Within(ctx, func(ctx context.Context) error {
+		tx, err := txFrom(ctx, p)
+		if err != nil {
+			return err
+		}
+		return InsertMemoryRows(ctx, tx, columns, count, values)
+	})
 }
 
 type rlsRows struct {

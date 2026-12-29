@@ -562,18 +562,13 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 	if len(memories) == 0 {
 		return nil
 	}
-	// COPY is one atomic statement. A batch of separate INSERTs would still
-	// lock and rewrite each owner's revision once per memory.
 	ctx = memoryScope(ctx, memories[0].TenantID, memories[0].AgentID)
-	_, err := s.RLS.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+	return s.RLS.InsertMemoryRows(ctx, []string{
 		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
 		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
 		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status", "saved_by",
-	}, pgx.CopyFromSlice(len(memories), func(i int) ([]any, error) {
-		return memoryValues(memories[i]), nil
-	}))
-	return err
+	}, len(memories), func(i int) []any { return memoryValues(memories[i]) })
 }
 
 func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) {

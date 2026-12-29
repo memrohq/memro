@@ -92,6 +92,7 @@ All settings are environment variables. The common ones:
 | `FILE_STORAGE_PATH` | `./data/files` | Uploaded files; back this up |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_FROM` | | SMTP for dashboard sign-in codes |
 | `DEV_LOG_OTP` | `false` | Also log sign-in codes; development only |
+| `MEMRO_REQUIRE_RLS` | `false` | Refuse startup unless the runtime role is a non-owner without superuser or BYPASSRLS privileges and both memory tables enforce forced row security. Enable for shared deployments. Otherwise a failed check logs an error. |
 | `MIGRATE_ON_STARTUP` | `true` | Apply database migrations at start |
 | `CONNECTOR_ENCRYPTION_KEY`, `SLACK_*`, `GITHUB_*` | | Slack and GitHub connectors; see [Connectors](connectors.md#setting-up-the-connectors-self-hosting) |
 

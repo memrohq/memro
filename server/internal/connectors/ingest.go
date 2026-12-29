@@ -98,7 +98,7 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true), set_config('memro.team_id','',true)`, c.TenantID.String(), c.AgentID); err != nil {
+	if err := scopeConnection(ctx, tx, c); err != nil {
 		return err
 	}
 
@@ -199,16 +199,16 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 			return err
 		}
 	} else if len(created) > 1 {
-		_, err := tx.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+		err := db.InsertMemoryRows(ctx, tx, []string{
 			"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 			"document_date", "event_date", "is_atomic", "entity_tags", "relationship_types", "access_count",
 			"confidence", "last_accessed_at", "metadata", "connection_id", "source_item",
-		}, pgx.CopyFromSlice(len(created), func(i int) ([]any, error) {
+		}, len(created), func(i int) []any {
 			mem := &created[i]
 			return []any{mem.ID, mem.AgentID, mem.TenantID, mem.Content, string(mem.MemoryType), string(mem.Visibility),
 				mem.CreatedAt, mem.DocumentDate, mem.EventDate, mem.IsAtomic, mem.EntityTags, mem.RelationshipTypes,
-				mem.AccessCount, mem.Confidence, mem.LastAccessedAt, metaJSON, c.ID, it.Key}, nil
-		}))
+				mem.AccessCount, mem.Confidence, mem.LastAccessedAt, metaJSON, c.ID, it.Key}
+		})
 		if err != nil {
 			return err
 		}
@@ -246,7 +246,7 @@ func (m *Manager) removeItemAt(ctx context.Context, c *conn, key string, at time
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true), set_config('memro.team_id','',true)`, c.TenantID.String(), c.AgentID); err != nil {
+	if err := scopeConnection(ctx, tx, c); err != nil {
 		return err
 	}
 	n, err := deleteItem(ctx, tx, c.ID, key, at)
@@ -382,4 +382,11 @@ func itemMemories(ctx context.Context, tx pgx.Tx, connID uuid.UUID, key string) 
 		out = append(out, storedMemory{id, hashOf(content)})
 	}
 	return out, rows.Err()
+}
+
+// A webhook delivery can cover multiple accounts. Bind each connection's
+// owner inside the same transaction as its receipt and memory changes.
+func scopeConnection(ctx context.Context, tx pgx.Tx, c *conn) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true), set_config('memro.team_id','',true)`, c.TenantID.String(), c.AgentID)
+	return err
 }

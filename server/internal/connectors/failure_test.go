@@ -256,3 +256,29 @@ func TestMultiChunkItemReplay(t *testing.T) {
 		}
 	}
 }
+
+// A verified delivery can fan out to several installations of one account.
+// Exercise the real policies for each delete without granting the worker DDL.
+func TestWebhookDeletesUnderConnectionScope(t *testing.T) {
+	ctx := t.Context()
+	m := failureManager(t, http.NotFoundHandler())
+	account := uuid.NewString()
+	for range 2 {
+		c := testConnection(t, m, m.providers[ProviderLinear].info(), account, "42")
+		check(t, m.storeItem(ctx, c, item{Key: "one", SourceID: "42", Type: "semantic", Body: "stored issue"}))
+	}
+	tx, err := testdb.Pool(t).Begin(ctx)
+	check(t, err)
+	defer tx.Rollback(ctx)
+	role := "webhook_" + uuid.NewString()[:8]
+	if _, err := tx.Exec(ctx, "CREATE ROLE "+role+" NOLOGIN NOSUPERUSER NOBYPASSRLS"); err != nil {
+		t.Skipf("need CREATEROLE: %v", err)
+	}
+	_, err = tx.Exec(ctx, "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO "+role+"; GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO "+role+"; SET LOCAL ROLE "+role)
+	check(t, err)
+	removed, err := m.applyChange(ctx, tx, ProviderLinear, webhookChange{account: account, deleteKey: "one"})
+	check(t, err)
+	if len(removed) != 2 || removed[0].count != 1 || removed[1].count != 1 {
+		t.Fatalf("expected one removal for each connection, got %d connections", len(removed))
+	}
+}

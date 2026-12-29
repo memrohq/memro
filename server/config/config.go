@@ -30,6 +30,7 @@ type Config struct {
 	SearchQueueWait  time.Duration
 	DBMinConns       int32
 	MigrateOnStartup bool
+	RequireRLS       bool
 
 	RateLimitMax    int
 	RateLimitWindow time.Duration
@@ -140,6 +141,7 @@ func Load() Config {
 		SearchQueueWait:           time.Duration(envInt("SEARCH_QUEUE_WAIT_MS", 3000)) * time.Millisecond,
 		DBMinConns:                int32(envInt("DB_MIN_CONNECTIONS", 2)),
 		MigrateOnStartup:          envBool("MIGRATE_ON_STARTUP", true),
+		RequireRLS:                envBool("MEMRO_REQUIRE_RLS", false),
 		GraphWriteEdges:           envBool("GRAPH_WRITE_EDGES", false),
 		GraphRetrieval:            envBool("GRAPH_RETRIEVAL", false),
 		MemoryUpdateDetection:     envBool("MEMORY_UPDATE_DETECTION", true),
