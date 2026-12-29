@@ -599,3 +599,22 @@ test("cloud adoption retains the remote copy until a checkpoint succeeds", async
   await adopt(() => true);
   assert.equal(released.length, 1);
 });
+
+test("offline saves preserve 10,000 Unicode characters and reject overflow before writing", async (t) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-save-limit-"));
+  const file = path.join(dir, "local-memory.json");
+  let mem = createLocalMemory({ file });
+  t.after(() => { mem.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const content = "boundary " + "x".repeat(9990) + "🧭";
+  assert.equal(mem.remember({ content })[0], 200);
+  const [status, error] = mem.remember({ content: content + "!" });
+  assert.equal(status, 400);
+  assert.match(error.message, /10,000/);
+  mem.close();
+  mem = createLocalMemory({ file });
+  const [, { results }] = mem.search({ query: "boundary" });
+  assert.equal(results.length, 1);
+  assert.equal(results[0].content.length, content.length);
+  assert.equal(results[0].content, content);
+});

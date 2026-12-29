@@ -84,6 +84,16 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.equal(oversized.result.isError, true);
   assert.deepEqual(body(globalOnly).results, []);
 
+  const boundary = "compass " + "a".repeat(9991) + "🧭";
+  const [, , validUnicode, tooLong, readBack] = await run(entry.args,
+    call("remember", { content: boundary, project_id: "unicode" }),
+    call("remember", { content: boundary + "!", project_id: "unicode" }),
+    call("recall", { query: "compass", project_id: "unicode" }));
+  assert.ok(!validUnicode.result.isError);
+  assert.equal(tooLong.result.isError, true);
+  assert.equal(body(readBack).results.length, 1);
+  assert.equal(body(readBack).results[0].content, boundary);
+
   // A top-ranked long note must not crowd out shorter complete facts.
   const note = "東京 " + "zirconium ".repeat(900);
   const fact = '東京 zirconium code is "A1"';

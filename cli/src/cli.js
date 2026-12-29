@@ -14,7 +14,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSession
 import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { hasPendingMemories, pendingTransfer } from "./light-store.js";
-import { localFile, memoryFile, readLocal } from "./local.js";
+import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
 import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
@@ -435,7 +435,9 @@ async function offlineCoordinator({ installed = false } = {}) {
     const { port, token } = readLocal();
     if (!port || !token) return null;
     const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
-    return res?.ok ? { url: `http://127.0.0.1:${port}`, token } : null;
+    if (!res?.ok) return null;
+    const health = await res.json().catch(() => null);
+    return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars };
   };
   let target = await reach();
   if (!target) {
@@ -472,17 +474,31 @@ async function offlineRequest(route, method, json) {
   if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
+  const saving = method === "POST" && route === "/memory";
+  if (saving && memoryTooLong(json.content)) {
+    return { ok: false, status: 400, data: { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." } };
+  }
   const target = await offlineCoordinator();
   if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Run memro doctor. If another user has the port, set MEMRO_LOCAL_PORT to a free port and retry." } };
+  // Older coordinators silently slice by UTF-16 units. Never send them
+  // a valid Unicode memory they cannot store intact.
+  if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
+    return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory." } };
+  }
   const res = await fetch(target.url + route, {
     method,
     headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
     body: json ? JSON.stringify(json) : undefined,
-    signal: AbortSignal.timeout(3000),
+    // A durable save may wait on disk. Give it the same budget as local MCP.
+    signal: AbortSignal.timeout(saving ? 30_000 : 3000),
   }).catch(() => null);
+  const data = await res?.json().catch(() => null);
+  // The write may have committed before the connection closed. Never retry
+  // or claim success without the coordinator's receipt.
+  if (saving && (!res || (res.ok && (typeof data?.id !== "string" || !data.id.trim())))) {
+    return { ok: false, status: 503, data: { message: "Could not confirm the save. Check memro recall before retrying." } };
+  }
   if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
-  let data = null;
-  try { data = await res.json(); } catch { /* empty or text */ }
   return { ok: res.ok, status: res.status, data };
 }
 
