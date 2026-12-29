@@ -291,6 +291,36 @@ func TestRecurringLessonNeedsDistinctCurrentEvidence(t *testing.T) {
 	}
 }
 
+func TestRecurringLessonsOnlyRevisitChangedGroups(t *testing.T) {
+	f := newEvolveFixture(t)
+	add := func(project, lesson string, number int) {
+		f.insert(fmt.Sprintf("Run %d.\nLesson: %s", number, lesson), "episodic", time.Now().Add(-time.Minute), project)
+	}
+	// Older episodes already seen by upkeep must not be revisited because
+	// the same lesson changed in a different project.
+	for i := range 3 {
+		add("billing", "Check invoices.", i)
+	}
+	if _, err := f.pool.Exec(f.ctx, "DELETE FROM memory_upkeep WHERE agent_id=$1", f.agent); err != nil {
+		t.Fatal(err)
+	}
+	add("billing", "Retry imports.", 1)
+	add("shop", "Check invoices.", 1)
+	run := func(want int) {
+		t.Helper()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MemoriesEvolved != want {
+			t.Fatalf("linked %d episodes, want %d", result.MemoriesEvolved, want)
+		}
+	}
+	run(0)
+	add("billing", "Check invoices.", 3)
+	run(4)
+}
+
 func TestRecurringLessonsResumeAtBatchBoundary(t *testing.T) {
 	f := newEvolveFixture(t)
 	add := func(round int) {
@@ -340,6 +370,38 @@ func BenchmarkRepeatedLesson(b *testing.B) {
 		}
 		if result.MemoriesEvolved != 8 {
 			b.Fatalf("linked %d of 8 sources", result.MemoriesEvolved)
+		}
+	}
+}
+
+// Three new incidents in a project with many unrelated singleton lessons.
+// The history is already processed, so only the new evidence should be grouped.
+func BenchmarkLessonHistory(b *testing.B) {
+	f := newEvolveFixture(b)
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO memories
+		(id,agent_id,tenant_id,project_id,content,memory_type,visibility,created_at,document_date,confidence,last_accessed_at)
+		SELECT gen_random_uuid(),$1,$2,'billing','Incident '||i||E'.\nLesson: Use fixture '||i||'.',
+			'episodic','private',now(),now(),1,now() FROM generate_series(1,10000) i`, f.agent, f.tenant); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, "DELETE FROM memory_upkeep WHERE agent_id=$1", f.agent); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, "ANALYZE memories; ANALYZE memory_relations; ANALYZE memory_upkeep"); err != nil {
+		b.Fatal(err)
+	}
+	for round := 0; b.Loop(); round++ {
+		b.StopTimer()
+		for i := range 3 {
+			f.insert(fmt.Sprintf("New event %d.\nLesson: Enforce policy %d.", i, round), "episodic", time.Now().Add(-time.Minute), "billing")
+		}
+		b.StartTimer()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.MemoriesEvolved != 3 {
+			b.Fatalf("linked %d of 3 sources", result.MemoriesEvolved)
 		}
 	}
 }

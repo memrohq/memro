@@ -1545,22 +1545,18 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 	if len(jobs) == 0 {
 		return &domain.EvolutionResult{PatternsIdentified: []string{"No evolution targets identified"}, Diff: json.RawMessage(`{"involved":[]}`)}, nil
 	}
-	// Only revisit projects with changed episodes. Previously unconsolidated
-	// episodes in those projects still count toward the three-episode threshold.
-	projects := []string{}
+	// The changed IDs select the exact project and lesson pairs to revisit.
+	// Older evidence for those same pairs still counts toward the threshold.
+	var changed []uuid.UUID
 	for _, job := range jobs {
-		if len(projects) == maxEvolveEpisodes {
-			break
-		}
 		if job.memory.MemoryType == domain.Episodic && job.memory.TeamID == nil {
-			project := ""
-			if job.memory.ProjectID != nil {
-				project = *job.memory.ProjectID
+			changed = append(changed, job.memory.ID)
+			if len(changed) == maxEvolveEpisodes {
+				break
 			}
-			projects = append(projects, project)
 		}
 	}
-	created, involved, moreEpisodes, err := consolidateEpisodes(ctx, tx, agentID, tenantID, projects)
+	created, involved, moreEpisodes, err := consolidateEpisodes(ctx, tx, agentID, tenantID, changed)
 	if err != nil {
 		return nil, err
 	}

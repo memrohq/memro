@@ -19,14 +19,25 @@ type consolidation struct {
 // Only a complete final Lesson: line is reusable on its own. Compare it
 // verbatim so a number, a negation or a qualification changes the group.
 // Ordinary short episodes retain the existing chronological digest.
+const lessonKeySQL = `COALESCE(substring(rtrim(m.content, E' \t\r\n') FROM '(?:^|\n)(Lesson: [^\r\n]*[^[:space:]])$'), '')`
+
+// Limit ranking to the lesson lines touched by this batch. Count distinct
+// incidents with a window so a project with many unrelated lessons never
+// joins every episode back to every group. Plain digests still count repeats.
 const episodeSQL = `
-WITH episodes AS (
+WITH touched AS MATERIALIZED (
+ SELECT DISTINCT COALESCE(m.project_id, '') AS project, ` + lessonKeySQL + ` AS lesson
+ FROM memories m
+ WHERE m.agent_id=$1 AND m.tenant_id=$2 AND m.id=ANY($4::uuid[])
+   AND m.team_id IS NULL AND m.memory_type='episodic' AND char_length(m.content)<=$5
+), episodes AS (
  SELECT m.id, m.content, m.created_at, COALESCE(m.project_id, '') AS project,
-        COALESCE(substring(rtrim(m.content, E' \t\r\n') FROM '(?:^|\n)(Lesson: [^\r\n]*[^[:space:]])$'), '') AS lesson
+        ` + lessonKeySQL + ` AS lesson
  FROM memories m
  WHERE m.agent_id=$1 AND m.tenant_id=$2 AND m.memory_type='episodic'
-   AND m.team_id IS NULL AND COALESCE(m.project_id,'')=ANY($4::text[])
+   AND m.team_id IS NULL AND COALESCE(m.project_id,'')=ANY(ARRAY(SELECT project FROM touched))
    AND char_length(m.content)<=$5
+   AND ` + lessonKeySQL + ` = ANY(ARRAY(SELECT lesson FROM touched))
    AND (m.fact_status IS NULL OR m.fact_status='confirmed')
    AND m.valid_from IS NULL AND m.valid_until IS NULL
    AND COALESCE(m.event_date,m.document_date,m.created_at)<=NOW()
@@ -35,33 +46,36 @@ WITH episodes AS (
                    WHERE r.source_memory_id=m.id AND r.relation_type='derives')
    AND NOT EXISTS (SELECT 1 FROM memory_relations r
                    WHERE r.target_memory_id=m.id AND r.relation_type='updates')
-), groups AS (
- SELECT project, lesson, CASE WHEN lesson='' THEN count(*) ELSE count(DISTINCT content) END AS n
- FROM episodes GROUP BY project,lesson
-), prior AS (
- SELECT DISTINCT ON (g.project,g.lesson) g.project, g.lesson, m.id,
+), ranked AS (
+ SELECT e.*, row_number() OVER (PARTITION BY project,lesson,content ORDER BY created_at,id) AS occurrence
+ FROM episodes e
+), counted AS (
+ SELECT r.*, count(*) FILTER (WHERE lesson='' OR occurrence=1) OVER (PARTITION BY project,lesson) AS n
+ FROM ranked r
+), prior AS MATERIALIZED (
+ SELECT DISTINCT ON (COALESCE(m.project_id,''),m.content) COALESCE(m.project_id,'') AS project, m.content AS lesson, m.id,
    (m.fact_status IS NULL OR m.fact_status='confirmed')
    AND m.valid_from IS NULL AND m.valid_until IS NULL
    AND NOT EXISTS (SELECT 1 FROM memory_relations r
                    WHERE r.target_memory_id=m.id AND r.relation_type='updates') AS current
- FROM groups g JOIN memories m ON m.content=g.lesson AND COALESCE(m.project_id,'')=g.project
- WHERE g.lesson<>'' AND m.agent_id=$1 AND m.tenant_id=$2
+ FROM memories m
+ WHERE m.agent_id=$1 AND m.tenant_id=$2 AND COALESCE(m.project_id,'')=ANY(ARRAY(SELECT project FROM touched))
    AND m.team_id IS NULL AND m.visibility='private' AND m.memory_type='semantic'
-   AND m.source='evolve' AND m.author_type='system'
- ORDER BY g.project,g.lesson,m.created_at DESC,m.id
+   AND m.source='evolve' AND m.author_type='system' AND m.content<>''
+   AND m.content=ANY(ARRAY(SELECT lesson FROM touched))
+ ORDER BY COALESCE(m.project_id,''),m.content,m.created_at DESC,m.id
 )
 SELECT e.id,e.content,e.project,e.lesson,p.id
-FROM episodes e JOIN groups g USING(project,lesson) LEFT JOIN prior p USING(project,lesson)
-WHERE (p.id IS NULL AND g.n>=3) OR p.current
-ORDER BY e.project,e.lesson,
- CASE WHEN e.lesson<>'' THEN row_number() OVER (PARTITION BY e.project,e.lesson,e.content ORDER BY e.created_at,e.id) END,
+FROM counted e JOIN touched USING(project,lesson) LEFT JOIN prior p USING(project,lesson)
+WHERE (p.id IS NULL AND e.n>=3) OR p.current
+ORDER BY e.project,e.lesson, CASE WHEN e.lesson<>'' THEN e.occurrence END,
  e.created_at,e.id LIMIT $3`
 
-func consolidateEpisodes(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.UUID, projects []string) ([]consolidation, []uuid.UUID, bool, error) {
-	if len(projects) == 0 {
+func consolidateEpisodes(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.UUID, changed []uuid.UUID) ([]consolidation, []uuid.UUID, bool, error) {
+	if len(changed) == 0 {
 		return nil, []uuid.UUID{}, false, nil
 	}
-	rows, err := tx.Query(ctx, episodeSQL, agent, tenant, maxEvolveEpisodes+1, projects, maxEpisodeChars)
+	rows, err := tx.Query(ctx, episodeSQL, agent, tenant, maxEvolveEpisodes+1, changed, maxEpisodeChars)
 	if err != nil {
 		return nil, nil, false, err
 	}

@@ -145,7 +145,9 @@ the active lesson through `derives` without reducing their confidence. Use
 The current limit is 197 characters per source episode. Longer notes stay
 separate. Short episodes without a lesson line continue to form chronological
 summaries in groups of at least three, with their confidence halved. Each run
-processes at most 50 source episodes. Team memories are excluded.
+links at most 50 source episodes. A changed episode triggers a check of its
+project and lesson line, including older eligible evidence for the same lesson.
+Team memories are excluded.
 
 ## Files
 
