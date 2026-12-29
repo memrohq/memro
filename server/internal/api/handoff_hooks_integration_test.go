@@ -42,12 +42,12 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "node", append([]string{filepath.Join(cli, script)}, args...)...)
+		cmd := exec.CommandContext(ctx, "node", append([]string{script}, args...)...)
 		cmd.Dir = homes[session]
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"), "SystemRoot=" + os.Getenv("SystemRoot"),
 			"HOME=" + cmd.Dir, "USERPROFILE=" + cmd.Dir, "MEMRO_HOME=" + cmd.Dir,
-			"MEMRO_API_URL=" + e.srv.URL, "MEMRO_API_KEY=" + owner.key, "MEMRO_DISABLE_AUTO_UPDATE=1",
+			"MEMRO_API_URL=" + e.srv.URL, "MEMRO_API_KEY=" + owner.key, "MEMRO_DISABLE_AUTO_UPDATE=1", "MEMRO_KEYCHAIN=off",
 		}
 		cmd.Stdin = bytes.NewReader(input)
 		var stderr bytes.Buffer
@@ -58,9 +58,16 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 		}
 		return b
 	}
+	// Exercise the actual installed entry point in each isolated home.
+	const install = `import { pathToFileURL } from "node:url";
+		const { installHookFiles } = await import(pathToFileURL(process.argv[1]));
+		installHookFiles(process.argv[2]);`
+	for session, home := range homes {
+		run(session, "--input-type=module", nil, "-e", install, filepath.Join(cli, "src/clients.js"), filepath.Join(home, ".memro", "hooks"))
+	}
 	task := func(session string, args ...string) taskView {
 		t.Helper()
-		b := run(session, "bin/memro.js", nil, append([]string{"task", "--from", session}, args...)...)
+		b := run(session, filepath.Join(cli, "bin/memro.js"), nil, append([]string{"task", "--from", session}, args...)...)
 		var v taskView
 		if err := json.Unmarshal(b, &v); err != nil || v.ID == "" {
 			t.Fatalf("invalid task response %s", b)
@@ -78,7 +85,7 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 			input["tool_name"] = "Read"
 			input["tool_input"] = map[string]string{"file_path": "README.md"}
 		}
-		b := run(session, "src/hook.js", j(input), tool)
+		b := run(session, filepath.Join(homes[session], ".memro", "hooks", "memro-hook.mjs"), j(input), tool)
 		if len(b) == 0 {
 			return ""
 		}
@@ -135,15 +142,19 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 		t.Fatal("claim did not start an attempt")
 	}
 	attempt := claimed.Attempt.AttemptID
-	submit := func(commit string) {
+	resume := func() {
 		t.Helper()
 		post("/transition", map[string]any{"to": "running", "attempt_id": attempt})
+	}
+	submit := func(commit string) {
+		t.Helper()
 		tests := map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}
 		verification := map[string]any{"commit": commit, "base": "base123", "is_descendant": true, "diff_files": []string{"a.go"}, "tests": tests, "verified_by": "memrod@host-a", "at": "2026-12-22T04:22:00Z"}
 		result := map[string]any{"branch": "codex/rank", "commit": commit, "tests": tests, "summary": "ready", "verification": verification}
 		post("/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": result})
 		expectOnce(lead, review.ID+" (Rank local facts) is ready for review")
 	}
+	resume()
 	submit("abc123")
 	task(lead, "changes", review.ID, "Prefer the active repository")
 	expectOnce(worker, review.ID+" (Rank local facts) needs changes: Prefer the active repository")
@@ -151,6 +162,10 @@ func TestHandoffThroughCLIAndHooks(t *testing.T) {
 	// recover the feedback only while that revision still needs changes.
 	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || strings.Contains(got, "task done "+review.ID) {
 		t.Fatalf("lost correction after compaction: %s", got)
+	}
+	resume()
+	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || !strings.Contains(got, "(running)") {
+		t.Fatalf("lost feedback while revising: %s", got)
 	}
 	submit("def456")
 	if got := hook(worker, "SessionStart"); strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "def456") || !strings.Contains(got, "review_required") {

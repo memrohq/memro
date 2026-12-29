@@ -1504,9 +1504,10 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
   const rank = (t) => t.id === current ? -1 : priority.indexOf(t.state);
   const mine = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session)
     .sort((a, b) => rank(a) - rank(b)).slice(0, 5);
-  // Inbox delivery is one-shot. Recover one correction from the durable
-  // history, never a previous attempt's review or an unrelated event.
-  const correction = mine.find((t) => t.state === "changes_requested" && t.attempt?.attempt_id);
+  // Resuming a correction sets the same attempt back to running and retains
+  // its last submission. Fetch at most one history, skipping ordinary starts.
+  const correction = mine.find((t) => t.attempt?.attempt_id &&
+    (t.state === "changes_requested" || (t.state === "running" && t.result?.commit)));
   const history = correction && await get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`);
   const decision = history?.events?.findLast((e) => e.type === "review_decision" && e.to === "changes_requested" &&
     e.attempt_id === correction.attempt.attempt_id);
@@ -1524,7 +1525,7 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     if (t === correction && decision?.note) parts.push(`Reviewer feedback: ${line(decision.note)}`);
     if (t.state === "waiting_for_input" && t.question?.text) parts.push(`Question: ${line(t.question.text)}`);
     if (t.blocked_reason) parts.push(`Blocked: ${line(t.blocked_reason)}`);
-    if (["review_required", "changes_requested"].includes(t.state) && t.result) {
+    if (t.result && (["review_required", "changes_requested"].includes(t.state) || (t === correction && decision))) {
       if (t.result.commit) parts.push(`Submitted commit: ${line(t.result.commit).slice(0, 12)}`);
       if (t.result.tests?.status) parts.push(`Reported tests: ${line(t.result.tests.status)}`);
     }
