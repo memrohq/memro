@@ -96,15 +96,33 @@ func (p *Provider) Dimension() int {
 	return 1536
 }
 
+// CachedQuery returns a read-only vector without starting or waiting for model
+// work. A miss is counted only if the caller proceeds to EmbedQuery.
+func (p *Provider) CachedQuery(ctx context.Context, text string) ([]float32, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cachedQueryLocked(text)
+}
+
+func (p *Provider) cachedQueryLocked(text string) ([]float32, bool) {
+	v, ok := p.cache.Get(text, time.Now())
+	if ok {
+		p.Hits.Add(1)
+	}
+	return v, ok
+}
+
 // EmbedQuery embeds a single query string, using a TTL cache.
 func (p *Provider) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
-	if v, ok := p.cache.Get(text, time.Now()); ok {
+	if v, ok := p.cachedQueryLocked(text); ok {
 		p.mu.Unlock()
-		p.Hits.Add(1)
 		return v, nil
 	}
 	p.Misses.Add(1)

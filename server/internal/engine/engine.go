@@ -136,12 +136,21 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	var vec []float32
 	var hits []keywordHit
 	parallel := mode == "hybrid" && e.embed != nil && e.embed.Enabled()
+	// A cached vector needs no model I/O. Run BM25 inside the same scoped
+	// transaction as vector search and hydration in that case.
+	if parallel && !q.QueryDecomposition && e.reranker == nil {
+		started := time.Now()
+		if cached, ok := e.embed.CachedQuery(ctx, q.Query); ok {
+			since(ctx, "embed", started)
+			vec, parallel = cached, false
+		}
+	}
 	if parallel {
 		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
 		if err != nil {
 			return nil, err
 		}
-	} else if mode != "keyword" {
+	} else if mode != "keyword" && vec == nil {
 		vec = e.queryEmbedding(ctx, q.Query)
 	}
 
