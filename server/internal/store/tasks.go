@@ -660,17 +660,47 @@ func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, mac
 	}
 	defer rows.Close()
 	out := []Task{}
+	// Drain the task rows before acquiring another connection. Looking up
+	// attempts inside this loop can stall every reader on a saturated pool.
+	byTask := make(map[string]int)
+	var attemptIDs []string
 	for rows.Next() {
-		t, a, e := scanTask(rows)
-		if e != nil {
-			return nil, e
+		t, id, err := scanTask(rows)
+		if err != nil {
+			return nil, err
 		}
-		if e = loadTaskAttempt(ctx, s.Pool, t, a); e != nil {
-			return nil, e
+		if id != "" {
+			byTask[t.ID] = len(out)
+			attemptIDs = append(attemptIDs, id)
 		}
 		out = append(out, *t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(attemptIDs) == 0 {
+		return out, nil
+	}
+
+	attempts, err := s.Pool.Query(ctx, `SELECT a.task_id,a.id,a.machine,a.session,a.kind,a.created_at,a.heartbeat_at,a.lease_expires_at
+		FROM coordination_task_attempts a JOIN coordination_tasks t ON t.id=a.task_id
+		WHERE t.scope_key=$1 AND a.id=ANY($2::text[])`, scope, attemptIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer attempts.Close()
+	for attempts.Next() {
+		var taskID string
+		var a TaskAttempt
+		if err := attempts.Scan(&taskID, &a.AttemptID, &a.Worker.Machine, &a.Worker.Session,
+			&a.Worker.Kind, &a.ClaimedAt, &a.HeartbeatAt, &a.LeaseExpiresAt); err != nil {
+			return nil, err
+		}
+		if i, ok := byTask[taskID]; ok && out[i].CurrentAttempt == a.AttemptID {
+			out[i].Attempt = &a
+		}
+	}
+	return out, attempts.Err()
 }
 
 func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker TaskWorkerIdentity, kind, key string) (*Task, error) {
