@@ -71,7 +71,7 @@ async function request(route, body) {
       signal: AbortSignal.timeout(30000), body: body && JSON.stringify(body),
     });
     if (!res.ok) throw Error("Local server returned " + res.status);
-    return res.json();
+    return responseData(route, res);
   }
   if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
   let local = await target();
@@ -96,8 +96,13 @@ async function request(route, body) {
     body: body && JSON.stringify(body),
   });
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
-  const data = await res.json();
-  if (route === "/memory" && (typeof data?.id !== "string" || !data.id.trim())) {
+  return responseData(route, res);
+}
+
+async function responseData(route, res) {
+  if (route !== "/memory") return res.json();
+  const data = await res.json().catch(() => null);
+  if (typeof data?.id !== "string" || !data.id.trim()) {
     throw Error("Could not confirm the save. Check recall before retrying.");
   }
   return data;

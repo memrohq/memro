@@ -495,7 +495,7 @@ async function offlineRequest(route, method, json) {
   const data = await res?.json().catch(() => null);
   // The write may have committed before the connection closed. Never retry
   // or claim success without the coordinator's receipt.
-  if (saving && (!res || (res.ok && (typeof data?.id !== "string" || !data.id.trim())))) {
+  if (saving && !res) {
     return { ok: false, status: 503, data: { message: "Could not confirm the save. Check memro recall before retrying." } };
   }
   if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
@@ -2010,6 +2010,9 @@ async function remember(opts) {
   const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
   const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, memory_type: "semantic", ...(project && { project_id: project }) } });
   if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
+  if (typeof res.data?.id !== "string" || !res.data.id.trim()) {
+    throw new Error("Could not confirm the save. Check memro recall before retrying.");
+  }
   console.log(offline() ? "Remembered on this machine." : "Remembered.");
   const { stored, limit } = res.data || {};
   if (offline() && stored >= limit * 0.9) {
