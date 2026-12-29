@@ -76,3 +76,30 @@ All 3,000 ranked positions matched. The variation across fixtures is
 substantial. This is a diagnostic result, not a production latency estimate.
 Before changing the policy, repeat with the same distribution in both
 orders, including single-row reads, narrow projects and a large team.
+
+## Sharing the keyword transaction on a query-vector cache hit
+
+Keep the existing transaction boundaries. In [#599](https://github.com/memrohq/memro/pull/599)
+we tried moving keyword retrieval into the scoped transaction that already
+runs vector retrieval and hydration. This saved three statements per warm
+hybrid recall, but p95 improved in one comparison and regressed in the other.
+
+This separate experiment timed the full Go search path on 2026-12-29.
+A temporary overlay on the scale test switched the shortcut in b6e848bc
+off, on, on and off against one 100,000-memory fixture with 512-dimensional
+vectors. Each arm ran 20 searches for `shard25` in project `board` with a
+warm query vector and a cleared result cache. The reader was a non-owner
+with row security active on both tables. The provider was a local fixture.
+The commands above exercise the policy comparison only.
+
+| Run | SQL per recall | Allocations per recall | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|
+| Baseline 1 | 13 | 5,107 | 1,369 | 2,064 | 2,398 |
+| Shared 1 | 10 | 5,084 | 1,345 | 2,031 | 2,124 |
+| Shared 2 | 10 | 5,072 | 1,311 | 2,070 | 2,348 |
+| Baseline 2 | 13 | 5,109 | 1,293 | 1,782 | 2,040 |
+
+With 20 samples per arm, p99 is the slowest observation. The Go CPU
+profile recorded 240 ms of samples over 118 seconds of wall time. It
+excludes PostgreSQL. A follow-up should measure database execution and
+connection waits separately before changing transaction boundaries.
