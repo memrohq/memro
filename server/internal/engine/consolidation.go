@@ -21,6 +21,19 @@ type consolidation struct {
 // Ordinary short episodes retain the existing chronological digest.
 const lessonKeySQL = `COALESCE(substring(rtrim(m.content, E' \t\r\n') FROM '(?:^|\n)(Lesson: [^\r\n]*[^[:space:]])$'), '')`
 
+// An updates edge can be recorded before its source takes effect. Use
+// the same time window as validityFilter for both evidence and lessons.
+const noActiveReplacementSQL = `NOT EXISTS (
+ SELECT 1 FROM memory_relations r JOIN memories src ON src.id=r.source_memory_id
+ WHERE r.target_memory_id=m.id AND r.relation_type='updates'
+   AND src.tenant_id=m.tenant_id AND src.agent_id=m.agent_id AND src.team_id IS NULL
+   AND (src.project_id IS NULL OR src.project_id=m.project_id)
+   AND (src.fact_status IS NULL OR src.fact_status='confirmed')
+   AND src.id<>m.id
+   AND COALESCE(src.valid_from,src.event_date,src.document_date,src.created_at)
+       BETWEEN COALESCE(m.valid_from,m.event_date,m.document_date,m.created_at) AND NOW()
+   AND (src.valid_until IS NULL OR src.valid_until>NOW()))`
+
 // Limit ranking to the lesson lines touched by this batch. Count distinct
 // incidents with a window so a project with many unrelated lessons never
 // joins every episode back to every group. Plain digests still count repeats.
@@ -44,8 +57,7 @@ WITH touched AS MATERIALIZED (
    AND m.created_at > NOW()-INTERVAL '30 days' AND COALESCE(m.confidence,1)>0.1
    AND NOT EXISTS (SELECT 1 FROM memory_relations r
                    WHERE r.source_memory_id=m.id AND r.relation_type='derives')
-   AND NOT EXISTS (SELECT 1 FROM memory_relations r
-                   WHERE r.target_memory_id=m.id AND r.relation_type='updates')
+   AND ` + noActiveReplacementSQL + `
 ), ranked AS (
  SELECT e.*, row_number() OVER (PARTITION BY project,lesson,content ORDER BY created_at,id) AS occurrence
  FROM episodes e
@@ -56,8 +68,7 @@ WITH touched AS MATERIALIZED (
  SELECT DISTINCT ON (COALESCE(m.project_id,''),m.content) COALESCE(m.project_id,'') AS project, m.content AS lesson, m.id,
    (m.fact_status IS NULL OR m.fact_status='confirmed')
    AND m.valid_from IS NULL AND m.valid_until IS NULL
-   AND NOT EXISTS (SELECT 1 FROM memory_relations r
-                   WHERE r.target_memory_id=m.id AND r.relation_type='updates') AS current
+   AND ` + noActiveReplacementSQL + ` AS current
  FROM memories m
  WHERE m.agent_id=$1 AND m.tenant_id=$2 AND COALESCE(m.project_id,'')=ANY(ARRAY(SELECT project FROM touched))
    AND m.team_id IS NULL AND m.visibility='private' AND m.memory_type='semantic'
