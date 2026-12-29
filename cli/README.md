@@ -133,6 +133,11 @@ receives the completion note through its hooks. For tasks dispatched with
 session recovers the latest correction after compaction. The local API key
 cannot grant human approval.
 
+If `memro task done` reports that saving decisions was not confirmed, the
+task has already finished. Run `memro task retry-decisions <id>` from the
+same repository and account before the working memory expires. This retries
+only the decision save and avoids sending a second completion notice.
+
 To test from the repository root with `MEMRO_LOCAL_IMAGE` set, run
 `node cli/e2e/local-stack.mjs`. It uses a temporary home, a separate
 Compose project and keyword search. It simulates worker transitions and
