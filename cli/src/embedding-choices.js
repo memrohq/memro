@@ -22,10 +22,10 @@ async function installedModel(fetchImpl, preferredModel) {
     const candidates = tags.models.filter(m => typeof m?.name === "string" && localModel.test(m.name)
       && (!preferredModel || m.name === preferredModel)
       && !/cloud/i.test(m.name) && !m.remote_host && !m.remote_model);
-    for (const { name } of candidates.slice(0, 5)) {
+    for (const { name, digest } of candidates.slice(0, 5)) {
       const info = await metadata("/api/show", { model: name });
       if (info && !info.remote_host && !info.remote_model &&
-          Array.isArray(info.capabilities) && info.capabilities.includes("embedding")) return name;
+          Array.isArray(info.capabilities) && info.capabilities.includes("embedding")) return { name, digest };
     }
   } catch {
     // Offline, older Ollama builds and timeouts leave the other choices available.
@@ -34,9 +34,10 @@ async function installedModel(fetchImpl, preferredModel) {
 }
 
 export async function discoverEmbeddings({ fetchImpl = fetch, env = process.env, preferredModel } = {}) {
-  const ollamaModel = await installedModel(fetchImpl, preferredModel);
+  const found = await installedModel(fetchImpl, preferredModel);
+  const ollamaModel = found?.name ?? null;
   return {
-    ollamaModel,
+    ollamaModel, ollamaDigest: found?.digest,
     suggestion: ollamaModel ? "ollama" : "local",
     openaiKey: Boolean(env.OPENAI_API_KEY?.trim()),
     voyageKey: Boolean(env.VOYAGE_API_KEY?.trim()),
@@ -73,5 +74,10 @@ export function formatChoices({ ollamaModel, suggestion, openaiKey, voyageKey })
 
 export async function embeddings(args) {
   if (args.length !== 1 || args[0] !== "list") throw new Error("Usage: memro embeddings list");
+  const { localModels } = await import("./light-model.js");
+  console.log("Light models for memro embeddings use local --model <name>");
+  for (const profile of localModels) {
+    console.log("  " + profile.model.slice(7) + " · " + (profile.bytes / 1e6).toFixed(1) + " MB · " + profile.dims + " dimensions");
+  }
   console.log(formatChoices(await discoverEmbeddings()));
 }

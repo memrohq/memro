@@ -510,7 +510,7 @@ test("stream reconnect backoff doubles to 30 seconds", () => {
   assert.equal(backoff.failed(), 500, "a successful response resets the refused-stream backoff");
 });
 
-test("offline memory keeps this project's and global facts, never another project's", async () => {
+test("offline memory keeps this project's and global facts, never another project's", async (ctx) => {
   const { createLocalMemory } = await import("../src/local.js");
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
   let t = Date.parse("2026-12-25T10:00:00Z");
@@ -525,11 +525,14 @@ test("offline memory keeps this project's and global facts, never another projec
   assert.deepEqual(results.map((m) => m.content), ["deploys go out on Tuesdays", "prefer small deploys"]);
   assert.equal(results[0].similarity, 1);
   // It survives a restart.
-  const [, again] = createLocalMemory({ file }).search({ query: "reviewer", project_id: "bank" });
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  const [, again] = reopened.search({ query: "reviewer", project_id: "bank" });
   assert.equal(again.results[0].content, "deploys need a second reviewer");
 });
 
-test("offline memory never drops anything, however many there are", async () => {
+test("offline memory never drops anything, however many there are", async (ctx) => {
   const { createLocalMemory } = await import("../src/local.js");
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
   const many = Array.from({ length: 6000 }, (_, i) => ({ id: `m${i}`, content: `fact number${i}`, memory_type: "semantic", project_id: "", created_at: "2026-12-25T10:00:00Z" }));
@@ -538,23 +541,29 @@ test("offline memory never drops anything, however many there are", async () => 
   const [, saved] = mem.remember({ content: "the newest one" });
   assert.equal(saved.stored, 6001);
   assert.equal(mem.search({ query: "number0" })[1].results[0].id, "m0", "the oldest is still there");
-  assert.equal(createLocalMemory({ file }).search({ query: "newest" })[1].results[0].content, "the newest one", "and the newest survives a restart");
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 6001);
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  assert.equal(reopened.search({ query: "newest" })[1].results[0].content, "the newest one", "and the newest survives a restart");
+  assert.equal(reopened.search({ query: "number5999" })[1].results[0].id, "m5999");
   assert.equal(fs.existsSync(file + ".tmp"), false);
 });
 
-test("an unreadable memory file is kept aside, never overwritten", async (t) => {
+test("an unreadable memory file is kept aside, never overwritten", async (ctx) => {
   const { createLocalMemory } = await import("../src/local.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-"));
   const file = path.join(dir, "local-memory.json");
   fs.writeFileSync(file, '[{"id":"a","content":"half writ');
   const write = process.stderr.write;
   process.stderr.write = () => true;
-  t.after(() => { process.stderr.write = write; });
+  ctx.after(() => { process.stderr.write = write; });
   const mem = createLocalMemory({ file, now: () => 42 });
   assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
   mem.remember({ content: "a fresh start" });
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 1);
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  assert.equal(reopened.search({ query: "fresh" })[1].results.length, 1);
 });
 
 test("cloud adoption retains the remote copy until a checkpoint succeeds", async () => {

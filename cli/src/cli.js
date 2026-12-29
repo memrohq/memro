@@ -13,6 +13,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSession
 
 import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
+import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
@@ -112,6 +113,8 @@ Usage
                              a decision); kept as a project memory when the task ends
   npx memro-cli embeddings list
                              Check local embedding options without downloading a model
+  npx memro-cli embeddings use local --model <name> [--yes]
+                             Switch the Light model and rebuild its index in the background
   npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
   npx memro-cli local down|status
                              Manage the single-user Docker server on this computer
@@ -818,24 +821,27 @@ function enableLocalCoordination() {
  * the account. Claims and statuses sync on their own once it runs again;
  * messages expire within hours, so they stay behind. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
-  let memories = [];
-  try { memories = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* nothing remembered offline */ }
-  if (!Array.isArray(memories)) memories = [];
+  const transfer = pendingTransfer(file);
+  const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
+  if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
   let moved = 0;
-  for (let i = 0; i < memories.length; i += 500) {
-    const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
-      content: m.content, memory_type: m.memory_type || "semantic",
-      ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
-      ...(m.created_at ? { document_date: m.created_at } : {}),
-      ...(m.session_id && { session_id: m.session_id }),
-      metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
-    }));
-    if (!items.length) continue;
-    const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
-    if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
-    moved += items.length;
-  }
-  if (memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
+  try {
+    for (let i = 0; i < memories.length; i += 500) {
+      const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
+        content: m.content, memory_type: m.memory_type || "semantic",
+        ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
+        ...(m.created_at ? { document_date: m.created_at } : {}),
+        ...(m.session_id && { session_id: m.session_id }),
+        metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
+      }));
+      if (!items.length) continue;
+      const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
+      if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
+      transfer?.acknowledge(i + 500);
+      moved += items.length;
+    }
+  } finally { transfer?.close(); }
+  if (!transfer && memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
   if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
   out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
   return moved;
@@ -926,8 +932,8 @@ async function connect(opts) {
   const answers = {};
   let scope, cwd, targets;
   const memoryStep = Object.assign(async (back) => {
-    memoryStep.asks = Boolean(opts.memory && (opts.offline || localServer));
-    if (!memoryStep.asks) {
+    memoryStep.asks = false;
+    if (!opts.memory || !(opts.offline || localServer)) {
       delete answers.setup;
       return true;
     }
@@ -935,6 +941,7 @@ async function connect(opts) {
     const setup = await chooseMemorySetup({
       where: "local", previous: answers.setup, backToken: BACK, info: message => ui.info(message),
       choose: async (items, options) => {
+        memoryStep.asks = true;
         const result = await pickOne(items, { back, ...options });
         return result === BACK ? BACK : result?.value;
       },
@@ -1044,7 +1051,17 @@ async function connect(opts) {
       return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
         ...(installed ? codexHooksNote(localHooks) : []));
     }
-    ui.line("Run memro embeddings list to check model options, or connect again to revisit setup.");
+    const { configureLight } = await import("./light-search.js");
+    const root = path.dirname(memoryFile());
+    const config = answers.setup.config;
+    try {
+      if (config.provider === "local") ui.info("Checking the local model and downloading missing files…");
+      await configureLight(root, config);
+    } catch (error) {
+      if (config.provider !== "local") throw error;
+      await configureLight(root, { provider: "keywords" });
+      ui.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
+    }
   }
   // A running stack has local credentials. Shortcuts and coordination-only
   // setup skip the search picker, but must still stay on this machine.
@@ -1107,7 +1124,7 @@ async function connect(opts) {
   enableLocalCoordination();
   // Offline memories move only with memory on, from a later connect too: the
   // file stays until it is moved, then it is renamed so nothing is sent twice.
-  const pendingMemories = fs.existsSync(memoryFile());
+  const pendingMemories = hasPendingMemories(memoryFile());
   if (creds?.api_key && opts.memory && (wasOffline || pendingMemories)) await importOffline(creds);
   else if (creds?.api_key && (wasOffline || pendingMemories)) {
     // Coordination only: the coordinator restarts to sync with the account.
@@ -2167,6 +2184,29 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings" && opts.args[0] === "use") {
+    const [, provider, flag, name] = opts.args;
+    if (provider !== "local" || flag !== "--model" || !name || opts.args.length !== 4) {
+      throw Error("Usage: memro embeddings use local --model <name> [--yes]");
+    }
+    const { localModel } = await import("./light-model.js");
+    const profile = localModel(name);
+    if (!offline()) throw Error("Choose Light storage in memro connect first.");
+    const { sqliteAvailable } = await import("./light-store.js");
+    if (!sqliteAvailable()) throw Error("Update Node to enable node:sqlite first.");
+    const detail = profile.model + " · " + (profile.bytes / 1e6).toFixed(1) + " MB from Hugging Face and jsDelivr";
+    if (!opts.yes) {
+      if (!interactive()) throw Error(detail + ". Pass --yes to download and use this model.");
+      const answer = await pickOne([{ value: "use", label: "Download and use this model" },
+        { value: "cancel", label: "Cancel" }], { title: detail });
+      if (answer?.value !== "use") return ui.cancelled("Nothing changed.");
+    }
+    const { configureLight } = await import("./light-search.js");
+    await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
+    const target = await offlineCoordinator();
+    return ui.line(target ? "Reindexing in the background. Keyword search stays available."
+      : "Model saved. Reindexing will begin when the local coordinator starts.");
+  }
   if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
   if (opts.command !== "disconnect") autoUpdateHooks();

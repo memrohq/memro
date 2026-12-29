@@ -40,6 +40,37 @@ If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.
 
+### Search by meaning on one computer
+
+Run `memro connect`, choose local memory and select **Light**. With built-in
+`node:sqlite` enabled (Node 22.13+ or 24 LTS), the first search choice uses
+BGE small English, 8-bit. Press Enter to accept it or choose **Keywords only**
+to avoid model downloads. Older Node versions keep file-based keyword search.
+Use the same Node version for the coordinator and CLI after migration.
+
+Light verifies each model, tokenizer and WebAssembly file against a pinned
+SHA-256 digest before use. The default download totals 45.5 MB from Hugging
+Face and jsDelivr. After setup it works offline without Docker, a database
+service or native packages. The current project and global memories compete
+for results. Full keyword matches rank first. File hooks always use keywords
+so they never wait for inference.
+
+To switch later, run `memro embeddings use local --model bge-small-en-v1.5`.
+The CLI asks before downloading. Use `--yes` for unattended setup. Existing
+and new notes are indexed in the background. Keyword search remains usable
+while the model loads or when a search times out. Each model and revision
+keeps its own vectors, including when dimensions match.
+
+On first use, Memro copies existing notes to `~/.memro/local-memory.sqlite`
+in one transaction. It keeps the old file as `local-memory.json.migrated`
+after commit. Back up the SQLite file with the coordinator stopped. Models
+under `~/.memro/models` can be downloaded again by repeating setup.
+
+Ollama appears when a supported local embedding model is installed. Explicitly
+selecting OpenAI or Voyage sends existing notes, new notes and queries to that
+provider and may incur charges. The coordinator needs the corresponding
+environment variable. Light does not write the key to its search settings.
+
 ### Preview the single-user Docker server
 
 Use this for the Go API, local PostgreSQL and a persistent task board.

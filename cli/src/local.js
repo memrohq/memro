@@ -30,6 +30,8 @@ import { readSeen } from "./inbox-seen.js";
 import { startMessageWake } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
+import { lightSearch } from "./light-search.js";
+import { openLightStore, sqliteAvailable } from "./light-store.js";
 import { createSearch } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
@@ -60,13 +62,13 @@ export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.j
 // Nothing is ever dropped: past this many, `memro remember` suggests moving to an account.
 const WARN_AT = 50000;
 
-/** A small keyword memory that answers like the cloud's POST /memory and
- * GET /search, so the hooks and the CLI use it unchanged when offline.
- * It ranks by words (local-search.js), not by meaning as the cloud does. */
-export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
+/** Local POST /memory and GET /search. Keyword search stays synchronous
+ * for hooks. Optional model inference runs in a separate worker. */
+export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
   let items = [];
   if (fs.existsSync(file)) {
-    try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { items = null; }
+    const raw = fs.readFileSync(file, "utf8");
+    try { items = JSON.parse(raw); } catch { items = null; }
     if (!Array.isArray(items)) {
       // Never overwrite memories we can't read: keep the file aside and start a new one.
       const kept = `${file}.unreadable-${now()}`;
@@ -75,16 +77,23 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       items = [];
     }
   }
+  const store = sqliteAvailable() ? openLightStore(file) : null;
+  if (store) items = store.records();
+  const semantic = store && lightSearch(file, store, idleMs);
+  // One small, private repeat result per coordinator. Only cache complete
+  // local indexes. Imported validity windows require a fresh clock check.
+  const temporal = items.some(m => m.valid_from || m.valid_until);
+  let lastRecall;
   const index = createSearch({ immutable: true }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
   // A save is acknowledged only once it is on disk: the new file is flushed before
   // it replaces the old one, and the folder after, so a crash keeps one or the other.
-  const save = () => {
+  const save = (next) => {
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true });
     const fd = fs.openSync(file + ".tmp", "w", 0o600);
     try {
-      fs.writeSync(fd, JSON.stringify(items));
+      fs.writeFileSync(fd, JSON.stringify(next));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -96,6 +105,9 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
     } catch { /* Windows can't open a folder; its rename is already durable */ }
   };
   return {
+    close() { store?.close(); return semantic?.close(); },
+    get workerRunning() { return !!semantic?.running; },
+    get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
@@ -105,17 +117,35 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
         content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       const previous = items;
-      items = [...previous, item];
-      save();
+      const next = [...previous, item];
+      if (store) {
+        const seq = store.insert(item);
+        semantic?.added(seq);
+      } else save(next);
+      lastRecall = undefined;
+      items = next;
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
-    search({ query = "", limit = "10", project_id: project = "" }) {
+    search({ query = "", limit = "10", project_id: project = "", mode }) {
       // This project's memories and global ones, never another project's (ADR 0044).
-      const results = index.rank(items, query, {
-        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50),
+      const ranked = scores => [200, { ...(scores && { search_mode: "hybrid" }), results: index.rank(items, query, {
+        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50), semantic: scores,
+      }) }];
+      if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
+      const generation = !temporal && query.length <= 1024 && semantic.generation;
+      if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
+          lastRecall.project === project && lastRecall.limit === limit) {
+        return Promise.resolve(structuredClone(lastRecall.result));
+      }
+      const size = items.length;
+      return semantic.scores(query).then(scores => {
+        const result = ranked(scores);
+        if (generation && scores && generation === semantic.generation && size === items.length) {
+          lastRecall = { generation, query, project, limit, result: structuredClone(result) };
+        }
+        return result;
       });
-      return [200, { results }];
     },
   };
 }
@@ -639,8 +669,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       for await (const chunk of req) raw += chunk;
       try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
     }
-    const [code, out] = route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
-    send(code, out);
+    try {
+      const [code, out] = await route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
+      send(code, out);
+    } catch {
+      send(500, "Local operation failed. Check available disk space and permissions.");
+    }
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -874,6 +908,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(homeTimer);
     for (const controller of streamControllers.values()) controller.abort();
     conflictMonitor.stop();
+    memory?.close();
     feed.close();
     server.close(after);
     server.closeIdleConnections?.();
@@ -906,9 +941,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   // A test's coordinator outlived its temporary MEMRO_HOME and kept running (#457):
   // with its home gone there is nothing to serve or save, so it exits.
   if (onHomeGone) {
-    const home = path.join(memroHome(), ".memro");
+    // local.json holds the only credentials for reaching this coordinator.
+    // Its removal also lets Windows release SQLite before deleting the home.
+    const registration = localFile();
     homeTimer = setInterval(() => {
-      if (fs.existsSync(home)) return;
+      try { fs.statSync(registration); return; }
+      catch (err) { if (err.code !== "ENOENT") return; }
       close();
       onHomeGone();
     }, 1000);
