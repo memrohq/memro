@@ -24,6 +24,34 @@ func symbolLease(session, branch, changed, used string) Lease {
             "changed_symbols":[` + changed + `],"used_symbols":[` + used + `]}`)}
 }
 
+func TestSharedDeclarationAcrossDifferentCommits(t *testing.T) {
+	changed := func(cid string) string {
+		return strings.Replace(changeLogin, `"kind"`, `"contract_id":`+cid+`,"kind"`, 1)
+	}
+	same := changed(`"0123456789abcdef0123456789abcdef"`)
+	other := changed(`"fedcba9876543210fedcba9876543210"`)
+	for _, tc := range []struct {
+		name, left, right string
+		want              int
+	}{
+		{"shared API", same, same, 0},
+		{"different signature", same, other, 1},
+		{"caller only", same, "", 1},
+		{"legacy caller", same, changeLogin, 1},
+		{"invalid hint", changed("123"), changed("123"), 1},
+		{"invalid hex", changed(`"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"`), changed(`"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"`), 1},
+		{"different path", same, strings.Replace(same, "auth/", "other/", 1), 1},
+		{"ambiguous receiver", same, same + "," + other, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active := []Lease{symbolLease("a", "feature", tc.left, ""), symbolLease("b", "integration", tc.right, useLogin)}
+			if got := SymbolConflicts(symbolScope, active, nil, nil); len(got) != tc.want {
+				t.Fatalf("got %d conflicts, want %d", len(got), tc.want)
+			}
+		})
+	}
+}
+
 func TestSymbolConflictsEvidence(t *testing.T) {
 	for _, tc := range []struct{ name, change, use, severity string }{
 		{"v1 signature and changed call", changeLogin, useLogin, "high"},

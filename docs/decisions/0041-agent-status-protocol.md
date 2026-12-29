@@ -78,6 +78,13 @@ and local checkout paths. Repeated references to one name and definition
 file count once. Definitions are distinct by name, kind and file. A known
 contract change wins when several definitions share that identity.
 
+A changed declaration may include `contract_id`, the first 32 lowercase hex
+digits of SHA-256 over a versioned JSON array of path, kind, name, owner,
+visibility, parameters, result, shape and modifiers. This omits the body.
+When both branches report the same unambiguous declaration at the same
+path, the board skips that caller warning. Missing or malformed IDs retain
+the warning. This hint never grants permission or changes file claims.
+
 Each list retains at most 200 distinct entries. `changed_symbols_dropped`
 and `used_symbols_dropped` count additional distinct entries independently.
 With `share_intents: false`, neither the lists nor the counts are sent,

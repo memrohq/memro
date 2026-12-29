@@ -37,6 +37,11 @@ export function projectSymbols(changed, used) {
     const key = JSON.stringify([file, r.kind, r.name]);
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
+    // Projection collapses methods with different receivers. An ambiguous
+    // digest must stay absent even if another matching method follows.
+    const id = !contract && flag === true && typeof r.contract_id === "string" &&
+      /^[a-f0-9]{32}$/.test(r.contract_id) && (!prior || prior.contract_id === r.contract_id) ? r.contract_id : "";
+    if (prior && !id) delete prior.contract_id;
     if (!prior || flag === true || prior.contract_changed === null) {
       // Callers on another branch still use the old name and path, so the
       // server needs both to match a rename or a move (#292).
@@ -44,7 +49,7 @@ export function projectSymbols(changed, used) {
       const oldFile = contract ? "" : relative(r.previous_file);
       const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4)
         : oldName ? ["renamed to " + r.name] : [];
-      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(changes.length && { changes }),
+      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(id && { contract_id: id }), ...(changes.length && { changes }),
         ...(oldName && { previous_name: oldName }), ...(oldFile && oldFile !== file && { previous_file: oldFile }) });
     }
   }
@@ -61,7 +66,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v2", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v3", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {

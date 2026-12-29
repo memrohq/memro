@@ -36,7 +36,7 @@ function fixture(t) {
 // The worker can miss its scan budget under load. The next prompt retries
 // after the worker's lock expires. Always close the watcher on test timeout.
 async function waitForSymbols(opts, home, prompt, signal) {
-  const directory = path.join(home, ".memro", "symbols", "status-v2");
+  const directory = path.join(home, ".memro", "symbols", "status-v3");
   fs.mkdirSync(directory, { recursive: true });
   const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
   while (!signal.aborted) {
@@ -116,7 +116,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v2", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v3", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -207,7 +207,10 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.equal(cold.changed_symbols, undefined);
   const opts = { cwd, mergeBase, head, shared: true, start: null };
   const warm = await waitForSymbols(opts, home, prompt, t.signal);
-  assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.equal(warm.changed_symbols.length, 1);
+  const [{ contract_id, ...published }] = warm.changed_symbols;
+  assert.match(contract_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual([published], [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
   assert.match(warm.symbol_snapshot, /^[a-f0-9]{32}$/);
   assert.ok(!head.includes(warm.symbol_snapshot));
   assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
@@ -237,4 +240,22 @@ test("installed worker follows the tracked base, then all eight adapters publish
   for (const key of Object.keys(warm)) assert.equal(priv[key], undefined);
   fs.writeFileSync(prefs, "{");
   assert.equal((await prompt("codex")).changed_symbols, undefined);
+});
+
+test("a shared declaration keeps its digest through body edits and cache projection", async () => {
+  const { symbolsInFile } = await import("../src/symbols.js");
+  const row = (type, body) => symbolsInFile({ file: "lib.go",
+    after: `package lib\nfunc (r *Reader) Load(value ${type}) error { ${body} }\n` })[0];
+  const original = row("string", "return nil");
+  const projected = projectSymbols([original], []).changed_symbols[0];
+  assert.match(projected.contract_id, /^[0-9a-f]{32}$/);
+  assert.equal(projected.contract_id, row("string", "panic(0)").contract_id);
+  assert.notEqual(projected.contract_id, row("int", "return nil").contract_id);
+  assert.deepEqual(projectSymbols([projected], []).changed_symbols[0], projected);
+  assert.doesNotMatch(JSON.stringify(projected), /Reader|value|string|return nil/);
+  for (const bad of ["source", 123, {}, undefined]) {
+    assert.equal(projectSymbols([{ ...original, contract_id: bad }], []).changed_symbols[0].contract_id, undefined);
+  }
+  const other = { ...original, contract_id: "b".repeat(32) };
+  assert.equal(projectSymbols([original, other, original], []).changed_symbols[0].contract_id, undefined);
 });

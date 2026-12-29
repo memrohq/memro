@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v1", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v2", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");

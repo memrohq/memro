@@ -5,7 +5,7 @@
 // synchronous. Only the projected changes below may leave this module.
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "./child.js";
 import { debugFailure } from "./conflicts.js";
 import { memroHome } from "./home.js";
@@ -315,10 +315,17 @@ function compare(file, previous, before, after) {
   const out = [];
   function emit(row, changes, from) {
     if (!changes.length || (row.kind === "constant" && !row.exported && !from?.exported)) return;
+    // A rebase can preserve an API across different commits and bodies.
+    // Never fingerprint constant values or the old side of a rename/removal.
+    const changed = changes.some(change => change !== "body");
+    const id = changed && previous === file && row.kind !== "constant" &&
+      !changes.includes("removed") && !changes.includes("renamed")
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v1", file, row.kind, row.name,
+        row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
       ...(previous !== file && { previous_file: previous }),
-      contract_changed: changes.some(change => change !== "body"), changes });
+      contract_changed: changed, changes, ...(id && { contract_id: id }) });
   }
   for (const row of after) {
     let from = old.get(key(row));
@@ -459,7 +466,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", "v1",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v2",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {
