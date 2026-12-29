@@ -138,7 +138,10 @@ function braces(source, go, deadline) {
         // T and *T have different method sets. The receiver variable
         // itself is local and must not affect the contract.
         if (receiver.includes("*")) flags.push("*");
-        parent = receiver.slice(0, receiver.includes("[") ? receiver.indexOf("[") : undefined).at(-1);
+        // The final identifier before any type arguments names the receiver,
+        // including (r (*Reader)) and unnamed (*Reader[T]) receivers.
+        const base = receiver.slice(0, receiver.includes("[") ? receiver.indexOf("[") : undefined);
+        parent = base.findLast(token => identifier.test(token)) || "?";
         j = next(j);
       }
       if (v[j] === "*") {
@@ -332,6 +335,7 @@ function compare(file, previous, before, after) {
     // Never fingerprint constant values or the old side of a rename/removal.
     const changed = changes.some(change => change !== "body");
     const id = changed && previous === file && row.kind !== "constant" &&
+      (row.kind !== "method" || identifier.test(row.owner)) &&
       !changes.includes("removed") && !changes.includes("renamed")
       ? createHash("sha256").update(JSON.stringify(["memro-contract-v2", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
@@ -479,7 +483,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v3",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v4",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

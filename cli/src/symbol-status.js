@@ -29,7 +29,8 @@ function relative(file) {
 // Never spread parser records into status. In particular, used.file is the
 // caller and used.defined_in is the only path we can publish for a use.
 export function projectSymbols(changed, used) {
-  const definitions = new Map(), uses = new Map(), aliases = new Set();
+  const definitions = new Map(), uses = new Map();
+  const seen = new Set(), ambiguous = new Set();
   for (const r of changed) {
     const file = relative(r?.file);
     const contract = contractKinds.has(r?.kind) && contractName(r?.name);
@@ -38,10 +39,17 @@ export function projectSymbols(changed, used) {
     const oldName = !contract && nameOK(r.previous_name) && r.previous_name !== r.name ? r.previous_name : "";
     const oldFile = contract ? "" : relative(r.previous_file);
     const moved = oldFile && oldFile !== file;
-    if (oldName || moved) aliases.add(JSON.stringify([oldFile || file, oldName || r.name]));
+    if (oldName || moved) ambiguous.add(JSON.stringify([oldFile || file, oldName || r.name]));
     const key = JSON.stringify([file, r.kind, r.name, oldName, moved ? oldFile : ""]);
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
+    // The matcher sees path and name, even when TypeScript merges a class
+    // and an interface. Do this before truncation can hide the second row.
+    if (!prior) {
+      const identity = JSON.stringify([file, r.name]);
+      if (seen.has(identity)) ambiguous.add(identity);
+      seen.add(identity);
+    }
     // Projection collapses methods with different receivers. An ambiguous
     // digest must stay absent even if another matching method follows.
     const id = !contract && !oldName && !moved && flag === true && typeof r.contract_id === "string" &&
@@ -55,9 +63,9 @@ export function projectSymbols(changed, used) {
     }
   }
   // Invalidate before the status cap can drop the rename or move itself.
-  if (aliases.size) {
+  if (ambiguous.size) {
     for (const row of definitions.values()) {
-      if (aliases.has(JSON.stringify([row.file, row.name]))) delete row.contract_id;
+      if (ambiguous.has(JSON.stringify([row.file, row.name]))) delete row.contract_id;
     }
   }
   for (const r of used) {
@@ -73,7 +81,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v5", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v6", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {

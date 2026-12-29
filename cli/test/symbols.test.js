@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v3", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v4", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -244,4 +244,17 @@ test("renaming a receiver is quiet and a generator rename keeps its old caller n
   const [renamed] = symbolsInFile({ file: "items.js", before: "export function* items() {}", after: "export function* entries() {}" });
   assert.equal(renamed.previous_name, "items");
   assert.equal(renamed.contract_id, undefined);
+});
+
+test("parenthesized Go receivers identify distinct declarations across branch reorderings", () => {
+  const file = "lib/lib.go";
+  const method = (name, arg) => "func (r (*" + name + ")) Load(x " + arg + ") {}\n";
+  const before = method("Reader", "int") + method("Writer", "int");
+  const [a] = symbolsInFile({ file, before, after: method("Writer", "int") + method("Reader", "string") });
+  const [b] = symbolsInFile({ file, before, after: method("Reader", "int") + method("Writer", "string") });
+  assert.equal(a.owner, "Reader");
+  assert.equal(b.owner, "Writer");
+  assert.notEqual(a.contract_id, b.contract_id);
+  const [normal] = symbolsInFile({ file, after: "func (r *Reader) Load(x string) {}" });
+  assert.equal(a.contract_id, normal.contract_id);
 });

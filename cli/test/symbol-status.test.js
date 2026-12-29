@@ -36,7 +36,7 @@ function fixture(t) {
 // The worker can miss its scan budget under load. The next prompt retries
 // after the worker's lock expires. Always close the watcher on test timeout.
 async function waitForSymbols(opts, home, prompt, signal) {
-  const directory = path.join(home, ".memro", "symbols", "status-v5");
+  const directory = path.join(home, ".memro", "symbols", "status-v6");
   fs.mkdirSync(directory, { recursive: true });
   const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
   while (!signal.aborted) {
@@ -116,7 +116,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v5", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v6", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -278,4 +278,16 @@ test("a renamed receiver still warns when another method shares either name", ()
   const capped = projectSymbols([method("Load"), ...Array.from({ length: 199 }, (_, i) => method("f" + i)), renamed], []);
   assert.equal(capped.changed_symbols_dropped, 1);
   assert.equal(capped.changed_symbols[0].contract_id, undefined);
+});
+
+test("different declaration kinds invalidate shared IDs before the status limit", () => {
+  const row = (name, kind) => ({ name, kind, file: "a.ts", contract_changed: true, contract_id: "a".repeat(32) });
+  const filler = Array.from({ length: 199 }, (_, i) => row("f" + i, "function"));
+  for (const [a, b] of [["class", "interface"], ["interface", "class"]]) {
+    const { changed_symbols: rows, changed_symbols_dropped } = projectSymbols([row("X", a), ...filler, row("X", b)], []);
+    assert.equal(changed_symbols_dropped, 1);
+    assert.equal(rows[0].contract_id, undefined);
+    assert.equal(rows[1].contract_id, "a".repeat(32));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
 });
