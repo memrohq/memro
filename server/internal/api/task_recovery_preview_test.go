@@ -152,3 +152,56 @@ func TestTaskRecoveryPreviewSupervisedSession(t *testing.T) {
 	}
 	preview(false)
 }
+
+func TestRecoveryPreviewHookWriteWithoutTaskIDs(t *testing.T) {
+	for _, project := range []bool{false, true} {
+		name := "direct"
+		if project {
+			name = "project sync"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			f := runningRecoveryTask(e)
+			id := strings.TrimPrefix(f.path, "/coordination/tasks/")
+			repo := ""
+			if project {
+				repo = registerSharedCoordinationProject(t, e, f.owner)
+				if _, err := e.st.Pool.Exec(t.Context(), "UPDATE coordination_tasks SET repo=$1 WHERE id=$2", repo, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const child = "codex:child"
+			send := func(session string) {
+				t.Helper()
+				event := map[string]any{"session": session, "tool": "codex", "outcome": "unclaimed-write", "resource": "memro/a.go", "holder": "codex:other", "detail": ""}
+				path := "/coordination/events"
+				payload := map[string]any{"events": []any{event}}
+				if project {
+					path = "/coordination/sync"
+					payload["machine_id"] = "host-a"
+					event["repo_id"] = repo
+				}
+				code, b := taskCall(e, f.owner.key, session, "POST", path, payload)
+				e.must(200, code, b, "hook event")
+			}
+			send("codex:unrelated")
+			f.expire(e)
+			terminal := map[string]any{"session": child, "resource": "agents/" + child, "repo_id": repo, "status": map[string]any{
+				"state": "stopped", "machine": "host-a", "event_at_ms": time.Now().UnixMilli(), "task_id": id, "attempt_id": f.attempt}}
+			code, b := taskCall(e, f.owner.key, "codex:sync", "POST", "/coordination/sync", map[string]any{"machine_id": "host-a", "history": []any{terminal}})
+			e.must(200, code, b, "sync child history")
+			preview := func(write bool) {
+				t.Helper()
+				code, b := taskCall(e, f.owner.key, "codex:lead", "GET", f.path+"/recover", nil)
+				e.must(200, code, b, "preview")
+				var p store.RecoveryPreview
+				if json.Unmarshal(b, &p) != nil || p.RecentWrite != write || p.SuggestRetry == write {
+					t.Fatalf("want recent write %v, got %s", write, b)
+				}
+			}
+			preview(false)
+			send(child)
+			preview(true)
+		})
+	}
+}

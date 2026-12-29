@@ -58,7 +58,12 @@ func (s *Store) PreviewTaskRecovery(ctx context.Context, t *Task, scope string) 
    WHERE w.scope_key=t.scope_key AND w.key=t.id AND w.expires_at>NOW()
    AND (l->>'at')::timestamptz>=GREATEST(a.created_at,NOW()-interval '10 minutes')),
  EXISTS(SELECT 1 FROM coordination_events WHERE scope_key IN (t.scope_key,$4)
-   AND task_id=t.id AND attempt_id=a.id AND outcome IN ('shared-edit','unclaimed-write')
+   AND outcome IN ('shared-edit','unclaimed-write')
+   -- Hooks omit task IDs. Accept untagged warnings only for this attempt's
+   -- session or its matched terminal child, never a different tagged run.
+   AND ((task_id=t.id AND attempt_id=a.id)
+     OR (task_id IS NULL AND attempt_id IS NULL AND session IN (a.session,ended.holder_session)
+       AND created_at>=a.created_at))
    AND created_at>NOW()-interval '10 minutes')
  FROM coordination_tasks t JOIN coordination_task_attempts a ON a.id=t.current_attempt_id AND a.task_id=t.id
  LEFT JOIN LATERAL (
