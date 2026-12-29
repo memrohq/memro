@@ -24,6 +24,9 @@ import (
 // Compare fresh storage layouts using the same memories, vectors and queries.
 // This is an opt-in PostgreSQL microbenchmark, separate from end-to-end recall.
 func TestVectorStorage(t *testing.T) {
+	if testing.Short() || os.Getenv("MEMRO_VECTOR_BENCH") != "1" {
+		t.Skip("requires MEMRO_VECTOR_BENCH=1 and a non-short run")
+	}
 	dims := 512
 	if raw := os.Getenv("MEMRO_VECTOR_DIMS"); raw != "" {
 		switch raw {

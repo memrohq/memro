@@ -11,11 +11,12 @@ Use a disposable PostgreSQL database with pgvector. The test harness creates
 and drops a package database. Its setup role needs permission to create
 databases, install extensions, create a temporary reader role and switch to
 that role. Set `MEMRO_TEST_DATABASE_URL` to the administrator connection.
-Run from the repository root.
+Run from the repository root. Ordinary test builds exclude this benchmark.
+Tagged runs also skip it under `-short` or without `MEMRO_VECTOR_BENCH=1`.
 
 ```sh
 cd server
-export MEMRO_REQUIRE_DB_TESTS=1
+export MEMRO_REQUIRE_DB_TESTS=1 MEMRO_VECTOR_BENCH=1
 go test -tags vector_storage -count=1 -v -run '^TestVectorStorage$' ./internal/engine
 MEMRO_VECTOR_REVERSE=1 go test -tags vector_storage -count=1 -v -run '^TestVectorStorage$' ./internal/engine
 ```
