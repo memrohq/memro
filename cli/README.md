@@ -473,9 +473,35 @@ Only disjoint additions to the literal `HOOK_MODULES` list in
 `cli/src/clients.js` can be combined automatically. Other conflicts
 leave `<number>-queue.diff` and `<number>-incoming.diff` for comparison
 against the same original parent. A stopped PR contributes no commits,
-even if an earlier commit in it replayed cleanly. Run the landing tests
-and obtain approval against the final head and target before publication.
-Replay never runs code from the PRs, publishes or grants approval.
+even if an earlier commit in it replayed cleanly.
+
+### Test the combined result after each PR
+
+Plain replay never runs project code. To run the full landing suite after
+each candidate, supply the immutable ID of a trusted, locally installed
+Linux Docker image. Its default command must run the suite from `/src`
+and exit zero on success. Include all dependencies in the image and keep
+credentials out of it. Use a different new output directory for each run.
+
+```sh
+image=$(docker image inspect --format '{{.Id}}' shop-land-tests)
+memro task queue --repo acme/shop --replay ../shop-tested --verify-image "$image"
+```
+
+Memro uses the default local Docker socket with an empty client config.
+Each candidate runs as UID 65534 with a read-only checkout, a writable
+`/tmp`, no network and no access to the host checkout or Git credentials.
+The container has a ten-minute limit, two CPUs and 2 GiB of memory. The
+checkout includes tracked files only. Submodules require manual review,
+and Git LFS objects are not fetched. Tests that write build artifacts
+can copy the source into `/tmp` first.
+
+`queue.json` records the image, tested tree, candidate commit and exit
+status. Test output stays out of the report. A failed candidate and its
+dependents stay out of the bundle. Independent PRs continue on the last
+passing result. Incomplete verification exits nonzero. A local pass
+still requires remote checks and approval of the final head and target.
+The queue never publishes or grants approval.
 
 ## Repository rules
 

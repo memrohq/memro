@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "./child.js";
+import { verifyCandidate } from "./queue-verify.js";
 import { replayQueue } from "./queue-replay.js";
 
 const oid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
@@ -12,7 +13,11 @@ const oid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64}
 // Rehearse the cumulative tree without touching the source index, refs, Git
 // config or object store. Do not load project merge drivers or fetch missing
 // objects. Synthetic commits retain ancestry for stacked branches.
-export function rehearse(cwd, queue, replayDir) {
+export function rehearse(cwd, queue, replayDir, { image, spawn } = {}) {
+  if (image) {
+    queue.verifyImage = image;
+    queue.verification = "incomplete";
+  }
   const roots = queue.order.filter(row => row.base === queue.target);
   if (!roots.length) return;
   let tip = queue.targetTip || roots[0].baseTip;
@@ -48,7 +53,8 @@ export function rehearse(cwd, queue, replayDir) {
     if (replayDir) {
       return replayQueue(queue, path.resolve(cwd, replayDir), tip, (args, input, extra) =>
         spawnSync("git", args, { cwd: scratch, env: { ...env, ...extra }, encoding: "utf8",
-          input, timeout: 60000, maxBuffer: 8 * 1024 * 1024 }));
+          input, timeout: 60000, maxBuffer: 8 * 1024 * 1024 }),
+        image && ((tree, run) => verifyCandidate({ image, tree, run, scratch, system, spawn })));
     }
     const applied = new Set();
     for (const row of queue.order) {

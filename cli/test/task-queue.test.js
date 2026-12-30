@@ -234,3 +234,148 @@ test("a failed second commit drops the first commit of the same PR from subseque
   assert.equal(git("ls-tree", "--name-only", head, "--", "must-not-leak.txt"), "");
   assert.equal(git("rev-list", "--count", "main.." + head), "2");
 });
+
+const image = "sha256:" + "a".repeat(64);
+
+function containerProbe(inspectTree) {
+  const events = [], roots = [];
+  let outcome;
+  const spawn = (bin, args, opts) => {
+    assert.equal(bin, "docker");
+    assert.deepEqual(Object.keys(opts.env).filter(key => /TOKEN|KEY|PASSWORD|GH_|MEMRO|PROXY|DOCKER_HOST/i.test(key)), []);
+    assert.equal(opts.env.HOME, opts.cwd);
+    assert.equal(opts.env.DOCKER_CONFIG, opts.cwd);
+    events.push(args[0]);
+    switch (args[0]) {
+      case "create": {
+        assert.equal(args.at(-1), image);
+        for (const flag of ["--network=none", "--cap-drop=ALL", "--user=65534:65534", "--pull=never", "--read-only",
+          "--log-driver=none", "--security-opt=no-new-privileges"]) assert.ok(args.includes(flag), flag);
+        const src = path.join(opts.cwd, "src");
+        assert.deepEqual(args.filter(arg => arg.startsWith("type=bind")), ["type=bind,source=" + src + ",target=/src,readonly"]);
+        assert.equal(fs.existsSync(path.join(src, ".git")), false);
+        roots.push(src);
+        outcome = inspectTree(src);
+        return { status: 0, stdout: "b".repeat(64) + "\n" };
+      }
+      case "start":
+        assert.equal(opts.stdio, "ignore");
+        return outcome === "timeout" ? { error: { code: "ETIMEDOUT" } } : { status: 0 };
+      case "inspect": return { status: 0, stdout: outcome };
+      case "rm": return { status: 0 };
+      default: throw new Error("Unexpected command " + args[0]);
+    }
+  };
+  return { spawn, events, roots };
+}
+
+test("candidate verification excludes failures and dependents and never mounts the source or host secrets", t => {
+  const { cwd, git, branch } = fixture(t);
+  const queue = plan([branch(1, "main", "bad.txt", "bad\n"), branch(2, "b1", "child.txt", "child\n"),
+    branch(3, "main", "good.txt", "good\n")]);
+  fs.writeFileSync(path.join(cwd, "untracked.txt"), "private");
+  const probe = containerProbe(src => {
+    assert.equal(fs.existsSync(path.join(src, "untracked.txt")), false);
+    if (fs.existsSync(path.join(src, "bad.txt"))) return "exited 2 false";
+    assert.equal(fs.readFileSync(path.join(src, "good.txt"), "utf8"), "good\n");
+    return "exited 0 false";
+  });
+  rehearse(cwd, queue, "tested", { image, spawn: probe.spawn });
+  assert.deepEqual(queue.order.map(r => r.check), ["verification failed", "waiting for predecessor", "replayed"]);
+  assert.equal(queue.verification, "incomplete");
+  assert.equal(queue.order[0].tests.exitCode, 2);
+  assert.equal(queue.order[2].testsRequired, false);
+  assert.equal(queue.order[2].replayedOnto, git("rev-parse", "main"));
+  assert.equal(git("bundle", "list-heads", "tested/queue.bundle"), queue.order[2].replayedHead + " refs/heads/memro/queue/3");
+  assert.deepEqual(probe.events, ["create", "start", "inspect", "rm", "create", "start", "inspect", "rm"]);
+  assert.ok(probe.roots.every(dir => !fs.existsSync(dir)));
+});
+
+test("verify the post-resolution tree, including every module from both branches", t => {
+  const { cwd, git, branch } = fixture(t);
+  const file = "cli/src/clients.js";
+  fs.mkdirSync(path.join(cwd, "cli/src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, file), moduleList("a.js"));
+  git("add", file);
+  git("commit", "-qm", "base");
+  const queue = plan([branch(1, "main", file, moduleList("a.js", "b.js")),
+    branch(2, "main", file, moduleList("a.js", "c.js"))]);
+  const seen = [];
+  const probe = containerProbe(src => {
+    seen.push(fs.readFileSync(path.join(src, file), "utf8").match(/[a-z]\.js/g));
+    return "exited 0 false";
+  });
+  rehearse(cwd, queue, "verified", { image, spawn: probe.spawn });
+  assert.deepEqual(seen, [["a.js", "b.js"], ["a.js", "b.js", "c.js"]]);
+  assert.equal(queue.verification, "passed");
+  assert.equal(queue.verifyImage, image);
+  assert.equal(queue.advisory, true);
+  assert.equal(queue.order[1].resolvedModuleLists.length, 1);
+});
+
+test("verification fails closed on a timeout, OOM or missing container status", t => {
+  const { cwd, branch } = fixture(t);
+  const pr = branch(1, "main", "added.txt", "file\n");
+  for (const [i, outcome] of ["timeout", "exited 0 true", "running 0 false"].entries()) {
+    const probe = containerProbe(() => outcome);
+    const queue = plan([pr]);
+    const run = () => rehearse(cwd, queue, "candidate-" + i, { image, spawn: probe.spawn });
+    if (i === 2) assert.throws(run, /confirm/);
+    else run();
+    assert.equal(queue.verification, "incomplete");
+    assert.equal(probe.events.at(-1), "rm");
+    assert.ok(!fs.existsSync(path.join(cwd, "candidate-" + i, "queue.bundle")));
+  }
+});
+
+test("a mutable image tag or verification without replay is rejected before any API call", async () => {
+  let called = false;
+  for (const args of [["--verify-image", image], ["--replay", "out", "--verify-image", "org/image:latest"]]) {
+    await assert.rejects(taskCommand(["queue", "--repo", repo, ...args], {
+      api: "https://memro.test", key: "fixture", fetchImpl: () => { called = true; },
+    }), /Usage/);
+  }
+  assert.equal(called, false);
+});
+
+// Build an offline scratch image with one static test binary. No registry,
+// privileged container, Docker socket mount or project-supplied Dockerfile.
+test("Linux Docker verifies a five-PR stack, excludes a failing candidate and leaves no container", {
+  skip: process.platform !== "linux" || !(process.env.GITHUB_ACTIONS === "true" || process.env.MEMRO_TEST_QUEUE_DOCKER === "1"),
+}, async t => {
+  const { cwd, git, branch } = fixture(t);
+  const tool = (bin, ...args) => execFileSync(bin, args, { cwd, encoding: "utf8", timeout: 30000 }).trim();
+  fs.writeFileSync(path.join(cwd, "verify.c"), `
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <unistd.h>
+    #include <net/if.h>
+    int main(void) {
+      if (getuid() != 65534 || getenv("GH_TOKEN") || getenv("MEMRO_API_KEY")) return 10;
+      if (if_nametoindex("eth0") || !access("/var/run/docker.sock", F_OK)) return 11;
+      if (!access(".git", F_OK) || !access("verify.c", F_OK) || !access("untracked", F_OK)) return 12;
+      if (fopen("shared.txt", "w") || fopen("/write-here", "w")) return 13;
+      if (!fopen("/tmp/result", "w")) return 14;
+      FILE *file = fopen("shared.txt", "r");
+      if (!file) return 15;
+      int version = fgetc(file);
+      return (version >= '1' && version <= '5') ? 0 : 23;
+    }
+  `);
+  tool("cc", "-static", "-o", "check", "verify.c");
+  tool("tar", "-cf", "image.tar", "check");
+  const localImage = tool("docker", "image", "import", "--change", 'ENTRYPOINT ["/check"]', "image.tar");
+  assert.match(localImage, /^sha256:[a-f0-9]{64}$/);
+  t.after(() => execFileSync("docker", ["image", "rm", localImage], { timeout: 30000 }));
+  const prs = [];
+  for (let n = 1; n <= 6; n++) prs.push(branch(n, n === 1 ? "main" : "b" + (n - 1), "shared.txt", n + "\n"));
+  fs.writeFileSync(path.join(cwd, "untracked"), "private");
+  const { args } = parseArgs(["task", "queue", "--repo", repo, "--replay", "out", "--verify-image", localImage]);
+  const queue = await taskCommand(args, { api: "https://memro.test", key: "fixture", cwd,
+    readPRs: () => ({ prs, targetTip: git("rev-parse", "main") }), out: () => {},
+    fetchImpl: async () => Response.json({ tasks: [], claims: [] }) });
+  assert.deepEqual(queue.order.map(r => r.tests.exitCode), [0, 0, 0, 0, 0, 23]);
+  assert.equal(queue.verification, "incomplete");
+  assert.equal(git("bundle", "list-heads", "out/queue.bundle").split("\n").length, 5);
+  assert.equal(tool("docker", "ps", "-aq", "--filter", "ancestor=" + localImage), "");
+});

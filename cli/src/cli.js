@@ -192,10 +192,11 @@ Usage
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
-  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir>]
+  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir> [--verify-image sha256:<id>]]
                              Preview GitHub PR order, dependencies and overlaps.
                              --check rehearses merges with local Git objects.
                              --replay writes a local rebased bundle and review diffs.
+                             --verify-image tests each candidate in a local container.
   npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
                              Answers, reviews and recovery need a human session token in
@@ -2998,6 +2999,7 @@ async function runCommand(opts) {
       return taskCommand(opts.args, { api, key,
         onAssigned: task => wakeAssigned(task, { lookup: to => agentStatus(api, key, to) }),
         humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
+        if (opts.args[0] === "queue" && value?.verification === "incomplete") process.exitCode = 1;
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

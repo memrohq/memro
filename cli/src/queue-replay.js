@@ -57,8 +57,8 @@ function resolveModules(run, tree, commits) {
 
 // Equivalent to a linear rebase. Give merge-tree the original parent as
 // the explicit base for each commit, even when a stacked parent was rewritten.
-// No checkout, hooks, test commands or project-defined merge drivers.
-export function replayQueue(queue, dir, target, invoke) {
+// Tests may run only through the explicitly supplied isolated verifier.
+export function replayQueue(queue, dir, target, invoke, verify) {
   const run = (args, input, env) => {
     const result = invoke(args, input, env);
     if (result.status !== 0) throw new Error("Queue replay failed at git " + args[0] + ". Check local objects and Git support.");
@@ -136,10 +136,19 @@ export function replayQueue(queue, dir, target, invoke) {
     row.tree = run(["rev-parse", current + "^{tree}"]).trim();
     row.resolvedModuleLists = resolved;
     row.testsRequired = true;
+    if (verify) {
+      row.tests = verify(row.tree, run);
+      if (row.tests.status !== "passed") {
+        row.check = "verification failed";
+        continue;
+      }
+      row.testsRequired = false;
+    }
     run(["update-ref", "refs/heads/memro/queue/" + row.number, current]);
     tip = current;
     applied.add(row.number);
   }
+  if (verify && applied.size === queue.order.length && !queue.review.length) queue.verification = "passed";
   if (applied.size) run(["bundle", "create", path.join(dir, "queue.bundle"), "--branches", "^" + target]);
   fs.writeFileSync(path.join(dir, "queue.json"), JSON.stringify(queue, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 }
