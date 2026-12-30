@@ -193,3 +193,55 @@ test("a repeated execution marker cannot turn into a runnable fence on sync", ()
     assert.equal(safeSkill({ ...skill, file: installed }), installed);
   }
 });
+
+test("sharing requires a single team and explicit confirmation for that team", async () => {
+  const teams = [{ tenant_id: "t1", name: "Acme" }, { tenant_id: "t2", name: "Shop" }];
+  const fallback = server([mine]);
+  const request = async (route, options) => {
+    if (route !== "/orgs") return fallback(route, options);
+    assert.equal(options.key, "person");
+    return { ok: true, data: teams };
+  };
+  const run = (extra, ask) => skillsCommand(["share", mine.name, "--reason", "release steps", ...extra],
+    { request, tools, out, key: "agent", person: "person", project: "p1", ask });
+  const unexpected = () => assert.fail("cannot ask for approval before resolving a single team");
+  await assert.rejects(run([], unexpected), /Which team/);
+  await assert.rejects(run(["--team", "Unknown"], unexpected), /aren't in that team/);
+  await run(["--team", "Shop"], async (prompt) => {
+    assert.match(prompt, /Share deploy-shop with Shop/);
+    return "y";
+  });
+  assert.equal(said.at(-1), "Not shared.");
+  await run(["--team", "t2", "--project", "p2"], async () => "yes");
+  assert.deepEqual(fallback.calls.filter(c => c.method === "POST"), [{
+    route: "/teams/t2/memories/m1/promote", method: "POST", key: "person",
+    json: { project_id: "p2", reason: "release steps" },
+  }]);
+});
+
+test("a repeated page cursor aborts sync before installing a partial inventory", async () => {
+  const routes = [];
+  const request = async (route) => {
+    routes.push(route);
+    assert.ok(routes.length <= 2, "a cursor loop must stop on the first repeat");
+    return { ok: true, data: { skills: [mine], next_cursor: "same" } };
+  };
+  await assert.rejects(skillsCommand(["sync"], { request, tools, out }), /Repeated skills page/);
+  assert.deepEqual(routes, ["/skills", "/skills?cursor=same"]);
+  for (const tool of tools) assert.equal(fs.existsSync(path.join(tool.into, mine.name)), false);
+});
+
+test("a failed remote removal keeps local copies and never deletes a teammate's version", async () => {
+  const peer = { ...theirs, name: mine.name };
+  const inventory = server([peer, mine]);
+  const deletes = [];
+  const request = async (route, options) => {
+    if (options.method !== "DELETE") return inventory(route, options);
+    deletes.push(route);
+    return { ok: false, status: 403, data: { message: "Removal denied" } };
+  };
+  await skillsCommand(["sync", "--team"], { request, tools, out });
+  await assert.rejects(skillsCommand(["remove", mine.name], { request, tools, out }), /Removal denied/);
+  assert.deepEqual(deletes, ["/memory/m1?reason=skill%20removed"]);
+  for (const tool of tools) assert.equal(fs.readFileSync(path.join(tool.into, mine.name, "SKILL.md"), "utf8"), safeSkill(mine));
+});

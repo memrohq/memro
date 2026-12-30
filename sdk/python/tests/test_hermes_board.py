@@ -187,3 +187,35 @@ def test_skill_upload_skips_ambiguous_oversized_or_linked_files(tmp_path):
     except OSError:
         pytest.skip("symlinks unavailable")
     assert hermes_board.read_skill(str(skills), "example") is None
+
+
+def test_written_skills_deduplicates_categories_and_uses_batch_default_name():
+    args = {"name": "ops/release", "operations": [
+        {"action": "patch"}, {"action": "edit", "name": "release"},
+        {"action": "create", "name": "testing/smoke"}, {"action": "delete", "name": "old"},
+        {"action": "edit", "name": "bad..name"}, None,
+    ]}
+    assert hermes_board.written_skills("skill_manage", args) == ["release", "smoke"]
+    assert hermes_board.written_skills("read_file", args) == []
+
+
+@pytest.mark.parametrize("invalid_file", ["SKILL.md", ".bundled_manifest"])
+def test_skill_upload_skips_invalid_utf8(tmp_path, invalid_file):
+    folder = tmp_path / "release"
+    folder.mkdir()
+    skill = folder / "SKILL.md"
+    skill.write_text("---\ndescription: Release\n---\nBody", encoding="utf-8")
+    target = skill if invalid_file == "SKILL.md" else tmp_path / invalid_file
+    target.write_bytes(b"\xff\xfe")
+    assert hermes_board.read_skill(str(tmp_path), "release") is None
+
+
+def test_skill_file_limit_counts_unicode_characters(tmp_path):
+    folder = tmp_path / "release"
+    folder.mkdir()
+    skill = folder / "SKILL.md"
+    text = "---\ndescription: Release\n---\n".ljust(100_000, "界")
+    skill.write_text(text, encoding="utf-8")
+    assert hermes_board.read_skill(str(tmp_path), "release") == {"description": "Release", "file": text}
+    skill.write_text(text + "界", encoding="utf-8")
+    assert hermes_board.read_skill(str(tmp_path), "release") is None
