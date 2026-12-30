@@ -235,6 +235,7 @@ func (s *Server) Handler() http.Handler {
 	protected("DELETE /identity/{id}/keys/{key}", s.revokeAgentKey)
 	protected("POST /memory", s.createMemory)
 	protected("POST /teams/{team_id}/memories/{id}/promote", s.shareMemoryToTeam)
+	protected("POST /teams/{team_id}/memories/share", s.bulkShareMemories)
 	protected("POST /memories/batch", s.createMemoriesBatch)
 	protected("GET /memory/agent/{agent_id}", s.listMemories)
 	protected("DELETE /memory/{id}", s.deleteMemory)
@@ -315,6 +316,11 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /auth/device/approve", s.deviceApprove)
 	protected("POST /auth/pair", s.createPairToken)
 	protected("POST /auth/pair/status", s.pairTokenStatus)
+	protected("GET /auth/pair/devices", s.pairedDevices)
+	protected("DELETE /auth/pair/devices/{id}", s.revokePairedDevice)
+	protected("POST /agent-tokens", s.createAgentToken)
+	protected("GET /agent-tokens", s.listAgentTokens)
+	protected("DELETE /agent-tokens/{id}", s.revokeAgentToken)
 	protected("GET /api-keys", s.listAPIKeys)
 	protected("POST /api-keys", s.createAPIKey)
 	protected("DELETE /api-keys/{id}", s.revokeAPIKey)
@@ -329,6 +335,9 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/heartbeat", s.coordinationHeartbeat)
 	protected("POST /coordination/release", s.coordinationRelease)
 	protected("POST /coordination/handoff", s.coordinationHandoff)
+	protected("GET /coordination/working-memory", s.workingMemoryGet)
+	protected("POST /coordination/working-memory", s.workingMemoryAppend)
+	protected("POST /coordination/working-memory/finish", s.workingMemoryFinish)
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("GET /coordination/board", s.coordinationBoard)
@@ -373,6 +382,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/tasks/{id}/question", s.coordinationTaskQuestion)
 	protected("POST /coordination/tasks/{id}/answer", s.coordinationTaskAnswer)
 	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
+	protected("GET /coordination/tasks/{id}/recover", s.coordinationTaskRecoveryPreview)
 	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
 	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
 	protected("POST /coordination/tasks/{id}/finish", s.coordinationTaskFinish)
@@ -425,6 +435,9 @@ type Agent struct {
 	EndUser string
 	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
 	RunClaims *workspaceRunClaims
+	// AgentToken is set when a launcher's agent token authenticated the
+	// request (ADR 0055): the key is its launcher's, the session is fixed.
+	AgentToken *store.AgentToken
 	// Team is set when a team key's person is still a member (ADR 0045), with
 	// their role there; the key acts as personal otherwise.
 	Team     *domain.TeamScope
@@ -461,6 +474,10 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				return
 			}
 			httpError(w, status, msg)
+			return
+		}
+		if agent.AgentToken != nil && !agentTokenRoute(r, raw, agent.AgentToken.Session) {
+			httpError(w, http.StatusForbidden, "An agent token can use memory, rules and coordination only")
 			return
 		}
 		if agent.Via == "workspace_run" && !workspaceRunRequestAllowed(r, raw, agent.RunClaims) {
@@ -567,7 +584,22 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		return Agent{ID: identity.ID, UserID: identity.UserID, TenantID: identity.TenantID, Via: "workspace_run", RunClaims: &claims}, raw, 0, ""
 	}
 
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
+	// An agent token authenticates as the key that issued it (ADR 0055).
+	var agentToken *store.AgentToken
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+agentTokenPrefix) {
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if v, ok := s.auth.get("t:" + hash); ok {
+			agentToken = v.(*store.AgentToken)
+		} else if agentToken, err = s.store.AgentTokenByHash(ctx, hash); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		} else if agentToken != nil {
+			s.auth.put("t:"+hash, agentToken, gen)
+		}
+		if agentToken == nil || !time.Now().Before(agentToken.ExpiresAt) {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) || agentToken != nil {
 		type apiKeyOwner struct {
 			id              *domain.AgentIdentity
 			keyID, tenantID uuid.UUID
@@ -575,6 +607,9 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			teamRole        string
 		}
 		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if agentToken != nil {
+			hash = agentToken.ParentKeyHash
+		}
 		var id *domain.AgentIdentity
 		var keyID, tenantID uuid.UUID
 		var team *domain.TeamScope
@@ -606,6 +641,9 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			return Agent{}, nil, http.StatusUnauthorized, "Invalid or revoked API key"
 		}
 		var ext string
+		if id == nil && agentToken != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
 		if id == nil { // tenant-wide key: act as the end user it names (ADR 0025)
 			if ext = r.Header.Get(endUserHeader); !validExternalID(ext) {
 				return Agent{}, nil, http.StatusBadRequest, "Tenant keys must send " + endUserHeader + ": your user's ID (1-128 letters, digits or . _ - : @)"
@@ -622,7 +660,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusNotFound, "End user not found"
 			}
 		}
-		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext}
+		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext, AgentToken: agentToken}
 		if ext == "" { // an end user (ADR 0025) never joins a team
 			a.Team, a.TeamRole = team, teamRole
 		}

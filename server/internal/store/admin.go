@@ -222,7 +222,7 @@ var ScopedTables = []string{
 	"coordination_person_conflict_notices", "coordination_presence", "coordination_push_events", "coordination_settings",
 	"coordination_spend_events", "coordination_spend_limits", "coordination_task_events", "coordination_tasks",
 	"coordination_worker_budget", "coordination_worker_task_history", "coordination_workers",
-	"memory_recall_counts", "push_agent_notices", "push_devices", "push_waits",
+	"memory_recall_counts", "push_agent_notices", "push_devices", "push_waits", "working_memory",
 }
 
 func deleteScopes(ctx context.Context, tx pgx.Tx, scopes ...string) error {

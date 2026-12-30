@@ -16,6 +16,18 @@
 
 **Memro is long-term memory and coordination for coding agents.** Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
 
+**Try it in one line.** With an account, for every machine and teammate:
+
+```bash
+npx memro-cli connect
+```
+
+Or with no account, where nothing leaves your machine:
+
+```bash
+npx memro-cli connect --offline
+```
+
 | | Without Memro | With Memro |
 |---|---|---|
 | **Memory** | Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |
@@ -97,6 +109,8 @@ In one folder Memro stops the second edit. Across worktrees, machines and teamma
 
 `npx memro-cli board` is a live view of every agent on every machine: what it's doing, which files it holds, and which one is waiting for you. `npx memro-cli send <agent> "…"` messages an agent and wakes it if it's idle. The desktop and mobile apps show the same board.
 
+In the terminal, use **Tab** or **Shift+Tab** to change tabs and **↑/↓** to pick an agent or scroll. Press **/** to filter the current list, **Enter** to keep the filter, and **Esc** to clear it. In Feed, a repository name matches messages involving agents currently reporting that repository. In Chat, type `@e` and press **Tab** to complete a unique agent name or see the matches.
+
 ## Run it your way
 
 <picture>
@@ -121,7 +135,7 @@ Then tell an agent *"Remember that we deploy on Tuesdays"*, open a new session i
 npx memro-cli connect --offline
 ```
 
-Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. Later, `npx memro-cli connect` moves everything into an account.
+Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. In Codex, run `/hooks` once and approve Memro's hooks. Later, `npx memro-cli connect` moves everything into an account.
 </details>
 
 <details>

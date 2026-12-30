@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/memrohq/memro/server/internal/domain"
+	"github.com/memrohq/memro/server/internal/store"
 )
 
 func teamKnowledgeProjectAllowed(scope domain.TeamScope, projectID string, topics []string) bool {
@@ -114,4 +116,58 @@ func (s *Server) shareMemoryToTeam(w http.ResponseWriter, r *http.Request) {
 		map[string]any{"team_id": teamID, "project_id": projectID}, reason)
 	s.engine.Cache().InvalidateAgent(a.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"memory": shared, "shared": true})
+}
+
+// Bulk disclosure needs a signed-in person. An agent key cannot give consent.
+func (s *Server) bulkShareMemories(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if a.UserID == nil || a.Via != "session" {
+		httpError(w, 403, "Sign in as yourself to share memories")
+		return
+	}
+	team, err := uuid.Parse(r.PathValue("team_id"))
+	if err != nil {
+		httpError(w, 400, "Invalid team ID")
+		return
+	}
+	var req store.ShareRequest
+	if err := decodeJSON(body(r), &req); err != nil {
+		httpError(w, 400, "Invalid request")
+		return
+	}
+	req.Project = strings.TrimSpace(req.Project)
+	req.Topic = strings.TrimSpace(req.Topic)
+	count := 0
+	for _, used := range []bool{req.Project != "", req.Topic != "", req.All, req.Undo != uuid.Nil} {
+		if used {
+			count++
+		}
+	}
+	if count != 1 || (req.Undo != uuid.Nil && req.Confirm != "") || utf8.RuneCountInString(req.Project) > 200 || utf8.RuneCountInString(req.Topic) > 200 {
+		httpError(w, 400, "Choose one project, topic, all eligible memories or an undo batch")
+		return
+	}
+	actor := a
+	actor.TenantID = team
+	action, reason := "team_memory.promote", "Confirmed team sharing preview"
+	if req.Undo != uuid.Nil {
+		action, reason = "team_memory.unshare", "Undid team sharing batch"
+	}
+	audit := s.auditRecord(r, actor, action, nil, nil, nil, reason)
+	result, err := s.store.SharePersonalMemories(r.Context(), a.ID, a.TenantID, *a.UserID, team, req, audit, func(role string) bool {
+		return (Agent{Team: &domain.TeamScope{ID: team}, TeamRole: role}).teamCan(permMemoryWrite)
+	})
+	switch {
+	case errors.Is(err, store.ErrShareDenied):
+		httpError(w, 403, "Team memory write permission required")
+	case errors.Is(err, store.ErrShareChanged):
+		httpError(w, 409, "The selection changed. Preview it again before sharing.")
+	case err != nil:
+		taskInternalError(w, "Could not share memories", err)
+	default:
+		if req.Confirm != "" || req.Undo != uuid.Nil {
+			s.engine.Cache().InvalidateAgent(a.ID)
+		}
+		writeJSON(w, 200, result)
+	}
 }

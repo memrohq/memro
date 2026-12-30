@@ -57,9 +57,35 @@ Once connected, agents have direct access to:
 | `MEMRO_PRIVATE_KEY` | auto | Sovereign agent Ed25519 private key |
 | `MCP_TRANSPORT` | `stdio` | `stdio` for local CLI tools, or `sse` for HTTP SSE transport |
 | `MCP_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `MEMRO_MCP_TOOLS` | all tools | Comma-separated tools to list, e.g. `recall,remember,update_memory`. Each listed tool's definition is read on every model call; all 26 cost about 5,200 tokens a call, these three about 1,700 |
+| `MEMRO_MCP_TOOLS` | all tools | Comma-separated tools or profiles to list: `lite` (`recall,remember,update_memory`), `developer` (lite plus claims, handoffs, active work and intents) or `full`. Choose a profile with `?tools=` in the MCP URL. New hosted CLI connections use `developer` for coding tools and `lite` for Claude Desktop. See [session measurements](#tool-profile-cost) |
 
 ---
 
 Repository: [github.com/memrohq/memro](https://github.com/memrohq/memro) · Documentation: [https://memro.co](https://memro.co)
 License: Source available under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Free for non-commercial use; commercial use through Memro Cloud or a commercial license.
+
+## Tool profile cost
+
+On 2026-12-30 we replayed one task with three model inputs. A user asks how
+prices are stored and requests a rounding rule. The agent calls `recall`,
+then `remember`, then receives the save receipt. Each input contains the
+same instructions and conversation so far, plus the actual tool definitions
+for that connection. Only the profile changes.
+
+| Profile | Tools | Definitions alone | First input | After recall | After save | Total input tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| lite | 3 | 639 | 846 | 890 | 944 | 2680 |
+| developer | 10 | 1373 | 1581 | 1625 | 1679 | 4885 |
+| full | 26 | 2806 | 3013 | 3057 | 3111 | 9181 |
+
+Run `uv run --frozen --with tiktoken python bench_profile_tokens.py` from
+`mcp/`. It counts compact JSON with the o200k_base tokenizer and a fixed
+conversation. These are local input counts. Actual billing depends on the
+provider, prompt caching, serialization and model output.
+
+New hosted coding clients retain `developer` so they can check active work, claim
+files and hand them off. New hosted Claude Desktop connections start with `lite`.
+Offline clients with working file hooks start with local Lite, which lists
+only recall and remember.
+The three hosted profiles include recall, remember and update_memory. Only request `claim_task` or `pre_action_check` when
+the connection lists those tools. Add `--tools full` for the complete set.

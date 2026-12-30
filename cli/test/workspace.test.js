@@ -198,7 +198,7 @@ test("workspace adapter matrix verifies herdr, Orca, and T3 and keeps plain term
 test("herdr pane ids inherited by children are not considered verified", () => {
   const env = { HERDR_ENV: "1", HERDR_SESSION: "main", HERDR_PANE_ID: "w1:p1" };
   const run = () => JSON.stringify({ result: { agents: [{ pane_id: "w1:p1", agent_session: { value: "different-session" } }] } });
-  assert.deepEqual(detectWorkspace("codex:deadbeef", env, run), { kind: "herdr", id: "w1:p1", verified: false });
+  assert.deepEqual(detectWorkspace("codex:deadbeef", env, run), { kind: "herdr", id: null, verified: false });
 });
 
 test("adapter matrix keeps status, inbox and claims consistent across Herdr, Orca, T3 and terminals", async () => {

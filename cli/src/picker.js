@@ -5,7 +5,7 @@
 // dependencies; the state logic is pure so it can be tested without a TTY.
 //
 // Keys: ↑/↓ (or j/k) move, space toggles, "a" toggles all, Enter confirms,
-// Esc/q/Ctrl-C cancels. While a prompt is open it is drawn as an active step
+// Esc/q/Ctrl-C cancels, and ←/Backspace goes back a step when the caller allows it. While a prompt is open it is drawn as an active step
 // (◆); once answered it collapses to its question and answer (◇), so the
 // screen keeps a short record instead of every frame.
 
@@ -21,6 +21,10 @@ export function initialState(items) {
 }
 
 const isCancel = (key, name) => (key.ctrl && name === "c") || name === "escape" || name === "q";
+const isBack = (name) => name === "left" || name === "backspace";
+
+/** What a prompt resolves with when the person goes back a step. */
+export const BACK = Symbol("back");
 
 /** Apply one key ({ name, ctrl, sequence }) to the state. */
 export function reduce(state, key) {
@@ -29,6 +33,8 @@ export function reduce(state, key) {
   const name = key.name || key.sequence;
   if (isCancel(key, name)) {
     s.cancelled = true;
+  } else if (s.canBack && isBack(name)) {
+    s.back = true;
   } else if (name === "return" || name === "enter") {
     s.done = true;
   } else if (name === "up" || name === "k") {
@@ -49,7 +55,7 @@ const header = (title, keys) => [`${c.accent(S.active)}  ${c.bold(title)}`, `${b
 
 /** The lines to draw for a state. */
 export function render(state, title) {
-  const lines = header(title, "↑/↓ move · space select · a all · enter confirm · esc cancel");
+  const lines = header(title, `↑/↓ move · space select · a all · enter confirm${state.canBack ? " · ← back" : ""} · esc cancel`);
   state.items.forEach((item, i) => {
     if (item.option && !state.items[i - 1]?.option) lines.push(bar()); // options sit below the list
     const here = i === state.cursor;
@@ -83,13 +89,15 @@ function run({ state, reduceFn, renderFn, title, answer, onDone, input, output }
       output.off?.("resize", draw);
       if (input.isTTY) input.setRawMode(false);
       input.pause();
-      frame.draw(collapsed);
+      if (collapsed) frame.draw(collapsed);
+      else frame.clear();
       output.write(`${ESC}?25h`); // show the cursor again
       resolve(value);
     };
     const onKey = (_str, key = {}) => {
       state = reduceFn(state, key);
       if (state.cancelled) return finish(null, [`${c.red(S.cancel)}  ${title}`, `${bar()}  ${c.dim("Cancelled")}`]);
+      if (state.back) return finish(BACK, null);
       if (state.done) return finish(onDone(state), [`${c.green(S.done)}  ${title}`, `${bar()}  ${c.dim(answer(state))}`, bar()]);
       draw();
     };
@@ -107,9 +115,9 @@ function run({ state, reduceFn, renderFn, title, answer, onDone, input, output }
  * Show the picker and resolve with the selected items, or null if the user
  * cancelled. Requires an interactive terminal on `input`.
  */
-export function pick(items, { title, input = process.stdin, output = process.stdout } = {}) {
+export function pick(items, { title, back = false, input = process.stdin, output = process.stdout } = {}) {
   return run({
-    state: initialState(items), reduceFn: reduce, renderFn: render, title, input, output,
+    state: { ...initialState(items), canBack: back }, reduceFn: reduce, renderFn: render, title, input, output,
     answer: summary,
     onDone: (s) => s.items.filter((i) => i.checked),
   });
@@ -127,6 +135,8 @@ export function reduceSingle(state, key) {
   const name = key.name || key.sequence;
   if (isCancel(key, name)) {
     s.cancelled = true;
+  } else if (s.canBack && isBack(name)) {
+    s.back = true;
   } else if (name === "return" || name === "enter") {
     s.done = true;
   } else if (name === "up" || name === "k") {
@@ -139,7 +149,7 @@ export function reduceSingle(state, key) {
 
 /** Render lines for single-select. The hint shows for the highlighted choice. */
 export function renderSingle(state, title) {
-  const lines = header(title, "↑/↓ move · enter select · esc cancel");
+  const lines = header(title, `↑/↓ move · enter select${state.canBack ? " · ← back" : ""} · esc cancel`);
   state.items.forEach((item, i) => {
     const here = i === state.cursor;
     const dot = here ? c.green(S.radioOn) : c.dim(S.radioOff);
@@ -154,9 +164,9 @@ export function renderSingle(state, title) {
 /**
  * Show a single-select picker and resolve with the chosen item, or null if cancelled.
  */
-export function pickOne(items, { title, defaultIndex = 0, input = process.stdin, output = process.stdout } = {}) {
+export function pickOne(items, { title, defaultIndex = 0, back = false, input = process.stdin, output = process.stdout } = {}) {
   return run({
-    state: initialSingleState(items, defaultIndex), reduceFn: reduceSingle, renderFn: renderSingle, title, input, output,
+    state: { ...initialSingleState(items, defaultIndex), canBack: back }, reduceFn: reduceSingle, renderFn: renderSingle, title, input, output,
     answer: (s) => s.items[s.cursor].summary || s.items[s.cursor].label,
     onDone: (s) => s.items[s.cursor],
   });

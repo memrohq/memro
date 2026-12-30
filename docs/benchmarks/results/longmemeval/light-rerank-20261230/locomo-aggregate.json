@@ -1,0 +1,57 @@
+{
+  "1": {
+    "questions": 281,
+    "before": {
+      "hits": 97,
+      "recall": 0.16290715330329494
+    },
+    "after": {
+      "hits": 99,
+      "recall": 0.17387986979202566
+    }
+  },
+  "2": {
+    "questions": 320,
+    "before": {
+      "hits": 187,
+      "recall": 0.55390625
+    },
+    "after": {
+      "hits": 189,
+      "recall": 0.56015625
+    }
+  },
+  "3": {
+    "questions": 89,
+    "before": {
+      "hits": 25,
+      "recall": 0.19101123595505617
+    },
+    "after": {
+      "hits": 25,
+      "recall": 0.19382022471910113
+    }
+  },
+  "4": {
+    "questions": 841,
+    "before": {
+      "hits": 463,
+      "recall": 0.536662703131193
+    },
+    "after": {
+      "hits": 466,
+      "recall": 0.5402298850574713
+    }
+  },
+  "all": {
+    "questions": 1531,
+    "before": {
+      "hits": 772,
+      "recall": 0.4515742935411882
+    },
+    "after": {
+      "hits": 779,
+      "recall": 0.4570173590756972
+    }
+  }
+}

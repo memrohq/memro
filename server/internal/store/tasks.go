@@ -129,32 +129,33 @@ type CoordinationWorker struct {
 	LeaseExpiresAt time.Time    `json:"lease_expires_at"`
 }
 type Task struct {
-	ID             string           `json:"id"`
-	Repo           string           `json:"repo"`
-	Paths          []string         `json:"paths"`
-	Title          string           `json:"title"`
-	Brief          string           `json:"brief"`
-	State          string           `json:"state"`
-	After          []string         `json:"after"`
-	Base           string           `json:"base"`
-	Assignee       string           `json:"assignee"`
-	Machine        *string          `json:"machine"`
-	Review         string           `json:"review"`
-	Reviewer       *string          `json:"reviewer"`
-	RetryPolicy    TaskRetryPolicy  `json:"retry_policy"`
-	TestCommand    *string          `json:"test_command"`
-	Requires       TaskRequirements `json:"requires"`
-	Attempt        *TaskAttempt     `json:"attempt"`
-	Question       *TaskQuestion    `json:"question"`
-	Result         *TaskResult      `json:"result"`
-	BlockedReason  *string          `json:"blocked_reason"`
-	CreatedBy      TaskActor        `json:"created_by"`
-	CreatedAt      time.Time        `json:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at"`
-	ScopeKey       string           `json:"-"`
-	TeamID         *uuid.UUID       `json:"-"`
-	CurrentAttempt string           `json:"-"`
-	Overlaps       []TaskOverlap    `json:"overlaps,omitempty"`
+	AssignmentRevision int64            `json:"assignment_revision"`
+	ID                 string           `json:"id"`
+	Repo               string           `json:"repo"`
+	Paths              []string         `json:"paths"`
+	Title              string           `json:"title"`
+	Brief              string           `json:"brief"`
+	State              string           `json:"state"`
+	After              []string         `json:"after"`
+	Base               string           `json:"base"`
+	Assignee           string           `json:"assignee"`
+	Machine            *string          `json:"machine"`
+	Review             string           `json:"review"`
+	Reviewer           *string          `json:"reviewer"`
+	RetryPolicy        TaskRetryPolicy  `json:"retry_policy"`
+	TestCommand        *string          `json:"test_command"`
+	Requires           TaskRequirements `json:"requires"`
+	Attempt            *TaskAttempt     `json:"attempt"`
+	Question           *TaskQuestion    `json:"question"`
+	Result             *TaskResult      `json:"result"`
+	BlockedReason      *string          `json:"blocked_reason"`
+	CreatedBy          TaskActor        `json:"created_by"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
+	ScopeKey           string           `json:"-"`
+	TeamID             *uuid.UUID       `json:"-"`
+	CurrentAttempt     string           `json:"-"`
+	Overlaps           []TaskOverlap    `json:"overlaps,omitempty"`
 }
 type TaskEvent struct {
 	ID        string    `json:"id"`
@@ -208,13 +209,13 @@ func legalTaskTransition(from, to string) bool {
 	return false
 }
 
-const taskColumns = `id,scope_key,team_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at`
+const taskColumns = `id,scope_key,team_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at,assignment_revision`
 
 func scanTask(row pgx.Row) (*Task, string, error) {
 	t := new(Task)
 	var deps, policy, requires, question, result, creator []byte
 	var attemptID *string
-	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Paths, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt)
+	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Paths, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt, &t.AssignmentRevision)
 	if err != nil {
 		return nil, "", err
 	}
@@ -616,6 +617,17 @@ func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
 	}
 	return t, nil
 }
+
+// TasksReadyAt is when a ready task this machine's agents could start last
+// changed, so the machine starts it now instead of at its next timed check (#544).
+// Tasks are pinned by hostname, as task pickup checks them.
+func (s *Store) TasksReadyAt(ctx context.Context, scope, host string, sessions []string) (*time.Time, error) {
+	var at *time.Time
+	err := s.Pool.QueryRow(ctx, `SELECT MAX(updated_at) FROM coordination_tasks WHERE scope_key=$1 AND state='ready'
+		AND ((assignee = ANY($3) AND (COALESCE(machine,'')='' OR lower(machine)=lower($2)))
+			OR (assignee LIKE 'any:%' AND $2<>'' AND lower(machine)=lower($2)))`, scope, host, sessions).Scan(&at)
+	return at, err
+}
 func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, machine string) ([]Task, error) {
 	// Only tasks whose lease already ran out need the locked expiry check.
 	rows, err := s.Pool.Query(ctx, `SELECT t.id FROM coordination_tasks t
@@ -649,17 +661,47 @@ func (s *Store) ListTasks(ctx context.Context, scope, repo, state, assignee, mac
 	}
 	defer rows.Close()
 	out := []Task{}
+	// Drain the task rows before acquiring another connection. Looking up
+	// attempts inside this loop can stall every reader on a saturated pool.
+	byTask := make(map[string]int)
+	var attemptIDs []string
 	for rows.Next() {
-		t, a, e := scanTask(rows)
-		if e != nil {
-			return nil, e
+		t, id, err := scanTask(rows)
+		if err != nil {
+			return nil, err
 		}
-		if e = loadTaskAttempt(ctx, s.Pool, t, a); e != nil {
-			return nil, e
+		if id != "" {
+			byTask[t.ID] = len(out)
+			attemptIDs = append(attemptIDs, id)
 		}
 		out = append(out, *t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(attemptIDs) == 0 {
+		return out, nil
+	}
+
+	attempts, err := s.Pool.Query(ctx, `SELECT a.task_id,a.id,a.machine,a.session,a.kind,a.created_at,a.heartbeat_at,a.lease_expires_at
+		FROM coordination_task_attempts a JOIN coordination_tasks t ON t.id=a.task_id
+		WHERE t.scope_key=$1 AND a.id=ANY($2::text[])`, scope, attemptIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer attempts.Close()
+	for attempts.Next() {
+		var taskID string
+		var a TaskAttempt
+		if err := attempts.Scan(&taskID, &a.AttemptID, &a.Worker.Machine, &a.Worker.Session,
+			&a.Worker.Kind, &a.ClaimedAt, &a.HeartbeatAt, &a.LeaseExpiresAt); err != nil {
+			return nil, err
+		}
+		if i, ok := byTask[taskID]; ok && out[i].CurrentAttempt == a.AttemptID {
+			out[i].Attempt = &a
+		}
+	}
+	return out, attempts.Err()
 }
 
 func (s *Store) ClaimTask(ctx context.Context, scope, id, machine string, worker TaskWorkerIdentity, kind, key string) (*Task, error) {
@@ -767,7 +809,7 @@ func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 
 // UpdateTaskAssignment changes the owner of a task before a worker starts it.
 // The assignment event is written in the same transaction as the update.
-func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee *string, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
+func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, expectedRevision *int64, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -783,6 +825,11 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	if t.State != "queued" && t.State != "ready" {
 		return nil, ErrTaskTransition
 	}
+	// Compare under the row lock. A cancelled pickup must not undo a
+	// reassignment that arrived while it was preparing the task.
+	if (expectedAssignee != nil && t.Assignee != *expectedAssignee) || (expectedRevision != nil && t.AssignmentRevision != *expectedRevision) {
+		return nil, ErrTaskClaimConflict
+	}
 	newAssignee := t.Assignee
 	if assignee != nil {
 		newAssignee = *assignee
@@ -791,7 +838,15 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	if machineSet {
 		newMachine = machine
 	}
-	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET assignee=$3,machine=$4,updated_at=NOW() WHERE scope_key=$1 AND id=$2`, scope, id, newAssignee, newMachine); err != nil {
+	// Return our own version, even if another writer takes the row as soon
+	// as we commit. A retry must never refer to a later pickup by this owner.
+	updated, attemptID, err := scanTask(tx.QueryRow(ctx, `UPDATE coordination_tasks
+        SET assignee=$3,machine=$4,updated_at=clock_timestamp()
+        WHERE scope_key=$1 AND id=$2 RETURNING `+taskColumns, scope, id, newAssignee, newMachine))
+	if err != nil {
+		return nil, err
+	}
+	if err = loadTaskAttempt(ctx, tx, updated, attemptID); err != nil {
 		return nil, err
 	}
 	note := ""
@@ -804,7 +859,7 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetTask(ctx, scope, id)
+	return updated, nil
 }
 
 func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {
@@ -1098,7 +1153,17 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 		if attemptID == "" || current != attemptID {
 			return nil, ErrTaskStaleAttempt
 		}
-		if actor.Kind != "human" || deref(actor.UserID) == "" || (t.Reviewer != nil && *t.Reviewer != *actor.UserID) {
+		// The agent that created a review "agent" task may send it back with
+		// changes (#492); approving, which lets the work land, stays a person's.
+		agentChanges := to == "changes_requested" && t.Review == "agent" && actor.Kind == "agent" && deref(actor.Session) != "" &&
+			deref(actor.Session) == deref(t.CreatedBy.Session) && deref(actor.UserID) == deref(t.CreatedBy.UserID) && deref(actor.UserID) != ""
+		if agentChanges {
+			if err = loadTaskAttempt(ctx, tx, t, current); err != nil {
+				return nil, err
+			}
+			agentChanges = t.Attempt == nil || t.Attempt.Worker.Session != deref(actor.Session)
+		}
+		if !agentChanges && (actor.Kind != "human" || deref(actor.UserID) == "" || (t.Reviewer != nil && *t.Reviewer != *actor.UserID)) {
 			return nil, ErrTaskTransition
 		}
 		result = t.Result
@@ -1733,4 +1798,11 @@ func (s *Store) TaskEvents(ctx context.Context, scope, id string) ([]TaskEvent, 
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+// VerifiesTestSummary binds evidence to the verifier's actual words on the
+// current result. A worker's own report cannot confer trust on a memory.
+func (t *Task) VerifiesTestSummary(content string) bool {
+	return t != nil && (t.State == "approved" || t.State == "landing" || t.State == "landed" || t.State == "review_required") &&
+		verifiedTaskResult(t, t.Result) && !t.Result.Verification.SelfReported && strings.TrimSpace(content) != "" && content == t.Result.Verification.Tests.Summary
 }

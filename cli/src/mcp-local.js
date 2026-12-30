@@ -3,32 +3,49 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID, createHmac } from "node:crypto";
+import { randomUUID, createHmac, createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { spawn } from "./child.js";
+import { readCredentials } from "./keychain.js";
 import { memroHome } from "./home.js";
+import { searchableContent } from "./local-search.js";
 
 const installed = import.meta.url.endsWith("/memro-mcp.mjs");
 const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", name), "utf8"));
+const memoryMaxChars = 10_000;
 const string = { type: "string", minLength: 1 };
-const project_id = { ...string, maxLength: 200, description: "Project supplied by Memro. Defaults to the current checkout." };
-const holder_session = { ...string, description: "Session supplied by the Memro hook. Otherwise omit." };
+const project_id = { ...string, maxLength: 200, description: "Set by hooks. Omit." };
+const holder_session = { ...string, description: "Set by hooks. Omit." };
 const tool = (name, description, properties, required = []) => ({
   name, description, inputSchema: { type: "object", properties, required, additionalProperties: false },
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
-    content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id,
+    content: { ...string, maxLength: memoryMaxChars }, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
-  tool("recall", "Find local memories by keyword.", {
+  tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
+    token_budget: { type: "integer", minimum: 16, maximum: 1000000,
+      description: "Fit whole results in about N tokens (4 UTF-8 bytes each). Increase if budget_exceeded." },
   }, ["query"]),
   tool("get_active_work", "List local agents, claims and intents.", {}),
   tool("claim_task", "Claim a file or task on this machine.", {
     resource: string, intent: string, holder_session, ttl: { type: "integer", minimum: 1, maximum: 7200 },
   }, ["resource", "intent"]),
   tool("release_task", "Release a claim held by this session.", { resource: string, holder_session }, ["resource"]),
+];
+
+// Keep injected fields in the schema so clients can validate hook edits.
+// Lite omits manual coordination tools. Hooks still coordinate file writes.
+const injected = { type: "string" };
+const liteTools = [
+  tool("remember", "Save a fact.", {
+    content: { ...string, maxLength: memoryMaxChars }, project_id: injected, holder_session: injected,
+  }, ["content"]),
+  tool("recall", "Find saved facts.", {
+    query: string, project_id: injected, limit: { type: "integer", minimum: 1, maximum: 50 },
+  }, ["query"]),
 ];
 
 // Authenticate the listener before sending it a token or memory. A stale
@@ -40,12 +57,50 @@ async function target() {
     const url = "http://127.0.0.1:" + port;
     const nonce = randomUUID();
     const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
-    if (res.ok && (await res.json()).proof === createHmac("sha256", token).update(nonce).digest("hex")) return { url, token };
+    const health = res.ok && await res.json();
+    if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) {
+      return { url, token, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search };
+    }
   } catch { /* starting up or not yet listening */ }
 }
 
+// Docker and older coordinators expose only the first 50 raw candidates.
+// A full page there cannot tell us whether another distinct fact exists.
+function boundedSearch(route) {
+  if (!route.startsWith("/search?")) return route;
+  const params = new URLSearchParams(route.slice(8));
+  if (!params.has("distinct")) return route;
+  params.delete("distinct");
+  params.set("limit", "50");
+  return "/search?" + params;
+}
+
 async function request(route, body) {
-  if (process.env.MEMRO_API_KEY || settings("credentials.json").mode !== "local") throw Error("Run memro connect --offline first.");
+  if (process.env.MEMRO_API_KEY) throw Error("Local MCP does not use environment API keys.");
+  const file = path.join(memroHome(), ".memro", "credentials.json");
+  const creds = readCredentials(file, false);
+  if (creds?.local_stack) {
+    route = boundedSearch(route);
+    const stack = settings("stack/settings.json");
+    const active = creds.api_key ? creds : readCredentials(file);
+    if (!Number.isInteger(stack.port) || stack.port < 1 || stack.port > 65535 ||
+        stack.project !== creds.local_stack || creds.api_url !== "http://127.0.0.1:" + stack.port ||
+        active?.local_stack !== stack.project || active?.api_url !== creds.api_url || !active?.api_key) {
+      throw Error("Local server credentials unavailable. Run memro local status.");
+    }
+    const headers = { Authorization: "Bearer " + active.api_key, "Content-Type": "application/json" };
+    if (route === "/memory") {
+      const { saved_by, ...memory } = body;
+      body = { ...memory, metadata: { agent_session: saved_by } };
+    }
+    const res = await fetch(creds.api_url + route, {
+      method: body ? "POST" : "GET", headers, redirect: "error",
+      signal: AbortSignal.timeout(30000), body: body && JSON.stringify(body),
+    });
+    if (!res.ok) throw Error("Local server returned " + res.status);
+    return responseData(route, res);
+  }
+  if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
   let local = await target();
   if (!local) {
     const script = fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url));
@@ -59,29 +114,90 @@ async function request(route, body) {
     }
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  if (!local.distinct) route = boundedSearch(route);
+  if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
+    throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
+  }
   const res = await fetch(local.url + route, {
     method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30000),
     headers: { Authorization: "Bearer " + local.token, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
   });
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
-  return res.json();
+  return responseData(route, res);
 }
 
-function validate(name, args) {
-  const schema = tools.find(tool => tool.name === name)?.inputSchema;
+async function responseData(route, res) {
+  if (route !== "/memory") return res.json();
+  const data = await res.json().catch(() => null);
+  if (typeof data?.id !== "string" || !data.id.trim()) {
+    throw Error("Could not confirm the save. Check recall before retrying.");
+  }
+  return data;
+}
+
+function validate(name, args, available) {
+  const schema = available.find(tool => tool.name === name)?.inputSchema;
   if (!schema || !args || typeof args !== "object" || Array.isArray(args)) throw Error("Invalid tool or arguments");
   for (const field of schema.required) if (!Object.hasOwn(args, field)) throw Error("Missing " + field);
   for (const [key, value] of Object.entries(args)) {
-    const rule = schema.properties[key];
-    if (!Object.hasOwn(schema.properties, key) || (rule.type === "integer"
-      ? !Number.isInteger(value) || value < rule.minimum || value > rule.maximum
-      : typeof value !== "string" || !value.trim() || value.length > (rule.maxLength ?? 10000))) throw Error("Invalid " + key);
+    if (!Object.hasOwn(schema.properties, key)) throw Error("Invalid " + key);
+    const rule = key === "project_id" ? project_id : schema.properties[key];
+    if (rule.type === "integer") {
+      if (!Number.isInteger(value) || value < rule.minimum || value > rule.maximum) throw Error("Invalid " + key);
+      continue;
+    }
+    if (typeof value !== "string" || !value.trim()) throw Error("Invalid " + key);
+    const limit = rule.maxLength ?? 10000;
+    if (value.length > limit && (key !== "content" || value.length > 2 * limit || [...value].length > limit)) {
+      throw Error("Invalid " + key);
+    }
   }
 }
 
-async function call(name, args, session) {
-  validate(name, args);
+// UUIDv5, URL namespace. Match the server and Python MCP for the same window.
+function conversationID(label) {
+  const bytes = createHash("sha1").update(Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex"))
+    .update("memro/session/" + label).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 0x50;
+  bytes[8] = (bytes[8] & 63) | 0x80;
+  const hex = bytes.toString("hex");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+// Count the complete compact JSON, including attribution, escaping and commas.
+// Never cut a fact in half: a later sentence may qualify or negate it.
+export function fitRecallBudget(rows, budget) {
+  const results = [];
+  const seen = new Set();
+  let remaining = budget * 4 - Buffer.byteLength('{"results":[]}');
+  const costs = [];
+  for (const row of rows) {
+    if (row.is_superseded || row.superseded_by) continue;
+    const key = JSON.stringify([row.project_id, row.memory_type, row.saved_by, row.content]);
+    if (seen.has(key)) continue;
+    const bytes = Buffer.byteLength(JSON.stringify(row));
+    costs.push(bytes);
+    seen.add(key);
+    remaining -= bytes + (results.length ? 1 : 0);
+    results.push(row);
+  }
+  if (remaining >= 0) return { results };
+
+  // Only reserve the warning when something actually has to be omitted.
+  remaining = budget * 4 - Buffer.byteLength('{"results":[],"budget_exceeded":true}');
+  const kept = [];
+  for (let i = 0; i < results.length; i++) {
+    const bytes = costs[i] + (kept.length ? 1 : 0);
+    if (bytes > remaining) continue;
+    remaining -= bytes;
+    kept.push(results[i]);
+  }
+  return { results: kept, budget_exceeded: true };
+}
+
+async function call(name, args, session, available) {
+  validate(name, args, available);
   if (name === "get_active_work") return request("/coordination/active");
   if (name === "claim_task" || name === "release_task") {
     return request(name === "claim_task" ? "/coordination/claim" : "/coordination/release", {
@@ -90,18 +206,43 @@ async function call(name, args, session) {
   }
   const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");
   const project_id = args.project_id || projectOf();
-  if (name === "remember") return request("/memory", { content: args.content, memory_type: args.type, project_id });
+  if (name === "remember") {
+    const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
+    return request("/memory", { content: args.content, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
+  }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.
+  // Match hosted recall's bounded shortlist and respect an explicit limit.
+  const lite = available === liteTools;
+  const limit = args.limit ?? (lite ? 3 : Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30))));
   const found = await request("/search?" + new URLSearchParams({
-    query: args.query, limit: String(args.limit ?? 10), project_id: project_id || session,
+    query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
   }));
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  return found;
+  if (lite) return liteResults(found, limit);
+  return args.token_budget ? fitRecallBudget(found.results, args.token_budget) : found;
 }
 
-export async function serveMCP() {
-  const session = "mcp:" + randomUUID();
+export function liteResults(found, limit) {
+  const results = [], seen = new Set();
+  for (const row of found.results) {
+    const content = searchableContent(row.content);
+    const key = JSON.stringify([row.project_id ?? row.scope, content]);
+    if (seen.has(key)) continue;
+    if (results.length === limit) return { results, more: true };
+    seen.add(key);
+    const global = row.scope === "global" || row.project_id === "";
+    results.push({ id: row.id ?? row.memory_id, content, created_at: row.created_at,
+      ...(global && { scope: "global" }) });
+  }
+  if (found.more) return { results, more: true };
+  if (found.more == null && found.results.length === 50) return { results, truncated: true };
+  return { results };
+}
+
+export async function serveMCP(profile) {
+  const available = profile === "lite" ? liteTools : tools;
+  const session = "mcp-window:" + randomUUID();
   const reply = (id, fields) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...fields }) + "\n");
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of lines) {
@@ -118,10 +259,10 @@ export async function serveMCP() {
       reply(id, { result: { protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
         capabilities: { tools: {} }, serverInfo: { name: "memro-local", version: "1.0.0" } } });
     } else if (method === "ping") reply(id, { result: {} });
-    else if (method === "tools/list") reply(id, { result: { tools } });
+    else if (method === "tools/list") reply(id, { result: { tools: available } });
     else if (method === "tools/call") {
       try {
-        const value = await call(params?.name, params?.arguments ?? {}, session);
+        const value = await call(params?.name, params?.arguments ?? {}, session, available);
         reply(id, { result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
       } catch (error) {
         reply(id, { result: { isError: true, content: [{ type: "text", text: error.message }] } });
@@ -130,4 +271,4 @@ export async function serveMCP() {
   }
 }
 
-if (installed) await serveMCP();
+if (installed) await serveMCP(process.argv.includes("--tools=lite") ? "lite" : undefined);

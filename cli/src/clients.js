@@ -40,14 +40,19 @@ const bearer = (key) => ({ Authorization: `Bearer ${key}` });
 export const KEY_ENV = "MEMRO_API_KEY";
 const authHeader = ({ apiKey, envKey }) => (envKey ? `Bearer \${${KEY_ENV}}` : `Bearer ${apiKey}`);
 
-/** The MCP URL for one tool, tagged with ?session_id=<tool id>. The hosted MCP
+/** The MCP URL for one tool, tagged with ?session_id=<tool id> and the tool
+ * set to list (?tools=). The hosted MCP
  * is stateless, so this is how it tells tools on the same key apart when they
  * claim work (memro ADR 0019): each tool is its own lease holder. */
-export function withSession(mcpUrl, sessionId) {
+export function withSession(mcpUrl, sessionId, tools) {
   const u = new URL(mcpUrl);
   if (!u.searchParams.has("session_id")) u.searchParams.set("session_id", sessionId);
+  // Desktop chat starts with memory only. Coding clients keep coordination.
+  if (tools) u.searchParams.set("tools", tools);
+  else if (!u.searchParams.has("tools")) u.searchParams.set("tools", sessionId === "claude-desktop" ? "lite" : MCP_TOOLS);
   return u.toString();
 }
+export const MCP_TOOLS = "developer";
 
 // --- JSON helpers ----------------------------------------------------------------
 
@@ -201,9 +206,10 @@ const codex = {
     const scope = typeof opts === "string" ? opts : (opts?.scope || "user");
     const cwd = opts?.cwd || process.cwd();
     if (scope === "project") {
-      return exists(cwd, ".codex") || exists(cwd, "AGENTS.md") || exists(process.env.CODEX_HOME || path.join(home(), ".codex"));
+      return exists(cwd, ".codex") || exists(cwd, "AGENTS.md") || exists(process.env.CODEX_HOME || path.join(home(), ".codex")) || onPath("codex");
     }
-    return exists(process.env.CODEX_HOME || path.join(home(), ".codex"));
+    // Installed but never run has no ~/.codex yet (#568).
+    return exists(process.env.CODEX_HOME || path.join(home(), ".codex")) || onPath("codex");
   },
   rules: (scope = "user", cwd = process.cwd()) => {
     return scope === "project"
@@ -267,6 +273,23 @@ export function runClaudeCLI(args, { cwd } = {}) {
 }
 
 const hasClaudeCLI = () => !process.env.MEMRO_NO_CLAUDE_CLI && runClaudeCLI(["--version"]);
+
+/** Why a tool on PATH won't start, e.g. when npm skipped Claude Code's install script (#571). */
+export function startProblem(id) {
+  if (id === "claude-code") {
+    return claudePath() && !runClaudeCLI(["--version"])
+      ? "Claude Code is installed but doesn't start. Reinstall it with: npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code"
+      : "";
+  }
+  if (id === "codex" && onPath("codex")) {
+    try {
+      execFileSync("codex", ["--version"], { stdio: "ignore", timeout: 15_000, shell: process.platform === "win32" });
+    } catch {
+      return "Codex is installed but doesn't start. Reinstall it with: npm install -g @openai/codex";
+    }
+  }
+  return "";
+}
 
 const claudeCode = {
   id: "claude-code",
@@ -476,9 +499,10 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
-  "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
+  "agent-events.js", "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "contracts.js",
-  "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js",
+  "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js", "light-store.js",
+  "light-worker.js", "light-scan.js", "light-model.js", "light-search.js", "light-vectors.js", "embedding-choices.js",
 ]);
 
 // Name the owner inside the directory so two stale-lock cleaners cannot
@@ -511,7 +535,7 @@ function acquireInstallLock(hooks) {
 }
 
 /** Install only the shared runtime. The stamp is the commit point. */
-export function installHookFiles(hooks, { automatic = false } = {}) {
+export function installHookFiles(hooks, { automatic = false, localMCP = false } = {}) {
   const entry = path.join(hooks, "memro-hook.mjs");
   if (automatic && !fs.existsSync(entry)) return false;
   const source = hookSource();
@@ -528,8 +552,16 @@ export function installHookFiles(hooks, { automatic = false } = {}) {
   if (!unlock) return false;
   try {
     if (!needsInstall()) return false;
+    // The installed coordinator imports .js modules even without an MCP client.
+    const manifest = path.join(hooks, "package.json");
+    if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
     const files = HOOK_MODULES.map((name) => [name, fs.readFileSync(new URL(name, import.meta.url))]);
     files.push(["memro-local.mjs", fs.readFileSync(new URL("./local.js", import.meta.url))]);
+    // Existing offline clients launch this copy, even after npx updates the CLI.
+    // Refresh it under the same lock and version guard as the coordinator.
+    if (localMCP || lstat(path.join(hooks, "memro-mcp.mjs"))?.isFile()) {
+      files.push(["memro-mcp.mjs", fs.readFileSync(new URL("./mcp-local.js", import.meta.url))]);
+    }
     for (const [name, data] of files) writeFileSafely(path.join(hooks, name), data);
     writeFileSafely(entry, source);
     writeJSON(path.join(hooks, "hook-version.json"), { hook });
@@ -694,11 +726,9 @@ function stdioEntry(id, stdio) {
 // are Node built-ins or already shipped with the installed hooks.
 export function installLocalMCP() {
   const hooks = path.dirname(HOOK_FILE());
-  installHookFiles(hooks);
+  installHookFiles(hooks, { localMCP: true });
   const entry = path.join(hooks, "memro-mcp.mjs");
-  const manifest = path.join(hooks, "package.json");
-  if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
-  writeFileSafely(entry, fs.readFileSync(new URL("./mcp-local.js", import.meta.url)));
+  if (!lstat(entry)?.isFile()) throw Error("Could not install local MCP. Retry with the latest Memro CLI when hook installation finishes.");
   const dir = nodeDir();
   return { command: dir ? path.join(dir, process.platform === "win32" ? "node.exe" : "node") : process.execPath, args: [entry] };
 }
@@ -749,7 +779,7 @@ export const CLIENTS = [
     name: "Gemini CLI",
     aliases: ["gemini"],
     file: (scope, cwd) => (scope === "project" ? path.join(cwd, ".gemini", "settings.json") : path.join(home(), ".gemini", "settings.json")),
-    detect: (scope, cwd) => (scope === "project" ? exists(cwd, ".gemini") || exists(home(), ".gemini", "settings.json") : exists(home(), ".gemini", "settings.json")),
+    detect: (scope, cwd) => (scope === "project" ? exists(cwd, ".gemini") || exists(home(), ".gemini", "settings.json") || onPath("gemini") : exists(home(), ".gemini", "settings.json") || onPath("gemini")),
     entry: ({ mcpUrl, apiKey }) => ({ httpUrl: mcpUrl, headers: bearer(apiKey) }),
     rules: (scope, cwd) => (scope === "project" ? path.join(cwd, "GEMINI.md") : path.join(home(), ".gemini", "GEMINI.md")),
   }),
