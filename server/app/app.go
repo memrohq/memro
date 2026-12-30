@@ -126,6 +126,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	ix := indexer.New(st, provider)
 	eng := engine.New(pool, provider, ix)
 	eng.SetOwnerSearchLimit(cfg.SearchOwnerLimit)
+	eng.SetEmbeddingQueryTimeout(cfg.EmbeddingQueryTimeout)
 	// Off unless DB_WRITE_RESERVE is set: on a laptop the 210-agent benchmark
 	// was too noisy to show a gain, so it is measured on CI first (#520).
 	if reserve := cfg.DBWriteReserve; reserve > 0 {
