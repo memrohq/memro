@@ -160,3 +160,27 @@ def test_a_skill_the_agent_wrote_is_saved(tmp_path):
 ])
 def test_skill_descriptions(field, expected):
     assert hermes_board.skill_description(f"---\nname: x\n{field}\n---\nbody\ndescription: no\n") == expected
+
+
+def test_skill_upload_skips_ambiguous_oversized_or_linked_files(tmp_path):
+    skills = tmp_path / "skills"
+    folder = skills / "example"
+    folder.mkdir(parents=True)
+    skill = folder / "SKILL.md"
+    text = "---\ndescription: Example\n---\nBody"
+    skill.write_text(text + "x" * 100000, encoding="utf-8")
+    assert hermes_board.read_skill(str(skills), "example") is None
+    skill.write_text(text, encoding="utf-8")
+    other = skills / "group" / "example" / "SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_text(text, encoding="utf-8")
+    assert hermes_board.read_skill(str(skills), "example") is None
+    other.unlink()
+    skill.unlink()
+    outside = tmp_path / "outside"
+    outside.write_text(text, encoding="utf-8")
+    try:
+        skill.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert hermes_board.read_skill(str(skills), "example") is None

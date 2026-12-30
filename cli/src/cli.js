@@ -2486,6 +2486,7 @@ async function runCommand(opts) {
     case "rules": return rules(opts);
     case "skills": {
       const { api, key } = account(opts);
+      if (!key) throw new Error("Skill sync needs a connected Memro server. Local file mode has no skills API.");
       return skillsCommand(opts.args, { request: (route, options) => request(api, route, options), key, person: personToken(api),
         project: projectOf(process.cwd()), ask: interactive() ? askLine : null });
     }

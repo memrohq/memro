@@ -5,6 +5,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 )
 
@@ -48,6 +49,8 @@ func TestSkillsAreReplacedAndValidated(t *testing.T) {
 		t.Fatalf("skills = %+v", got)
 	}
 	e.putSkill(key, "Deploy", "v1", 400)
+	e.putSkill(key, "con.md", "v1", 400)
+	e.putSkill(key, "deploy.", "v1", 400)
 	e.putSkill(key, "a..b", "v1", 400)
 	e.putSkill(key, "empty", " ", 400)
 	e.putSkill(key, "leaky", "Authorization: Bearer memro_sk_0123456789abcdef0123456789abcdef", 422)
@@ -69,8 +72,9 @@ func TestTeamSkillsNeedAPerson(t *testing.T) {
 	if got := e.skills(ben.key); len(got) != 0 {
 		t.Fatalf("a teammate sees an unshared skill: %+v", got)
 	}
-	e.keySaveWith(asha.key, map[string]any{"content": "Skill sneaky: x", "memory_type": "procedural", "project_id": shop,
-		"metadata": map[string]any{"source": "memro-skill", "skill": map[string]any{"name": "sneaky", "description": "x", "file": "x"}}})
+	status, body := e.do(nil, "", "POST", "/memory", j(map[string]any{"content": "Skill sneaky: x", "memory_type": "procedural", "project_id": shop,
+		"metadata": map[string]any{"source": "memro-skill", "skill": map[string]any{"name": "sneaky", "description": "x", "file": "x"}}}), map[string]string{"Authorization": "Bearer " + asha.key})
+	e.must(400, status, body, "plain memory cannot bypass skill validation")
 	if got := e.skills(ben.key); len(got) != 0 {
 		t.Fatalf("a skill saved as a plain memory reached the team: %+v", got)
 	}
@@ -98,5 +102,41 @@ func TestTeamSkillsNeedAPerson(t *testing.T) {
 	e.must(200, code, b, "edit the shared memory")
 	if got := e.skills(ben.key); len(got) != 0 {
 		t.Fatalf("an edited skill is still shared: %+v", got)
+	}
+}
+
+func TestConcurrentSkillWritesKeepOnePrivateCopy(t *testing.T) {
+	e := setup(t)
+	key := e.personalKey(e.person(""))
+	var wg sync.WaitGroup
+	for _, text := range []string{"one", "two", "three", "four"} {
+		wg.Go(func() {
+			status, b := e.do(nil, "", "PUT", "/skills/ship", j(map[string]any{"description": "Ship", "file": text}), map[string]string{"Authorization": "Bearer " + key})
+			if status != 200 {
+				t.Errorf("upload returned %d: %s", status, b)
+			}
+		})
+	}
+	wg.Wait()
+	if got := e.skills(key); len(got) != 1 || !got[0].Mine || got[0].TeamID != nil {
+		t.Fatalf("copies: %+v", got)
+	}
+}
+
+func TestBulkApprovalDoesNotIncludeSkills(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "all"}, 200)
+	author := e.person("member", team)
+	e.putSkill(author.key, "private-guide", "do not share", 200)
+	e.keySave(e.personalKey(author), "ordinary decision", shop, "semantic")
+	status, b := e.do(nil, "", "POST", "/teams/"+team.String()+"/memories/share", j(map[string]any{"all": true}), map[string]string{"Authorization": "Bearer " + author.session})
+	e.must(200, status, b, "preview")
+	var result struct {
+		Count  int
+		Sample []string
+	}
+	if err := json.Unmarshal(b, &result); err != nil || result.Count != 1 || len(result.Sample) != 1 || result.Sample[0] != "ordinary decision" {
+		t.Fatalf("preview %s: %v", b, err)
 	}
 }

@@ -443,6 +443,10 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if m.IsSkill() {
+		httpError(w, http.StatusBadRequest, "Save a skill through PUT /skills/{name}")
+		return
+	}
 	m.TeamID = a.teamFor(m)
 	if req.TestTaskID != "" {
 		ta, ok := s.taskAgent(w, r, a)
@@ -599,6 +603,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		m.ProjectID = project
 		if m.Topics, err = memoryTopics(req.Topics); err != nil {
 			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
+			return
+		}
+		if m.IsSkill() {
+			httpError(w, http.StatusBadRequest, "Save a skill through PUT /skills/{name}")
 			return
 		}
 		m.TeamID = a.teamFor(m)
@@ -1072,9 +1080,6 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		EntityTags: extract.Entities(req.Content), RelationshipTypes: []string{}, Metadata: old.Metadata,
 		// The new version replaces the old in place: same project (ADR 0044), team and topics.
 		ProjectID: old.ProjectID, TeamID: old.TeamID, Topics: old.Topics,
-	}
-	if old.IsSkill() {
-		m.TeamID = nil // an edited skill is personal until a person shares it again
 	}
 	if err := req.memoryDates.apply(m, old); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())

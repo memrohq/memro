@@ -5,6 +5,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/extract"
+	"github.com/memrohq/memro/server/internal/store"
 )
 
 const (
@@ -23,7 +25,8 @@ const (
 	maxSkills    = 500
 )
 
-var skillName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+var skillName = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9_-])?$`)
+var reservedSkillName = regexp.MustCompile(`^(con|prn|aux|nul|com[0-9]|lpt[0-9])([.]|$)`)
 
 type skill struct {
 	Name        string `json:"name"`
@@ -43,7 +46,7 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	sk.Name = r.PathValue("name")
 	sk.Description = strings.Join(strings.Fields(sk.Description), " ")
-	if !skillName.MatchString(sk.Name) || strings.Contains(sk.Name, "..") {
+	if !skillName.MatchString(sk.Name) || reservedSkillName.MatchString(sk.Name) || strings.Contains(sk.Name, "..") {
 		httpError(w, http.StatusBadRequest, "A skill name is up to 64 lower-case letters, digits, dots, dashes and underscores")
 		return
 	}
@@ -55,7 +58,7 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "file is required and must be at most 100,000 characters")
 		return
 	}
-	if redactSecretText(sk.File) != sk.File || redactSecretText(sk.Description) != sk.Description {
+	if redactSecretText(sk.File) != sk.File || redactSecretText(sk.Description) != sk.Description || redactSecretText(sk.From) != sk.From {
 		httpError(w, http.StatusUnprocessableEntity, "This skill looks like it contains a secret, so it was not saved")
 		return
 	}
@@ -65,23 +68,18 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to retrieve skills")
 		return
 	}
-	var older []uuid.UUID
 	for i := range mine {
 		old := skillOf(&mine[i])
 		if old.Name != sk.Name {
 			continue
 		}
-		if old.File == sk.File { // nothing new, shared or not
+		if old == sk {
 			writeJSON(w, http.StatusOK, mine[i])
 			return
 		}
-		if mine[i].TeamID == nil {
-			older = append(older, mine[i].ID)
-		}
-	}
-	if len(mine)-len(older) >= maxSkills {
-		httpError(w, http.StatusConflict, "You have 500 skills saved; delete one first")
-		return
+		// An older shared copy may match a requested revert. Only the latest
+		// version determines whether this request changes anything.
+		break
 	}
 	meta, err := json.Marshal(map[string]any{"source": domain.SkillSource, "skill": sk})
 	if err != nil {
@@ -99,17 +97,15 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Not saveMemory: a new version with the same description is no duplicate.
-	if err := s.store.InsertMemory(r.Context(), m); err != nil {
+	if err := s.store.SaveSkill(r.Context(), m, sk.Name, maxSkills); errors.Is(err, store.ErrSkillLimit) {
+		httpError(w, http.StatusConflict, "You have 500 skills saved. Delete one first.")
+		return
+	} else if err != nil {
 		slog.Error("store skill", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to store skill")
 		return
 	}
 	s.afterMemoryCreated(r, a, m, "memory.create")
-	for _, id := range older {
-		if _, _, err := s.store.ArchiveMemory(r.Context(), id, a.ID, a.TenantID, a.ID, "a newer version of the skill"); err != nil {
-			slog.Error("archive old skill", "err", err) // the newest version still wins in the list
-		}
-	}
 	writeJSON(w, http.StatusOK, m)
 }
 

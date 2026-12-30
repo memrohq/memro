@@ -91,7 +91,8 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 		} else {
 			// No policy means no eligible personal rows. Use the same project and topic
 			// rules as team recall, including global memories only in all/topic mode.
-			where += ` AND memory_type<>'profile' AND team_id IS NULL AND EXISTS (SELECT 1 FROM team_sharing p WHERE p.tenant_id=$3 AND
+			where += ` AND memory_type<>'profile' AND team_id IS NULL
+              AND metadata->>'source' IS DISTINCT FROM 'memro-skill' AND EXISTS (SELECT 1 FROM team_sharing p WHERE p.tenant_id=$3 AND
   CASE WHEN p.mode='all' THEN true WHEN p.mode='topics' THEN memories.topics && p.topics
   ELSE project_id IS NOT NULL AND (p.all_projects OR project_id=ANY(p.projects)) END FOR SHARE)`
 			if req.Project != "" {

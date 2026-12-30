@@ -100,10 +100,13 @@ type Memory struct {
 const SkillSource = "memro-skill"
 
 func (m *Memory) IsSkill() bool {
-	var meta struct {
-		Source string `json:"source"`
+	// Use the same case-sensitive key as PostgreSQL's metadata->>'source'.
+	if len(m.Metadata) == 0 {
+		return false
 	}
-	return json.Unmarshal(m.Metadata, &meta) == nil && meta.Source == SkillSource
+	var meta map[string]json.RawMessage
+	var source string
+	return json.Unmarshal(m.Metadata, &meta) == nil && json.Unmarshal(meta["source"], &source) == nil && source == SkillSource
 }
 
 type AgentIdentity struct {

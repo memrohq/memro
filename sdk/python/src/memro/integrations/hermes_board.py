@@ -126,7 +126,7 @@ def written_skills(tool: str, args: Dict[str, Any]) -> List[str]:
     calls = args.get("operations") if isinstance(args.get("operations"), list) else [args]
     names = [str(c.get("name") or args.get("name") or "").split("/")[-1] for c in calls
              if isinstance(c, dict) and c.get("action") in ("create", "edit", "patch")]
-    return sorted({n for n in names if re.match(r"^[a-z0-9][a-z0-9._-]*$", n)})
+    return sorted({n for n in names if re.fullmatch(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?", n) and ".." not in n})
 
 
 def read_skill(skills: str, name: str) -> Optional[Dict[str, str]]:
@@ -135,14 +135,27 @@ def read_skill(skills: str, name: str) -> Optional[Dict[str, str]]:
         with open(os.path.join(skills, ".bundled_manifest"), encoding="utf-8") as f:
             if any(line.split(":")[0].strip() == name for line in f):
                 return None
-    except OSError:
+    except FileNotFoundError:
         pass
+    except (OSError, UnicodeError):
+        return None
     found = glob.glob(os.path.join(glob.escape(skills), name, "SKILL.md")) + \
         glob.glob(os.path.join(glob.escape(skills), "*", name, "SKILL.md"))
-    if not found:
+    # A named skill can exist in several categories. Never guess which one
+    # changed or follow a link out of the skills tree on an automatic upload.
+    if len(found) != 1 or os.path.islink(skills):
         return None
-    with open(found[0], encoding="utf-8") as f:
-        text = f.read()
+    file = found[0]
+    folder = os.path.dirname(file)
+    if any(os.path.islink(p) for p in (file, folder, os.path.dirname(folder))) or not os.path.isfile(file):
+        return None
+    try:
+        with open(file, encoding="utf-8") as f:
+            text = f.read(100001)
+    except (OSError, UnicodeError):
+        return None
+    if len(text) > 100000:
+        return None
     description = skill_description(text)
     return {"description": description, "file": text} if description else None
 
