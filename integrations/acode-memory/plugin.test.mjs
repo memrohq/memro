@@ -91,6 +91,13 @@ test('Acode lifecycle, project scope, recall, save, messaging and disconnect', a
   await find('Disconnect / switch project').click();
   await find('Use Memro Cloud').click();
   assert.equal(find('Memro API key').children[0].value, '');
+  error = null;
+  fill('Memro API key', 'fake-key');
+  fill('host/owner/repo or .memro/project ID', 'notes-project');
+  find('Use the literal value from .memro/project').children[0].checked = true;
+  await find('Connect to Cloud').click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(new URL(calls.at(-1).url).searchParams.get('project_id'), 'notes-project');
   unload();
   assert.equal(command, null);
 });

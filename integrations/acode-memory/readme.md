@@ -29,4 +29,4 @@ Notes are plain text in Acode storage or the linked Alpine environment. Clearing
 
 ## Optional cloud mode
 
-Choose **Switch project** then **Use Memro Cloud**. Enter a dedicated key from https://app.memro.co and your repository (github.com/owner/repo) or pinned .memro/project ID. Cloud search includes global notes. Agents lists active account agents and lets you queue a message for up to two hours. Cloud requests go to api.memro.co. Disconnect or unload to clear the key from memory. Local notes stay separate.
+Choose **Switch project** then **Use Memro Cloud**. Enter a dedicated key from https://app.memro.co and your repository (github.com/owner/repo) or paste the ID from .memro/project and select **Use the literal value from .memro/project** to preserve a custom ID. Cloud search includes global notes. Agents lists active account agents and lets you queue a message for up to two hours. Cloud requests go to api.memro.co. Disconnect or unload to clear the key from memory. Local notes stay separate.

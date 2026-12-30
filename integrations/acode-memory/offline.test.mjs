@@ -87,4 +87,6 @@ test('panel and independent stdio agents share notes in both directions', async 
   }));
   assert.equal(writes.filter(w => w.saved).length, 1);
   assert.equal(writes.filter(w => w.duplicate).length, 5);
+  const after = JSON.parse(rpc('app', [read])[0].content[0].text);
+  assert.equal(after.results.filter(item => item.content === 'Same concurrent note').length, 1);
 });

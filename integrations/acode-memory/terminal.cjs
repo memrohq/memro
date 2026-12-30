@@ -1,6 +1,6 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Packaged after memory.js. One atomic file per note lets simultaneous agents write safely.
+// Packaged after memory.js. Each content ID has one writer, even across terminal sessions.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -16,19 +16,24 @@ function run(name, args) {
     if (name === 'import' && args.created_at) item.created_at = new Date(args.created_at).toISOString();
     const id = crypto.createHash('sha256').update(tools.normalize(item.content)).digest('hex');
     const file = path.join(dir, id + '.json');
-    const tmp = file + '.' + crypto.randomUUID();
+    // PRoot can emulate hard links with symlinks. Create a regular file
+    // exclusively so a concurrent save cannot replace the original timestamp.
+    let descriptor;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(item), { flag: 'wx', mode: 0o600 });
-      // A hard link publishes a complete note without replacing another writer.
-      // Keep the store under the terminal's private home, on one filesystem.
-      fs.linkSync(tmp, file);
-      return { saved: true };
+      descriptor = fs.openSync(file, 'wx', 0o600);
     } catch (error) {
       if (error.code === 'EEXIST') return { saved: false, duplicate: true };
       throw error;
-    } finally {
-      fs.rmSync(tmp, { force: true });
     }
+    try {
+      fs.writeFileSync(descriptor, JSON.stringify(item));
+    } catch (error) {
+      fs.rmSync(file, { force: true });
+      throw error;
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    return { saved: true };
   }
   if (name !== 'recall') throw Error('Unknown memory tool.');
   const notes = [];

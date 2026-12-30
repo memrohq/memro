@@ -163,10 +163,12 @@
       const key = field('Memro API key', 'password');
       const repo = field('host/owner/repo or .memro/project ID');
       repo.placeholder = 'github.com/owner/repo';
+      const pinned = field('Use the literal value from .memro/project', 'checkbox');
       button('Connect to Cloud', async () => {
         if (!key.value.trim()) throw Error('Enter your API key.');
         const name = repo.value.trim();
-        const project = await projectId(name);
+        if (!name) throw Error('Enter a repository or a project ID.');
+        const project = pinned.checked ? name : await projectId(name);
         if (dialog !== panel) return;
         session = { key: key.value.trim(), name, project };
         key.value = '';
