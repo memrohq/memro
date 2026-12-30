@@ -149,14 +149,14 @@ jobs:
           npm ci --prefix cli --ignore-scripts
           cd server
           go test -tags handoff_e2e -count=1 -run '^TestHandoffThroughCLIAndHooks$' ./internal/api
+      - name: Local-first coordination (two machines, the installed hook)
+        run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: Local stack index coverage against pgvector
         env:
           MEMRO_TEST_STACK_COVERAGE: "1"
           PGHOST: 127.0.0.1
           PGPASSWORD: memro
         run: node --test --test-name-pattern="pgvector coverage" cli/test/local-stack.test.js
-      - name: Local-first coordination (two machines, the installed hook)
-        run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: API log on failure
         if: failure()
         run: cat /tmp/api.log
