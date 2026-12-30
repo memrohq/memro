@@ -52,7 +52,7 @@ func TestUpdateCandidateEligibility(t *testing.T) {
 				if background {
 					collect = func(uuid.UUID, uuid.UUID, float32, json.RawMessage) {}
 				}
-				err := linkEntities(t.Context(), candidateProbe{}, m, cfg, collect)
+				err := linkEntities(t.Context(), candidateProbe{}, m, cfg, collect, "fixture-model")
 				if (tc.lookup && err != errCandidatesQueried) || (!tc.lookup && err != nil) {
 					t.Fatalf("background=%v want lookup=%v, got %v", background, tc.lookup, err)
 				}
@@ -81,7 +81,7 @@ func BenchmarkUnscopedExchangeLinking(b *testing.B) {
 	cfg := DefaultLinkerConfig()
 	cfg.UpdatesOnly = true
 	for b.Loop() {
-		if err := linkEntities(ctx, pool, m, cfg, nil); err != nil {
+		if err := linkEntities(ctx, pool, m, cfg, nil, ""); err != nil {
 			b.Fatal(err)
 		}
 	}
