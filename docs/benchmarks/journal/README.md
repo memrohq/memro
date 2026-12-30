@@ -6,6 +6,8 @@ Internal engineering journal tracking Memro's memory retrieval quality, benchmar
 
 ## Entries (Newest First)
 
+- **[2026-12-30 · Offline reranking](2026-12-30-offline-reranking.md)** improved top-three hits by 24 on LongMemEval-S and seven on held-out LoCoMo.
+
 - **[2026-12-30 · Offline keyword retrieval on 500 questions](2026-12-30-light-keyword-500.md)** covers the date-range regression, 383/479 top-three hits after the fix and a separate question-rewriting experiment.
 
 - **[2026-12-10: What Agents Save, and Should the Prompt Hook Recall?](2026-12-10-memory-save-audit-and-prompt-recall.md)**: audit of 99 agent-saved memories in one account: ~60 useful, ~14 without a project name, ~7 duplicates, ~7 stale status. Save guidance updated. A 20-prompt pilot of searching by the user's prompt showed ~50% off-topic results (another project's memories ranked first for a deploy prompt), so prompt-time recall waits for project-scoped memories.

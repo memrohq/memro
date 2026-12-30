@@ -35,7 +35,7 @@ export const PROJECT_BLOCK = guidance("for this project");
 export function offlineBlock(light) {
   return `${START}
 ## Memro
-Call \`recall\` first with project and specifics. Verify paths. Call \`remember\` for dated decisions, fixes, preferences and final paths. ${light ? "Correct via \`Replaces <id>: fact\` in the same project." : "Date corrections and name the old fact."} Leave project_id and holder_session to hooks. Skip duplicates, status, secrets and excluded information.
+\`recall\` project details first. Verify paths. \`remember\` dated decisions, fixes, preferences and final paths. ${light ? "Correct within project via \`Replaces <id>: fact\`." : "Date corrections and name the old fact."} Hooks set project_id, holder_session. Skip secrets, excluded facts, duplicates and status.
 ${END}`;
 }
 

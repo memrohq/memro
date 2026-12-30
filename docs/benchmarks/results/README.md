@@ -10,6 +10,7 @@ their own names (`*.bak`, `*.partial-*`) and aren't counted in any post.
 
 | Folder | What | Write-up |
 |---|---|---|
+| `longmemeval/light-rerank-20261230` | Four keyword runs and held-out LoCoMo aggregates | [2026-12-30](../journal/2026-12-30-offline-reranking.md) |
 | `longmemeval/light-20261230` | 500 offline keyword questions across four runs | [2026-12-30](../journal/2026-12-30-light-keyword-500.md) |
 | `coordination/pilot-20261116` | collision pilot, 3 agents incl. Codex | [2026-11-16](../journal/2026-11-16-coordination-collision-pilot.md) |
 | `coordination/launch-20261117` | launch run, 4 arms × 10 | [2026-11-17](../journal/2026-11-17-coordination-collision-launch.md) |

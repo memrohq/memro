@@ -94,6 +94,41 @@ export function relativeDay(query) {
 }
 const DAY_WORDS = new Set(["today", "yesterday", "yday", "yester"].map(stem));
 
+// Quantity and question words can be useful clues, but should not dominate
+// the actual subject. Keep them for coverage and as a fallback.
+function questionHints(query, wanted) {
+  if (wanted.length > 32 || !prose(query) || !/\?|\b(?:who|when|why|where|what|which|how|did|have|could|can|should)\b/i.test(query)) return;
+  const phrases = query.match(/\b(?:how (?:many|much)(?: (?:different|distinct|total))?(?: (?:times|types|kinds|days|weeks|months|years|hours|minutes))?|in total|the (?:total )?(?:number|name) of|have i mentioned|did i mention|how (?:long|often))\b/gi);
+  const soft = new Set(terms((phrases || []).join(" ")));
+  const subject = wanted.filter(t => !soft.has(t));
+  if (!subject.length) return;
+  // Don't turn an open-ended recommendation into a personal history lookup.
+  if (/\b(?:recommend|recommendations?|suggest|suggestions?|advice|ideas|tips)\b/i.test(query)) return;
+  const personal = /\b(?:i|my|me|mine|we|our)\b/i.test(query) && !/\b(?:you|your)\b/i.test(query);
+  return { soft, subject: new Set(subject), personal };
+}
+
+// Prefer nearby topic terms over incidental mentions scattered through a
+// long exchange. In personal questions, distinguish the user's own account
+// from suggestions in a reply. Ordinary notes need no speaker labels.
+function passageBonus(content, { subject, personal }) {
+  const user = personal && /^User:\s*([\s\S]*?)(?:\nAssistant:|$)/i.exec(content);
+  const text = user ? user[1] : content;
+  const tokens = terms(text);
+  const positions = new Map();
+  let best = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const term = tokens[i];
+    if (!subject.has(term)) continue;
+    positions.set(term, i);
+    for (const [key, position] of positions) if (i - position > 16) positions.delete(key);
+    best = Math.max(best, positions.size);
+    if (best === subject.size) break;
+  }
+  const coverage = best / subject.size;
+  return (best >= 2 ? 0.28 * coverage : 0) + (user ? 0.8 * coverage : 0);
+}
+
 function dayRange(day, now) {
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
@@ -247,6 +282,7 @@ export function createSearch({ immutable = false } = {}) {
         !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
       const wanted = subject.length ? subject : telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
+      const hints = questionHints(query, wanted);
       if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
         while (docs.length < items.length) append(items[docs.length]);
@@ -289,7 +325,7 @@ export function createSearch({ immutable = false } = {}) {
           if (near) hits = [...hits];
           if (!hits.length) continue;
         }
-        const rarity = Math.log(1 + (size - hits.length + 0.5) / (hits.length + 0.5));
+        const rarity = Math.log(1 + (size - hits.length + 0.5) / (hits.length + 0.5)) * (hints?.soft.has(q) ? 0.25 : 1);
         const single = !repeated.has(word);
         for (let j = 0; j < hits.length; j++) {
           const i = hits[j];
@@ -367,7 +403,21 @@ export function createSearch({ immutable = false } = {}) {
       }
       const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
-      const hits = distinct ? distinctHits(items, scores, limit, compare) : bestHits(scores, limit, compare);
+      const count = hints && limit > 0 ? Math.max(20, limit) : limit;
+      const hits = distinct ? distinctHits(items, scores, count, compare) : bestHits(scores, count, compare);
+      if (hints && hits.length > 1) {
+        const candidates = hits.slice(0, 20);
+        const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints)]));
+        candidates.sort((a, b) => {
+          if (datedExact?.has(a) !== datedExact?.has(b)) return compare(a, b);
+          if (semantic) {
+            if ((scores[a] >= 3) !== (scores[b] >= 3)) return compare(a, b);
+            return (scores[b] + bonus.get(b)) - (scores[a] + bonus.get(a)) || compare(a, b);
+          }
+          return scores[b] * (1 + bonus.get(b)) - scores[a] * (1 + bonus.get(a)) || compare(a, b);
+        });
+        hits.splice(0, candidates.length, ...candidates);
+      }
       return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
     },
   };
