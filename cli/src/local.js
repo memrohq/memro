@@ -411,7 +411,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   /** The batch for the cloud, and what to do with its answer. */
   // An agent's lease lasts as long as its run, so the lease ID names the run
   // and its generation. Prompting a run that ended finds no match (ADR 0050).
-  const runCard = (l, owner) => ({ agent_id: owner.agent_id, owner_id: owner.owner_id, run_id: l.id, generation: l.id, session_id: l.session });
+  const runCard = (l, owner) => ({ agent_id: owner.agent_id, owner_id: owner.owner_id, run_id: l.id, generation: l.id, session_id: l.session,
+    ...(shareIntents && l.status.attempt_id ? { attempt_id: l.status.attempt_id } : {}) });
   const isRun = (l) => l.resource === "agents/" + l.session && l.status?.state && !["finished", "stopped", "crashed"].includes(l.status.state);
 
   /** This machine's live runs, as the remote command runner checks them. */

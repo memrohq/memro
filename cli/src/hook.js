@@ -684,6 +684,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const { request_id, action_digest, approval } = shareIntents && pending || {};
   const status = {
     v: 1, state, event_at_ms, state_since: stateSince, waiting_reason: waitingReason,
+    ...(shareIntents ? taskContext() : {}),
     ...(parentSession ? { parent_session: parentSession } : {}),
     tool, machine: os.hostname(), hook: readHookVersion(), platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux",
     repo: repoName, branch, checkout, workspace, task: String(task || "").slice(0, 200),

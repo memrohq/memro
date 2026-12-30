@@ -261,6 +261,14 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return result;
   }
   if (verb === "recover") {
+    if (!args.length) {
+      const preview = await call(`/${encodeURIComponent(id)}/recover`);
+      if (preview.suggest_retry === true && /^tsk_[a-zA-Z0-9]+$/.test(id) && /^att_[a-zA-Z0-9]+$/.test(preview.attempt_id)) {
+        preview.retry_command = `memro task recover ${id} --action retry --attempt-id ${preview.attempt_id}`;
+      }
+      out(preview);
+      return preview;
+    }
     let action = "", attemptId = "", note = "";
     for (let i = 0; i < args.length; i++) {
       const name = args[i];

@@ -159,6 +159,7 @@ Usage
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
+  npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
                              Answers, reviews and recovery need a human session token in
                              $MEMRO_HUMAN_SESSION_TOKEN; agent API keys are rejected.
@@ -340,6 +341,7 @@ export function taskListText(result) {
     `  Paths: ${task.paths?.length ? task.paths.join(", ") : "none"}`,
     `  Assignee: ${task.assignee || "unassigned"}`,
     `  Machine: ${task.machine || "unassigned"}`,
+    ...(task.state === "needs_attention" && /^tsk_[a-zA-Z0-9]+$/.test(task.id) ? [`  Needs attention. Inspect with memro task recover ${task.id}`] : []),
   ].join("\n")).join("\n");
 }
 
