@@ -47,6 +47,12 @@ has yesterday’s video exports?”, matching notes with paths and notes saved
 on that local calendar day get a ranking boost. Check that a path still
 exists before relying on it.
 
+To check where an answer came from, run `memro recall --sources "topic"`.
+Add `--ids` to see memory IDs alongside the available writer and session
+labels. For team results, the server may also return the author. A writer
+label alone does not verify a fact. The CLI shows evidence such as passing
+tests only when the server supplies it. Ordinary recall stays compact.
+
 To correct a fact, run `memro recall --ids "topic"` or copy the ID from
 the local MCP result. Run `memro remember "Replaces <id>: corrected fact"`
 in the original project. Use the full UUID without angle brackets and

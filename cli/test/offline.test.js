@@ -84,11 +84,14 @@ test("offline: agents see each other, are warned on the same file and can messag
 
   // Memory stays on this machine: remember, recall, and the fact shows up when
   // an agent first edits the file it names.
-  const kept = await run(env, "remember", "shop/src/tax.js rounds every total to whole cents");
+  const kept = await run(env, "remember", "--from", "codex:cccc3333", "shop/src/tax.js rounds every total to whole cents");
   assert.equal(kept.status, 0, kept.stderr + kept.stdout);
   assert.match(kept.stdout, /on this machine/);
   const found = await run(env, "recall", "tax rounding");
   assert.match(found.stdout, /rounds every total to whole cents/);
+  assert.doesNotMatch(found.stdout, /codex:cccc3333/);
+  const sourced = await run(env, "recall", "--sources", "tax rounding");
+  assert.match(sourced.stdout, /local · writer "codex:cccc3333"/);
   fs.writeFileSync(path.join(repo, "src", "tax.js"), "export const tax = 0;\n");
   const note = JSON.stringify(await handle({ hook_event_name: "PreToolUse", session_id: "cccc3333-0000", cwd: repo, tool_name: "Edit",
     tool_input: { file_path: path.join(repo, "src", "tax.js"), old_string: "0", new_string: "1" } }, cfg, "claude-code"));

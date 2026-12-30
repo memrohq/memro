@@ -20,7 +20,7 @@ import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProjec
 import { encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines } from "./board.js";
+import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -65,8 +65,8 @@ Usage
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
-  npx memro-cli recall [--ids] <query>
-                             What Memro remembers about it
+  npx memro-cli recall [--ids] [--sources] <query>
+                             Show matching memories. Add --sources for origin and evidence.
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
@@ -306,6 +306,8 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--sources" && opts.command === "recall") {
+      opts.sources = true;
     } else if (a === "--ids" && opts.command === "recall") {
       opts.ids = true;
     } else if (a === "--since" && opts.command === "summary") {
@@ -2184,6 +2186,24 @@ async function remember(opts) {
   }
 }
 
+// Use only the search result's public fields. Writer labels are supplied by
+// clients and must never be interpreted as proof that a person verified a fact.
+function recallSource(m, local) {
+  const fields = [];
+  const label = value => JSON.stringify(terminalLabel(value).slice(0, 160));
+  if (local) fields.push("local");
+  else if (m.scope === "team" || m.scope === "personal") fields.push(m.scope);
+  if (!local && m.scope === "team" && terminalLabel(m.author)) fields.push("author " + label(m.author));
+  if (terminalLabel(m.saved_by)) fields.push("writer " + label(m.saved_by));
+  if (terminalLabel(m.session_id)) fields.push("session " + label(m.session_id));
+  if (!local) {
+    if (m.evidence === "person") fields.push("person supplied");
+    else if (m.evidence === "tests_passed") fields.push("tests passed");
+    else if (m.evidence === "unverified") fields.push("unverified");
+  }
+  return fields.join(" · ") || "source unavailable";
+}
+
 /** memro recall <query>: what Memro remembers about it, this project's and global. */
 async function recall(opts) {
   const query = opts.args.join(" ").trim();
@@ -2204,6 +2224,7 @@ async function recall(opts) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+    if (opts.sources) console.log(ui.c.dim("  ↳ " + recallSource(m, local)));
   }
 }
 
