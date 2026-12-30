@@ -236,6 +236,33 @@ test("disabled hooks keep manual tools unless Lite is explicit", t => {
   assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).disableAllHooks, true);
 });
 
+test("recall --sources adds bounded public origin fields without changing the search", async t => {
+  const http = await import("node:http");
+  const urls = [];
+  const server = http.createServer((req, res) => {
+    urls.push(req.url);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ results: [
+      { memory_id: "a", content: "one", scope: "team", author: "team@example.test", saved_by: "codex:writer", session_id: "abc", evidence: "tests_passed" },
+      { memory_id: "b", content: "two", scope: "personal", author: "private@example.test", saved_by: "user\n\x1b[31mmemro_sk_secret", evidence: "unverified" },
+      { memory_id: "c", content: "three", metadata: { saved_by: "hidden" }, evidence: "forged" },
+    ] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = offlineHome(t);
+  const args = ["--ids", "topic", "--api", "http://127.0.0.1:" + server.address().port, "--key", "memro_sk_test"];
+  const plain = await runAsync(env, "recall", ...args);
+  const withSources = await runAsync(env, "recall", "--sources", ...args);
+  assert.equal(urls.length, 2);
+  assert.equal(urls[0], urls[1]);
+  assert.equal(withSources.split("\n").filter(line => !line.includes("↳")).join("\n"), plain);
+  assert.match(withSources, /team · author "team@example.test" · writer "codex:writer" · session "abc" · tests passed/);
+  assert.match(withSources, /personal · writer "user \[redacted\]" · unverified/);
+  assert.match(withSources, /source unavailable/);
+  assert.doesNotMatch(withSources, /private@example|memro_sk_|\x1b|hidden|forged|person supplied/);
+});
+
 test("recall --ids accepts server memory_id and local id", async t => {
   const http = await import("node:http");
   const server = http.createServer((req, res) => {

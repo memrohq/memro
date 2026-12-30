@@ -13,6 +13,8 @@ const text = (s) => typeof s === "string" ? redactTask(stripVTControlCharacters(
   .replace(/\bmemro_sk_[\w-]+/gi, "[redacted]")
   .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@")
   .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")).trim() : "";
+export { text as terminalLabel };
+
 function commandPreview(value) {
   if (typeof value !== "string") return "";
   // Split before text() normalizes controls. Older hooks already flattened
