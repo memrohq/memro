@@ -80,6 +80,30 @@ If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.
 
+### Android terminals
+
+In Termux, update the installed packages before installing Node.js and Git.
+
+```sh
+pkg update && pkg upgrade
+pkg install nodejs-lts git
+npx memro-cli connect --offline --yes
+npx memro-cli status
+```
+
+In Acode's Alpine terminal, start with Node.js and Git installed and run
+the same two `npx` commands. The [Android test](https://github.com/memrohq/memro/issues/447)
+ran Claude Code in Acode. Its native binary didn't start in Termux.
+You can still use `npx memro-cli remember` and `npx memro-cli recall` there.
+
+Run `npx memro-cli doctor` to check the setup. With memory enabled, look for
+`local stdio` and restart the agent to load its memory tools. A fresh
+`--no-memory` setup registers coordination hooks alone.
+
+Offline mode keeps the phone separate from your computer. To share a board,
+connect both to the same account or team. Each machine has its own checkout,
+so overlapping changes can trigger a warning without blocking the edit.
+
 ### Search by meaning on one computer
 
 Run `memro connect`, choose local memory and select **Light**. With built-in

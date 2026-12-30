@@ -2082,8 +2082,11 @@ async function doctor(opts) {
   const width = Math.max(...rows.map((r) => r.client.name.length)) + 2;
   for (const r of rows) {
     const name = r.client.name.padEnd(width);
-    if (r.problem === "not connected") {
-      ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
+    if (r.problem === "not connected" && localOnly && r.hooksRegistered) {
+      // Offline setup can install hooks without a memory server (--no-memory).
+      ui.line(`   ${name} coordination only · to add memory, run npx memro-cli connect --offline --client ${r.client.id}`);
+    } else if (r.problem === "not connected") {
+      ui.fail(name, `MCP not configured · npx memro-cli connect${localOnly ? " --offline" : ""} --client ${r.client.id}`);
     } else {
       const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
       const detail = [where, r.offline ? "local stdio" : `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
