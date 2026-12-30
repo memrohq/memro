@@ -1,0 +1,71 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "./child.js";
+
+const oid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+
+// Rehearse the cumulative tree without touching the source index, refs, Git
+// config or object store. Do not load project merge drivers or fetch missing
+// objects. Synthetic commits retain ancestry for stacked branches.
+export function rehearse(cwd, queue) {
+  const roots = queue.order.filter(row => row.base === queue.target);
+  if (!roots.length) return;
+  let tip = roots[0].baseTip;
+  if (!oid(tip) || roots.some(row => row.baseTip !== tip)) {
+    throw new Error("Target tip changed or is missing. Refresh the queue before checking it.");
+  }
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "memro-queue-check-"));
+  try {
+    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: scratch,
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ATTR_NOSYSTEM: "1",
+      GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" };
+    const git = (dir, ...args) => spawnSync("git", args, { cwd: dir, env, encoding: "utf8", timeout: 20000 });
+    const source = git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects");
+    if (source.status !== 0) throw new Error("Run --check in a local clone of the repository.");
+    const objects = source.stdout.replace(/\r?\n$/, "");
+    if (!path.isAbsolute(objects) || /[\r\n]/.test(objects)) throw new Error("Invalid Git object directory.");
+    const init = git(scratch, "init", "--bare", "--template=", "--object-format=" + (tip.length === 40 ? "sha1" : "sha256"));
+    if (init.status !== 0) throw new Error("Could not initialize the temporary Git repository.");
+    fs.writeFileSync(path.join(scratch, "objects", "info", "alternates"), objects + "\n");
+
+    const applied = new Set();
+    for (const row of queue.order) {
+      if (row.after.some(parent => !applied.has(parent))) {
+        row.check = "waiting for predecessor";
+        continue;
+      }
+      if (!oid(row.head) || !oid(row.baseTip) || git(scratch, "cat-file", "-e", row.head + "^{commit}").status !== 0 ||
+          git(scratch, "cat-file", "-e", row.baseTip + "^{commit}").status !== 0) {
+        row.check = "missing local commit";
+        continue;
+      }
+      const result = git(scratch, "merge-tree", "--write-tree", "--name-only", "-z", tip, row.head);
+      const [tree, ...fields] = (result.stdout || "").split("\0");
+      if (result.status === 1 && oid(tree)) {
+        row.check = "conflict";
+        row.conflicts = fields.slice(0, fields.indexOf(""));
+        continue;
+      }
+      if (result.status !== 0 || !oid(tree)) {
+        row.check = "unknown";
+        continue;
+      }
+      const next = git(scratch, "-c", "user.name=Memro", "-c", "user.email=queue@example.invalid",
+        "commit-tree", tree, "-p", tip, "-p", row.head, "-m", "Local queue rehearsal");
+      if (next.status !== 0 || !oid(next.stdout.trim())) {
+        row.check = "unknown";
+        continue;
+      }
+      row.check = "clean";
+      row.tree = tree;
+      applied.add(row.number);
+      tip = next.stdout.trim();
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 });
+  }
+}

@@ -1,0 +1,160 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// ADR 0054. This command plans integration. It never grants approval or publishes.
+import { spawnSync } from "./child.js";
+import { remoteIdentity } from "./hook.js";
+
+const list = value => Array.isArray(value) ? value : [];
+const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check]";
+
+function openPRs(repo) {
+  const fields = "number,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,isDraft,createdAt,changedFiles,files";
+  const res = spawnSync("gh", ["pr", "list", "--repo", "github.com/" + repo, "--state", "open",
+    "--limit", "501", "--json", fields], { encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024 });
+  if (res.status !== 0) throw new Error("Could not list pull requests. Check gh auth status and repository access.");
+  const rows = JSON.parse(res.stdout);
+  if (rows.length > 500) throw new Error("More than 500 open pull requests. Cannot order a partial stack.");
+  return rows;
+}
+
+export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = openPRs, call }) {
+  const flags = new Map();
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (!["--repo", "--target", "--task-repo", "--check"].includes(flag) || flags.has(flag)) throw new Error(usage);
+    const value = flag === "--check" ? true : args[++i];
+    if (!value || String(value).startsWith("-")) throw new Error(usage);
+    flags.set(flag, value);
+  }
+  const repo = (flags.get("--repo") || "").toLowerCase();
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /^\.+$/.test(repo.split("/")[1])) throw new Error(usage);
+  const repoID = remoteIdentity("https://github.com/" + repo);
+  const taskRepo = flags.get("--task-repo") || repoID;
+  const target = flags.get("--target") || "main";
+  const tasks = await call("?repo=" + encodeURIComponent(taskRepo));
+  if (!Array.isArray(tasks?.tasks)) throw new Error("Missing task inventory.");
+  const prs = await readPRs(repo);
+  // The active endpoint may include other repositories in a legacy team.
+  // Only use claims with a matching canonical identity.
+  const live = await fetchImpl(api + "/coordination/active?repo_id=" + repoID, {
+    headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(5000),
+  }).then(res => res.ok ? res.json() : null).catch(() => null);
+  const queue = orderPRs({ repo, target, prs, tasks: tasks.tasks.filter(t => t.repo === taskRepo),
+    leases: [...list(live?.leases), ...list(live?.claims)].filter(l => l.repo_id === repoID) });
+  queue.liveSignals = live && (Array.isArray(live.leases) || Array.isArray(live.claims))
+    ? "visible reports only" : "unavailable";
+  if (flags.has("--check")) {
+    const { rehearse } = await import("./queue-check.js");
+    rehearse(cwd, queue);
+  }
+  return queue;
+}
+
+function addSignals(nodes, leases, repo) {
+  const sessions = new Map();
+  const branches = new Map();
+  for (const n of nodes.values()) {
+    if (n.pr.isCrossRepository) continue;
+    const name = n.pr.headRefName;
+    branches.set(name, branches.has(name) ? null : n);
+  }
+  for (const l of leases) {
+    if (!l.resource?.startsWith("agents/")) continue;
+    const s = l.status;
+    const n = branches.get(s?.branch);
+    if (!s || !n || ["finished", "stopped", "crashed"].includes(s.state)) continue;
+    const session = l.resource.slice(7);
+    sessions.set(session, sessions.has(session) && sessions.get(session) !== n ? null : n);
+    for (const d of list(s.changed_symbols)) {
+      if (!d?.name || !d.file || !(d.contract_changed || d.previous_name || d.previous_file || d.removed)) continue;
+      n.defines.add(JSON.stringify([d.previous_file || d.file, d.previous_name || d.name]));
+    }
+    for (const u of list(s.used_symbols)) {
+      if (u?.name && u.file) n.uses.add(JSON.stringify([u.file, u.name]));
+    }
+  }
+  const prefix = repo.split("/")[1] + "/";
+  for (const l of leases) {
+    const n = sessions.get(l.holder_session || l.session_id);
+    if (!n || !l.resource?.startsWith(prefix)) continue;
+    n.paths.add(l.resource.slice(prefix.length));
+  }
+}
+
+// All hard edges come from PR bases or explicit dependencies. Symbols and
+// files affect test order only among ready candidates, so they cannot deadlock.
+export function orderPRs({ repo, target, prs, tasks, leases = [] }) {
+  const ordered = [...prs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
+  const nodes = new Map(ordered.map(pr => [pr.number, {
+    pr, after: new Set(), issues: new Set(), defines: new Set(), uses: new Set(),
+    paths: new Set(list(pr.files).map(f => f.path)), callersOf: new Set(),
+  }]));
+  const byTask = new Map(tasks.map(t => [t.id, t]));
+  const linked = t => {
+    const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/i.exec(t?.result?.pr_url || "");
+    return match && match[1].toLowerCase() === repo ? nodes.get(Number(match[2])) : undefined;
+  };
+  for (const n of nodes.values()) {
+    const p = n.pr;
+    if (p.baseRefName === target) continue;
+    const parents = ordered.filter(other => !other.isCrossRepository && other.headRefName === p.baseRefName);
+    if (parents.length !== 1) n.issues.add("Unresolved base " + p.baseRefName);
+    else if (p.baseRefOid !== parents[0].headRefOid) n.issues.add("Stack base moved. Refresh the queue.");
+    else n.after.add(parents[0].number);
+  }
+  for (const t of tasks) {
+    const n = linked(t);
+    if (!n || ["completed", "cancelled"].includes(t.state)) continue;
+    if (["blocked", "failed", "needs_attention", "changes_requested"].includes(t.state)) {
+      n.issues.add("Task " + t.id + " is " + t.state);
+    }
+    for (const file of list(t.paths)) n.paths.add(file);
+    for (const id of list(t.after)) {
+      const dep = byTask.get(id);
+      if (dep?.state === "completed") continue;
+      const ref = /^pr:(.+)#(\d+)$/.exec(id);
+      const parent = ref && [repo, repo.split("/")[1]].includes(ref[1].toLowerCase())
+        ? nodes.get(Number(ref[2])) : linked(dep);
+      if (!parent || ["cancelled", "failed", "blocked"].includes(dep?.state)) n.issues.add("Check dependency " + id);
+      else if (parent !== n || id === t.id || ref) n.after.add(parent.pr.number);
+    }
+  }
+  addSignals(nodes, leases, repo);
+  const definitions = new Map();
+  for (const n of nodes.values()) for (const symbol of n.defines) {
+    if (!definitions.has(symbol)) definitions.set(symbol, new Set());
+    definitions.get(symbol).add(n);
+  }
+  for (const n of nodes.values()) for (const symbol of n.uses) {
+    for (const d of definitions.get(symbol) || []) if (d !== n) n.callersOf.add(d.pr.number);
+  }
+  const pending = new Map(nodes), done = new Set(), lastFile = new Map();
+  const order = [];
+  while (pending.size) {
+    const ready = [...pending.values()].filter(n => !n.issues.size && [...n.after].every(id => done.has(id)));
+    if (!ready.length) break;
+    const candidates = new Set(ready.map(n => n.pr.number));
+    // Prefer contract changes over their consumers, then keep overlapping
+    // files together. Break ties by PR age and number, including soft cycles.
+    const independent = ready.filter(n => ![...n.callersOf].some(id => candidates.has(id)));
+    const pool = independent.length ? independent : ready;
+    const n = pool.find(n => [...n.paths].some(file => lastFile.has(file))) || pool[0];
+    const p = n.pr;
+    const overlaps = new Set();
+    for (const file of n.paths) {
+      if (lastFile.has(file)) overlaps.add(lastFile.get(file));
+      lastFile.set(file, p.number);
+    }
+    order.push({ number: p.number, base: p.baseRefName, head: p.headRefOid, baseTip: p.baseRefOid,
+      draft: p.isDraft, after: [...n.after], overlaps: [...overlaps], usesContractsFrom: [...n.callersOf],
+      filesComplete: Array.isArray(p.files) && p.files.length === p.changedFiles });
+    pending.delete(p.number);
+    done.add(p.number);
+  }
+  const review = [...pending.values()].map(n => ({
+    number: n.pr.number, reasons: n.issues.size ? [...n.issues] : ["Dependency cycle or unresolved predecessor"],
+    after: [...n.after].filter(id => !done.has(id)),
+  }));
+  return { repo, target, advisory: true, order, review };
+}

@@ -424,6 +424,36 @@ The merge command only records the number. It never runs Git or applies SQL. Gra
 
 Reservations are scoped to the offline profile, repository and directory. Linked worktrees share a stream. Independent clones have separate streams. Both offline engines use `local-migrations.json` under the profile’s state directory. Existing files, manual reservations outside the directory and agents on other machines still need review before landing. Use this command consistently across sessions. Ordinary file claims, generic resource claims and cloud coordination do not allocate migration numbers.
 
+## Preview a pull request queue
+
+From a connected Memro account with GitHub CLI access, run
+
+```sh
+memro task queue --repo acme/shop --target main
+memro task queue --repo acme/shop --target main --check
+```
+
+The JSON report orders open PRs by their GitHub bases and linked task
+dependencies. Among eligible PRs it prefers a changed contract before a
+caller, then related files, then older PRs. The target defaults to `main`.
+For tasks created with a short repository name, add `--task-repo shop`.
+Only exact PR links for the requested GitHub repository contribute tasks.
+Live file and symbol hints depend on what agents share. Missing reports
+or incomplete file lists leave overlap unknown.
+
+Read `after` for prerequisites, `overlaps` for earlier changes to retest
+and `review` for unresolved dependencies, cycles or other target branches.
+This is a proposed test order. Drafts can appear in it. Approval, required
+checks and the final landing decision stay separate.
+
+With Git 2.38 or newer, `--check` uses commits already available in the
+current clone. It combines each clean result with the next PR in a temporary
+Git repository. A conflict lists paths and pauses dependent PRs. Later
+independent checks exclude that change. Missing commits require a refresh
+of your clone. No checkout, tests, push, branch rewrite or merge is performed
+in your repository. The rehearsal uses Git merge semantics, so a rebase or
+squash can give different results. Recheck after a branch moves.
+
 ## Repository rules
 
 ```bash

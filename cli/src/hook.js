@@ -1061,7 +1061,7 @@ export function repoIdentity(cwd = process.cwd()) {
   return remoteIdentity(git(cwd, "remote", "get-url", "origin"));
 }
 
-function remoteIdentity(remote) {
+export function remoteIdentity(remote) {
   if (!remote) return "";
   let host = "", repoPath = "";
   try {

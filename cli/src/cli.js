@@ -192,6 +192,9 @@ Usage
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
+  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check]
+                             Preview GitHub PR order, dependencies and overlaps.
+                             --check rehearses merges with local Git objects.
   npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
                              Answers, reviews and recovery need a human session token in
