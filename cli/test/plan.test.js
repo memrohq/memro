@@ -91,7 +91,7 @@ test("another agent's session, branch and paths can't add lines or commands to t
   assert.doesNotMatch(note, /\n/, "one line per overlap");
   assert.doesNotMatch(note, /\u001b/);
   assert.doesNotMatch(note, /memro send/, "no command suggested for an odd session id");
-  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /memro send codex:ok/);
+  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /Coordinate with `memro send codex:ok/);
 });
 
 test("plan request is shown once per task and returns for a new task", () => {
@@ -175,4 +175,45 @@ test("suppressing a repeated plan hint preserves the paths and live overlaps", (
   assert.match(note, /Memro plan: cart.js/);
   assert.match(note, /codex:peer/);
   assert.doesNotMatch(note, /memro-cli plan/);
+});
+
+test("both sides of a plan overlap see the same live file holder first", () => {
+  const options = { repo: "shop", repoID: "r", paths: ["cart.js"] };
+  const plans = ["codex:a", "codex:b"].map(session_id => ({
+    session_id, resource: "plans/r/" + session_id, reason: encodePlan({ paths: ["cart.js"] }),
+  }));
+  const hold = { session_id: "codex:b", resource: "shop/cart.js", repo_id: "r", expires_at: new Date(Date.now() + 60000).toISOString() };
+  for (const claims of [[...plans, hold], [hold, ...plans.slice().reverse()]]) {
+    for (const session of ["codex:a", "codex:b"]) {
+      const note = planPrompt({ ...options, session, claims });
+      assert.match(note, /codex:b holds cart\.js and should go first/);
+      assert.doesNotMatch(note, /Work on another part first|cart\.js overlaps cart\.js/);
+      assert.equal(note.split("should go first").length, 2);
+    }
+  }
+});
+
+test("a plan never awards priority from expired, ambiguous or unrelated evidence", () => {
+  const plan = { session_id: "codex:peer", resource: "plans/r/a", reason: encodePlan({ paths: ["cart.js"] }) };
+  const hold = { session_id: "codex:me", resource: "shop/cart.js", repo_id: "r", expires_at: new Date(Date.now() + 60000).toISOString() };
+  for (const claims of [[], [{...hold, expires_at: "invalid"}], [{...hold, expires_at: "2020-01-01"}],
+    [{...hold, released_at: "2026-01-01"}], [{...hold, repo_id: "other"}], [{...hold, mode: "shared"}],
+    [{...hold, mode: "advisory"}], [{...hold, resource: "shop/other.js"}],
+    [hold, {...hold, session_id: "codex:peer"}], [hold, {...hold, session_id: "codex:peer", expires_at: undefined}]]) {
+    const note = planPrompt({ repo: "shop", repoID: "r", paths: ["cart.js"], session: "codex:me", claims: [plan, ...claims] });
+    assert.match(note, /cart\.js/);
+    assert.doesNotMatch(note, /should go first/);
+    assert.equal(note.match(/Work on another part first/g)?.length, 1);
+  }
+});
+
+test("file order groups exact holds and leaves the rest of a directory unassigned", () => {
+  const hold = { session_id: "codex:peer", expires_at: new Date(Date.now() + 60000).toISOString() };
+  const claims = ["src/a.js", "src/b.js", "src/c.js"].map(file => ({ ...hold, resource: "shop/" + file }));
+  const options = { session: "codex:me", claims, repo: "shop" };
+  const note = planPrompt({ ...options, paths: ["src/a.js", "src/b.js"] });
+  assert.match(note, /codex:peer holds src\/a\.js, src\/b\.js and should go first/);
+  assert.doesNotMatch(note, /src\/c\.js/);
+  assert.doesNotMatch(planPrompt({ ...options, paths: ["src"] }), /should go first/);
+  assert.equal(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), "");
 });
