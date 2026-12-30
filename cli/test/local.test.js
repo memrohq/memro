@@ -674,13 +674,36 @@ test("an idle machine shares one push stream across projects and drains wakes du
 test("a burst reuses the wake process and rechecks the lease for each delivery (#510)", async (t) => {
   const { createMessageWakeWorker } = await import("../src/message-wake.js");
   const { spawn } = await import("../src/child.js");
-  let starts = 0;
-  const worker = createMessageWakeWorker((...args) => { starts++; return spawn(...args); });
+  const { createServer } = await import("node:http");
+  const workspace = { kind: "t3", id: "fixture", verified: true };
+  const runs = [{ session_id: "codex:fixture", run_id: "lease", generation: "lease", state: "idle", workspace }];
+  let starts = 0, lookups = 0, state = "idle";
+  const server = createServer((req, res) => {
+    if (req.url !== "/coordination/active" || req.headers.authorization !== "Bearer test") return res.writeHead(403).end();
+    lookups++;
+    res.end(JSON.stringify({ claims: [{ resource: "agents/codex:fixture", agent: "local", session_id: "codex:fixture",
+      lease_id: "lease", status: { state, workspace } }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const local = { url: "http://127.0.0.1:" + server.address().port, token: "test" };
+  // Isolate the terminal adapter in the subprocess on every platform.
+  const bin = fs.mkdtempSync(path.join(HOME, "fixture-"));
+  fs.writeFileSync(path.join(bin, process.platform === "win32" ? "t3.EXE" : "t3"), "", { mode: 0o700 });
+  const stub = `import child from "node:child_process";
+    child.execFileSync = (cmd, args) => {
+      if (cmd !== "t3" || args.slice(0, 3).join(" ") !== "thread send fixture") throw Error("unexpected terminal");
+    };`;
+  const worker = createMessageWakeWorker((node, args, opts) => {
+    starts++;
+    return spawn(node, ["--import", "data:text/javascript," + encodeURIComponent(stub), ...args],
+      { ...opts, env: { PATH: bin, PATHEXT: ".EXE", HOME, USERPROFILE: HOME } });
+  });
   t.after(() => worker.close());
-  const runs = [{ session_id: "codex:fixture", run_id: "invalid", state: "idle", workspace: { verified: true } }];
-  for (const id of ["one", "two"]) {
-    const intents = [{ id, resource: "inbox/codex:fixture" }];
-    assert.deepEqual(await worker({ intents, runs, local: {} }), [{ id, status: "not-issued" }]);
-  }
+  const deliver = id => worker({ intents: [{ id, resource: "inbox/codex:fixture" }], runs, local });
+  assert.deepEqual(await deliver("one"), [{ id: "one", status: "applied" }]);
+  state = "working";
+  assert.deepEqual(await deliver("two"), [{ id: "two", status: "not-issued" }]);
+  assert.equal(lookups, 2);
   assert.equal(starts, 1);
 });
