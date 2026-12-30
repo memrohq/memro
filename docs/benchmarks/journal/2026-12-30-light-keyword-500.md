@@ -57,13 +57,16 @@ request, then check for contrary evidence before answering.
 ## Reproduce
 
 Use the cleaned LongMemEval-S JSON file as `$DATA` and run these commands
-from the checkout containing this benchmark. The script writes only question
+from the checkout containing this benchmark. The fetch retrieves two earlier
+versions of #607 that are absent from the squash merge. It assumes `origin`
+points to `memrohq/memro`. The script writes only question
 IDs, categories, counts and evidence ranks. Each run prints a summary to stderr.
 
 ```sh
 export TZ=UTC
 work=$(mktemp -d)
 npm install --prefix "$work" --ignore-scripts memro-cli@0.1.23
+git fetch --depth=1 origin fa9cc45c7d09ffec1809cf6246474d5be3c95be9 e52c486f39c9ecddff770e3e05f801eb04c751c6
 git show fa9cc45c7:cli/src/local-search.js > "$work/initial.mjs"
 git show e52c486f3:cli/src/local-search.js > "$work/fixed.mjs"
 node cli/bench/light-retrieval.mjs "$DATA" "$work/node_modules/memro-cli/src/local-search.js" > "$work/released.jsonl"
