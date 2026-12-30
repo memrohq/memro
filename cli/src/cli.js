@@ -20,7 +20,7 @@ import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProjec
 import { encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
+import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -79,6 +79,7 @@ Usage
   memro agent wait <id> --until blocked|idle|working|completed|failed|stopped|disconnected
   memro events --watch       Live runtime transitions as JSON lines
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli conflicts    Show predicted overlaps by agent pair, file and line
   npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
                              and review from the CLI; reuses the desktop app's sign-in
   npx memro-cli approve <agent>
@@ -1494,18 +1495,20 @@ export function agentRows(claims, local = readState, now = Date.now()) {
   return bySession;
 }
 
-/** Use one account snapshot and the same session reconciliation for both views. */
+/** Use one account snapshot and the same session reconciliation for the board views. */
 async function agents(opts) {
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/active", { key });
   if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
   const machines = opts.command === "machines";
+  const conflicts = opts.command === "conflicts";
   const now = Date.now();
   const claims = (res.data?.claims || []).filter((c) => typeof c.resource === "string"
     && !/^(?:plans\/|agents\/doctor:)/.test(c.resource)
-    && (!machines || c.resource.startsWith("agents/"))
+    && (!(machines || conflicts) || c.resource.startsWith("agents/"))
     && !(Date.parse(c.expires_at) <= now));
   const rows = agentRows(claims, readState, now);
+  if (conflicts) return console.log(renderConflicts(rows));
   console.log(machines ? renderMachines(rows, now, await boardVersion()) : renderAgents(rows, now));
 }
 
@@ -2371,7 +2374,7 @@ async function local(opts) {
 
 // Quick commands that end with a line about a newer memro-cli; long-running and
 // full-screen ones (board, local, run, gateway, …) never print it.
-const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "timeline", "summary",
+const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "conflicts", "timeline", "summary",
   "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
 export async function main(argv) {
@@ -2446,6 +2449,7 @@ async function runCommand(opts) {
         return await offlineCoordinator({ installed: true }) && readLocal();
       });
     }
+    case "conflicts":
     case "machines":
     case "agents": return agents(opts);
     case "timeline": return timeline(opts);

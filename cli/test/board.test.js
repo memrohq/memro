@@ -7,7 +7,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { agentRows, main } from "../src/cli.js";
-import { boardVersion, renderAgents, renderMachines } from "../src/board.js";
+import { boardVersion, renderAgents, renderConflicts, renderMachines } from "../src/board.js";
 import { probeBoard } from "../src/doctor.js";
 
 const now = Date.parse("2026-12-23T12:00:00Z");
@@ -159,6 +159,43 @@ test("a file hold reports its machine without inventing a status or exposing its
   }
 });
 
+test("conflicts combine mirrored reports and retain one-sided ranges", () => {
+  const report = (peer, lines) => ({ with: peer, files: [{ path: "repo/a b.js", lines }] });
+  const rows = agentRows([
+    lease("codex:a", { conflicts: [report("claude:b", "3-6"), report("claude:b", "8")] }),
+    lease("claude:b", { conflicts: [report("codex:a", "3-6"), report("cursor:c", "42")] }),
+    lease("codex:a", { conflicts: [report("old:x", "1")] }, 9000),
+  ]);
+  assert.equal(renderConflicts(rows), [
+    "claude:b ↔ codex:a", "  repo/a b.js:3-6", "  repo/a b.js:8",
+    "claude:b ↔ cursor:c", "  repo/a b.js:42",
+  ].join("\n"));
+});
+
+test("ended sessions cannot keep conflicts alive in either direction", () => {
+  const report = (peer) => ({ with: peer, files: [{ path: "file" }] });
+  const live = lease("codex:a", { conflicts: [report("claude:b")] });
+  for (const state of ["finished", "stopped", "crashed"]) {
+    const ended = lease("claude:b", { state, conflicts: [report("codex:a")] });
+    assert.equal(renderConflicts(agentRows([ended, live])), "No predicted conflicts.");
+    assert.equal(renderConflicts(agentRows([ended])), "No predicted conflicts.");
+    const resumed = lease("claude:b", { state: "working" }, 300);
+    assert.equal(renderConflicts(agentRows([ended, live, resumed])), "claude:b ↔ codex:a\n  file");
+  }
+  assert.equal(renderConflicts(agentRows([live])), "claude:b ↔ codex:a\n  file");
+});
+
+test("conflicts ignore malformed reports and sanitize terminal text", () => {
+  const view = (conflicts) => renderConflicts(agentRows([lease("codex:a", { conflicts })]));
+  for (const invalid of [undefined, {}, [null, {}, { with: "codex:a", files: [{ path: "x" }] },
+    { with: "peer", files: [null, {}, { path: 5 }] }]]) {
+    assert.equal(view(invalid), "No predicted conflicts.");
+  }
+  const result = view([{ with: "other:\x1b[31mb", files: [{ path: "repo/x\nmemro_sk_example" }] }]);
+  assert.doesNotMatch(result, /\x1b|memro_sk_/);
+  assert.equal(result.split("\n").length, 2);
+});
+
 test("commands query one account snapshot and omit plans, probes and expired rows", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-board-"));
   const previous = process.env.MEMRO_HOME;
@@ -170,13 +207,15 @@ test("commands query one account snapshot and omit plans, probes and expired row
   });
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     assert.equal(new URL(url).pathname, "/coordination/active");
-    return Response.json({ claims: [lease("codex:live"), lease("doctor:probe"), { resource: "plans/x", session_id: "plan:temp" },
-      { ...lease("codex:expired"), expires_at: "2000-01-01T00:00:00Z" }] });
+    const conflict = { conflicts: [{ with: "peer:b", files: [{ path: "repo/main.js", lines: "12" }] }] };
+    return Response.json({ claims: [lease("codex:live", conflict), lease("doctor:probe", conflict), { resource: "plans/x", session_id: "plan:temp" },
+      { ...lease("codex:expired", conflict), expires_at: "2000-01-01T00:00:00Z" }] });
   });
   const output = [];
   t.mock.method(console, "log", (line) => output.push(line));
-  for (const command of ["agents", "machines"]) await main([command, "--local", "--key", "fixture"]);
-  assert.equal(fetch.mock.callCount(), 2);
+  for (const command of ["agents", "machines", "conflicts"]) await main([command, "--local", "--key", "fixture"]);
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(output[2], "codex:live ↔ peer:b\n  repo/main.js:12");
   assert.match(output[0], /codex:live/);
   assert.match(output[1], /1 working/);
   assert.doesNotMatch(output.join(" "), /expired|doctor:|plan:temp/);

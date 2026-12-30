@@ -330,6 +330,7 @@ npx memro-cli connect --project
    ```bash
    npx memro-cli machines                    # reporting hosts and hook versions
    npx memro-cli agents                      # work and results grouped by host
+   npx memro-cli conflicts                   # predicted overlaps by session pair and file range
    npx memro-cli send claude-code:1a2b3c4d "please release memro/cli"
    npx memro-cli run claude "fix the login bug"   # a new worktree; its permission prompts go to your phone
    npx memro-cli land                        # in a worktree: land this branch on main, one agent at a time
