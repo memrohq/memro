@@ -951,6 +951,9 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
+			return err
+		}
 		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
@@ -990,6 +993,9 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockShareOwner(ctx, tx, agentID, tenantID); err != nil {
+		return nil, err
+	}
 	var row json.RawMessage
 	var archivedBy string
 	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive

@@ -51,12 +51,24 @@ type SharePreview struct {
 var ErrShareDenied = errors.New("team memory write permission required")
 var ErrShareChanged = errors.New("team preview changed")
 
+// Replacement and restore can introduce a new live row outside an undo's
+// SELECT snapshot. Take this lock before reading either side of that move.
+func lockShareOwner(ctx context.Context, tx pgx.Tx, agent string, tenant uuid.UUID) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('team-share:' || $1 || ':' || $2, 0))`, tenant.String(), agent)
+	return err
+}
+
 // Lock membership and policy while selecting the caller's personal rows. A
 // confirmation recomputes the exact preview and commits updates and audits
 // together. Undo only touches this author's rows still in the specified batch.
 func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant, user, team uuid.UUID, req ShareRequest, audit AuditRecord, allowed func(string) bool) (SharePreview, error) {
 	out := SharePreview{Projects: map[string]int{}, Sample: []string{}}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if req.Undo != uuid.Nil {
+			if err := lockShareOwner(ctx, tx, agent, tenant); err != nil {
+				return err
+			}
+		}
 		var role string
 		err := tx.QueryRow(ctx, `SELECT role FROM tenant_members WHERE tenant_id=$1 AND user_id=$2 FOR SHARE`, team, user).Scan(&role)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -133,6 +145,16 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 		}
 		if !undo && req.Confirm != token {
 			return ErrShareChanged
+		}
+		// Undo also revokes the assignment from old versions, even when
+		// every affected memory is archived. Restoring must stay personal.
+		if undo {
+			if _, err := tx.Exec(ctx, `UPDATE memory_archive
+                SET memory=memory - 'team_id' - 'team_share_batch'
+                WHERE agent_id=$1 AND tenant_id=$2 AND memory->>'team_id'=$3 AND memory->>'team_share_batch'=$4`,
+				agent, tenant, team.String(), req.Undo.String()); err != nil {
+				return err
+			}
 		}
 		if len(ids) == 0 {
 			return nil
