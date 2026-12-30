@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v4", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v5", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -258,3 +258,29 @@ test("parenthesized Go receivers identify distinct declarations across branch re
   const [normal] = symbolsInFile({ file, after: "func (r *Reader) Load(x string) {}" });
   assert.equal(a.contract_id, normal.contract_id);
 });
+
+for (const [label, file, plain, variant] of [
+  ["Go receiver bindings", "pair.go",
+    "func (r Pair[A,B]) Get(x string) A { panic(0) }",
+    "func (r Pair[B,A]) Get(x string) A { panic(0) }"],
+  ["JavaScript private methods", "api.js",
+    "export class API { static *Get(x,y) {} }",
+    "export class API { static *#Get(x,y) {} }"],
+  ["Python method decorators", "api.py",
+    "class API:\n    def Get(self, x, y): pass",
+    "class API:\n    @staticmethod\n    def Get(self, x, y): pass"],
+  ["stacked Python decorators", "api.py",
+    "@wrap(\n    1\n)\n@trace\nasync def Get(x): pass",
+    "@wrap(\n    2\n)\n@trace\nasync def Get(x): pass"],
+]) {
+  test(label + " distinguish otherwise matching declarations", () => {
+    const get = (after, before = "") => symbolsInFile({ file, before, after }).find(row => row.name === "Get");
+    const a = get(plain), b = get(variant), change = get(variant, plain);
+    assert.ok(a?.contract_id && b?.contract_id);
+    assert.notEqual(a.contract_id, b.contract_id);
+    assert.equal(change.contract_id, b.contract_id);
+    assert.ok(change.changes.includes("modifiers"));
+    if (file === "api.js") assert.ok(change.changes.includes("unexported"));
+    assert.doesNotMatch(JSON.stringify(b), /staticmethod|wrap|trace|\[B,A\]/);
+  });
+}

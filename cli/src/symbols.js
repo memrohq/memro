@@ -115,8 +115,10 @@ function braces(source, go, deadline) {
       if (!go) while (i < limit && modifiers.has(v[i]) && v[i + 1] !== "(") i++;
       // A generator method's star precedes its name, after any modifiers.
       if (!go && owner && v[i] === "*") i++;
+      // Keep the public lookup name so making a method private still warns callers.
+      if (!go && owner && v[i] === "#") i++;
       const flags = v.slice(start, i);
-      const exported = go ? false : owner ? !flags.includes("private") : flags.includes("export");
+      const exported = go ? false : owner ? !flags.includes("private") && !flags.includes("#") : flags.includes("export");
       if (exported && !owner && v[i] === "{" && end[i]) {
         for (let j = i + 1; j < end[i]; j++) {
           if (identifier.test(v[j]) && v[j] !== "as" && v[j - 1] !== "as") exports.add(v[j]);
@@ -140,7 +142,10 @@ function braces(source, go, deadline) {
         if (receiver.includes("*")) flags.push("*");
         // The final identifier before any type arguments names the receiver,
         // including (r (*Reader)) and unnamed (*Reader[T]) receivers.
-        const base = receiver.slice(0, receiver.includes("[") ? receiver.indexOf("[") : undefined);
+        const args = receiver.indexOf("[");
+        const base = args < 0 ? receiver : receiver.slice(0, args);
+        // Pair[A,B] and Pair[B,A] bind a result named A to different slots.
+        if (args >= 0) flags.push(text(j + 1 + args, next(j + 1 + args)));
         parent = base.findLast(token => identifier.test(token)) || "?";
         j = next(j);
       }
@@ -235,6 +240,10 @@ function python(source, deadline) {
     for (let i = from; i < limit;) {
       check(deadline);
       const start = i, indent = col[i];
+      // Collect decorator expressions with the declaration, including multiline
+      // calls. Only their contribution to the signature digest leaves the parser.
+      while (i < limit && v[i] === "@") i = statement(i, limit);
+      if (i >= limit) break;
       if (v[i] === "async") i++;
       const keyword = v[i], name = v[i + 1];
       if (!owner && keyword === "type" && name && identifier.test(name)) {
@@ -337,7 +346,7 @@ function compare(file, previous, before, after) {
     const id = changed && previous === file && row.kind !== "constant" &&
       (row.kind !== "method" || identifier.test(row.owner)) &&
       !changes.includes("removed") && !changes.includes("renamed")
-      ? createHash("sha256").update(JSON.stringify(["memro-contract-v2", file, row.kind, row.name,
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v3", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
@@ -483,7 +492,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v4",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v5",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {
