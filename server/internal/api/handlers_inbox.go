@@ -17,7 +17,7 @@ import (
 // Approvals carry what /coordination/commands needs to answer them (#268).
 func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 	agent := agentFrom(r)
-	scopeKey, _, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
+	scopeKey, project, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
 	if !ok {
 		return
 	}
@@ -43,7 +43,22 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 		}
 		leases = visible
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": store.InboxItems(leases, personNotices...)})
+	// Apply the same project disclosure policy as the active board before
+	// deriving any questions, commands, test failures or approval details.
+	leases = sanitizeProjectLeases(project, leases)
+	items := store.InboxItems(leases, personNotices...)
+	if project != nil {
+		name := store.ProjectRepoName(project.CanonicalRepo)
+		for i := range items {
+			items[i].Repo = name
+			// Notices live for seven days and may predate an opt-out. The
+			// resource is shared for overlap detection, the free text is not.
+			if !project.ShareIntents && items[i].Kind == "person_conflict" {
+				items[i].Detail = "Your agents overlap on " + items[i].Resource
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 // POST /coordination/inbox/{id}/dismiss hides one person-level conflict notice.
