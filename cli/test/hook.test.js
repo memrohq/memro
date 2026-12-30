@@ -1241,6 +1241,26 @@ test("authorship follows confirmed edits across multiple commits, never a reject
 
 });
 
+test("a write and commit in one command keeps its pre-tool base, including symlink writes (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "one-command-"));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=a@b", ...args], { cwd });
+  git("init", "-q");
+  git("config", "core.symlinks", "true");
+  fs.writeFileSync(path.join(cwd, "target"), "old");
+  git("add", "."); git("commit", "-qm", "base");
+  serve(() => ({ granted: true, claims: [] }));
+  await handle(edit(path.join(cwd, "peer.js"), { cwd, session_id: "abcabc001234" }), cfg);
+  const input = bash("echo changed > target && ln -s target link && git add . && git commit -m change", { cwd });
+  await handle(input, cfg);
+  fs.writeFileSync(path.join(cwd, "target"), "changed");
+  fs.symlinkSync("target", path.join(cwd, "link"));
+  git("add", "."); git("commit", "-qm", "change");
+  await handle({ ...input, hook_event_name: "PostToolUse", exit_code: 0 }, cfg);
+  const { checkout } = locate("target", cwd);
+  const files = ["target", "link"].map(file => ({ path: locate(file, cwd).resource }));
+  assert.deepEqual(ownChanges(files, "claude-code:abcdef12", checkout), files);
+});
+
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
   const repo = path.join(TEST_DIR, "rejected-edit");
   fs.mkdirSync(repo, { recursive: true });

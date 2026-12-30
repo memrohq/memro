@@ -2320,8 +2320,16 @@ function confirmEdits(session, files, cwd) {
     const edit = edits.find(e => e.resource === resource && e.checkout === checkout);
     if (!edit || !top) continue;
     const rel = resource.slice(resource.indexOf("/") + 1); // Git prefix handles path aliases.
-    const base = git(top, "rev-parse", "--verify", "HEAD");
-    const blob = git(top, "hash-object", "--", rel);
+    const base = edit.pending_base || git(top, "rev-parse", "--verify", "HEAD");
+    delete edit.pending_base;
+    const absolute = path.join(top, rel);
+    let blob;
+    try {
+      // Git stores the link text, never the bytes at the destination.
+      blob = fs.lstatSync(absolute).isSymbolicLink()
+        ? execFileSync("git", ["hash-object", "--stdin"], { cwd: top, input: fs.readlinkSync(absolute, "buffer"), encoding: "utf8", timeout: 2000 }).trim()
+        : git(top, "hash-object", "--", rel);
+    } catch { continue; }
     if (base && blob) {
       Object.assign(edit, { base, blob, rel });
       changed = true;
@@ -2721,7 +2729,12 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     const touched = readTouched(session);
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
     const edits = readEdits(session);
-    if (!edits.some((e) => e.resource === resource && e.checkout === checkout)) writeEdits(session, [...edits, { resource, checkout }]);
+    const edit = edits.find(e => e.resource === resource && e.checkout === checkout) || { resource, checkout };
+    // The tool may write and commit before PostToolUse. Its starting
+    // revision must be captured here, before the write is allowed.
+    edit.pending_base = git(checkout.slice(0, checkout.lastIndexOf("@")), "rev-parse", "--verify", "HEAD");
+    if (!edits.includes(edit)) edits.push(edit);
+    writeEdits(session, edits);
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
