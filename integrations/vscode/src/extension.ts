@@ -1,6 +1,9 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
+import { Backend, EditorHolds, holder, locateFile, localBackend } from './coordination.js';
 import * as vscode from 'vscode';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -26,14 +29,6 @@ function resetMcpClient() {
 /** Thrown when a background task needs the client but no key is stored; it
  * stays quiet instead of prompting. */
 class NotSignedIn extends Error {}
-
-/** Only files on disk inside the workspace take part in coordination. */
-function coordinationPath(uri: vscode.Uri): string | undefined {
-  if (uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(uri)) return undefined;
-  const resource = vscode.workspace.asRelativePath(uri);
-  if (resource.startsWith('.') || resource.includes('node_modules')) return undefined;
-  return resource;
-}
 
 /** Asks for an API key and stores it in VS Code's secret storage (the OS keychain). */
 async function promptForApiKey(): Promise<string | undefined> {
@@ -123,7 +118,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Setup Status Bar
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  statusBarItem.command = 'memro-explorer.focus';
+  statusBarItem.command = 'memro.memoryExplorer.focus';
   statusBarItem.text = '$(outline-view) Memro';
   statusBarItem.show();
   context.subscriptions.push(statusBarItem);
@@ -362,7 +357,6 @@ export function activate(context: vscode.ExtensionContext) {
           session_id: currentSessionId
         } 
       });
-      claimedHere.delete(resource);
       vscode.window.showInformationMessage(`Memro: ${resource} released.`);
       updateStatusBar('allow', '');
     } catch (e) {
@@ -396,7 +390,6 @@ export function activate(context: vscode.ExtensionContext) {
           session_id: currentSessionId
         } 
       });
-      claimedHere.delete(resource);
       vscode.window.showInformationMessage(`Memro: ${resource} handed off.`);
       updateStatusBar('allow', '');
     } catch (e) {
@@ -417,109 +410,117 @@ export function activate(context: vscode.ExtensionContext) {
     } else {
       statusBarItem.text = `$(outline-view) Memro`;
       statusBarItem.backgroundColor = undefined;
-      statusBarItem.tooltip = 'Memro: All clear';
+      statusBarItem.tooltip = reason || (decision === 'allow' ? 'Memro: No overlapping claim' : 'Memro');
     }
   }
-
-  let poller: NodeJS.Timeout | undefined;
-  function startPoller() {
-    if (poller) clearInterval(poller);
-    poller = setInterval(async () => {
-      if (!vscode.window.state.focused) return;
-      try {
-        const client = await getMcpClient(false);
-        const res = await client.callTool({ name: 'get_active_work', arguments: { session_id: currentSessionId } });
-        const data = JSON.parse((res.content as any[])[0].text);
-        provider.updateActiveWork(data.claims);
-        // Also update status bar if current file is claimed
-        const editor = vscode.window.activeTextEditor;
-        if (editor) {
-          const resource = vscode.workspace.asRelativePath(editor.document.uri);
-          const claim = data.claims.find((c: any) => c.resource === resource);
-          if (claim) updateStatusBar('block', `Claimed by ${claim.agent}`);
-          else updateStatusBar('allow', '');
-        }
-      } catch (e) { /* silent */ }
-    }, 10000);
-  }
-
-  async function performPreActionCheck(document: vscode.TextDocument) {
-    if (!vscode.workspace.getConfiguration('memro').get<boolean>('checkOnOpen')) return;
-    const resource = coordinationPath(document.uri);
-    if (!resource) return;
-
-    try {
-      const client = await getMcpClient(false);
-      const res = await client.callTool({ 
-        name: 'pre_action_check', 
-        arguments: { 
-          resource, 
-          intent: "Reading/Opening file",
-          session_id: currentSessionId
-        } 
-      });
-      const data = JSON.parse((res.content as any[])[0].text);
-      updateStatusBar(data.decision, data.reason || '');
-      
-      if (data.decision === 'block') {
-        vscode.window.showErrorMessage(`🔴 Conflict: ${resource} is claimed by ${data.details.agent}`, 'View Details')
-          .then(selection => {
-            if (selection === 'View Details') vscode.commands.executeCommand('memro-explorer.focus');
-          });
-      }
-    } catch (e) {
-      if (!(e instanceof NotSignedIn)) console.error('Memro: Pre-action check failed', e);
-    }
-  }
-
-  let intentTimeout: NodeJS.Timeout | undefined;
-  // Claimed in this window already; avoids a lookup on every keystroke.
-  const claimedHere = new Set<string>();
-  async function autoClaimOnEdit(document: vscode.TextDocument) {
-    if (!vscode.workspace.getConfiguration('memro').get<boolean>('autoClaimOnEdit')) return;
-    const resource = coordinationPath(document.uri);
-    if (!resource || claimedHere.has(resource)) return;
-    if (intentTimeout) clearTimeout(intentTimeout);
-    intentTimeout = setTimeout(async () => {
-      try {
-        const client = await getMcpClient(false);
-        // Check if already claimed
-        const statusRes = await client.callTool({ name: 'get_active_context', arguments: { resource } });
-        const status = JSON.parse((statusRes.content as any[])[0].text);
-        
-        if (status.claims.length === 0) {
-          const claimRes = await client.callTool({ 
-            name: 'claim_task', 
-            arguments: { 
-              resource, 
-              intent: `Editing ${resource}`,
-              session_id: currentSessionId
-            } 
-          });
-
-          if (claimRes.isError) {
-            console.error('Memro: Auto-claim tool returned error', claimRes.content);
-            return;
-          }
-
-          claimedHere.add(resource);
-          vscode.window.showInformationMessage(`⬢ Memro: Auto-claimed ${resource} for editing.`);
-          vscode.window.setStatusBarMessage(`$(lock) Memro: Auto-claimed ${resource}`, 3000);
-        }
-      } catch (e) { 
-        if (!(e instanceof NotSignedIn)) console.error('Memro: Auto-claim failed', e);
-      }
-    }, 2000); // wait for a pause in typing
-  }
-
-  context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument(performPreActionCheck),
-    vscode.workspace.onDidChangeTextDocument(e => autoClaimOnEdit(e.document)),
-    { dispose: () => { if (poller) clearInterval(poller); if (intentTimeout) clearTimeout(intentTimeout); } },
-  );
-  startPoller();
 
   const provider = new MemoryWebviewProvider(context.extensionUri, () => getMcpClient());
+  const editorSession = 'vscode:' + hostname().replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 40) + '-' + randomUUID().slice(0, 8);
+  const enabled = (option: string) => vscode.workspace.isTrusted && vscode.workspace.getConfiguration('memro').get<boolean>(option);
+  const rootFor = (uri: vscode.Uri) => uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+
+  async function backend(): Promise<Backend> {
+    const local = await localBackend();
+    if (local) return local;
+    const client = await getMcpClient(false);
+    return {
+      async active() {
+        const res = await client.callTool({ name: 'get_active_work', arguments: {} });
+        const block = Array.isArray(res.content) && res.content[0];
+        if (res.isError || block?.type !== 'text') throw Error('No active work response');
+        const data = JSON.parse(block.text);
+        if (!Array.isArray(data.claims)) throw Error('Invalid active work response');
+        return data.claims;
+      },
+      async claim(file, session) {
+        const args = { resource: file.resource, holder_session: session };
+        const res = await client.callTool({ name: 'claim_task', arguments: { ...args, intent: 'Editing in VS Code', ttl: 90 } });
+        if (res.isError) return;
+        return async () => {
+          await client.callTool({ name: 'release_task', arguments: { ...args, status: 'completed' } });
+        };
+      },
+    };
+  }
+
+  let revision = 0;
+  let warned = '';
+  async function refresh(notify = false) {
+    const generation = ++revision;
+    const editor = vscode.window.activeTextEditor;
+    const uri = editor?.document.uri;
+    const root = uri && rootFor(uri);
+    const check = enabled('checkOnOpen') || (enabled('autoClaimOnEdit') && editor?.document.isDirty);
+    if (notify || !check || !root) updateStatusBar('idle', '');
+    if (!enabled('checkOnOpen') && !enabled('autoClaimOnEdit')) {
+      provider.updateActiveWork([]);
+      return;
+    }
+    try {
+      const [claims, file] = await Promise.all([
+        backend().then(b => b.active()),
+        check && root && uri ? locateFile(root, uri.fsPath) : undefined,
+      ]);
+      if (generation !== revision || editor !== vscode.window.activeTextEditor) return;
+      provider.updateActiveWork(claims);
+      if (!file) {
+        updateStatusBar('idle', '');
+        return;
+      }
+      const warning = holder(claims, file, editorSession);
+      updateStatusBar(warning ? 'warn' : 'allow', warning || '');
+      if (!warning) warned = '';
+      else if (notify && warned !== file.resource + warning) {
+        warned = file.resource + warning;
+        void vscode.window.showWarningMessage(warning, 'View active work', 'Edit anyway').then(action => {
+          if (action === 'View active work') void vscode.commands.executeCommand('memro.memoryExplorer.focus');
+        });
+      }
+    } catch {
+      if (generation !== revision) return;
+      provider.updateActiveWork([]);
+      updateStatusBar('idle', 'Coordination unavailable');
+    }
+  }
+
+  const holds = new EditorHolds(async path => {
+    const root = rootFor(vscode.Uri.file(path));
+    if (!root || !enabled('autoClaimOnEdit')) return;
+    const location = await locateFile(root, path);
+    if (!location || !enabled('autoClaimOnEdit')) return;
+    const target = await backend();
+    if (!enabled('autoClaimOnEdit')) return;
+    const release = await target.claim(location, editorSession);
+    if (vscode.window.activeTextEditor?.document.uri.fsPath === path) void refresh(!release);
+    return release;
+  });
+  const finish = (doc: vscode.TextDocument) => {
+    if (doc.uri.scheme !== 'file') return;
+    const released = holds.finish(doc.uri.fsPath);
+    if (released) void released.then(() => refresh());
+  };
+  const poller = setInterval(() => {
+    if (vscode.window.state.focused && (enabled('checkOnOpen') || enabled('autoClaimOnEdit'))) void refresh();
+  }, 10000);
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(() => { warned = ''; void refresh(true); }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => void refresh(true)),
+    vscode.workspace.onDidChangeConfiguration(e => {
+      if (!e.affectsConfiguration('memro')) return;
+      void holds.clear();
+      void refresh(true);
+    }),
+    vscode.workspace.onDidChangeTextDocument(e => {
+      if (e.contentChanges.length && e.document.isDirty && enabled('autoClaimOnEdit') && rootFor(e.document.uri)) {
+        void holds.edit(e.document.uri.fsPath);
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument(finish),
+    vscode.workspace.onDidCloseTextDocument(finish),
+    { dispose: () => { ++revision; clearInterval(poller); void holds.clear(); } },
+  );
+  void refresh(true);
+
   const memoryExplorer = vscode.window.registerWebviewViewProvider(MemoryWebviewProvider.viewType, provider);
 
   context.subscriptions.push(remember, recall, getRecent, deleteMemory, exportMemories, queryGraph, openFile, claim, logIntent, release, handoff, memoryExplorer);

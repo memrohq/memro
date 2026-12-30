@@ -394,9 +394,9 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                                     return \`<div class="card active-work-item" style="margin-bottom:8px; padding:8px;">
                                             <div style="display:flex; justify-content:space-between; align-items:center;">
                                                 <b style="font-size:11px; color:white;">\${esc(resName)}</b>
-                                                <span style="font-size:9px; opacity:0.5;">\${esc(c.timestamp)}</span>
+                                                <span style="font-size:9px; opacity:0.5;">\${esc(c.heartbeat_at || c.created_at || c.timestamp || '')}</span>
                                             </div>
-                                            <div style="font-size:10px; margin-top:4px;">👤 \${esc(c.agent || 'Unknown')}</div>
+                                            <div style="font-size:10px; margin-top:4px;">👤 \${esc(c.session_id || c.holder_session || c.agent || 'Unknown')}</div>
                                             <div style="font-size:10px; opacity:0.7; margin-top:4px; font-style:italic;">\${esc(c.reason)}</div>
                                         </div>\`;
                                 }).join('')}
