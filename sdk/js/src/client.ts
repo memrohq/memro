@@ -183,10 +183,10 @@ export class MemroClient {
     }
   }
   getIdentity(agentId: string) {
-    return this.request<{ id: string; created_at: string }>('GET', `/identity/${agentId}`, { auth: false });
+    return this.request<{ id: string; created_at: string }>('GET', `/identity/${encodeURIComponent(agentId)}`, { auth: false });
   }
   /** Deletes the agent with all of its memories, files, keys and webhooks. */
-  deleteIdentity(agentId: string, signer?: Signer) { return this.request<void>('DELETE', `/identity/${agentId}`, { signer }); }
+  deleteIdentity(agentId: string, signer?: Signer) { return this.request<void>('DELETE', `/identity/${encodeURIComponent(agentId)}`, { signer }); }
   /** Tenant key + endUser: deletes that user with all their memories and files. */
   deleteEndUser() { return this.request<void>('DELETE', '/end-user'); }
 
@@ -196,10 +196,10 @@ export class MemroClient {
   createMemoriesBatch(memories: Record<string, unknown>[], signer?: Signer) {
     return this.request<{ ids: string[]; count: number; memories: Memory[] }>('POST', '/memories/batch', { json: memories, signer });
   }
-  listMemories(agentId: string, query: Query, signer?: Signer) { return this.request<Memory[]>('GET', `/memory/agent/${agentId}`, { query, signer }); }
+  listMemories(agentId: string, query: Query, signer?: Signer) { return this.request<Memory[]>('GET', `/memory/agent/${encodeURIComponent(agentId)}`, { query, signer }); }
   async deleteMemory(memoryId: string, signer?: Signer): Promise<boolean> {
     try {
-      await this.request('DELETE', `/memory/${memoryId}`, { signer });
+      await this.request('DELETE', `/memory/${encodeURIComponent(memoryId)}`, { signer });
       return true;
     } catch (e) {
       if (e instanceof MemroError && e.status === 404) return false;
@@ -216,7 +216,7 @@ export class MemroClient {
   memoryHistory(memoryId: string, signer?: Signer) {
     return this.request<{ memory_id: string; archived: boolean; history: Record<string, unknown>[] }>('GET', `/memory/history/${encodeURIComponent(memoryId)}`, { signer });
   }
-  export(agentId: string, signer?: Signer) { return this.request<ExportData>('GET', `/export/${agentId}`, { signer }); }
+  export(agentId: string, signer?: Signer) { return this.request<ExportData>('GET', `/export/${encodeURIComponent(agentId)}`, { signer }); }
 
   // ── Search ──────────────────────────────────────────────────────────────
 
@@ -232,8 +232,8 @@ export class MemroClient {
     return this.request<ResolutionResult>('POST', '/mee/resolve', { json: { memory_a_id: a, memory_b_id: b }, signer });
   }
   evolve(signer?: Signer) { return this.request<EvolutionResult>('POST', '/mee/evolve', { signer }); }
-  timeline(memoryId: string, signer?: Signer) { return this.request<MemoryTimeline>('GET', `/mee/timeline/${memoryId}`, { signer }); }
-  memoryChain(memoryId: string, signer?: Signer) { return this.request<MemoryChain>('GET', `/memory/chain/${memoryId}`, { signer }); }
+  timeline(memoryId: string, signer?: Signer) { return this.request<MemoryTimeline>('GET', `/mee/timeline/${encodeURIComponent(memoryId)}`, { signer }); }
+  memoryChain(memoryId: string, signer?: Signer) { return this.request<MemoryChain>('GET', `/memory/chain/${encodeURIComponent(memoryId)}`, { signer }); }
   analyzeConflicts(signer?: Signer) { return this.request<ConflictAnalysis>('GET', '/analyze/conflicts', { signer }); }
   generateAtoms(text: string, signer?: Signer) {
     return this.request<{ atomic_memories: string[]; chunk_preview: string }>('POST', '/memory/generate-atoms', { json: { chunk: text }, signer });
@@ -268,7 +268,7 @@ export class MemroClient {
       throw e;
     }
   }
-  listWebhooks(eventType = 'memory_created', signer?: Signer) { return this.request<string[]>('GET', `/hooks/${eventType}`, { signer }); }
+  listWebhooks(eventType = 'memory_created', signer?: Signer) { return this.request<string[]>('GET', `/hooks/${encodeURIComponent(eventType)}`, { signer }); }
 
   // ── Coordination ────────────────────────────────────────────────────────
 

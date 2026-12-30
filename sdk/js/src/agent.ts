@@ -49,7 +49,7 @@ export class Agent {
 
   /**
    * Create a self-owned identity: the key pair is generated here and only the
-   * public key is sent. Save it with `save()` or `toJSON()`; it can't be recovered.
+   * public key is sent. Save it with `save()` or `identity()`; it can't be recovered.
    */
   static async create(options: Omit<MemroClientOptions, 'apiKey'> = {}): Promise<Agent> {
     const client = new MemroClient({ ...options, apiKey: undefined });
@@ -69,13 +69,20 @@ export class Agent {
 
   /** Node.js only. Writes the identity with owner-only permissions. Keep it secret. */
   async save(path: string): Promise<void> {
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(path, JSON.stringify(this.toJSON(), null, 2) + '\n', { mode: 0o600 });
+    const { writeFile, chmod } = await import('node:fs/promises');
+    await writeFile(path, JSON.stringify(this.identity(), null, 2) + '\n', { mode: 0o600 });
+    await chmod(path, 0o600); // an existing file keeps its mode otherwise
   }
 
-  toJSON(): AgentIdentity {
+  /** The self-owned credentials, private key included. Keep them secret. */
+  identity(): AgentIdentity {
     if (!this.signer) throw new Error('memro: this agent uses an API key and has no private key to save');
     return { agent_id: this.agentId, private_key: this.signer.privateKey };
+  }
+
+  /** What JSON.stringify(agent) and logs show: never the private key. */
+  toJSON(): { agent_id: string } {
+    return { agent_id: this.agentId };
   }
 
   // ── Memories ────────────────────────────────────────────────────────────

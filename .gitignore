@@ -3,7 +3,7 @@
 server/memro-api
 
 # Node.js
-node_modules/
+node_modules
 dist/
 .next/
 build/

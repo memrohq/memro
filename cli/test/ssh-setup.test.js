@@ -9,7 +9,7 @@ import { connectSSH, remoteSetupScript, sshClient, sshTarget } from "../src/ssh-
 test("connect --ssh parses an SSH target, agent and dry-run", () => {
   assert.deepEqual(parseArgs(["connect", "--ssh", "builder@buildbox", "--agent", "claude", "--dry-run"]), {
     command: "connect", clients: null, yes: false, api: "https://api.memro.co", apiExplicit: false, instructions: true,
-    hooks: true, scope: "user", key: null, envKey: false, args: [], from: null, base: null,
+    hooks: true, memory: true, scope: "user", key: null, envKey: false, args: [], from: null, base: null,
     here: false, listen: false, passthrough: [], scopeExplicit: false, sshHost: "builder@buildbox",
     sshAgent: "claude", sshDryRun: true,
   });

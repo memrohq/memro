@@ -1,0 +1,58 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+name: Engine scale benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      reserve_comparison:
+        description: Compare 0 and 5 reserved connections on a branch containing the search limiter
+        type: boolean
+        default: false
+      rows:
+        description: Memories in the large account
+        type: choice
+        options: ['10000', '100000', '1000000']
+        default: '10000'
+permissions:
+  contents: read
+jobs:
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_PASSWORD: benchmark
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Compare six mixed bursts
+        if: inputs.reserve_comparison
+        env:
+          MEMRO_TEST_DATABASE_URL: postgres://postgres:benchmark@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+        run: bench/scale/reserve.sh
+      - id: run
+        if: inputs.reserve_comparison == false
+        env:
+          MEMRO_TEST_DATABASE_URL: postgres://postgres:benchmark@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+          ROWS: ${{ inputs.rows }}
+        run: |
+          bench/scale/run.sh "$ROWS"
+          cat "docs/benchmarks/scale-$ROWS.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: inputs.reserve_comparison == false
+        with:
+          name: engine-scale-${{ inputs.rows }}
+          path: |
+            docs/benchmarks/scale-${{ inputs.rows }}.md
+            ${{ steps.run.outputs.profiles }}/*.pprof
+            ${{ steps.run.outputs.profiles }}/test.log

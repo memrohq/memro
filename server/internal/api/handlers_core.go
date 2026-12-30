@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/memrohq/memro/server/extension"
 	"github.com/memrohq/memro/server/internal/auth"
@@ -55,7 +57,7 @@ func (s *Server) auditRecord(r *http.Request, a Agent, action string, resourceID
 	ip := s.clientIP(r)
 	return store.AuditRecord{AgentID: a.ID, TenantID: a.TenantID, Action: action, ResourceID: resourceID, IP: &ip,
 		ActorType: authorType(a), Source: requestSource(r, a), Before: before, After: after, Reason: reason,
-		RequestID: r.Header.Get("X-Request-Id")}
+		RequestID: r.Header.Get("X-Request-Id"), Trust: trustLevel(a)}
 }
 
 var reSource = regexp.MustCompile(`^[a-z0-9][a-z0-9:/._-]{0,39}$`)
@@ -86,8 +88,47 @@ func auditedMemory(m *domain.Memory) map[string]any {
 	return map[string]any{"content": m.Content, "memory_type": m.MemoryType, "visibility": m.Visibility, "document_date": m.DocumentDate, "event_date": m.EventDate, "valid_from": m.ValidFrom, "valid_until": m.ValidUntil, "fact_status": m.FactStatus}
 }
 
+// A display label supplied by the client, never an authentication claim.
+// Never expose fallback signing keys or raw MCP transport identifiers.
+var originLabel = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,40}:[a-zA-Z0-9._@-]{1,100}$`)
+
+func safeOriginLabel(label string) string {
+	if !originLabel.MatchString(label) || strings.HasPrefix(label, "key:") || strings.HasPrefix(label, "sig:") || strings.HasPrefix(label, "mcp:") || redactAuditText(label) != label {
+		return ""
+	}
+	return label
+}
+
+func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
+	var fields struct {
+		Session string `json:"agent_session"`
+	}
+	_ = json.Unmarshal(metadata, &fields)
+	label := r.Header.Get("X-Session-Id")
+	if label == "" {
+		label = fields.Session
+	}
+	if label == "" && a.AgentToken != nil {
+		label = a.AgentToken.Session
+	}
+	if safeOriginLabel(label) == "" {
+		return ""
+	}
+	return coordinationSession(r, a, label)
+}
+
 // stamp records where a new memory came from, unless the caller set it.
 func stamp(r *http.Request, a Agent, m *domain.Memory) {
+	// A promoted decision may have no safe writer label. Never substitute
+	// the session that happened to finish the task.
+	if m.SavedBy == "" && m.Source != workingMemorySource {
+		m.SavedBy = originSession(r, a, m.Metadata)
+	}
+	if m.SavedBy != "" && m.SessionID == nil {
+		// Match MCP's stable UUID for callers with only a window label.
+		id := uuid.NewSHA1(uuid.NameSpaceURL, []byte("memro/session/"+m.SavedBy))
+		m.SessionID = &id
+	}
 	if m.Source == "" {
 		m.Source = requestSource(r, a)
 	}
@@ -330,7 +371,10 @@ func isAutoType(s string) bool {
 
 func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
-	var req createMemoryRequest
+	var req struct {
+		createMemoryRequest
+		TestTaskID string `json:"test_task_id"`
+	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
@@ -389,7 +433,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	if req.IsAtomic != nil {
 		m.IsAtomic = *req.IsAtomic
 	}
-	project, err := memoryProject(req, memType)
+	project, err := memoryProject(req.createMemoryRequest, memType)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
@@ -400,11 +444,49 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.TeamID = a.teamFor(m)
+	if req.TestTaskID != "" {
+		ta, ok := s.taskAgent(w, r, a)
+		if !ok || !s.taskReadAllowed(w, ta) {
+			return
+		}
+		task, err := s.store.GetTask(r.Context(), coordinationScope(ta), req.TestTaskID)
+		if errors.Is(err, store.ErrTaskNotFound) {
+			httpError(w, 404, "task not found")
+			return
+		}
+		if err != nil {
+			taskInternalError(w, "Failed to read test evidence", err)
+			return
+		}
+		if !task.VerifiesTestSummary(m.Content) {
+			httpError(w, 400, "content must match the trusted passing test summary")
+			return
+		}
+		m.AuthorType = "verifier"
+	}
 	saved, ok := s.saveMemory(w, r, a, m, "memory.create")
 	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// An offline save already has a random ID before its first upload. Derive a
+// server ID per owner and payload, independent of batch boundaries. The caller
+// cannot choose an arbitrary database ID or collide with another account.
+func offlineImportID(a Agent, req createMemoryRequest) (uuid.UUID, bool) {
+	var origin struct {
+		Source string    `json:"source"`
+		ID     uuid.UUID `json:"offline_id"`
+	}
+	if json.Unmarshal(req.Metadata, &origin) != nil || origin.Source != "offline" || origin.ID == uuid.Nil {
+		return uuid.Nil, false
+	}
+	data, err := json.Marshal([]any{"memro-offline-v1", a.ID, req})
+	if err != nil {
+		return uuid.Nil, false
+	}
+	return uuid.NewHash(sha256.New(), a.TenantID, data, 8), true
 }
 
 func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
@@ -449,6 +531,7 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	memories := make([]*domain.Memory, len(items))
 	var totalTokens int64
+	var offlineIDs []uuid.UUID
 
 	for i, req := range items {
 		if req.AgentID != "" && req.AgentID != a.ID {
@@ -520,8 +603,36 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		m.TeamID = a.teamFor(m)
 
+		if id, ok := offlineImportID(a, req); ok {
+			m.ID = id
+			offlineIDs = append(offlineIDs, id)
+		}
 		memories[i] = m
 		totalTokens += extension.EstimateTokens(m.Content)
+	}
+
+	// Preserve response order but never bill, index, audit or notify a replay.
+	receipts := memories
+	if len(offlineIDs) > 0 {
+		known, err := s.store.ImportedMemories(r.Context(), a.ID, a.TenantID, offlineIDs)
+		if err != nil {
+			taskInternalError(w, "Failed to check offline imports", err)
+			return
+		}
+		memories = make([]*domain.Memory, 0, len(receipts))
+		for i, m := range receipts {
+			if prior, ok := known[m.ID]; ok {
+				receipts[i] = prior
+				totalTokens -= extension.EstimateTokens(m.Content)
+				continue
+			}
+			known[m.ID] = m
+			memories = append(memories, m)
+		}
+		if len(memories) == 0 {
+			batchReceipt(w, receipts)
+			return
+		}
 	}
 
 	if !s.allowWrite(w, r, a, len(memories)) {
@@ -531,10 +642,35 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Session neighbors use created_at, which PostgreSQL stores to microseconds.
+	// Preserve the input order even on clocks with coarser resolution. Keep
+	// document and event dates intact: turn order is not evidence of recency.
+	var previous time.Time
 	for _, m := range memories {
 		stamp(r, a, m)
+		if m.SessionID != nil {
+			created := time.Now().UTC().Truncate(time.Microsecond)
+			if !created.After(previous) {
+				created = previous.Add(time.Microsecond)
+			}
+			m.CreatedAt, m.LastAccessedAt, previous = created, created, created
+		}
 	}
-	if err := s.store.InsertMemories(r.Context(), memories); err != nil {
+	var insertErr error
+	if len(offlineIDs) == 0 {
+		insertErr = s.store.InsertMemories(r.Context(), memories)
+	} else {
+		memories, insertErr = s.store.InsertImportedMemories(r.Context(), memories)
+		if insertErr == nil && len(memories) == 0 {
+			batchReceipt(w, receipts)
+			return
+		}
+		totalTokens = 0
+		for _, m := range memories {
+			totalTokens += extension.EstimateTokens(m.Content)
+		}
+	}
+	if err := insertErr; err != nil {
 		slog.Error("store batch memories", "err", err, "count", len(memories))
 		httpError(w, http.StatusInternalServerError, "Failed to store batch memories")
 		return
@@ -580,6 +716,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	batchReceipt(w, receipts)
+}
+
+func batchReceipt(w http.ResponseWriter, memories []*domain.Memory) {
 	ids := make([]uuid.UUID, len(memories))
 	for i, m := range memories {
 		ids[i] = m.ID
@@ -625,6 +765,15 @@ func (s *Server) saveMemory(w http.ResponseWriter, r *http.Request, a Agent, m *
 		return nil, false
 	}
 	if err := s.store.InsertMemory(ctx, m); err != nil {
+		// A concurrent finisher can win after the task decision lookup.
+		// Only the insert winner may enqueue, charge, audit or notify.
+		var pgErr *pgconn.PgError
+		if action == "memory.promote" && errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memories_pkey" {
+			if existing, lookupErr := s.store.GetMemory(ctx, m.ID, a.ID, a.TenantID); lookupErr == nil && existing != nil {
+				existing.Deduplicated = true
+				return existing, true
+			}
+		}
 		slog.Error("store memory", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to store memory")
 		return nil, false
@@ -1021,17 +1170,17 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	a, ctx := agentFrom(r), r.Context()
 	counts, err := s.store.ActionCountsToday(ctx, a.ID)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	nodes, err := s.store.CountMemories(ctx, a.ID)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	edges, err := s.store.CountRelationsCreatedBy(ctx, a.ID, "")
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	var warning *string
@@ -1085,7 +1234,8 @@ func (s *Server) requirePlatformAdmin(w http.ResponseWriter, r *http.Request, a 
 // reading their own. The shared default tenant holds every self-signup user,
 // so belonging to it grants nothing.
 func (s *Server) canReadTenant(w http.ResponseWriter, r *http.Request, a Agent, tid uuid.UUID) bool {
-	if a.TenantID == tid && tid != domain.DefaultTenantID {
+	// The tenant's own keys may; its end users (X-Memro-User) act inside it but aren't it.
+	if a.TenantID == tid && tid != domain.DefaultTenantID && a.EndUser == "" {
 		return true
 	}
 	// Any member of an organisation may read it (ADR 0026).

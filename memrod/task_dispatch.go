@@ -16,10 +16,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -414,18 +414,23 @@ func decodeTask(raw json.RawMessage) (coordinatedTask, error) {
 func (d taskCoordinator) latestReviewNote(ctx context.Context, id string) (string, error) {
 	var response struct {
 		Events []struct {
-			Type string `json:"type"`
-			Note string `json:"note"`
+			Type      string `json:"type"`
+			AttemptID string `json:"attempt_id"`
+			To        string `json:"to"`
+			Note      string `json:"note"`
 		} `json:"events"`
 	}
 	if err := d.m.call(ctx, "/coordination/tasks/"+id+"/events", nil, d.workerSession, &response); err != nil {
 		return "", err
 	}
 	for i := len(response.Events) - 1; i >= 0; i-- {
-		if response.Events[i].Type == "review_decision" && response.Events[i].Note != "" {
-			return redactTask(response.Events[i].Note), nil
+		event := response.Events[i]
+		if event.Type == "review_decision" && event.AttemptID == d.attemptID && event.To == "changes_requested" {
+			// A blank decision is valid and supersedes earlier instructions.
+			return redactTask(event.Note), nil
 		}
 	}
+	// Older histories can lack attempt IDs. Retry only a failed fetch.
 	return "", nil
 }
 
@@ -465,6 +470,18 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 	}
 	d.attemptID = attempt.ID
 	d.workerSession = attempt.Worker.Session
+	brief := t.Title + "\n\n" + t.Brief
+	if changesRequested {
+		// Read feedback before moving to running so the next dispatch
+		// can retry a temporary history failure without losing the review.
+		note, err := d.latestReviewNote(ctx, t.ID)
+		if err != nil {
+			return fmt.Errorf("load review feedback: %w", err)
+		}
+		if note != "" {
+			brief += "\n\nReviewer requested these changes:\n" + note
+		}
+	}
 	failAttempt := func(err error) error {
 		_ = d.transition(ctx, t, "failed", "Worker stopped with a known error.", map[string]any{"summary": "Worker failed; inspect the local dispatcher log."})
 		return err
@@ -505,12 +522,6 @@ func (d taskCoordinator) runTask(ctx context.Context, t coordinatedTask, cwd str
 	}
 	if err := d.transition(ctx, t, "running", "agent started in "+worktree, nil); err != nil {
 		return failAttempt(err)
-	}
-	brief := t.Title + "\n\n" + t.Brief
-	if changesRequested {
-		if note, err := d.latestReviewNote(ctx, t.ID); err == nil && note != "" {
-			brief += "\n\nReviewer requested these changes:\n" + note
-		}
 	}
 	if t.ID != "" {
 		brief += "\n\nMemro task ID: " + t.ID
@@ -834,9 +845,22 @@ func (d taskCoordinator) land(ctx context.Context, t coordinatedTask, cwd string
 	if t.Result.Branch == "" || base == "" {
 		return errors.New("approved task is missing branch or base")
 	}
+	// The commit, base and branch come from the server: hex commits, no options.
+	if !commitHash(t.Result.Commit) || strings.HasPrefix(base, "-") || strings.HasPrefix(t.Result.Branch, "-") {
+		return errors.New("approved task has an invalid commit, base or branch")
+	}
 	root := git(cwd, "rev-parse", "--show-toplevel")
 	if root == "" {
 		return errors.New("dispatcher directory is not inside a git repository")
+	}
+	// Land only this repository's tasks, and only work done here or in a hosted workspace.
+	if t.Repo != "" && t.Repo != repoOf(cwd) {
+		fmt.Fprintf(out, "task %s skipped: it is for %s, this is %s\n", t.ID, t.Repo, repoOf(cwd))
+		return nil
+	}
+	if t.Attempt != nil && t.Attempt.Worker.Machine != "" && t.Attempt.Worker.Machine != d.machine && !strings.HasPrefix(t.Attempt.Worker.Machine, "workspace:") {
+		fmt.Fprintf(out, "task %s skipped: worked on %s, this worker is %s\n", t.ID, t.Attempt.Worker.Machine, d.machine)
+		return nil
 	}
 	worktree := filepath.Join(memroDir("worktrees"), filepath.Base(root)+"-task-"+safeBranch(t.ID))
 	if t.Attempt != nil {
@@ -909,6 +933,9 @@ func (d taskCoordinator) failLanding(ctx context.Context, t coordinatedTask, cau
 	return fmt.Errorf("land failed: %s", summary)
 }
 
+// maxBundleBytes bounds a downloaded task bundle.
+const maxBundleBytes = 512 << 20
+
 func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, token, root, commit string) error {
 	url := exportURL
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
@@ -917,6 +944,10 @@ func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, t
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
+	}
+	// The grant token goes only to the Memro API this worker uses.
+	if apiURL, err := neturl.Parse(api); err != nil || req.URL.Scheme != apiURL.Scheme || req.URL.Host != apiURL.Host {
+		return fmt.Errorf("task bundle is not on %s", api)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	response, err := client.Do(req)
@@ -933,14 +964,17 @@ func fetchTaskBundle(ctx context.Context, client *http.Client, api, exportURL, t
 	}
 	name := bundle.Name()
 	defer os.Remove(name)
-	if _, err := io.Copy(bundle, response.Body); err != nil {
+	if n, err := io.Copy(bundle, io.LimitReader(response.Body, maxBundleBytes+1)); err != nil || n > maxBundleBytes {
+		if err == nil {
+			err = fmt.Errorf("task bundle is larger than %d MiB", maxBundleBytes>>20)
+		}
 		bundle.Close()
 		return err
 	}
 	if err := bundle.Close(); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "fetch", "--no-tags", name, commit)
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "fetch", "--no-tags", "--", name, commit)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git fetch bundle: %s: %w", strings.TrimSpace(string(output)), err)
 	}
@@ -1003,29 +1037,21 @@ func verifyTaskResult(ctx context.Context, root, worktree, base, commit, testCom
 		v.DiffFiles = append(v.DiffFiles, clip(redactTask(name), 2000))
 	}
 
-	command := strings.TrimSpace(testCommand)
-	if command == "" {
-		command = strings.TrimSpace(os.Getenv("MEMRO_LAND_TEST_COMMAND"))
-	}
-	if command == "" {
-		if contents, err := os.ReadFile(filepath.Join(root, ".memro", "land-test")); err == nil {
-			command = strings.TrimSpace(strings.SplitN(string(contents), "\n", 2)[0])
-		}
-	}
-	if command == "" {
-		command = detectedLandTest(root)
+	// This machine decides what runs on it: the task's command (set on the server)
+	// runs only when it is the one this machine would run anyway.
+	command := localLandTest(root)
+	if asked := strings.TrimSpace(testCommand); asked != "" && asked != command {
+		v.Tests.Command = clip(redactTask(asked), 2000)
+		return v, &verificationError{Reason: "test_command_not_allowed", Summary: "The task's test command isn't this machine's: put it in .memro/land-test (or MEMRO_LAND_TEST_COMMAND) to allow it."}
 	}
 	v.Tests.Command = clip(redactTask(command), 2000)
 	if command == "" {
 		return v, nil
 	}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd.exe", "/d", "/s", "/c", command)
-	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-lc", command)
+	cmd, err := sandboxedTest(ctx, command, worktree)
+	if err != nil {
+		return v, &verificationError{Reason: "test_sandbox_unavailable", Summary: err.Error()}
 	}
-	cmd.Dir = worktree
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		v.Tests.Status = "failed"
@@ -1051,6 +1077,19 @@ func verifyTaskResult(ctx context.Context, root, worktree, base, commit, testCom
 
 // Match memro land's .memro/land-test behavior, then use a conservative
 // repository-root detector when no explicit test command exists.
+// localLandTest is the test command this machine runs before landing work.
+func localLandTest(root string) string {
+	if command := strings.TrimSpace(os.Getenv("MEMRO_LAND_TEST_COMMAND")); command != "" {
+		return command
+	}
+	if contents, err := os.ReadFile(filepath.Join(root, ".memro", "land-test")); err == nil {
+		if command := strings.TrimSpace(strings.SplitN(string(contents), "\n", 2)[0]); command != "" {
+			return command
+		}
+	}
+	return detectedLandTest(root)
+}
+
 func detectedLandTest(root string) string {
 	if _, err := os.Stat(filepath.Join(root, "package.json")); err == nil {
 		var pkg struct {

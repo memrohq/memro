@@ -97,3 +97,110 @@ func TestTeamPromotionRequiresWritePermissionAndApprovedScope(t *testing.T) {
 		t.Fatalf("rejected promotion became visible: %q", got)
 	}
 }
+
+func TestBulkSharingPreviewConsentAuditAndUndo(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "projects", "projects": []string{shop}}, 200)
+	author, peer := e.person("member", team), e.person("member", team)
+	key := e.personalKey(author)
+	path := "/teams/" + team.String() + "/memories/share"
+	call := func(token string, req map[string]any, want int) map[string]any {
+		t.Helper()
+		code, b := e.do(nil, "", "POST", path, j(req), map[string]string{"Authorization": "Bearer " + token})
+		e.must(want, code, b, "bulk share")
+		var out map[string]any
+		if want == 200 {
+			if err := json.Unmarshal(b, &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return out
+	}
+	save := func(content, project, kind string) string {
+		id, _ := e.keySaveWith(key, map[string]any{"content": content, "project_id": project, "memory_type": kind, "topics": []string{"checkout"}})
+		return id
+	}
+	id := save("Bulk refund policy", shop, "semantic")
+	save("Private refund preference", shop, "profile")
+	save("Excluded refund policy", "other", "semantic")
+	req := map[string]any{"project_id": shop}
+	call(key, req, 403)
+	preview := call(author.session, req, 200)
+	if preview["count"] != float64(1) || preview["token"] == nil || len(preview["sample"].([]any)) != 1 {
+		t.Fatalf("preview: %+v", preview)
+	}
+	if slices.Contains(contents(e.keySearch(peer.key, "refund", shop)), "Bulk refund policy") {
+		t.Fatal("preview disclosed a memory")
+	}
+	call(e.person("viewer", team).session, req, 403)
+	call(author.session, map[string]any{}, 400)
+	req["confirm"] = preview["token"]
+	secondID := save("Bulk refund exception", shop, "semantic")
+	call(author.session, req, 409)
+	for _, selector := range []map[string]any{{"topic": "checkout"}, {"all": true}, {"project_id": shop}} {
+		preview = call(author.session, selector, 200)
+		if preview["count"] != float64(2) {
+			t.Fatalf("policy mismatch: %+v", preview)
+		}
+	}
+	req["confirm"] = preview["token"]
+	done := call(author.session, req, 200)
+	if done["count"] != float64(2) || done["batch_id"] == nil {
+		t.Fatal(done)
+	}
+	seen := false
+	for _, r := range e.keySearch(peer.key, "refund", shop) {
+		if r.Content == "Bulk refund policy" && r.Author == author.email {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatal("missing author or shared result")
+	}
+	// Connector sync may replace metadata. A later type change must not prevent undo either.
+	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE memories SET metadata='{}', memory_type='profile' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var agent string
+	var tenant uuid.UUID
+	if err := e.st.Pool.QueryRow(ctx, "SELECT agent_id, tenant_id FROM memories WHERE id=$1", secondID).Scan(&agent, &tenant); err != nil {
+		t.Fatal(err)
+	}
+	old, err := e.st.GetMemory(ctx, uuid.MustParse(secondID), agent, tenant)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	replacement := *old
+	replacement.ID = uuid.New()
+	replacement.Content = "Updated refund exception"
+	if ok, err := e.st.ReplaceMemory(ctx, old.ID, &replacement, "correction"); err != nil || !ok {
+		t.Fatalf("correct: %v", err)
+	}
+	undo := map[string]any{"undo": done["batch_id"]}
+	if call(peer.session, undo, 200)["count"] != float64(0) {
+		t.Fatal("a peer undid another member's share")
+	}
+	if call(author.session, undo, 200)["count"] != float64(2) {
+		t.Error("undo failed")
+	}
+	if slices.Contains(contents(e.keySearch(peer.key, "refund", shop)), "Bulk refund policy") {
+		t.Fatal("still shared after undo")
+	}
+	var count int
+	if err := e.st.Pool.QueryRow(ctx, "SELECT count(*) FROM memories WHERE id IN ($1,$2) AND team_id IS NULL", id, replacement.ID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("undo left a profile or correction shared: %d %v", count, err)
+	}
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND resource_id=$2 AND action IN ('team_memory.promote','team_memory.unshare')`, team, id).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("audit %d %v", count, err)
+	}
+	if err := e.st.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND resource_id=$2 AND action='team_memory.unshare'`, team, secondID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("archived unshare audit: %d %v", count, err)
+	}
+	restored, err := e.st.RestoreMemory(ctx, old.ID, agent, tenant)
+	if err != nil || restored == nil || restored.TeamID != nil {
+		t.Fatalf("restoring a corrected version after undo must keep it personal: %v, %v", restored, err)
+	}
+
+}

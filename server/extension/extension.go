@@ -3,7 +3,7 @@
 
 // Package extension defines interfaces a Memro distribution can plug in to
 // customise server behaviour without forking it: usage metering, quotas,
-// sign-in codes, and hosted task bundle export.
+// sign-in codes, account deletion, and hosted task bundle export.
 package extension
 
 import (
@@ -126,6 +126,13 @@ type SignInCodes interface {
 	// FixedCode returns the account's code and true to skip the email, or false
 	// to email a random code as usual. email is lower-case and trimmed.
 	FixedCode(email string) (code string, ok bool)
+}
+
+// AccountGuard decides whether a person may delete their account now. It
+// returns "" to allow it, or a message for them saying what to do first, e.g.
+// cancel their subscription.
+type AccountGuard interface {
+	BlockDeletion(ctx context.Context, userID uuid.UUID) (reason string, err error)
 }
 
 // TaskBundles supplies an approved, attempt-scoped hosted-workspace commit as
