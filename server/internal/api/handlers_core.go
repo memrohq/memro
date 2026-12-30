@@ -90,6 +90,13 @@ func auditedMemory(m *domain.Memory) map[string]any {
 // Never expose fallback signing keys or raw MCP transport identifiers.
 var originLabel = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,40}:[a-zA-Z0-9._@-]{1,100}$`)
 
+func safeOriginLabel(label string) string {
+	if !originLabel.MatchString(label) || strings.HasPrefix(label, "key:") || strings.HasPrefix(label, "sig:") || strings.HasPrefix(label, "mcp:") || redactAuditText(label) != label {
+		return ""
+	}
+	return label
+}
+
 func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
 	var fields struct {
 		Session string `json:"agent_session"`
@@ -102,7 +109,7 @@ func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
 	if label == "" && a.AgentToken != nil {
 		label = a.AgentToken.Session
 	}
-	if !originLabel.MatchString(label) || strings.HasPrefix(label, "key:") || strings.HasPrefix(label, "sig:") || strings.HasPrefix(label, "mcp:") || redactAuditText(label) != label {
+	if safeOriginLabel(label) == "" {
 		return ""
 	}
 	return coordinationSession(r, a, label)
@@ -110,7 +117,9 @@ func originSession(r *http.Request, a Agent, metadata json.RawMessage) string {
 
 // stamp records where a new memory came from, unless the caller set it.
 func stamp(r *http.Request, a Agent, m *domain.Memory) {
-	if m.SavedBy == "" {
+	// A promoted decision may have no safe writer label. Never substitute
+	// the session that happened to finish the task.
+	if m.SavedBy == "" && m.Source != workingMemorySource {
 		m.SavedBy = originSession(r, a, m.Metadata)
 	}
 	if m.SavedBy != "" && m.SessionID == nil {
