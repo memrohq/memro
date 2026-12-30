@@ -110,3 +110,20 @@ export function hasPendingMemories(file) {
   try { return Boolean(db.prepare("SELECT 1 FROM notes WHERE exported=0 LIMIT 1").get()); }
   finally { db.close(); }
 }
+
+// Do not open the writable store for a status check. It may migrate legacy
+// notes, and it creates an empty database on an untouched installation.
+export function lightCoverage(file, { model, version, dims }) {
+  const database = lightDatabase(file);
+  if (!fs.existsSync(database)) return null;
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    return db.prepare(`SELECT count(*) AS total,
+      count(*) FILTER (WHERE v.status='ready' AND v.dims>0 AND (? IS NULL OR v.dims=?)
+        AND length(v.embedding)=4*v.dims) AS ready,
+      count(*) FILTER (WHERE v.status='failed') AS failed
+      FROM notes n LEFT JOIN vectors v ON v.seq=n.seq AND v.model=? AND v.version=?
+      WHERE n.exported=0`).get(dims ?? null, dims ?? null, model, version);
+  } finally { db.close(); }
+}

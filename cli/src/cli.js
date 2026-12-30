@@ -116,6 +116,10 @@ Usage
                              a decision); kept as a project memory when the task ends
   npx memro-cli embeddings list
                              Check local embedding options without downloading a model
+  npx memro-cli embeddings status
+                             Show Light search settings and how many notes have vectors
+  npx memro-cli embeddings use keywords
+                             Use keywords only, keeping notes and existing model files
   npx memro-cli embeddings use local --model <name> [--yes]
                              Switch the Light model and rebuild its index in the background
   npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
@@ -2376,6 +2380,18 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings" && (opts.args[0] === "status" ||
+      (opts.args[0] === "use" && opts.args[1] === "keywords"))) {
+    const status = opts.args[0] === "status";
+    if (opts.args.length !== (status ? 1 : 2)) throw Error("Usage: memro embeddings status | memro embeddings use keywords");
+    if (!savedOffline() || opts.apiExplicit || opts.key || process.env.MEMRO_API_KEY) {
+      throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
+    }
+    const { configureLight, lightSearchStatus } = await import("./light-search.js");
+    if (status) return ui.line(lightSearchStatus(memoryFile()));
+    await configureLight(path.dirname(memoryFile()), { provider: "keywords" });
+    return ui.line("Saved keywords-only search. Existing notes, models and vectors are unchanged.");
+  }
   if (opts.command === "embeddings" && opts.args[0] === "use") {
     const [, provider, flag, name] = opts.args;
     if (provider !== "local" || flag !== "--model" || !name || opts.args.length !== 4) {

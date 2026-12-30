@@ -8,7 +8,7 @@ import os from "node:os";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { installModel, modelDir, downloadBytes, createEmbedder, localProfile, loadLocalModel } from "../src/light-model.js";
-import { configureLight } from "../src/light-search.js";
+import { configureLight, lightSearchStatus } from "../src/light-search.js";
 import { openLightStore, sqliteAvailable } from "../src/light-store.js";
 import { createLocalMemory } from "../src/local.js";
 import { createSearch } from "../src/local-search.js";
@@ -209,3 +209,51 @@ test("the model sleeps between requests and wakes on save or semantic search",
       await waitFor(() => memory.indexed === 2);
     } finally { await memory.close(); }
   });
+
+test("Light status counts only intact vectors for the selected model revision", { skip: !sqliteAvailable() }, async t => {
+  const root = fixture(t), file = path.join(root, "local-memory.json");
+  await configureLight(root, { provider: "local" }, async () => {});
+  fs.writeFileSync(file, "[]");
+  assert.match(lightSearchStatus(file), /No local index yet/);
+  assert.deepEqual(fs.readdirSync(root).sort(), ["light-search.json", "local-memory.json"]);
+  const store = openLightStore(file);
+  try {
+    const insert = store.db.prepare("INSERT INTO vectors VALUES(?,?,?,?,?,?)");
+    const { model, version, dims } = localProfile;
+    for (const [revision, size, status] of [[version, dims, "ready"], ["old", dims, "ready"],
+      [version, 4, "ready"], [version, dims, "failed"], [version, dims, "ready"]]) {
+      const seq = store.insert({ content: "private note" });
+      insert.run(seq, model, revision, size, status, Buffer.alloc(size * 4));
+    }
+    store.db.exec("UPDATE notes SET exported=1 WHERE seq=5");
+    const text = lightSearchStatus(file);
+    assert.match(text, /1 of 4 notes indexed · 1 failed/);
+    assert.doesNotMatch(text, /private note/);
+  } finally { store.close(); }
+});
+
+test("keyword switch and status never probe a provider, start a daemon or touch notes", async t => {
+  const { main } = await import("../src/cli.js");
+  const home = fixture(t), root = path.join(home, ".memro");
+  const previous = process.env;
+  process.env = { ...previous, MEMRO_HOME: home };
+  delete process.env.MEMRO_API_KEY;
+  t.after(() => { process.env = previous; });
+  t.mock.method(globalThis, "fetch", () => assert.fail("network"));
+  const args = ["embeddings", "use", "keywords"];
+  await assert.rejects(main(args), /Choose Light/);
+  await configureLight(root, { provider: "openai" });
+  fs.writeFileSync(path.join(root, "credentials.json"), JSON.stringify({ mode: "local" }));
+  const file = path.join(root, "local-memory.json");
+  fs.writeFileSync(file, "[]");
+  await assert.rejects(main([...args, "--model", "bad"]), /Usage/);
+  await assert.rejects(main([...args, "--staging"]), /Choose Light/);
+  await main(["embeddings", "status"]);
+  await main(args);
+  assert.match(lightSearchStatus(file), /keywords only/);
+  assert.equal(fs.readFileSync(file, "utf8"), "[]");
+  assert.equal(fs.existsSync(path.join(root, "local.json")), false);
+  fs.writeFileSync(path.join(root, "light-search.json"), "{private");
+  assert.match(lightSearchStatus(file), /Cannot read/);
+  assert.doesNotMatch(lightSearchStatus(file), /private/);
+});
