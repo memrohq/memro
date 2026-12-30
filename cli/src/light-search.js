@@ -5,11 +5,37 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
-import { lightDatabase } from "./light-store.js";
+import { lightCoverage, lightDatabase, sqliteAvailable } from "./light-store.js";
 import { installModel, modelDir, profileFor } from "./light-model.js";
 
 const queryTimeout = 1000;
 const settings = root => path.join(root, "light-search.json");
+// Report saved configuration and on-disk coverage, never provider health.
+export function lightSearchStatus(file) {
+  const configFile = settings(path.dirname(file));
+  const keywords = "Light search is configured for keywords only.";
+  if (!fs.existsSync(configFile)) return keywords;
+  let config, profile;
+  try {
+    config = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    if (config?.provider === "keywords") return keywords;
+    profile = profileFor(config);
+  } catch {
+    return "Cannot read Light search settings. Run memro connect to choose a search option.";
+  }
+  // A configured Ollama model is external input. Do not print arbitrary
+  // settings, provider credentials or note content in terminal diagnostics.
+  const label = config.provider === "ollama" ? "Ollama" : config.provider + " · " + profile.model;
+  const prefix = "Configured Light search · " + label + "\n";
+  if (!sqliteAvailable()) return prefix + "Index unavailable in this Node runtime. Use Node with node:sqlite.";
+  let counts;
+  try { counts = lightCoverage(file, profile); }
+  catch { return prefix + "Cannot read the local index. Run memro doctor."; }
+  if (!counts) return prefix + "No local index yet.";
+  return prefix + counts.ready + " of " + counts.total + " notes indexed" +
+    (counts.failed ? " · " + counts.failed + " failed" : "") + ".";
+}
+
 export async function configureLight(root, config, download = installModel) {
   if (config.provider !== "keywords") profileFor(config);
   if (config.provider === "local") await download(modelDir(root, config.model), fetch, config.model);

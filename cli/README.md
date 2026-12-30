@@ -119,7 +119,13 @@ service or native packages. The current project and global memories compete
 for results. Full keyword matches rank first. File hooks always use keywords
 so they never wait for inference.
 
-To switch later, run `memro embeddings use local --model bge-small-en-v1.5`.
+Check the saved search setting and index progress with `memro embeddings status`.
+It reads local files without contacting a provider or starting the coordinator.
+Use `memro embeddings use keywords` to stop using embeddings without removing
+notes, vectors or model files. A running Light coordinator watches for this
+change. Requests already in flight may finish.
+
+To switch back, run `memro embeddings use local --model bge-small-en-v1.5`.
 The CLI asks before downloading. Use `--yes` for unattended setup. Existing
 and new notes are indexed in the background. Keyword search remains usable
 while the model loads or when a search times out. Each model and revision
