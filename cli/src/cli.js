@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
+import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
@@ -929,9 +929,15 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
         continue;
       }
-      if (opts.hooks && HOOK_TARGETS[c.id]) {
+      const register = opts.hooks && HOOK_TARGETS[c.id];
+      if (register) {
         installHooks({ scope, cwd, tool: c.id });
-        hooked.add(c.id);
+        const health = checkHooks({ scope, cwd, tool: c.id });
+        if (health.configured) hooked.add(c.id);
+        else {
+          ui.warn(`${c.name} · ${health.problem || "hooks are unavailable"}. Automatic coordination is off.`);
+          if (!opts.memory) continue;
+        }
       }
       let lite = false;
       if (opts.memory) {
@@ -939,7 +945,8 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         const hook = HOOK_TARGETS[c.id];
         const coordinates = Boolean(hook?.plugin) || Object.keys(hook?.events ?? {}).some(e => /^(pretooluse|beforetool)$/i.test(e));
         const autoLite = !preserveRemote && !existing && hooked.has(c.id) && coordinates;
-        lite = opts.tools ? opts.tools === "lite" : existing?.profile === "lite" || autoLite;
+        const keepLite = existing?.profile === "lite" && (!register || hooked.has(c.id));
+        lite = opts.tools ? opts.tools === "lite" : keepLite || autoLite;
         c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
       }
       const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);

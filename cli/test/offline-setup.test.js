@@ -221,6 +221,20 @@ test("a failed hook install never strands a new client in automatic Lite", t => 
   assert.doesNotMatch(fs.readFileSync(config, "utf8"), /--tools=lite/);
 });
 
+test("disabled hooks keep manual tools unless Lite is explicit", t => {
+  const { env, run } = offlineHome(t);
+  const dir = path.join(env.HOME, ".claude");
+  fs.mkdirSync(dir, { recursive: true });
+  const settings = path.join(dir, "settings.json");
+  fs.writeFileSync(settings, JSON.stringify({ disableAllHooks: true }));
+  const args = () => JSON.parse(fs.readFileSync(path.join(env.HOME, ".claude.json"), "utf8")).mcpServers.memro.args;
+  assert.match(run("offline", "--client", "claude-code"), /Automatic coordination is off/);
+  assert.equal(args().includes("--tools=lite"), false);
+  run("offline", "--client", "claude-code", "--tools", "lite");
+  assert.equal(args().includes("--tools=lite"), true);
+  assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).disableAllHooks, true);
+});
+
 test("recall --ids accepts server memory_id and local id", async t => {
   const http = await import("node:http");
   const server = http.createServer((req, res) => {
