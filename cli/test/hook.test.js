@@ -2344,6 +2344,9 @@ test("conditional shell options and failed chains cannot prove a test result", (
   assert.equal(testsDecideExit("set -e; npm test; false", true), false);
   assert.equal(testsDecideExit("set -e; false; npm test", true), false);
   assert.equal(testsDecideExit("npm test", true), true);
+  assert.equal(testsDecideExit('set -eu; npm test -- "$REVIEW_TEST_ARGS" || exit 2', true), false);
+  assert.equal(testsDecideExit('set -eu; npm test -- "literal" || exit 2', true), true);
+  assert.equal(testsDecideExit('npm test > /missing/log', true), false);
   for (const command of ["set -e; npm test", "npm test || exit 1", "set -eu; npm test || exit 2"]) {
     assert.equal(testsDecideExit(command, true), true, command);
   }

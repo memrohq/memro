@@ -865,6 +865,9 @@ export function testsDecideExit(command = "", failed = false) {
     .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
   const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
   if (failed) {
+    // Expansion (including nounset) and redirection can fail before
+    // the runner starts. Only attribute failures to literal invocations.
+    if (/[$`<>]/.test(command)) return false;
     // Only a test can fail after simple shell option setup with an
     // optional failure-only exit. Other commands can fail independently.
     const simple = plain.trim().replace(/;\s*$/, "")
