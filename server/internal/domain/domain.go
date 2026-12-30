@@ -53,6 +53,7 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	ID                uuid.UUID       `json:"id"`
 	AgentID           string          `json:"agent_id"`
@@ -220,6 +221,8 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`
@@ -237,7 +240,9 @@ type SearchResult struct {
 	AssetURL     *string  `json:"asset_url"`
 	IsSuperseded bool     `json:"is_superseded,omitempty"`
 	// Author is the email of the person whose agent saved a team memory.
-	Author       string           `json:"author,omitempty"`
+	Author string `json:"author,omitempty"`
+	// Scope says where the memory comes from: "personal" or "team" (#300).
+	Scope        string           `json:"scope,omitempty"`
 	SupersededBy *string          `json:"superseded_by,omitempty"`
 	Graph        *ResultGraphInfo `json:"graph,omitempty"`
 }
@@ -272,6 +277,8 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`

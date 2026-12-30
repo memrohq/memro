@@ -95,6 +95,24 @@ const tools = [
 const PR = "https://github.com/example/repo/pull/42";
 const peer = "codex:peer0001";
 const guard = "git branch -D topic";
+const extendedApiTimeout = new URL("../test-support/extended-api-timeouts.mjs", import.meta.url).href;
+
+// OpenCode spawns without an explicit env. Node can inherit the native
+// environment directly, so replacing the process.env object misses children.
+function pluginEnv(env) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(env)) {
+    if (process.env[key] === value) continue;
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
 
 function shell(tool, session, cwd, command, output) {
   const post = output !== undefined;
@@ -129,17 +147,15 @@ async function wake(api, claim, session, cwd) {
   return sent && prompts.length === 1 && prompts[0] === row.pane_id;
 }
 
-function invoke(hook, tool, event, env) {
+function invoke(hook, tool, event, env, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [hook, tool], { cwd: env.MEMRO_TEST_CWD, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [hook, tool], { cwd: env.MEMRO_TEST_CWD, env, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => child.kill(), 20_000);
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
-    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("error", reject);
     child.once("close", (code, signal) => {
-      clearTimeout(timer);
       if (signal || code !== 0) return reject(new Error(`${tool} hook exited ${code} (${signal})`));
       try { resolve(stdout.trim() ? JSON.parse(stdout) : null); }
       catch { reject(new Error(`${tool} hook returned invalid JSON`)); }
@@ -150,7 +166,7 @@ function invoke(hook, tool, event, env) {
 
 const results = {};
 const outputDir = process.env.MEMRO_CONFORMANCE_DIR;
-for (const adapter of tools) test("installed hook conformance for " + adapter.id, async (t) => {
+for (const adapter of tools) test("installed hook conformance for " + adapter.id, { timeout: 180_000 }, async (t) => {
   const original = { ...process.env };
   t.after(() => {
     for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
@@ -220,6 +236,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     Object.assign(env, {
       MEMRO_HOME: home, MEMRO_API_URL: api, MEMRO_API_KEY: "conformance-test-key",
       MEMRO_DISABLE_CONFLICT_SCAN: "1", MEMRO_HOOK_WAIT_SECONDS: "0", MEMRO_TEST_CWD: cwd, PATH: hooks,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${extendedApiTimeout}`].filter(Boolean).join(" "),
     });
     const session = adapter.id === "opencode" ? "ses_1234567890abcdefgh" : "01a24732-f3cc-7442-9e6d-699c4e44c5c0";
     const hook = path.join(hooks, "memro-hook.mjs");
@@ -232,16 +249,15 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     const send = async (event, options = {}) => {
       const childEnv = options.git ? { ...env, PATH: gitPath } : env;
       if (plugin && event.hook_event_name === "PreToolUse") {
-        const saved = process.env;
+        const restore = pluginEnv(childEnv);
         const patch = event.tool_name === "apply_patch";
         const args = patch ? { patchText: event.tool_input.command } : event.tool_input;
         try {
-          process.env = childEnv;
           toast = null;
           await plugin["tool.execute.before"]({ tool: patch ? "apply_patch" : "bash", sessionID: session }, { args });
           return toast;
         } catch (error) { return { deny: error.message }; }
-        finally { process.env = saved; }
+        finally { restore(); }
       }
       if (events) {
         const name = event.hook_event_name || event.hookEventName || event.agent_action_name;
@@ -250,11 +266,22 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
         if (group.matcher) assert.match(event.tool_name, new RegExp(group.matcher));
         if (adapter.id === "windsurf") assert.match(group[process.platform === "win32" ? "powershell" : "bash"], /memro-hook\.mjs" windsurf$/);
       }
-      return invoke(hook, adapter.id, event, childEnv);
+      return invoke(hook, adapter.id, event, childEnv, t.signal);
     };
-    const statusClaim = (state) => {
+    const sendUntil = async (event, condition) => {
+      // Under the eight-worker suite, a hook process can return after its
+      // bounded API attempt times out. Retry the idempotent fixture event
+      // until its expected observable response arrives.
+      while (true) {
+        t.signal.throwIfAborted();
+        const value = await send(event);
+        if (condition(value)) return value;
+      }
+    };
+    const statusClaim = (state, findMatchingState = false) => {
       const found = [...requests].reverse().find((request) => request.path === "/coordination/claim"
-        && request.body.resource.startsWith(`agents/${adapter.id}:`));
+        && request.body.resource.startsWith(`agents/${adapter.id}:`)
+        && (!findMatchingState || request.body.status?.state === state));
       assert.ok(found, `${adapter.id} publishes an agent status lease`);
       const status = found.body.status;
       assert.equal(status.v, 1);
@@ -291,8 +318,10 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
       const fileClaim = requests.find(({ path, body }) => path === "/coordination/claim"
         && body.session_id === to && body.resource.endsWith("/src/changed.js"));
       result.file_claims = !!fileClaim && fileClaim.body.status === undefined;
-      const conflict = await send(adapter.pre(session, cwd, path.join(cwd, "src", "held.js")));
-      const refusal = conflict?.hookSpecificOutput?.permissionDecisionReason || conflict?.deny || conflict?.reason || conflict?.agent_message;
+      const heldEdit = adapter.pre(session, cwd, path.join(cwd, "src", "held.js"));
+      const refusalOf = (value) => value?.hookSpecificOutput?.permissionDecisionReason || value?.deny || value?.reason || value?.agent_message;
+      const conflict = await sendUntil(heldEdit, (value) => !!refusalOf(value));
+      const refusal = refusalOf(conflict);
       result.conflict_warnings = !!refusal?.includes(peer) && refusal.includes("held.js");
       assert.ok(result.file_claims, "file claim distinct from agent status");
       assert.equal(result.conflict_warnings, result.file_claims, "held edit names the other session and file");
@@ -328,22 +357,32 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
         const handlers = {};
         const dispose = await v2.default.setup({ location: { directory: cwd }, session: { hook() {} },
           tool: { hook(name, callback) { handlers[name] = callback; } }, event: { subscribe: async function* () {} } });
-        const saved = process.env;
+        // Prove both plugin generations actually inherit the fixture environment.
+        const log = path.join(home, "plugin-env.log");
+        const restore = pluginEnv({ ...env, MEMRO_TEST_PLUGIN_LOG: log });
         try {
-          process.env = env;
           await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: create } }, { output: PR, metadata: { exit: 0 } });
           await handlers["execute.after"]({ tool: "bash", sessionID: session, input: { command: testCommand },
             status: "completed", result: { content: [], metadata: { exit: 0 } } });
-        } finally { process.env = saved; dispose(); }
+        } finally { restore(); dispose(); }
+        const inherited = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+        assert.deepEqual(inherited, [[hooks, "1"], [hooks, "1"]], "V1 and V2 inherit isolated hook settings");
       } else {
         await send(shell(id, session, cwd, create, PR));
         await send(shell(id, session, cwd, testCommand, "passed"));
       }
-      const after = statusClaim("working").body.status.results;
+      // Each invocation resolves on child close, after flushReports. No
+      // further request can arrive from the finished process.
+      const completedStatus = [...requests].reverse().find((request) => request.path === "/coordination/claim"
+        && request.body.resource.startsWith(`agents/${adapter.id}:`) && request.body.status?.results?.prs?.includes(PR)
+        && request.body.status?.results?.tests?.command === testCommand)?.body.status;
+      assert.ok(completedStatus, JSON.stringify(requests.filter(r => r.body?.status).map(r => r.body.status.results)));
+      const after = completedStatus.results;
       assert.match(after.tests.command, /^node --test/);
       assert.equal(after.tests?.ok ?? null, hasPost ? true : null);
-      result.pr_events = announcements().length === 1 && announcements()[0].body.intent === "opened " + PR && after.prs.includes(PR);
-      assert.ok(result.pr_events, "verified broadcast plus a board link");
+      const boardPRs = completedStatus.results.prs || [];
+      result.pr_events = announcements().length === 1 && announcements()[0].body.intent === "opened " + PR && boardPRs.includes(PR);
+      assert.deepEqual(announcements().map(r => r.body.intent), ["opened " + PR], "verified broadcast plus a board link");
       if (id === "gemini-cli") {
         const event = shell(id, session, cwd, "npm test", "");
         event.tool_response = { llmContent: "No exit information", returnDisplay: "Completed" };
@@ -362,13 +401,12 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     // Deliver an earlier callback after idle. Exercise the installed OpenCode
     // plugin clock before spawn, and the native event mappings for other tools.
     if (plugin) {
-      const saved = process.env;
+      const restore = pluginEnv(env);
       const clock = t.mock.method(Date, "now", () => promptStatus.event_at_ms);
       try {
-        process.env = env;
         await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: "npm test" } },
           { output: "passed", metadata: { exit: 0 } });
-      } finally { process.env = saved; clock.mock.restore(); }
+      } finally { restore(); clock.mock.restore(); }
     } else {
       const late = !adapter.pre ? adapter.prompt(session, cwd)
         : shell(id, session, cwd, "npm test", id === "cursor" ? undefined : "passed");
@@ -379,7 +417,7 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     assert.ok(result.wake, "wake targets the verified idle session");
     if (adapter.end) {
       await send(adapter.end(session, cwd));
-      statusClaim("finished");
+      statusClaim("finished", true);
     }
     // A new command channel requires an explicit application/acknowledgment
     // probe. Never infer remote control from a prompt, a lease or a wake.

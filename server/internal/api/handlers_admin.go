@@ -4,6 +4,8 @@
 package api
 
 import (
+	"github.com/memrohq/memro/server/internal/store"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -214,18 +216,7 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusConflict, "They are the only owner of "+strings.Join(orgs, ", ")+". Make someone else an owner, or delete the organisation, first.")
 			return
 		}
-		var agents []string
-		if agents, err = s.store.UserAgents(ctx, id); err == nil {
-			for _, ag := range agents {
-				if err = s.deleteAgentData(ctx, ag); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			_, err = s.store.DeleteUser(ctx, id)
-		}
-		result["agents"] = len(agents)
+		result["agents"], err = s.deleteUserData(ctx, id)
 	default:
 		httpError(w, http.StatusNotFound, "Unknown action")
 		return
@@ -358,4 +349,25 @@ func (s *Server) forgetSuspension() {
 	s.suspMu.Lock()
 	s.susp = nil
 	s.suspMu.Unlock()
+}
+
+// POST /admin/memory-projects/backfill?apply=true — give existing memories a
+// project where that is certain (ADR 0044 step 8). Without apply=true it is a
+// dry run that reports what it would assign and writes nothing.
+func (s *Server) adminBackfillMemoryProjects(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.requirePlatformAdmin(w, r, a) {
+		return
+	}
+	apply := r.URL.Query().Get("apply") == "true"
+	report, err := s.store.BackfillMemoryProjects(r.Context(), !apply, func(done store.ProjectBackfill) store.AuditRecord {
+		return s.auditRecord(r, a, "memory.project_backfill", nil, nil, map[string]int{
+			"from_source": done.FromSource, "from_text": done.FromText, "edges_dropped": done.EdgesDropped}, "")
+	})
+	if err != nil {
+		slog.Error("memory project backfill", "err", err)
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }

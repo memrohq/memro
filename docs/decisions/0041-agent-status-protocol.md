@@ -65,6 +65,12 @@ work at the sampled HEAD. Staged, unstaged and untracked edits can appear in
   when only a Git hunk header identified the symbol.
 - `used_symbols` contains `name` and, when resolved, `file` for the definition.
   An unresolved reference carries just its name. The caller path is excluded.
+- Optional `symbol_snapshot` identifies the pinned HEAD used for a cached
+  scan. It is the first 32 lowercase hexadecimal characters of SHA-256 over
+  the UTF-8 string `memro-symbols-v1:` followed by the full Git object ID.
+  Matching snapshots skip cross-branch symbol warnings. File claims and
+  uncommitted edits remain independent. Missing or invalid IDs keep the
+  existing branch comparison.
 
 Paths are relative to the repository root with forward slashes. The sender
 allows only these fields. It excludes source, signatures, arguments, diffs
@@ -72,10 +78,23 @@ and local checkout paths. Repeated references to one name and definition
 file count once. Definitions are distinct by name, kind and file. A known
 contract change wins when several definitions share that identity.
 
+A changed declaration may include `contract_id`, the first 32 lowercase hex
+digits of SHA-256 over a versioned JSON array of path, kind, name, owner,
+visibility, parameters, result, shape and modifiers. Version 6 includes Go
+receiver pointer and type parameter bindings, JavaScript generator and
+private markers, the distinction between arrow and function expressions,
+and Python decorators in the modifiers. Class shapes include constructor
+signatures. TypeScript function declarations retain callable return types.
+Bodies and receiver variable names are omitted.
+When both branches report the same unambiguous declaration at the same
+path, the board skips that caller warning. Missing or malformed IDs retain
+the warning. This hint never grants permission or changes file claims.
+
 Each list retains at most 200 distinct entries. `changed_symbols_dropped`
 and `used_symbols_dropped` count additional distinct entries independently.
 With `share_intents: false`, neither the lists nor the counts are sent,
-including coordinator history. Older clients can ignore all four fields.
+including coordinator history. The snapshot is also withheld. Older clients
+can ignore these optional fields.
 
 A hook reads a bounded cache keyed by the merge base and head commit IDs.
 On a miss a working agent schedules a detached local worker. The worker has

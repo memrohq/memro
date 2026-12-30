@@ -8,6 +8,7 @@ package indexer
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -42,24 +43,54 @@ type Indexer struct {
 	queue    chan task
 	wg       sync.WaitGroup
 
+	// Count queued, buffered and in-flight writes. Direct edits can overlap
+	// an older write to the same memory. Only backfill skips outstanding IDs.
+	mu       sync.Mutex
+	pending  map[uuid.UUID]int
+	scanning map[uuid.UUID]int // jobs accepted while a backfill snapshot is outstanding
+	after    *uuid.UUID        // owned by the single backfill loop
+
 	// OnIndexed, if set, is called with each agent whose memories just got
 	// embeddings, so cached search results that predate them are dropped.
 	OnIndexed func(agentID string)
 }
 
 func New(s *store.Store, p *embed.Provider) *Indexer {
-	return &Indexer{store: s, provider: p, queue: make(chan task, queueCapacity)}
+	return &Indexer{store: s, provider: p, queue: make(chan task, queueCapacity), pending: make(map[uuid.UUID]int)}
 }
 
 func (ix *Indexer) Enqueue(memoryID uuid.UUID, agentID string, tenantID uuid.UUID, content string) {
+	ix.enqueue(task{memoryID, agentID, tenantID, content}, false)
+}
+
+func (ix *Indexer) enqueue(t task, backfill bool) bool {
 	if !ix.provider.Enabled() {
-		return
+		return false
+	}
+	ix.mu.Lock()
+	if backfill && ix.pending[t.memoryID] > 0 {
+		ix.mu.Unlock()
+		return false
 	}
 	select {
-	case ix.queue <- task{memoryID, agentID, tenantID, content}:
+	case ix.queue <- t:
+		ix.pending[t.memoryID]++
+		if ix.scanning != nil {
+			// Never grow a snapshot indefinitely if a database read stalls.
+			// Discard it and retry the same cursor on the next tick.
+			if len(ix.scanning) >= 2*queueCapacity {
+				ix.scanning = nil
+			} else {
+				ix.scanning[t.memoryID] = 1
+			}
+		}
+		ix.mu.Unlock()
 		metrics.EmbeddingQueue.Inc()
+		return true
 	default:
-		slog.Warn("embedding queue full; memory will be embedded by backfill", "memory_id", memoryID)
+		ix.mu.Unlock()
+		slog.Warn("embedding queue full; memory will be embedded by backfill", "memory_id", t.memoryID)
+		return false
 	}
 }
 
@@ -80,17 +111,34 @@ func (ix *Indexer) Run(ctx context.Context) {
 		}()
 	}
 
-	backfill := time.NewTicker(backfillEvery)
-	defer backfill.Stop()
+	// A slow sweep must not stall the live queue or its flush timer.
+	ix.wg.Add(1)
+	go func() {
+		defer ix.wg.Done()
+		ticker := time.NewTicker(backfillEvery)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			ix.backfill(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 	flush := time.NewTicker(flushInterval)
 	defer flush.Stop()
-	ix.backfill(ctx)
 
+	// Keep CPU work per deadline bounded. A batch of 100 long exchanges
+	// can time out before any vectors are committed on the local model.
+	local := ix.provider.LocalBGE()
+	var pendingBytes int
 	var pending []task
 	send := func() {
 		if len(pending) > 0 {
 			batches <- pending
 			pending = nil
+			pendingBytes = 0
 		}
 	}
 	for {
@@ -100,20 +148,36 @@ func (ix *Indexer) Run(ctx context.Context) {
 			ix.wg.Wait()
 			return
 		case t := <-ix.queue:
+			if local && pendingBytes+len(t.content) > 8192 {
+				send()
+			}
 			pending = append(pending, t)
+			pendingBytes += len(t.content)
 			if len(pending) >= batchSize {
 				send()
 			}
 		case <-flush.C:
 			send()
-		case <-backfill.C:
-			ix.backfill(ctx)
 		}
 	}
 }
 
 func (ix *Indexer) process(ctx context.Context, tasks []task) {
 	defer metrics.EmbeddingQueue.Sub(float64(len(tasks)))
+	ix.embed(ctx, tasks)
+	ix.mu.Lock()
+	for _, t := range tasks {
+		ix.pending[t.memoryID]--
+		if ix.pending[t.memoryID] == 0 {
+			delete(ix.pending, t.memoryID)
+		}
+	}
+	ix.mu.Unlock()
+}
+
+// embed embeds a batch; if the provider refuses it, each half is tried on its own,
+// so one oversize or rejected memory can't hold back everyone else's.
+func (ix *Indexer) embed(ctx context.Context, tasks []task) {
 	texts := make([]string, len(tasks))
 	for i, t := range tasks {
 		texts[i] = t.content
@@ -121,9 +185,16 @@ func (ix *Indexer) process(ctx context.Context, tasks []task) {
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	vecs, err := ix.provider.EmbedBatch(cctx, texts)
+	// Only a refusal of the input is split; rate limits and outages wait for backfill.
+	if err != nil && len(tasks) > 1 && embed.Rejected(err) {
+		half := len(tasks) / 2
+		ix.embed(ctx, tasks[:half])
+		ix.embed(ctx, tasks[half:])
+		return
+	}
 	if err != nil {
 		metrics.EmbeddingFailures.Inc()
-		slog.Error("embedding batch failed; will retry on backfill", "size", len(tasks), "err", err)
+		slog.Error("embedding failed; will retry on backfill", "size", len(tasks), "err", err)
 		return
 	}
 	indexed := map[string]bool{}
@@ -143,16 +214,49 @@ func (ix *Indexer) process(ctx context.Context, tasks []task) {
 
 // backfill queues memories that have no embedding for the current model.
 func (ix *Indexer) backfill(ctx context.Context) {
-	pending, err := ix.store.MemoriesNeedingEmbedding(ctx, ix.provider.Model(), batchSize*10)
-	if err != nil {
-		slog.Error("embedding backfill query failed", "err", err)
+	// A worker can finish between the database snapshot and enqueue.
+	// Keep its ID for this scan, without holding the mutex across I/O.
+	limit := min(batchSize*10, cap(ix.queue)-len(ix.queue))
+	if limit == 0 {
 		return
 	}
-	for _, p := range pending {
-		ix.Enqueue(p.MemoryID, p.AgentID, p.TenantID, p.Content)
+	ix.mu.Lock()
+	busy := maps.Clone(ix.pending)
+	ix.scanning = busy
+	ix.mu.Unlock()
+	scanCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// Look ahead once so a full final page wraps without a wasted tick.
+	pending, err := ix.store.MemoriesNeedingEmbeddingAfter(scanCtx, ix.provider.Model(), ix.after, limit+1)
+	ix.mu.Lock()
+	discard := ix.scanning == nil
+	ix.scanning = nil
+	ix.mu.Unlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("embedding backfill query failed", "err", err)
+		}
+		return
 	}
-	if len(pending) > 0 {
-		slog.Info("queued memories for embedding backfill", "count", len(pending))
+	if discard || ctx.Err() != nil {
+		return
+	}
+	// Advance even past busy or failing jobs. Wrap after the final page
+	// so retries and concurrent inserts behind the cursor are revisited.
+	ix.after = nil
+	if len(pending) > limit {
+		pending = pending[:limit]
+		last := pending[limit-1].MemoryID
+		ix.after = &last
+	}
+	queued := 0
+	for _, p := range pending {
+		if busy[p.MemoryID] == 0 && ix.enqueue(task{p.MemoryID, p.AgentID, p.TenantID, p.Content}, true) {
+			queued++
+		}
+	}
+	if queued > 0 {
+		slog.Info("queued memories for embedding backfill", "count", queued)
 	}
 }
 

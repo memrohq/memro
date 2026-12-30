@@ -4,29 +4,84 @@
 package main
 
 // memrod board: a live terminal view of the account's agents, the message
-// feed and a chat line (#367). It polls the board every two seconds.
-// shortcut: polling, not the coordination stream (#276); switch when the
-// stream client lands in memrod.
+// feed and a chat line (#367). It reloads on each change the coordination
+// stream reports, and polls every two seconds while the stream is down.
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
 type boardAgent struct {
-	Session, Machine, State, Task, Branch, Now string
-	Files                                      int
-	Since                                      time.Time
+	Session, Machine, State, Task, Branch, Now, Repo string
+	Files                                            int
+	Since                                            time.Time
+	Held, PRs                                        []string // held file paths; PRs it opened, pushed or merged, newest first
+	holds                                            []boardHold
+	Quota                                            *boardQuota // the tool\'s usage limit, when it reports one (#296)
+	Conflicts                                        []boardConflict
+}
+
+// boardQuota is a tool's usage limit as the hooks publish it (Codex today).
+type boardQuota struct {
+	UsedPercent   *float64 `json:"used_percent"`
+	WindowMinutes float64  `json:"window_minutes"`
+	ResetsAt      string   `json:"resets_at"`
+}
+
+// quotaLine says "85% of weekly limit used · resets in 2d", like memro agents.
+func quotaLine(q *boardQuota, now time.Time) string {
+	if q == nil || q.UsedPercent == nil {
+		return ""
+	}
+	window := ""
+	switch m := int(q.WindowMinutes); {
+	case m == 10080:
+		window = "weekly "
+	case m == 1440:
+		window = "daily "
+	case m > 0 && m%60 == 0:
+		window = fmt.Sprintf("%d-hour ", m/60)
+	}
+	line := fmt.Sprintf("%d%% of %slimit used", int(*q.UsedPercent+0.5), window)
+	if *q.UsedPercent >= 100 {
+		line += " (limit reached)"
+	}
+	if at, err := time.Parse(time.RFC3339, q.ResetsAt); err == nil && at.After(now) {
+		h := int(math.Ceil(at.Sub(now).Hours())) // like the CLI's Math.ceil
+		if h < 48 {
+			line += fmt.Sprintf(" · resets in %dh", h)
+		} else {
+			line += fmt.Sprintf(" · resets in %dd", int(float64(h)/24+0.5))
+		}
+	}
+	return line
+}
+
+// boardHold is one file hold, with what releasing it needs (the cloud takes the
+// lease ID, the local coordinator the resource and session).
+type boardHold struct{ LeaseID, Resource, Session string }
+
+type boardConflict struct {
+	With  string
+	Files []string
 }
 
 type boardMessage struct {
@@ -39,6 +94,16 @@ type boardMessage struct {
 type boardData struct {
 	Agents   []boardAgent
 	Messages []boardMessage
+	Inbox    []boardInboxItem // what's waiting on you (#293); empty on servers without it
+}
+
+type boardInboxItem struct {
+	Kind        string `json:"kind"`
+	Session     string `json:"session"`
+	Machine     string `json:"machine"`
+	Detail      string `json:"detail"`
+	OtherPerson string `json:"other_person"`
+	Resource    string `json:"resource"`
 }
 
 // parseBoard reads /coordination/active: agent status leases become rows, file
@@ -47,6 +112,7 @@ func parseBoard(raw []byte) (boardData, error) {
 	var active struct {
 		Claims []struct {
 			Resource  string          `json:"resource"`
+			LeaseID   string          `json:"lease_id"`
 			Session   string          `json:"session_id"`
 			Machine   string          `json:"machine"`
 			Heartbeat time.Time       `json:"heartbeat_at"`
@@ -64,24 +130,49 @@ func parseBoard(raw []byte) (boardData, error) {
 		return boardData{}, err
 	}
 	agents := map[string]*boardAgent{}
-	files := map[string]int{}
+	files := map[string][]string{}
+	holds := map[string][]boardHold{}
 	for _, c := range active.Claims {
 		if !strings.HasPrefix(c.Resource, "agents/") {
-			files[c.Session]++
+			files[c.Session] = append(files[c.Session], c.Resource)
+			holds[c.Session] = append(holds[c.Session], boardHold{LeaseID: c.LeaseID, Resource: c.Resource, Session: c.Session})
 			continue
 		}
 		var fields map[string]any
 		_ = json.Unmarshal(c.Status, &fields)
 		get := func(k string) string { v, _ := fields[k].(string); return v }
 		a := boardAgent{Session: c.Session, Machine: cmp(get("machine"), c.Machine, "this account"), State: cmp(get("state"), "working"),
-			Task: get("task"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
+			Task: get("task"), Repo: get("repo"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
+		var extra struct {
+			Quota   *boardQuota `json:"quota"`
+			Results struct {
+				PRs []string `json:"prs"`
+			} `json:"results"`
+			Conflicts []struct {
+				With  string `json:"with"`
+				Files []struct {
+					Path string `json:"path"`
+				} `json:"files"`
+			} `json:"conflicts"`
+		}
+		_ = json.Unmarshal(c.Status, &extra)
+		a.PRs, a.Quota = extra.Results.PRs, extra.Quota
+		for _, k := range extra.Conflicts {
+			bc := boardConflict{With: k.With}
+			for _, f := range k.Files {
+				bc.Files = append(bc.Files, f.Path)
+			}
+			a.Conflicts = append(a.Conflicts, bc)
+		}
 		if prev := agents[c.Session]; prev == nil || a.Since.After(prev.Since) {
 			agents[c.Session] = &a
 		}
 	}
 	var out boardData
 	for session, a := range agents {
-		a.Files = files[session]
+		a.Held, a.holds = files[session], holds[session]
+		sort.Strings(a.Held)
+		a.Files = len(a.Held)
 		if a.State == "finished" || a.State == "stopped" || a.State == "crashed" {
 			continue
 		}
@@ -154,19 +245,31 @@ func stateStyle(state string) lipgloss.Style {
 
 // renderAgents lists agents grouped by machine, one line each.
 func renderAgents(agents []boardAgent, width, sel int) string {
+	text, _ := agentRows(agents, width, sel)
+	return text
+}
+
+// Record the cursor position while rendering. Machine names and other agent
+// text can contain the same marker, so they cannot identify the selected row.
+func agentRows(agents []boardAgent, width, sel int) (string, int) {
+	focus := -1
 	if len(agents) == 0 {
-		return styleDim.Render("No agents are reporting. Run `npx memro-cli connect` on a machine.")
+		return styleDim.Render("No agents are reporting. Run `npx memro-cli connect` on a machine."), focus
 	}
 	var b strings.Builder
 	machine := ""
 	for i, a := range agents {
 		if a.Machine != machine {
 			machine = a.Machine
-			b.WriteString("\n" + styleTitle.Render(boardClip(machine, width)) + "\n")
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(styleTitle.Render(boardClip(machine, width)) + "\n")
 		}
-		detail := cmp(a.Now, a.Task)
+		// Other agents write these: strip control characters before styling.
+		detail := clean(cmp(a.Now, a.Task))
 		if a.Branch != "" {
-			detail = a.Branch + " · " + detail
+			detail = clean(a.Branch) + " · " + detail
 		}
 		held := ""
 		if a.Files > 0 {
@@ -179,11 +282,84 @@ func renderAgents(agents []boardAgent, width, sel int) string {
 		mark := " "
 		if i == sel {
 			mark = "›"
+			focus = strings.Count(b.String(), "\n")
 		}
+		quota := quotaLine(a.Quota, time.Now())
 		line := fmt.Sprintf("%s %s %s  %s%s", mark, stateStyle(a.State).Render(state), boardClip(a.Session, 28), detail, held)
-		b.WriteString(boardClip(line, width+20) + "\n")
+		// Fields are cleaned above (boardClip); the styled row is cut by visible
+		// width, keeping its colour codes intact.
+		b.WriteString(ansi.Truncate(line, width, "…") + "\n")
+		if quota != "" { // its own line, so a long task can't push it off the screen
+			if *a.Quota.UsedPercent >= 90 { // close to the limit: time to move the work
+				quota = styleWaiting.Render(quota)
+			}
+			b.WriteString(ansi.Truncate("    "+quota, width, "…") + "\n")
+		}
+	}
+	return b.String(), focus
+}
+
+// renderFiles lists every held file under the agent holding it.
+func renderFiles(agents []boardAgent, width int) string {
+	var b strings.Builder
+	for _, a := range agents {
+		if len(a.Held) == 0 {
+			continue
+		}
+		b.WriteString(styleTitle.Render(boardClip(a.Session, width)) + styleDim.Render(" · "+clean(a.Machine)) + "\n")
+		for _, f := range a.Held {
+			b.WriteString("  " + boardClip(f, width-2) + "\n")
+		}
+	}
+	if b.Len() == 0 {
+		return styleDim.Render("No agent holds a file right now.")
 	}
 	return b.String()
+}
+
+// renderConflicts lists the overlaps Memro predicted for each agent.
+func renderConflicts(agents []boardAgent, width int) string {
+	var b strings.Builder
+	for _, a := range agents {
+		for _, c := range a.Conflicts {
+			b.WriteString(styleWaiting.Render(boardClip(a.Session+" ↔ "+c.With, width)) + "\n")
+			for _, f := range c.Files {
+				b.WriteString("  " + boardClip(f, width-2) + "\n")
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return styleDim.Render("No predicted conflicts.")
+	}
+	return b.String()
+}
+
+// prToOpen is the selected agent's newest PR, only when it is a GitHub pull
+// request link: the URL comes from another agent's status.
+func prToOpen(a *boardAgent) string {
+	if a == nil || len(a.PRs) == 0 {
+		return ""
+	}
+	if u := a.PRs[0]; strings.HasPrefix(u, "https://github.com/") && strings.Contains(u, "/pull/") && !strings.ContainsAny(u, " \t\n\"'`;&|$<>") {
+		return u
+	}
+	return ""
+}
+
+// newlyWaiting reports whether an agent started waiting for you since the last load.
+func newlyWaiting(before, after []boardAgent) bool {
+	was := map[string]bool{}
+	for _, a := range before {
+		if strings.HasPrefix(a.State, "waiting") {
+			was[a.Session] = true
+		}
+	}
+	for _, a := range after {
+		if strings.HasPrefix(a.State, "waiting") && !was[a.Session] {
+			return true
+		}
+	}
+	return false
 }
 
 // renderFeed lists the newest messages first.
@@ -234,16 +410,25 @@ func parseChat(line string) (to, text string, ok bool) {
 }
 
 type boardModel struct {
-	m       *memro
-	data    boardData
-	err     error
-	tab     int
-	sel     int
-	width   int
-	height  int
-	chat    string
-	notice  string
-	updated time.Time
+	filters     [boardTabs]string
+	filtering   bool
+	offset      int
+	timelineFor string
+	m           *memro
+	data        boardData
+	err         error
+	tab         int
+	sel         int
+	width       int
+	height      int
+	chat        string
+	notice      string
+	updated     time.Time
+	loaded      bool
+	live        bool             // the coordination stream is connected
+	events      chan streamEvent // changes from the stream; nil in tests
+	lines       []string         // the selected agent's timeline, after t
+	confirm     string           // the session whose holds r will release on the next r
 }
 
 type boardLoaded struct {
@@ -251,6 +436,17 @@ type boardLoaded struct {
 	err  error
 }
 type boardTick struct{}
+type timelineLoaded struct {
+	session string
+	lines   []string
+	err     error
+}
+type released struct {
+	session string
+	n       int
+	err     error
+}
+
 type chatSent struct {
 	to  string
 	err error
@@ -265,11 +461,118 @@ func (b boardModel) load() tea.Cmd {
 			return boardLoaded{err: err}
 		}
 		d, err := parseBoard(raw)
+		if err == nil {
+			var inbox struct {
+				Items []boardInboxItem `json:"items"`
+			}
+			// An older server has no inbox: the board still works without it.
+			if b.m.call(ctx, "/coordination/inbox", nil, "", &inbox) == nil {
+				d.Inbox = inbox.Items
+			}
+		}
 		return boardLoaded{data: d, err: err}
 	}
 }
 
-func (b boardModel) Init() tea.Cmd { return b.load() }
+// renderInbox lists what's waiting on you, approvals first (the server's order).
+func renderInbox(items []boardInboxItem, width int) string {
+	if len(items) == 0 {
+		return styleDim.Render("Nothing is waiting for you.")
+	}
+	label := map[string]string{"approval": "wants approval", "question": "is waiting for you", "person_conflict": "overlaps with",
+		"conflict": "may conflict", "tests_failed": "has failing tests"}
+	var b strings.Builder
+	for _, it := range items {
+		what := clean(cmp(label[it.Kind], it.Kind))
+		if it.Kind == "person_conflict" && it.OtherPerson != "" {
+			what += " " + clean(it.OtherPerson) + "'s agent"
+		}
+		head := stateStyle("waiting").Render(boardClip(it.Session, 32)) + " " + what
+		if it.Machine != "" {
+			head += styleDim.Render(" · " + clean(it.Machine))
+		}
+		b.WriteString(ansi.Truncate(head, width, "…") + "\n")
+		if detail := cmp(it.Detail, it.Resource); detail != "" {
+			b.WriteString("    " + boardClip(detail, width-4) + "\n")
+		}
+	}
+	b.WriteString(styleDim.Render("\nApprove or deny on the Agents tab: pick the agent, then a or d."))
+	return b.String()
+}
+
+func (b boardModel) Init() tea.Cmd { return tea.Batch(b.load(), b.watch()) }
+
+// streamEvent says the stream reported a change (up) or dropped (not up).
+type streamEvent struct{ up bool }
+
+// watch waits for the next stream event; without a stream it does nothing.
+func (b boardModel) watch() tea.Cmd {
+	if b.events == nil {
+		return nil
+	}
+	return func() tea.Msg { return <-b.events }
+}
+
+// streamChanges follows /coordination/stream and reports each ready or change
+// event, reconnecting with backoff (2 s doubling to 30 s) until ctx ends.
+func streamChanges(ctx context.Context, m *memro, out chan streamEvent) {
+	send := func(e streamEvent) {
+		select { // keep only the latest: one reload covers several changes
+		case out <- e:
+		default:
+			select {
+			case <-out:
+			default:
+			}
+			select {
+			case out <- e:
+			default:
+			}
+		}
+	}
+	client := &http.Client{} // no timeout: the stream stays open
+	wait := 2 * time.Second
+	for ctx.Err() == nil {
+		if followStream(ctx, client, m, func() { wait = 2 * time.Second; send(streamEvent{up: true}) }) {
+			send(streamEvent{up: false})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 30*time.Second)
+	}
+}
+
+// followStream reads one stream connection, calling changed on each event. It
+// reports whether it was connected, so a drop can be shown.
+func followStream(ctx context.Context, client *http.Client, m *memro, changed func()) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.api+"/coordination/stream", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+m.key)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("X-Session-Id", "memrod-board")
+	res, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return false
+	}
+	lines := bufio.NewScanner(res.Body)
+	connected := false
+	for lines.Scan() {
+		if line := lines.Text(); line == "event: ready" || line == "event: change" {
+			connected = true
+			changed()
+		}
+	}
+	return connected
+}
 
 func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -278,21 +581,71 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case boardLoaded:
 		b.err = msg.err
 		if msg.err == nil {
-			b.data, b.updated = msg.data, time.Now()
+			if b.loaded && newlyWaiting(b.data.Agents, msg.data.Agents) {
+				fmt.Fprint(os.Stderr, "\a") // a terminal bell when an agent starts waiting for you
+			}
+			b.refresh(msg.data)
+			b.updated, b.loaded = time.Now(), true
 		}
-		return b, tea.Tick(2*time.Second, func(time.Time) tea.Msg { return boardTick{} })
+		// The stream reloads on every change; the tick is the fallback.
+		every := 2 * time.Second
+		if b.live {
+			every = 15 * time.Second
+		}
+		return b, tea.Tick(every, func(time.Time) tea.Msg { return boardTick{} })
+	case streamEvent:
+		b.live = msg.up
+		if msg.up {
+			return b, tea.Batch(b.load(), b.watch())
+		}
+		return b, b.watch()
 	case boardTick:
 		return b, b.load()
+	case released:
+		b.confirm = ""
+		b.notice = fmt.Sprintf("Released %d file(s) from %s.", msg.n, msg.session)
+		if msg.err != nil {
+			b.notice = fmt.Sprintf("Released %d file(s) from %s, then: %v", msg.n, msg.session, msg.err)
+		}
+		return b, b.load()
+	case timelineLoaded:
+		selected := b.selected()
+		if b.timelineFor != msg.session || b.tab != agentsTab || selected == nil || selected.Session != msg.session {
+			return b, nil
+		}
+		b.lines = msg.lines
+		if len(msg.lines) == 0 {
+			b.closeTimeline()
+		}
+		if msg.err != nil {
+			b.lines, b.notice = nil, "Couldn't load the timeline: "+msg.err.Error()
+		} else if len(msg.lines) == 0 {
+			b.notice = "No timeline entries for " + msg.session + "."
+		}
 	case chatSent:
+		b.confirm = ""
 		b.notice = "Sent to " + msg.to + "."
 		if msg.err != nil {
 			b.notice = "Couldn't send: " + msg.err.Error()
 		}
 	case tea.KeyMsg:
-		if b.tab == 2 {
+		if msg.Type == tea.KeyCtrlC {
+			return b, tea.Quit
+		}
+		if b.tooSmall() {
+			if msg.String() == "q" && !b.filtering && b.tab != chatTab {
+				return b, tea.Quit
+			}
+			return b, nil
+		}
+		if b.filtering {
+			b.editFilter(msg)
+			return b, nil
+		}
+		if b.tab == chatTab {
 			switch msg.Type {
 			case tea.KeyEsc:
-				b.tab = 0
+				b.switchTab(agentsTab)
 			case tea.KeyEnter:
 				to, text, ok := parseChat(b.chat)
 				if !ok {
@@ -301,64 +654,113 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				b.chat = ""
 				return b, b.send(to, text)
-			case tea.KeyBackspace:
-				if r := []rune(b.chat); len(r) > 0 {
-					b.chat = string(r[:len(r)-1])
-				}
 			case tea.KeyTab:
-				b.tab = 0
-			case tea.KeyRunes, tea.KeySpace:
-				b.chat += string(msg.Runes)
-				if msg.Type == tea.KeySpace {
-					b.chat += " "
+				if !b.completeChat() {
+					b.switchTab(filesTab)
 				}
-			case tea.KeyCtrlC:
-				return b, tea.Quit
+			case tea.KeyShiftTab:
+				b.switchTab(feedTab)
+			default:
+				b.chat = editBoardText(b.chat, msg)
+				b.notice = ""
 			}
 			return b, nil
 		}
-		var picked *boardAgent
-		if b.sel < len(b.data.Agents) {
-			picked = &b.data.Agents[b.sel]
+		key := msg.String()
+		if b.timelineFor != "" && len(b.lines) == 0 {
+			b.closeTimeline()
+			if key == "esc" {
+				return b, nil
+			}
 		}
-		switch key := msg.String(); key {
-		case "q", "ctrl+c":
+		if key != "r" && b.confirm != "" {
+			b.confirm, b.notice = "", ""
+		}
+		switch key {
+		case "q":
 			return b, tea.Quit
 		case "tab":
-			b.tab = (b.tab + 1) % 3
-		case "1":
-			b.tab = 0
-		case "2":
-			b.tab = 1
-		case "3":
-			b.tab = 2
+			b.switchTab((b.tab + 1) % boardTabs)
+		case "shift+tab":
+			b.switchTab((b.tab + boardTabs - 1) % boardTabs)
+		case "1", "2", "3", "4", "5", "6":
+			b.switchTab(int(key[0] - '1'))
+		case "i":
+			b.switchTab(inboxTab)
+		case "esc":
+			if b.timelineFor != "" {
+				b.closeTimeline()
+			} else {
+				b.editFilter(msg)
+			}
+		case "/":
+			b.closeTimeline()
+			b.filtering, b.notice = true, ""
 		case "up", "k":
-			b.sel = max(b.sel-1, 0)
+			b.move(-1)
 		case "down", "j":
-			b.sel = min(b.sel+1, max(len(b.data.Agents)-1, 0))
-		case "m", "u":
-			if b.tab == 0 && picked != nil {
-				b.tab, b.chat = 2, "@"+picked.Session+" "
-				if key == "u" {
-					b.chat += "URGENT: " // the prefix `memro send --urgent` uses
-				}
+			b.move(1)
+		default:
+			if b.tab != agentsTab || len(b.lines) > 0 {
+				return b, nil
 			}
-		case "a", "d":
-			if b.tab != 0 || picked == nil {
-				break
+			picked := b.selected()
+			if picked == nil {
+				return b, nil
 			}
-			if !strings.HasPrefix(picked.State, "waiting") {
-				b.notice = picked.Session + " isn't waiting for you."
-				break
-			}
-			token := personToken(b.m.api)
-			if token == "" {
-				b.notice = "Sign in first: npx memro-cli login"
-				break
-			}
-			// The exact words memrod accepts as yes and no, like memro approve/deny.
-			return b, b.answer(token, picked.Session, map[string]string{"a": "yes", "d": "no"}[key])
+			return b.agentKey(key, picked)
 		}
+	}
+	return b, nil
+}
+
+func (b boardModel) agentKey(key string, picked *boardAgent) (tea.Model, tea.Cmd) {
+	switch key {
+	case "r":
+		if len(picked.holds) == 0 {
+			b.notice = picked.Session + " holds no files."
+			break
+		}
+		if b.confirm != picked.Session {
+			// Releasing someone's holds can let another agent overwrite their work: ask first.
+			b.confirm = picked.Session
+			b.notice = fmt.Sprintf("Release %d file(s) held by %s (%s)? Press r again to confirm.", len(picked.holds), picked.Session, picked.State)
+			return b, nil
+		}
+		b.confirm = ""
+		return b, b.release(picked.Session, picked.holds)
+	case "o":
+		if u := prToOpen(picked); u != "" {
+			b.notice = "Opening " + u
+			openURL(u)
+		} else {
+			b.notice = picked.Session + " has no pull request yet."
+		}
+	case "t":
+		b.timelineFor, b.notice = picked.Session, ""
+		return b, b.timeline(picked.Session)
+	case "m", "u":
+		if !validRecipient(picked.Session) {
+			b.notice = "Invalid agent name."
+			break
+		}
+		b.switchTab(chatTab)
+		b.chat = "@" + picked.Session + " "
+		if key == "u" {
+			b.chat += "URGENT: "
+		}
+	case "a", "d":
+		if !strings.HasPrefix(picked.State, "waiting") {
+			b.notice = picked.Session + " isn't waiting for you."
+			break
+		}
+		token := personToken(b.m.api)
+		if token == "" {
+			b.notice = "Sign in first: npx memro-cli login"
+			break
+		}
+		// The exact words memrod accepts as yes and no, like memro approve/deny.
+		return b, b.answer(token, picked.Session, map[string]string{"a": "yes", "d": "no"}[key])
 	}
 	return b, nil
 }
@@ -373,6 +775,51 @@ func (b boardModel) answer(token, to, verdict string) tea.Cmd {
 	}
 }
 
+// release frees an agent's file holds, as `memro release <file>` does.
+func (b boardModel) release(session string, holds []boardHold) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		n := 0
+		for _, h := range holds {
+			body := map[string]any{"lease_id": h.LeaseID, "resource": h.Resource, "session_id": h.Session, "status": "abandoned"}
+			if err := b.m.call(ctx, "/coordination/release", body, h.Session, nil); err != nil {
+				return released{session: session, n: n, err: err}
+			}
+			n++
+		}
+		return released{session: session, n: n}
+	}
+}
+
+func (b boardModel) timeline(session string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var out struct {
+			Timeline []struct {
+				At                              time.Time
+				Kind, Outcome, Resource, Detail string
+			} `json:"timeline"`
+		}
+		err := b.m.call(ctx, "/coordination/timeline?session="+url.QueryEscape(session)+"&limit=20", nil, "", &out)
+		var lines []string
+		for _, e := range out.Timeline {
+			line := e.At.Local().Format("15:04") + "  " + e.Kind
+			for _, part := range []string{e.Outcome, e.Resource} {
+				if part != "" {
+					line += " · " + part
+				}
+			}
+			if e.Detail != "" {
+				line += "  " + e.Detail
+			}
+			lines = append(lines, line)
+		}
+		return timelineLoaded{session: session, lines: lines, err: err}
+	}
+}
+
 func (b boardModel) send(to, text string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -383,11 +830,15 @@ func (b boardModel) send(to, text string) tea.Cmd {
 }
 
 func (b boardModel) View() string {
-	width := b.width
-	if width <= 0 {
-		width = 100
+	width, _ := b.dimensions()
+	if b.tooSmall() {
+		return ansi.Truncate("Enlarge terminal · Ctrl+C quit", width, "…")
 	}
-	tabs := []string{"1 Agents", "2 Feed", "3 Chat"}
+	inbox := "6 Inbox"
+	if n := len(b.data.Inbox); n > 0 {
+		inbox = fmt.Sprintf("6 Inbox (%d)", n)
+	}
+	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts", inbox}
 	var head []string
 	for i, t := range tabs {
 		if i == b.tab {
@@ -396,21 +847,15 @@ func (b boardModel) View() string {
 			head = append(head, styleTab.Render(t))
 		}
 	}
-	status := styleDim.Render("updated " + b.updated.Format("15:04:05"))
+	mode := "polling"
+	if b.live {
+		mode = "live"
+	}
+	status := styleDim.Render(mode + " · updated " + b.updated.Format("15:04:05"))
 	if b.err != nil {
 		status = styleWaiting.Render("can't reach Memro: " + boardClip(b.err.Error(), 60))
 	}
-	var body string
-	switch b.tab {
-	case 0:
-		body = renderAgents(b.data.Agents, width, b.sel) + "\n" + styleDim.Render(b.notice)
-	case 1:
-		body = renderFeed(b.data.Messages, width, 30)
-	case 2:
-		body = renderFeed(b.data.Messages, width, 8) + "\n> " + b.chat + "▏\n" + styleDim.Render(cmp(b.notice, "@agent message, then Enter · Esc to leave"))
-	}
-	help := styleDim.Render("Tab or 1-3 switch · ↑↓ pick · a approve · d deny · m message · u urgent · q quit")
-	return styleTitle.Render("Memro board") + "  " + strings.Join(head, "") + "  " + status + "\n" + body + "\n" + help + "\n"
+	return b.screen(b.header(tabs, head, status, width))
 }
 
 // runBoard starts the live board, or prints the agents once when output isn't
@@ -430,6 +875,24 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120, -1))
 		return err
 	}
-	_, err := tea.NewProgram(boardModel{m: m}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	events := make(chan streamEvent, 1)
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go streamChanges(streamCtx, m, events)
+	_, err := tea.NewProgram(boardModel{m: m, events: events}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
+}
+
+// openURL opens a checked link in the default browser, without a shell.
+func openURL(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	_ = cmd.Start()
 }

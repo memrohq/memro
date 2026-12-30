@@ -385,6 +385,9 @@ func (s *Server) RunHourlyJobs(ctx context.Context) {
 		if err := s.store.PruneMemoryRecallCounts(ctx, time.Now().AddDate(0, 0, -requestLogDays)); err != nil && ctx.Err() == nil {
 			slog.Warn("memory recall count prune", "err", err)
 		}
+		if _, err := s.store.DeleteExpiredWorkingMemory(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("working memory prune", "err", err)
+		}
 		if err := s.store.SnapshotStoredTokens(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("stored tokens snapshot", "err", err)
 		}

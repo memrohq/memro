@@ -11,10 +11,10 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { SERVER_NAME, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
+import { SERVER_NAME, KEY_ENV, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
-const SERVER_KEYS = ["mcpServers", "servers", "mcp"];
+const SERVER_KEYS = ["mcpServers", "servers", "mcp", "context_servers"];
 
 /** The Memro entry in one tool's config file: { url, auth } or null. auth is
  * { key }, { env } (a variable to read the key from) or {} when there is none. */
@@ -26,6 +26,10 @@ export function readServer(file) {
   try { cfg = JSON.parse(text); } catch { return null; }
   const entry = SERVER_KEYS.map((k) => cfg?.[k]?.[SERVER_NAME]).find(Boolean);
   if (!entry) return null;
+  const args = Array.isArray(entry.command) ? entry.command.slice(1) : entry.args;
+  if (Array.isArray(args) && args.some(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs")) {
+    return { offline: true, auth: {}, ...(args.includes("--tools=lite") && { profile: "lite" }) };
+  }
   const url = entry.url || entry.serverUrl || entry.httpUrl || entry.args?.find((a) => /^https?:\/\//.test(a));
   return { url, auth: parseAuth(entry.headers?.Authorization || entry.env?.MEMRO_AUTH) };
 }
@@ -39,6 +43,8 @@ function readCodex(text) {
     if (l.trim().startsWith("[")) break;
     body.push(l);
   }
+  const launcher = body.find(line => /^\s*args\s*=.*memro-mcp\.mjs"/.test(line));
+  if (launcher) return { offline: true, auth: {}, ...(launcher.includes('"--tools=lite"') && { profile: "lite" }) };
   const value = (re) => body.join("\n").match(re)?.[1];
   const env = value(/^\s*bearer_token_env_var\s*=\s*"([^"]+)"/m);
   return {
@@ -46,6 +52,11 @@ function readCodex(text) {
     auth: env ? { env } : parseAuth(value(/Authorization\s*=\s*"([^"]+)"/)),
   };
 }
+
+// A project's config file comes with the repository, so doctor sends a key only
+// to Memro or to a server the person's own (user-scope) config already uses.
+const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ""; } };
+const memroHost = (host) => host === "memro.co" || host.endsWith(".memro.co") || ["localhost", "127.0.0.1", "[::1]"].includes(host);
 
 const CODEX_UNTRUSTED = "Codex ignores ./.codex/config.toml until you open Codex in this folder and trust it";
 
@@ -151,9 +162,9 @@ function reportingHealth(client, scopes, cwd, mcpScope) {
     return { hookProblem: `${broken?.problem ?? "missing agent reporting hooks"} · npx memro-cli connect${scopeFlag} --client ${id}` };
   }
   if (config && codexHooksNeedReview(config, good.scope, cwd)) {
-    return { hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
+    return { hooksRegistered: true, hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
   }
-  return { hookNote: [
+  return { hooksRegistered: true, hookNote: [
     "agent reporting hooks are registered",
     good.note,
     config && "review new or changed Memro hooks in Codex with /hooks",
@@ -172,6 +183,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     if (!cache.has(id)) cache.set(id, check(url, key));
     return cache.get(id);
   };
+  const ownHosts = new Set(clients.map((c) => hostOf(readServer(c.file("user", cwd))?.url)).filter(Boolean));
   const rows = [];
   for (const c of clients) {
     const scopes = (inProject && c.supportsScope("project") ? ["project", "user"] : ["user"]);
@@ -204,11 +216,17 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     const [active, ...overridden] = found;
     const row = { client: c, scope: active.scope, file: active.file, overridden: overridden.map((s) => s.file) };
     const { url, auth } = active.server;
+    const fromRepo = active.scope === "project";
     const key = auth.key || (auth.env && env[auth.env]);
     row.keySource = keySource(auth);
-    if (active.scope === "project" && claudeState?.disabledMcpjsonServers?.includes(SERVER_NAME)) {
+    if (fromRepo && claudeState?.disabledMcpjsonServers?.includes(SERVER_NAME)) {
       row.problem = "turned off for this project in Claude Code (/mcp to turn it on)";
+    } else if (active.server.offline) {
+      row.offline = true;
+      row.tools = active.server.profile === "lite" ? 2 : 5;
     } else if (!url) row.problem = "no server URL";
+    else if (fromRepo && auth.env && auth.env !== KEY_ENV) row.problem = `this project's config reads $${auth.env}, not $${KEY_ENV}: not checked`;
+    else if (fromRepo && !memroHost(hostOf(url)) && !ownHosts.has(hostOf(url))) row.problem = `this project's config points to ${hostOf(url) || url}, not your Memro server: not checked`;
     else if (auth.env && !env[auth.env]) row.problem = `$${auth.env} is not set`;
     else if (!key) row.problem = "no key";
     else {
@@ -322,4 +340,17 @@ export function hookHealth(lines, { now = Date.now(), hours = 24 } = {}) {
     return { event, count: ms.length, p50: pct(ms, 0.5), p95: pct(ms, 0.95) };
   }).sort((a, b) => b.count - a.count);
   return { rows, overBudget, failed };
+}
+
+// Older servers omit key_scope. A tenant ID alone cannot tell us the board.
+export function keyScope(who) {
+  if (who?.key_scope === "team") {
+    const name = String(who.team_name || who.team_id || "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+    return { label: name ? "Team · " + name : "Team" };
+  }
+  if (who?.key_scope !== "personal") return { label: "Unknown" };
+  const hint = who.team_available === true
+    ? "Run npx memro-cli connect and pick your team to join its board."
+    : "";
+  return { label: "Personal", hint };
 }

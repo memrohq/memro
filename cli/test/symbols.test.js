@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v1", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v8", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -215,4 +215,118 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   const logs = fs.readFileSync(path.join(process.env.MEMRO_HOOKS_DIR, "log.jsonl"), "utf8");
   assert.equal(logs.split("budget exhausted").length - 1, 1);
   assert.ok(!logs.includes(root));
+});
+
+test("Go pointer receivers and JavaScript generators change the caller contract", () => {
+  for (const [file, signature] of [
+    ["store.go", "package db\nfunc (s @Store[T]) Get(key string) string { return key }"],
+    ["store.go", "package db\nfunc (@Store) Get(key string) string { return key }"],
+    ["items.js", "export function@ items() {}"],
+    ["items.js", "export class Bucket { async @items() {} }"],
+    ["items.js", "export const items = function@ () {};"],
+    ["items.js", "export const items = function@ iterate() {};"],
+  ]) {
+    const before = signature.replace("@", ""), after = signature.replace("@", "*");
+    const declaration = source => symbolsInFile({ file, after: source }).find(r => r.name === "Get" || r.name === "items");
+    const plain = declaration(before);
+    const [changed] = symbolsInFile({ file, before, after });
+    assert.deepEqual(changed?.changes, ["modifiers"], signature);
+    assert.equal(changed.contract_changed, true);
+    assert.ok(changed.contract_id && plain.contract_id);
+    assert.notEqual(changed.contract_id, plain.contract_id, signature);
+    assert.equal(changed.contract_id, declaration(after).contract_id, signature);
+  }
+});
+
+test("renaming a receiver is quiet and a generator rename keeps its old caller name", () => {
+  const before = "package db\nfunc (s *Store[T]) Get() {}";
+  assert.deepEqual(symbolsInFile({ file: "db.go", before, after: before.replace("s *", "db *") }), []);
+  const [renamed] = symbolsInFile({ file: "items.js", before: "export function* items() {}", after: "export function* entries() {}" });
+  assert.equal(renamed.previous_name, "items");
+  assert.equal(renamed.contract_id, undefined);
+});
+
+test("parenthesized Go receivers identify distinct declarations across branch reorderings", () => {
+  const file = "lib/lib.go";
+  const method = (name, arg) => "func (r (*" + name + ")) Load(x " + arg + ") {}\n";
+  const before = method("Reader", "int") + method("Writer", "int");
+  const [a] = symbolsInFile({ file, before, after: method("Writer", "int") + method("Reader", "string") });
+  const [b] = symbolsInFile({ file, before, after: method("Reader", "int") + method("Writer", "string") });
+  assert.equal(a.owner, "Reader");
+  assert.equal(b.owner, "Writer");
+  assert.notEqual(a.contract_id, b.contract_id);
+  const [normal] = symbolsInFile({ file, after: "func (r *Reader) Load(x string) {}" });
+  assert.equal(a.contract_id, normal.contract_id);
+});
+
+for (const [label, file, plain, variant] of [
+  ["Go receiver bindings", "pair.go",
+    "func (r Pair[A,B]) Get(x string) A { panic(0) }",
+    "func (r Pair[B,A]) Get(x string) A { panic(0) }"],
+  ["JavaScript private methods", "api.js",
+    "export class API { static *Get(x,y) {} }",
+    "export class API { static *#Get(x,y) {} }"],
+  ["Python method decorators", "api.py",
+    "class API:\n    def Get(self, x, y): pass",
+    "class API:\n    @staticmethod\n    def Get(self, x, y): pass"],
+  ["stacked Python decorators", "api.py",
+    "@wrap(\n    1\n)\n@trace\nasync def Get(x): pass",
+    "@wrap(\n    2\n)\n@trace\nasync def Get(x): pass"],
+]) {
+  test(label + " distinguish otherwise matching declarations", () => {
+    const get = (after, before = "") => symbolsInFile({ file, before, after }).find(row => row.name === "Get");
+    const a = get(plain), b = get(variant), change = get(variant, plain);
+    assert.ok(a?.contract_id && b?.contract_id);
+    assert.notEqual(a.contract_id, b.contract_id);
+    assert.equal(change.contract_id, b.contract_id);
+    assert.ok(change.changes.includes("modifiers"));
+    if (file === "api.js") assert.ok(change.changes.includes("unexported"));
+    assert.doesNotMatch(JSON.stringify(b), /staticmethod|wrap|trace|\[B,A\]/);
+  });
+}
+
+for (const [file, source] of [
+  ["api.ts", (field, arg, body) => `export class API { value: ${field}; constructor(x: ${arg}) { ${body} } }`],
+  ["api.py", (field, arg, body) => `from __future__ import annotations\nclass API:\n    value: ${field}\n    def __init__(self, x: ${arg}): ${body}\n`],
+]) {
+  test(file + " class IDs include constructor signatures but exclude their bodies", () => {
+    const before = source("number", "number", "work()");
+    const change = (arg, body = "work()") => symbolsInFile({ file, before, after: source("string", arg, body) })
+      .find(row => row.name === "API");
+    const caller = change("string"), other = change("boolean");
+    assert.ok(caller.contract_id && other.contract_id);
+    assert.notEqual(caller.contract_id, other.contract_id);
+    assert.equal(change("string", "other()").contract_id, caller.contract_id);
+    const changes = after => symbolsInFile({ file, before, after }).some(row => row.name === "API");
+    assert.equal(changes(source("number", "boolean", "work()")), true);
+    assert.equal(changes(source("number", "number", "other()")), false);
+  });
+}
+
+test("switching a function expression to an arrow changes the contract for new callers", () => {
+  const file = "factory.js";
+  const before = "export const make = function(x) {};";
+  const regular = "export const make = function(x, y) {};";
+  const arrow = "export const make = (x, y) => {};";
+  const id = after => symbolsInFile({ file, before, after })[0].contract_id;
+  assert.ok(id(regular) && id(arrow));
+  assert.notEqual(id(regular), id(arrow));
+  const [onlyForm] = symbolsInFile({ file, before: regular, after: arrow });
+  assert.deepEqual(onlyForm.changes, ["modifiers"]);
+  assert.equal(onlyForm.contract_id, id(arrow));
+  assert.equal(id(regular.replace("{}", "{ work(); }")), id(regular));
+});
+
+test("TypeScript callable return annotations keep their result and separate body edits", () => {
+  const file = "load.ts";
+  const signature = (arg, result, value) =>
+    `export function load(x: ${arg}): () => ${result} { return () => ${value}; }`;
+  const before = signature("number", "number", "1");
+  const a = signature("string", "number", "1");
+  const b = signature("string", "string", "'one'");
+  const row = (before, after) => symbolsInFile({ file, before, after })[0];
+  assert.ok(row(before, a).contract_id && row(before, b).contract_id);
+  assert.notEqual(row(before, a).contract_id, row(before, b).contract_id);
+  assert.deepEqual(row(a, b).changes, ["return_type"]);
+  assert.deepEqual(row(a, signature("string", "number", "2")).changes, ["body"]);
 });

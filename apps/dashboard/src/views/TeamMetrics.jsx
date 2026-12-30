@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Empty, Icon, PageHeader, Panel, Skeleton } from "../components/ui";
 import { api } from "../lib/api";
+import { csvCell } from "../lib/csv";
 
 const CONFLICTS = new Set(["warn", "shared-edit", "conflict-pair-notified", "push-overlap-warned", "unclaimed-write", "deny", "git-deny"]);
 const isoDay = (date) => date.toISOString().slice(0, 10);
@@ -33,11 +34,7 @@ function Trend({ days, completed, conflicts }) {
 }
 
 function downloadCSV(rows, spend, filename) {
-	const cell = (value) => {
-		let text = String(value ?? "");
-		if (/^[=+\-@]/.test(text)) text = `'${text}`;
-		return `"${text.replaceAll('"', '""')}"`;
-	};
+	const cell = csvCell;
 	const lines = ["type,date,person,project,task,completed_tasks,conflict_events,usd", ...rows.map((r) => ["daily", r.day, "", "", "", r.completed, r.conflicts, ""].map(cell).join(","))];
 	for (const row of spend?.by_person || []) lines.push(["person", "", row.person_id, "", "", "", "", row.usd].map(cell).join(","));
 	for (const row of spend?.by_agent || []) lines.push(["agent", "", row.agent_id, "", "", "", "", row.usd].map(cell).join(","));

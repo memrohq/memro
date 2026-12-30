@@ -33,8 +33,12 @@ type Presence struct {
 }
 
 // ReplacePresence makes rows the whole of what a machine holds now.
-func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence) error {
+func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, rows []Presence, userIDs ...*uuid.UUID) error {
 	machine = NormalizeMachineID(machine)
+	var userID *uuid.UUID
+	if len(userIDs) > 0 {
+		userID = userIDs[0]
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -43,8 +47,8 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 	if _, err := tx.Exec(ctx, `DELETE FROM coordination_presence WHERE scope_key = $1 AND machine_id = $2`, scopeKey, machine); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key, machine_id, updated_at)
-		VALUES ($1, $2, NOW()) ON CONFLICT (scope_key, machine_id) DO UPDATE SET updated_at=NOW()`, scopeKey, machine); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key, machine_id, updated_at, user_id)
+		VALUES ($1, $2, NOW(), $3) ON CONFLICT (scope_key, machine_id) DO UPDATE SET updated_at=NOW(), user_id=EXCLUDED.user_id`, scopeKey, machine, userID); err != nil {
 		return err
 	}
 	if len(rows) > 0 {
@@ -79,8 +83,12 @@ func (s *Store) ReplacePresence(ctx context.Context, scopeKey, machine string, r
 
 // ReplacePresenceInScopes atomically replaces one machine's team and project
 // presence snapshot while retaining the team heartbeat used by command runners.
-func (s *Store) ReplacePresenceInScopes(ctx context.Context, teamScope, machine string, scopedRows map[string][]Presence, projectScopes []string) error {
+func (s *Store) ReplacePresenceInScopes(ctx context.Context, teamScope, machine string, scopedRows map[string][]Presence, projectScopes []string, userIDs ...*uuid.UUID) error {
 	machine = NormalizeMachineID(machine)
+	var userID *uuid.UUID
+	if len(userIDs) > 0 {
+		userID = userIDs[0]
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -98,8 +106,8 @@ func (s *Store) ReplacePresenceInScopes(ctx context.Context, teamScope, machine 
 	}
 	now := time.Now()
 	for _, scope := range append([]string{teamScope}, projectScopes...) {
-		if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key,machine_id,updated_at) VALUES($1,$2,$3)
-			ON CONFLICT(scope_key,machine_id) DO UPDATE SET updated_at=EXCLUDED.updated_at`, scope, machine, now); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_machine_syncs(scope_key,machine_id,updated_at,user_id) VALUES($1,$2,$3,$4)
+			ON CONFLICT(scope_key,machine_id) DO UPDATE SET updated_at=EXCLUDED.updated_at,user_id=EXCLUDED.user_id`, scope, machine, now, userID); err != nil {
 			return err
 		}
 	}

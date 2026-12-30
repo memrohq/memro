@@ -18,6 +18,8 @@ var (
 	TenantsCreated          = counter("memro_tenants_created_total", "Total tenants created")
 	SearchCacheHits         = counter("memro_search_cache_hits_total", "Search result cache hits")
 	SearchCacheMisses       = counter("memro_search_cache_misses_total", "Search result cache misses")
+	SearchQueued            = counter("memro_search_queued_total", "Searches that waited for a free slot (#520)")
+	SearchBusy              = counter("memro_search_busy_total", "Searches refused after waiting their whole turn (#520)")
 	GraphViewCacheHits      = counter("memro_graph_view_cache_hits_total", "Dashboard memory graph cache hits")
 	GraphViewCacheMisses    = counter("memro_graph_view_cache_misses_total", "Dashboard memory graph cache misses")
 	RateLimitHits           = counter("memro_rate_limit_hits_total", "Requests rejected by the rate limiter")
