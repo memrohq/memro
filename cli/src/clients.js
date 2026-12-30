@@ -715,6 +715,54 @@ export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) 
   return true;
 }
 
+// --- /memro command (Claude Code) and $memro skill (Codex) --------------------------------------
+
+export const BOARD_COMMAND_MARKER = "<!-- memro:command -->";
+export const BOARD_COMMAND_CONTENT = `---
+name: memro
+description: Show active agents when the user asks for the Memro board.
+---
+
+${BOARD_COMMAND_MARKER}
+In an interactive terminal, run \`npx memro-cli board\` to open the live board.
+Without a TTY or if the board fails to open, run \`npx memro-cli agents\` for a snapshot.
+Tell the user how to open the live view in their own terminal.
+`;
+
+export const BOARD_COMMAND_TARGETS = {
+  "claude-code": (scope = "user", cwd = process.cwd()) =>
+    path.join(scope === "project" ? path.join(cwd, ".claude") : path.join(home(), ".claude"), "commands", "memro.md"),
+  codex: (scope = "user", cwd = process.cwd()) =>
+    path.join(scope === "project" ? cwd : home(), ".agents", "skills", "memro", "SKILL.md"),
+};
+
+export const boardCommandFile = (scope = "user", cwd = process.cwd(), tool = "claude-code") =>
+  BOARD_COMMAND_TARGETS[tool]?.(scope, cwd) ?? null;
+
+/** Install the board shortcut for Claude Code or Codex, leaving any
+ * user-written command file untouched. */
+export function installBoardCommand({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+  const file = boardCommandFile(scope, cwd, tool);
+  if (!file) return null;
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (entry && !entry.isFile()) return { file, status: "kept-own" };
+  const before = entry ? fs.readFileSync(file, "utf8") : null;
+  if (entry && !before.includes(BOARD_COMMAND_MARKER)) return { file, status: "kept-own" };
+  if (before === BOARD_COMMAND_CONTENT) return { file, status: "unchanged" };
+  writeFileSafely(file, BOARD_COMMAND_CONTENT);
+  return { file, status: before ? "updated" : "added" };
+}
+
+/** Remove the Memro-managed `/memro` command file; true if removed. */
+export function removeBoardCommand({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+  const file = boardCommandFile(scope, cwd, tool);
+  if (!file || !lstat(file)?.isFile()) return false;
+  const text = fs.readFileSync(file, "utf8");
+  if (!text.includes(BOARD_COMMAND_MARKER)) return false;
+  fs.rmSync(file);
+  return true;
+}
+
 function stdioEntry(id, stdio) {
   if (id === "opencode") return { type: "local", enabled: true, command: [stdio.command, ...stdio.args] };
   if (id === "vscode" || id === "claude-code") return { type: "stdio", ...stdio };

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
+import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, BOARD_COMMAND_TARGETS, installBoardCommand, removeBoardCommand, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
@@ -967,6 +967,18 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
     ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
 }
 
+function setupBoardCommand(c, scope, cwd, width) {
+  if (!BOARD_COMMAND_TARGETS[c.id]) return;
+  try {
+    const cmd = installBoardCommand({ scope, cwd, tool: c.id });
+    const slash = c.id === "codex" ? "$memro" : "/memro";
+    const what = cmd.status === "kept-own" ? `kept your custom ${slash} command` : `live board command (${slash})`;
+    ui.ok("".padEnd(width), `${formatPath(cmd.file, scope, cwd)}  ${what}`);
+  } catch (err) {
+    ui.warn(`Could not install the board command for ${c.name}. ${err.message}`);
+  }
+}
+
 function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set() }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
@@ -1006,6 +1018,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
       ok++;
       const what = !opts.memory ? "Local coordination" : hooked.has(c.id) ? "Local memory and coordination" : "Local memory";
       ui.ok(c.name.padEnd(width), what + (lite ? " · Lite" : ""));
+      setupBoardCommand(c, scope, cwd, width);
     } catch (err) {
       ui.fail(c.name.padEnd(width), err.message);
     }
@@ -1301,6 +1314,7 @@ async function connect(opts) {
       if (opts.memory && c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
+      setupBoardCommand(c, scope, cwd, width);
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
         if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
@@ -2222,6 +2236,13 @@ async function disconnect(opts) {
       if (c.remove({ scope, cwd })) console.log(`  ✔ Removed from ${c.name} (${scope})`);
       if (HOOK_TARGETS[c.id] && removeHooks({ scope, cwd, tool: c.id })) console.log(`  ✔ Removed the ${c.name} edit hooks (${scope})`);
       if (c.id === "claude-code" && removeMemoryTools({ scope, cwd })) console.log(`  ✔ Removed Memro's pre-approved tools from ${c.name} (${scope})`);
+      try {
+        if (BOARD_COMMAND_TARGETS[c.id] && removeBoardCommand({ scope, cwd, tool: c.id })) {
+          console.log(`  ✔ Removed the Memro board shortcut from ${c.name} (${scope})`);
+        }
+      } catch (err) {
+        ui.warn(`Could not remove the board shortcut for ${c.name}. ${err.message}`);
+      }
       if (c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile && uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter })) {
