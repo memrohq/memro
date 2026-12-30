@@ -162,9 +162,9 @@ function reportingHealth(client, scopes, cwd, mcpScope) {
     return { hookProblem: `${broken?.problem ?? "missing agent reporting hooks"} · npx memro-cli connect${scopeFlag} --client ${id}` };
   }
   if (config && codexHooksNeedReview(config, good.scope, cwd)) {
-    return { hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
+    return { hooksRegistered: true, hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
   }
-  return { hookNote: [
+  return { hooksRegistered: true, hookNote: [
     "agent reporting hooks are registered",
     good.note,
     config && "review new or changed Memro hooks in Codex with /hooks",

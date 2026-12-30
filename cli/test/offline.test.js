@@ -191,3 +191,23 @@ test("offline CLI does not acknowledge a truncated memory", async (t) => {
   const found = await run(process.env, "recall", "overflow");
   assert.doesNotMatch(found.stdout, /overflow/);
 });
+
+test("offline doctor distinguishes coordination-only hooks from a local memory server", async (t) => {
+  const coordinator = await serve({ port: 0, cloud: null });
+  t.after(() => coordinator.close());
+  const env = { ...process.env, MEMRO_TEST_CWD: home };
+  const client = ["--client", "claude-code"];
+  const setup = await run(env, "connect", "--offline", ...client, "--no-memory");
+  assert.equal(setup.status, 0, setup.stderr);
+  const hooks = await run(env, "doctor", ...client);
+  assert.equal(hooks.status, 0, hooks.stderr + hooks.stdout);
+  assert.match(hooks.stdout, /Claude Code +coordination only/);
+  assert.doesNotMatch(hooks.stdout, /MCP not configured/);
+
+  const enabled = await run(env, "connect", "--offline", ...client);
+  assert.equal(enabled.status, 0, enabled.stderr);
+  const memory = await run(env, "doctor", ...client);
+  assert.equal(memory.status, 0, memory.stderr + memory.stdout);
+  assert.match(memory.stdout, /Claude Code .*local stdio .*2 tools/);
+  assert.doesNotMatch(memory.stdout, /coordination only|MCP not configured/);
+});
