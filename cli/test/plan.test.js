@@ -133,7 +133,7 @@ test("plan warnings reflect both planned and active edits in either claim order"
 });
 
 test("plan from a folder of repos groups each path by its repo (#492)", () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "memro-plan-roots-"));
+  const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-plan-roots-")));
   for (const repo of ["api", "web"]) fs.mkdirSync(path.join(top, repo, ".git"), { recursive: true });
   const roots = planRoots(["api/src", "web/app.js,api/README.md"], top);
   assert.deepEqual([...roots.keys()].sort(), [path.join(top, "api"), path.join(top, "web")]);
@@ -216,4 +216,45 @@ test("file order groups exact holds and leaves the rest of a directory unassigne
   assert.doesNotMatch(note, /src\/c\.js/);
   assert.doesNotMatch(planPrompt({ ...options, paths: ["src"] }), /should go first/);
   assert.equal(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), "");
+});
+
+test("explicit plans resolve from the calling directory and stay inside the Git workspace", (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-scope-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const repo = path.join(home, "repo");
+  const sibling = path.join(home, "sibling");
+  const cwd = path.join(repo, "src");
+  for (const dir of [cwd, path.join(repo, ".git"), path.join(sibling, ".git")]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(sibling, path.join(cwd, "external"), process.platform === "win32" ? "junction" : "dir");
+  const nested = path.join(repo, "nested");
+  fs.mkdirSync(path.join(nested, ".git"), { recursive: true });
+  fs.symlinkSync(nested, path.join(cwd, "alias"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(planRoots(["alias/new.js", "../nested/readme.md"], cwd).get(nested),
+    [path.join(nested, "new.js"), path.join(nested, "readme.md")]);
+  assert.deepEqual(normalizePlanPaths(planRoots(["new.js", "../README.md"], cwd).get(repo), repo), ["src/new.js", "README.md"]);
+  for (const file of ["../../sibling/x", path.join(sibling, "x"), "external/new/x"]) {
+    assert.throws(() => planRoots([file], cwd), /outside the current Git workspace/);
+  }
+});
+
+test("plans above Git group aliases by real checkout and reject dangling links", (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-alias-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const a = path.join(home, "a"), b = path.join(home, "b");
+  for (const repo of [a, b]) fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(b, "src"));
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(b, path.join(home, "alias"), kind);
+  assert.deepEqual(planRoots([path.join(home, "alias/new.js")], b), new Map([[b, [path.join(b, "new.js")]]]));
+  const legacy = path.join(b, "src,legacy");
+  fs.mkdirSync(legacy);
+  fs.symlinkSync(legacy, path.join(b, "compat"), kind);
+  const paths = normalizePlanPaths(planRoots(["compat/new.js"], b).get(b), b);
+  assert.deepEqual(decodePlan(encodePlan({ paths })).paths, ["src,legacy/new.js"]);
+  fs.symlinkSync(path.join(b, "src"), path.join(a, "link"), kind);
+  assert.deepEqual(planRoots(["a/link/y", "alias/x", "b/z"], home),
+    new Map([[b, [path.join(b, "src/y"), path.join(b, "x"), path.join(b, "z")]]]));
+  fs.symlinkSync(path.join(b, "missing"), path.join(a, "dangling"), kind);
+  assert.throws(() => planRoots(["a/dangling/new.js"], home), /ENOENT/);
+  assert.throws(() => planRoots(["dangling"], a), /ENOENT/);
 });
