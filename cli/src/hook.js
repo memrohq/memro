@@ -864,9 +864,14 @@ export function testsDecideExit(command = "", failed = false) {
     .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
     .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
   const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
-  // A nonzero exit only identifies the failed test if it ran alone.
-  // Even with errexit, an earlier or later command can be the failure.
-  if (failed && parts.filter((p, i) => i % 2 === 0 && p.trim()).length !== 1) return false;
+  if (failed) {
+    // Only a test can fail after simple shell option setup with an
+    // optional failure-only exit. Other commands can fail independently.
+    const simple = plain.trim().replace(/;\s*$/, "")
+      .replace(/^(?:set\s+-[eu]+\s*[;\n]\s*)+/, "")
+      .replace(/\s*\|\|\s*exit\s+(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$/, "");
+    if (/[;&|\n]/.test(simple) || !isTestCommand(simple)) return false;
+  }
   let pipefail = false, stopsOnError = false;
   const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
   for (let i = 0; i < parts.length; i += 2) {
