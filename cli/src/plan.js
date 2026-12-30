@@ -125,7 +125,7 @@ const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
 // Include our own leases here. Both agents should see the same order, even
 // though each omits its own plan from the list of competing sessions.
-function fileOrder(overlaps, claims, repo, repoID) {
+export function planFileOrder(overlaps, claims, repo, repoID) {
   if (!repo || !overlaps.length) return [];
   const files = new Set(overlaps.flatMap(row => row.overlaps.map(pair => pair.planned)));
   const holders = new Map();
@@ -177,7 +177,7 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
       : row.plan ? "is planning overlapping files" : "has an overlapping claim";
     notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}.${reply}`);
   }
-  const order = fileOrder(overlaps, claims, repo, repoID);
+  const order = planFileOrder(overlaps, claims, repo, repoID);
   if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
   notes.push(...order);
   return notes.join("\n");

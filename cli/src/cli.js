@@ -17,7 +17,7 @@ import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
-import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
+import { encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
@@ -1670,11 +1670,16 @@ async function planIn(opts, cwd) {
     const response = await request(api, activeRoute, { key });
     if (response.ok) active = response.data;
   }
-  const overlaps = planOverlaps({ paths, claims: active?.claims || [], session: identity.session, caller, repo: repoOf(cwd), repoID: planRepo });
+  const claims = active?.claims || [];
+  const repo = repoOf(cwd);
+  const overlaps = planOverlaps({ paths, claims, session: identity.session, caller, repo, repoID: planRepo });
+  const order = planFileOrder(overlaps, claims, repo, planRepo);
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
-    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate via memro send.`);
+    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}.`);
   }
+  if (order.length) console.log(order.join("\n"));
+  else if (overlaps.length) console.log("Work on another part first or coordinate via memro send.");
 }
 
 /** List, edit or delete the repo's rules in .memro/rules.md, the ones every

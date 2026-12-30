@@ -24,7 +24,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, sharesIntents, turnLines, workingNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, testsDecideExit, whereOf } = await import("../src/hook.js");
-const { writeState } = await import("../src/status.js");
+const { writeState, setConflicts } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -311,20 +311,51 @@ test("stuck notes wait through tools and Stop, then reach the next prompt once",
   assert.doesNotMatch(await prompt(), /waits for db/);
 });
 
-test("predictions wait through tools and Stop, then repeat only when the peer's ranges change", async () => {
+test("a cached conflict reaches an active Codex once, even without an inbox message", async () => {
+  serve(inbox([]));
+  const post = ev("PostToolUse", { tool_name: "Bash", tool_input: { command: "node --test" } });
+  const session = sessionOf(post, "codex");
+  await handle(ev("UserPromptSubmit"), cfg, "codex");
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "shop/src/format.js", lines: "3-5" }] }]);
+  const first = await handle(post, cfg, "codex");
+  assert.equal(first?.hookSpecificOutput?.hookEventName, "PostToolUse");
+  assert.match(first.hookSpecificOutput.additionalContext, /conflict with codex:peer.*format\.js:3-5/);
+  assert.equal(first.hookSpecificOutput.permissionDecision, undefined);
+  assert.equal(first.systemMessage, undefined);
+  assert.doesNotMatch(JSON.stringify(await handle(post, cfg, "codex")), /format\.js/);
+  assert.doesNotMatch(JSON.stringify(await handle(ev("UserPromptSubmit"), cfg, "codex")), /format\.js/);
+});
+
+test("status events and denied edits leave the prediction for a deliverable hook", async () => {
+  const input = edit("/x/a.js");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle({ ...input, tool_name: "Read" }, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/board.go", lines: "1-3" }] }]);
+  serve(() => ({ granted: false, holder_session: "codex", holder_resource: "/x", intent: `refactor x [${ROOT_CHECKOUT}]` }));
+  assert.doesNotMatch(JSON.stringify(await handle({ ...input, status_only: true }, cfg)), /board\.go/);
+  const denied = await handle(input, cfg);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.doesNotMatch(JSON.stringify(denied), /board\.go/);
+  const read = await handle({ ...input, tool_name: "Read" }, cfg);
+  assert.match(read?.hookSpecificOutput?.additionalContext ?? "", /board\.go:1-3/);
+});
+
+test("predictions share tool context with messages, never wake at Stop and fall back to prompts", async () => {
   const prediction = (id, range, sender = "codex:peer") => ({ id, session_id: sender,
     intent: `Memro predicts a real merge conflict with codex:peer (feature) in repo/board.go:${range}. Work on another task first.` });
-  serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts")]));
-  for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
-    const out = await handle(ev(event, { tool_name: "Read" }), cfg);
-    assert.doesNotMatch(JSON.stringify(out), /board\.go/);
-    assert.notEqual(out?.decision, "block");
-  }
+  serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts"),
+    { id: "note", session_id: "codex:other", intent: "tests passed" }]));
+  const first = await handle(ev("PreToolUse", { tool_name: "Read" }), cfg);
+  const context = first.hookSpecificOutput.additionalContext;
+  assert.match(context, /conflict with codex:peer.*board\.go/);
+  assert.equal(context.match(/board\.go/g).length, 1);
+  assert.match(context, /tests passed/);
+  assert.doesNotMatch(first.systemMessage, /board\.go/);
   const prompt = async () => (await handle(ev("UserPromptSubmit"), cfg))?.hookSpecificOutput?.additionalContext || "";
-  const first = await prompt();
-  assert.match(first, /conflict with codex:peer.*board\.go/);
-  assert.equal(first.match(/board\.go/g).length, 1);
+  assert.doesNotMatch(await prompt(), /board\.go/);
   serve(inbox([prediction("c", "4-7,10-12")]));
+  assert.notEqual((await handle(ev("Stop"), cfg))?.decision, "block");
   assert.match(await prompt(), /board\.go:4-7,10-12/, "changed line ranges are a new warning");
   serve(inbox([prediction("d", "2-3", "codex:another"), { id: "real", session_id: "user", intent: "please review" }]));
   const stop = await handle(ev("Stop"), cfg);

@@ -1099,9 +1099,9 @@ export function isPrediction(message) {
     (message.session_id === "memro-conflicts" || PREDICTION.test(message.intent));
 }
 
-// Combine live state and inbox echoes at the prompt. Prefer current ranges
+// Combine live state and inbox echoes across tool calls and prompts. Prefer current ranges
 // over older copies, including those still in transit from another machine.
-function conflictAdvice(session, notices) {
+export function conflictAdvice(session, notices) {
   const state = readState(session);
   const pending = new Map();
   for (const item of state.conflicts || []) {

@@ -1415,6 +1415,13 @@ const fetchInbox = (cfg, session, timeout = INBOX_TIMEOUT_MS) =>
 const fromPerson = (m) => m.from_person === true;
 const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 
+function predictionNotices(messages, session) {
+  const predictions = messages.filter(coordination.isPrediction);
+  if (!predictions.length) return [];
+  return unread(predictions, session)
+    .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) }));
+}
+
 function unread(intents, session) {
   const seen = readSeen(session);
   const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
@@ -1945,8 +1952,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const [, active, older, mine, , { tasks = [], titles }] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
       quiet ? [] : fetchInbox(cfg, session), shared, quiet ? {} : assignedTasks(cfg, session, tool, repo, event === "UserPromptSubmit")]);
     if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
-    // A prediction is an FYI. Leave it unread until a prompt, even if a
-    // regular message in the same batch restarts the turn at Stop.
+    // Predictions never restart a turn at Stop. Keep them for a tool or prompt.
     const messages = unique([...mine, ...(active?.intents || [])]);
     const inbox = unread(messages.filter((m) => !coordination.isPrediction(m) &&
       (event === "UserPromptSubmit" || !stuckNotice(m))), session);
@@ -1981,8 +1987,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     ].filter(Boolean);
     const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
-    const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
-      .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
+    const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
     return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText,
       showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
   }
@@ -1996,17 +2001,25 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     canDeliver ? fetchInbox(cfg, session, TIMEOUT_MS) : [],
     canDeliver && event === "PostToolUse" ? waitingTasks(cfg, session, tool, input.cwd).catch(() => "") : "",
   ]);
-  const reply = !waiting ? handled : { ...handled, hookSpecificOutput: { hookEventName: event, ...handled?.hookSpecificOutput,
-    additionalContext: [handled?.hookSpecificOutput?.additionalContext, waiting].filter(Boolean).join("\n\n") } };
-  if (!messages.length) return reply;
-  let inbox;
-  try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
-  catch { return reply; } // A read-only inbox must not override a tool denial.
-  if (!inbox.length) return reply;
-  shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
-  const h = reply?.hookSpecificOutput;
-  return { ...reply, ...terminalNotice(inbox, tool), hookSpecificOutput: {
-    hookEventName: event, ...h, additionalContext: [h?.additionalContext, formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
+  // The local monitor can publish a conflict without posting an inbox message.
+  // Never consume advice on a status update or a tool awaiting permission.
+  const h = handled?.hookSpecificOutput;
+  const batch = Array.isArray(messages) ? unique(messages.filter(Boolean)) : [];
+  let advice = "";
+  if (canDeliver && (!h?.permissionDecision || h.permissionDecision === "allow")) {
+    try { advice = coordination.conflictAdvice(session, predictionNotices(batch, session)); }
+    catch { /* advisory state must never replace a tool response */ }
+  }
+  let inbox = [];
+  if (batch.length) {
+    try { inbox = unread(batch.filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
+    catch { /* a read-only inbox must not override a tool denial */ }
+  }
+  if (!waiting && !advice && !inbox.length) return handled;
+  if (inbox.length) shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
+  return { ...handled, ...terminalNotice(inbox, tool), hookSpecificOutput: {
+    hookEventName: event, ...h,
+    additionalContext: [h?.additionalContext, waiting, advice, inbox.length && formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
   } };
 }
 
