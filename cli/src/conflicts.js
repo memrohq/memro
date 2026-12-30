@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { withReceiptLock } from "./inbox-seen.js";
 import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, promptPlans, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
@@ -1131,44 +1132,32 @@ export function conflictAdvice(session, notices, acknowledge) {
   // One writer owns the whole read/modify/rename. A competing hook can
   // retry on the next event without waiting or consuming an inbox notice.
   const file = adviceFile(session);
-  const lock = file + ".lock";
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if (err.code === "EEXIST") {
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.unlinkSync(lock);
-      } catch { /* already released */ }
+  return withReceiptLock(file, () => {
+    const tmp = file + "." + crypto.randomUUID();
+    try {
+      let seen;
+      try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
+      catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
+      const notes = [];
+      for (const [peer, { signature, details, branch }] of pending) {
+        if (seen.get(peer) === signature) continue;
+        seen.delete(peer);
+        seen.set(peer, signature);
+        notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+      }
+      if (notes.length) {
+        fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      }
+      if (notices.length) {
+        try { acknowledge?.(); } catch { /* receipt still suppresses repeats */ }
+      }
+      return notes.join("\n");
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      return "";
     }
-    return "";
-  }
-  const tmp = file + "." + crypto.randomUUID();
-  try {
-    let seen;
-    try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
-    catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
-    const notes = [];
-    for (const [peer, { signature, details, branch }] of pending) {
-      if (seen.get(peer) === signature) continue;
-      seen.delete(peer);
-      seen.set(peer, signature);
-      notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
-    }
-    if (notes.length) {
-      fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-    }
-    if (notices.length) {
-      try { acknowledge?.(); } catch { /* receipt still suppresses repeats */ }
-    }
-    return notes.join("\n");
-  } catch {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-    return "";
-  } finally {
-    try { fs.unlinkSync(lock); } catch { /* best effort */ }
-  }
+  }, "");
 }
 
 /** Start a detached cloud detector and return without waiting for Git or network I/O. */

@@ -366,6 +366,25 @@ test("a timed-out prompt leaves cached and inbox predictions pending", async () 
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js/);
 });
 
+test("overlapping message and prediction acknowledgements preserve both seen IDs", async () => {
+  const { readSeen, seenFile } = await import("../src/inbox-seen.js");
+  const input = ev("PostToolUse", { tool_name: "Read" });
+  const session = sessionOf(input);
+  const file = seenFile(session);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file + ".lock", String(process.pid));
+  serve(inbox([{ id: "prediction", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/race.js:1-2. Work elsewhere." },
+    { id: "real", session_id: "user", intent: "please review" }]));
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /please review|race\.js/);
+  fs.writeFileSync(file, JSON.stringify(["other"]));
+  fs.unlinkSync(file + ".lock");
+  const next = await handle(input, cfg);
+  assert.match(next.hookSpecificOutput.additionalContext, /please review/);
+  assert.match(next.hookSpecificOutput.additionalContext, /race\.js/);
+  assert.deepEqual(readSeen(session).sort(), ["other", "prediction", "real"]);
+  assert.notEqual((await handle(ev("Stop"), cfg))?.decision, "block");
+});
+
 test("a busy prediction receipt file defers an inbox notice without consuming it", async () => {
   const input = ev("PreToolUse", { tool_name: "Read" });
   const lock = adviceFile(sessionOf(input)) + ".lock";

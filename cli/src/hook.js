@@ -37,7 +37,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readSeen, seenFile } from "./inbox-seen.js";
+import { readSeen, seenFile, withReceiptLock } from "./inbox-seen.js";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText, workingNote } from "./task-pickup.js";
@@ -1426,14 +1426,24 @@ function predictionNotices(messages, session) {
 }
 
 function unread(intents, session, mark = true) {
-  const seen = readSeen(session);
-  const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
-  if (mark && fresh.length) {
-    fs.mkdirSync(path.dirname(seenFile(session)), { recursive: true });
-    // Messages expire within two hours, so the newest 200 ids are plenty.
-    fs.writeFileSync(seenFile(session), JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)));
-  }
-  return fresh;
+  const mine = intents.filter((m) => m.resource === `inbox/${session}`);
+  if (!mine.length) return [];
+  const file = seenFile(session);
+  return withReceiptLock(file, () => {
+    const seen = readSeen(session);
+    const fresh = mine.filter((m) => !seen.includes(m.id));
+    if (mark && fresh.length) {
+      // Keep readers outside the hook from seeing a partially written list.
+      const tmp = file + "." + randomUUID();
+      try {
+        fs.writeFileSync(tmp, JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } finally {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      }
+    }
+    return fresh;
+  }, []);
 }
 
 // Messages come from other agents: strip control characters (terminal escapes) before showing them.
