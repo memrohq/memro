@@ -194,6 +194,9 @@ function braces(source, go, deadline) {
         }
         arrow = !expression;
         row.shape = text(j, eq);
+        // Only regular functions can be constructed with new. Include the
+        // form in comparisons as well as the digest, even with identical args.
+        row.modifiers += arrow ? " arrow" : " function";
         if (v[eq + 1] === "async") row.modifiers += " async";
         j = value;
         if (expression) {
@@ -350,7 +353,7 @@ function compare(file, previous, before, after) {
     const id = changed && previous === file && row.kind !== "constant" &&
       (row.kind !== "method" || identifier.test(row.owner)) &&
       !changes.includes("removed") && !changes.includes("renamed")
-      ? createHash("sha256").update(JSON.stringify(["memro-contract-v4", file, row.kind, row.name,
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v5", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
@@ -496,7 +499,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v6",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v7",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v6", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v7", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -302,3 +302,17 @@ for (const [file, source] of [
     assert.equal(changes(source("number", "number", "other()")), false);
   });
 }
+
+test("switching a function expression to an arrow changes the contract for new callers", () => {
+  const file = "factory.js";
+  const before = "export const make = function(x) {};";
+  const regular = "export const make = function(x, y) {};";
+  const arrow = "export const make = (x, y) => {};";
+  const id = after => symbolsInFile({ file, before, after })[0].contract_id;
+  assert.ok(id(regular) && id(arrow));
+  assert.notEqual(id(regular), id(arrow));
+  const [onlyForm] = symbolsInFile({ file, before: regular, after: arrow });
+  assert.deepEqual(onlyForm.changes, ["modifiers"]);
+  assert.equal(onlyForm.contract_id, id(arrow));
+  assert.equal(id(regular.replace("{}", "{ work(); }")), id(regular));
+});
