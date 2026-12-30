@@ -95,6 +95,14 @@ function historicalQuery(query) {
   if (!/\d{4}-\d{2}-\d{2}/.test(topic)) return { at, topic };
 }
 
+// The date filters eligible rows. It is not part of the meaning to embed.
+// A snapshot without any searchable terms is ordered by effective time alone.
+export function embeddingQuery(query) {
+  const history = historicalQuery(query);
+  if (!history) return query;
+  return terms(history.topic, { query: true }).length ? history.topic : "";
+}
+
 export function relativeDay(query) {
   if (!prose(query)) return;
   // A range boundary or exclusion is not a request for that one day.

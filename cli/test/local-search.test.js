@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createSearch, relativeDay, stem } from "../src/local-search.js";
+import { createSearch, embeddingQuery, relativeDay, stem } from "../src/local-search.js";
 
 test("a calendar boundary does not boost the day being excluded", () => {
   for (const query of ["flights before today?", "books since yesterday", "not today", "today and yesterday",
@@ -149,6 +149,43 @@ test("limited results preserve complete ranking, stable ties and fuzzy similarit
     const all = search.rank(items, query);
     for (const limit of [1, 10, 50]) assert.deepEqual(search.rank(items, query, { limit }), all.slice(0, limit));
   }
+});
+
+test("embedding queries keep the topic and leave literal dates and paths alone", () => {
+  assert.equal(embeddingQuery("invoice rounding as of 2024-02-29"), "invoice rounding");
+  assert.equal(embeddingQuery("What was true on 2024-02-29 for invoices?"), "for invoices?");
+  assert.equal(embeddingQuery("What was true on 2024-02-29?"), "");
+  for (const query of ["invoices as of 2023-02-29", "invoices as of 2020-01-01 to 2024-02-29",
+    "docs/invoices as of 2020-01-01.txt", "release policy"]) assert.equal(embeddingQuery(query), query);
+});
+
+test("date-only snapshots leave a complete Light index asleep", async t => {
+  const { openLightStore, sqliteAvailable } = await import("../src/light-store.js");
+  if (!sqliteAvailable()) return t.skip("needs node:sqlite");
+  const { localProfile } = await import("../src/light-model.js");
+  const { configureLight } = await import("../src/light-search.js");
+  const { createLocalMemory } = await import("../src/local.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-snapshot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "local-memory.json");
+  await configureLight(root, { provider: "local" }, async () => {});
+  const db = openLightStore(file);
+  try {
+    const { model, version, dims } = localProfile;
+    const seq = db.insert({ id: "rule", content: "Store integer cents", project_id: "shop", created_at: "2024-02-29" });
+    db.db.prepare("INSERT INTO vectors VALUES(?,?,?,?,?,?)").run(seq, model, version, dims, "ready", new Uint8Array(dims * 4));
+  } finally { db.close(); }
+  const memory = createLocalMemory({ file });
+  try {
+    assert.equal(memory.supportsEmbeddings, true);
+    assert.equal(memory.workerRunning, false);
+    for (const [day, ids] of [["29", ["rule"]], ["28", []]]) {
+      const result = memory.search({ query: "What was true on 2024-02-" + day + "?", project_id: "shop" });
+      assert.equal(memory.workerRunning, false);
+      assert.deepEqual(result[1].results.map(m => m.id), ids);
+      assert.equal(result[1].search_mode, undefined);
+    }
+  } finally { await memory.close(); }
 });
 
 test("historical recall resolves corrections at UTC day end without reusing present visibility", () => {

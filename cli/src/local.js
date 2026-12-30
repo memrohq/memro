@@ -32,7 +32,7 @@ import { readState, staleStatus, setConflicts as persistConflicts } from "./stat
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { openLightStore, sqliteAvailable } from "./light-store.js";
-import { createSearch, relativeDay } from "./local-search.js";
+import { createSearch, embeddingQuery, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -150,13 +150,16 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         return [200, { ...(scores && { search_mode: "hybrid" }), results, ...(distinct && { more }) }];
       };
       if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
+      const topic = embeddingQuery(query);
+      if (!topic) return ranked(null);
+      // Cache by the full question so two cutoffs never share a result.
       const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
       if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
           lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct) {
         return Promise.resolve(structuredClone(lastRecall.result));
       }
       const size = items.length;
-      return semantic.scores(query).then(scores => {
+      return semantic.scores(topic).then(scores => {
         const result = ranked(scores);
         if (generation && scores && generation === semantic.generation && size === items.length) {
           lastRecall = { generation, query, project, limit, distinct, result: structuredClone(result) };
