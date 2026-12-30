@@ -1026,6 +1026,26 @@ export function repoName(cwd = process.cwd()) {
 
 const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, ".memro", "project"), "utf8").trim(); } catch { return ""; } };
 
+// Exclusive creation alone exposes an empty marker before the first write.
+// Publish a complete file without replacing an ID another agent just chose.
+function createProjectMarker(top, id, digest) {
+  const marker = path.join(top, ".memro", "project");
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  const tmp = marker + "." + randomUUID();
+  const fd = fs.openSync(tmp, "wx");
+  try {
+    try { fs.writeFileSync(fd, id + "\n"); }
+    finally { fs.closeSync(fd); }
+    try { fs.linkSync(tmp, marker); }
+    catch (err) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"].includes(err.code)) throw err;
+      // Without hard links, a reader of the empty marker uses the same
+      // fallback ID that we are about to persist.
+      fs.writeFileSync(marker, digest + "\n", { flag: "wx" });
+    }
+  } finally { fs.unlinkSync(tmp); }
+}
+
 /** The project a memory call in `cwd` belongs to (ADR 0044), first match wins:
  * 1. a `.memro/project` at the repo's top (commit it: renames and forks keep their memory);
  * 2. the git remote's identity, the same in every clone;
@@ -1049,11 +1069,8 @@ export function projectOf(cwd = process.cwd(), session = "") {
     try { born = fs.statSync(path.join(top, ".git")).birthtimeMs; } catch { /* unusual Git layout */ }
     const digest = createHash("sha256").update(JSON.stringify([top, born])).digest("hex");
     const fallback = path.join(memroHome(), ".memro", "local-projects", digest);
-    const previous = fs.existsSync(fallback);
-    try {
-      fs.mkdirSync(path.join(top, ".memro"), { recursive: true });
-      fs.writeFileSync(path.join(top, ".memro", "project"), `${previous ? digest : randomUUID()}\n`, { flag: "wx" });
-    } catch { /* another hook wrote it first, or a read-only checkout */ }
+    try { createProjectMarker(top, fs.existsSync(fallback) ? digest : randomUUID(), digest); }
+    catch { /* another hook wrote it first, or a read-only checkout */ }
     const stored = readProjectFile(top);
     if (stored) return stored;
     try {

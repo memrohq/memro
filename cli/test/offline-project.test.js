@@ -79,3 +79,39 @@ test("local server CLI sends distinct project IDs on writes and searches, even w
   await run(home, "recall", "scoped");
   assert.ok(calls.at(-1)[1], "outside a repo must never request an all-project search");
 });
+
+test("concurrent first use never gives a second agent a temporary project ID", async t => {
+  const { projectOf } = await import("../src/hook.js");
+  const cwd = repo("concurrent");
+  const marker = path.join(cwd, ".memro", "project");
+  // Run a second resolver after exclusive creation but before the first
+  // writer can put any content into its file. No timing assumptions.
+  const open = fs.openSync;
+  let second, paused = false;
+  t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+    const fd = open(file, flags, ...rest);
+    if (!paused && flags === "wx" && path.basename(file).startsWith("project")) {
+      paused = true;
+      second = projectOf(cwd);
+    }
+    return fd;
+  });
+  const first = projectOf(cwd);
+  assert.ok(paused);
+  assert.match(first, /^[0-9a-f-]{36}$/);
+  assert.equal(second, first);
+  assert.equal(fs.readFileSync(marker, "utf8").trim(), first);
+  assert.deepEqual(fs.readdirSync(path.dirname(marker)), ["project"]);
+});
+
+test("filesystems without hard links pin the fallback and keep it across a move", async t => {
+  const { projectOf } = await import("../src/hook.js");
+  const cwd = repo("no-links");
+  t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("no hard links"), { code: "ENOTSUP" }); });
+  const first = projectOf(cwd);
+  assert.match(first, /^[0-9a-f]{64}$/);
+  assert.deepEqual(fs.readdirSync(path.join(cwd, ".memro")), ["project"]);
+  const moved = cwd + "-moved";
+  fs.renameSync(cwd, moved);
+  assert.equal(projectOf(moved), first);
+});
