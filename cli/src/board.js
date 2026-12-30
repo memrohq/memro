@@ -191,3 +191,31 @@ export function renderAgents(rows, now = Date.now()) {
   return [...rows.values()].some((item) => !item.status && item.files.length)
     ? result + "\n\nFile claims remain until released or expired. Use `memro release <file>` to free a stale claim." : result;
 }
+
+// Hooks publish the same overlap to both sessions. Group reciprocal reports
+// by pair and keep distinct file ranges, including ones reported by one side.
+export function renderConflicts(rows) {
+  const pairs = new Map();
+  for (const [session, item] of rows) {
+    const reports = item.status?.status?.conflicts;
+    const source = text(session);
+    if (!source || !Array.isArray(reports)) continue;
+    for (const report of reports) {
+      const peer = text(report?.with);
+      if (!peer || peer === source || !Array.isArray(report.files)) continue;
+      const names = [source, peer].sort();
+      const key = JSON.stringify(names);
+      for (const file of report.files) {
+        const name = text(file?.path);
+        if (!name) continue;
+        const lines = text(file.lines);
+        if (!pairs.has(key)) pairs.set(key, { names, files: new Set() });
+        pairs.get(key).files.add(lines ? name + ":" + lines : name);
+      }
+    }
+  }
+  if (!pairs.size) return "No predicted conflicts.";
+  return [...pairs.values()].map(({ names, files }) =>
+    names.join(" ↔ ") + "\n  " + [...files].sort().join("\n  ")
+  ).sort().join("\n");
+}
