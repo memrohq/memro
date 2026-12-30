@@ -35,7 +35,7 @@ export const PROJECT_BLOCK = guidance("for this project");
 export function offlineBlock(light) {
   return `${START}
 ## Memro
-Call \`recall\` at task start and before searching files for prior work. Include project and identifiers. Verify paths. Call \`remember\` for dated decisions, fixes, preferences and final artifact paths. ${light ? "Correct a fact using \`Replaces <id>: new fact\` with its recalled ID in the same project." : "Date corrections and name the old fact."} Skip duplicates, transient status, secrets and anything excluded by user or project. Keep routine saves quiet.
+Call \`recall\` first with project and specifics. Verify paths. Call \`remember\` for dated decisions, fixes, preferences and final paths. ${light ? "Correct via \`Replaces <id>: fact\` in the same project." : "Date corrections and name the old fact."} Leave project_id and holder_session to hooks. Skip duplicates, status, secrets and excluded information.
 ${END}`;
 }
 
