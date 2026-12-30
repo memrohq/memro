@@ -32,7 +32,7 @@ import { readState, staleStatus, setConflicts as persistConflicts } from "./stat
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { openLightStore, sqliteAvailable } from "./light-store.js";
-import { createSearch } from "./local-search.js";
+import { createSearch, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -143,7 +143,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50), semantic: scores,
       }) }];
       if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
-      const generation = !temporal && query.length <= 1024 && semantic.generation;
+      const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
       if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
           lastRecall.project === project && lastRecall.limit === limit) {
         return Promise.resolve(structuredClone(lastRecall.result));

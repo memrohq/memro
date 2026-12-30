@@ -3,8 +3,8 @@
 
 // Ranking for the offline memory (#364): BM25 over words, word forms, parts of
 // code names and, for scripts written without spaces, pairs of characters.
-// Words only: "release day" doesn't find "deploy on Tuesdays". Copied next to
-// the hooks with local.js, so it imports nothing.
+// Optional semantic scores come from the coordinator. Copied next to the
+// hooks with local.js, so it imports nothing.
 
 const SEMANTIC_FLOOR = 0.47;
 const K1 = 1.2;
@@ -71,6 +71,25 @@ function isoTime(date) {
 }
 
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
+
+// A request for a saved file often describes the artifact without spelling
+// out its path. Keep location words out of the subject match in that case.
+const LOCATION = /\b(?:folder|directory|filepath|file path|path to)\b/i;
+const ARTIFACT = /\b(?:saved?|stored?|files?|exports?|outputs?|videos?|renders?|reports?|images?|clips?)\b/i;
+const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s]+/u;
+const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
+// Hooks look up literal resource paths, including paths with spaces.
+const prose = query => /\s/.test(query) && !/[\\/]/.test(query);
+export const relativeDay = query => prose(query) ? /\b(today|yesterday)\b/i.exec(query)?.[1].toLowerCase() : undefined;
+
+function dayRange(day, now) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (day === "yesterday") start.setDate(start.getDate() - 1);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return [start.getTime(), end.getTime()];
+}
 
 // A correction's UUID is provenance, never part of its search text.
 export function searchableContent(content) {
@@ -210,7 +229,11 @@ export function createSearch({ immutable = false } = {}) {
     rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic } = {}) {
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
-      const wanted = telling.length ? telling : unique;
+      const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
+      const day = relativeDay(query);
+      const subject = location || day ? telling.filter(t =>
+        !(location && LOCATION_WORDS.has(t)) && !(day && t === stem(day))) : telling;
+      const wanted = subject.length ? subject : telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
       if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
@@ -305,6 +328,21 @@ export function createSearch({ immutable = false } = {}) {
           scores[i] = (exact ? 3 : 0) + scores[i] / (peak || 1) + boost
             + (project && items[i].project_id === project ? 0.1 : 0);
           if (!matched[i]) matched[i] = meaning * wanted.length;
+        }
+      }
+      // Only rerank eligible hits. Keep similarity as lexical coverage for
+      // hooks, and preserve the gap between full and partial hybrid matches.
+      if ((location || day) && subject.length) {
+        const range = day && dayRange(day, now);
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          let bonus = 0;
+          if (location && (docs[i].hasPath ??= PATH.test(docs[i].content))) bonus += 0.35;
+          if (range) {
+            const time = dates ? dates[i] : Date.parse(items[i].created_at);
+            if (time >= range[0] && time < range[1]) bonus += 0.45;
+          }
+          scores[i] += bonus * (semantic ? 1 : scores[i]);
         }
       }
       const compare = (a, b) => scores[b] - scores[a]
