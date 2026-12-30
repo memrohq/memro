@@ -17,11 +17,11 @@ compaction, handoffs relayed by hand, and recall returning unrelated, older
 memories. Part of the last one is agents saving things that go stale ("PR
 open", "next: fix X") as long-term memories, or saving nothing.
 
-Long-term memory has its own upkeep problem. `Evolve` folds recent episodes into
-one semantic memory per project and links contradicting facts with "updates"
-relations, so search ranks the older fact down. It runs only when an agent calls
-`mee_evolve`, and it compares up to 300 facts pairwise (about 45,000 pairs)
-each time. In practice contradictions stay unlinked until someone thinks to ask.
+Long-term upkeep has already moved to a queue of changed memories. `Evolve`
+revisits the affected lessons and checks for updates. When
+`MemoryUpdateDetection` is enabled, the server also starts `RunUpkeep` to
+process that queue in the background. Manual runs remain available. The
+proposal below describes how this work should interact with task records.
 
 ## Decision
 
@@ -36,38 +36,48 @@ last test result, files changed and not committed, and open questions.
   can add a line with a tool call, but nothing depends on them remembering to.
   In the rule-depth study (MR-2026-09), what agents had to fetch themselves
   reached them less often than what was shown to them.
-- **Scoped to a task or branch.** Its key is the task ID when there is one,
-  else the repo and branch. It never appears in ordinary recall, so it cannot
-  crowd out long-term memories.
-- **Shown at three moments only:** after a compaction, when another agent is
-  handed the task, and when a session starts on that branch. Not at every
-  prompt: inside a live session the agent's own context already holds it.
+- **One key per task.** Within the account and repository, use the task ID.
+  If none exists, generate a unique ID when work starts and persist it in
+  the session. Pass that ID through explicit handoffs and recovery. A branch
+  helps find records but never identifies a task by itself. Concurrent tasks
+  on one branch stay separate, and each new task gets a fresh ID.
+- **Show the record** after compaction, on a task handoff or when a session
+  resumes that task. A new session on the same branch needs an explicit task
+  match before it receives the record.
+- **Keep file handoffs available for 30 days.** On a file claim, look up the
+  latest eligible handoff by coordination scope and file, even across tasks.
+  Retain the addressed handoff summary independently of task expiry. Apply
+  the existing recipient checks and never expose the other task's full record
+  through a file claim.
 - **Bounded.** A fixed number of short lines, oldest steps dropped first, and
   shown within a token budget (about 300 tokens), with secrets redacted as
   status text is today.
-- **It expires.** A task's working memory ends a few days after the task is
-  done or its branch merges, and after a longer idle time otherwise.
+- **It expires.** A task record expires a few days after completion or
+  after a longer idle period. A branch merge alone cannot end other tasks.
 - **Decisions are promoted.** When the task finishes, lines marked as decisions
   or rules become long-term memories in the project (ADR 0044); the rest is
   dropped. The agent or person can still save anything else by hand.
 
-The status, handoff notes and recovery note become views of this record rather
-than separate stores.
+Status and recovery become views of the task record. File handoffs keep
+their own limited history.
 
-### 2. Long-term upkeep: incremental and automatic
+### 2. Long-term upkeep
 
-- **Check each new memory as it is saved.** Compare it only with its nearest
-  existing memories in the same project (by embedding and keywords), not with
-  every pair. A likely contradiction gets an "updates" link at once, using the
-  existing possible-update rules.
-- **Run consolidation in the background.** Fold new episodes on a schedule per
-  account, so it no longer waits for `mee_evolve`. The tool stays for an
-  immediate run.
-- **Bound the work by what changed:** only memories added or edited since the
-  last run, with the same per-run caps as today.
-- **Prefer the newer fact, never delete.** The older one is ranked down and kept
-  for "what did we use before?" questions, as search already does with
-  superseded memories.
+- **Compare eligible neighbours.** Follow ADR 0044. Compare memories in the
+  same project and allow a project memory to update an eligible global
+  memory. Never compare two different projects. Preserve ownership, tenant
+  and visibility checks in both the save path and the background worker.
+- **Separate possible and confirmed updates.** A possible correction gets a
+  reviewable `associated` edge. Both facts remain visible. Only a confirmed
+  correction gets an `updates` edge that ranks the older fact down. Keep the
+  older fact for historical questions.
+- **Allow delayed linking.** A save can return once the memory and its pending
+  work are durable. It need not wait for the comparison. The worker retries
+  outstanding work within the existing batch limits. Until confirmation,
+  recall may still return both facts.
+- **Reuse incremental consolidation.** Feed promoted decisions into the same
+  bounded checks as other saves. Keep the existing worker and manual
+  `mee_evolve` path for changed memories.
 
 ## Alternatives considered
 
@@ -76,18 +86,13 @@ than separate stores.
   out.
 - **Inject recent steps at every prompt.** It repeats what the agent's context
   already holds and costs tokens on every turn.
-- **Keep Evolve on demand and make it faster.** Faster still means stale facts
-  stay unlinked until someone asks.
 
 ## Consequences
 
-- One record replaces three overlapping ones, so a handoff, a compaction and a
-  new session all read the same thing.
-- Recall gets cleaner as transient notes move out of long-term memory; the
-  memory guidance tells agents to stop saving status as memories.
-- Saving a memory gains a nearest-neighbour check. It must stay within the
-  save's current latency budget, or move to a queue.
-- Background consolidation needs a job runner per account, with limits so a
-  large account cannot starve the others.
-- Steps, in order: the working-memory record and its views; promotion at
-  finish; the save-time contradiction check; background consolidation.
+- Recovery and task handoffs share the same record. The file summary can
+  outlive it without exposing unrelated task history.
+- Transient steps stay out of normal recall. Promotion needs a stable task
+  and decision ID so a retried completion cannot save a duplicate.
+- Implement task IDs, recovery and handoff views first. Then connect
+  promotion to the existing upkeep queue and verify delayed linking,
+  project boundaries and the visibility of unconfirmed corrections.
