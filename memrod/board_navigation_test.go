@@ -204,3 +204,36 @@ func TestBoardTimelineNavigation(t *testing.T) {
 		t.Fatal(b.View())
 	}
 }
+
+func TestBoardLostSelectionSurvivesFilterChanges(t *testing.T) {
+	t.Setenv("MEMRO_HUMAN_SESSION_TOKEN", "fixture")
+	a := boardAgent{Session: "agent-A", State: "waiting"}
+	other := boardAgent{Session: "agent-B", State: "waiting"}
+	b := boardModel{m: &memro{}, loaded: true, data: boardData{Agents: []boardAgent{a, other}}}
+	boardType(&b, "/")
+	boardType(&b, "agent-A")
+	boardPress(&b, tea.KeyEnter)
+	boardStep(&b, boardLoaded{data: boardData{Agents: []boardAgent{other}}})
+	boardPress(&b, tea.KeyEsc)
+	assertNoTarget := func() {
+		t.Helper()
+		if boardType(&b, "a") != nil || boardType(&b, "d") != nil || b.selected() != nil {
+			t.Fatal("filter change retargeted an approval without an explicit selection")
+		}
+	}
+	assertNoTarget()
+	boardType(&b, "/")
+	boardType(&b, "none")
+	boardPress(&b, tea.KeyEnter)
+	boardPress(&b, tea.KeyDown) // no matching agent to select
+	boardPress(&b, tea.KeyEsc)
+	assertNoTarget()
+	boardType(&b, "/")
+	boardType(&b, "agent-B")
+	boardPress(&b, tea.KeyEnter)
+	assertNoTarget()
+	boardPress(&b, tea.KeyDown)
+	if b.selected() == nil || b.selected().Session != other.Session || boardType(&b, "a") == nil {
+		t.Fatal("an explicit pick should enable approval")
+	}
+}

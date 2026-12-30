@@ -122,7 +122,7 @@ func (b *boardModel) refresh(data boardData) {
 	agents := b.agents()
 	b.sel = slices.IndexFunc(agents, func(a boardAgent) bool { return a.Session == old.Session })
 	if b.sel < 0 {
-		b.notice = "Selection left the list. Pick an agent with ↑ or ↓."
+		b.notice = ""
 		b.confirm = ""
 		if b.tab == agentsTab {
 			b.closeTimeline()
@@ -199,7 +199,8 @@ func (b *boardModel) editFilter(k tea.KeyMsg) {
 	if b.filters[b.tab] != s {
 		old := b.selected()
 		b.filters[b.tab], b.offset = s, 0
-		if b.tab == agentsTab {
+		// A lost session stays unselected until the user moves to a visible row.
+		if b.tab == agentsTab && b.sel >= 0 {
 			b.sel = 0
 			if old != nil {
 				b.sel = max(0, slices.IndexFunc(b.agents(), func(a boardAgent) bool { return a.Session == old.Session }))
@@ -279,7 +280,9 @@ func (b boardModel) footer(width int) []string {
 		}
 		lines = append(lines, inputTail("/"+q, width))
 	}
-	if b.notice != "" {
+	if b.tab == agentsTab && b.sel < 0 {
+		lines = append(lines, "Pick an agent with ↑ or ↓. The previous agent is no longer listed.")
+	} else if b.notice != "" {
 		lines = append(lines, clean(b.notice))
 	}
 	if b.tab == chatTab {
@@ -299,7 +302,11 @@ func (b boardModel) viewport() ([]string, int, int) {
 
 func (b *boardModel) move(delta int) {
 	if b.tab == agentsTab && len(b.lines) == 0 {
-		b.sel = min(max(b.sel+delta, 0), max(0, len(b.agents())-1))
+		n := len(b.agents())
+		if n == 0 {
+			return
+		}
+		b.sel = min(max(b.sel+delta, 0), n-1)
 		b.notice = ""
 		return
 	}
