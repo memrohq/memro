@@ -1190,13 +1190,20 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 // ImportedMemories returns prior receipts within this owner, including
 // archived IDs. Never return archived content or resurrect a deletion.
 func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)
-    UNION ALL SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	live, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+        WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory)
+	for i := range live {
+		found[live[i].ID] = &live[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	found := make(map[uuid.UUID]*domain.Memory)
 	for rows.Next() {
 		var id uuid.UUID
 		if err := rows.Scan(&id); err != nil {
@@ -1229,7 +1236,11 @@ func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Me
 		}
 		rest := pending[:0]
 		for _, m := range pending {
-			if known[m.ID] == nil {
+			if prior := known[m.ID]; prior != nil {
+				// The ordered receipt slice references the same candidates,
+				// including duplicate IDs within the request.
+				*m = *prior
+			} else {
 				rest = append(rest, m)
 			}
 		}
