@@ -316,6 +316,8 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /auth/device/approve", s.deviceApprove)
 	protected("POST /auth/pair", s.createPairToken)
 	protected("POST /auth/pair/status", s.pairTokenStatus)
+	protected("GET /auth/pair/devices", s.pairedDevices)
+	protected("DELETE /auth/pair/devices/{id}", s.revokePairedDevice)
 	protected("POST /agent-tokens", s.createAgentToken)
 	protected("GET /agent-tokens", s.listAgentTokens)
 	protected("DELETE /agent-tokens/{id}", s.revokeAgentToken)
