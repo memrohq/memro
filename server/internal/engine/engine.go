@@ -36,15 +36,16 @@ type Indexer interface {
 }
 
 type Engine struct {
-	pool     *pgxpool.Pool
-	embed    *embed.Provider
-	indexer  Indexer
-	cache    *ResultCache
-	now      func() time.Time
-	reranker Reranker
-	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
-	slotWait time.Duration
-	owners   *ownerSlots
+	embeddingQueryTimeout time.Duration
+	pool                  *pgxpool.Pool
+	embed                 *embed.Provider
+	indexer               Indexer
+	cache                 *ResultCache
+	now                   func() time.Time
+	reranker              Reranker
+	slots                 chan struct{} // uncached searches using the database (SetSearchLimit)
+	slotWait              time.Duration
+	owners                *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -54,6 +55,17 @@ func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine 
 func (e *Engine) Cache() *ResultCache { return e.cache }
 
 func (e *Engine) SetReranker(r Reranker) { e.reranker = r }
+
+// SetEmbeddingQueryTimeout configures a shared deadline for all query vectors
+// in one recall. Configure before serving. Indexing and SQL use separate budgets.
+func (e *Engine) SetEmbeddingQueryTimeout(d time.Duration) { e.embeddingQueryTimeout = d }
+
+func (e *Engine) embeddingContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.embeddingQueryTimeout > 0 {
+		return context.WithTimeout(ctx, e.embeddingQueryTimeout)
+	}
+	return ctx, func() {}
+}
 
 // queryEmbedding returns nil (not an error) when semantic search is
 // unavailable, so callers fall back to keyword search.
@@ -70,8 +82,8 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 	return v
 }
 
-func (e *Engine) hybridCandidates(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, depth int) ([]float32, []keywordHit, error) {
-	embedCtx, cancel := context.WithCancel(ctx)
+func (e *Engine) hybridCandidates(ctx, modelCtx context.Context, q domain.SearchQuery, tenantID uuid.UUID, depth int) ([]float32, []keywordHit, error) {
+	embedCtx, cancel := context.WithCancel(modelCtx)
 	defer cancel()
 	ready := make(chan []float32, 1)
 	go func() { ready <- e.queryEmbedding(embedCtx, q.Query) }()
@@ -129,11 +141,13 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	trusted := make(map[uuid.UUID]bool)
 	var vec []float32
 	var hits []keywordHit
+	modelCtx, cancelModel := e.embeddingContext(ctx)
+	defer cancelModel()
 	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
-		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
+		vec, hits, err = e.hybridCandidates(ctx, modelCtx, q, tenantID, depth)
 	} else {
 		if mode != "keyword" {
-			vec = e.queryEmbedding(ctx, q.Query)
+			vec = e.queryEmbedding(modelCtx, q.Query)
 		}
 		if mode != "semantic" || vec == nil {
 			hits, err = e.keywordHits(ctx, q, tenantID, depth)
@@ -156,11 +170,17 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		trusted[h.id] = h.trusted
 	}
 	if q.QueryDecomposition {
+		modelAvailable := vec != nil
 		for _, part := range decomposeQuery(q.Query) {
 			subQuery := q
 			subQuery.Query = part
-			if mode != "keyword" {
-				partVector := e.queryEmbedding(ctx, part)
+			if modelAvailable {
+				partVector := e.queryEmbedding(modelCtx, part)
+				modelAvailable = partVector != nil
+				// A partial decomposition should be retried after recovery.
+				if !modelAvailable {
+					cacheable = false
+				}
 				if partVector != nil {
 					ids, positive, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
 					if searchErr != nil {
@@ -242,7 +262,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if err != nil {
 		return nil, err
 	}
-	if q.MinSimilarity > 0 {
+	if q.MinSimilarity > 0 && vec != nil {
 		filtered := results[:0]
 		for _, result := range results {
 			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
@@ -858,12 +878,23 @@ const rrfK = 60.0
 func fuseRRF(first, second []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UUID]float32) {
 	scores := map[uuid.UUID]float32{}
 	var order []uuid.UUID
+	// Preserve list priority for ties, but accumulate by rank. Decomposed
+	// queries can repeat an ID, and float32 addition depends on the order.
 	for _, list := range [][]uuid.UUID{first, second} {
-		for rank, id := range list {
+		for _, id := range list {
 			if _, ok := scores[id]; !ok {
 				order = append(order, id)
+				scores[id] = 0
 			}
-			scores[id] += float32(1 / (rrfK + float64(rank+1)))
+		}
+	}
+	for rank := range max(len(first), len(second)) {
+		weight := float32(1 / (rrfK + float64(rank+1)))
+		if rank < len(first) {
+			scores[first[rank]] += weight
+		}
+		if rank < len(second) {
+			scores[second[rank]] += weight
 		}
 	}
 	best := float32(2 / (rrfK + 1))
@@ -1358,7 +1389,9 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 
 	where += validityFilter(q.ValidAt, q.FactStatus, &args)
 	var simExpr, join, order string
-	if vec := e.queryEmbedding(ctx, q.Query); vec != nil {
+	modelCtx, cancelModel := e.embeddingContext(ctx)
+	defer cancelModel()
+	if vec := e.queryEmbedding(modelCtx, q.Query); vec != nil {
 		// Memories without an embedding yet (just written, or the embedding
 		// call failed) are still found by keyword.
 		args = append(args, pgvector.NewVector(vec), len(vec), q.Query)
@@ -1632,7 +1665,7 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 		}
 		jobs = other
 	}
-	links, err := linkChanged(ctx, tx, jobs, linkUntil)
+	links, err := e.linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err
 	}

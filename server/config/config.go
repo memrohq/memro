@@ -45,12 +45,13 @@ type Config struct {
 	AllowLegacySignatures bool
 	AllowedOrigins        []string
 
-	EmbeddingProvider string
-	EmbeddingModel    string
-	OpenAIAPIKey      string
-	VoyageAPIKey      string
-	EmbeddingBaseURL  string
-	EmbeddingCacheMax int
+	EmbeddingProvider     string
+	EmbeddingModel        string
+	OpenAIAPIKey          string
+	VoyageAPIKey          string
+	EmbeddingBaseURL      string
+	EmbeddingCacheMax     int
+	EmbeddingQueryTimeout time.Duration
 
 	FileStoragePath string
 	MaxBodyBytes    int64
@@ -160,6 +161,7 @@ func Load() Config {
 		OpenAIAPIKey:              os.Getenv("OPENAI_API_KEY"),
 		VoyageAPIKey:              env("VOYAGE_API_KEY", os.Getenv("ANTHROPIC_API_KEY")),
 		EmbeddingBaseURL:          os.Getenv("EMBEDDING_BASE_URL"),
+		EmbeddingQueryTimeout:     time.Duration(envInt("EMBEDDING_QUERY_TIMEOUT_MS", 0)) * time.Millisecond,
 		EmbeddingCacheMax:         envInt("EMBEDDING_CACHE_SIZE", 2048),
 		FileStoragePath:           env("FILE_STORAGE_PATH", "./data/files"),
 		MaxBodyBytes:              int64(envInt("MAX_BODY_BYTES", 10_000_000)),

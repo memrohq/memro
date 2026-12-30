@@ -681,7 +681,7 @@ func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantI
 		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
 		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
 		FOR KEY SHARE OF a
-		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
+		ON CONFLICT (memory_id, model) DO UPDATE SET dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
 	return err
@@ -697,9 +697,26 @@ type PendingEmbedding struct {
 // MemoriesNeedingEmbedding returns memories with no embedding for the
 // current model, e.g. after a model change or a failed embedding call.
 func (s *Store) MemoriesNeedingEmbedding(ctx context.Context, model string, limit int) ([]PendingEmbedding, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id, m.agent_id, m.tenant_id, m.content FROM memories m
-		LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = $1
-		WHERE e.memory_id IS NULL ORDER BY m.created_at DESC LIMIT $2`, model, limit)
+	return s.MemoriesNeedingEmbeddingAfter(ctx, model, nil, limit)
+}
+
+// MemoriesNeedingEmbeddingAfter walks the primary keys in the same order on
+// both sides. Only fetch full memory bodies for the bounded set of missing
+// IDs. A nil cursor includes the first row even if it has the zero UUID.
+func (s *Store) MemoriesNeedingEmbeddingAfter(ctx context.Context, model string, after *uuid.UUID, limit int) ([]PendingEmbedding, error) {
+	rows, err := s.Pool.Query(ctx, `WITH missing AS MATERIALIZED (
+		SELECT m.id FROM (
+			SELECT id FROM memories WHERE id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000')
+			AND id IS DISTINCT FROM $3 ORDER BY id
+		) m LEFT JOIN (
+			SELECT memory_id FROM memory_embeddings WHERE model=$1
+			AND memory_id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY memory_id
+		) e ON e.memory_id=m.id
+		WHERE e.memory_id IS NULL ORDER BY m.id LIMIT $2
+	)
+	SELECT m.id,m.agent_id,m.tenant_id,m.content FROM missing s
+	CROSS JOIN LATERAL (SELECT id,agent_id,tenant_id,content FROM memories WHERE id=s.id LIMIT 1) m
+	ORDER BY m.id`, model, limit, after)
 	if err != nil {
 		return nil, err
 	}
