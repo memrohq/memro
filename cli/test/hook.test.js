@@ -2340,7 +2340,7 @@ test("a test result counts only when the tests decide the command's exit code", 
     assert.equal(testsDecideExit(command), true, command);
   }
   for (const command of ["npm test | tail -20", "npm test 2>&1 | grep fail", "npm test; git status", "npm test\ngit status", "npm test || true",
-    "npm test & sleep 1", "npm test; pytest", "npm test > log; tail log", "npm test && a; b", "npm test |& tail"]) {
+    "npm test & sleep 1", "npm test; pytest", "npm test > log; tail log", "npm test && a; b", "npm test |& tail", "npm test; set -e; echo done", "set -o pipefail; set +o pipefail; npm test | tail"]) {
     assert.equal(testsDecideExit(command), false, command);
   }
 });

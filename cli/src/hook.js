@@ -864,11 +864,16 @@ export function testsDecideExit(command = "") {
     .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
     .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
   const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
-  const setOption = (option) => parts.some((part, i) => i % 2 === 0 && new RegExp(`^\\s*set\\s+(?:.*\\s)?${option}`).test(part));
-  const pipefail = setOption("-\\w*o\\s+pipefail\\b");
-  const stopsOnError = setOption("-\\w*e");
+  let pipefail = false, stopsOnError = false;
   const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
   for (let i = 0; i < parts.length; i += 2) {
+    // Only preceding set commands affect this run. A later set cannot
+    // recover a failed test hidden by an earlier pipeline.
+    const option = parts[i].trim().match(/^set\s+([-+])(\w+)(?:\s+(\w+))?/);
+    if (option) {
+      if (option[2].includes("e")) stopsOnError = option[1] === "-";
+      if (option[2].includes("o") && option[3] === "pipefail") pipefail = option[1] === "-";
+    }
     if (!isTestCommand(parts[i])) continue;
     for (let op = i + 1; op < parts.length; op += 2) {
       const by = parts[op].trim();

@@ -48,7 +48,6 @@ test("a retry after a failed batch sends only what is left, and everything is ba
   };
   await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn }), /500 of 1200 moved/);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 700);
-  await new Promise((done) => setTimeout(done, 5)); // the backups are named by the millisecond
   assert.equal(await importOffline(creds, { file, local: {}, out: () => {}, requestFn }), 700);
   assert.equal(accepted.length, 1200);
   assert.equal(new Set(accepted).size, 1200, "nothing was sent twice");
