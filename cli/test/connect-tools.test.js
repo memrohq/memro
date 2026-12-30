@@ -15,3 +15,12 @@ test("connect --tools picks the Memro tool set in the MCP address", () => {
   assert.equal(parseArgs(["connect", "--tools", "lite"]).tools, "lite");
   assert.throws(() => parseArgs(["connect", "--tools", "everything"]), /lite, developer or full/);
 });
+
+test("new desktop connections list just memory tools and retain explicit profiles (#512)", () => {
+  const base = "https://mcp.memro.co/mcp";
+  const profile = (id, tools, url = base) => new URL(withSession(url, id, tools)).searchParams.get("tools");
+  assert.equal(profile("claude-desktop"), "lite");
+  for (const id of ["codex", "claude-code", "gemini-cli", "cursor", "opencode", "zed"]) assert.equal(profile(id), "developer");
+  assert.equal(profile("claude-desktop", undefined, base + "?tools=full"), "full");
+  assert.equal(profile("claude-desktop", "developer"), "developer");
+});

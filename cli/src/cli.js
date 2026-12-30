@@ -188,8 +188,9 @@ Options
   --no-hooks                 Skip agent reporting and file coordination hooks
   --no-memory                Skip the memory tools (coordination only)
   --tools lite|developer|full
-                             New offline clients with hooks use Lite (recall and
-                             remember). Developer adds manual coordination.
+                             Offline clients with hooks start on Lite. Hosted
+                             coding tools start on Developer and Claude Desktop
+                             starts on Lite. Developer adds manual coordination.
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
