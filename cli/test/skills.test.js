@@ -144,23 +144,24 @@ test("comments after YAML values stay out of the installed name and description"
   assert.match(safeSkill({ ...mine, file: "\n".repeat(32000) + "  ~~~ !\nx\n~~~" }), /~~~text\nx/);
 });
 
-test("bare folders, installed fallback, ambiguous copies and topic flags", async t => {
+test("bare folders, installed fallback, ambiguous copies and topic flags", async () => {
   const cwd = process.cwd();
   process.chdir(home);
-  t.after(() => process.chdir(cwd));
-  const request = server([]);
-  fs.mkdirSync(at("deploy-shop"));
-  write(at(".claude", "skills", mine.name, "SKILL.md"), FILE);
-  await skillsCommand(["add", mine.name], { request, tools, out });
-  assert.equal(request.calls[0].json.from, "claude-code");
-  write(at(mine.name, "SKILL.md"), FILE + "new version");
-  await assert.rejects(skillsCommand(["add", mine.name], { request, tools, out }), /different versions/);
-  const { parseArgs } = await import("../src/cli.js");
-  const args = parseArgs(["skills", "add", mine.name, "--topic", "ship", "--topic", "ops"]).args;
-  await skillsCommand(args, { request, tools: [], out });
-  assert.deepEqual(request.calls.at(-1).json.topics, ["ship", "ops"]);
-  assert.match(request.calls.at(-1).json.file, /new version/);
-  await assert.rejects(skillsCommand(["add", mine.name, "--topic"], { request, tools, out }), /Usage/);
+  try {
+    const request = server([]);
+    fs.mkdirSync(at("deploy-shop"));
+    write(at(".claude", "skills", mine.name, "SKILL.md"), FILE);
+    await skillsCommand(["add", mine.name], { request, tools, out });
+    assert.equal(request.calls[0].json.from, "claude-code");
+    write(at(mine.name, "SKILL.md"), FILE + "new version");
+    await assert.rejects(skillsCommand(["add", mine.name], { request, tools, out }), /different versions/);
+    const { parseArgs } = await import("../src/cli.js");
+    const args = parseArgs(["skills", "add", mine.name, "--topic", "ship", "--topic", "ops"]).args;
+    await skillsCommand(args, { request, tools: [], out });
+    assert.deepEqual(request.calls.at(-1).json.topics, ["ship", "ops"]);
+    assert.match(request.calls.at(-1).json.file, /new version/);
+    await assert.rejects(skillsCommand(["add", mine.name, "--topic"], { request, tools, out }), /Usage/);
+  } finally { process.chdir(cwd); }
 });
 
 test("approval previews the installed description even on a later inventory page", async () => {
