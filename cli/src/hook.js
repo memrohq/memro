@@ -864,8 +864,9 @@ export function testsDecideExit(command = "", failed = false) {
     .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
     .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
   const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
-  // A failed chain can mean the setup or a later command failed.
-  if (failed && parts.some((p, i) => i % 2 && ["&&", "|", "|&"].includes(p))) return false;
+  // A nonzero exit only identifies the failed test if it ran alone.
+  // Even with errexit, an earlier or later command can be the failure.
+  if (failed && parts.filter((p, i) => i % 2 === 0 && p.trim()).length !== 1) return false;
   let pipefail = false, stopsOnError = false;
   const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
   for (let i = 0; i < parts.length; i += 2) {

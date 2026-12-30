@@ -2341,6 +2341,8 @@ test("conditional shell options and failed chains cannot prove a test result", (
   assert.equal(testsDecideExit("set -e; npm test && echo ok; echo done"), false);
   assert.equal(testsDecideExit("npm test && git status", true), false);
   assert.equal(testsDecideExit("cd app && npm test", true), false);
+  assert.equal(testsDecideExit("set -e; npm test; false", true), false);
+  assert.equal(testsDecideExit("set -e; false; npm test", true), false);
   assert.equal(testsDecideExit("npm test", true), true);
 });
 
