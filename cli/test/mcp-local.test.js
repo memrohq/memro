@@ -11,11 +11,24 @@ import { execFile, execFileSync } from "../src/child.js";
 import { openLightStore, sqliteAvailable } from "../src/light-store.js";
 import { memoryFile, readLocal, serve } from "../src/local.js";
 import { readServer } from "../src/doctor.js";
-import { fitRecallBudget } from "../src/mcp-local.js";
+import { fitRecallBudget, liteResults } from "../src/mcp-local.js";
 import { CLIENTS } from "../src/clients.js";
 
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 const call = (name, args = {}) => ({ method: "tools/call", params: { name, arguments: args } });
+
+test("Lite preserves server identifiers without inventing scope for Docker results", () => {
+  const { results } = liteResults({ results: [
+    { memory_id: "docker", content: "a" }, { id: "project", project_id: "p", content: "b" },
+    { id: "global", project_id: "", content: "c" },
+  ] }, 3);
+  assert.deepEqual(results.map(row => row.id), ["docker", "project", "global"]);
+  assert.ok(!("scope" in results[0]) && !("scope" in results[1]));
+  assert.equal(results[2].scope, "global");
+  const page = Array(50).fill({ memory_id: "d", content: "duplicate" });
+  assert.equal(liteResults({ results: page }, 50).truncated, true);
+  assert.equal(liteResults({ results: page, more: false }, 50).truncated, undefined);
+});
 
 test("offline connect installs a local MCP server and new sessions recall acknowledged memories", async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro offline mcp "));
@@ -42,6 +55,10 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   }
   const entry = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")).mcpServers.memro;
   assert.equal(entry.type, "stdio");
+  const duplicates = [...Array(55).fill("zirconium"), ...Array.from({ length: 50 }, (_, i) => "zirconium fact " + i)];
+  fs.writeFileSync(memoryFile(), JSON.stringify(duplicates.map((content, i) => ({
+    content, project_id: "duplicates", id: String(i), created_at: new Date(i).toISOString(),
+  }))));
   server = await serve({ port: 0, cloud: null });
   const run = (args, ...messages) => new Promise((resolve, reject) => {
     const child = execFile(entry.command, args, options, (err, out) => {
@@ -63,6 +80,14 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.equal(body(lease).granted, true);
   assert.ok(body(board).claims.some(c => c.resource === resource));
   assert.equal(body(released).released, true);
+
+  const liteLookup = limit => call("recall", { project_id: "duplicates", query: "zirconium", limit });
+  const batch = await run([...entry.args, "--tools=lite"], liteLookup(), liteLookup(50));
+  const short = body(batch.at(-2)), page = body(batch.at(-1));
+  assert.equal(new Set(short.results.map(row => row.content)).size, 3);
+  assert.equal(short.more, true);
+  assert.equal(page.results.length, 50);
+  assert.equal(page.more, true);
   const [, , hit, miss, invalid, globalOnly, oversized] = await run([cli, "mcp"], call("recall", { query: "invoices", project_id: "shop" }),
     call("recall", { query: "invoices", project_id: "other" }), call("remember", { content: " " }),
     call("recall", { query: "invoices" }), call("remember", { content: "x".repeat(10001) }));

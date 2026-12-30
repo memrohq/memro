@@ -15,38 +15,29 @@ import { backupOnce, tempPath } from "./clients.js";
 export const START = "<!-- memro:start -->";
 export const END = "<!-- memro:end -->";
 
-export const BLOCK = `${START}
+function guidance(scope) {
+  return `${START}
 ## Memro (long-term memory)
 
-Memro is my long-term memory across tools and sessions (MCP server \`memro\`). Use it without being asked:
-- At the start of a task, call \`recall\` with a short query about it and use what comes back.
-- Before answering about earlier work, decisions, rules or preferences ("what did we decide about X?", "what's our rule for Y?"), call \`recall\` first, before searching files: Memro holds what was decided, and files can be incomplete.
-- Before acting on or advising about something with a history (a deploy, a release, a post, an account), \`recall\` it first.
-- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from me, or an important project constraint. Name the project, and date decisions and events.
-- If a memory already says it, or is now wrong, call \`update_memory\` with its id instead of saving another.
-
-Types: \`semantic\` for facts ("Memro uses PostgreSQL"), \`profile\` for my preferences and working style ("User prefers reviewing migrations before deploys"), \`procedural\` for how-tos ("To run integration tests, start PostgreSQL first"), \`episodic\` for significant events ("The billing isolation tests passed"). If unsure, leave the type out and Memro chooses.
-
-Don't save routine events (connecting a tool, starting a session), status that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything I ask you not to keep. Don't announce routine saves.
+Use Memro without being asked ${scope}. At task start, call \`recall\` with the project and specific terms. Before acting on prior work or answering about decisions, preferences or rules, recall first, before searching files. Verify paths before sharing them.
+Call \`remember\` for reusable fixes, decisions and reasons, constraints, preferences and final artifact paths. Write one sentence with the project and relevant date.
+Correct a fact with \`update_memory\` using its ID and why it changed.
+Types are \`semantic\` (fact), \`profile\` (preference), \`procedural\` (how-to), \`episodic\` (event). Omit if unsure.
+Don't save routine events, status that goes stale, duplicates, chat summaries, secrets or anything excluded by the user or project. Keep routine saves quiet.
 ${END}`;
+}
 
-// Same guidance as BLOCK, for a project's own instructions file. It names the
-// tools and says "without being asked": a vaguer note ("recall relevant
-// context") left agents saving only when told to.
-export const PROJECT_BLOCK = `${START}
-## Memro (long-term memory)
+export const BLOCK = guidance("across tools and sessions");
+export const PROJECT_BLOCK = guidance("for this project");
 
-Memro is the long-term memory for this project (MCP server \`memro\`). Use it without being asked:
-- At the start of a task, call \`recall\` with a short query about it and use what comes back.
-- Before answering about earlier work, decisions, rules or preferences ("what did we decide about X?", "what's our rule for Y?"), call \`recall\` first, before searching files: Memro holds what was decided, and files can be incomplete.
-- Before acting on or advising about something with a history (a deploy, a release, a post, an account), \`recall\` it first.
-- Call \`remember\` with one short, self-contained sentence when something will matter in a later session: a decision and why, a fix or workflow worth reusing, a preference or correction from the user, or an important constraint of this project. Name the project, and date decisions and events.
-- If a memory already says it, or is now wrong, call \`update_memory\` with its id instead of saving another.
-
-Types: \`semantic\` for facts ("Memro uses PostgreSQL"), \`profile\` for the user's preferences and working style ("User prefers reviewing migrations before deploys"), \`procedural\` for how-tos ("To run integration tests, start PostgreSQL first"), \`episodic\` for significant events ("The billing isolation tests passed"). If unsure, leave the type out and Memro chooses.
-
-Don't save routine events (connecting a tool, starting a session), status that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole conversation. Never store secrets (keys, passwords, tokens) or anything this project's rules keep private. Don't announce routine saves.
+// Offline Light uses append-only corrections. The Docker server has a
+// different API, so don't give its clients local replacement instructions.
+export function offlineBlock(light) {
+  return `${START}
+## Memro
+Call \`recall\` first with project and specifics. Verify paths. Call \`remember\` for dated decisions, fixes, preferences and final paths. ${light ? "Correct via \`Replaces <id>: fact\` in the same project." : "Date corrections and name the old fact."} Leave project_id and holder_session to hooks. Skip duplicates, status, secrets and excluded information.
 ${END}`;
+}
 
 const globalBlockPattern = new RegExp(`\\n*${START}[\\s\\S]*?${END}\\n*`, "g");
 

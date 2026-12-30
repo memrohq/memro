@@ -28,7 +28,7 @@ export function readServer(file) {
   if (!entry) return null;
   const args = Array.isArray(entry.command) ? entry.command.slice(1) : entry.args;
   if (Array.isArray(args) && args.some(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs")) {
-    return { offline: true, auth: {} };
+    return { offline: true, auth: {}, ...(args.includes("--tools=lite") && { profile: "lite" }) };
   }
   const url = entry.url || entry.serverUrl || entry.httpUrl || entry.args?.find((a) => /^https?:\/\//.test(a));
   return { url, auth: parseAuth(entry.headers?.Authorization || entry.env?.MEMRO_AUTH) };
@@ -43,7 +43,8 @@ function readCodex(text) {
     if (l.trim().startsWith("[")) break;
     body.push(l);
   }
-  if (body.some(line => /^\s*args\s*=.*memro-mcp\.mjs"/.test(line))) return { offline: true, auth: {} };
+  const launcher = body.find(line => /^\s*args\s*=.*memro-mcp\.mjs"/.test(line));
+  if (launcher) return { offline: true, auth: {}, ...(launcher.includes('"--tools=lite"') && { profile: "lite" }) };
   const value = (re) => body.join("\n").match(re)?.[1];
   const env = value(/^\s*bearer_token_env_var\s*=\s*"([^"]+)"/m);
   return {
@@ -222,6 +223,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       row.problem = "turned off for this project in Claude Code (/mcp to turn it on)";
     } else if (active.server.offline) {
       row.offline = true;
+      row.tools = active.server.profile === "lite" ? 2 : 5;
     } else if (!url) row.problem = "no server URL";
     else if (fromRepo && auth.env && auth.env !== KEY_ENV) row.problem = `this project's config reads $${auth.env}, not $${KEY_ENV}: not checked`;
     else if (fromRepo && !memroHost(hostOf(url)) && !ownHosts.has(hostOf(url))) row.problem = `this project's config points to ${hostOf(url) || url}, not your Memro server: not checked`;

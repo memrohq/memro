@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
+import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
 import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
@@ -22,7 +22,7 @@ import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetwee
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
-import { BLOCK, PROJECT_BLOCK, installInstructions, uninstallInstructions } from "./instructions.js";
+import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
 import { connectSSH } from "./ssh-setup.js";
@@ -57,6 +57,7 @@ Usage
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
   memro offline --yes             Set up local memory for detected tools, no account
+  npx memro-cli demo         Try memory and file coordination with temporary data
   npx memro-cli connect --offline
                              No account and no network: agents on this machine see
                              each other, are warned before editing the same file and
@@ -64,7 +65,7 @@ Usage
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
-  npx memro-cli recall <query>
+  npx memro-cli recall [--ids] <query>
                              What Memro remembers about it
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
@@ -187,8 +188,8 @@ Options
   --no-hooks                 Skip agent reporting and file coordination hooks
   --no-memory                Skip the memory tools (coordination only)
   --tools lite|developer|full
-                             Which Memro tools agents see (default developer): lite is
-                             recall, remember and update_memory, the fewest tokens per call
+                             New offline clients with hooks use Lite (recall and
+                             remember). Developer adds manual coordination.
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
@@ -291,6 +292,8 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--ids" && opts.command === "recall") {
+      opts.ids = true;
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
     } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
@@ -879,10 +882,10 @@ const AGAIN = Symbol("again");
 
 // Codex runs new hooks only after the person approves them once (#568).
 const codexHooksNote = (hooked) =>
-  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro's hooks, or coordination stays off there."] : [];
+  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable coordination."] : [];
 
 /** The local MCP server and optional hooks share one machine coordinator. */
-function connectOffline(opts, { targets, scope, cwd }) {
+async function connectOffline(opts, { targets, scope, cwd, quick }) {
   const existing = loadCredentials();
   if (existing?.api_key || process.env.MEMRO_API_KEY || opts.key) {
     ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
@@ -894,9 +897,23 @@ function connectOffline(opts, { targets, scope, cwd }) {
   const hooked = new Set();
   const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
   ui.gap();
-  ui.line(ui.c.dim("Offline: no account. Memro stores memory on this machine. `memro agents` and `memro send` work here."));
-  ui.line(ui.c.dim("Later, `npx memro-cli connect` moves this machine to an account for other machines and teammates."));
-  if (!targets.length) return ui.outro("Local memory is ready. No tools detected. Try memro remember 'Use pnpm' and memro recall pnpm.");
+  if (!existing && (ok || !targets.length)) {
+    try { await (await import("./demo.js")).demo(opts); }
+    catch (error) { ui.warn(`Local demo failed. ${error.message} Run \`memro doctor\` for help.`); }
+    ui.gap();
+  }
+  ui.line(ui.c.dim("Offline on this computer. No account required."));
+  if (opts.memory) {
+    ui.line("Try a real project decision");
+    ui.command('npx memro-cli remember "<decision and why>"');
+    ui.command('npx memro-cli recall "<topic>"');
+  }
+  if (hooked.size) ui.line("View agents and file claims with `npx memro-cli agents`.");
+  if (quick) {
+    ui.line("Optional search by meaning · one-time model download");
+    ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
+  }
+  if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
     ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
 }
@@ -905,27 +922,41 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
   const stdio = opts.memory && installLocalMCP();
-  const what = opts.memory && opts.hooks ? "Local memory and coordination" : opts.memory ? "Local memory" : "Local coordination";
   for (const c of targets) {
     try {
-      const existing = preserveRemote && readServer(c.file(scope, cwd));
-      if (existing && !existing.offline) {
+      const existing = opts.memory || preserveRemote ? readServer(c.file(scope, cwd)) : null;
+      if (preserveRemote && existing && !existing.offline) {
         ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
         continue;
       }
-      if (opts.memory) c.add({ stdio }, { scope, cwd });
-      if (opts.hooks && HOOK_TARGETS[c.id]) {
+      const register = opts.hooks && HOOK_TARGETS[c.id];
+      if (register) {
         installHooks({ scope, cwd, tool: c.id });
-        hooked.add(c.id);
+        const health = checkHooks({ scope, cwd, tool: c.id });
+        if (health.configured) hooked.add(c.id);
+        else {
+          ui.warn(`${c.name} · ${health.problem || "hooks are unavailable"}. Automatic coordination is off.`);
+          if (!opts.memory) continue;
+        }
+      }
+      let lite = false;
+      if (opts.memory) {
+        // Never remove manual claims on upgrades or when hooks are unavailable.
+        const hook = HOOK_TARGETS[c.id];
+        const coordinates = Boolean(hook?.plugin) || Object.keys(hook?.events ?? {}).some(e => /^(pretooluse|beforetool)$/i.test(e));
+        const autoLite = !preserveRemote && !existing && hooked.has(c.id) && coordinates;
+        const keepLite = existing?.profile === "lite" && (!register || hooked.has(c.id));
+        lite = opts.tools ? opts.tools === "lite" : keepLite || autoLite;
+        c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
       }
       const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);
       if (file) {
-        const block = (scope === "project" ? PROJECT_BLOCK : BLOCK)
-          .replace(/^.*`update_memory`.*$/m, "- If a fact changes, remember the dated correction and what it replaces.");
+        const block = offlineBlock(!preserveRemote);
         installInstructions(file, { scope, block, frontmatter: c.rulesFrontmatter });
       }
       ok++;
-      ui.ok(c.name.padEnd(width), what);
+      const what = !opts.memory ? "Local coordination" : hooked.has(c.id) ? "Local memory and coordination" : "Local memory";
+      ui.ok(c.name.padEnd(width), what + (lite ? " · Lite" : ""));
     } catch (err) {
       ui.fail(c.name.padEnd(width), err.message);
     }
@@ -945,6 +976,8 @@ async function connect(opts) {
   const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
   const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
+  const offerQuick = askWhere && !saved && !opts.scopeExplicit && opts.memory && opts.hooks
+    && !fs.existsSync(path.join(path.dirname(memoryFile()), "light-search.json"));
   ui.intro("Memro connect", opts.offline || localServer ? "On this computer" : askWhere ? "" : host(opts.api));
   ui.gap();
   // The questions run as steps: ←/Backspace goes back one with its answer kept.
@@ -955,7 +988,7 @@ async function connect(opts) {
   let scope, cwd, targets;
   const memoryStep = Object.assign(async (back) => {
     memoryStep.asks = false;
-    if (!opts.memory || !(opts.offline || localServer)) {
+    if (answers.quick || !opts.memory || !(opts.offline || localServer)) {
       delete answers.setup;
       return true;
     }
@@ -978,14 +1011,23 @@ async function connect(opts) {
   const steps = [
     askWhere && Object.assign(async (back) => {
       const where = await pickOne([
+        ...(offerQuick ? [{ label: "Quick start on this computer", value: "quick",
+          hint: "All projects · memory and coordination · keyword search · no download" }] : []),
         { label: "Only on this computer", hint: "No account. Choose local search or an API provider", summary: "This computer only", value: "local" },
         { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
-      ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? 1 : 0 });
-      if (where && where !== BACK) opts.offline = where.value === "local";
+      ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? (offerQuick ? 2 : 1) : 0 });
+      if (where && where !== BACK) {
+        answers.quick = where.value === "quick";
+        opts.offline = where.value !== "cloud";
+        if (answers.quick) {
+          opts.scope = "user";
+          opts.memory = opts.hooks = true;
+        }
+      }
       return where;
     }, { asks: true }),
     Object.assign(async (back) => {
-      if (askScope) {
+      if (askScope && !answers.quick) {
         const here = resolveProjectRoot(process.cwd());
         const everywhere = machineWideTools(process.cwd()).length > 0;
         const choice = await pickOne([
@@ -1022,6 +1064,7 @@ async function connect(opts) {
       return true;
     }, { asks: askScope }),
     askWhat && Object.assign(async (back) => {
+      if (answers.quick) return true;
       const what = await pick([
         { label: "Memory", hint: "agents remember decisions and rules across sessions and tools", summary: "Memory", checked: answers.memory ?? true, value: "memory" },
         { label: "Coordination and messages", hint: "agents see each other, wait instead of editing the same file, and message each other",
@@ -1039,7 +1082,7 @@ async function connect(opts) {
     Object.assign(async (back) => (targets = await chooseTargets(opts, cwd, { back })), { asks: true }),
   ].filter(Boolean);
   // Back returns to the last question actually asked; steps a flag answered rerun silently.
-  const previous = (i) => steps.slice(0, i).findLastIndex((step) => step.asks);
+  const previous = (i) => answers.quick && i > 0 ? 0 : steps.slice(0, i).findLastIndex((step) => step.asks);
   for (let i = 0; i < steps.length;) {
     const result = await steps[i](previous(i) >= 0);
     if (!result) return ui.cancelled();
@@ -1092,7 +1135,7 @@ async function connect(opts) {
     return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
       ...(installed ? codexHooksNote(localHooks) : []));
   }
-  if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
+  if (opts.offline) return connectOffline(opts, { targets, scope, cwd, quick: answers.quick });
 
   ui.info("Join your team first, then choose it on the approval page.");
   ui.line("A team key uses the shared board and the team’s memory sharing policy.");
@@ -2013,7 +2056,7 @@ async function remember(opts) {
   const content = opts.args.join(" ").trim();
   if (!content) throw new Error('Usage: npx memro-cli remember "<a fact worth keeping>"');
   const { api, key } = account(opts);
-  const project = repoIdentity(process.cwd());
+  const project = !key && offline() ? projectOf() : repoIdentity(process.cwd());
   let by;
   try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
   const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
@@ -2035,12 +2078,22 @@ async function recall(opts) {
   const query = opts.args.join(" ").trim();
   if (!query) throw new Error("Usage: npx memro-cli recall <what you want to know>");
   const { api, key } = account(opts);
-  const project = repoIdentity(process.cwd());
-  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(project && { project_id: project }) })}`, { key });
+  // The local coordinator interprets an empty project as every project.
+  // Match local MCP: outside a project, only global memories are visible.
+  const local = !key && offline();
+  const project = local ? projectOf() : repoIdentity(process.cwd());
+  const scope = project || (local ? randomUUID() : "");
+  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }) })}`, { key });
   if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
-  const results = res.data?.results || [];
+  const rows = res.data?.results || [];
+  const results = local && !project ? rows.filter(m => !m.project_id) : rows;
   if (!results.length) return console.log("Nothing remembered about that yet.");
-  for (const m of results) console.log(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}  ${m.content}`);
+  const display = local ? (await import("./local-search.js")).searchableContent : text => text;
+  for (const m of results) {
+    const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
+    const id = m.id ?? m.memory_id;
+    console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+  }
 }
 
 /** memro summary [--since 12h]: what every agent did in a period (#294). */
@@ -2242,9 +2295,12 @@ export async function main(argv) {
       : "Model saved. Reindexing will begin when the local coordinator starts.");
   }
   if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
-  if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP();
+  if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP(opts.tools);
+  if (opts.command === "demo") return (await import("./demo.js")).demo();
   if (opts.command !== "disconnect") autoUpdateHooks();
-  const notice = UPDATE_NOTICE_COMMANDS.has(opts.command)
+  // Don't contact npm while a new user is still choosing local or hosted.
+  const choosingMode = opts.command === "connect" && interactive() && !opts.yes && !opts.clients && !opts.apiExplicit;
+  const notice = !choosingMode && UPDATE_NOTICE_COMMANDS.has(opts.command)
     ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() || !!readCredentials(CREDENTIALS(), false)?.local_stack }).catch(() => "") : null;
   const result = await runCommand(opts);
   const line = await notice;

@@ -32,7 +32,7 @@ import { readState, staleStatus, setConflicts as persistConflicts } from "./stat
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { openLightStore, sqliteAvailable } from "./light-store.js";
-import { createSearch } from "./local-search.js";
+import { createSearch, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -137,22 +137,29 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
-    search({ query = "", limit = "10", project_id: project = "", mode }) {
+    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested }) {
       // This project's memories and global ones, never another project's (ADR 0044).
-      const ranked = scores => [200, { ...(scores && { search_mode: "hybrid" }), results: index.rank(items, query, {
-        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50), semantic: scores,
-      }) }];
+      const distinct = requested === "true";
+      const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
+      const ranked = scores => {
+        const results = index.rank(items, query, {
+          project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct,
+        });
+        const more = results.length > count;
+        if (more) results.pop();
+        return [200, { ...(scores && { search_mode: "hybrid" }), results, ...(distinct && { more }) }];
+      };
       if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
-      const generation = !temporal && query.length <= 1024 && semantic.generation;
+      const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
       if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
-          lastRecall.project === project && lastRecall.limit === limit) {
+          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct) {
         return Promise.resolve(structuredClone(lastRecall.result));
       }
       const size = items.length;
       return semantic.scores(query).then(scores => {
         const result = ranked(scores);
         if (generation && scores && generation === semantic.generation && size === items.length) {
-          lastRecall = { generation, query, project, limit, result: structuredClone(result) };
+          lastRecall = { generation, query, project, limit, distinct, result: structuredClone(result) };
         }
         return result;
       });
@@ -665,7 +672,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       const nonce = url.searchParams.get("nonce") || "";
       return send(200, {
         ok: true, machine_id: machine,
-        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings }),
+        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true }),
         ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
       });
     }

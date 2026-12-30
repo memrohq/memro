@@ -3,8 +3,8 @@
 
 // Ranking for the offline memory (#364): BM25 over words, word forms, parts of
 // code names and, for scripts written without spaces, pairs of characters.
-// Words only: "release day" doesn't find "deploy on Tuesdays". Copied next to
-// the hooks with local.js, so it imports nothing.
+// Optional semantic scores come from the coordinator. Copied next to the
+// hooks with local.js, so it imports nothing.
 
 const SEMANTIC_FLOOR = 0.47;
 const K1 = 1.2;
@@ -71,6 +71,37 @@ function isoTime(date) {
 }
 
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
+
+// A request for a saved file often describes the artifact without spelling
+// out its path. Keep location words out of the subject match in that case.
+const LOCATION = /\b(?:folder|directory|filepath|file path|path to)\b/i;
+const ARTIFACT = /\b(?:saved?|stored?|files?|exports?|outputs?|videos?|renders?|reports?|images?|clips?)\b/i;
+const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s]+/u;
+const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
+// Hooks look up literal resource paths, including paths with spaces.
+const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
+  && !/\.[\p{L}\p{N}_-]+$/u.test(query.trim());
+export function relativeDay(query) {
+  if (!prose(query)) return;
+  // A range boundary or exclusion is not a request for that one day.
+  // Leave these to ordinary ranking until we support range filtering.
+  if (/\bbetween\b.+\band\b/i.test(query) ||
+      /\b(?:before|after|since|until|through|excluding|except|not|prior to|earlier than|other than)\s+(?:(?:for|from|on|as of)\s+)?(?:today|yesterday|yday|yester)\b/i.test(query) ||
+      /\b(?:today|yesterday|yday|yester)\s+(?:to|through|until)\s+/i.test(query)) return;
+  const today = /\btoday\b(?!\.\w)/i.test(query);
+  const yesterday = /\b(?:yesterday|yday|yester)\b(?!\.\w)/i.test(query);
+  if (today !== yesterday) return today ? "today" : "yesterday";
+}
+const DAY_WORDS = new Set(["today", "yesterday", "yday", "yester"].map(stem));
+
+function dayRange(day, now) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (day === "yesterday") start.setDate(start.getDate() - 1);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return [start.getTime(), end.getTime()];
+}
 
 // A correction's UUID is provenance, never part of its search text.
 export function searchableContent(content) {
@@ -207,10 +238,14 @@ export function createSearch({ immutable = false } = {}) {
         await new Promise((next) => setImmediate(next));
       }
     },
-    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic } = {}) {
+    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false } = {}) {
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
-      const wanted = telling.length ? telling : unique;
+      const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
+      const day = relativeDay(query);
+      const subject = location || day ? telling.filter(t =>
+        !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
+      const wanted = subject.length ? subject : telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
       if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
@@ -307,12 +342,54 @@ export function createSearch({ immutable = false } = {}) {
           if (!matched[i]) matched[i] = meaning * wanted.length;
         }
       }
-      const compare = (a, b) => scores[b] - scores[a]
+      // Only rerank eligible hits. Keep similarity as lexical coverage for
+      // hooks, and preserve the gap between full and partial hybrid matches.
+      let datedExact;
+      if ((location || day) && subject.length) {
+        const range = day && dayRange(day, now);
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          let bonus = 0;
+          if (location && (docs[i].hasPath ??= PATH.test(docs[i].content))) bonus += 0.35;
+          if (range) {
+            const time = dates ? dates[i] : Date.parse(items[i].created_at);
+            if (time >= range[0] && time < range[1]) {
+              // For a complete lexical match the requested calendar day is
+              // more specific than term frequency. Keep other days as fallback.
+              if (matched[i] === wanted.length && (!semantic || scores[i] >= 3)) {
+                (datedExact ??= new Set()).add(i);
+              }
+              bonus += 0.45;
+            }
+          }
+          scores[i] += bonus * (semantic ? 1 : scores[i]);
+        }
+      }
+      const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
-      const hits = bestHits(scores, limit, compare);
+      const hits = distinct ? distinctHits(items, scores, limit, compare) : bestHits(scores, limit, compare);
       return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
     },
   };
+}
+
+// Grow the shortlist only when duplicate copies would hide a distinct hit.
+// Retain the best-ranked copy, with its own ID, in each project.
+function distinctHits(items, scores, limit, compare) {
+  let count = limit;
+  for (;;) {
+    const ranked = bestHits(scores, count, compare);
+    const hits = [], seen = new Set();
+    for (const i of ranked) {
+      const key = JSON.stringify([items[i].project_id || "", searchableContent(items[i].content)]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hits.push(i);
+      if (hits.length >= limit) return hits;
+    }
+    if (ranked.length < count || count >= items.length || !Number.isInteger(count) || count <= 0) return hits;
+    count = Math.min(count * 2, items.length);
+  }
 }
 
 // Keep the worst retained hit at the root, so most candidates cost one
