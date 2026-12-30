@@ -104,7 +104,7 @@ test("offline: agents see each other, are warned on the same file and can messag
 
 /** Run the CLI with fetch replaced: every host it asks for is recorded, none is reached. */
 async function runRecorded(env, status, ...args) {
-  const log = path.join(home, `contacted-${args.join("-")}-${status}.log`);
+  const log = path.join(home, `contacted-${args[0]}-${status}.log`);
   const guard = path.join(home, "record-fetch.mjs");
   fs.writeFileSync(log, "");
   fs.writeFileSync(guard, `import fs from "node:fs";
@@ -163,4 +163,51 @@ test("status calls a key invalid only when the server refuses it, not when the s
   assert.doesNotMatch(down.stdout, /not valid/);
   const refused = await runRecorded(env, 401, "status", "--local");
   assert.match(refused.stdout, /not valid \(401\)/);
+});
+
+test("offline remember requires a save receipt and never retries an ambiguous write", async (t) => {
+  const settings = path.join(home, ".memro", "local.json");
+  const original = fs.readFileSync(settings);
+  t.after(() => fs.writeFileSync(settings, original));
+  fs.writeFileSync(settings, JSON.stringify({ enabled: true, port: 47931, token: "test" }));
+  const result = await runRecorded(process.env, 200, "remember", "missing receipt");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /confirm.*recall/i);
+  assert.deepEqual(result.contacted, ["127.0.0.1", "127.0.0.1"]);
+
+  // A pre-upgrade listener would slice this valid memory through its last character.
+  const legacy = await runRecorded(process.env, 200, "remember", "x".repeat(9999) + "🧭");
+  assert.notEqual(legacy.status, 0);
+  assert.match(legacy.stderr + legacy.stdout, /restart/i);
+  assert.deepEqual(legacy.contacted, ["127.0.0.1"], "only the health probe reaches the old listener");
+});
+
+test("offline CLI does not acknowledge a truncated memory", async (t) => {
+  const coordinator = await serve({ port: 0, cloud: null });
+  t.after(() => coordinator.close());
+  const result = await run(process.env, "remember", "overflow " + "x".repeat(9992));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /10,000/);
+  const found = await run(process.env, "recall", "overflow");
+  assert.doesNotMatch(found.stdout, /overflow/);
+});
+
+test("offline doctor distinguishes coordination-only hooks from a local memory server", async (t) => {
+  const coordinator = await serve({ port: 0, cloud: null });
+  t.after(() => coordinator.close());
+  const env = { ...process.env, MEMRO_TEST_CWD: home };
+  const client = ["--client", "claude-code"];
+  const setup = await run(env, "connect", "--offline", ...client, "--no-memory");
+  assert.equal(setup.status, 0, setup.stderr);
+  const hooks = await run(env, "doctor", ...client);
+  assert.equal(hooks.status, 0, hooks.stderr + hooks.stdout);
+  assert.match(hooks.stdout, /Claude Code +coordination only/);
+  assert.doesNotMatch(hooks.stdout, /MCP not configured/);
+
+  const enabled = await run(env, "connect", "--offline", ...client);
+  assert.equal(enabled.status, 0, enabled.stderr);
+  const memory = await run(env, "doctor", ...client);
+  assert.equal(memory.status, 0, memory.stderr + memory.stdout);
+  assert.match(memory.stdout, /Claude Code .*local stdio .*2 tools/);
+  assert.doesNotMatch(memory.stdout, /coordination only|MCP not configured/);
 });

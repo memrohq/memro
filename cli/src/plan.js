@@ -76,16 +76,21 @@ const resourceOf = (claim) => claim?.resource || "";
 const reasonOf = (claim) => claim?.reason || claim?.intent || "";
 
 /** Compare a task plan with live plans and current file claims in the same repo. */
-export function planOverlaps({ paths, claims = [], session = "", repo = "", repoID = "" }) {
+export function planOverlaps({ paths, claims = [], session = "", caller = "", repo = "", repoID = "" }) {
   const mine = normalizePlanPaths(paths);
   const found = new Map();
+  const now = Date.now();
   for (const claim of claims) {
     const other = sessionOf(claim);
-    if (!other || other === session) continue;
+    if (!other || other === session || other === caller || claim.released_at || Date.parse(claim.expires_at) <= now) continue;
+    // Ended status cards remain in the local board's history. Ignore the
+    // card itself, preserving any separate, still-live file leases.
+    if (resourceOf(claim).startsWith("agents/") && ["finished", "stopped", "crashed"].includes(claim.status?.state)) continue;
     const resource = resourceOf(claim).replace(/\\/g, "/");
     const plan = decodePlan(reasonOf(claim));
     if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
-    if (!plan && repoID && claim.repo_id && claim.repo_id !== repoID) continue;
+    const claimRepo = claim.repo_id || claim.status?.repo_id;
+    if (!plan && repoID && claimRepo && claimRepo !== repoID) continue;
     // An agent's status carries what it has actually changed (repo/path names):
     // planned files are compared with real changes too, not only with plans.
     const changed = resource.startsWith("agents/") && Array.isArray(claim.status?.changed_files)
@@ -118,21 +123,63 @@ export function planOverlaps({ paths, claims = [], session = "", repo = "", repo
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
 const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
-export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
+// Include our own leases here. Both agents should see the same order, even
+// though each omits its own plan from the list of competing sessions.
+export function planFileOrder(overlaps, claims, repo, repoID) {
+  if (!repo || !overlaps.length) return [];
+  const files = new Set(overlaps.flatMap(row => row.overlaps.map(pair => pair.planned)));
+  const holders = new Map();
+  const now = Date.now();
+  for (const claim of claims) {
+    const resource = resourceOf(claim).replace(/\\/g, "/");
+    if (!resource.startsWith(repo + "/") || claim.released_at) continue;
+    const file = resource.slice(repo.length + 1);
+    const scope = claim.repo_id || claim.status?.repo_id;
+    if (!files.has(file) || (repoID && scope && scope !== repoID)) continue;
+    const expires = Date.parse(claim.expires_at);
+    if (expires <= now) continue;
+    const who = sessionOf(claim);
+    // A synced presence row without an expiry can contradict a local hold.
+    // Keep that warning, but never break a tie using arrival order.
+    const exclusive = !claim.mode || claim.mode === "exclusive";
+    const known = expires > now && exclusive && typeof who === "string" && SESSION.test(who)
+      && who.length <= 80 && !who.startsWith("plan:");
+    if (!known || (holders.has(file) && holders.get(file) !== who)) holders.set(file, null);
+    else holders.set(file, who);
+  }
+  const byHolder = new Map();
+  for (const [file, who] of holders) {
+    if (!who) continue;
+    if (!byHolder.has(who)) byHolder.set(who, []);
+    byHolder.get(who).push(oneLine(file));
+  }
+  return [...byHolder].map(([who, paths]) => `Memro: ${who} holds ${paths.join(", ")} and should go first.`);
+}
+
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false, showHint = () => true }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
   // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
-  const notes = inferred
-    ? [`Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`]
-    : [];
-  for (const row of overlaps) {
-    const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
-    const who = oneLine(row.session), branch = oneLine(row.branch);
-    const reply = SESSION.test(who) && who.length <= 80 ? ` or coordinate with \`memro send ${who} "<message>"\`` : "";
-    const what = row.plan && row.changed ? "has overlapping plans and active edits"
-      : row.changed ? "is already changing overlapping files" : "is planning overlapping files";
-    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}. Work on another part first${reply}.`);
+  const notes = [];
+  if (inferred) {
+    const hint = "If you'll work elsewhere, update it with `npx memro-cli plan <paths...>`; files stay free to edit.";
+    const names = normalizePlanPaths(paths).join(", ");
+    notes.push(showHint(hint) ? `Memro noted the paths this task names as your plan, so other agents see them: ${names}. ${hint}`
+      : `Memro plan: ${names}`);
   }
+  for (const row of overlaps) {
+    const details = row.overlaps.map((x) => x.planned === x.with_path
+      ? oneLine(x.planned) : `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
+    const who = oneLine(row.session), branch = oneLine(row.branch);
+    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`memro send ${who} "<message>"\`.` : "";
+    const what = row.plan && row.changed ? "has overlapping plans and active edits"
+      : row.changed ? "is already changing overlapping files"
+      : row.plan ? "is planning overlapping files" : "has an overlapping claim";
+    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}.${reply}`);
+  }
+  const order = planFileOrder(overlaps, claims, repo, repoID);
+  if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
+  notes.push(...order);
   return notes.join("\n");
 }
 
@@ -144,9 +191,16 @@ export async function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
     .flatMap((part) => part.match(/(?:\.{0,2}\/)?[\w.-]+(?:\/[\w.-]+)+|\b[\w.-]+\.(?:dart|js|jsx|ts|tsx|go|py|rs|md|yml|yaml|json|toml|sql|css|html)\b/g) || [])
     .map((file) => file.replace(/\.+$/, ""));
   if (!candidates.length) return [];
-  let root = path.resolve(cwd);
-  while (path.dirname(root) !== root && !fs.existsSync(path.join(root, ".git"))) root = path.dirname(root);
-  if (!fs.existsSync(path.join(root, ".git"))) root = path.resolve(cwd);
+  const top = gitRoot(path.resolve(cwd));
+  const root = top || path.resolve(cwd);
+  const branches = top ? await branchNames(top) : new Set();
+  const files = normalizePlanPaths(candidates, root).filter((file) => !branches.has(file))
+    .map((file) => fs.existsSync(path.resolve(cwd, file)) ? path.resolve(cwd, file) : path.resolve(root, file))
+    .filter((file) => fs.existsSync(file));
+  return normalizePlanPaths(files, root);
+}
+
+async function branchNames(root) {
   const branches = new Set();
   try {
     const refs = await new Promise((resolve) => execFile("git", ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
@@ -157,10 +211,51 @@ export async function pathsMentionedInPrompt(prompt, cwd = process.cwd()) {
       if (ref.startsWith("refs/remotes/")) branches.add(ref.replace(/^refs\/remotes\/[^/]+\//, ""));
     }
   } catch { /* outside Git, existing paths still count */ }
-  const files = normalizePlanPaths(candidates, root).filter((file) => !branches.has(file))
-    .map((file) => fs.existsSync(path.resolve(cwd, file)) ? path.resolve(cwd, file) : path.resolve(root, file))
-    .filter((file) => fs.existsSync(file));
-  return normalizePlanPaths(files, root);
+  return branches;
+}
+
+// A prompt may originate above several checkouts or inside a subdirectory.
+// Never publish scratch paths or follow a workspace symlink out of the tree.
+export async function promptPlans(prompt, cwd = process.cwd()) {
+  const paths = await pathsMentionedInPrompt(prompt, cwd);
+  if (!paths.length) return [];
+  const root = gitRoot(path.resolve(cwd));
+  const base = root || path.resolve(cwd);
+  let realBase;
+  try { realBase = fs.realpathSync(base); } catch { return []; }
+  const groups = new Map();
+  for (const file of paths) {
+    if (file.split("/").includes(".git")) continue;
+    const absolute = path.resolve(base, file);
+    try {
+      if (!inside(realBase, fs.realpathSync(absolute))) continue;
+    } catch { continue; }
+    const top = gitRoot(absolute);
+    if (!top || !inside(base, top)) continue;
+    // Bound Git and network fan-out independently of prompt length.
+    if (!groups.has(top) && groups.size >= 4) continue;
+    if (!groups.has(top)) groups.set(top, []);
+    groups.get(top).push(absolute);
+  }
+  const plans = await Promise.all([...groups].map(async ([top, files]) => {
+    const branches = top === root ? new Set() : await branchNames(top);
+    return { cwd: top, label: path.relative(base, top).replace(/\\/g, "/"),
+      paths: normalizePlanPaths(files, top).filter((file) => !branches.has(file)) };
+  }));
+  return plans.filter((plan) => plan.paths.length);
+}
+
+function inside(base, file) {
+  const relative = path.relative(base, file);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function gitRoot(dir) {
+  while (!fs.existsSync(path.join(dir, ".git"))) {
+    if (path.dirname(dir) === dir) return "";
+    dir = path.dirname(dir);
+  }
+  return dir;
 }
 
 const promptFile = (session, home = memroHome()) => path.join(home, ".memro", "hooks", `plan-prompt-${session.replace(/[^\w-]/g, "_")}.json`);

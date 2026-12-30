@@ -220,8 +220,14 @@ server's `SEARCH_MIN_SIMILARITY`) to abstain from lower-scoring hits. The
 threshold defaults to 0 until calibrated for the configured embedding model.
 
 `context_mode=session` adds a `contexts` array. Each item groups matched turns
-with their nearest neighboring turns, timestamps, and supersession markers;
-the ordinary `results` array remains unchanged.
+with the nearest visible turn before and after each match, timestamps and
+supersession markers. Access, project and validity filters apply before
+neighbor selection. The ordinary `results` array remains unchanged.
+
+New batch saves preserve the supplied order of turns within a session.
+This does not change the dates of the underlying events or documents.
+Older imports whose turns have identical creation timestamps have no
+recoverable order within that timestamp.
 
 Covers all of the agent's memories, however old. Identical searches are cached for up to 5 minutes;
 the cache is cleared when the agent's memories change.
@@ -709,6 +715,11 @@ waiting for you), `conflict` (a predicted overlap) and `tests_failed`. Approvals
 come first, then the oldest. An item disappears once the agent's status
 changes, so an answer from any device clears it everywhere.
 
+The board keeps low-severity symbol matches in `symbol_conflicts` when the
+scanner knows only a name. These hints do not send inbox messages. If a
+later scan resolves the match to medium or high severity, both agents can
+still receive a notice for that contract change.
+
 When a cross-person conflict is confirmed, both involved people also receive a
 `person_conflict` item with the other person's email, sessions, resource,
 suggested merge order and options to wait, coordinate, split or rebase. These
@@ -865,7 +876,29 @@ blocked reason, created_by, retry policy, and RFC 3339 UTC timestamps.
 List tasks in the caller's coordination scope. All filters are optional.
 `GET /coordination/tasks/{id}` returns one task in that scope.
 
+`memro task suggest <id>` calls `GET /coordination/tasks/{id}?suggest=true`.
+It returns `task_id`, `repo` and up to three `suggestions` with `session`,
+`machine`, `tool` and `remaining_quota_percent`. It never assigns or wakes an agent.
+Only queued or ready tasks qualify. Project access is checked again on each request.
+
+Candidates are idle Codex or Claude Code sessions in that repo with a live
+lease or recent sync and a status event within ten minutes. Helpers, current
+assignees and sessions with an active attempt are skipped. Machine and tool
+constraints apply. Extra repository or commit requirements need a matching
+worker registration with capacity. Known quota above 15% ranks highest.
+Unknown, expired or private quota appears as `null` and ranks last.
+These are self-reported hints. Assignment and claim checks still apply.
+
 ### 🔒 `PUT /coordination/tasks/{id}`
+
+To change a queued or ready task's owner, send `assignee` and optionally
+`machine`. Include `expected_assignee` with `assignee` to update only if the
+current owner still matches. To guard against another pickup by that same
+owner, also pass the task's `assignment_revision` as `expected_assignment_revision`.
+The revision advances on assignee or machine writes. A paths edit leaves it unchanged.
+The server checks both under the same row lock. A mismatch returns HTTP 409
+and leaves the task unchanged. Automatic pickup uses both checks.
+Send dependency or path changes in a separate request.
 
 Updates `after` and `requires` while a task is queued or ready. The server
 rejects dependency cycles on create and update with `400
@@ -926,8 +959,11 @@ team or owner scope.
 Reports a worker's remaining quota and most recently completed task's cost and
 duration. A report at or below 15% quota drains the worker: new claims are
 disabled and its queued or ready tasks return to `any:<tool>` for another
-matching worker. Replayed task history reports are deduplicated by worker and
-task ID.
+matching worker. A task report without a quota reading keeps the worker's
+previous quota and drain state. Send a reading above 15% to resume new claims.
+A quota update without `last_task_type` keeps the previous task measurements.
+A new task report replaces those measurements, including any missing cost
+or duration. Memro deduplicates task history by worker and task ID.
 
 ```json
 {"worker_id":"wkr_1","machine":"subal-mbp","session":"codex:dispatch-17","tool":"codex","slots_free":2,"remaining_quota_percent":12,"last_task_id":"tsk_123","last_task_type":"bugfix","last_task_cost_usd":0.18,"last_task_duration_ms":42000,"last_task_outcome":"success"}
@@ -1113,6 +1149,29 @@ returns 400 and a stale attempt returns 409 with `error: "stale_attempt"`.
 ```
 
 `approve` moves to `approved`; `changes` moves to `changes_requested`.
+
+### 🔒 `GET /coordination/tasks/{id}/recover`
+
+Run `memro task recover <id>` to inspect an attempt before deciding whether to
+offer the task back to the worker pool. Requires task read access and, for
+registered repos, project access. Like reading a task, this records overdue
+lease expiry. It never assigns work or applies a recovery decision.
+
+The response includes the task and attempt IDs, heartbeat and lease times,
+remaining attempts, and activity flags. It omits paths, messages and turn text.
+
+- `not_expired` means the task is outside recovery.
+- `check_worker` means a lease or synced presence is live, Memro saw a task turn
+  or reported write conflict within ten minutes, or a matching end report is missing.
+- `review_manually` covers pending questions, exhausted retries and other
+  cases requiring inspection.
+- `likely_abandoned` requires an expired running or claimed attempt, a terminal
+  report on the worker machine since its heartbeat (same session or supervised
+  child tagged with both task and attempt IDs), no live activity
+  or recent task turn, and a remaining retry. Only here is `suggest_retry` true.
+
+Session reports are advisory. Confirm the worker has stopped before using the
+printed retry command. The human-only POST below rechecks the attempt and limit.
 
 ### 🔒 `POST /coordination/tasks/{id}/recover`
 

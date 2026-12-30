@@ -20,7 +20,7 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   const killed = [];
   const lines = [];
   const moved = await importOffline(creds, {
-    file, local: { pid: 4242 }, out: (l) => lines.push(l), kill: (pid, sig) => killed.push([pid, sig]),
+    file, local: { pid: 4242 }, out: (l) => lines.push(l), kill: (pid, sig) => sig === 0 ? false : killed.push([pid, sig]),
     requestFn: async (api, route, opts) => { calls.push({ api, route, opts }); return { ok: true, status: 201, data: {} }; },
   });
   assert.equal(moved, 501);
@@ -33,6 +33,45 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith("local-memory.imported-")).length, 1);
   assert.deepEqual(killed, [[4242, "SIGTERM"]], "the coordinator restarts to sync with the account");
   assert.match(lines[0], /Moved 501 offline memories/);
+});
+
+test("a retry after a failed batch sends only what is left, and everything is backed up", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
+  const file = path.join(dir, "local-memory.json");
+  fs.writeFileSync(file, JSON.stringify(Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}`, content: `fact ${i}` }))));
+  const accepted = [];
+  let request = 0;
+  const requestFn = async (api, route, { json }) => {
+    if (++request === 2) return { ok: false, status: 503, data: {} };
+    accepted.push(...json.memories.map((m) => m.content));
+    return { ok: true, status: 201, data: {} };
+  };
+  await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn }), /500 of 1200 moved/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 700);
+  assert.equal(await importOffline(creds, { file, local: {}, out: () => {}, requestFn }), 700);
+  assert.equal(accepted.length, 1200);
+  assert.equal(new Set(accepted).size, 1200, "nothing was sent twice");
+  assert.equal(fs.existsSync(file), false);
+  const backed = fs.readdirSync(dir).flatMap((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+  assert.equal(new Set(backed.map((m) => m.id)).size, 1200);
+});
+
+test("the legacy JSON writer stops before the snapshot and cannot restore accepted rows", async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-stop-")), "local-memory.json");
+  const first = { content: "first" };
+  fs.writeFileSync(file, JSON.stringify([first]));
+  const accepted = [];
+  const moved = await importOffline(creds, {
+    file, local: { pid: 12345 }, out() {},
+    kill(_, signal) {
+      if (signal === 0) throw Object.assign(new Error("stopped"), { code: "ESRCH" });
+      fs.writeFileSync(file, JSON.stringify([first, { content: "final save" }]));
+    },
+    requestFn: async (_, __, { json }) => { accepted.push(...json.memories.map(m => m.content)); return { ok: true }; },
+  });
+  assert.equal(moved, 2);
+  assert.deepEqual(accepted, ["first", "final save"]);
+  assert.equal(fs.existsSync(file), false);
 });
 
 test("a failed upload keeps the local file for another try", async () => {
@@ -52,4 +91,20 @@ test("with nothing remembered offline it only reports the switch", async () => {
   assert.equal(moved, 0);
   assert.equal(called, false);
   assert.match(lines[0], /now syncs to your account/);
+});
+
+test("offline retries send the same per-memory ID after a lost response (#482)", async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-receipt-")), "local-memory.json");
+  const id = "c321c1db-1b30-484a-9154-a6bb73055d12";
+  fs.writeFileSync(file, JSON.stringify([{ id, content: "Keep this" }]));
+  const ids = [];
+  const requestFn = async (_, __, { json }) => {
+    ids.push(json.memories[0].metadata.offline_id);
+    if (ids.length === 1) throw Error("lost reply");
+    return { ok: true };
+  };
+  const send = () => importOffline(creds, { file, local: {}, requestFn, out: () => {} });
+  await assert.rejects(send(), /lost reply/);
+  await send();
+  assert.deepEqual(ids, [id, id]);
 });

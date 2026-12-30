@@ -124,6 +124,6 @@ test("scripted Claude and Codex sessions match board reality within 30 seconds",
     assert.equal(crashed.status.state, "crashed");
   } finally {
     os.hostname = originalHostname;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });

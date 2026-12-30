@@ -242,3 +242,11 @@ test("doctor does not mistake unrelated, rejected, stale or failed probes for de
   }
   assert.equal((await probeBoard({})).skipped, true);
 });
+
+test("the board names a verified identity and stays quiet about a declared one (ADR 0055)", () => {
+  assert.match(renderAgents(agentRows([lease("codex:dock-1", { trust: "authenticated" })]), now), /codex:dock-1 · Codex · identity authenticated · working/);
+  assert.match(renderAgents(agentRows([lease("codex:cloud", { trust: "isolated" })]), now), /identity isolated/);
+  for (const trust of ["declared", "person", "made-up", undefined]) {
+    assert.doesNotMatch(renderAgents(agentRows([lease("codex:s", { trust })]), now), /identity/);
+  }
+});

@@ -6,9 +6,10 @@ package api_test
 import (
 	"context"
 	"encoding/json"
-	"github.com/memrohq/memro/server/internal/domain"
 	"net/url"
 	"testing"
+
+	"github.com/memrohq/memro/server/internal/domain"
 )
 
 func TestPastAnswers(t *testing.T) {
@@ -18,7 +19,8 @@ func TestPastAnswers(t *testing.T) {
 	old := e.remember(a, "Quartz storage previously ran on Redis", "semantic")
 	current := e.remember(a, "Quartz storage uses SQLite", "semantic")
 	ctx := context.Background()
-	_, err := e.st.Pool.Exec(ctx, `UPDATE memories SET valid_from=CASE WHEN id=$1 THEN '2024-01-01'::timestamptz ELSE '2025-02-01'::timestamptz END WHERE id IN ($1,$2)`, old, current)
+	// Search interprets calendar dates in UTC, independent of the database time zone.
+	_, err := e.st.Pool.Exec(ctx, `UPDATE memories SET valid_from=CASE WHEN id=$1 THEN '2024-01-01T00:00:00Z'::timestamptz ELSE '2025-02-01T00:00:00Z'::timestamptz END WHERE id IN ($1,$2)`, old, current)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +41,7 @@ func TestPastAnswers(t *testing.T) {
 	check("What was true on 2025-01-31 about Quartz storage?", old)
 	check("What did we use before for Quartz storage?", old)
 	check("Quartz storage as of 2025-02-02", current)
-	_, err = e.st.Pool.Exec(ctx, `UPDATE memories SET valid_until='2025-02-01' WHERE id=$1`, old)
+	_, err = e.st.Pool.Exec(ctx, `UPDATE memories SET valid_until='2025-02-01T00:00:00Z' WHERE id=$1`, old)
 	if err != nil {
 		t.Fatal(err)
 	}

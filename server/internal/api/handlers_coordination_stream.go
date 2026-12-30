@@ -140,7 +140,11 @@ func (s *Server) coordinationMachineStream(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		for _, event := range events {
-			if _, err := fmt.Fprintf(w, "id: %d\nevent: coordination\ndata: {\"kind\":\"change\",\"created_at\":%q}\n\n", event.ID, event.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+			kind := "change"
+			if event.PresenceOnly {
+				kind = "presence"
+			}
+			if _, err := fmt.Fprintf(w, "id: %d\nevent: coordination\ndata: {\"kind\":%q,\"created_at\":%q}\n\n", event.ID, kind, event.CreatedAt.UTC().Format(time.RFC3339Nano)); err != nil {
 				return
 			}
 			cursor = event.ID

@@ -67,8 +67,10 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 export async function connectSSH(opts, { api, token, requestFn, spawnSyncFn = spawnSync, out = console.log } = {}) {
   const target = sshTarget(opts.sshHost);
   const client = sshClient(opts.sshAgent);
+  // parseArgs allows only lite, developer or full, so it is safe in the command.
+  const tools = opts.tools ? ` --tools ${opts.tools}` : "";
   if (opts.sshDryRun) {
-    out(`Would check Node.js on ${target}, start and approve a short-lived device connection from this machine, then run npx memro-cli connect --yes${client ? ` --client ${client}` : ""} on the remote host.`);
+    out(`Would check Node.js on ${target}, start and approve a short-lived device connection from this machine, then run npx memro-cli connect --yes${client ? ` --client ${client}` : ""}${tools} on the remote host.`);
     return;
   }
   if (!token) throw new Error("Connect over SSH needs your signed-in person session. Run `npx memro-cli login` on this machine first.");
@@ -89,7 +91,7 @@ export async function connectSSH(opts, { api, token, requestFn, spawnSyncFn = sp
   });
   if (result.error) throw new Error(`Couldn't run OpenSSH: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`Remote device setup on ${target} failed${result.status == null ? "" : ` (ssh exited ${result.status})`}. Check that Node.js and SSH access work.`);
-  const remoteCommand = `npx --yes memro-cli connect --yes --api ${safeAPI}${client ? ` --client ${client}` : ""}`;
+  const remoteCommand = `npx --yes memro-cli connect --yes --api ${safeAPI}${client ? ` --client ${client}` : ""}${tools}`;
   const configured = spawnSyncFn("ssh", [target, remoteCommand], {
     encoding: "utf8", maxBuffer: 2 * 1024 * 1024, timeout: 10 * 60 * 1000,
     stdio: ["ignore", "inherit", "inherit"],
