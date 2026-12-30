@@ -166,7 +166,8 @@ export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
       if (lastFile.has(file)) overlaps.add(lastFile.get(file));
       lastFile.set(file, p.number);
     }
-    order.push({ number: p.number, base: p.baseRefName, head: p.headRefOid, baseTip: p.baseRefOid,
+    const contractsBefore = ready.filter(peer => peer.callersOf.has(p.number)).map(peer => peer.pr.number);
+    order.push({ number: p.number, branch: p.headRefName, contractsBefore, base: p.baseRefName, head: p.headRefOid, baseTip: p.baseRefOid,
       draft: p.isDraft, after: [...n.after], overlaps: [...overlaps], usesContractsFrom: [...n.callersOf],
       filesComplete: Array.isArray(p.files) && p.files.length === p.changedFiles });
     pending.delete(p.number);

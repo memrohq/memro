@@ -244,3 +244,31 @@ export function renderConflicts(rows) {
     names.join(" ↔ ") + "\n  " + [...files].sort().join("\n  ")
   ).sort().join("\n");
 }
+
+/** One read-only queue snapshot, with the same ordering as task queue. */
+export function renderQueue(queue) {
+  const refs = numbers => numbers.map(n => "#" + n).join(", ");
+  const label = value => text(value).slice(0, 120);
+  const lines = [
+    `PR queue · ${label(queue.repo)} → ${label(queue.target)} @ ${label(queue.targetTip).slice(0, 10)}`,
+    "Proposed test order · approval and required checks are separate",
+  ];
+  if (!queue.order.length && !queue.review.length) lines.push("No open pull requests.");
+  for (const [index, row] of queue.order.entries()) {
+    const why = [];
+    if (row.after.length) why.push("after " + refs(row.after));
+    if (row.contractsBefore.length) why.push("contract used by " + refs(row.contractsBefore));
+    if (row.usesContractsFrom.length) why.push("uses contracts from " + refs(row.usesContractsFrom));
+    if (row.overlaps.length) why.push("shares files with " + refs(row.overlaps));
+    if (!why.length) why.push("oldest eligible change");
+    if (!row.filesComplete) why.push("partial file list");
+    lines.push(`${index + 1}. #${row.number}${row.draft ? " (draft)" : ""} · ${label(row.branch)} → ${label(row.base)} · ${why.join(" · ")}`);
+  }
+  if (queue.review.length) lines.push("", "Needs review");
+  for (const row of queue.review) {
+    const after = row.after.length ? " · waiting for " + refs(row.after) : "";
+    lines.push(`#${row.number} · ${row.reasons.map(label).join(" · ")}${after}`);
+  }
+  lines.push("Live file and contract reports · " + label(queue.liveSignals));
+  return lines.join("\n");
+}

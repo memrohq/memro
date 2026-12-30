@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "../src/child.js";
+import { renderQueue } from "../src/board.js";
 import { parseArgs } from "../src/cli.js";
 import { repoIdentity } from "../src/hook.js";
 import { taskCommand } from "../src/tasks.js";
@@ -378,4 +379,28 @@ test("Linux Docker verifies a five-PR stack, excludes a failing candidate and le
   assert.equal(queue.verification, "incomplete");
   assert.equal(git("bundle", "list-heads", "out/queue.bundle").split("\n").length, 5);
   assert.equal(tool("docker", "ps", "-aq", "--filter", "ancestor=" + localImage), "");
+});
+
+test("the board explains queue order and review holds without accepting execution flags", async () => {
+  const opts = parseArgs(["board", "--queue", repo, "--target", "main", "--task-repo", "shop"]);
+  assert.deepEqual(opts.args, ["--repo", repo, "--target", "main", "--task-repo", "shop"]);
+  assert.deepEqual(parseArgs(["board"]).args, []);
+  for (const flag of ["--verify-image", "--check", "--replay", "--merge"]) {
+    assert.throws(() => parseArgs(["board", "--queue", repo, flag]), /Unexpected/);
+  }
+  const symbol = { name: "quote", file: "price.ts" };
+  const leases = [
+    { resource: "agents/left", status: { branch: "b1", used_symbols: [symbol] } },
+    { resource: "agents/right", status: { branch: "b2", changed_symbols: [{ ...symbol, contract_changed: true }] } },
+  ];
+  const snapshot = plan([pr(1, "main", "billing"), { ...pr(2, "main", "billing"), isDraft: true },
+    pr(3, "b1"), pr(4, "other\x1b[31m\nmemro_sk_private"), pr(5, "b4")], [], leases);
+  const view = renderQueue({ ...snapshot, liveSignals: "unavailable", targetTip: "a".repeat(40) });
+  assert.match(view, /1\. #2 \(draft\).*contract used by #1/);
+  assert.match(view, /2\. #1 .*uses contracts from #2.*shares files with #2/);
+  assert.match(view, /3\. #3 .*after #1/);
+  assert.match(view, /Needs review\n#4 .*Unresolved base/);
+  assert.match(view, /#5 .*waiting for #4/);
+  assert.match(view, /reports · unavailable/);
+  assert.doesNotMatch(view, /\x1b|memro_sk_private/);
 });

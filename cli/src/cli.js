@@ -23,7 +23,7 @@ import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetwee
 import { conversationID } from "./conversation-id.js";
 import { features, setupReview } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
+import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, renderQueue, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -97,6 +97,8 @@ Usage
   npx memro-cli board --why   List holders, machines and lease expirations
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
+  npx memro-cli board --queue <owner/repo> [--target <branch>] [--task-repo <id>]
+                             Show a read-only snapshot of the proposed PR test order
   npx memro-cli timeline <session>
                              What one agent was told, claimed, warned about and did
   npx memro-cli summary [--since 12h]
@@ -366,6 +368,10 @@ export function parseArgs(argv) {
       opts.sources = true;
     } else if (a === "--ids" && opts.command === "recall") {
       opts.ids = true;
+    } else if (opts.command === "board" && ["--queue", "--target", "--task-repo"].includes(a)) {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) throw new Error(a + " needs a value");
+      opts.args.push(a === "--queue" ? "--repo" : a, value);
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
     } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "migration", "task", "allow", "timeline", "approve", "deny", "remember", "recall", "skills"].includes(opts.command)) {
@@ -2925,6 +2931,12 @@ async function runCommand(opts) {
     case "remember": return remember(opts);
     case "recall": return recall(opts);
     case "board":
+      if (opts.args.length) {
+        if (opts.web || opts.why) throw Error("Choose --queue, --web or --why.");
+        if (!opts.args.includes("--repo")) throw new Error("Use memro board --queue <owner/repo>.");
+        const { api, key } = account(opts);
+        return taskCommand(["queue", ...opts.args], { api, key, out: queue => console.log(renderQueue(queue)) });
+      }
       if (opts.web && opts.why) throw Error("Choose either --web or --why.");
       if (opts.why) return agents(opts);
       if (opts.web) return webBoard();

@@ -429,12 +429,18 @@ Reservations are scoped to the offline profile, repository and directory. Linked
 From a connected Memro account with GitHub CLI access, run
 
 ```sh
+memro board --queue acme/shop --target main
 memro task queue --repo acme/shop --target main
 memro task queue --repo acme/shop --target main --check
 memro task queue --repo acme/shop --target main --replay ../shop-review
 ```
 
-The JSON report orders open PRs by their GitHub bases and linked task
+The board shows a one-time snapshot of the proposed test order and the
+PRs needing review. It marks drafts, incomplete file lists, shared files
+and contract dependencies. It never initiates a replay or starts tests.
+The ordinary `memro board` stays live.
+
+The JSON report from `task queue` orders open PRs by their GitHub bases and linked task
 dependencies. Among eligible PRs it prefers a changed contract before a
 caller, then related files, then older PRs. The target defaults to `main`.
 The queue reads its tip directly from the branch because a PR can still
