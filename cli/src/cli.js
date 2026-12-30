@@ -848,6 +848,23 @@ function writeAtomic(file, value) {
  * The backup is written first so a failed checkpoint cannot discard data. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
   const transfer = pendingTransfer(file);
+  // A legacy coordinator rewrites its entire cached JSON array. After connect
+  // has switched credentials, stop it and wait for its final save before
+  // reading that array. SQLite checkpoints instead use sequence numbers.
+  const stopFirst = !transfer && fs.existsSync(file) && Number.isSafeInteger(local.pid) && local.pid > 1;
+  if (stopFirst) {
+    if (local.pid === process.pid) throw Error("Cannot import while this process is writing offline memories.");
+    try {
+      kill(local.pid, "SIGTERM");
+      const deadline = Date.now() + 3000;
+      while (kill(local.pid, 0)) {
+        if (Date.now() >= deadline) throw Error("Offline coordinator is still running. Retry connect after it stops.");
+        await sleep(25);
+      }
+    } catch (err) {
+      if (err.code !== "ESRCH") throw err;
+    }
+  }
   const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
   if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
   const backup = file.replace(/\.json$/, `.imported-${Date.now()}-${randomUUID()}.json`);
@@ -878,7 +895,7 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       moved += items.length;
     }
   } finally { transfer?.close(); }
-  if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
+  if (!stopFirst && local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
   out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
   return moved;
 }
@@ -2284,7 +2301,8 @@ export async function main(argv) {
 const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 async function runCommand(opts) {
-  if (["board", "run"].includes(opts.command) && opts.apiExplicit && otherServer(opts, loadCredentials())) {
+  if (["board", "run"].includes(opts.command) && opts.apiExplicit && otherServer(opts, loadCredentials()) &&
+      !(process.env.MEMRO_API_KEY && sameAPI(opts.api, process.env.MEMRO_API_URL || ENVIRONMENTS.prod))) {
     throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
       `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use `npx memro-cli agents` with the same flags" : ""}.`);
   }

@@ -858,12 +858,14 @@ export function isTestCommand(command = "") {
 
 /** Whether the exit code of a shell command is that of its tests. In `npm test | tail`,
  * `npm test; git status` or `npm test || true` it is another command's. */
-export function testsDecideExit(command = "") {
+export function testsDecideExit(command = "", failed = false) {
   // Separators inside quotes are text; a line ending in \ continues; 2>&1 and &> aren't separators.
   const plain = String(command).replace(/\\\r?\n/g, "  ")
     .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
     .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
   const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
+  // A failed chain can mean the setup or a later command failed.
+  if (failed && parts.some((p, i) => i % 2 && ["&&", "|", "|&"].includes(p))) return false;
   let pipefail = false, stopsOnError = false;
   const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
   for (let i = 0; i < parts.length; i += 2) {
@@ -871,15 +873,18 @@ export function testsDecideExit(command = "") {
     // recover a failed test hidden by an earlier pipeline.
     const option = parts[i].trim().match(/^set\s+([-+])(\w+)(?:\s+(\w+))?/);
     if (option) {
+      if (["&&", "||", "|", "|&"].includes(parts[i - 1])) return false;
       if (option[2].includes("e")) stopsOnError = option[1] === "-";
       if (option[2].includes("o") && option[3] === "pipefail") pipefail = option[1] === "-";
     }
     if (!isTestCommand(parts[i])) continue;
+    // Bash suppresses errexit for a test on the left of &&.
+    const exitsOnFailure = stopsOnError && parts[i + 1] !== "&&";
     for (let op = i + 1; op < parts.length; op += 2) {
       const by = parts[op].trim();
       if (by === "&&" || (by.startsWith("|") && by !== "||" && pipefail)) continue;
       if (by === "||" && /^\s*exit\s+[1-9]/.test(parts[op + 1])) continue;
-      if (by !== "&" && by !== "||" && !by.startsWith("|") && (nothingAfter(op + 1) || stopsOnError)) continue;
+      if (by !== "&" && by !== "||" && !by.startsWith("|") && (nothingAfter(op + 1) || exitsOnFailure)) continue;
       return false;
     }
   }
@@ -899,7 +904,7 @@ function testStatus(input, previous) {
   const failed = input.is_error === true || input.error != null || result.is_error === true
     || result.success === false || (code != null && Number(code) !== 0);
   const pending = result.session_id != null && code == null;
-  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown && testsDecideExit(raw) ? !failed : null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown && testsDecideExit(raw, failed) ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 

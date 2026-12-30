@@ -20,7 +20,7 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   const killed = [];
   const lines = [];
   const moved = await importOffline(creds, {
-    file, local: { pid: 4242 }, out: (l) => lines.push(l), kill: (pid, sig) => killed.push([pid, sig]),
+    file, local: { pid: 4242 }, out: (l) => lines.push(l), kill: (pid, sig) => sig === 0 ? false : killed.push([pid, sig]),
     requestFn: async (api, route, opts) => { calls.push({ api, route, opts }); return { ok: true, status: 201, data: {} }; },
   });
   assert.equal(moved, 501);
@@ -54,6 +54,24 @@ test("a retry after a failed batch sends only what is left, and everything is ba
   assert.equal(fs.existsSync(file), false);
   const backed = fs.readdirSync(dir).flatMap((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
   assert.equal(new Set(backed.map((m) => m.id)).size, 1200);
+});
+
+test("the legacy JSON writer stops before the snapshot and cannot restore accepted rows", async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-stop-")), "local-memory.json");
+  const first = { content: "first" };
+  fs.writeFileSync(file, JSON.stringify([first]));
+  const accepted = [];
+  const moved = await importOffline(creds, {
+    file, local: { pid: 12345 }, out() {},
+    kill(_, signal) {
+      if (signal === 0) throw Object.assign(new Error("stopped"), { code: "ESRCH" });
+      fs.writeFileSync(file, JSON.stringify([first, { content: "final save" }]));
+    },
+    requestFn: async (_, __, { json }) => { accepted.push(...json.memories.map(m => m.content)); return { ok: true }; },
+  });
+  assert.equal(moved, 2);
+  assert.deepEqual(accepted, ["first", "final save"]);
+  assert.equal(fs.existsSync(file), false);
 });
 
 test("a failed upload keeps the local file for another try", async () => {

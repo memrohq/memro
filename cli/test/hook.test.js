@@ -2333,6 +2333,14 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
   assert.ok(freed().includes("plans/repo123/abc"), "ending the session frees the plan too");
 });
 
+test("conditional shell options and failed chains cannot prove a test result", () => {
+  assert.equal(testsDecideExit("false && set -e; npm test; echo done"), false);
+  assert.equal(testsDecideExit("set -e; npm test && echo ok; echo done"), false);
+  assert.equal(testsDecideExit("npm test && git status", true), false);
+  assert.equal(testsDecideExit("cd app && npm test", true), false);
+  assert.equal(testsDecideExit("npm test", true), true);
+});
+
 test("a test result counts only when the tests decide the command's exit code", () => {
   for (const command of ["npm test", "cd app && npm test", "npm test && git status", "npm test 2>&1", "npm test &> out.log", "npm test;", "npm test\n",
     "git status; npm test", "set -o pipefail; npm test | tail -5", "set -euo pipefail\nnpm test | tee log\necho done", "set -e; npm test; echo ok",

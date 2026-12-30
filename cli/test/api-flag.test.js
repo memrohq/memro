@@ -14,7 +14,7 @@ import { spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-api-flag-"));
-process.env.HOME = home;
+process.env.MEMRO_HOME = process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 for (const k of ["MEMRO_API_KEY", "MEMRO_API_URL", "MEMRO_HUMAN_SESSION_TOKEN"]) delete process.env[k];
