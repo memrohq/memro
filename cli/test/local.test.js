@@ -689,15 +689,15 @@ test("a burst reuses the wake process and rechecks the lease for each delivery (
   const local = { url: "http://127.0.0.1:" + server.address().port, token: "test" };
   // Isolate the terminal adapter in the subprocess on every platform.
   const bin = fs.mkdtempSync(path.join(HOME, "fixture-"));
-  fs.writeFileSync(path.join(bin, process.platform === "win32" ? "t3.EXE" : "t3"), "", { mode: 0o700 });
-  const stub = `import child from "node:child_process";
-    child.execFileSync = (cmd, args) => {
-      if (cmd !== "t3" || args.slice(0, 3).join(" ") !== "thread send fixture") throw Error("unexpected terminal");
-    };`;
+  // Run Node as the isolated t3 executable. Its first argument ("thread")
+  // names this fixture script, so no installed terminal can receive a wake.
+  const terminal = path.join(bin, process.platform === "win32" ? "t3.exe" : "t3");
+  try { fs.symlinkSync(process.execPath, terminal, "file"); }
+  catch { fs.copyFileSync(process.execPath, terminal); }
+  fs.writeFileSync(path.join(bin, "thread"), 'if (process.argv[2] !== "send" || process.argv[3] !== "fixture") process.exit(1);');
   const worker = createMessageWakeWorker((node, args, opts) => {
     starts++;
-    return spawn(node, ["--import", "data:text/javascript," + encodeURIComponent(stub), ...args],
-      { ...opts, env: { PATH: bin, PATHEXT: ".EXE", HOME, USERPROFILE: HOME } });
+    return spawn(node, args, { ...opts, cwd: bin, env: { PATH: bin, PATHEXT: ".EXE", HOME, USERPROFILE: HOME } });
   });
   t.after(() => worker.close());
   const deliver = id => worker({ intents: [{ id, resource: "inbox/codex:fixture" }], runs, local });
