@@ -158,6 +158,10 @@ func TestBulkSharingPreviewConsentAuditAndUndo(t *testing.T) {
 	if !seen {
 		t.Fatal("missing author or shared result")
 	}
+	// Connector sync may replace metadata. A later type change must not prevent undo either.
+	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE memories SET metadata='{}', memory_type='profile' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
 	undo := map[string]any{"undo": done["batch_id"]}
 	if call(peer.session, undo, 200)["count"] != float64(0) {
 		t.Fatal("a peer undid another member's share")
