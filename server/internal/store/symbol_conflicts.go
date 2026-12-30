@@ -29,10 +29,23 @@ type SymbolConflict struct {
 	UsedIn  string   `json:"used_in,omitempty"`
 }
 
+// Ignore malformed hints without discarding the rest of a status card.
+func contractHint(raw json.RawMessage) string {
+	if len(raw) != 34 || raw[0] != '"' || raw[33] != '"' {
+		return ""
+	}
+	id := string(raw[1:33])
+	if strings.Trim(id, "0123456789abcdef") != "" {
+		return ""
+	}
+	return id
+}
+
 type changedSymbol struct {
-	Name            string `json:"name"`
-	File            string `json:"file"`
-	ContractChanged bool   `json:"contract_changed"`
+	ContractID      json.RawMessage `json:"contract_id,omitempty"`
+	Name            string          `json:"name"`
+	File            string          `json:"file"`
+	ContractChanged bool            `json:"contract_changed"`
 	// Optional parser metadata. A rename affects callers of the old name.
 	Changes      []string `json:"changes"`
 	PreviousName string   `json:"previous_name"`
@@ -84,6 +97,8 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 		changes       []string
 	}
 	index := make(map[symbolKey][]definition)
+	type declarationKey struct{ session, file, name string }
+	contracts := make(map[declarationKey]string)
 	for session, card := range cards {
 		for _, d := range card.Definitions {
 			if !d.ContractChanged && !d.Removed && !d.Renamed && d.PreviousName == "" &&
@@ -96,6 +111,16 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				continue
 			}
 			key := symbolKey{card.Repo, name}
+			// A caller may already include this exact API on a different branch.
+			// Ambiguous methods and legacy cards retain the warning.
+			k := declarationKey{session, file, name}
+			if _, duplicate := contracts[k]; !duplicate && file != "" && !isContractName(name) &&
+				d.ContractChanged && d.PreviousName == "" && d.PreviousFile == "" && !d.Removed && !d.Renamed &&
+				!slices.Contains(d.Changes, "removed") && !slices.Contains(d.Changes, "renamed") && !slices.Contains(d.Changes, "moved") {
+				contracts[k] = contractHint(d.ContractID)
+			} else {
+				contracts[k] = ""
+			}
 			changes := d.Changes
 			if len(changes) == 0 {
 				changes = []string{"contract changed"}
@@ -144,6 +169,9 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				if source.Branch == caller.Branch ||
 					(source.Snapshot != "" && source.Snapshot == caller.Snapshot) ||
 					(source.RepoID != "" && caller.RepoID != "" && source.RepoID != caller.RepoID) {
+					continue
+				}
+				if id := contracts[declarationKey{d.session, d.file, u.Name}]; id != "" && id == contracts[declarationKey{session, d.file, u.Name}] {
 					continue
 				}
 				rank := high
