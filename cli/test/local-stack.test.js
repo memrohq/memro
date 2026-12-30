@@ -219,3 +219,107 @@ test("guided local startup installs selected tools only after server initializat
   assert.equal(result.installed, 1);
   assert.match(result.message, /keyword search/);
 });
+
+test("Docker coverage uses only the local identity and selected model, even with the embedder stopped", async t => {
+  const { options, file } = fixture(t);
+  await localStack("up", { ...options, choice: "local", weights: async () => {} });
+  const creds = JSON.parse(fs.readFileSync(file));
+  let output = "2|3|1", query;
+  const docker = (args, opts) => {
+    if (!args.includes("psql")) return options.docker(args, opts);
+    query = { args, opts };
+    if (output instanceof Error) throw output;
+    return output;
+  };
+  const status = () => localStack("status", { ...options, docker });
+  const text = await status();
+  assert.match(text, /36.8 MB weights/);
+  assert.match(text, /embedder stopped/);
+  assert.match(text, /2 of 3 memories indexed · 66% coverage · 1 remaining/);
+  assert.ok(query.args.includes("model=bge-small-en-v1.5-q8_0"));
+  assert.ok(query.args.includes("agent=" + creds.agent_id));
+  assert.ok(query.args.includes("width=384"));
+  assert.match(query.opts.input, /BEGIN READ ONLY/);
+  assert.ok(!JSON.stringify(query).includes(creds.api_key));
+  output = "0|0|0";
+  assert.match(await status(), /No local memories yet/);
+  for (output of ["3|2|1", "1|2|2", "private output", new Error("private details")]) {
+    const report = await status();
+    assert.match(report, /coverage unavailable/);
+    assert.doesNotMatch(report, /private|% coverage/);
+  }
+  query = null;
+  fs.writeFileSync(file, JSON.stringify({ ...creds, local_stack: "other" }));
+  assert.match(await status(), /credentials inactive/);
+  assert.equal(query, null);
+});
+
+test("Docker status discloses remote processing without probing a provider or printing its key", async t => {
+  const { options } = fixture(t);
+  t.mock.method(globalThis, "fetch", () => assert.fail("provider probe"));
+  await localStack("up", { ...options, choice: "openai", env: { OPENAI_API_KEY: "fixture-secret" } });
+  const docker = (args, opts) => args.includes("psql") ? "1|1|1" : options.docker(args, opts);
+  const text = await localStack("status", { ...options, docker });
+  assert.match(text, /text-embedding-3-small/);
+  assert.match(text, /API charges may apply/);
+  assert.match(text, /100% coverage/);
+  assert.doesNotMatch(text, /fixture-secret/);
+});
+
+test("embeddings status routes the active Docker stack without opening an account or starting services", async t => {
+  const { options } = fixture(t);
+  await localStack("up", { ...options, choice: "ollama",
+    discover: async () => ({ ollamaModel: "nomic-embed-text:latest" }) });
+  const { main } = await import("../src/cli.js");
+  const { default: child } = await import("node:child_process");
+  const original = process.env;
+  process.env = { MEMRO_HOME: options.home, MEMRO_KEYCHAIN: "off" };
+  t.after(() => { process.env = original; });
+  const commands = [];
+  t.mock.method(child, "spawnSync", (bin, args) => {
+    commands.push([bin, ...args]);
+    const stdout = args[0] === "context" ? "unix:///var/run/docker.sock"
+      : args.includes("ps") ? "db\nbackend" : args.includes("psql") ? "0|2|0" : "unexpected";
+    return { status: 0, stdout };
+  });
+  const lines = [];
+  const output = t.mock.method(process.stdout, "write", text => { lines.push(text); return true; });
+  try {
+    await assert.rejects(main(["embeddings", "status", "--staging"]), /Choose Light/);
+    assert.equal(commands.length, 0);
+    await main(["embeddings", "status"]);
+  } finally { output.mock.restore(); }
+  assert.deepEqual(commands.map(c => c.slice(0, 2)),
+    [["docker", "context"], ["docker", "compose"], ["docker", "compose"]]);
+  assert.ok(commands[1].includes("ps") && commands[2].includes("model=nomic-embed-text:latest"));
+  assert.match(lines.join(""), /0 of 2 memories indexed · 0% coverage/);
+});
+
+// Exercise the exact psql arguments and SQL on the hosted pgvector service.
+// Temporary tables shadow the API tables for this connection only.
+if (process.env.MEMRO_TEST_STACK_COVERAGE === "1") {
+  test("pgvector coverage excludes foreign identities, old models and mismatched vectors", async t => {
+    const { execFileSync } = await import("../src/child.js");
+    const { options } = fixture(t);
+    await localStack("up", { ...options, choice: "local", weights: async () => {} });
+    const seed = `
+      CREATE TEMP TABLE memories (id int PRIMARY KEY, agent_id text, tenant_id uuid);
+      CREATE TEMP TABLE memory_embeddings (memory_id int, agent_id text, tenant_id uuid, model text, dims int, embedding vector);
+      INSERT INTO memories SELECT i, repeat(CASE WHEN i=6 THEN 'c' ELSE 'b' END,64),
+        CASE WHEN i=7 THEN gen_random_uuid() ELSE '00000000-0000-0000-0000-000000000000'::uuid END
+        FROM generate_series(1,7) i;
+      INSERT INTO memory_embeddings SELECT id,agent_id,tenant_id,'bge-small-en-v1.5-q8_0',
+        CASE WHEN id=3 THEN 3 ELSE 384 END, array_fill(1::real,ARRAY[CASE WHEN id IN (3,4) THEN 3 ELSE 384 END])::vector
+        FROM memories WHERE id NOT IN (2,5);
+      INSERT INTO memory_embeddings SELECT id,agent_id,tenant_id,'old',384,array_fill(1::real,ARRAY[384])::vector
+        FROM memories WHERE id IN (1,2);
+    `;
+    const docker = (args, opts) => {
+      if (!args.includes("psql")) return options.docker(args, opts);
+      // CI uses memro for both the database and role. The local stack uses postgres.
+      const argv = args.slice(args.indexOf("psql") + 1).map(s => s === "postgres" ? "memro" : s);
+      return execFileSync("psql", argv, { input: seed + opts.input, encoding: "utf8", timeout: opts.timeout }).trim();
+    };
+    assert.match(await localStack("status", { ...options, docker }), /1 of 5 memories indexed · 20% coverage/);
+  });
+}

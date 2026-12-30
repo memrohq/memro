@@ -203,10 +203,17 @@ A key in the environment never selects a cloud provider automatically.
 If the model is unavailable, saves and keyword search continue. Run
 `memro local up` again to retry the saved choice. The indexer backfills
 missing vectors. Ollama restarts reuse the saved model even if the installed
-model list changes order. `memro local status` reports the configured model,
-a keyword-only startup or a stopped model container. It does not send a
-test query to the provider. Switching an existing installation to another model is
-not supported in this preview.
+model list changes order. Switching an existing installation to another model
+is unsupported in this preview.
+
+Run `memro embeddings status` while connected to the Docker server, or
+`memro local status` to include coordinator details. Both show the configured
+model, where text is processed, and how many memories have a matching vector.
+Run again to check backfill progress. The count uses a read-only query inside
+the local database container, scoped to your local identity. It sends no
+test query to an embedding provider. A stopped model can still have full
+coverage on disk. If the database is busy or a custom image uses an unknown
+model, the command reports that coverage is unavailable.
 
 Setup refuses to replace an existing connection. To try it separately,
 set `MEMRO_HOME` to an empty private directory for all of these commands,

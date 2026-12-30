@@ -126,6 +126,7 @@ Usage
   npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
   npx memro-cli local down|status
                              Manage the single-user Docker server on this computer
+                             Check Docker index coverage with embeddings status
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -2325,9 +2326,10 @@ async function local(opts) {
       if (!targets) return ui.cancelled();
     }
     if (action !== "up" && opts.embeddings) throw Error("Use --embeddings with local up.");
-    ui.line(await localStack(action, { choice: opts.embeddings,
+    const message = await localStack(action, { choice: opts.embeddings,
       choose: interactive() && !opts.yes ? async (items, options) => (await pickOne(items, options))?.value : null,
-      notify: message => ui.warn(message) }));
+      notify: message => ui.warn(message) });
+    for (const line of message.split("\n")) ui.line(line);
     if (targets.length) {
       const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
       if (installed) ui.line("Restart configured tools to load local Memro.");
@@ -2420,6 +2422,12 @@ export async function main(argv) {
     const status = opts.args[0] === "status";
     if (opts.args.length !== (status ? 1 : 2)) throw Error("Usage: memro embeddings status | memro embeddings use keywords");
     if (!savedOffline() || opts.apiExplicit || opts.key || process.env.MEMRO_API_KEY) {
+      if (status && !opts.apiExplicit && !opts.key && !process.env.MEMRO_API_KEY && !process.env.MEMRO_API_URL &&
+          readCredentials(CREDENTIALS(), false)?.local_stack) {
+        const { localStack } = await import("./local-stack.js");
+        for (const line of (await localStack("status")).split("\n")) ui.line(line);
+        return;
+      }
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");

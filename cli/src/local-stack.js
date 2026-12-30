@@ -135,6 +135,55 @@ export async function runLocalUp({ targets, scope, cwd, embeddings, install, not
   return { message, installed };
 }
 
+// Both the pinned server and newer multi-model builds keep one vector per
+// memory and model. Ask only for aggregate counts, scoped to the local owner.
+// psql quotes variables as SQL literals. No API key or memory text is needed.
+const coverageSQL = `BEGIN READ ONLY;
+SET LOCAL statement_timeout = '3s';
+SELECT count(e.memory_id), count(*), count(DISTINCT e.dims)
+FROM memories m
+LEFT JOIN memory_embeddings e ON e.memory_id=m.id
+  AND e.tenant_id=m.tenant_id AND e.agent_id=m.agent_id
+  AND e.model=:'model' AND e.dims>0 AND e.dims=vector_dims(e.embedding)
+  AND (:'width'::int=0 OR e.dims=:'width'::int)
+WHERE m.tenant_id='00000000-0000-0000-0000-000000000000' AND m.agent_id=:'agent';
+COMMIT;
+`;
+
+function coverage(compose, agent, model, width) {
+  const unavailable = "Index coverage unavailable.";
+  if (typeof agent !== "string" || !/^[0-9a-f]{64}$/.test(agent)) return unavailable;
+  try {
+    const output = compose(["exec", "-T", "db", "psql", "-XqAt", "-U", "postgres", "-d", "postgres",
+      "-v", "ON_ERROR_STOP=1", "-v", "agent=" + agent, "-v", "model=" + model, "-v", "width=" + width],
+    { input: coverageSQL, timeout: 5000 });
+    if (!/^\d+\|\d+\|\d+$/.test(output)) return unavailable;
+    const [ready, total, widths] = output.split("|").map(Number);
+    if (!Number.isSafeInteger(total) || ready > total || widths !== Number(ready > 0)) return unavailable;
+    if (!total) return "No local memories yet.";
+    return ready + " of " + total + " memories indexed · " + Math.floor(100 * ready / total) +
+      "% coverage · " + (total - ready) + " remaining.";
+  } catch { return unavailable; }
+}
+
+function searchStatus(config, backend, running, compose, agent) {
+  const choice = config.embeddings || "keywords";
+  if (choice === "keywords") return "Using keyword search.";
+  if (!["local", "ollama", "openai", "voyage"].includes(choice)) return "Unknown embedding configuration.";
+  if (!backend?.EMBEDDING_PROVIDER) return "Using keyword search. Run memro local up to retry " + choice + ".";
+  const external = choice === "openai" || choice === "voyage";
+  const model = backend.EMBEDDING_MODEL || (external && config.image === DEFAULT_IMAGE
+    ? (choice === "voyage" ? "voyage-3" : "text-embedding-3-small") : "");
+  const info = external ? "Memory and query text goes to " + choice + ". API charges may apply."
+    : choice === "local" ? "36.8 MB weights · on this computer." : "Local Ollama · on this computer.";
+  const state = choice === "local" && !running.includes("embedder")
+    ? "Local embedder stopped. Keyword search available. Run memro local up to retry."
+    : "Keyword fallback available.";
+  if (typeof model !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(model)) return [info, state, "Index coverage unavailable."].join("\n");
+  const width = { local: 384, ollama: 0, openai: 1536, voyage: 1024 }[choice];
+  return ["Configured for " + choice + " (" + model + ").", info, state, coverage(compose, agent, model, width)].join("\n");
+}
+
 export async function localStack(action, { home = memroHome(), env = process.env, docker = runDocker, ...modelOptions } = {}) {
   const dir = path.join(home, ".memro", "stack");
   if (action === "status") return manage(action, home, env, docker);
@@ -181,20 +230,15 @@ async function manage(action, home, env, docker, optionsModel = {}) {
     if (!fs.existsSync(spec)) return "Local server setup incomplete.";
     const running = compose(["ps", "--services", "--filter", "status=running"]).split(/\s+/);
     if (!running.includes("backend") || !running.includes("db")) return "Local server stopped or incomplete.";
-    const summary = "Local server running at " + api + ". ";
-    if (!ownsActive()) return summary + "Local credentials inactive. Run memro local up to finish setup.";
-    // Report configuration only. Probing a provider can send text or incur charges.
-    const backend = read(spec).services.backend.environment;
-    const choice = saved.embeddings || "keywords";
-    if (choice === "keywords") return summary + "Using keyword search.";
-    if (!backend.EMBEDDING_PROVIDER) {
-      return summary + "Using keyword search. Run memro local up to retry " + choice + ".";
+    const summary = "Local server running at " + api + ".";
+    const creds = readCredentials(active, false);
+    if (creds?.local_stack !== config.project || creds.api_url !== api) {
+      return summary + " Local credentials inactive. Run memro local up to finish setup.";
     }
-    if (choice === "local" && !running.includes("embedder")) {
-      return summary + "Local embedder stopped. Keyword search available. Run memro local up to retry.";
-    }
-    const model = backend.EMBEDDING_MODEL ? " (" + backend.EMBEDDING_MODEL + ")" : "";
-    return summary + "Configured for " + choice + model + " with keyword fallback.";
+    let backend;
+    try { backend = read(spec).services.backend.environment; }
+    catch { return summary + " Cannot read the local search configuration."; }
+    return summary + "\n" + searchStatus(config, backend, running, compose, creds.agent_id);
   }
   if (action === "down") {
     if (ownsActive()) fs.renameSync(active, parked);
