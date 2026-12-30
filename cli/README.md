@@ -366,6 +366,11 @@ those clients. If you explicitly choose `--inline-project-key`, all selected
 project clients store the key in their config files. Keep those files private.
 Adding a file to .gitignore cannot protect a file Git already tracks.
 
+If you reconnect after storing a key inline, Codex's first backup at
+`.codex/config.toml.memro-backup` can still contain the raw key. Delete the
+backup or exclude it from Git before committing project files. Rotate the
+key if it was ever committed.
+
 Claude Code asks once, the first time you run `claude` in the project, before
 it uses a server from a shared `.mcp.json`; approve `memro` there.
 

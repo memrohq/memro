@@ -13,7 +13,8 @@ const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-proj-test-"));
 const HOME = path.join(TEST_DIR, "home");
 const PROJECT_DIR = path.join(TEST_DIR, "my project space"); // Test paths with spaces!
 
-process.env.HOME = HOME;
+process.env.MEMRO_HOME = process.env.HOME = HOME;
+delete process.env.MEMRO_API_KEY;
 process.env.USERPROFILE = HOME;
 process.env.APPDATA = path.join(HOME, "AppData");
 process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
@@ -422,6 +423,12 @@ test("project connect defaults to references and requires consent for inline key
   fs.writeFileSync(globalConfig, "# machine-wide setup");
   await assert.rejects(connect("cursor"), /--inline-project-key/);
   assert.deepEqual(calls, []);
+  process.env.MEMRO_API_KEY = "memro_sk_other_project";
+  t.after(() => { delete process.env.MEMRO_API_KEY; });
+  await assert.rejects(connect("claude,codex"), /--key.*MEMRO_API_KEY/);
+  assert.deepEqual(calls, []);
+  for (const name of ["claude", "codex"]) assert.ok(!fs.existsSync(findClient(name).file("project", PROJECT_DIR)));
+  process.env.MEMRO_API_KEY = conn.apiKey;
   await connect("claude,codex,cursor");
   assert.match(output, /Skipped Cursor/);
   assert.equal(fs.existsSync(path.join(PROJECT_DIR, ".cursor", "mcp.json")), false);

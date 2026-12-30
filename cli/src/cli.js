@@ -245,10 +245,10 @@ export function parseArgs(argv) {
       if (!["lite", "developer", "full"].includes(opts.tools)) throw new Error("--tools needs lite, developer or full");
     } else if (a === "--no-qr" && opts.command === "connect") {
       opts.noQR = true;
-    } else if (a === "--env-key") {
-      opts.envKey = true;
     } else if (a === "--inline-project-key" && opts.command === "connect") {
       opts.inlineProjectKey = true;
+    } else if (a === "--env-key") {
+      opts.envKey = true;
     } else if (a === "--project") {
       projectFlag = true;
     } else if (a === "--scope") {
@@ -1098,6 +1098,10 @@ async function connect(opts) {
   // Project files may already be tracked. Refuse inline credentials before
   // signing in or moving offline memories, even with --yes.
   const projectEnv = opts.memory && scope === "project" && !opts.inlineProjectKey;
+  if (opts.memory && (projectEnv || opts.envKey) && targets.some((c) => c.supportsEnvKey)
+      && opts.key && process.env.MEMRO_API_KEY && opts.key !== process.env.MEMRO_API_KEY) {
+    throw new Error("--key differs from MEMRO_API_KEY. Set MEMRO_API_KEY to the intended key before connecting and launching your tools.");
+  }
   if (projectEnv) {
     const skipped = targets.filter((c) => !c.supportsEnvKey);
     if (skipped.length) {
