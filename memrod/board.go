@@ -410,6 +410,7 @@ func parseChat(line string) (to, text string, ok bool) {
 }
 
 type boardModel struct {
+	tasks       taskPanel
 	filters     [boardTabs]string
 	filtering   bool
 	offset      int
@@ -592,7 +593,23 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if b.live {
 			every = 15 * time.Second
 		}
-		return b, tea.Tick(every, func(time.Time) tea.Msg { return boardTick{} })
+		tick := tea.Tick(every, func(time.Time) tea.Msg { return boardTick{} })
+		load := b.loadTasks()
+		return b, tea.Batch(tick, load)
+	case tasksLoaded:
+		load := b.acceptTasks(msg)
+		return b, load
+	case taskFinished:
+		b.tasks.finishing, b.tasks.discard = false, b.tasks.loading
+		b.tasks.rows, b.tasks.sel = nil, -1
+		if b.tab == tasksTab {
+			b.notice = "Finished " + msg.id
+			if msg.err != nil {
+				b.notice = "Finish not confirmed. Check the refreshed task list."
+			}
+		}
+		load := b.loadTasks()
+		return b, load
 	case streamEvent:
 		b.live = msg.up
 		if msg.up {
@@ -632,6 +649,12 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Type == tea.KeyCtrlC {
 			return b, tea.Quit
 		}
+		if b.tasks.confirm != nil && (msg.String() != "enter" || b.tooSmall()) {
+			b.tasks.confirm, b.notice = nil, ""
+			if msg.String() == "esc" {
+				return b, nil
+			}
+		}
 		if b.tooSmall() {
 			if msg.String() == "q" && !b.filtering && b.tab != chatTab {
 				return b, tea.Quit
@@ -666,6 +689,7 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return b, nil
 		}
+		previousTab := b.tab
 		key := msg.String()
 		if b.timelineFor != "" && len(b.lines) == 0 {
 			b.closeTimeline()
@@ -683,7 +707,7 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b.switchTab((b.tab + 1) % boardTabs)
 		case "shift+tab":
 			b.switchTab((b.tab + boardTabs - 1) % boardTabs)
-		case "1", "2", "3", "4", "5", "6":
+		case "1", "2", "3", "4", "5", "6", "7":
 			b.switchTab(int(key[0] - '1'))
 		case "i":
 			b.switchTab(inboxTab)
@@ -701,6 +725,10 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "down", "j":
 			b.move(1)
 		default:
+			if b.tab == tasksTab {
+				cmd := b.taskKey(key)
+				return b, cmd
+			}
 			if b.tab != agentsTab || len(b.lines) > 0 {
 				return b, nil
 			}
@@ -709,6 +737,12 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return b, nil
 			}
 			return b.agentKey(key, picked)
+		}
+		if b.tab == tasksTab && previousTab != tasksTab {
+			b.tasks.rows, b.tasks.sel, b.tasks.err = nil, 0, nil
+			b.tasks.discard = b.tasks.loading
+			load := b.loadTasks()
+			return b, load
 		}
 	}
 	return b, nil
@@ -838,7 +872,7 @@ func (b boardModel) View() string {
 	if n := len(b.data.Inbox); n > 0 {
 		inbox = fmt.Sprintf("6 Inbox (%d)", n)
 	}
-	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts", inbox}
+	tabs := []string{"1 Agents", "2 Feed", "3 Chat", "4 Files", "5 Conflicts", inbox, "7 Tasks"}
 	var head []string
 	for i, t := range tabs {
 		if i == b.tab {

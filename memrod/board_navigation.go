@@ -20,6 +20,7 @@ const (
 	filesTab
 	conflictsTab
 	inboxTab
+	tasksTab
 	boardTabs
 )
 
@@ -202,6 +203,9 @@ func (b *boardModel) editFilter(k tea.KeyMsg) {
 	if b.filters[b.tab] != s {
 		old := b.selected()
 		b.filters[b.tab], b.offset = s, 0
+		if b.tab == tasksTab && b.tasks.sel >= 0 {
+			b.tasks.sel = 0
+		}
 		// A lost session stays unselected until the user moves to a visible row.
 		if b.tab == agentsTab && b.sel >= 0 {
 			b.sel = 0
@@ -219,6 +223,9 @@ func (b boardModel) content(width int) (string, int) {
 			lines = append(lines, clean(l))
 		}
 		return strings.Join(lines, "\n"), -1
+	}
+	if b.tab == tasksTab {
+		return b.taskRows()
 	}
 	d := b.data.filtered(b.tab, b.filters[b.tab])
 	if strings.TrimSpace(b.filters[b.tab]) != "" && len(d.Agents)+len(d.Messages)+len(d.Inbox) == 0 {
@@ -270,6 +277,12 @@ func (b boardModel) footer(width int) []string {
 	if b.tab == agentsTab {
 		help = "↑↓ pick · / filter · Tab switch · q quit · a approve · d deny · m message · u urgent · o PR · t timeline · r release"
 	}
+	if b.tab == tasksTab {
+		help = "↑↓ pick · d finish · o PR · / filter · Tab switch · q quit"
+		if b.tasks.sel < 0 && len(b.visibleTasks()) > 0 {
+			lines = append(lines, "Pick a task with ↑ or ↓.")
+		}
+	}
 	if b.tab == chatTab {
 		help = "Tab complete @agent · Enter send · Esc leave"
 	} else if len(b.lines) > 0 {
@@ -286,7 +299,9 @@ func (b boardModel) footer(width int) []string {
 	if b.tab == agentsTab && b.sel < 0 {
 		lines = append(lines, "Pick an agent with ↑ or ↓. The previous agent is no longer listed.")
 	}
-	if b.notice != "" {
+	if b.tab == tasksTab && b.tasks.confirm != nil {
+		lines = append(lines, "Enter to finish · Esc cancels · "+clean(b.tasks.confirm.Title))
+	} else if b.notice != "" {
 		lines = append(lines, clean(b.notice))
 	}
 	if b.tab == chatTab {
@@ -305,6 +320,13 @@ func (b boardModel) viewport() ([]string, int, int) {
 }
 
 func (b *boardModel) move(delta int) {
+	if b.tab == tasksTab {
+		if n := len(b.visibleTasks()); n > 0 {
+			b.tasks.sel = min(max(b.tasks.sel+delta, 0), n-1)
+			b.notice = ""
+		}
+		return
+	}
 	if b.tab == agentsTab && len(b.lines) == 0 {
 		n := len(b.agents())
 		if n == 0 {
