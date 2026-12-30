@@ -83,8 +83,9 @@ Run `uv run --frozen --with tiktoken python bench_profile_tokens.py` from
 conversation. These are local input counts. Actual billing depends on the
 provider, prompt caching, serialization and model output.
 
-New coding clients retain `developer` so they can check active work, claim
-files and hand them off. New Claude Desktop connections start with `lite`.
-The shared instructions use only recall, remember and update_memory, available
-in all three profiles. Only request `claim_task` or `pre_action_check` when
+New hosted coding clients retain `developer` so they can check active work, claim
+files and hand them off. New hosted Claude Desktop connections start with `lite`.
+Offline clients with working file hooks start with local Lite, which lists
+only recall and remember.
+The three hosted profiles include recall, remember and update_memory. Only request `claim_task` or `pre_action_check` when
 the connection lists those tools. Add `--tools full` for the complete set.
