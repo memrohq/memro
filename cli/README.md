@@ -22,19 +22,43 @@ Memro account is required. Memro keeps this memory on this computer. Your
 agent may still send its context to its own model provider. Existing account
 connections are preserved and must be disconnected before switching modes.
 
-Offline recall gives a boost to matches in the current project. To correct
-a fact through the local MCP server, copy its ID from the `remember` or
-`recall` result. Start the new memory with `Replaces <id>: `, followed by
-the corrected fact. Use the full UUID without angle brackets. Offline search
+To give the agent just `recall` and `remember`, run
+`memro offline --client codex --tools lite` and restart the agent.
+Hooks still coordinate file edits. In Codex, approve them once with `/hooks`.
+Reconnect with `--tools developer` to restore the three manual coordination
+tools. Reconnecting without `--tools` keeps the existing offline profile.
+
+Offline recall looks in the current project and global memory. Outside a
+project it searches global memory only. For questions like “Which folder
+has yesterday’s video exports?”, matching notes with paths and notes saved
+on that local calendar day get a ranking boost. Check that a path still
+exists before relying on it.
+
+To correct a fact, run `memro recall --ids "topic"` or copy the ID from
+the local MCP result. Run `memro remember "Replaces <id>: corrected fact"`
+in the original project. Use the full UUID without angle brackets and
+replace the sample text with the corrected fact. Offline search
 hides the original only within the same project and keeps it on disk.
 Ordinary text similarities never establish a correction.
 
-For smaller agent prompts, pass `token_budget` to the local MCP `recall`
+In the default profile, pass `token_budget` to the local MCP `recall`
 tool, for example `{"query":"invoice","token_budget":500}`. Memro estimates
 four UTF-8 bytes per token, including JSON and attribution. It skips duplicate
 and oversized results and returns whole facts in rank order. If you see
 `budget_exceeded: true`, increase the budget or omit it to see longer notes.
 An explicit `limit` bounds the candidates searched before packing.
+Lite returns up to five results by default and accepts `limit` too.
+
+From the repository's `cli/` directory, run `uv run bench/local-context.py`
+to count compact tool definitions and installed offline guidance using
+`o200k_base`. Supply a previous CLI package directory as an optional argument
+for a comparison. Client formatting and recalled content add tokens separately.
+
+Run `node bench/local-artifacts.mjs` to measure the rank of the intended
+note for 12 synthetic keyword queries. Pass a previous `src/local-search.js`
+file to compare both versions on the same notes. This small example covers
+folder and date questions, plus ordinary keyword and path lookups. It does
+not measure semantic recall or overall accuracy.
 
 If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
@@ -495,7 +519,7 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
 * `--no-hooks`: Do not add the hooks. Besides claiming each file before it is edited, they save rules you state in a prompt ("never…", "always…", "from now on…") and show a repo's saved rules at every prompt. They go into `.memro/rules.md` in the repo: edit it by hand or with `npx memro-cli rules` (`rules edit <n> <text>`, `rules delete <n>`, and `rules import` for rules saved in your account earlier), and commit it to share them.
 * `--no-memory`: Set up coordination only, without the memory tools.
-* `--tools lite|developer|full`: Which Memro tools agents see (default `developer`). `lite` is only `recall`, `remember` and `update_memory`: about 1,700 tokens of tool definitions per model call instead of about 5,200 for all of them.
+* `--tools lite|developer|full` selects which Memro tools agents see (default `developer`). Lite offers `recall` and `remember` locally. Hosted Lite also includes `update_memory`.
 * `--staging`, `--local` or `--api <url>`: Target another Memro server (e.g. self-hosted: `--api https://memro.example.com`).
 
 **Update notice.** Once a day, quick commands (`status`, `doctor`, `agents`, `send`, …) ask npm for the latest `memro-cli` and, if it's newer, end with one line saying so. It never runs offline (`connect --offline`), in CI, or when output isn't a terminal. Turn it off with `MEMRO_NO_UPDATE_CHECK=1` (or `NO_UPDATE_NOTIFIER=1`).

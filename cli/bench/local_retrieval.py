@@ -49,7 +49,7 @@ def exchanges(q):
 
 def score(gold, hits):
     texts = [row["content"] for row in hits]
-    return {f"recall@{k}": len(set(texts[:k]) & gold) / len(gold) for k in (1, 5, 10)} | {
+    return {f"recall@{k}": len(set(texts[:k]) & gold) / len(gold) for k in (1, 3, 5, 10)} | {
         "hit@10": int(bool(set(texts[:10]) & gold)), "characters": sum(map(len, texts[:10]))}
 
 
@@ -63,8 +63,11 @@ def summary(rows):
         out["db_deadlocks_total"] = max(row["db_deadlocks_total"] for row in rows)
     for mode in ("keyword", "hybrid"):
         metrics = [row[mode] for row in rows]
-        out[mode] = {k: round(statistics.mean(row[k] for row in metrics), 4)
-                     for k in ("recall@1", "recall@5", "recall@10", "hit@10", "characters")}
+        fields = ["recall@1", "recall@5", "recall@10", "hit@10", "characters"]
+        # Older JSONL reports do not contain enough evidence to derive recall@3.
+        if all("recall@3" in row for row in metrics):
+            fields.insert(1, "recall@3")
+        out[mode] = {k: round(statistics.mean(row[k] for row in metrics), 4) for k in fields}
         for field in ("first_ms", "repeat_ms"):
             values = sorted(row[field] for row in metrics)
             out[mode][field] = {f"p{p}": round(values[math.ceil(len(values)*p/100)-1], 2) for p in (50, 95, 99)}

@@ -32,7 +32,7 @@ exchange inside a longer summary.
 
 Both modes request ten hits with conflict resolution. Alternate the order
 between questions. Report mean per-question recall of distinct evidence at
-1, 5 and 10, along with the fraction of questions with any evidence in the
+1, 3, 5 and 10, along with the fraction of questions with any evidence in the
 top ten. The latter can hide missed parts of a multi-exchange answer.
 Reject the comparison if any input lacks an embedding or a hybrid query
 has no scored vectors.
