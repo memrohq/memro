@@ -71,7 +71,7 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
 test("a Git workspace publishes separate plans for itself, a nested repo and its linked worktree", async (t) => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-nested-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const workspace = path.join(home, "workspace");
+  const workspace = path.join(home, "workspace,local");
   const repo = path.join(workspace, "shop");
   const linked = path.join(workspace, "feature");
   fs.mkdirSync(repo, { recursive: true });
@@ -116,6 +116,11 @@ test("a Git workspace publishes separate plans for itself, a nested repo and its
     return [branch, paths, checkout];
   }), [[workspace, "main", ["README.md"]], [repo, "main", ["src/new.js", "docs"]], [linked, "feature", ["src/new.js"]]]
     .map(([cwd, branch, paths]) => [branch, paths, `${cwd.replace(/\\/g, "/")}@${os.hostname()}`]));
+
+  git(repo, "remote", "remove", "origin");
+  await plan("shop/new-file.js");
+  assert.equal(saved.at(-1).repo_id, "", "the outer remote must not leak into a local-only claim");
+  assert.equal(scopes.at(-1), null, "the overlap query must also omit the outer repo ID");
 
   git(linked, "switch", "--quiet", "--detach");
   saved.length = 0;

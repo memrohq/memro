@@ -521,14 +521,14 @@ async function offlineRequest(route, method, json) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function request(api, route, { method = "GET", json, key, headers = {} } = {}) {
+async function request(api, route, { method = "GET", json, key, headers = {}, checkout = process.cwd() } = {}) {
   if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
-  const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
+  const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
   }
   if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
-    json = { ...json, repo_id: repoID, repo_name: repoOf(process.cwd()) };
+    json = { ...json, repo_id: repoID, repo_name: repoOf(checkout) };
   }
   let res;
   try {
@@ -1644,7 +1644,7 @@ async function planIn(opts, { cwd, paths, branch }) {
       if (response.ok) res = { ok: true, data: await response.json() };
     } catch { /* fall back to cloud */ }
   }
-  if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload });
+  if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload, checkout: cwd });
   if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);
   console.log(`Plan shared for ${branch}: ${paths.join(", ")}`);
   // The plan lease belongs to the worktree, while edit hooks use the
@@ -1667,7 +1667,7 @@ async function planIn(opts, { cwd, paths, branch }) {
     } catch { /* fall back to the cloud's last synchronized view */ }
   }
   if (!active) {
-    const response = await request(api, activeRoute, { key });
+    const response = await request(api, activeRoute, { key, checkout: cwd });
     if (response.ok) active = response.data;
   }
   const claims = active?.claims || [];

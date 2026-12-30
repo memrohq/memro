@@ -42,21 +42,30 @@ export function planRoots(paths, cwd = process.cwd()) {
   const roots = new Map();
   const workspace = gitRoot(path.resolve(cwd));
   const boundary = workspace && fs.realpathSync(workspace);
-  for (const value of (Array.isArray(paths) ? paths : [paths]).flatMap((v) => String(v || "").split(",")).map((v) => v.trim()).filter(Boolean)) {
-    let file = path.resolve(cwd, value.replace(/\\/g, "/"));
-    if (workspace && !inside(workspace, file)) throw new Error(`${value} is outside the current Git workspace.`);
-    // Resolve aliases before picking the checkout, including for files yet to be created.
-    if (workspace) {
-      let existing = file;
-      while (path.dirname(existing) !== existing && !fs.existsSync(existing)) existing = path.dirname(existing);
+  const args = Array.isArray(paths) ? paths : [paths];
+  for (const arg of args) {
+    let input = String(arg || "").trim().replace(/\\/g, "/");
+    // A comma in the workspace name is part of an absolute path, not a separator.
+    const prefix = workspace && workspace.replace(/\\/g, "/") + "/";
+    while (input) {
+      const end = input.indexOf(",", prefix && input.startsWith(prefix) ? prefix.length : 0);
+      const value = (end < 0 ? input : input.slice(0, end)).trim();
+      input = end < 0 ? "" : input.slice(end + 1).trimStart();
+      if (!value) continue;
+      const requested = path.resolve(cwd, value);
+      if (workspace && !inside(workspace, requested)) throw new Error(`${value} is outside the current Git workspace.`);
+      // Resolve aliases even above Git checkouts. Stop at dangling links so
+      // realpath rejects them instead of treating them as ordinary new files.
+      let existing = requested;
+      while (path.dirname(existing) !== existing && !fs.lstatSync(existing, { throwIfNoEntry: false })) existing = path.dirname(existing);
       const real = fs.realpathSync(existing);
-      if (!inside(boundary, real)) throw new Error(`${value} is outside the current Git workspace.`);
-      file = path.resolve(workspace, path.relative(boundary, real), path.relative(existing, file));
+      if (boundary && !inside(boundary, real)) throw new Error(`${value} is outside the current Git workspace.`);
+      const file = path.resolve(real, path.relative(existing, requested));
+      const root = gitRoot(file);
+      if (!root) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
+      if (!roots.has(root)) roots.set(root, []);
+      roots.get(root).push(file);
     }
-    const root = gitRoot(file);
-    if (!root) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
-    if (!roots.has(root)) roots.set(root, []);
-    roots.get(root).push(file);
   }
   return roots;
 }
