@@ -876,6 +876,19 @@ blocked reason, created_by, retry policy, and RFC 3339 UTC timestamps.
 List tasks in the caller's coordination scope. All filters are optional.
 `GET /coordination/tasks/{id}` returns one task in that scope.
 
+`memro task suggest <id>` calls `GET /coordination/tasks/{id}?suggest=true`.
+It returns `task_id`, `repo` and up to three `suggestions` with `session`,
+`machine`, `tool` and `remaining_quota_percent`. It never assigns or wakes an agent.
+Only queued or ready tasks qualify. Project access is checked again on each request.
+
+Candidates are idle Codex or Claude Code sessions in that repo with a live
+lease or recent sync and a status event within ten minutes. Helpers, current
+assignees and sessions with an active attempt are skipped. Machine and tool
+constraints apply. Extra repository or commit requirements need a matching
+worker registration with capacity. Known quota above 15% ranks highest.
+Unknown, expired or private quota appears as `null` and ranks last.
+These are self-reported hints. Assignment and claim checks still apply.
+
 ### 🔒 `PUT /coordination/tasks/{id}`
 
 Updates `after` and `requires` while a task is queued or ready. The server

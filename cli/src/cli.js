@@ -156,6 +156,7 @@ Usage
   npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--machine <name>] [--anyway]
   npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
+  npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
