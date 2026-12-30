@@ -53,6 +53,9 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	// Read-time attribution matches SearchResult. Personal memories omit email.
+	Scope   string `json:"scope,omitempty"`
+	Author  string `json:"author,omitempty"`
 	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	ID                uuid.UUID       `json:"id"`
@@ -277,6 +280,9 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
+	// Read-time attribution matches SearchResult. Personal memories omit email.
+	Scope    string `json:"scope,omitempty"`
+	Author   string `json:"author,omitempty"`
 	SavedBy  string `json:"saved_by,omitempty"`
 	Evidence string `json:"evidence,omitempty"`
 	Validity
