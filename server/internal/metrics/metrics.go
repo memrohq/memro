@@ -45,6 +45,10 @@ var (
 		Name: "memro_coordination_task_recovery_seconds", Help: "Time from a lost task attempt to its recovery by a person",
 		Buckets: prometheus.ExponentialBuckets(30, 2, 12),
 	})
+	CoordinationWarningDelivery = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name: "memro_coordination_warning_delivery_seconds", Help: "Seconds from conflict notice creation to the first hook receipt at the server",
+		Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 900, 1800, 3600, 7200},
+	})
 	GraphEdgesCreated     = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_edges_created_total", Help: "Total graph edges created by relation type"}, []string{"type"})
 	GraphExpansionErrors  = counter("memro_graph_expansion_errors_total", "Total graph expansion queries that failed or timed out")
 	GraphExpansionApplied = promauto.NewCounterVec(prometheus.CounterOpts{Name: "memro_graph_expansion_applied_total", Help: "Search graph expansions applied by mode"}, []string{"mode"})

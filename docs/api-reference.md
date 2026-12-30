@@ -709,6 +709,21 @@ Coordination requests and synced rows with a registered `repo_id` use that
 project's scope and require project membership. Requests and rows without
 `repo_id` remain in the team scope.
 
+### 🔒 `POST /coordination/warning-receipts`
+
+When a hook marks a conflict notice with `warning_pending: true` as seen,
+it sends `{"ids":["<notice UUID>"],"repo_id":""}` with its `X-Session-Id`.
+Group 1–50 IDs by the notice's `warning_repo_id` (empty for the account
+or team inbox). The API returns 204. Ordinary messages, expired notices,
+other sessions' warnings and duplicate receipts have no effect.
+
+Each first receipt adds a `warning-received` timeline event with the notice ID.
+The Prometheus histogram `memro_coordination_warning_delivery_seconds` measures
+server time from notice creation to receipt, including network delay.
+It records hook consumption only. A receipt does not prove that a person read
+the warning. Older clients, offline-only hooks and failed reports contribute
+no samples. Receipt failures never cause redelivery.
+
 ### 🔒 `GET /coordination/inbox`
 
 Everything waiting on the person across machines and tools, built from agents'

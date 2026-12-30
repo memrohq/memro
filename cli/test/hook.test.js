@@ -299,6 +299,36 @@ const inbox = (msgs) => (route) => (route.startsWith("/coordination/active")
   : { granted: true });
 const ev = (hook_event_name, extra = {}) => ({ hook_event_name, session_id: "feedbeef99", cwd: "/w/memro", ...extra });
 
+test("hook receipts only report fresh warnings to their original scope, even on a failed POST", async () => {
+  const messages = [
+    { id: "team", session_id: "codex:a", intent: "Check the definition", warning_pending: true },
+    { id: "project", session_id: "codex:b", intent: "Check the caller", warning_pending: true, warning_repo_id: "repo-a" },
+    { id: "ordinary", session_id: "codex:b", intent: "Check the caller" },
+    { id: "elsewhere", resource: "inbox/codex:c", session_id: "codex:a", intent: "private", warning_pending: true },
+  ];
+  serve((route) => {
+    if (route === "/coordination/warning-receipts") throw new Error("unavailable");
+    return inbox(messages)(route);
+  });
+  const prompt = async () => (await handle(ev("UserPromptSubmit"), cfg))?.hookSpecificOutput?.additionalContext || "";
+  assert.match(await prompt(), /Check the definition/);
+  assert.doesNotMatch(await prompt(), /Check the definition/);
+  await flushReports();
+  const receipts = calls.filter(c => c.route === "/coordination/warning-receipts");
+  assert.deepEqual(receipts.map(c => c.body), [{ ids: ["team"], repo_id: "" }, { ids: ["project"], repo_id: "repo-a" }]);
+  assert.ok(receipts.every(c => c.headers["X-Session-Id"] === "claude-code:feedbeef"));
+});
+
+test("a deferred conflict prediction only gets a receipt when the hook consumes it", async () => {
+  serve(inbox([{ id: "prediction", session_id: "codex:b", warning_pending: true,
+    intent: "Memro predicts a conflict with codex:b in memro/foo.js:3-5. Work together." }]));
+  await handle(ev("Stop"), cfg);
+  assert.ok(!calls.some(c => c.route === "/coordination/warning-receipts"));
+  await handle(ev("UserPromptSubmit"), cfg);
+  await flushReports();
+  assert.deepEqual(calls.filter(c => c.route === "/coordination/warning-receipts").map(c => c.body.ids), [["prediction"]]);
+});
+
 test("stuck notes wait through tools and Stop, then reach the next prompt once", async () => {
   serve(inbox([{ id: "deadlock", session_id: "memro-stuck", intent: "A waits for db held by B" }]));
   for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
