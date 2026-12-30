@@ -749,8 +749,8 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "inferred-home-"));
   const published = [];
-  const prompt = (text, session) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
-    cfg: { api: "https://api.test", apiKey: "k" }, session, claims: [], scheduleScan() {},
+  const prompt = (text, session, claims = []) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session, claims, scheduleScan() {},
     async publishPlan(p) { published.push(p); return true; },
   });
   try {
@@ -758,8 +758,12 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
     assert.deepEqual(published.map((p) => p.paths), [["src/service.go"]]); // paths with a folder or a known extension
     assert.equal(published[0].session, "agent-a");
     assert.match(named.hookSpecificOutput.additionalContext, /Memro noted the paths this task names as your plan/);
+    const held = await prompt("Update src/service.go", "agent-b", [
+      { resource: "repo/src/service.go", session_id: "agent-a", expires_at: new Date(Date.now() + 60000).toISOString() },
+    ]);
+    assert.match(held.hookSpecificOutput.additionalContext, /agent-a holds src\/service\.go and should go first/);
     const vague = await prompt("Make checkout faster", "agent-b");
-    assert.equal(published.length, 1, "nothing named, nothing published");
+    assert.equal(published.length, 2, "nothing named, nothing published");
     assert.doesNotMatch(vague?.hookSpecificOutput?.additionalContext || "", /memro-cli plan/); // #492: no reminder on every prompt
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;

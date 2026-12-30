@@ -378,3 +378,29 @@ func TestSentimentAndNegationAreWholeWords(t *testing.T) {
 		}
 	}
 }
+
+func TestLessonMarkerIsNotASubject(t *testing.T) {
+	if got := DetectContradiction("Lesson: Run migrations first.", "Lesson: Retry failed imports."); got != 0 {
+		t.Fatalf("unrelated lessons conflict: %v", got)
+	}
+	if got := DetectContradiction("Lesson: Billing contact: Ana", "Billing contact: Marco"); got < 0.7 {
+		t.Fatalf("missed a correction inside a lesson: %v", got)
+	}
+}
+
+func TestFuseRRFEqualRanksPreserveFirstListPriority(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	first, second := make([]uuid.UUID, 47), make([]uuid.UUID, 47)
+	for i := range first {
+		first[i], second[i] = uuid.New(), uuid.New()
+	}
+	first[31], first[38], first[46] = b, a, b
+	second[31], second[38], second[46] = a, b, a
+	for _, want := range []uuid.UUID{b, a} {
+		top, scores := fuseRRF(first, second, 2)
+		if scores[a] != scores[b] || len(top) != 2 || top[0] != want {
+			t.Fatalf("equal rank contributions should prefer %v, got %v (scores %v, %v)", want, top, scores[a], scores[b])
+		}
+		first, second = second, first
+	}
+}

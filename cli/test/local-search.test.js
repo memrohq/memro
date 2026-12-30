@@ -6,7 +6,61 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createSearch, stem } from "../src/local-search.js";
+import { createSearch, relativeDay, stem } from "../src/local-search.js";
+
+test("a calendar boundary does not boost the day being excluded", () => {
+  for (const query of ["flights before today?", "books since yesterday", "not today", "today and yesterday",
+    "launch videos except for today", "videos not from today", "between yesterday and Friday", "yesterday to Friday",
+    "exports/today/report.txt", "read today.txt"]) assert.equal(relativeDay(query), undefined, query);
+  assert.equal(relativeDay("exports from yesterday"), "yesterday");
+  assert.equal(relativeDay("which videos did we finish today?"), "today");
+  const now = new Date(2026, 11, 30, 12).getTime();
+  const items = [28, 29, 30].map(day => ({
+    id: String(day), content: day === 28 ? "Launch videos" : "Launch videos and draft artwork",
+    created_at: new Date(2026, 11, day, 12).toISOString(),
+  }));
+  const search = createSearch({ immutable: true });
+  assert.equal(search.rank(items, "launch videos yesterday", { now })[0].id, "29");
+  assert.equal(search.rank(items, "launch videos before yesterday", { now })[0].id, "28");
+});
+
+test("a bare filename with spaces keeps location terms and original coverage", () => {
+  const items = ["folder notes.txt handles uploads and checks size limits", "notes.txt helpers"]
+    .map((content, i) => ({ id: String(i), content }));
+  const search = createSearch();
+  assert.deepEqual(search.rank(items, "folder notes.txt"), search.rank(items, "./folder notes.txt"));
+  assert.equal(search.rank(items, "folder notes.txt")[0].id, "0");
+});
+
+test("personal questions prefer the user's account to repeated suggestions", () => {
+  const rows = [
+    { id: "reported", content: "User: I bought a green tent.\nAssistant: Thanks for the update." },
+    { id: "suggested", content: "User: Help me pack.\nAssistant: Try a green tent. A green tent is practical." },
+    { id: "hidden", content: "User: I bought a green tent.", project_id: "other" },
+  ];
+  const search = createSearch();
+  for (const semantic of [undefined, [0.8, 0.81, 1]]) {
+    const options = { project: "camp", semantic };
+    const query = "Did I buy a green tent?";
+    const results = search.rank(rows, query, options);
+    assert.deepEqual(results.map(x => x.id), ["reported", "suggested"]);
+    assert.deepEqual(search.rank(rows, query, { ...options, limit: 1 }), results.slice(0, 1));
+  }
+});
+
+test("proximity affects questions without changing literal lookups or hook coverage", () => {
+  const filler = "distant ".repeat(25);
+  const rows = [
+    { id: "apart", content: "summer " + filler + "festival", created_at: "2026-06-30" },
+    { id: "near", content: "summer festival " + filler, created_at: "2026-06-29" },
+  ];
+  const search = createSearch();
+  const hit = search.rank(rows, "Which summer festival?", { limit: 1 })[0];
+  assert.equal(hit.id, "near");
+  assert.equal(hit.similarity, 1);
+  assert.equal(search.rank(rows, "events/summer festival.txt")[0].id, "apart");
+  assert.equal(search.rank(rows, "summer festival")[0].id, "apart");
+});
 
 const FACTS = [
   "Deploys go out on Tuesdays after the smoke test",
@@ -111,7 +165,9 @@ test("local MCP-style saves can explicitly correct an earlier memory across rest
   const reopened = createLocalMemory({ file });
   assert.deepEqual(reopened.search({ query: "dollars", project_id: "shop" })[1].results, []);
   assert.equal(reopened.search({ query: "invoices", project_id: "shop" })[1].results.length, 1);
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 3);
+  assert.equal(reopened.search({ query: "euros", project_id: "bank" })[1].results.length, 1);
+  store.close();
+  reopened.close();
 });
 
 test("bounded ranking matches a full stable sort after project boosts and corrections", () => {
@@ -177,4 +233,33 @@ test("immutable histories invalidate visibility across writes, corrections, time
   assert.equal(search.rank(updated, "invoice", { now: 0 }).length, 1);
   assert.equal(search.rank(updated, "invoice", { now: Date.parse("2026-06-01") }).length, 0);
   assert.equal(search.rank(updated, "refund", { now: 0 }).length, 0);
+});
+
+test("appending to a warm snapshot matches a fresh ranking through corrections and project changes", () => {
+  const search = createSearch({ immutable: true });
+  let items = [{ id: "first", content: "invoice", project_id: "shop", created_at: "2026-05-01T00:00:00.000Z" }];
+  const check = (project = "shop", now = 0) => {
+    for (const q of ["invoice", "invoiec refund", "fee", "release"]) {
+      const opts = { now, project, limit: 10 };
+      assert.deepEqual(search.rank(items, q, opts), createSearch().rank(items, q, opts));
+    }
+  };
+  const add = item => {
+    const previous = items;
+    items = [...items, { created_at: "2026-05-02T00:00:00.000Z", ...item }];
+    search.appended(previous, items);
+  };
+  check();
+  for (let n = 0; n < 90; n++) {
+    add({ id: "new" + n, project_id: ["", "shop", "bank"][n % 3], content: n % 2 ? "invoice fee" : "refund refund" });
+    if (n % 29 === 0) check();
+  }
+  check("bank");
+  add({ id: "correction", replaces: "first", project_id: "shop", content: "release" });
+  check();
+  add({ id: "future", valid_from: "2027-05-01", content: "invoice refund" });
+  check();
+  check("shop", Date.UTC(2028, 1));
+  add({ id: "import", content: "invoice", created_at: "2025" });
+  check();
 });

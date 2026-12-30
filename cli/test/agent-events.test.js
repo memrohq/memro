@@ -13,9 +13,11 @@ const lease = state => ({ resource: "agents/" + session, session_id: session,
   status: { state, task: "Review docs", machine: "dev", waiting_reason: state === "waiting_for_you" ? "approval" : null } });
 
 async function start(t) {
+  // node:test runs after hooks in registration order. Release SQLite first.
+  let server;
+  t.after(() => server?.close());
   coordinatorHome(t, "memro-runtime-");
-  const server = await serve({ port: 0, cloud: null });
-  t.after(() => server.close());
+  server = await serve({ port: 0, cloud: null });
   return server;
 }
 
@@ -148,10 +150,10 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
     assert.equal(memory.status, 200, "observer overrides must not switch an offline daemon to cloud");
     await memory.text();
   } finally {
-    fs.rmSync(state, { recursive: true, force: true, maxRetries: 10 });
+    fs.rmSync(path.join(state, "local.json"), { force: true });
     const deadline = Date.now() + 5000;
     while (await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null)) {
-      assert.ok(Date.now() < deadline, "coordinator outlived its temporary home");
+      assert.ok(Date.now() < deadline, "coordinator outlived its registration");
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }

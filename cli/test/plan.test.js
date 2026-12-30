@@ -91,7 +91,7 @@ test("another agent's session, branch and paths can't add lines or commands to t
   assert.doesNotMatch(note, /\n/, "one line per overlap");
   assert.doesNotMatch(note, /\u001b/);
   assert.doesNotMatch(note, /memro send/, "no command suggested for an odd session id");
-  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /memro send codex:ok/);
+  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /Coordinate with `memro send codex:ok/);
 });
 
 test("plan request is shown once per task and returns for a new task", () => {
@@ -133,7 +133,7 @@ test("plan warnings reflect both planned and active edits in either claim order"
 });
 
 test("plan from a folder of repos groups each path by its repo (#492)", () => {
-  const top = fs.mkdtempSync(path.join(os.tmpdir(), "memro-plan-roots-"));
+  const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-plan-roots-")));
   for (const repo of ["api", "web"]) fs.mkdirSync(path.join(top, repo, ".git"), { recursive: true });
   const roots = planRoots(["api/src", "web/app.js,api/README.md"], top);
   assert.deepEqual([...roots.keys()].sort(), [path.join(top, "api"), path.join(top, "web")]);
@@ -167,4 +167,94 @@ test("a status scoped to a different repository cannot warn on a same-name file"
   const claims = [{ resource: "agents/codex:other", session_id: "codex:other",
     status: { repo_id: "other", changed_files: [{ path: "shop/src/cart.js" }] } }];
   assert.deepEqual(planOverlaps({ claims, repoID: "mine", repo: "shop", paths: ["src/cart.js"] }), []);
+});
+
+test("suppressing a repeated plan hint preserves the paths and live overlaps", () => {
+  const note = planPrompt({ session: "codex:me", paths: ["cart.js"], repo: "shop", inferred: true,
+    showHint: () => false, claims: [{ session_id: "codex:peer", resource: "shop/cart.js" }] });
+  assert.match(note, /Memro plan: cart.js/);
+  assert.match(note, /codex:peer/);
+  assert.doesNotMatch(note, /memro-cli plan/);
+});
+
+test("both sides of a plan overlap see the same live file holder first", () => {
+  const options = { repo: "shop", repoID: "r", paths: ["cart.js"] };
+  const plans = ["codex:a", "codex:b"].map(session_id => ({
+    session_id, resource: "plans/r/" + session_id, reason: encodePlan({ paths: ["cart.js"] }),
+  }));
+  const hold = { session_id: "codex:b", resource: "shop/cart.js", repo_id: "r", expires_at: new Date(Date.now() + 60000).toISOString() };
+  for (const claims of [[...plans, hold], [hold, ...plans.slice().reverse()]]) {
+    for (const session of ["codex:a", "codex:b"]) {
+      const note = planPrompt({ ...options, session, claims });
+      assert.match(note, /codex:b holds cart\.js and should go first/);
+      assert.doesNotMatch(note, /Work on another part first|cart\.js overlaps cart\.js/);
+      assert.equal(note.split("should go first").length, 2);
+    }
+  }
+});
+
+test("a plan never awards priority from expired, ambiguous or unrelated evidence", () => {
+  const plan = { session_id: "codex:peer", resource: "plans/r/a", reason: encodePlan({ paths: ["cart.js"] }) };
+  const hold = { session_id: "codex:me", resource: "shop/cart.js", repo_id: "r", expires_at: new Date(Date.now() + 60000).toISOString() };
+  for (const claims of [[], [{...hold, expires_at: "invalid"}], [{...hold, expires_at: "2020-01-01"}],
+    [{...hold, released_at: "2026-01-01"}], [{...hold, repo_id: "other"}], [{...hold, mode: "shared"}],
+    [{...hold, mode: "advisory"}], [{...hold, resource: "shop/other.js"}],
+    [hold, {...hold, session_id: "codex:peer"}], [hold, {...hold, session_id: "codex:peer", expires_at: undefined}]]) {
+    const note = planPrompt({ repo: "shop", repoID: "r", paths: ["cart.js"], session: "codex:me", claims: [plan, ...claims] });
+    assert.match(note, /cart\.js/);
+    assert.doesNotMatch(note, /should go first/);
+    assert.equal(note.match(/Work on another part first/g)?.length, 1);
+  }
+});
+
+test("file order groups exact holds and leaves the rest of a directory unassigned", () => {
+  const hold = { session_id: "codex:peer", expires_at: new Date(Date.now() + 60000).toISOString() };
+  const claims = ["src/a.js", "src/b.js", "src/c.js"].map(file => ({ ...hold, resource: "shop/" + file }));
+  const options = { session: "codex:me", claims, repo: "shop" };
+  const note = planPrompt({ ...options, paths: ["src/a.js", "src/b.js"] });
+  assert.match(note, /codex:peer holds src\/a\.js, src\/b\.js and should go first/);
+  assert.doesNotMatch(note, /src\/c\.js/);
+  assert.doesNotMatch(planPrompt({ ...options, paths: ["src"] }), /should go first/);
+  assert.equal(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), "");
+});
+
+test("explicit plans resolve from the calling directory and stay inside the Git workspace", (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-scope-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const repo = path.join(home, "repo");
+  const sibling = path.join(home, "sibling");
+  const cwd = path.join(repo, "src");
+  for (const dir of [cwd, path.join(repo, ".git"), path.join(sibling, ".git")]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(sibling, path.join(cwd, "external"), process.platform === "win32" ? "junction" : "dir");
+  const nested = path.join(repo, "nested");
+  fs.mkdirSync(path.join(nested, ".git"), { recursive: true });
+  fs.symlinkSync(nested, path.join(cwd, "alias"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(planRoots(["alias/new.js", "../nested/readme.md"], cwd).get(nested),
+    [path.join(nested, "new.js"), path.join(nested, "readme.md")]);
+  assert.deepEqual(normalizePlanPaths(planRoots(["new.js", "../README.md"], cwd).get(repo), repo), ["src/new.js", "README.md"]);
+  for (const file of ["../../sibling/x", path.join(sibling, "x"), "external/new/x"]) {
+    assert.throws(() => planRoots([file], cwd), /outside the current Git workspace/);
+  }
+});
+
+test("plans above Git group aliases by real checkout and reject dangling links", (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-alias-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const a = path.join(home, "a"), b = path.join(home, "b");
+  for (const repo of [a, b]) fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(b, "src"));
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(b, path.join(home, "alias"), kind);
+  assert.deepEqual(planRoots([path.join(home, "alias/new.js")], b), new Map([[b, [path.join(b, "new.js")]]]));
+  const legacy = path.join(b, "src,legacy");
+  fs.mkdirSync(legacy);
+  fs.symlinkSync(legacy, path.join(b, "compat"), kind);
+  const paths = normalizePlanPaths(planRoots(["compat/new.js"], b).get(b), b);
+  assert.deepEqual(decodePlan(encodePlan({ paths })).paths, ["src,legacy/new.js"]);
+  fs.symlinkSync(path.join(b, "src"), path.join(a, "link"), kind);
+  assert.deepEqual(planRoots(["a/link/y", "alias/x", "b/z"], home),
+    new Map([[b, [path.join(b, "src/y"), path.join(b, "x"), path.join(b, "z")]]]));
+  fs.symlinkSync(path.join(b, "missing"), path.join(a, "dangling"), kind);
+  assert.throws(() => planRoots(["a/dangling/new.js"], home), /ENOENT/);
+  assert.throws(() => planRoots(["dangling"], a), /ENOENT/);
 });

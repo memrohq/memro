@@ -9,6 +9,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -108,7 +109,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	slog.Info("database connected", "max_conns", cfg.DBMaxConns)
 
 	if cfg.MigrateOnStartup {
-		if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		if err := migrate(ctx, cfg, pool); err != nil {
 			return err
 		}
 		slog.Info("migrations up to date")
@@ -125,6 +126,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	ix := indexer.New(st, provider)
 	eng := engine.New(pool, provider, ix)
 	eng.SetOwnerSearchLimit(cfg.SearchOwnerLimit)
+	eng.SetEmbeddingQueryTimeout(cfg.EmbeddingQueryTimeout)
 	// Off unless DB_WRITE_RESERVE is set: on a laptop the 210-agent benchmark
 	// was too noisy to show a gain, so it is measured on CI first (#520).
 	if reserve := cfg.DBWriteReserve; reserve > 0 {
@@ -201,4 +203,18 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return httpServer.Shutdown(shutdownCtx)
+}
+
+// migrate runs the core migrations, as the schema owner when
+// MIGRATE_DATABASE_URL is set and otherwise on the server's own pool.
+func migrate(ctx context.Context, cfg config.Config, pool *pgxpool.Pool) error {
+	if cfg.MigrateDatabaseURL == "" {
+		return db.Migrate(ctx, pool, migrations.FS)
+	}
+	owner, err := db.Open(ctx, cfg.MigrateDatabaseURL, 2, 0)
+	if err != nil {
+		return fmt.Errorf("migration database: %w", err)
+	}
+	defer owner.Close()
+	return db.Migrate(ctx, owner, migrations.FS)
 }

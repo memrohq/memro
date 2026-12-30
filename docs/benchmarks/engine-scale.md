@@ -4,7 +4,7 @@ Run the same workload on a base commit and a candidate before changing search, s
 
 ## Local run
 
-Use a disposable PostgreSQL 16 database with pgvector and permission to create databases. From the repo root, with Docker and the Go version in `server/go.mod` installed, run
+Use a disposable PostgreSQL 16 database with pgvector and permission to create databases. From the repo root, with Docker, Node.js 18 or newer for the wake worker, and the Go version in `server/go.mod` installed, run
 
 ```sh
 docker run --rm -d --name memro-scale -p 127.0.0.1:55432:5432 \

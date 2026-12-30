@@ -76,11 +76,13 @@ and Gemini CLI can still receive local rule reminders. The current Cursor,
 OpenCode, Antigravity, VS Code and Windsurf integrations do not display
 these fallback reminders.
 
-Predicted conflicts appear only at the next prompt. They never wake an
-agent or hold a turn open. A new file set or a different peer merits a new
-note. Line-number changes alone do not. Each branch's changes are measured
-from its own merge-base with the landing target. If the target changed
-the same files, the stale branch gets a separate warning once per target tip.
+Claude Code and Codex receive a predicted conflict at the next eligible
+tool hook or user prompt. A denied edit or a request for approval leaves
+the warning pending. Other prompt-capable clients receive it at the next
+prompt. Predictions never wake an agent or hold a turn open. A change to
+the peer, files or affected line ranges warrants a new warning.
+Each branch's changes are measured from its own merge-base with the landing
+target. If the target changed the same files, the stale branch gets a separate warning once per target tip.
 
 For cross-machine file ranges, an explicit `branch.<name>.memro.base`
 takes precedence. A topic branch tracking the remote default branch uses

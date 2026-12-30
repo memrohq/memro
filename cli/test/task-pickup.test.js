@@ -12,6 +12,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-task-pickup-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 delete process.env.MEMRO_HOOKS_DIR;
 const { forgetLocalCoordinator, handle } = await import("../src/hook.js");
+const { readState, writeState } = await import("../src/status.js");
 const { startTask, wakeIdle } = await import("../src/task-pickup.js");
 const cwd = path.join(HOME, "memro");
 const cfg = { api: "https://api.test", apiKey: "k" };
@@ -35,11 +36,15 @@ beforeEach(() => {
     if (pathname === "/coordination/tasks") { listed++; return Response.json({ tasks: structuredClone(tasks) }); }
     if (id && init.method === "PUT") {
       const task = tasks.find((item) => item.id === id);
-      if (task.state !== "ready") return new Response("", { status: 409 });
+      if (task.state !== "ready" || (body.expected_assignee != null && task.assignee !== body.expected_assignee)) return new Response("", { status: 409 });
       puts.push([id, body.assignee]);
-      return Response.json(Object.assign(task, body));
+      return Response.json(Object.assign(task, { assignee: body.assignee }));
     }
     if (id) return Response.json(tasks.find((item) => item.id === id));
+    if (pathname === "/coordination/release" && body.resource?.startsWith("tasks/")) {
+      if (leases.get(body.resource) === body.session_id) leases.delete(body.resource);
+      return Response.json({ released: true });
+    }
     if (pathname === "/coordination/claim" && body.resource.startsWith("tasks/")) {
       const granted = !leases.has(body.resource) || leases.get(body.resource) === body.session_id;
       if (granted) leases.set(body.resource, body.session_id);
@@ -206,4 +211,166 @@ test("a task prompt isn't taken for the person's words", async () => {
   assert.notEqual((await event("Stop"))?.decision, "block", "a woken agent doesn't chain on");
   await event("UserPromptSubmit", A, { prompt: "thanks, carry on" });
   assert.equal((await event("Stop")).decision, "block");
+});
+
+test("at 15% quota left Stop announces a task without taking it, then starts after reset", async () => {
+  const quota = { used_percent: 85, resets_at: new Date(Date.now() + 3600000).toISOString() };
+  writeState(A, { quota });
+  tasks = [any()];
+  const notice = await event("Stop");
+  assert.notEqual(notice?.decision, "block");
+  assert.match(notice?.systemMessage ?? "", /next task waiting.*Fix login/);
+  assert.equal(leases.size, 0);
+  assert.deepEqual(puts, []);
+  writeState(A, { quota: { ...quota, resets_at: new Date(Date.now() - 1000).toISOString() } });
+  assert.equal((await event("Stop"))?.decision, "block");
+});
+
+test("an idle agent at its limit leaves a named assignment pending until quota recovers", async () => {
+  await event("Stop");
+  tasks = [task()];
+  const quota = (used_percent) => writeState(A, { ...readState(A), quota: { used_percent } });
+  quota(100);
+  assert.deepEqual((await wake()).prompts, []);
+  quota(84.9);
+  assert.equal((await wake()).prompts.length, 1);
+});
+
+test("a new human wait while loading task memory prevents a stale wake", async () => {
+  await event("Stop");
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") {
+      writeState(A, { ...readState(A), state: "waiting_for_you" });
+    }
+    return real(url, init);
+  };
+  assert.deepEqual((await wake()).prompts, []);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.deepEqual(puts, [], "eligibility is checked before claiming ownership");
+  assert.equal(leases.size, 0);
+  assert.equal(readState(A).state, "waiting_for_you");
+  globalThis.fetch = real;
+  assert.equal((await event("Stop", B))?.decision, "block", "a peer can start immediately");
+});
+
+test("Stop rechecks consent after reading working memory and gives shared work back", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") settings({ start_tasks: false });
+    return real(url, init);
+  };
+  const notice = await event("Stop");
+  assert.notEqual(notice?.decision, "block");
+  assert.match(notice?.systemMessage ?? "", /next task waiting/);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(readState(A).auto_task, undefined);
+});
+
+test("tasks beyond the three displayed notices stay unread for the next event", async () => {
+  settings({ start_tasks: false });
+  tasks = [1, 2, 3, 4].map(i => task({ id: "tsk_" + i }));
+  const first = await event("Stop");
+  assert.doesNotMatch(first.systemMessage, /tsk_4/);
+  const next = await event("Stop");
+  assert.match(next?.systemMessage ?? "", /tsk_4/);
+  assert.doesNotMatch(next.systemMessage, /tsk_[123]/);
+});
+
+test("a reset in one Codex window does not clear a second low quota window", async () => {
+  const file = path.join(cwd, "session.jsonl");
+  const now = Date.now() / 1000;
+  fs.writeFileSync(file, JSON.stringify({ payload: { rate_limits: {
+    primary: { used_percent: 100, resets_at: now - 60, window_minutes: 300 },
+    secondary: { used_percent: 90, resets_at: now + 3600, window_minutes: 10080 },
+  } } }));
+  tasks = [any({ assignee: "any:codex" })];
+  const result = await event("Stop", "codex:cccccccc", { transcript_path: file }, "codex");
+  assert.notEqual(result?.decision, "block");
+  assert.match(result?.systemMessage ?? "", /next task waiting/);
+  assert.deepEqual(puts, []);
+});
+
+test("cancelling pickup cannot undo a newer assignment", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const response = await real(url, init);
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === A) {
+      tasks[0].assignee = B;
+      settings({ start_tasks: false });
+    }
+    return response;
+  };
+  assert.notEqual((await event("Stop"))?.decision, "block");
+  assert.equal(tasks[0].assignee, B);
+  assert.equal(leases.size, 0);
+});
+
+test("a rejected wake retries a failed return on the next idle check without waking twice", async () => {
+  await event("Stop");
+  tasks = [any({ assignment_revision: 1, updated_at: "2026-12-30T00:00:00Z" })];
+  const real = globalThis.fetch;
+  let returns = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === "any:claude") {
+      if (++returns <= 2) return new Response("", { status: 503 });
+    }
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  assert.equal(returns, 2);
+  assert.equal(tasks[0].assignee, A);
+  Object.assign(tasks[0], { paths: ["other.js"], updated_at: "2026-12-30T00:00:03Z" });
+  assert.deepEqual((await wake()).prompts, []);
+  assert.equal(returns, 3);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(leases.size, 0);
+});
+
+test("a confirmed reassignment conflict ends cleanup immediately", async () => {
+  await event("Stop");
+  tasks = [any()];
+  const real = globalThis.fetch;
+  let returns = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === "any:claude") {
+      returns++;
+      tasks[0].assignee = B;
+      return new Response("", { status: 409 });
+    }
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  await wake();
+  assert.equal(returns, 1);
+  assert.equal(tasks[0].assignee, B);
+});
+
+test("a lost return response cannot undo a later pickup by the same session", async () => {
+  await event("Stop");
+  tasks = [any({ assignment_revision: 1, updated_at: "2026-12-30T00:00:00Z" })];
+  const real = globalThis.fetch;
+  const returns = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method !== "PUT") return real(url, init);
+    const body = JSON.parse(init.body);
+    if (body.assignee === A) {
+      tasks[0].assignment_revision = 2;
+      return real(url, init);
+    }
+    returns.push(body.expected_assignment_revision);
+    if (returns.length === 1) {
+      await real(url, init);
+      Object.assign(tasks[0], { assignee: A, assignment_revision: 4 });
+      throw new Error("response lost");
+    }
+    if (body.expected_assignment_revision && body.expected_assignment_revision !== tasks[0].assignment_revision) return new Response("", { status: 409 });
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  assert.equal(tasks[0].assignee, A);
+  assert.deepEqual(returns, [2, 2]);
 });

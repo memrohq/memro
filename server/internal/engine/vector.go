@@ -55,7 +55,7 @@ func vectorQuery(q domain.SearchQuery, tenant uuid.UUID, vec []float32, model st
 }
 
 // Cache only a successful capability check. A cancelled first request
-// must not permanently disable indexing. Migrations run before startup.
+// must not permanently disable indexing. Enable the feature only after building the optional indexes.
 func (e *Engine) iterativeScans(ctx context.Context) bool {
 	if enabled := e.iterative.Load(); enabled != nil {
 		return *enabled
@@ -70,12 +70,12 @@ func (e *Engine) iterativeScans(ctx context.Context) bool {
 	return enabled
 }
 
-func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, vec []float32, limit int, indexed bool, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
+func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, vec []float32, limit int, indexed bool, trusted map[uuid.UUID]bool) ([]uuid.UUID, bool, error) {
 	sql, args := vectorQuery(q, tenant, vec, e.embed.Model(), limit, indexed)
 	if !indexed {
 		rows, err := e.pool.Query(ctx, sql, args...)
 		if err != nil {
-			return nil, fmt.Errorf("semantic search: %w", err)
+			return nil, false, fmt.Errorf("semantic search: %w", err)
 		}
 		return vectorIDs(rows, trusted)
 	}
@@ -86,22 +86,23 @@ func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant 
 	results := e.pool.SendBatch(ctx, batch)
 	defer results.Close()
 	if _, err := results.Exec(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rows, err := results.Query()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	ids, err := vectorIDs(rows, trusted)
+	ids, positive, err := vectorIDs(rows, trusted)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return ids, results.Close()
+	return ids, positive, results.Close()
 }
 
 // Prefer supported facts only on distance ties, after the bounded index
 // scan. A second ORDER BY key inside nearest would prevent HNSW use.
-func vectorIDs(rows pgx.Rows, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
+func vectorIDs(rows pgx.Rows, trusted map[uuid.UUID]bool) ([]uuid.UUID, bool, error) {
+	var positive bool
 	distances := make(map[uuid.UUID]float64)
 	ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
 		var id uuid.UUID
@@ -110,13 +111,14 @@ func vectorIDs(rows pgx.Rows, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
 		if err := row.Scan(&id, &supported, &distance); err != nil {
 			return id, err
 		}
+		positive = positive || distance < 1
 		trusted[id] = supported
 		distances[id] = distance
 		return id, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	preferEvidence(ids, distances, trusted)
-	return ids, nil
+	return ids, positive, nil
 }

@@ -33,11 +33,7 @@ func TestVectorCrossover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var ddl string
-	if err := tx.QueryRow(ctx, "SELECT pg_get_indexdef('memory_embeddings_cosine_512'::regclass)").Scan(&ddl); err != nil {
-		t.Fatal(err)
-	}
-	exec("DROP INDEX memory_embeddings_cosine_512")
+	exec("DROP INDEX IF EXISTS memory_embeddings_cosine_512")
 	exec("SELECT setseed(0.31)")
 	sizes := []int{1000, 10000, 40000}
 	tenants := make([]uuid.UUID, len(sizes))
@@ -55,7 +51,7 @@ func TestVectorCrossover(t *testing.T) {
 	exec("SET LOCAL maintenance_work_mem='256MB'")
 	exec("SET LOCAL max_parallel_maintenance_workers=0")
 	start := time.Now()
-	exec(ddl)
+	exec(vectorIndexDDL)
 	t.Log("index build", time.Since(start))
 	exec("ANALYZE memories; ANALYZE memory_embeddings; SET LOCAL hnsw.iterative_scan=relaxed_order")
 	for i, id := range tenants {
@@ -84,7 +80,7 @@ func TestVectorCrossover(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				ids, err := vectorIDs(rows, make(map[uuid.UUID]bool))
+				ids, _, err := vectorIDs(rows, make(map[uuid.UUID]bool))
 				if err != nil {
 					t.Fatal(err)
 				}

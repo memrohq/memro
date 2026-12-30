@@ -44,12 +44,12 @@ const authHeader = ({ apiKey, envKey }) => (envKey ? `Bearer \${${KEY_ENV}}` : `
  * set to list (?tools=). The hosted MCP
  * is stateless, so this is how it tells tools on the same key apart when they
  * claim work (memro ADR 0019): each tool is its own lease holder. */
-export function withSession(mcpUrl, sessionId) {
+export function withSession(mcpUrl, sessionId, tools) {
   const u = new URL(mcpUrl);
   if (!u.searchParams.has("session_id")) u.searchParams.set("session_id", sessionId);
-  // The developer tool set: memory plus claims, handoffs and active work, about
-  // half the tokens of all 26 tools on every model call (#512).
-  if (!u.searchParams.has("tools")) u.searchParams.set("tools", MCP_TOOLS);
+  // Desktop chat starts with memory only. Coding clients keep coordination.
+  if (tools) u.searchParams.set("tools", tools);
+  else if (!u.searchParams.has("tools")) u.searchParams.set("tools", sessionId === "claude-desktop" ? "lite" : MCP_TOOLS);
   return u.toString();
 }
 export const MCP_TOOLS = "developer";
@@ -501,7 +501,8 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 export const HOOK_MODULES = Object.freeze([
   "agent-events.js", "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "contracts.js",
-  "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js",
+  "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js", "light-store.js",
+  "light-worker.js", "light-scan.js", "light-model.js", "light-search.js", "light-vectors.js", "embedding-choices.js",
 ]);
 
 // Name the owner inside the directory so two stale-lock cleaners cannot
@@ -534,7 +535,7 @@ function acquireInstallLock(hooks) {
 }
 
 /** Install only the shared runtime. The stamp is the commit point. */
-export function installHookFiles(hooks, { automatic = false } = {}) {
+export function installHookFiles(hooks, { automatic = false, localMCP = false } = {}) {
   const entry = path.join(hooks, "memro-hook.mjs");
   if (automatic && !fs.existsSync(entry)) return false;
   const source = hookSource();
@@ -556,6 +557,11 @@ export function installHookFiles(hooks, { automatic = false } = {}) {
     if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
     const files = HOOK_MODULES.map((name) => [name, fs.readFileSync(new URL(name, import.meta.url))]);
     files.push(["memro-local.mjs", fs.readFileSync(new URL("./local.js", import.meta.url))]);
+    // Existing offline clients launch this copy, even after npx updates the CLI.
+    // Refresh it under the same lock and version guard as the coordinator.
+    if (localMCP || lstat(path.join(hooks, "memro-mcp.mjs"))?.isFile()) {
+      files.push(["memro-mcp.mjs", fs.readFileSync(new URL("./mcp-local.js", import.meta.url))]);
+    }
     for (const [name, data] of files) writeFileSafely(path.join(hooks, name), data);
     writeFileSafely(entry, source);
     writeJSON(path.join(hooks, "hook-version.json"), { hook });
@@ -720,11 +726,9 @@ function stdioEntry(id, stdio) {
 // are Node built-ins or already shipped with the installed hooks.
 export function installLocalMCP() {
   const hooks = path.dirname(HOOK_FILE());
-  installHookFiles(hooks);
+  installHookFiles(hooks, { localMCP: true });
   const entry = path.join(hooks, "memro-mcp.mjs");
-  const manifest = path.join(hooks, "package.json");
-  if (!fs.existsSync(manifest)) writeJSON(manifest, { type: "module" });
-  writeFileSafely(entry, fs.readFileSync(new URL("./mcp-local.js", import.meta.url)));
+  if (!lstat(entry)?.isFile()) throw Error("Could not install local MCP. Retry with the latest Memro CLI when hook installation finishes.");
   const dir = nodeDir();
   return { command: dir ? path.join(dir, process.platform === "win32" ? "node.exe" : "node") : process.execPath, args: [entry] };
 }

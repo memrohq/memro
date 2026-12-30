@@ -14,6 +14,9 @@ import (
 	"github.com/memrohq/memro/server/internal/testdb"
 )
 
+const vectorIndexDDL = `CREATE INDEX memory_embeddings_cosine_512 ON memory_embeddings USING hnsw
+ ((embedding::vector(512)) vector_cosine_ops) WHERE dims = 512 AND vector_dims(embedding) = 512`
+
 func TestFilteredVectorSearch(t *testing.T) {
 	ctx := t.Context()
 	pool := testdb.Pool(t)
@@ -57,7 +60,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 	vec[0] = 1
 	q := domain.SearchQuery{AgentID: small.String(), ProjectID: "wanted"}
 	const k = 10
-	ids, err := e.semanticIDs(ctx, q, small, vec, k, make(map[uuid.UUID]bool))
+	ids, _, err := e.semanticIDs(ctx, q, small, vec, k, make(map[uuid.UUID]bool))
 	if err != nil || len(ids) != k {
 		t.Fatalf("small tenant got %d of %d: %v", len(ids), k, err)
 	}
@@ -71,14 +74,16 @@ func TestFilteredVectorSearch(t *testing.T) {
 		}
 		previous = n
 	}
-	if ids, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
+	if ids, _, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
 		t.Fatalf("expected all 15 eligible rows, got %d: %v", len(ids), err)
 	}
-	if installed != e.iterativeScans(ctx) {
-		t.Fatal("index installation disagrees with pgvector capability")
+	if !e.iterativeScans(ctx) {
+		return
 	}
 	if !installed {
-		return
+		if _, err := pool.Exec(ctx, vectorIndexDDL); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if e.useHNSW(ctx, q, small, len(vec)) {
 		t.Fatal("approximate search should be opt-in")
@@ -94,7 +99,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 		t.Fatal("other tenants cannot contribute to account size")
 	}
 	e.SetHNSWMinDocuments(1)
-	if ids, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
+	if ids, _, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
 		t.Fatalf("filtered index fallback got %d: %v", len(ids), err)
 	}
 	tx, err := pool.Begin(ctx)

@@ -18,10 +18,10 @@ function cleanPath(value) {
 /** Resolve plan paths to repo-relative paths, rejecting paths outside the repo. */
 export function normalizePlanPaths(paths, cwd = process.cwd()) {
   const root = path.resolve(cwd);
+  // Only planRoots parses CLI delimiters. Resolved file names can contain commas.
   return [...new Set((Array.isArray(paths) ? paths : [paths])
-    .flatMap((value) => String(value || "").split(","))
     .map((value) => {
-      let file = value.trim();
+      let file = String(value || "").trim();
       if (!file) return "";
       if (path.isAbsolute(file)) {
         const relative = path.relative(root, path.resolve(file));
@@ -36,16 +36,35 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
     .filter(Boolean))].slice(0, MAX_PATHS);
 }
 
-/** Outside a repo (a folder holding several repos or worktrees, #492): each
- * path's repo root, with the paths in it, as absolute paths. */
+/** Group explicit paths by their nearest checkout, even inside a Git workspace.
+ * A plan started inside a repo must stay within that repo or its children. */
 export function planRoots(paths, cwd = process.cwd()) {
   const roots = new Map();
-  for (const value of (Array.isArray(paths) ? paths : [paths]).flatMap((v) => String(v || "").split(",")).map((v) => v.trim()).filter(Boolean)) {
-    const file = path.resolve(cwd, value);
-    let root = file;
-    while (!fs.existsSync(path.join(root, ".git")) && path.dirname(root) !== root) root = path.dirname(root);
-    if (!fs.existsSync(path.join(root, ".git"))) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
-    roots.set(root, [...(roots.get(root) || []), file]);
+  const workspace = gitRoot(path.resolve(cwd));
+  const boundary = workspace && fs.realpathSync(workspace);
+  const args = Array.isArray(paths) ? paths : [paths];
+  for (const arg of args) {
+    let input = String(arg || "").trim().replace(/\\/g, "/");
+    // A comma in the workspace name is part of an absolute path, not a separator.
+    const prefix = workspace && workspace.replace(/\\/g, "/") + "/";
+    while (input) {
+      const end = input.indexOf(",", prefix && input.startsWith(prefix) ? prefix.length : 0);
+      const value = (end < 0 ? input : input.slice(0, end)).trim();
+      input = end < 0 ? "" : input.slice(end + 1).trimStart();
+      if (!value) continue;
+      const requested = path.resolve(cwd, value);
+      // Resolve aliases even above Git checkouts. Stop at dangling links so
+      // realpath rejects them instead of treating them as ordinary new files.
+      let existing = requested;
+      while (path.dirname(existing) !== existing && !fs.lstatSync(existing, { throwIfNoEntry: false })) existing = path.dirname(existing);
+      const real = fs.realpathSync(existing);
+      if (boundary && !inside(boundary, real)) throw new Error(`${value} is outside the current Git workspace.`);
+      const file = path.resolve(real, path.relative(existing, requested));
+      const root = gitRoot(file);
+      if (!root) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
+      if (!roots.has(root)) roots.set(root, []);
+      roots.get(root).push(file);
+    }
   }
   return roots;
 }
@@ -123,21 +142,63 @@ export function planOverlaps({ paths, claims = [], session = "", caller = "", re
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
 const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
-export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
+// Include our own leases here. Both agents should see the same order, even
+// though each omits its own plan from the list of competing sessions.
+export function planFileOrder(overlaps, claims, repo, repoID) {
+  if (!repo || !overlaps.length) return [];
+  const files = new Set(overlaps.flatMap(row => row.overlaps.map(pair => pair.planned)));
+  const holders = new Map();
+  const now = Date.now();
+  for (const claim of claims) {
+    const resource = resourceOf(claim).replace(/\\/g, "/");
+    if (!resource.startsWith(repo + "/") || claim.released_at) continue;
+    const file = resource.slice(repo.length + 1);
+    const scope = claim.repo_id || claim.status?.repo_id;
+    if (!files.has(file) || (repoID && scope && scope !== repoID)) continue;
+    const expires = Date.parse(claim.expires_at);
+    if (expires <= now) continue;
+    const who = sessionOf(claim);
+    // A synced presence row without an expiry can contradict a local hold.
+    // Keep that warning, but never break a tie using arrival order.
+    const exclusive = !claim.mode || claim.mode === "exclusive";
+    const known = expires > now && exclusive && typeof who === "string" && SESSION.test(who)
+      && who.length <= 80 && !who.startsWith("plan:");
+    if (!known || (holders.has(file) && holders.get(file) !== who)) holders.set(file, null);
+    else holders.set(file, who);
+  }
+  const byHolder = new Map();
+  for (const [file, who] of holders) {
+    if (!who) continue;
+    if (!byHolder.has(who)) byHolder.set(who, []);
+    byHolder.get(who).push(oneLine(file));
+  }
+  return [...byHolder].map(([who, paths]) => `Memro: ${who} holds ${paths.join(", ")} and should go first.`);
+}
+
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false, showHint = () => true }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
   // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
-  const notes = inferred
-    ? [`Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`]
-    : [];
-  for (const row of overlaps) {
-    const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
-    const who = oneLine(row.session), branch = oneLine(row.branch);
-    const reply = SESSION.test(who) && who.length <= 80 ? ` or coordinate with \`memro send ${who} "<message>"\`` : "";
-    const what = row.plan && row.changed ? "has overlapping plans and active edits"
-      : row.changed ? "is already changing overlapping files" : "is planning overlapping files";
-    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}. Work on another part first${reply}.`);
+  const notes = [];
+  if (inferred) {
+    const hint = "If you'll work elsewhere, update it with `npx memro-cli plan <paths...>`; files stay free to edit.";
+    const names = normalizePlanPaths(paths).join(", ");
+    notes.push(showHint(hint) ? `Memro noted the paths this task names as your plan, so other agents see them: ${names}. ${hint}`
+      : `Memro plan: ${names}`);
   }
+  for (const row of overlaps) {
+    const details = row.overlaps.map((x) => x.planned === x.with_path
+      ? oneLine(x.planned) : `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
+    const who = oneLine(row.session), branch = oneLine(row.branch);
+    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`memro send ${who} "<message>"\`.` : "";
+    const what = row.plan && row.changed ? "has overlapping plans and active edits"
+      : row.changed ? "is already changing overlapping files"
+      : row.plan ? "is planning overlapping files" : "has an overlapping claim";
+    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}.${reply}`);
+  }
+  const order = planFileOrder(overlaps, claims, repo, repoID);
+  if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
+  notes.push(...order);
   return notes.join("\n");
 }
 

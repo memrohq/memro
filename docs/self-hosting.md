@@ -70,6 +70,7 @@ All settings are environment variables. The common ones:
 | Variable | Default | |
 |---|---|---|
 | `DATABASE_URL` | | Postgres with pgvector, required |
+| `MIGRATE_DATABASE_URL` | | Optional. Runs startup migrations as this role (the schema owner), so `DATABASE_URL` can be a role row-level security applies to: not a superuser, no `BYPASSRLS`, not the table owner |
 | `PORT` | `8081` | |
 | `BASE_URL` | `http://localhost:$PORT` | Public URL of the API, used in asset links |
 | `APP_URL` | `http://localhost:5173` | Dashboard URL, used by device login |
@@ -81,7 +82,7 @@ All settings are environment variables. The common ones:
 | `ALLOW_LEGACY_SIGNATURES` | `false` | Accept legacy v1 signatures (disabled by default; set `true` only if older clients require it) |
 | `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_SECONDS` | `200`, `60` | |
 | `MEMORY_SOFT_CAP` | `1000` | Memories per agent |
-| `SEARCH_HNSW_MIN_DOCUMENTS` | `0` (off) | Positive values opt into approximate vector recall at this many searchable documents in the owner and project scope, including global notes. Team, type, validity and status filters stay exact. Measure top-ten overlap with exact search on representative queries first. Even a full page can omit close neighbors. Set to zero and restart to restore exact search. |
+| `SEARCH_HNSW_MIN_DOCUMENTS` | `0` (off) | First [build the optional indexes](operations.md). Positive values opt into approximate vector recall at this many searchable documents in the owner and project scope, including global notes. Team, type, validity and status filters stay exact. Measure top-ten overlap with exact search on representative queries first. Even a full page can omit close neighbors. Set to zero and restart to restore exact search. |
 | `SEARCH_AGGREGATE_PER_SESSION` | `0` (off) | For questions that count or total things ("how many…", "list all…"), return at most this many results per conversation so more conversations are covered. `3` is the tested value (ADR 0022). A request's own `max_per_session` wins |
 | `IDENTITY_POW_BITS` | `20` | Proof-of-work difficulty for agent registration (about a second of CPU) |
 | `IDENTITY_POW_REQUIRED` | `false` | Reject registrations without a proof; turn on once your clients send one |
@@ -94,5 +95,19 @@ All settings are environment variables. The common ones:
 | `DEV_LOG_OTP` | `false` | Also log sign-in codes; development only |
 | `MIGRATE_ON_STARTUP` | `true` | Apply database migrations at start |
 | `CONNECTOR_ENCRYPTION_KEY`, `SLACK_*`, `GITHUB_*` | | Slack and GitHub connectors; see [Connectors](connectors.md#setting-up-the-connectors-self-hosting) |
+
+**Running the server as a limited role.** With `MIGRATE_DATABASE_URL` set to the owner, create the server's role once and grant it what it uses, including tables that later migrations add (run as the owner, here `memro`):
+
+```sql
+CREATE ROLE memro_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '<password>';
+GRANT CONNECT ON DATABASE memro TO memro_app;
+GRANT USAGE ON SCHEMA public TO memro_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO memro_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO memro_app;
+```
+
+Then set `DATABASE_URL` to `memro_app`. Row-level security does not apply to superusers, `BYPASSRLS` roles or the table owner, so this is what makes it take effect.
 
 The full list with comments is in [.env.example](../.env.example).

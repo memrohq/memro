@@ -13,8 +13,8 @@ const unused = () => assert.fail("unexpected probe");
 function setup(...picks) {
   const prompts = [];
   return { prompts, options: {
-    where: "local", server: () => ({ available: true }),
-    discover: async () => ({ ollamaModel: "nomic-embed-text:latest", openaiKey: true, voyageKey: true }),
+    where: "local", sqlite: () => true, server: () => ({ available: true }),
+    discover: async () => ({ ollamaModel: "nomic-embed-text:latest", ollamaDigest: "fixture", openaiKey: true, voyageKey: true }),
     choose(items, { title }) {
       prompts.push({ title, items });
       const value = picks.shift();
@@ -24,6 +24,21 @@ function setup(...picks) {
   } };
 }
 
+test("storage labels explain the choices without changing saved values", async () => {
+  const { prompts, options } = setup("light", "keywords");
+  await chooseMemorySetup(options);
+  assert.deepEqual(prompts[0].items.map(({ value, label }) => [value, label]), [
+    ["light", "Simple: saved on this computer, nothing to install"],
+    ["docker", "Full server: needs Docker"],
+  ]);
+});
+
+test("missing Docker is explained without setup variables", () => {
+  const docker = () => { throw Object.assign(Error("spawn docker ENOENT"), { code: "ENOENT" }); };
+  const option = localServerOption({ env: { MEMRO_LOCAL_IMAGE: "fixture" }, docker, home: "/nonexistent" });
+  assert.equal(option.reason, "Docker is not installed.");
+});
+
 test("Cloud leaves search to the service without probing local software", async () => {
   const answer = await chooseMemorySetup({ where: "cloud", choose: unused, server: unused, discover: unused });
   assert.equal(answer.storage, "cloud");
@@ -31,15 +46,15 @@ test("Cloud leaves search to the service without probing local software", async 
 });
 
 test("a computer without Docker can use a local file without starting services", async () => {
-  const { prompts, options } = setup("light", "keywords");
-  const answer = await chooseMemorySetup({ ...options,
-    server: () => ({ available: false, reason: "Docker unavailable" }) });
+  const { prompts, options } = setup("keywords");
+  const lines = [];
+  const answer = await chooseMemorySetup({ ...options, info: text => lines.push(text),
+    server: () => ({ available: false, reason: "Docker is not installed." }) });
   assert.equal(answer.storage, "light");
   assert.equal(answer.embeddings, "keywords");
-  assert.deepEqual(prompts[0].items.map(item => item.value), ["light"]);
-  assert.match(prompts[0].items[0].hint, /Docker unavailable/);
-  assert.equal(prompts.length, 2);
-  assert.equal(prompts[1].items[0].value, "keywords");
+  assert.deepEqual(lines, ["Memories stay in a file on this computer. Docker is not installed."]);
+  assert.deepEqual(prompts.map(p => p.title), ["How should Memro search memories?"]);
+  assert.equal(prompts[0].items[0].value, "local");
 });
 
 test("storage and search can both be cancelled without starting anything", async () => {
@@ -112,16 +127,19 @@ test("repeat setup offers only storage that can reuse the active connection", as
   const env = { MEMRO_LOCAL_IMAGE: "fixture" };
   const server = docker => () => localServerOption({ home, env, docker });
   fs.writeFileSync(credentials, JSON.stringify({ mode: "local" }));
-  const light = setup("light", "keywords");
-  await chooseMemorySetup({ ...light.options, server: server(unused) });
-  assert.deepEqual(light.prompts[0].items.map(i => i.value), ["light"]);
-  assert.match(light.prompts[0].items[0].hint, /MEMRO_HOME/);
+  const light = setup("keywords");
+  const lines = [];
+  await chooseMemorySetup({ ...light.options, server: server(unused), info: text => lines.push(text) });
+  assert.deepEqual(light.prompts.map(p => p.title), ["How should Memro search memories?"]);
+  assert.deepEqual(lines, ["Memories stay in a file on this computer."]);
   const project = "memro-0123456789abcdef";
   fs.writeFileSync(credentials, JSON.stringify({ local_stack: project, api_key: "fixture" }));
   fs.writeFileSync(state, JSON.stringify({ project, image: "fixture", port: 22000, password: "a".repeat(43), embeddings: "keywords" }));
-  const active = setup("docker");
-  await chooseMemorySetup({ ...active.options, server: server(() => "unix:///var/run/docker.sock") });
-  assert.deepEqual(active.prompts[0].items.map(i => i.value), ["docker"]);
+  const active = await chooseMemorySetup({ where: "local", choose: unused, discover: unused,
+    info: text => lines.push(text), server: server(() => "unix:///var/run/docker.sock") });
+  assert.equal(active.storage, "docker");
+  assert.equal(active.embeddings, "keywords");
+  assert.match(lines.at(-1), /local server/);
   await assert.rejects(chooseMemorySetup({ where: "local", choose: unused,
     server: server(() => { throw Error("offline"); }) }), /Docker/);
   fs.writeFileSync(state, '{"password":"sensitive');
@@ -136,10 +154,10 @@ test("Back from search revisits storage, then returns to What without installing
   const backToken = Symbol("back");
   const answers = ["light", backToken, backToken];
   const titles = [];
-  const result = await chooseMemorySetup({ where: "local", backToken, server: () => ({ available: true }),
+  const result = await chooseMemorySetup({ where: "local", sqlite: () => true, backToken, server: () => ({ available: true }),
     discover: async () => ({}), choose(items, options) {
       titles.push(options.title);
-      if (titles.length === 2) assert.deepEqual(items.map(i => i.value), ["keywords"]);
+      if (titles.length === 2) assert.deepEqual(items.map(i => i.value), ["local", "keywords"]);
       return answers.shift();
     } });
   assert.equal(result, backToken);
@@ -158,12 +176,22 @@ test("Back from Tools returns to search with the previous answer selected", asyn
   assert.equal(result, null);
 });
 
-test("Light explains full-server requirements without offering unavailable providers", async () => {
-  const lines = [];
+test("Light shows the measured download and only offers configured providers", async () => {
+  const { prompts, options } = setup("light", "ollama");
+  const answer = await chooseMemorySetup(options);
+  assert.deepEqual(prompts[1].items.map(i => i.value), ["local", "ollama", "openai", "voyage", "keywords"]);
+  assert.match(prompts[1].items[0].hint, /45.5 MB.*Hugging Face.*jsDelivr/);
+  assert.equal(answer.config.digest, "fixture");
+  assert.match(prompts[1].items[2].hint, /existing and new memories/);
+});
+
+test("an older Node keeps keyword search without discovery or downloads", async () => {
   const { prompts, options } = setup("light", "keywords");
-  await chooseMemorySetup({ ...options, info: text => lines.push(text) });
-  assert.deepEqual(prompts[1].items.map(i => i.value), ["keywords"]);
-  assert.match(lines.join(" "), /36.8 MB.*Ollama.*OpenAI.*Voyage/);
+  const lines = [];
+  const answer = await chooseMemorySetup({ ...options, sqlite: () => false, discover: unused, info: s => lines.push(s) });
+  assert.equal(answer.config.provider, "keywords");
+  assert.equal(prompts.length, 1);
+  assert.match(lines.join(" "), /Update Node/);
 });
 
 test("local server shortcuts keep using local tools without a cloud login", async t => {
@@ -192,4 +220,34 @@ test("local server shortcuts keep using local tools without a cloud login", asyn
     assert.equal(fs.readFileSync(credentials, "utf8"), saved);
     assert.equal(fs.existsSync(path.join(home, ".codex", "config.toml")), !args.length);
   }
+});
+
+test("Light accepts the default model in one selection", async () => {
+  const quick = setup("light", "local");
+  const result = await chooseMemorySetup(quick.options);
+  assert.equal(quick.prompts.length, 2);
+  assert.match(result.disclosure, /bge-small-en/);
+});
+
+test("Back from search skips fixed storage, even when returning from Tools", async () => {
+  const backToken = Symbol("back");
+  for (const previous of [undefined, { storage: "light", embeddings: "keywords" }]) {
+    let asked = 0;
+    const answer = await chooseMemorySetup({ ...setup().options, previous, backToken,
+      server: () => ({ available: false }),
+      choose(items, { title, defaultIndex }) {
+        assert.match(title, /search memories/);
+        assert.equal(items[defaultIndex].value, previous ? "keywords" : "local");
+        assert.equal(++asked, 1);
+        return backToken;
+      } });
+    assert.equal(answer, backToken);
+    assert.equal(asked, 1);
+  }
+});
+
+test("fixed file storage on old Node skips both pickers", async () => {
+  const answer = await chooseMemorySetup({ where: "local", sqlite: () => false,
+    server: () => ({ available: false }), choose: unused, discover: unused });
+  assert.equal(answer.config.provider, "keywords");
 });
