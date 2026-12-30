@@ -3,7 +3,7 @@
 
 // ADR 0054. This command plans integration. It never grants approval or publishes.
 import { spawnSync } from "./child.js";
-import { remoteIdentity } from "./hook.js";
+import { createHash } from "node:crypto";
 
 const list = value => Array.isArray(value) ? value : [];
 const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir>]";
@@ -30,7 +30,8 @@ export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = open
   if (flags.has("--check") && flags.has("--replay")) throw new Error(usage);
   const repo = (flags.get("--repo") || "").toLowerCase();
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /^\.+$/.test(repo.split("/")[1])) throw new Error(usage);
-  const repoID = remoteIdentity("https://github.com/" + repo);
+  // Same canonical host/path as repoIdentity, independent of the caller's checkout.
+  const repoID = createHash("sha256").update("github.com/" + repo.replace(/\.git$/, "")).digest("hex");
   const taskRepo = flags.get("--task-repo") || repoID;
   const target = flags.get("--target") || "main";
   const tasks = await call("?repo=" + encodeURIComponent(taskRepo));

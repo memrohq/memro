@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "../src/child.js";
 import { parseArgs } from "../src/cli.js";
-import { remoteIdentity } from "../src/hook.js";
+import { repoIdentity } from "../src/hook.js";
 import { taskCommand } from "../src/tasks.js";
 import { orderPRs } from "../src/task-queue.js";
 import { rehearse } from "../src/queue-check.js";
@@ -54,9 +54,12 @@ test("shared file hints group work and contract changes precede callers without 
   assert.deepEqual(numbers(plan(prs, [task(1), task(2, ["t1"])], leases).order), [1, 2, 4, 3]);
 });
 
-test("task queue only reads the specified repo, ignores foreign claims and gives no approval", async () => {
+test("task queue only reads the specified repo, ignores foreign claims and gives no approval", async t => {
   const requests = [];
-  const id = remoteIdentity("git@github.com:acme/shop.git");
+  const { cwd, git } = fixture(t);
+  git("remote", "add", "origin", "git@github.com:acme/shop.git");
+  const id = repoIdentity(cwd);
+  assert.ok(id);
   const deps = { api: "https://memro.test", key: "fixture", out: () => {},
     readPRs: name => { assert.equal(name, repo); return [pr(1), pr(2)]; },
     fetchImpl: async (url, opts) => {
@@ -72,7 +75,7 @@ test("task queue only reads the specified repo, ignores foreign claims and gives
   assert.deepEqual(numbers(result.order), [1, 2]);
   assert.deepEqual(requests, [["https://memro.test/coordination/tasks?repo=" + id, "GET"],
     ["https://memro.test/coordination/active?repo_id=" + id, "GET"]]);
-  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"]]) {
+  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"], ["--repo", repo, "--check", "--replay", "out"]]) {
     await assert.rejects(taskCommand(["queue", ...args], deps), /Usage/);
   }
   assert.equal(requests.length, 2);
