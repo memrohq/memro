@@ -83,8 +83,8 @@ func (s *Store) ReceiveWarnings(ctx context.Context, scope, agent, session strin
 			AND warning_pending AND expires_at > NOW()
 		RETURNING id, GREATEST(0, EXTRACT(EPOCH FROM NOW() - created_at))::float8 AS seconds
 	), logged AS (
-		INSERT INTO coordination_events (scope_key, agent_id, session, tool, outcome, detail)
-		SELECT $1, $4, $5, 'hook', 'warning-received', id::text FROM received
+		INSERT INTO coordination_events (scope_key, agent_id, session, outcome, detail)
+		SELECT $1, $4, $5, 'warning-received', id::text FROM received
 	)
 	SELECT seconds FROM received`, scope, "inbox/"+session, ids, agent, session)
 	if err != nil {

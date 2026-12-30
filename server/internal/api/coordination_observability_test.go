@@ -97,6 +97,25 @@ func TestWarningReceiptsAreScopedAndCountedOnce(t *testing.T) {
 	if len(ids) != 2 {
 		t.Fatalf("want two pending conflict notices, got %v", ids)
 	}
+	// The local coordinator must receive the marker too. Sync itself cannot
+	// prove that the recipient hook consumed a notice.
+	code, body := taskCall(e, token, recipient, "POST", "/coordination/sync", map[string]string{"machine_id": "test-receipts"})
+	e.must(200, code, body, "sync warnings")
+	var synced struct {
+		Intents []store.Intent `json:"intents"`
+	}
+	if err := json.Unmarshal(body, &synced); err != nil {
+		t.Fatal(err)
+	}
+	var pending int
+	for _, msg := range synced.Intents {
+		if msg.WarningPending && msg.Resource == "inbox/"+recipient {
+			pending++
+		}
+	}
+	if pending != 2 {
+		t.Fatalf("sync returned %d pending warnings, want two", pending)
+	}
 	post := func(key, session string, ids []uuid.UUID, want int) {
 		t.Helper()
 		code, body := taskCall(e, key, session, "POST", "/coordination/warning-receipts", map[string]any{"ids": ids})
