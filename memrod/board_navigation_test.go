@@ -237,3 +237,23 @@ func TestBoardLostSelectionSurvivesFilterChanges(t *testing.T) {
 		t.Fatal("an explicit pick should enable approval")
 	}
 }
+
+func TestBoardLostSelectionKeepsActionResult(t *testing.T) {
+	for _, refreshFirst := range []bool{false, true} {
+		b := boardModel{data: boardData{Agents: []boardAgent{{Session: "a"}}}, width: 48, height: 5}
+		b.filters[agentsTab] = "a"
+		gone := boardLoaded{data: boardData{Agents: []boardAgent{{Session: "b"}}}}
+		failed := chatSent{to: "a", err: fmt.Errorf("approval declined")}
+		if refreshFirst {
+			boardStep(&b, gone)
+			boardStep(&b, failed)
+		} else {
+			boardStep(&b, failed)
+			boardStep(&b, gone)
+		}
+		v := b.View()
+		if !strings.Contains(v, "approval declined") || !strings.Contains(v, "Pick an agent") || strings.Count(v, "\n") >= b.height {
+			t.Fatalf("refresh first %v: %s", refreshFirst, v)
+		}
+	}
+}

@@ -122,8 +122,11 @@ func (b *boardModel) refresh(data boardData) {
 	agents := b.agents()
 	b.sel = slices.IndexFunc(agents, func(a boardAgent) bool { return a.Session == old.Session })
 	if b.sel < 0 {
-		b.notice = ""
-		b.confirm = ""
+		// Drop an obsolete release prompt, but keep results from actions
+		// that completed just before the refresh.
+		if b.confirm != "" {
+			b.confirm, b.notice = "", ""
+		}
 		if b.tab == agentsTab {
 			b.closeTimeline()
 		}
@@ -282,7 +285,8 @@ func (b boardModel) footer(width int) []string {
 	}
 	if b.tab == agentsTab && b.sel < 0 {
 		lines = append(lines, "Pick an agent with ↑ or ↓. The previous agent is no longer listed.")
-	} else if b.notice != "" {
+	}
+	if b.notice != "" {
 		lines = append(lines, clean(b.notice))
 	}
 	if b.tab == chatTab {
