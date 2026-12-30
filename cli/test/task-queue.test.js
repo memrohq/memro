@@ -76,7 +76,8 @@ test("task queue only reads the specified repo, ignores foreign claims and gives
   assert.deepEqual(numbers(result.order), [1, 2]);
   assert.deepEqual(requests, [["https://memro.test/coordination/tasks?repo=" + id, "GET"],
     ["https://memro.test/coordination/active?repo_id=" + id, "GET"]]);
-  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"], ["--repo", repo, "--check", "--replay", "out"], ["--repo", repo, "--target", "../main"]]) {
+  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"], ["--repo", repo, "--check", "--replay", "out"], ["--repo", repo, "--target", "../main"],
+    ["--repo", repo, "--after-merge", "1"], ["--repo", repo, "--replay", "out", "--after-merge", "1.5"]]) {
     await assert.rejects(taskCommand(["queue", ...args], deps), /Usage/);
   }
   assert.equal(requests.length, 2);
@@ -403,4 +404,68 @@ test("the board explains queue order and review holds without accepting executio
   assert.match(view, /#5 .*waiting for #4/);
   assert.match(view, /reports · unavailable/);
   assert.doesNotMatch(view, /\x1b|memro_sk_private/);
+});
+
+function landedFixture(t) {
+  const { cwd, git, branch, root } = fixture(t);
+  const parent = branch(1, "main", "shared.txt", "parent\n");
+  const child = branch(2, "b1", "shared.txt", "child\n");
+  const grandchild = branch(3, "b2", "shared.txt", "grandchild\n");
+  // A squash has the same content as the parent but a different commit ID.
+  const squash = git("commit-tree", "b1^{tree}", "-p", root, "-m", "landed parent");
+  const targetTip = git("commit-tree", "b1^{tree}", "-p", squash, "-m", "later update");
+  const merged = { ...parent, state: "MERGED", mergeCommit: { oid: squash } };
+  const refresh = (output, overrides = {}) => taskCommand(["queue", "--repo", repo, "--after-merge", "1", "--replay", output], {
+    cwd, api: "https://memro.test", key: "fixture", out: () => {},
+    readPRs: (repository, target, number) => {
+      assert.deepEqual([repository, target, number], [repo, "main", 1]);
+      return { prs: [child, grandchild], targetTip, merged, ...overrides };
+    },
+    fetchImpl: async () => Response.json({ tasks: [task(2, ["pr:acme/shop#1"])], claims: [] }),
+  });
+  return { cwd, git, parent, child, grandchild, merged, targetTip, refresh };
+}
+
+test("after a squash replay only the child commits, including when GitHub already retargeted the child", async t => {
+  const { cwd, git, parent, child, grandchild, targetTip, refresh } = landedFixture(t);
+  const refs = git("show-ref");
+  for (const retargeted of [false, true]) {
+    const dir = retargeted ? "already-retargeted" : "direct-child";
+    const direct = retargeted ? { ...child, baseRefName: "main", baseRefOid: targetTip } : child;
+    const queue = await refresh(dir, { prs: [grandchild, direct] });
+    assert.deepEqual(numbers(queue.order), [2, 3]);
+    const [a, b] = queue.order;
+    assert.equal(a.base, "main");
+    assert.equal(a.retargetFrom, retargeted ? undefined : "b1");
+    assert.equal(a.replayedOnto, targetTip);
+    assert.equal(b.base, "b2");
+    assert.deepEqual(b.after, [2]);
+    assert.equal(b.replayedOnto, a.replayedHead);
+    assert.deepEqual(queue.order.map(r => r.commits), [1, 1]);
+    assert.equal(queue.landed.head, parent.headRefOid);
+    assert.equal(queue.advisory, true);
+    git("bundle", "unbundle", dir + "/queue.bundle");
+    assert.equal(git("rev-list", "--count", targetTip + ".." + b.replayedHead), "2");
+    assert.equal(git("show", b.replayedHead + ":shared.txt"), "grandchild");
+    assert.equal(git("show-ref"), refs);
+    assert.ok(fs.existsSync(path.join(cwd, dir, "queue.json")));
+  }
+});
+
+test("after-merge refuses an unmerged, foreign, wrong-target or absent landing", async t => {
+  const { cwd, merged, refresh } = landedFixture(t);
+  for (const change of [{ state: "OPEN" }, { number: 99 }, { isCrossRepository: true },
+    { baseRefName: "release" }, { mergeCommit: null }, { headRefOid: "-h" }]) {
+    await assert.rejects(refresh("out", { merged: { ...merged, ...change } }), /merged|landing/i);
+  }
+  await assert.rejects(refresh("out", { targetTip: merged.baseRefOid }), /target.*contain|landing/i);
+  assert.equal(fs.existsSync(path.join(cwd, "out")), false);
+});
+
+test("after-merge keeps moved children and reused parent branches in review", async t => {
+  const { child, grandchild, parent, refresh } = landedFixture(t);
+  const moved = await refresh("moved", { prs: [{ ...child, baseRefOid: parent.baseRefOid }, grandchild] });
+  assert.deepEqual(numbers(moved.review), [2, 3]);
+  const reused = await refresh("reused", { prs: [{ ...parent, number: 9 }, child, grandchild] });
+  assert.deepEqual(numbers(reused.review), [2, 3]);
 });

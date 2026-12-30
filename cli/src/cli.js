@@ -194,10 +194,11 @@ Usage
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
-  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir> [--verify-image sha256:<id>]]
+  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]
                              Preview GitHub PR order, dependencies and overlaps.
                              --check rehearses merges with local Git objects.
                              --replay writes a local rebased bundle and review diffs.
+                             --after-merge refreshes children of a merged PR locally.
                              --verify-image tests each candidate in a local container.
   npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]

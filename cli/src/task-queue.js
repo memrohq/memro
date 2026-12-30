@@ -7,7 +7,7 @@ import { pinnedImage } from "./queue-verify.js";
 import { createHash } from "node:crypto";
 
 const list = value => Array.isArray(value) ? value : [];
-const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir> [--verify-image sha256:<id>]]";
+const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]";
 
 // GitHub can report the base as it was at the last PR event. Look up the
 // target ref separately so a rehearsal cannot silently use yesterday's tip.
@@ -21,26 +21,36 @@ function currentTarget(repo, target) {
   return tip;
 }
 
-function openPRs(repo, target) {
+function openPRs(repo, target, afterMerge) {
   const fields = "number,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,isDraft,createdAt,changedFiles,files";
   const res = spawnSync("gh", ["pr", "list", "--repo", "github.com/" + repo, "--state", "open",
     "--limit", "501", "--json", fields], { encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024 });
   if (res.status !== 0) throw new Error("Could not list pull requests. Check gh auth status and repository access.");
   const rows = JSON.parse(res.stdout);
   if (rows.length > 500) throw new Error("More than 500 open pull requests. Cannot order a partial stack.");
-  return { prs: rows, targetTip: currentTarget(repo, target) };
+  let merged;
+  if (afterMerge) {
+    const info = spawnSync("gh", ["pr", "view", String(afterMerge), "--repo", "github.com/" + repo,
+      "--json", "number,state,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit"],
+      { encoding: "utf8", timeout: 30000 });
+    if (info.status !== 0) throw new Error("Cannot verify the merged PR on GitHub.");
+    merged = JSON.parse(info.stdout);
+  }
+  return { prs: rows, targetTip: currentTarget(repo, target), merged };
 }
 
 export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = openPRs, call }) {
   const flags = new Map();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (!["--repo", "--target", "--task-repo", "--check", "--replay", "--verify-image"].includes(flag) || flags.has(flag)) throw new Error(usage);
+    if (!["--repo", "--target", "--task-repo", "--check", "--replay", "--verify-image", "--after-merge"].includes(flag) || flags.has(flag)) throw new Error(usage);
     const value = flag === "--check" ? true : args[++i];
     if (!value || String(value).startsWith("-")) throw new Error(usage);
     flags.set(flag, value);
   }
   if (flags.has("--check") && flags.has("--replay")) throw new Error(usage);
+  const after = flags.get("--after-merge");
+  if (after && (!flags.has("--replay") || !/^[1-9]\d*$/.test(after) || !Number.isSafeInteger(Number(after)))) throw new Error(usage);
   const image = flags.get("--verify-image");
   if (image && (!flags.has("--replay") || !pinnedImage(image))) throw new Error(usage);
   const repo = (flags.get("--repo") || "").toLowerCase();
@@ -53,13 +63,22 @@ export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = open
       spawnSync("git", ["check-ref-format", "refs/heads/" + target]).status !== 0) throw new Error(usage);
   const tasks = await call("?repo=" + encodeURIComponent(taskRepo));
   if (!Array.isArray(tasks?.tasks)) throw new Error("Missing task inventory.");
-  const { prs, targetTip } = await readPRs(repo, target);
+  const { prs, targetTip, merged } = await readPRs(repo, target, after ? Number(after) : undefined);
+  let landed;
+  if (after) {
+    if (merged?.number !== Number(after) || merged.state !== "MERGED" || merged.isCrossRepository !== false ||
+        merged.baseRefName !== target || !merged.headRefName || merged.headRefName === target ||
+        ![targetTip, merged.headRefOid, merged.mergeCommit?.oid].every(id => typeof id === "string" && /^[a-f0-9]{40}$/.test(id))) {
+      throw new Error("Expected a merged PR from this repository into the selected target.");
+    }
+    landed = { number: merged.number, branch: merged.headRefName, head: merged.headRefOid, commit: merged.mergeCommit.oid };
+  }
   // The active endpoint may include other repositories in a legacy team.
   // Only use claims with a matching canonical identity.
   const live = await fetchImpl(api + "/coordination/active?repo_id=" + repoID, {
     headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(5000),
   }).then(res => res.ok ? res.json() : null).catch(() => null);
-  const queue = orderPRs({ repo, target, targetTip, prs, tasks: tasks.tasks.filter(t => t.repo === taskRepo),
+  const queue = orderPRs({ repo, target, targetTip, landed, prs, tasks: tasks.tasks.filter(t => t.repo === taskRepo),
     leases: [...list(live?.leases), ...list(live?.claims)].filter(l => l.repo_id === repoID) });
   queue.liveSignals = live && (Array.isArray(live.leases) || Array.isArray(live.claims))
     ? "visible reports only" : "unavailable";
@@ -103,7 +122,7 @@ function addSignals(nodes, leases, repo) {
 
 // All hard edges come from PR bases or explicit dependencies. Symbols and
 // files affect test order only among ready candidates, so they cannot deadlock.
-export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
+export function orderPRs({ repo, target, targetTip, landed, prs, tasks, leases = [] }) {
   const ordered = [...prs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
   const nodes = new Map(ordered.map(pr => [pr.number, {
     pr, after: new Set(), issues: new Set(), defines: new Set(), uses: new Set(),
@@ -118,6 +137,11 @@ export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
     const p = n.pr;
     if (p.baseRefName === target) continue;
     const parents = ordered.filter(other => !other.isCrossRepository && other.headRefName === p.baseRefName);
+    if (landed && p.baseRefName === landed.branch) {
+      if (parents.length || p.baseRefOid !== landed.head) n.issues.add("Merged parent branch moved or was reused");
+      else n.retargetFrom = p.baseRefName;
+      continue;
+    }
     if (parents.length !== 1) n.issues.add("Unresolved base " + p.baseRefName);
     else if (p.baseRefOid !== parents[0].headRefOid) n.issues.add("Stack base moved. Refresh the queue.");
     else n.after.add(parents[0].number);
@@ -133,8 +157,9 @@ export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
       const dep = byTask.get(id);
       if (dep?.state === "completed") continue;
       const ref = /^pr:(.+)#(\d+)$/.exec(id);
-      const parent = ref && [repo, repo.split("/")[1]].includes(ref[1].toLowerCase())
-        ? nodes.get(Number(ref[2])) : linked(dep);
+      const localPR = ref && [repo, repo.split("/")[1]].includes(ref[1].toLowerCase());
+      if (localPR && landed && Number(ref[2]) === landed.number) continue;
+      const parent = localPR ? nodes.get(Number(ref[2])) : linked(dep);
       if (!parent || ["cancelled", "failed", "blocked"].includes(dep?.state)) n.issues.add("Check dependency " + id);
       else if (parent !== n || id === t.id || ref) n.after.add(parent.pr.number);
     }
@@ -167,7 +192,8 @@ export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
       lastFile.set(file, p.number);
     }
     const contractsBefore = ready.filter(peer => peer.callersOf.has(p.number)).map(peer => peer.pr.number);
-    order.push({ number: p.number, branch: p.headRefName, contractsBefore, base: p.baseRefName, head: p.headRefOid, baseTip: p.baseRefOid,
+    order.push({ number: p.number, branch: p.headRefName, contractsBefore,
+      ...(n.retargetFrom ? { base: target, retargetFrom: n.retargetFrom } : { base: p.baseRefName }), head: p.headRefOid, baseTip: p.baseRefOid,
       draft: p.isDraft, after: [...n.after], overlaps: [...overlaps], usesContractsFrom: [...n.callersOf],
       filesComplete: Array.isArray(p.files) && p.files.length === p.changedFiles });
     pending.delete(p.number);
@@ -177,5 +203,5 @@ export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
     number: n.pr.number, reasons: n.issues.size ? [...n.issues] : ["Dependency cycle or unresolved predecessor"],
     after: [...n.after].filter(id => !done.has(id)),
   }));
-  return { repo, target, ...(targetTip && { targetTip }), advisory: true, order, review };
+  return { repo, target, ...(landed && { landed }), ...(targetTip && { targetTip }), advisory: true, order, review };
 }

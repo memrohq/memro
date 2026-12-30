@@ -64,6 +64,11 @@ export function replayQueue(queue, dir, target, invoke, verify) {
     if (result.status !== 0) throw new Error("Queue replay failed at git " + args[0] + ". Check local objects and Git support.");
     return result.stdout;
   };
+  const { landed } = queue;
+  if (landed && (invoke(["merge-base", "--is-ancestor", landed.commit, target]).status !== 0 ||
+      invoke(["cat-file", "-e", landed.head + "^{commit}"]).status !== 0)) {
+    throw new Error("Cannot confirm the landing on the current target. Refresh the target and original parent commits.");
+  }
   const applied = new Set();
   let tip = target;
   fs.mkdirSync(dir, { mode: 0o700 });
@@ -78,12 +83,17 @@ export function replayQueue(queue, dir, target, invoke, verify) {
     // child's own work. Never replay that ambiguous range automatically.
     const base = row.base === queue.target ? target : row.baseTip;
     const range = base + ".." + row.head;
-    const history = invoke(["rev-list", "--reverse", "--parents", range]);
+    // A squash or rebase leaves the original PR commits outside the target's
+    // ancestry. Exclude them even if GitHub already changed the child's base.
+    const exclude = landed && row.base === queue.target ? ["^" + landed.head] : [];
+    const history = invoke(["rev-list", "--reverse", "--parents", range, ...exclude]);
     if (history.status !== 0) {
       row.check = "missing local commit";
       continue;
     }
-    if (invoke(["merge-base", "--is-ancestor", row.baseTip, row.base === queue.target ? target : row.head]).status !== 0) {
+    const child = row.retargetFrom || (landed && row.baseTip === landed.head);
+    const expected = row.base === queue.target && !child ? target : row.head;
+    if (invoke(["merge-base", "--is-ancestor", row.baseTip, expected]).status !== 0) {
       row.check = "review changed stack parent";
       continue;
     }

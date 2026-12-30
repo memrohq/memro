@@ -481,6 +481,26 @@ leave `<number>-queue.diff` and `<number>-incoming.diff` for comparison
 against the same original parent. A stopped PR contributes no commits,
 even if an earlier commit in it replayed cleanly.
 
+### Refresh the queue after a parent PR lands
+
+If PR 42 landed on `main`, fetch the updated target and retain the original
+parent and child commits locally. Give replay the merged PR number.
+
+```sh
+memro task queue --repo acme/shop --target main --after-merge 42 --replay ../shop-after-42
+```
+
+The CLI verifies that GitHub reports a same-repository merge into the
+selected target and that the target contains the reported merge commit.
+It excludes the original parent's commits from replay, even after a
+squash or an automatic base change on GitHub. Direct children that still
+point to the old parent get a proposed base in the local report, with the
+old branch recorded as `retargetFrom`. Grandchildren stay stacked. A moved
+parent or a branch reused by another open PR needs review.
+
+This command only refreshes the local bundle. It leaves GitHub bases and
+remote branches unchanged. Test the new heads and obtain fresh approval.
+
 ### Test the combined result after each PR
 
 Plain replay never runs project code. To run the full landing suite after
