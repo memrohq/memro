@@ -102,6 +102,8 @@ func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
 		"expected_assignee": "codex:old", "assignee": "any:codex",
 	})
 	e.must(409, staleStatus, staleBody, "a stale rollback cannot overwrite the new assignment")
+	status, body = taskCall(e, owner.key, "codex:creator", "GET", "/coordination/tasks/"+task.ID, nil)
+	e.must(200, status, body, "read assignment after stale rollback")
 	var assigned taskView
 	if err := json.Unmarshal(body, &assigned); err != nil {
 		t.Fatal(err)
