@@ -180,8 +180,8 @@ npx memro-cli connect --project
 2. Shows a code and opens the Memro dashboard. Sign in and press **Connect**.
 3. Receives a new API key (revocable in the dashboard → API keys) and stores
    it in `~/.memro/credentials.json` (readable only by you). Reuses existing credentials
-   by default, or accepts `--key <key>`. Every key of one account reads the same
-   memory; a key from another Memro account gives a project its own memory.
+   by default, or accepts `--key <key>`. For project connections using an environment variable, the tool reads
+   the key from its launch environment. A setup flag cannot override that value later.
 4. Adds the Memro MCP server to each tool you picked:
 
 | Tool | Global (`--scope user`) | Project (`--project`) |
@@ -345,14 +345,11 @@ any previous handoff as unverified.
 
 ## Configuration Scope vs. Memory Identity
 
-> **Important**: Using `--project` changes where the MCP integration and instructions are configured (in the current directory rather than your user home folder). However, **memories are tied to your Agent ID and API key**, not the project directory.
-> 
-> * If two projects use the same API key, they share the same agent memory.
-> * For true isolation between distinct client projects, supply a separate API key created for a distinct agent:
->   ```bash
->   # Set MEMRO_API_KEY for this project before launching the tools.
->   npx memro-cli connect --project --client claude,codex
->   ```
+`--project` adds a configuration for this checkout and leaves your machine-wide
+setup in place. To use a different account, set `MEMRO_API_KEY` for this
+project in your shell or secret manager before running connect. Launch Claude
+Code or Codex from that same environment. Passing `--key` to connect alone
+does not change the account those tools use at startup.
 
 ### Keeping the key out of project files
 
