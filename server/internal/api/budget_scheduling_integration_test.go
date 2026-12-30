@@ -111,10 +111,14 @@ func TestWorkerQuotaAndTaskReportsArriveSeparately(t *testing.T) {
 				Remaining float64 `json:"remaining_quota_percent"`
 				Drain     bool    `json:"drain_only"`
 				Outcome   string  `json:"last_task_outcome"`
+				TaskID    string  `json:"last_task_id"`
 			} `json:"worker"`
 		}
 		if err := json.Unmarshal(body, &reply); err != nil {
 			t.Fatal(err)
+		}
+		if _, hasTask := fields["last_task_type"]; !hasTask && reply.Worker.TaskID != "" {
+			t.Errorf("quota-only report attached earlier measurements to %q", reply.Worker.TaskID)
 		}
 		return reply.Worker.Remaining, reply.Worker.Drain, reply.Worker.Outcome
 	}
@@ -127,7 +131,7 @@ func TestWorkerQuotaAndTaskReportsArriveSeparately(t *testing.T) {
 	if err := e.st.Pool.QueryRow(t.Context(), "SELECT slots_free FROM coordination_workers WHERE scope_key=$1 AND worker_id='worker-quota'", scope).Scan(&free); err != nil || free != 0 {
 		t.Errorf("drained worker slots = %d, want 0, err=%v", free, err)
 	}
-	remaining, drain, outcome = report(map[string]any{"remaining_quota_percent": 90})
+	remaining, drain, outcome = report(map[string]any{"remaining_quota_percent": 90, "last_task_id": "tsk_wrong"})
 	if drain || remaining != 90 || outcome != "success" {
 		t.Errorf("quota refresh lost task outcome: remaining=%v drain=%v outcome=%q", remaining, drain, outcome)
 	}

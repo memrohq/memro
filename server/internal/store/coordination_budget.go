@@ -73,6 +73,11 @@ func (s *Store) ReportWorkerBudget(ctx context.Context, scope string, report Wor
 	// worker row is already locked. Merge the two signals in the upsert so
 	// missing quota cannot put a drained worker back into rotation.
 	state := WorkerBudgetState{WorkerBudgetReport: report}
+	if report.LastTaskType == "" {
+		// The snapshot has no stored ID. Never label retained measurements
+		// with an unrelated ID from a quota-only heartbeat.
+		state.LastTaskID = ""
+	}
 	if err := tx.QueryRow(ctx, `INSERT INTO coordination_worker_budget AS b
 		(scope_key,worker_id,machine,session,tool,slots_free,remaining_quota_percent,drain_only,last_task_type,last_task_cost_usd,last_task_duration_ms,last_task_outcome,reported_at)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
