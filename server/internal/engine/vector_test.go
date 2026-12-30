@@ -6,6 +6,7 @@ package engine
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -84,6 +85,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 		if _, err := pool.Exec(ctx, vectorIndexDDL); err != nil {
 			t.Fatal(err)
 		}
+		defer pool.Exec(ctx, "DROP INDEX memory_embeddings_cosine_512")
 	}
 	if e.useHNSW(ctx, q, small, len(vec)) {
 		t.Fatal("approximate search should be opt-in")
@@ -99,8 +101,24 @@ func TestFilteredVectorSearch(t *testing.T) {
 		t.Fatal("other tenants cannot contribute to account size")
 	}
 	e.SetHNSWMinDocuments(1)
-	if ids, _, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 {
-		t.Fatalf("filtered index fallback got %d: %v", len(ids), err)
+	if !e.useHNSW(ctx, q, small, len(vec)) {
+		t.Fatal("opt-in scope should qualify")
+	}
+	for _, query := range []domain.SearchQuery{
+		{AgentID: small.String(), Team: &domain.TeamScope{ID: big}},
+		{AgentID: small.String(), MemoryType: "semantic"},
+		{AgentID: small.String(), FactStatus: "confirmed"},
+		{AgentID: small.String(), ValidAt: new(time.Time)},
+	} {
+		if e.useHNSW(ctx, query, small, len(vec)) {
+			t.Errorf("filtered query should remain exact: %+v", query)
+		}
+	}
+	if e.useHNSW(ctx, q, small, 3072) {
+		t.Fatal("unsupported dimensions must stay exact")
+	}
+	if ids, positive, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 || !positive {
+		t.Fatalf("filtered index fallback got %d, positive=%v: %v", len(ids), positive, err)
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -123,6 +141,9 @@ func TestFilteredVectorSearch(t *testing.T) {
 		}
 		text := strings.Join(plan, "\n")
 		t.Logf("indexed=%v\n%s", indexed, text)
+		if !indexed && strings.Contains(text, "memory_embeddings_cosine_512") {
+			t.Error("exact recall must not use the approximate index")
+		}
 		if indexed && !strings.Contains(text, "memory_embeddings_cosine_512") {
 			t.Error("expected HNSW index scan")
 		}

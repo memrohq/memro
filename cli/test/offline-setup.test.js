@@ -28,6 +28,7 @@ for (const args of [["connect", "--offline"], ["offline"]]) {
     const output = execFileSync(process.execPath, ["--require", guard, bin, ...args, "--client", "codex"],
       { env, cwd: home, encoding: "utf8", timeout: 30000 });
     assert.equal(fs.existsSync(path.join(home, "attempted")), false);
+    assert.match(fs.readFileSync(path.join(home, ".agents", "skills", "memro", "SKILL.md"), "utf8"), /memro-cli agents/);
     assert.match(fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8"), /memro-mcp.mjs/);
     assert.doesNotMatch(output, /api\.memro\.co/);
   });
