@@ -2378,7 +2378,7 @@ test("task text keeps no secrets: named variables, flags and keys", async () => 
   assert.equal(redactTask("fix the token refresh test"), "fix the token refresh test", "plain words stay");
 });
 
-test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async () => {
+test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async (t) => {
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-"));
   try {
@@ -2390,6 +2390,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-repo-"));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
     const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
     g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
     fs.writeFileSync(path.join(repo, "done.js"), "1\n"); g("add", "done.js"); g("commit", "-qm", "base");
@@ -2405,9 +2406,22 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     assert.equal(out.hookSpecificOutput.hookEventName, "SessionStart");
     assert.match(note, /you are claude-code:abc/);
     assert.match(note, /Your task: Fix the inbox/);
+    // A wake can assign work without replacing the previous typed prompt.
+    const active = { id: "tsk_live", assignee: session, state: "running", title: "Rank recall",
+      attempt: { attempt_id: "att_live", worker: { session } } };
+    const resume = async () => (await recoveryNote({}, session, { working: null, tasks: [active] })).hookSpecificOutput.additionalContext;
+    const handoff = await resume();
+    assert.doesNotMatch(handoff, /Your task: Fix the inbox/);
+    assert.match(handoff, /tsk_live .*Rank recall[\s\S]*Last local activity: Fix the inbox/);
+    active.title = "Fix the inbox";
+    assert.equal((await resume()).match(/Fix the inbox/g)?.length, 1, "do not repeat the same task title");
+    const busy = await recoveryNote({}, session, { working: null, tasks: [
+      { ...active, title: "Rank recall" }, { ...active, id: "tsk_second", title: "Index notes",
+        attempt: { ...active.attempt, attempt_id: "att_second" } },
+    ] });
+    assert.match(busy.hookSpecificOutput.additionalContext, /Last local activity: Fix the inbox/);
     assert.match(note, new RegExp(`haven't committed: ${changed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
     assert.doesNotMatch(note, /done\.js/);
-    fs.rmSync(repo, { recursive: true, force: true });
     assert.match(note, /tsk_1 \(ready\): Rank recall/);
     assert.match(note, /Last test run: npm test failed \(2026-12-28T02:10\)/);
     assert.match(note, /working memory:\n- decision: Use integer cents \(codex:x\)/);
@@ -2526,6 +2540,43 @@ test("compaction restores the latest correction for the active pool attempt even
   pool.attempt.worker.session = "codex:other";
   assert.doesNotMatch(await recover(), /tsk_pool|Use cents/);
   assert.equal(urls.filter((url) => url.endsWith("/events")).length, 3);
+});
+
+test("compaction restores only an unambiguous owned task's working memory", async (t) => {
+  const old = process.env.MEMRO_TASK_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.MEMRO_TASK_ID;
+    else process.env.MEMRO_TASK_ID = old;
+  });
+  delete process.env.MEMRO_TASK_ID;
+  const session = "codex:restored";
+  writeState(session, { repo: "shop", branch: "fix" });
+  const owned = { id: "tsk_active", state: "running", title: "Invoice", assignee: session,
+    attempt: { attempt_id: "att_live", worker: { session } } };
+  const stale = { ...owned, id: "tsk_old", attempt: { attempt_id: "att_new", worker: { session: "codex:other" } } };
+  const tasks = [owned, stale, { id: "tsk_next", state: "ready", title: "Another job", assignee: session }];
+  const keys = [];
+  let missing = false;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const key = new URL(url).searchParams.get("key");
+    if (key) keys.push(key);
+    const data = key ? { lines: missing && key === owned.id ? [] : [{ kind: "decision", text: "Note for " + key }] }
+      : url.includes("?assignee=") ? { tasks } : tasks.find((task) => url.endsWith("/" + task.id));
+    return { ok: true, json: async () => data };
+  });
+  const recover = async () => (await recoveryNote(cfg, session)).hookSpecificOutput.additionalContext;
+  assert.match(await recover(), /Note for tsk_active/);
+  missing = true;
+  assert.match(await recover(), /Note for shop@fix/, "retain branch notes if no task notes exist");
+  missing = false;
+  owned.state = "claimed";
+  process.env.MEMRO_TASK_ID = stale.id;
+  assert.match(await recover(), /Note for tsk_active/);
+  assert.ok(!keys.includes(stale.id), "never fetch a reassigned task's notes");
+  tasks.push({ ...owned, id: "tsk_second" });
+  assert.match(await recover(), /Note for shop@fix/);
+  process.env.MEMRO_TASK_ID = "tsk_second";
+  assert.match(await recover(), /Note for tsk_second/);
 });
 
 test("compaction prioritizes in-flight work and avoids invalid finish instructions", async () => {

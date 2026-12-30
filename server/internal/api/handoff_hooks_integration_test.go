@@ -283,6 +283,15 @@ func testHandoff(t *testing.T, local bool) {
 		expectOnce(lead, review.ID+" (Rank local facts) is ready for review")
 	}
 	resume()
+	// The fresh hook process has no MEMRO_TASK_ID. Its claimed task
+	// should restore the lead's decision alongside the worker's own status.
+	code, note := taskCall(e, owner.key, lead, "POST", "/coordination/working-memory", map[string]any{
+		"key": review.ID, "lines": []map[string]string{{"kind": "decision", "text": "Keep exact matches first"}},
+	})
+	e.must(200, code, note, "record task decision")
+	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Keep exact matches first") || !strings.Contains(got, review.ID) {
+		t.Fatalf("lost working memory for claimed task: %s", got)
+	}
 	submit("abc123")
 	task(lead, "changes", review.ID, "Prefer the active repository")
 	expectOnce(worker, review.ID+" (Rank local facts) needs changes: Prefer the active repository")

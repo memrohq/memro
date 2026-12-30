@@ -1450,6 +1450,10 @@ async function waitingTasks(cfg, session, tool, cwd) {
 const WM_KEY = /^(tsk_\w{1,64}|[\w.-]{1,100}@[\w./-]{1,200})$/;
 export async function workingKey(session, cwd) {
   if (/^tsk_\w+$/.test(process.env.MEMRO_TASK_ID || "")) return process.env.MEMRO_TASK_ID;
+  return branchWorkingKey(session, cwd);
+}
+
+async function branchWorkingKey(session, cwd) {
   const state = readState(session);
   const repo = state.repo || await repoOfAsync(cwd);
   const branch = state.branch || await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD");
@@ -1491,25 +1495,39 @@ const fetchWorking = async (cfg, session, key) => key
   ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
 
 export async function recoveryNote(cfg, session, { tasks: listed, working, cwd } = {}) {
-  const priority = ["changes_requested", "running", "waiting_for_input", "review_required", "needs_attention", "blocked", "ready", "queued"];
+  const priority = ["changes_requested", "running", "claimed", "waiting_for_input", "review_required", "needs_attention", "blocked", "ready", "queued"];
   const current = /^tsk_\w+$/.test(process.env.MEMRO_TASK_ID || "") ? process.env.MEMRO_TASK_ID : "";
   const get = (path) => call(cfg, path, undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  // Pool tasks keep their pool assignee. Only restore one when this session
-  // actually owns its attempt, even if an old task ID survived a restart.
-  const [assigned, active, wm] = await Promise.all([
+  // A claimed pool task is assigned to its worker session. A restarted
+  // hook can therefore recover it even without the dispatch environment.
+  const [assigned, active] = await Promise.all([
     listed ?? get(`/coordination/tasks?assignee=${encodeURIComponent(session)}`).then((r) => r?.tasks ?? []),
     current && !listed ? get(`/coordination/tasks/${current}`) : null,
-    working !== undefined ? working : workingKey(session, cwd || process.cwd()).then((key) => fetchWorking(cfg, session, key)),
   ]);
   const tasks = active?.id === current ? [active, ...assigned.filter((t) => t.id !== current)] : assigned;
-  const rank = (t) => t.id === current ? -1 : priority.indexOf(t.state);
-  const mine = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session)
-    .sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+  const owned = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session);
+  // Validate the inherited ID before fetching its notes. Count attempts
+  // before the display cap so a busy session never guesses between tasks.
+  const attempts = owned.filter((t) => t.attempt?.attempt_id && t.attempt.worker?.session === session);
+  const selected = owned.find((t) => t.id === current) ?? (attempts.length === 1 ? attempts[0] : null);
+  const rank = (t) => t === selected ? -1 : priority.indexOf(t.state);
+  const mine = owned.sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+  const recoverWorking = async () => {
+    if (working !== undefined) return working;
+    if (selected) {
+      const notes = await fetchWorking(cfg, session, selected.id);
+      if (notes?.lines?.length || current === selected.id) return notes;
+    }
+    return fetchWorking(cfg, session, await branchWorkingKey(session, cwd || process.cwd()));
+  };
   // Resuming a correction sets the same attempt back to running and retains
   // its last submission. Fetch at most one history, skipping ordinary starts.
   const correction = mine.find((t) => t.attempt?.attempt_id &&
     (t.state === "changes_requested" || (t.state === "running" && t.result?.commit)));
-  const history = correction && await get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`);
+  const [history, wm] = await Promise.all([
+    correction && get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`),
+    recoverWorking(),
+  ]);
   const decision = history?.events?.findLast((e) => e.type === "review_decision" && e.to === "changes_requested" &&
     e.attempt_id === correction.attempt.attempt_id);
   try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
@@ -1534,12 +1552,15 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     else parts.push(`Inspect: \`npx memro-cli task show ${t.id}\`.`);
     return parts.join(" ");
   };
+  // A wake may leave a previous prompt or plan step in the session file.
+  const hasAssignment = Boolean(selected || attempts.length);
   const note = [
     `Memro, after compaction: you are ${session}.`,
-    task && `Your task: ${line(task)}`,
+    !hasAssignment && task && `Your task: ${line(task)}`,
     files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
     ran && line(ran),
     ...mine.map(describe),
+    hasAssignment && task && !mine.some((t) => line(t.title) === line(task)) && `Last local activity: ${line(task)}`,
     earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: note } };
