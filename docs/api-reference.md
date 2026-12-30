@@ -950,8 +950,11 @@ team or owner scope.
 Reports a worker's remaining quota and most recently completed task's cost and
 duration. A report at or below 15% quota drains the worker: new claims are
 disabled and its queued or ready tasks return to `any:<tool>` for another
-matching worker. Replayed task history reports are deduplicated by worker and
-task ID.
+matching worker. A task report without a quota reading keeps the worker's
+previous quota and drain state. Send a reading above 15% to resume new claims.
+A quota update without `last_task_type` keeps the previous task measurements.
+A new task report replaces those measurements, including any missing cost
+or duration. Memro deduplicates task history by worker and task ID.
 
 ```json
 {"worker_id":"wkr_1","machine":"subal-mbp","session":"codex:dispatch-17","tool":"codex","slots_free":2,"remaining_quota_percent":12,"last_task_id":"tsk_123","last_task_type":"bugfix","last_task_cost_usd":0.18,"last_task_duration_ms":42000,"last_task_outcome":"success"}
