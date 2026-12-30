@@ -58,7 +58,7 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
 /** Parse and execute the public task command against /coordination/tasks. */
 // `session` names the agent running the command, so the server can tell it
 // when a task it handed out is done and tell its worker the review (#492).
-export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log } = {}) {
+export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log, warn = console.error } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -218,6 +218,31 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     out(result);
     return result;
   }
+  // Finishing the task notifies its creator. Retry only the separate,
+  // deduplicated promotion so a temporary error cannot resend that notice.
+  const saveDecisions = async (retry) => {
+    const response = await fetchImpl(`${api}/coordination/working-memory/finish`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: id, ...(project ? { project_id: project } : {}) }),
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (response?.status === 404 && (await response.text()).trim() === "No working memory for that key") {
+      if (retry) throw new Error("No working memory remains for this task.");
+      return;
+    }
+    if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : "connection failed");
+    const receipt = await response.json().catch(() => null);
+    if (!Number.isSafeInteger(receipt?.promoted) || receipt.promoted < 0) throw new Error("No decision save receipt.");
+    return receipt;
+  };
+  if (verb === "retry-decisions") {
+    if (args.length || !/^tsk_\w+$/.test(id)) throw new Error("Usage: memro task retry-decisions <id>");
+    const task = await call(`/${id}`);
+    if (!["completed", "cancelled"].includes(task?.state)) throw new Error("Only a finished task can retry saving decisions.");
+    const saved = await saveDecisions(true);
+    out(saved);
+    return saved;
+  }
   if (verb === "done") {
     const json = { state: "completed" };
     for (let i = 0; i < args.length; i++) {
@@ -231,10 +256,12 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
       else json.note = value;
     }
     const result = await call(`/${encodeURIComponent(id)}/finish`, { method: "POST", json });
-    // The task's working memory (ADR 0056) goes a few days after it ends.
-    if (/^tsk_\w+$/.test(id)) await fetchImpl(`${api}/coordination/working-memory/finish`, {
-      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ key: id, ...(project ? { project_id: project } : {}) }),
-    }).catch(() => {});
+    if (/^tsk_\w+$/.test(id)) {
+      try { await saveDecisions(false); }
+      catch {
+        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`memro task retry-decisions ${id}\`.`);
+      }
+    }
     out(result);
     return result;
   }

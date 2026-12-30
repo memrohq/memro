@@ -139,8 +139,25 @@ func (s *Server) workingMemoryFinish(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		now := time.Now().UTC()
+		id := uuid.New()
+		if !strings.Contains(wm.Key, "@") {
+			// A task can finish again from a different checkout or session.
+			// Give each private decision a stable primary key. Branch records
+			// reuse their keys across unrelated work, so keep random IDs there.
+			identity, _ := json.Marshal([]string{"memro/task-decision/v1", a.ID, coordinationScope(a), wm.Key, l.Text})
+			id = uuid.NewSHA1(a.TenantID, identity)
+			// A retry of a committed decision must also work at the quota cap.
+			existing, err := s.store.GetMemory(r.Context(), id, a.ID, a.TenantID)
+			if err != nil {
+				serverError(w, err, "Failed to check for a saved decision")
+				return
+			}
+			if existing != nil {
+				continue
+			}
+		}
 		m := &domain.Memory{
-			ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: l.Text,
+			ID: id, AgentID: a.ID, TenantID: a.TenantID, Content: l.Text,
 			MemoryType: domain.Semantic, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
 			Confidence: 1, EntityTags: extract.Entities(l.Text), RelationshipTypes: []string{},
 		}
