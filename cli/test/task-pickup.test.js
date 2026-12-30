@@ -12,6 +12,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-task-pickup-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 delete process.env.MEMRO_HOOKS_DIR;
 const { forgetLocalCoordinator, handle } = await import("../src/hook.js");
+const { readState, writeState } = await import("../src/status.js");
 const { startTask, wakeIdle } = await import("../src/task-pickup.js");
 const cwd = path.join(HOME, "memro");
 const cfg = { api: "https://api.test", apiKey: "k" };
@@ -206,4 +207,66 @@ test("a task prompt isn't taken for the person's words", async () => {
   assert.notEqual((await event("Stop"))?.decision, "block", "a woken agent doesn't chain on");
   await event("UserPromptSubmit", A, { prompt: "thanks, carry on" });
   assert.equal((await event("Stop")).decision, "block");
+});
+
+test("at 15% quota left Stop announces a task without taking it, then starts after reset", async () => {
+  const quota = { used_percent: 85, resets_at: new Date(Date.now() + 3600000).toISOString() };
+  writeState(A, { quota });
+  tasks = [any()];
+  const notice = await event("Stop");
+  assert.notEqual(notice?.decision, "block");
+  assert.match(notice?.systemMessage ?? "", /next task waiting.*Fix login/);
+  assert.equal(leases.size, 0);
+  assert.deepEqual(puts, []);
+  writeState(A, { quota: { ...quota, resets_at: new Date(Date.now() - 1000).toISOString() } });
+  assert.equal((await event("Stop"))?.decision, "block");
+});
+
+test("an idle agent at its limit leaves a named assignment pending until quota recovers", async () => {
+  await event("Stop");
+  tasks = [task()];
+  const quota = (used_percent) => writeState(A, { ...readState(A), quota: { used_percent } });
+  quota(100);
+  assert.deepEqual((await wake()).prompts, []);
+  quota(84.9);
+  assert.equal((await wake()).prompts.length, 1);
+});
+
+test("a new human wait while loading task memory prevents a stale wake", async () => {
+  await event("Stop");
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") {
+      writeState(A, { ...readState(A), state: "waiting_for_you" });
+    }
+    return real(url, init);
+  };
+  assert.deepEqual((await wake()).prompts, []);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(readState(A).state, "waiting_for_you");
+});
+
+test("Stop rechecks consent after reading working memory and gives shared work back", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") settings({ start_tasks: false });
+    return real(url, init);
+  };
+  const notice = await event("Stop");
+  assert.notEqual(notice?.decision, "block");
+  assert.match(notice?.systemMessage ?? "", /next task waiting/);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(readState(A).auto_task, undefined);
+});
+
+test("tasks beyond the three displayed notices stay unread for the next event", async () => {
+  settings({ start_tasks: false });
+  tasks = [1, 2, 3, 4].map(i => task({ id: "tsk_" + i }));
+  const first = await event("Stop");
+  assert.doesNotMatch(first.systemMessage, /tsk_4/);
+  const next = await event("Stop");
+  assert.match(next?.systemMessage ?? "", /tsk_4/);
+  assert.doesNotMatch(next.systemMessage, /tsk_[123]/);
 });

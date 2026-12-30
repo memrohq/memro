@@ -1470,15 +1470,24 @@ async function assignedTasks(cfg, session, tool, repo, prompt) {
 }
 
 /** One line per task this window hasn't been told about, or "". */
-const taskNotice = (tasks, session) => tasks.filter((task) => firstSighting(session, "task-notice " + task.id)).slice(0, 3)
-  .map((task) => `Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`).join("\n");
+function taskNotice(tasks, session) {
+  const notes = [];
+  for (const task of tasks) {
+    if (!firstSighting(session, "task-notice " + task.id)) continue;
+    notes.push(`Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`);
+    if (notes.length === 3) break;
+  }
+  return notes.join("\n");
+}
 
 /** The task this window starts now that its turn is over, or null. */
 async function nextTask(cfg, session, tasks, lastMessage) {
   writeState(session, { ...readState(session), asked: asksPerson(lastMessage) });
   if (!tasks.length || !startsTasks()) return null;
   const me = await call(cfg, "/auth/whoami", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  return takeTask({ session, tasks, userId: me?.user_id, api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
+  return takeTask({ session, tasks, userId: me?.user_id,
+    memory: async (id) => workingNote(await fetchWorking(cfg, session, id), { session }),
+    api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
 }
 
 /** A busy agent hears about a waiting task at a tool call, checked once a minute. */
@@ -1956,9 +1965,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
-      const next = await nextTask(cfg, session, tasks, lastMessage);
-      if (next) return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
-        reason: startTask(next, session, workingNote(await fetchWorking(cfg, session, next.id), { session })) };
+      const picked = await nextTask(cfg, session, tasks, lastMessage);
+      if (picked) {
+        const { task: next, note } = picked;
+        return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
+          reason: startTask(next, session, note) };
+      }
       await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
       const waiting = taskNotice(tasks, session);
       return waiting ? { systemMessage: waiting } : null;
