@@ -12,6 +12,7 @@ import { memroHome } from "./home.js";
 
 const installed = import.meta.url.endsWith("/memro-mcp.mjs");
 const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", name), "utf8"));
+const memoryMaxChars = 10_000;
 const string = { type: "string", minLength: 1 };
 const project_id = { ...string, maxLength: 200, description: "Project supplied by Memro. Defaults to the current checkout." };
 const holder_session = { ...string, description: "Session supplied by the Memro hook. Otherwise omit." };
@@ -20,7 +21,7 @@ const tool = (name, description, properties, required = []) => ({
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
-    content: { ...string, maxLength: 10000 }, type: { ...string, maxLength: 40 }, project_id, holder_session,
+    content: { ...string, maxLength: memoryMaxChars }, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
   tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
@@ -43,7 +44,8 @@ async function target() {
     const url = "http://127.0.0.1:" + port;
     const nonce = randomUUID();
     const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
-    if (res.ok && (await res.json()).proof === createHmac("sha256", token).update(nonce).digest("hex")) return { url, token };
+    const health = res.ok && await res.json();
+    if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) return { url, token, memoryMaxChars: health.memory_max_chars };
   } catch { /* starting up or not yet listening */ }
 }
 
@@ -69,7 +71,7 @@ async function request(route, body) {
       signal: AbortSignal.timeout(30000), body: body && JSON.stringify(body),
     });
     if (!res.ok) throw Error("Local server returned " + res.status);
-    return res.json();
+    return responseData(route, res);
   }
   if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
   let local = await target();
@@ -85,13 +87,25 @@ async function request(route, body) {
     }
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
+    throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
+  }
   const res = await fetch(local.url + route, {
     method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30000),
     headers: { Authorization: "Bearer " + local.token, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
   });
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
-  return res.json();
+  return responseData(route, res);
+}
+
+async function responseData(route, res) {
+  if (route !== "/memory") return res.json();
+  const data = await res.json().catch(() => null);
+  if (typeof data?.id !== "string" || !data.id.trim()) {
+    throw Error("Could not confirm the save. Check recall before retrying.");
+  }
+  return data;
 }
 
 function validate(name, args) {
@@ -100,9 +114,16 @@ function validate(name, args) {
   for (const field of schema.required) if (!Object.hasOwn(args, field)) throw Error("Missing " + field);
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
-    if (!Object.hasOwn(schema.properties, key) || (rule.type === "integer"
-      ? !Number.isInteger(value) || value < rule.minimum || value > rule.maximum
-      : typeof value !== "string" || !value.trim() || value.length > (rule.maxLength ?? 10000))) throw Error("Invalid " + key);
+    if (!Object.hasOwn(schema.properties, key)) throw Error("Invalid " + key);
+    if (rule.type === "integer") {
+      if (!Number.isInteger(value) || value < rule.minimum || value > rule.maximum) throw Error("Invalid " + key);
+      continue;
+    }
+    if (typeof value !== "string" || !value.trim()) throw Error("Invalid " + key);
+    const limit = rule.maxLength ?? 10000;
+    if (value.length > limit && (key !== "content" || value.length > 2 * limit || [...value].length > limit)) {
+      throw Error("Invalid " + key);
+    }
   }
 }
 

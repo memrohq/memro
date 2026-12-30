@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync } from "../src/child.js";
-import { readLocal, serve } from "../src/local.js";
+import { openLightStore, sqliteAvailable } from "../src/light-store.js";
+import { memoryFile, readLocal, serve } from "../src/local.js";
 import { readServer } from "../src/doctor.js";
 import { fitRecallBudget } from "../src/mcp-local.js";
 import { CLIENTS } from "../src/clients.js";
@@ -84,6 +85,16 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.equal(oversized.result.isError, true);
   assert.deepEqual(body(globalOnly).results, []);
 
+  const boundary = "compass " + "a".repeat(9991) + "🧭";
+  const [, , validUnicode, tooLong, readBack] = await run(entry.args,
+    call("remember", { content: boundary, project_id: "unicode" }),
+    call("remember", { content: boundary + "!", project_id: "unicode" }),
+    call("recall", { query: "compass", project_id: "unicode" }));
+  assert.ok(!validUnicode.result.isError);
+  assert.equal(tooLong.result.isError, true);
+  assert.equal(body(readBack).results.length, 1);
+  assert.equal(body(readBack).results[0].content, boundary);
+
   // A top-ranked long note must not crowd out shorter complete facts.
   const note = "東京 " + "zirconium ".repeat(900);
   const fact = '東京 zirconium code is "A1"';
@@ -106,15 +117,30 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.deepEqual(body(tiny), { results: [], budget_exceeded: true });
   assert.equal(invalidBudget.result.isError, true);
 
+  if (sqliteAvailable()) {
+    const store = openLightStore(memoryFile());
+    try {
+      store.db.exec("CREATE TRIGGER reject BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+      const [, , failed] = await run(entry.args, call("remember", { content: "uncommittedtoken", project_id: "fault" }));
+      assert.equal(failed.result.isError, true);
+    } finally {
+      store.db.exec("DROP TRIGGER IF EXISTS reject");
+      store.close();
+    }
+  }
+
   // Restart from the installed entry point with no CLI or package lookup.
   // Reuse this fixture's ephemeral port and remove its home at teardown.
   server.close();
   server = null;
-  const [, , restarted] = await run(entry.args, call("recall", { query: "invoices", project_id: "shop" }));
+  const [, , restarted, rejected] = await run(entry.args,
+    call("recall", { query: "invoices", project_id: "shop" }),
+    call("recall", { query: "uncommittedtoken", project_id: "fault" }));
+  assert.deepEqual(body(rejected).results, []);
   assert.equal(body(restarted).results[0].id, body(saved).id);
   const { pid, port } = readLocal();
   assert.ok(pid > 0 && pid !== process.pid);
-  if (process.env.MEMRO_TEST_LIGHT_ASSETS && (await import("../src/light-store.js")).sqliteAvailable()) {
+  if (process.env.MEMRO_TEST_LIGHT_ASSETS && sqliteAvailable()) {
     const { modelDir } = await import("../src/light-model.js");
     const root = path.join(home, ".memro");
     fs.cpSync(process.env.MEMRO_TEST_LIGHT_ASSETS, modelDir(root), { recursive: true });
@@ -205,4 +231,56 @@ test("Docker MCP refuses other accounts, stale ports and redirects without expos
   fs.writeFileSync(settings, JSON.stringify({ port, project: "one" }));
   await refused();
   assert.deepEqual(requests, ["/coordination/active"]);
+});
+
+test("local server saves require an ID in both CLI and MCP, without retrying", async t => {
+  const { createServer } = await import("node:http");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stack-save-"));
+  const folder = path.join(home, ".memro");
+  fs.mkdirSync(path.join(folder, "stack"), { recursive: true });
+  const env = { ...process.env, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off", MEMRO_DISABLE_AUTO_UPDATE: "1" };
+  delete env.MEMRO_API_KEY;
+  delete env.MEMRO_API_URL;
+  const writes = [];
+  let reply = "{}";
+  const server = createServer((req, res) => {
+    writes.push(req.method + " " + req.url);
+    req.resume();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(reply);
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  fs.writeFileSync(path.join(folder, "stack", "settings.json"), JSON.stringify({ port, project: "one" }));
+  fs.writeFileSync(path.join(folder, "credentials.json"), JSON.stringify({
+    api_url: "http://127.0.0.1:" + port, api_key: "test-only", local_stack: "one",
+  }));
+  const run = mcp => new Promise(resolve => {
+    const args = mcp ? ["mcp"] : ["remember", "Keep cents"];
+    const child = execFile(process.execPath, [cli, ...args], { env, cwd: home, timeout: 15000 }, (err, out, stderr) => {
+      resolve({ err, out, stderr });
+    });
+    child.stdin.end(mcp ? JSON.stringify({ jsonrpc: "2.0", id: 1, ...call("remember", { content: "Keep cents" }) }) + "\n" : "");
+  });
+  for (const response of ["{}", "", '{"id":"  "}']) {
+    reply = response;
+    const [command, mcp] = await Promise.all([run(false), run(true)]);
+    assert.ok(command.err);
+    assert.doesNotMatch(command.out, /Remembered/);
+    assert.match(command.stderr + command.out, /check .*recall before retrying/i);
+    assert.ifError(mcp.err);
+    assert.equal(JSON.parse(mcp.out).result.isError, true);
+    assert.match(mcp.out, /check .*recall before retrying/i);
+  }
+  reply = '{"id":"saved","deduplicated":true}';
+  const [command, mcp] = await Promise.all([run(false), run(true)]);
+  assert.ifError(command.err);
+  assert.match(command.out, /Remembered/);
+  assert.ifError(mcp.err);
+  assert.equal(JSON.parse(JSON.parse(mcp.out).result.content[0].text).id, "saved");
+  assert.deepEqual(writes, Array(8).fill("POST /memory"));
 });

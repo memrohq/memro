@@ -62,6 +62,14 @@ export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.j
 // Nothing is ever dropped: past this many, `memro remember` suggests moving to an account.
 const WARN_AT = 50000;
 
+// Match the API's Unicode code-point limit. Most saves need no scan,
+// and even an oversized request never allocates an unbounded array.
+export const memoryMaxChars = 10_000;
+export function memoryTooLong(text) {
+  return text.length > memoryMaxChars &&
+    (text.length > 2 * memoryMaxChars || [...text].length > memoryMaxChars);
+}
+
 /** Local POST /memory and GET /search. Keyword search stays synchronous
  * for hooks. Optional model inference runs in a separate worker. */
 export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
@@ -106,15 +114,17 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
   };
   return {
     close() { store?.close(); return semantic?.close(); },
+    get supportsEmbeddings() { return !!semantic; },
     get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
+      if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
       const item = { id: crypto.randomUUID(),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
-        content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
+        content: text, memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       const previous = items;
       const next = [...previous, item];
@@ -652,7 +662,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     // not something else that took the port after it stopped.
     if (url.pathname === "/health") {
       const nonce = url.searchParams.get("nonce") || "";
-      return send(200, { ok: true, machine_id: machine, ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}) });
+      return send(200, {
+        ok: true, machine_id: machine,
+        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings }),
+        ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
+      });
     }
     if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
       return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt(), last_sync: lastSync });
