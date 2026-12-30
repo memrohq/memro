@@ -14,9 +14,9 @@ This release includes `memro-cli` 0.1.23.
 ### `memro-cli` 0.1.23
 
 - Search offline memories by meaning without Docker after a one-time model download. [#579](https://github.com/memrohq/memro/pull/579)
-- `memro release` now frees a file offline when given its lease ID. [#605](https://github.com/memrohq/memro/pull/605)
+- `memro release <file>` now frees a held file offline too. [#605](https://github.com/memrohq/memro/pull/605)
 - The CLI waits for confirmation before reporting that an offline memory was saved. [#593](https://github.com/memrohq/memro/pull/593)
-- `memro connect` guides you through setup. Use `--tools lite|developer|full` to choose which tools agents see. [#578](https://github.com/memrohq/memro/pull/578)
+- `memro connect` guides you through setup. With a Memro account, `--tools lite|developer|full` chooses which tools agents see; offline setup is unaffected. [#578](https://github.com/memrohq/memro/pull/578)
 
 ## [v0.1.14] - 2026-12-27
 
