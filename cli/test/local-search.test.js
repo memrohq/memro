@@ -32,6 +32,36 @@ test("a bare filename with spaces keeps location terms and original coverage", (
   assert.equal(search.rank(items, "folder notes.txt")[0].id, "0");
 });
 
+test("personal questions prefer the user's account to repeated suggestions", () => {
+  const rows = [
+    { id: "reported", content: "User: I bought a green tent.\nAssistant: Thanks for the update." },
+    { id: "suggested", content: "User: Help me pack.\nAssistant: Try a green tent. A green tent is practical." },
+    { id: "hidden", content: "User: I bought a green tent.", project_id: "other" },
+  ];
+  const search = createSearch();
+  for (const semantic of [undefined, [0.8, 0.81, 1]]) {
+    const options = { project: "camp", semantic };
+    const query = "Did I buy a green tent?";
+    const results = search.rank(rows, query, options);
+    assert.deepEqual(results.map(x => x.id), ["reported", "suggested"]);
+    assert.deepEqual(search.rank(rows, query, { ...options, limit: 1 }), results.slice(0, 1));
+  }
+});
+
+test("proximity affects questions without changing literal lookups or hook coverage", () => {
+  const filler = "distant ".repeat(25);
+  const rows = [
+    { id: "apart", content: "summer " + filler + "festival", created_at: "2026-06-30" },
+    { id: "near", content: "summer festival " + filler, created_at: "2026-06-29" },
+  ];
+  const search = createSearch();
+  const hit = search.rank(rows, "Which summer festival?", { limit: 1 })[0];
+  assert.equal(hit.id, "near");
+  assert.equal(hit.similarity, 1);
+  assert.equal(search.rank(rows, "events/summer festival.txt")[0].id, "apart");
+  assert.equal(search.rank(rows, "summer festival")[0].id, "apart");
+});
+
 const FACTS = [
   "Deploys go out on Tuesdays after the smoke test",
   "The billing service was rewritten in Go",
