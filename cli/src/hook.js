@@ -1545,8 +1545,11 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
 }
 
 /** Release this session's file leases, and its status too when `all`. */
-async function releaseFiles(cfg, session, { all = false, note = "" } = {}) {
+async function releaseFiles(cfg, session, { all = false, note = "", ending } = {}) {
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
+  // A resume can win while the old SessionEnd is fetching current leases.
+  if (ending && (staleStatus(readState(session), ending) || claims.some((claim) =>
+    claim.resource === "agents/" + session && staleStatus(claim.status, ending)))) return false;
   // A turn's end keeps the agent's status and its plan (ADR 0047: other agents
   // should see what it intends between turns); the session's end frees both.
   const held = claims.filter((c) => c.session_id === session && (all || !/^(agents|plans)\//.test(c.resource))).map((c) => c.resource);
@@ -1755,6 +1758,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     }
   }
 
+  const ending = event === "SessionEnd" ? { event_at_ms: eventAt, state: "finished" } : null;
+  if (ending && staleStatus(readState(session), ending)) return null;
   if (event === "SessionStart" || event === "SessionEnd") {
     try { fs.rmSync(briefingFile(session), { force: true }); } catch { /* best effort */ }
   }
@@ -1762,12 +1767,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     // T3 Code ends the process after each turn and resumes the same session on the
     // next, so there the session isn't over: free its files, keep its idle status
     // (so `memro send` can wake the thread) and its notes.
-    if (t3Thread()) return releaseFiles(cfg, session).then(() => null);
+    if (t3Thread()) return releaseFiles(cfg, session, { ending }).then(() => null);
     const currentTask = readTask(session);
     const summary = lastMessageOf(input, tool);
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
       await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
-    await releaseFiles(cfg, session, { all: true });
+    if (await releaseFiles(cfg, session, { all: true, ending }) === false || staleStatus(readState(session), ending)) return null;
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
