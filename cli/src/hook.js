@@ -1549,8 +1549,29 @@ export async function workingKey(session, cwd) {
 
 async function branchWorkingKey(session, cwd) {
   const state = readState(session);
-  const repo = state.repo || await repoOfAsync(cwd);
-  const branch = state.branch || await gitAsync(cwd, "rev-parse", "--abbrev-ref", "HEAD");
+  // The board can cache the last checkout for 30 seconds. After a switch it
+  // is unsafe to use that card to read or write another branch's decisions.
+  if (!cwd && !state.git_status_cwd && state.repo && state.branch) {
+    // Older session records did not store a checkout path.
+    return branchKey(state.repo, state.branch);
+  }
+  let root = checkoutRoot(cwd || state.git_status_cwd || process.cwd());
+  if (cwd && !root) {
+    // An agent may run in a parent directory. Only infer one child checkout.
+    const children = (state.active_roots || []).filter(dir => {
+      const rel = path.relative(cwd, dir);
+      return rel && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) &&
+        fs.existsSync(path.join(dir, ".git"));
+    });
+    if (children.length !== 1) return "";
+    root = children[0];
+  }
+  if (!root) return "";
+  const [repo, branch] = await Promise.all([repoOfAsync(root), gitAsync(root, "symbolic-ref", "--quiet", "--short", "HEAD")]);
+  return branchKey(repo, branch);
+}
+
+function branchKey(repo, branch) {
   const key = repo && branch && branch !== "HEAD" ? `${repo}@${branch}` : "";
   return WM_KEY.test(key) && !key.includes("..") ? key : "";
 }
@@ -1581,12 +1602,70 @@ async function saveTurn(cfg, session, cwd, summary) {
   const { lines, test_at } = turnLines(session, summary);
   const key = lines.length ? await workingKey(session, cwd) : "";
   if (!key) return;
-  const saved = await call(cfg, "/coordination/working-memory", { key, repo: readState(session).repo || "", lines: lines.slice(-10) }, session, INBOX_TIMEOUT_MS).catch(() => null);
+  const repo = key.includes("@") ? key.split("@")[0] : readState(session).repo || "";
+  const saved = await call(cfg, "/coordination/working-memory", { key, repo, lines: lines.slice(-10) }, session, INBOX_TIMEOUT_MS).catch(() => null);
   if (saved) writeState(session, { ...readState(session), wm_pending: [], wm_test_at: test_at });
 }
 
 const fetchWorking = async (cfg, session, key) => key
   ? call(cfg, `/coordination/working-memory?key=${encodeURIComponent(key)}`, undefined, session, INBOX_TIMEOUT_MS).catch(() => null) : null;
+
+// A correction can return to running on the same attempt. Do not replay a
+// previous attempt's feedback, or treat an unreachable history as approval.
+async function recoveryReview(cfg, session, task) {
+  const attempt = task.attempt?.attempt_id;
+  if (!attempt || !(task.state === "changes_requested" || (task.state === "running" && task.result?.commit))) return;
+  const route = `/coordination/tasks/${encodeURIComponent(task.id)}/events`;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const history = await call(cfg, route, undefined, session, INBOX_TIMEOUT_MS / 2);
+      if (!Array.isArray(history?.events)) continue;
+      const decision = history.events.findLast(e => e?.type === "review_decision" &&
+        e.attempt_id === attempt && (!e.task_id || e.task_id === task.id));
+      if (decision?.to === "changes_requested") return { decision };
+      if (task.state !== "changes_requested") return;
+    } catch (err) {
+      if (cfg.localOnly || (err.status >= 400 && err.status < 500)) break;
+    }
+  }
+  return { unknown: true };
+}
+
+// Identical repository paths can be dirty in two worktrees at once. Keep
+// the terse single-checkout form and bound the file list independently of
+// review decisions and working memory.
+export function recoveryFiles(edits) {
+  const groups = new Map();
+  for (const { resource, checkout } of edits) {
+    if (!resource || !checkout) continue;
+    if (!groups.has(checkout)) groups.set(checkout, new Set());
+    groups.get(checkout).add(resource);
+  }
+  const total = [...groups.values()].reduce((n, files) => n + files.size, 0);
+  const entries = [];
+  let size = 0;
+  const labels = new Map();
+  const byPosition = [];
+  for (const [checkout, files] of groups) {
+    const dir = checkout.slice(0, checkout.lastIndexOf("@"));
+    const name = path.basename(dir);
+    const n = (labels.get(name) || 0) + 1;
+    labels.set(name, n);
+    const prefix = groups.size > 1 ? `[${name}${n > 1 ? " #" + n : ""}] ` : "";
+    let i = 0;
+    for (const file of files) (byPosition[i++] ??= []).push(prefix + file);
+  }
+  // Give each checkout a turn before a large diff consumes the budget.
+  for (const item of byPosition.flat()) {
+    const text = terminalText(item).replace(/\s+/g, " ");
+    if (entries.length === 20) break;
+    if (size + text.length > 900) continue;
+    entries.push(text);
+    size += text.length + 2;
+  }
+  if (entries.length < total) entries.push(`… ${total - entries.length} more`);
+  return entries.join(", ");
+}
 
 export async function recoveryNote(cfg, session, { tasks: listed, working, cwd } = {}) {
   const priority = ["changes_requested", "running", "claimed", "waiting_for_input", "review_required", "needs_attention", "blocked", "ready", "queued"];
@@ -1599,6 +1678,7 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     current && !listed ? get(`/coordination/tasks/${current}`) : null,
   ]);
   const tasks = active?.id === current ? [active, ...assigned.filter((t) => t.id !== current)] : assigned;
+  const unavailable = current && listed === undefined && !active && !assigned.some(t => t.id === current);
   const owned = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session);
   // Validate the inherited ID before fetching its notes. Count attempts
   // before the display cap so a busy session never guesses between tasks.
@@ -1607,38 +1687,37 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
   const rank = (t) => t === selected ? -1 : priority.indexOf(t.state);
   const mine = owned.sort((a, b) => rank(a) - rank(b)).slice(0, 5);
   const recoverWorking = async () => {
+    if (unavailable) return null;
     if (working !== undefined) return working;
     if (selected) {
       const notes = await fetchWorking(cfg, session, selected.id);
       if (notes?.lines?.length || current === selected.id) return notes;
     }
-    return fetchWorking(cfg, session, await branchWorkingKey(session, cwd || process.cwd()));
+    return fetchWorking(cfg, session, await branchWorkingKey(session, cwd));
   };
-  // Resuming a correction sets the same attempt back to running and retains
-  // its last submission. Fetch at most one history, skipping ordinary starts.
-  const correction = mine.find((t) => t.attempt?.attempt_id &&
-    (t.state === "changes_requested" || (t.state === "running" && t.result?.commit)));
-  const [history, wm] = await Promise.all([
-    correction && get(`/coordination/tasks/${encodeURIComponent(correction.id)}/events`),
+  // Only the five visible, owned tasks are eligible. Fetch concurrently so
+  // more than one pending correction does not multiply the timeout.
+  const [reviews, wm] = await Promise.all([
+    Promise.all(mine.map(t => recoveryReview(cfg, session, t))),
     recoverWorking(),
   ]);
-  const decision = history?.events?.findLast((e) => e.type === "review_decision" && e.to === "changes_requested" &&
-    e.attempt_id === correction.attempt.attempt_id);
   try { pruneEdits(session); } catch { /* git unavailable: the list may include committed files */ }
-  const files = [...new Set(readEdits(session).map((e) => e.resource).filter(Boolean))].slice(0, 20);
+  const files = recoveryFiles(readEdits(session));
   const task = readTask(session);
   const test = readState(session).test;
   const ran = test?.command && test.ok !== null && test.ok !== undefined
     ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
   const earlier = workingNote(wm, { session });
-  if (!task && !files.length && !mine.length && !ran && !earlier) return null;
+  if (!task && !files && !mine.length && !ran && !earlier && !unavailable) return null;
   const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
-  const describe = (t) => {
+  const describe = (t, i) => {
     const parts = [`Memro task ${t.id} (${t.state}): ${line(t.title)}.`];
-    if (t === correction && decision?.note) parts.push(`Reviewer feedback: ${line(decision.note)}`);
+    const { decision, unknown } = reviews[i] || {};
+    if (unknown) parts.push("Review status unknown. Recheck feedback before treating corrections as complete.");
+    if (decision?.note) parts.push(`Reviewer feedback: ${line(decision.note)}`);
     if (t.state === "waiting_for_input" && t.question?.text) parts.push(`Question: ${line(t.question.text)}`);
     if (t.blocked_reason) parts.push(`Blocked: ${line(t.blocked_reason)}`);
-    if (t.result && (["review_required", "changes_requested"].includes(t.state) || (t === correction && decision))) {
+    if (t.result && (["review_required", "changes_requested"].includes(t.state) || decision)) {
       if (t.result.commit) parts.push(`Submitted commit: ${line(t.result.commit).slice(0, 12)}`);
       if (t.result.tests?.status) parts.push(`Reported tests: ${line(t.result.tests.status)}`);
     }
@@ -1650,8 +1729,9 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
   const hasAssignment = Boolean(selected || attempts.length);
   const note = [
     `Memro, after compaction: you are ${session}.`,
+    unavailable && `Review status unknown. Recheck the assignment with \`npx memro-cli task show ${current}\` before continuing.`,
     !hasAssignment && task && `Your task: ${line(task)}`,
-    files.length && `Files you changed and haven't committed: ${files.join(", ")}`,
+    files && `Files you changed and haven't committed: ${files}`,
     ran && line(ran),
     ...mine.map(describe),
     hasAssignment && task && !mine.some((t) => line(t.title) === line(task)) && `Last local activity: ${line(task)}`,
