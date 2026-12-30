@@ -114,6 +114,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
   };
   return {
     close() { store?.close(); return semantic?.close(); },
+    get supportsEmbeddings() { return !!semantic; },
     get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
@@ -661,7 +662,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     // not something else that took the port after it stopped.
     if (url.pathname === "/health") {
       const nonce = url.searchParams.get("nonce") || "";
-      return send(200, { ok: true, machine_id: machine, ...(memory && { memory_max_chars: memoryMaxChars }), ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}) });
+      return send(200, {
+        ok: true, machine_id: machine,
+        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings }),
+        ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
+      });
     }
     if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
       return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt(), last_sync: lastSync });

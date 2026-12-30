@@ -429,6 +429,8 @@ const offline = (creds = loadCredentials()) => creds?.mode === "local" && !proce
 // What the saved file says, whatever key the environment holds.
 const savedOffline = () => readCredentials(CREDENTIALS(), false)?.mode === "local";
 
+const restartOffline = "When agents are idle, run `memro local off`, then `memro local on`, then `memro doctor`.";
+
 /** The local coordinator for an offline machine, started if it isn't running. */
 async function offlineCoordinator({ installed = false } = {}) {
   const reach = async () => {
@@ -437,7 +439,8 @@ async function offlineCoordinator({ installed = false } = {}) {
     const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
     if (!res?.ok) return null;
     const health = await res.json().catch(() => null);
-    return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars };
+    return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
+      localEmbeddings: health?.local_embeddings };
   };
   let target = await reach();
   if (!target) {
@@ -483,7 +486,7 @@ async function offlineRequest(route, method, json) {
   // Older coordinators silently slice by UTF-16 units. Never send them
   // a valid Unicode memory they cannot store intact.
   if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
-    return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory." } };
+    return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory. " + restartOffline } };
   }
   const res = await fetch(target.url + route, {
     method,
@@ -1907,6 +1910,9 @@ async function doctor(opts) {
     const target = await offlineCoordinator();
     ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
     (target ? ui.ok : ui.fail)("Local coordinator", target ? target.url : "not running; it starts with the next agent hook");
+    if (target && target.memoryMaxChars == null) {
+      ui.warn("An older coordinator is still running. If it doesn't update automatically, restart it. " + restartOffline);
+    }
   } else if (boardKey) {
     const who = await request(boardAPI, "/auth/whoami", { key: boardKey }).catch((err) => ({ error: err.message }));
     const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run npx memro-cli connect`);
@@ -2132,10 +2138,10 @@ async function local(opts) {
       const hooks = path.dirname(HOOK_FILE());
       if (!fs.existsSync(path.join(hooks, "memro-local.mjs"))) installHookFiles(hooks);
       ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
-      ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
+      ui.line(ui.c.dim(savedOffline() ? "claims stay on this machine." : "claims on this machine stay here, and a summary syncs to Memro every few seconds."));
     } else {
       if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
-      ui.line("Local coordination is off. Hooks claim files through Memro directly again.");
+      ui.line(savedOffline() ? "Local coordination is off." : "Local coordination is off. Hooks claim files through Memro directly again.");
     }
     return;
   }
@@ -2226,6 +2232,9 @@ export async function main(argv) {
     autoUpdateHooks();
     await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
     const target = await offlineCoordinator();
+    if (target && !target.localEmbeddings) {
+      return ui.warn("Model saved. The running coordinator cannot confirm local embedding support. " + restartOffline);
+    }
     return ui.line(target ? "Reindexing in the background. Keyword search stays available."
       : "Model saved. Reindexing will begin when the local coordinator starts.");
   }
