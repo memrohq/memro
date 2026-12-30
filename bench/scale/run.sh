@@ -12,7 +12,7 @@ echo "Profiles and test log: $SCALE_OUT"
 report="$PWD/docs/benchmarks/scale-$SCALE_ROWS.md"
 (
   cd server
-  MEMRO_BENCH_PUSH=1 go test -timeout 3m -count=1 -v -run '^TestIdleMachineWakeLatency$' ./internal/api
+  go test -tags push_bench -timeout 3m -count=1 -v -run '^TestIdleMachineWakeLatency$' ./internal/api
   go test -timeout 3h -count=1 -v ./internal/scale
 ) | tee "$SCALE_OUT/test.log"
 test -s "$SCALE_OUT/cpu.pprof" && test -s "$SCALE_OUT/heap.pprof" || exit 1
