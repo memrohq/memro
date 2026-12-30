@@ -75,22 +75,37 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
     if (sighted(session, "task-start " + task.id)) continue;
     const route = "/coordination/tasks/" + task.id;
     const open = task.assignee !== session;
+    let lease;
+    const abandon = async () => {
+      if (!lease?.granted) return;
+      await api("/coordination/release", { resource: "tasks/" + task.id, session_id: session,
+        lease_id: lease.lease_id, status: "abandoned" }).catch(() => {});
+    };
     try {
       if (open) {
         // Open to several agents: the lease lets one of them put its name on
         // the task, and the server refuses that once a worker has claimed it.
-        const lease = await api("/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
+        lease = await api("/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
         if (lease?.granted !== true) continue;
         const current = await api(route);
-        if (current?.state !== "ready" || current.assignee !== task.assignee) continue;
+        if (current?.state !== "ready" || current.assignee !== task.assignee) {
+          await abandon();
+          continue;
+        }
         await api(route, { assignee: session, expected_assignee: task.assignee }, "PUT");
       }
-    } catch { continue; /* taken, or Memro is unreachable: the next agent or turn tries again */ }
+    } catch {
+      await abandon();
+      continue;
+    }
     // Recheck after the last network call on both the Stop and wake paths.
     let note = "";
     try { note = await memory(task.id); } catch { /* optional working memory */ }
     if (!ready() || await deliver(task, note) === false) {
-      if (open) await api(route, { assignee: task.assignee, expected_assignee: session }, "PUT").catch(() => {});
+      if (open) {
+        await api(route, { assignee: task.assignee, expected_assignee: session }, "PUT").catch(() => {});
+        await abandon();
+      }
       return null;
     }
     firstSighting(session, "task-start " + task.id);
@@ -146,7 +161,7 @@ export async function wakeIdle({ api: base, key, local, runs, now = Date.now, fe
   if (!waiting.length || !startsTasks()) return [];
   const apiFor = (session) => async (route, json, method = json ? "POST" : "GET") => {
     // Hooks take the same lease from the local coordinator.
-    const target = local && route === "/coordination/claim" ? local : { url: base, token: key };
+    const target = local && (route === "/coordination/claim" || route === "/coordination/release") ? local : { url: base, token: key };
     const response = await fetchImpl(target.url.replace(/\/+$/, "") + route, { method, signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${target.token}`, "X-Session-Id": session, ...(json ? { "Content-Type": "application/json" } : {}) },
       ...(json ? { body: JSON.stringify(json) } : {}) });

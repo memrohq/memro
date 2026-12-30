@@ -41,6 +41,10 @@ beforeEach(() => {
       return Response.json(Object.assign(task, { assignee: body.assignee }));
     }
     if (id) return Response.json(tasks.find((item) => item.id === id));
+    if (pathname === "/coordination/release" && body.resource?.startsWith("tasks/")) {
+      if (leases.get(body.resource) === body.session_id) leases.delete(body.resource);
+      return Response.json({ released: true });
+    }
     if (pathname === "/coordination/claim" && body.resource.startsWith("tasks/")) {
       const granted = !leases.has(body.resource) || leases.get(body.resource) === body.session_id;
       if (granted) leases.set(body.resource, body.session_id);
@@ -244,7 +248,10 @@ test("a new human wait while loading task memory prevents a stale wake", async (
   };
   assert.deepEqual((await wake()).prompts, []);
   assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(leases.size, 0, "a cancelled pickup releases its lease");
   assert.equal(readState(A).state, "waiting_for_you");
+  globalThis.fetch = real;
+  assert.equal((await event("Stop", B))?.decision, "block", "a peer can start immediately");
 });
 
 test("Stop rechecks consent after reading working memory and gives shared work back", async () => {
@@ -297,4 +304,5 @@ test("cancelling pickup cannot undo a newer assignment", async () => {
   };
   assert.notEqual((await event("Stop"))?.decision, "block");
   assert.equal(tasks[0].assignee, B);
+  assert.equal(leases.size, 0);
 });
