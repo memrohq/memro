@@ -2329,7 +2329,7 @@ async function local(opts) {
     const message = await localStack(action, { choice: opts.embeddings,
       choose: interactive() && !opts.yes ? async (items, options) => (await pickOne(items, options))?.value : null,
       notify: message => ui.warn(message) });
-    for (const line of message.split("\n")) ui.line(line);
+    ui.report(message);
     if (targets.length) {
       const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
       if (installed) ui.line("Restart configured tools to load local Memro.");
@@ -2425,16 +2425,12 @@ export async function main(argv) {
       if (status && !opts.apiExplicit && !opts.key && !process.env.MEMRO_API_KEY && !process.env.MEMRO_API_URL &&
           readCredentials(CREDENTIALS(), false)?.local_stack) {
         const { localStack } = await import("./local-stack.js");
-        for (const line of (await localStack("status")).split("\n")) ui.line(line);
-        return;
+        return ui.report(await localStack("status"));
       }
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");
-    if (status) {
-      for (const line of lightSearchStatus(memoryFile()).split("\n")) ui.line(line);
-      return;
-    }
+    if (status) return ui.report(lightSearchStatus(memoryFile()));
     await configureLight(path.dirname(memoryFile()), { provider: "keywords" });
     return ui.line("Saved keywords-only search. Existing notes, models and vectors are unchanged.");
   }

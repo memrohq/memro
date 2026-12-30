@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { report } from "../src/ui.js";
 import { localStack, composeSpec, localServerOption } from "../src/local-stack.js";
 
 function fixture(t) {
@@ -264,6 +265,13 @@ test("Docker status discloses remote processing without probing a provider or pr
   assert.match(text, /API charges may apply/);
   assert.match(text, /100% coverage/);
   assert.doesNotMatch(text, /fixture-secret/);
+  for (const columns of [32, 40]) {
+    let printed = "";
+    report(text, { isTTY: true, columns, write(chunk) { printed += chunk; } });
+    for (const line of text.split("\n")) assert.ok(printed.includes(line), "cropped at " + columns + " columns: " + line);
+    assert.match(printed, /API charges may apply/);
+    assert.match(printed, /0 remaining/);
+  }
 });
 
 test("Ollama status counts only the saved model without probing the service", async t => {
