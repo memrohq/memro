@@ -7,6 +7,10 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.15] - 2026-12-30
+
+This release includes `memro-cli` 0.1.23.
+
 ### `memro-cli` 0.1.23
 
 - Search offline memories by meaning without Docker after a one-time model download. [#579](https://github.com/memrohq/memro/pull/579)
