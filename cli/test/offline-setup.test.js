@@ -277,3 +277,27 @@ test("disconnecting an offline machine mentions no key or dashboard", (t) => {
   assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in ~[\\/]\.memro/);
   assert.doesNotMatch(output, /dashboard|Revoke/, "a key in the environment doesn't make this an account");
 });
+
+test("Light reconnect discloses saved providers without starting them or printing settings", (t) => {
+  const { env, run } = offlineHome(t);
+  const dir = path.join(env.HOME, ".memro");
+  const first = run("connect", "--offline", "--client", "codex");
+  assert.match(first, /keyword search/);
+  assert.match(first, /embeddings status/);
+  assert.match(first, /run \/hooks once/);
+  const settings = path.join(dir, "light-search.json");
+  for (const [provider, label] of [["openai", "OpenAI"], ["voyage", "Voyage AI"]]) {
+    const saved = JSON.stringify({ provider, api_key: "private-value" });
+    fs.writeFileSync(settings, saved);
+    const output = run("offline", "--client", "codex");
+    assert.match(output, new RegExp("notes and searches may be sent to " + label));
+    assert.match(output, /API charges may apply/);
+    assert.match(output, /embeddings use keywords/);
+    assert.doesNotMatch(output, /private-value|Offline on this computer/);
+    assert.equal(fs.readFileSync(settings, "utf8"), saved);
+  }
+  fs.writeFileSync(settings, "{private-value");
+  const bad = run("offline", "--client", "codex");
+  assert.match(bad, /Cannot verify search settings/);
+  assert.doesNotMatch(bad, /private-value|keyword search/);
+});

@@ -10,22 +10,44 @@ import { installModel, modelDir, profileFor } from "./light-model.js";
 
 const queryTimeout = 1000;
 const settings = root => path.join(root, "light-search.json");
+// Read only the saved choice. Setup should never open the notes database,
+// probe a provider or print an arbitrary model name from the settings file.
+function savedSearch(file) {
+  try {
+    const config = JSON.parse(fs.readFileSync(settings(path.dirname(file)), "utf8"));
+    if (config?.provider === "keywords") return { provider: "keywords" };
+    return { provider: config.provider, profile: profileFor(config) };
+  } catch (error) {
+    return { provider: error.code === "ENOENT" ? "keywords" : "unknown" };
+  }
+}
+
+export function lightSetupSummary(file) {
+  const { provider } = savedSearch(file);
+  switch (provider) {
+    case "openai":
+    case "voyage": {
+      const name = provider === "openai" ? "OpenAI" : "Voyage AI";
+      return {
+        label: "Local memory · " + name + " embeddings",
+        disclosure: "Existing notes, new notes and searches may be sent to " + name + ". API charges may apply.",
+      };
+    }
+    case "keywords": return { label: "Local memory · keyword search · no model download" };
+    case "local": return { label: "Local memory · on-device model selected" };
+    case "ollama": return { label: "Local memory · local Ollama selected" };
+    default: return { label: "Cannot verify search settings. Run npx memro-cli connect." };
+  }
+}
+
 // Report saved configuration and on-disk coverage, never provider health.
 export function lightSearchStatus(file) {
-  const configFile = settings(path.dirname(file));
-  const keywords = "Light search is configured for keywords only.";
-  if (!fs.existsSync(configFile)) return keywords;
-  let config, profile;
-  try {
-    config = JSON.parse(fs.readFileSync(configFile, "utf8"));
-    if (config?.provider === "keywords") return keywords;
-    profile = profileFor(config);
-  } catch {
-    return "Cannot read Light search settings. Run memro connect to choose a search option.";
-  }
+  const { provider, profile } = savedSearch(file);
+  if (provider === "keywords") return "Light search is configured for keywords only.";
+  if (!profile) return "Cannot read Light search settings. Run memro connect to choose a search option.";
   // A configured Ollama model is external input. Do not print arbitrary
   // settings, provider credentials or note content in terminal diagnostics.
-  const label = config.provider === "ollama" ? "Ollama" : config.provider + " · " + profile.model;
+  const label = provider === "ollama" ? "Ollama" : provider + " · " + profile.model;
   const prefix = "Configured Light search · " + label + "\n";
   if (!sqliteAvailable()) return prefix + "Index unavailable in this Node runtime. Use Node with node:sqlite.";
   let counts;

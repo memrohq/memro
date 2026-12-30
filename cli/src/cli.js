@@ -956,17 +956,28 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
     catch (error) { ui.warn(`Local demo failed. ${error.message} Run \`memro doctor\` for help.`); }
     ui.gap();
   }
-  ui.line(ui.c.dim("Offline on this computer. No account required."));
+  ui.line(ui.c.dim("No Memro account required."));
   if (opts.memory) {
+    const { lightSetupSummary } = await import("./light-search.js");
+    const { label, disclosure } = lightSetupSummary(memoryFile());
+    ui.line(label);
+    if (disclosure) {
+      // This disclosure must wrap in narrow terminals, never be clipped.
+      process.stdout.write(ui.bar() + "  " + disclosure + "\n");
+      ui.line("To keep search local, switch to keywords");
+      ui.command("npx memro-cli embeddings use keywords");
+    }
     ui.line("Try a real project decision");
     ui.command('npx memro-cli remember "<decision and why>"');
     ui.command('npx memro-cli recall "<topic>"');
+    ui.line("Check indexing with `npx memro-cli embeddings status`.");
   }
   if (hooked.size) ui.line("View agents and file claims with `npx memro-cli agents`.");
   if (quick) {
     ui.line("Optional search by meaning · one-time model download");
     ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
   }
+  ui.line("Change setup with `npx memro-cli connect`.");
   if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
     ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));

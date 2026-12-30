@@ -13,6 +13,12 @@ For a custom scope, search model or storage provider, choose **Only on this
 computer** instead. With the CLI installed, `memro offline --yes` sets up
 detected tools without prompts.
 
+The setup summary shows your saved search choice. Reconnecting keeps that
+choice. If you selected OpenAI or Voyage AI, existing notes, new notes and
+searches may go to that provider for embeddings. Run
+`npx memro-cli embeddings use keywords` to switch to local keyword search.
+Check the selection and index coverage with `npx memro-cli embeddings status`.
+
 The first offline setup runs a temporary demo. It saves a note, reopens
 the store, finds the note and shows two simulated agents taking turns on
 a file. The demo uses isolated data and removes it afterwards. Run
