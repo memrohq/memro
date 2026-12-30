@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ type CoordinationSummary struct {
 	Since     time.Time      `json:"since"`
 	Until     time.Time      `json:"until"`
 	PRs       []SummaryPR    `json:"prs"`
+	PRCount   int            `json:"pr_count"`
 	Agents    []SummaryAgent `json:"agents"`
 	Tasks     SummaryTasks   `json:"tasks"`
 	Conflicts map[string]int `json:"conflicts"`
@@ -71,35 +73,48 @@ func (s *Store) CoordinationSummary(ctx context.Context, scope string, since tim
 	out := &CoordinationSummary{Since: since, Until: time.Now().UTC(), PRs: []SummaryPR{}, Agents: []SummaryAgent{}, Waiting: []SummaryAgent{},
 		Tasks: SummaryTasks{Counts: map[string]int{}, Problems: []SummaryTaskNote{}}, Conflicts: map[string]int{}, Spend: SummarySpend{ByAgent: []AgentSpend{}}}
 
-	// PR notices are inbox claims "<action> <url>" (cli/src/pr-events.js);
-	// local machines sync theirs as presence rows.
-	seen := map[string]bool{}
-	addPR := func(session, intent string, at time.Time) {
-		action, url, ok := strings.Cut(intent, " ")
-		if !ok || !strings.HasPrefix(url, "https://github.com/") || seen[action+" "+url] || len(out.PRs) >= summaryListLimit {
-			return
-		}
-		seen[action+" "+url] = true
-		out.PRs = append(out.PRs, SummaryPR{Action: action, URL: url, Session: session, At: at})
-	}
-	rows, err := s.Pool.Query(ctx, `SELECT holder_session, intent, created_at FROM coordination_leases
-		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at >= $2 ORDER BY created_at`, scope, since)
+	// CLI hooks post intents, including their revision fingerprint in the
+	// resource. Keep expired inbox notices for the requested period, legacy
+	// claims, and fresh local syncs. A mirrored notice is still one change.
+	// Filter before limiting so arbitrary inbox text cannot displace a PR.
+	rows, err := s.Pool.Query(ctx, `WITH notices AS (
+		SELECT session, resource, intent, created_at AS at FROM coordination_intents
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
+		UNION ALL
+		SELECT holder_session, resource, intent, created_at FROM coordination_leases
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
+		UNION ALL
+		SELECT session, resource, intent, since FROM coordination_presence
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND since BETWEEN $2 AND $3
+			AND updated_at > NOW() - $4::interval
+	), valid AS (
+		SELECT session, intent, at, CASE WHEN intent LIKE 'updated %' THEN resource END AS revision
+		FROM notices
+		WHERE intent ~ '^(opened|updated|merged) https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$'
+	), changes AS (
+		SELECT DISTINCT ON (intent, revision) session, intent, at, revision FROM valid
+		ORDER BY intent, revision, at, session
+	)
+	SELECT session, intent, at, COUNT(*) OVER () FROM changes
+	ORDER BY at DESC, intent DESC, revision DESC LIMIT $5`, scope, since, out.Until, PresenceFresh, summaryListLimit)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var session, intent string
-		var at time.Time
-		if err := rows.Scan(&session, &intent, &at); err != nil {
+		var p SummaryPR
+		var intent string
+		if err := rows.Scan(&p.Session, &intent, &p.At, &out.PRCount); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		addPR(session, intent, at)
+		p.Action, p.URL, _ = strings.Cut(intent, " ")
+		out.PRs = append(out.PRs, p)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	slices.Reverse(out.PRs) // show the newest page in chronological order
 
 	// Agents: the latest status of every session active in the period.
 	leases, err := s.RecentAgentLeases(ctx, scope)
@@ -148,9 +163,6 @@ func (s *Store) CoordinationSummary(ctx context.Context, scope string, since tim
 		addAgent(strings.TrimPrefix(l.Resource, "agents/"), "", l.Status, at, l.ReleasedAt == nil && l.ExpiresAt.After(time.Now()))
 	}
 	for _, p := range presence {
-		if strings.HasPrefix(p.Resource, "inbox/memro-pr/") && !p.Since.Before(since) {
-			addPR(p.Session, p.Intent, p.Since)
-		}
 		if strings.HasPrefix(p.Resource, "agents/") {
 			addAgent(strings.TrimPrefix(p.Resource, "agents/"), p.Machine, p.Status, p.UpdatedAt, true)
 		}
