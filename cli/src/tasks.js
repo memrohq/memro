@@ -34,15 +34,10 @@ export function githubPRState(url) {
 }
 
 /** Finish open tasks whose linked PR merged (completed) or closed unmerged (cancelled) (#324). */
-export async function syncTaskPRs(options) {
-  return (await syncTaskSnapshot(options)).finished;
-}
-
-// Reuse the repo-scoped list for advisory checks without another network trip.
-export async function syncTaskSnapshot({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25 } = {}) {
+export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25, onTasks } = {}) {
   const query = repo ? `?repo=${encodeURIComponent(repo)}` : "";
   const res = await fetchImpl(`${api}/coordination/tasks${query}`, { headers: { Authorization: `Bearer ${key}` } });
-  if (!res.ok) return { finished: [], tasks: [] };
+  if (!res.ok) return [];
   const data = await res.json();
   const finished = [];
   const tasks = (data?.tasks || []).filter((t) => OPEN_TASK.has(t.state) && PR_URL.test(t.result?.pr_url || "")).slice(0, limit);
@@ -57,7 +52,9 @@ export async function syncTaskSnapshot({ api, key, repo, fetchImpl = fetch, prSt
     });
     if (done.ok) finished.push({ id: task.id, title: task.title, state: body.state, pr: task.result.pr_url });
   }
-  return { finished, tasks: data?.tasks || [] };
+  // Reuse the scoped list for advisory checks without another request.
+  onTasks?.(data?.tasks || []);
+  return finished;
 }
 
 /** Parse and execute the public task command against /coordination/tasks. */

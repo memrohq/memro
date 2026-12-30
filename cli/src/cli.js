@@ -28,7 +28,7 @@ import { sshCommand } from "./ssh.js";
 import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { githubPRState, syncTaskSnapshot, taskCommand } from "./tasks.js";
+import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { deviceApprovalQR } from "./qr.js";
@@ -398,10 +398,14 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   let peers = [];
   // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
   try {
-    const { tasks, finished } = await syncTaskSnapshot({ api, key, repo: options.repo, fetchImpl, prState });
-    peers = tasks.filter(t => t.repo === options.repo && ["claimed", "running"].includes(t.state)
-      && t.attempt?.worker?.session && !(Date.parse(t.attempt.lease_expires_at) <= Date.now()))
-      .map(t => ({ session: t.attempt.worker.session, title: t.title, paths: normalizePlanPaths(t.paths) }));
+    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState,
+      onTasks(tasks) {
+        const now = Date.now();
+        peers = tasks.filter(t => t.repo === options.repo && ["claimed", "running"].includes(t.state)
+          && t.attempt?.worker?.session && Date.parse(t.attempt.lease_expires_at) > now)
+          .map(t => ({ session: t.attempt.worker.session, title: t.title, paths: normalizePlanPaths(t.paths) }));
+      },
+    });
     for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
   } catch {
     // Best effort: without gh or the network the check still runs.

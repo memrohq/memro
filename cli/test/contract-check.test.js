@@ -43,7 +43,8 @@ test("skip self, other repos, expired plans, generic filenames and direct confli
 
 const running = {
   id: "tsk_1", state: "running", repo: "app", paths: ["server/check.py"],
-  title: "Verify exported invoice contents", attempt: { worker: { session: "codex:a" } },
+  title: "Verify exported invoice contents",
+  attempt: { worker: { session: "codex:a" }, lease_expires_at: "2099-01-01T00:00:00Z" },
 };
 
 async function task(verb, tasks) {
@@ -70,11 +71,18 @@ test("task check and new reuse the existing snapshot without blocking creation",
   }
 });
 
+test("a worker without a valid lease expiry cannot own the shared check", async () => {
+  for (const lease_expires_at of [undefined, "invalid"]) {
+    const peer = { ...running, attempt: { ...running.attempt, lease_expires_at } };
+    assert.equal(await task("check", [peer]), "No overlapping work found.");
+  }
+});
+
 test("inactive tasks, expired workers, other repos and our own work stay quiet", async () => {
   const text = await task("check", [
     { ...running, state: "completed" }, { ...running, repo: "other" },
     { ...running, attempt: { ...running.attempt, lease_expires_at: "2000-01-01" } },
-    { ...running, attempt: { worker: { session: "codex:b" } } },
+    { ...running, attempt: { ...running.attempt, worker: { session: "codex:b" } } },
     { ...running, paths: ["web"] },
   ]);
   assert.equal(text, "No overlapping work found.");
