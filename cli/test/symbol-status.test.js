@@ -36,7 +36,7 @@ function fixture(t) {
 // The worker can miss its scan budget under load. The next prompt retries
 // after the worker's lock expires. Always close the watcher on test timeout.
 async function waitForSymbols(opts, home, prompt, signal) {
-  const directory = path.join(home, ".memro", "symbols", "status-v2");
+  const directory = path.join(home, ".memro", "symbols", "status-v10");
   fs.mkdirSync(directory, { recursive: true });
   const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
   while (!signal.aborted) {
@@ -116,7 +116,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v2", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v10", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -132,6 +132,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
 test("local coordinator preserves v1 symbols on active and historical sync and strips them in private mode", () => {
   const fields = projectSymbols([{ name: "run", kind: "function", file: "run.js", contract_changed: true }],
     [{ name: "work", defined_in: "lib.js" }]);
+  fields.symbol_snapshot = "c".repeat(32);
   for (const shareIntents of [true, false]) {
     const c = createCoordinator({ shareIntents });
     const claim = { resource: "agents/codex:one", session_id: "codex:one", status: { v: 1, state: "working", ...fields } };
@@ -206,7 +207,12 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.equal(cold.changed_symbols, undefined);
   const opts = { cwd, mergeBase, head, shared: true, start: null };
   const warm = await waitForSymbols(opts, home, prompt, t.signal);
-  assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.equal(warm.changed_symbols.length, 1);
+  const [{ contract_id, ...published }] = warm.changed_symbols;
+  assert.match(contract_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual([published], [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.match(warm.symbol_snapshot, /^[a-f0-9]{32}$/);
+  assert.ok(!head.includes(warm.symbol_snapshot));
   assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
   assert.deepEqual(symbolStatus({ ...opts, head: "f".repeat(40) }), {});
   for (const tool of Object.keys(events)) {
@@ -225,11 +231,63 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.equal(claims.at(-1).changed_symbols, undefined);
   const next = { ...opts, head: nextHead };
   await waitForSymbols(next, home, prompt, t.signal);
-  assert.equal((await prompt("codex")).changed_symbols[0].name, "replacement");
+  const replacement = await prompt("codex");
+  assert.equal(replacement.changed_symbols[0].name, "replacement");
+  assert.notEqual(replacement.symbol_snapshot, warm.symbol_snapshot);
   fs.writeFileSync(prefs, '{"enabled":false,"share_intents":false}');
   const priv = await prompt("codex");
   assert.equal(priv.changed_files, undefined);
   for (const key of Object.keys(warm)) assert.equal(priv[key], undefined);
   fs.writeFileSync(prefs, "{");
   assert.equal((await prompt("codex")).changed_symbols, undefined);
+});
+
+test("a shared declaration keeps its digest through body edits and cache projection", async () => {
+  const { symbolsInFile } = await import("../src/symbols.js");
+  const row = (type, body) => symbolsInFile({ file: "lib.go",
+    after: `package lib\nfunc (r *Reader) Load(value ${type}) error { ${body} }\n` })[0];
+  const original = row("string", "return nil");
+  const projected = projectSymbols([original], []).changed_symbols[0];
+  assert.match(projected.contract_id, /^[0-9a-f]{32}$/);
+  assert.equal(projected.contract_id, row("string", "panic(0)").contract_id);
+  assert.notEqual(projected.contract_id, row("int", "return nil").contract_id);
+  assert.deepEqual(projectSymbols([projected], []).changed_symbols[0], projected);
+  assert.doesNotMatch(JSON.stringify(projected), /Reader|value|string|return nil/);
+  for (const bad of ["source", 123, {}, undefined]) {
+    assert.equal(projectSymbols([{ ...original, contract_id: bad }], []).changed_symbols[0].contract_id, undefined);
+  }
+  const other = { ...original, contract_id: "b".repeat(32) };
+  assert.equal(projectSymbols([original, other, original], []).changed_symbols[0].contract_id, undefined);
+});
+
+test("a renamed receiver still warns when another method shares either name", () => {
+  const method = (name, extra = {}) => ({ name, file: "lib/lib.go", kind: "method",
+    contract_changed: true, contract_id: "a".repeat(32), ...extra });
+  const renamed = method("Save", { previous_name: "Load", contract_id: undefined });
+  const moved = method("Load", { file: "new/lib.go", previous_file: "lib/lib.go", contract_id: undefined });
+  for (const changes of [
+    [method("Load"), renamed, method("Save")],
+    [method("Save"), renamed, method("Load")],
+    [method("Load"), moved, method("Load", { file: "new/lib.go" })],
+  ]) {
+    const { changed_symbols: rows } = projectSymbols(changes, []);
+    assert.equal(rows.find(r => r.file === "lib/lib.go" && r.name === "Load").contract_id, undefined);
+    assert.ok(rows.some(r => r.previous_name === "Load" || r.previous_file === "lib/lib.go"));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
+  const capped = projectSymbols([method("Load"), ...Array.from({ length: 199 }, (_, i) => method("f" + i)), renamed], []);
+  assert.equal(capped.changed_symbols_dropped, 1);
+  assert.equal(capped.changed_symbols[0].contract_id, undefined);
+});
+
+test("different declaration kinds invalidate shared IDs before the status limit", () => {
+  const row = (name, kind) => ({ name, kind, file: "a.ts", contract_changed: true, contract_id: "a".repeat(32) });
+  const filler = Array.from({ length: 199 }, (_, i) => row("f" + i, "function"));
+  for (const [a, b] of [["class", "interface"], ["interface", "class"]]) {
+    const { changed_symbols: rows, changed_symbols_dropped } = projectSymbols([row("X", a), ...filler, row("X", b)], []);
+    assert.equal(changed_symbols_dropped, 1);
+    assert.equal(rows[0].contract_id, undefined);
+    assert.equal(rows[1].contract_id, "a".repeat(32));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
 });

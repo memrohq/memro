@@ -7,6 +7,19 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- The CLI, hooks, plugin and memrod only send a saved key to its own server. Offline imports skip acknowledged batches on retry, and piped tests with an uncertain exit status show an unknown result ([#454](https://github.com/memrohq/memro/issues/454)).
+
+## [v0.1.15] - 2026-12-30
+
+This release includes `memro-cli` 0.1.23.
+
+### `memro-cli` 0.1.23
+
+- Search offline memories by meaning without Docker after a one-time model download. [#579](https://github.com/memrohq/memro/pull/579)
+- `memro release <file>` now frees a held file offline too. [#605](https://github.com/memrohq/memro/pull/605)
+- The CLI waits for confirmation before reporting that an offline memory was saved. [#593](https://github.com/memrohq/memro/pull/593)
+- `memro connect` guides you through setup. With a Memro account, `--tools lite|developer|full` chooses which tools agents see; offline setup is unaffected. [#578](https://github.com/memrohq/memro/pull/578)
+
 ## [v0.1.14] - 2026-12-27
 
 This release includes `memro-cli` 0.1.21, `memro` (Python) 0.2.5, `memro-mcp` 0.2.6 and `@memro/sdk` 0.2.3.

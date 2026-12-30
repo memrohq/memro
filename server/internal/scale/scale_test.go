@@ -81,6 +81,10 @@ func TestScale(t *testing.T) {
 		t.Fatal("requires >=1000 rows, 2 dimensions and 3 agents")
 	}
 	probe := os.Getenv("SCALE_NEIGHBORS") != ""
+	rare := os.Getenv("SCALE_RARE_ROWS") != ""
+	if rare && (!probe || os.Getenv("SCALE_WAVES") == "") {
+		t.Fatal("SCALE_RARE_ROWS requires SCALE_NEIGHBORS and SCALE_WAVES")
+	}
 	if !probe && os.Getenv("SCALE_OUT") == "" {
 		t.Fatal("use bench/scale/run.sh to select a profile directory")
 	}
@@ -222,11 +226,43 @@ func TestScale(t *testing.T) {
 		exec("ANALYZE memories; ANALYZE memory_embeddings; ANALYZE memory_keyword_stats")
 		run("after")
 		if waves > 0 {
+			foreground := small
+			var target uuid.UUID
+			var first int
+			var startLSN string
+			if rare {
+				count := setting("SCALE_RARE_ROWS", 1000000)
+				if count <= 5000 {
+					t.Fatal("rare probe needs more than 5000 common matches")
+				}
+				foreground = makeOwner("crowded")
+				// Insert the only rare match last, beyond the ordinary shortlist.
+				exec(`INSERT INTO memories(id,agent_id,tenant_id,content,memory_type,visibility,project_id)
+ SELECT gen_random_uuid(),$1,$2,'deployment report '||i,'semantic','private','board'
+ FROM generate_series(1,$3::int) i`, foreground.id, foreground.tenant, count)
+				target = uuid.New()
+				exec(`INSERT INTO memories(id,agent_id,tenant_id,content,memory_type,visibility,project_id)
+ VALUES ($1,$2,$3,'Zirconium controls billing retries','semantic','private','board')`, target, foreground.id, foreground.tenant)
+				exec("ANALYZE memories; ANALYZE memory_keyword_stats")
+				// WAL is cluster-wide. Measure only the burst on an isolated
+				// server, outside the timed calls and pool acquisition counts.
+				must(pool.QueryRow(ctx, "SELECT pg_current_wal_insert_lsn()::text").Scan(&startLSN))
+			}
 			before := pool.Stat()
 			fmt.Printf("BURST pool=%d reserve=%s\n", cfg.MaxConns, reserve)
 			tenantBursts(t, waves, agents, func(round, i int) error {
 				if i == agents {
-					eng.Cache().InvalidateAgent(small.id)
+					eng.Cache().InvalidateAgent(foreground.id)
+					if rare {
+						results, err := search(foreground, "deployment zirconium", "keyword")
+						if err != nil {
+							return err
+						}
+						if results[0].MemoryID == target.String() {
+							first++
+						}
+						return nil
+					}
 					results, err := search(small, "shard25", "hybrid")
 					if err != nil {
 						return err
@@ -255,6 +291,15 @@ func TestScale(t *testing.T) {
 				}
 			})
 			after := pool.Stat()
+			if rare {
+				var walBytes int64
+				must(pool.QueryRow(ctx, "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::text::pg_lsn)::bigint", startLSN).Scan(&walBytes))
+				fmt.Printf("BURST cluster_wal_bytes=%d\n", walBytes)
+				fmt.Printf("BURST rare rank-one=%d/%d\n", first, waves)
+				if first != waves {
+					t.Errorf("lost rare fact in %d waves", waves-first)
+				}
+			}
 			fmt.Printf("BURST acquisitions=%d waited=%d total_empty_wait=%s\n", after.AcquireCount()-before.AcquireCount(), after.EmptyAcquireCount()-before.EmptyAcquireCount(), after.EmptyAcquireWaitTime()-before.EmptyAcquireWaitTime())
 		}
 		return

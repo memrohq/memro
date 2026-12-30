@@ -98,6 +98,12 @@ func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
 		"assignee": "codex:runner", "machine": "host-a",
 	})
 	e.must(200, status, body, "assign ready task")
+	staleStatus, staleBody := taskCall(e, owner.key, "codex:old", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
+		"expected_assignee": "codex:old", "assignee": "any:codex",
+	})
+	e.must(409, staleStatus, staleBody, "a stale rollback cannot overwrite the new assignment")
+	status, body = taskCall(e, owner.key, "codex:creator", "GET", "/coordination/tasks/"+task.ID, nil)
+	e.must(200, status, body, "read assignment after stale rollback")
 	var assigned taskView
 	if err := json.Unmarshal(body, &assigned); err != nil {
 		t.Fatal(err)
@@ -117,6 +123,30 @@ func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
 		"to": "running", "attempt_id": claimed.Attempt.AttemptID,
 	})
 	e.must(200, status, body, "start assigned task")
+	_, outsider := e.newTeam()
+	for _, check := range []struct {
+		key, query string
+		want       bool
+	}{
+		{owner.key, "&include_running_titles=1", true},
+		{owner.key, "", false},
+		{outsider.key, "&include_running_titles=1", false},
+	} {
+		code, data := taskCall(e, check.key, "codex:reader", "GET", "/coordination/tasks?state=ready"+check.query, nil)
+		e.must(200, code, data, "ready tasks with optional active titles")
+		var page struct {
+			Titles []struct{ Session, Repo, Title string } `json:"running_titles"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			t.Fatal(err)
+		}
+		if (len(page.Titles) > 0) != check.want || strings.Contains(string(data), "assign before dispatch") {
+			t.Fatalf("unexpected title or leaked brief: %s", data)
+		}
+		if check.want && (page.Titles[0].Session != "codex:runner" || page.Titles[0].Repo != "memro" || page.Titles[0].Title != "unassigned task") {
+			t.Fatalf("wrong active task: %s", data)
+		}
+	}
 	status, body = taskCall(e, owner.key, "codex:creator", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
 		"assignee": "codex:other",
 	})
@@ -950,5 +980,45 @@ func TestTrustedVerifierKeyAutoApprovesReviewNone(t *testing.T) {
 	_ = json.Unmarshal(body, &got)
 	if got.State != "approved" || got.Result.Verification.SelfReported || got.Result.Verification.VerifiedBy != "memrod@trust-host" {
 		t.Fatalf("trusted verification did not auto-approve: %s", body)
+	}
+}
+
+func TestStaleTaskReturnCannotUndoPickupBySameSession(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "shared task", "brief": "retry pickup", "assignee": "codex:runner",
+	})
+	e.must(201, status, body, "create assigned task")
+	type snapshot struct {
+		Revision  *int64 `json:"assignment_revision"`
+		Assignee  string `json:"assignee"`
+		ID        string `json:"id"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	var task snapshot
+	if err := json.Unmarshal(body, &task); err != nil || task.Revision == nil {
+		t.Fatalf("missing task version: %s", body)
+	}
+	route := "/coordination/tasks/" + task.ID
+	restore := map[string]any{"assignee": "any:codex", "expected_assignee": "codex:runner", "expected_assignment_revision": *task.Revision}
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, map[string]any{"paths": []string{"cli/other.js"}})
+	e.must(200, status, body, "edit paths while pickup is being cancelled")
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, restore)
+	e.must(200, status, body, "return task with current version")
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, map[string]any{"assignee": "codex:runner", "expected_assignee": "any:codex"})
+	e.must(200, status, body, "same session picks up task again")
+	var pickup snapshot
+	if err := json.Unmarshal(body, &pickup); err != nil || pickup.Revision == nil || *pickup.Revision <= *task.Revision || pickup.UpdatedAt == "" {
+		t.Fatalf("missing new assignment version: %s", body)
+	}
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, restore)
+	e.must(409, status, body, "retry with old version must not undo new pickup")
+	status, body = taskCall(e, owner.key, "codex:runner", "GET", route, nil)
+	e.must(200, status, body, "read task after rejected retry")
+	var stored snapshot
+	if err := json.Unmarshal(body, &stored); err != nil || stored.Assignee != "codex:runner" || stored.UpdatedAt != pickup.UpdatedAt ||
+		stored.Revision == nil || *stored.Revision != *pickup.Revision {
+		t.Fatalf("stale return changed the assignment: %s", body)
 	}
 }

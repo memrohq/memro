@@ -21,10 +21,11 @@ const (
 
 // WorkingLine is one thing a task's next session should know.
 type WorkingLine struct {
-	Kind    string    `json:"kind"` // goal, decision, tried, test, step, question
-	Text    string    `json:"text"`
-	Session string    `json:"session,omitempty"`
-	At      time.Time `json:"at"`
+	Kind       string    `json:"kind"` // goal, decision, tried, test, step, question
+	Text       string    `json:"text"`
+	Session    string    `json:"session,omitempty"`
+	AuthorType string    `json:"author_type,omitempty"` // server-derived for decision lines
+	At         time.Time `json:"at"`
 }
 
 type WorkingMemory struct {

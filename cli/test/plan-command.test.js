@@ -22,7 +22,7 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
   git("remote", "add", "origin", "https://example.test/acme/shop.git");
   const thread = "019b5e8c-1c2d-7a3b-8c4d-5e6f7a8b9c0d";
   const session = "codex:" + shortSessionId(thread, "codex");
-  let saved, scope;
+  let saved, scope, exclusive = false;
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "POST") {
@@ -34,8 +34,9 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
     scope = new URL(req.url, "http://localhost").searchParams.get("repo_id");
     const file = { resource: "shop/src/cart.js" };
     res.end(JSON.stringify({ claims: [
-      saved, { ...file, session_id: session },
-      { ...file, session_id: "codex:peer" },
+      { resource: "agents/codex:editor", session_id: "codex:editor", status: { state: "working", changed_files: [{ path: "shop/src/tax.js" }] } },
+      saved, ...(!exclusive ? [{ ...file, session_id: session }] : []),
+      { ...file, session_id: "codex:peer", expires_at: new Date(Date.now() + 60000).toISOString() },
       { ...file, session_id: "codex:gone", released_at: "2000-01-01T00:00:00Z" },
       { ...file, session_id: "codex:expired", expires_at: "2000-01-01T00:00:00Z" },
       { resource: "agents/codex:finished", session_id: "codex:finished", status: { state: "finished", changed_files: [{ path: file.resource }] } },
@@ -44,16 +45,24 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
-  const stdout = await promisify(execFile)(process.execPath, [cli, "plan", "child/src/cart.js"], {
+  const plan = () => promisify(execFile)(process.execPath, [cli, "plan", "child/src/cart.js", "child/src/tax.js"], {
     cwd: home, encoding: "utf8", timeout: 15000, env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, MEMRO_HOME: home,
       MEMRO_API_URL: "http://127.0.0.1:" + server.address().port, MEMRO_API_KEY: "fixture", MEMRO_DISABLE_AUTO_UPDATE: "1",
       CODEX_THREAD_ID: thread,
     },
   });
+  const stdout = await plan();
   assert.match(stdout, /overlap with codex:peer/);
+  assert.doesNotMatch(stdout, /should go first/, "an ambiguous hold cannot establish order");
   assert.equal(stdout.includes(session), false, stdout);
   assert.doesNotMatch(stdout, /overlap with plan:|codex:gone|codex:expired|codex:finished/);
   assert.ok(saved.repo_id);
   assert.equal(scope, saved.repo_id);
+
+  exclusive = true;
+  const ordered = await plan();
+  assert.match(ordered, /codex:peer holds src\/cart\.js and should go first/);
+  assert.match(ordered, /overlap with codex:editor.*tax\.js.*coordinate via memro send/i);
+  assert.doesNotMatch(ordered, /Work on another part first/);
 });

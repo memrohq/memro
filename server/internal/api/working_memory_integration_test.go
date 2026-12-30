@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/domain"
 )
 
 // ADR 0056: a task's working memory is added to by agents, read back by the
@@ -95,5 +98,57 @@ func TestWorkingMemory(t *testing.T) {
 	}
 	if got := read(key, "shop@race"); len(got.Lines) != 20 {
 		t.Fatalf("concurrent turns: %d of 20 lines kept", len(got.Lines))
+	}
+}
+
+func TestWorkingMemoryDecisionOrigin(t *testing.T) {
+	e := setup(t)
+	owner := e.person("")
+	key := e.personalKey(owner)
+	const route = "/coordination/working-memory"
+	for _, tc := range []struct{ name, writer, session, finisher, savedBy, evidence string }{
+		{"handoff", key, "codex:worker", key, "codex:worker", "unverified"},
+		{"humanfinish", key, "codex:worker", owner.session, "codex:worker", "unverified"},
+		{"humanwriter", owner.session, "", key, "", "person"},
+		{"unlabeled", key, "", key, "", "unverified"},
+		{"transport", key, "mcp:opaque", key, "", "unverified"},
+		{"legacy", owner.session, "", owner.session, "", "unverified"},
+		{"claimedhuman", key, "dashboard", owner.session, "", "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := "tsk_" + tc.name
+			text := "Decision " + tc.name + " uses integer cents"
+			code, b := taskCall(e, tc.writer, tc.session, "POST", route, map[string]any{"key": task, "lines": []any{map[string]any{"kind": "decision", "text": text}}})
+			e.must(200, code, b, "write decision")
+			if tc.name == "legacy" {
+				// Stored before decision lines carried an authenticated author type.
+				if tag, err := e.st.Pool.Exec(t.Context(), `UPDATE working_memory SET lines = lines #- '{0,author_type}' WHERE key = $1`, task); err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("prepare legacy decision: %v", err)
+				}
+			}
+			code, b = taskCall(e, tc.finisher, "claude-code:lead", "POST", route+"/finish", map[string]any{"key": task})
+			e.must(200, code, b, "promote decision")
+			b = e.keyGet(key, "/search?mode=keyword&query="+tc.name)
+			var response domain.SearchResponse
+			if err := json.Unmarshal(b, &response); err != nil || len(response.Results) != 1 {
+				t.Fatalf("promotion recall: %s", b)
+			}
+			got := response.Results[0]
+			var label string
+			if err := e.st.Pool.QueryRow(t.Context(), `SELECT metadata->>'session' FROM memories WHERE id=$1`, got.MemoryID).Scan(&label); err != nil || label != tc.savedBy {
+				t.Errorf("decision metadata session %q, want %q: %v", label, tc.savedBy, err)
+			}
+			if got.SavedBy != tc.savedBy || got.Evidence != tc.evidence {
+				t.Errorf("origin: got %q %q, want %q %q", got.SavedBy, got.Evidence, tc.savedBy, tc.evidence)
+			}
+			if tc.savedBy != "" {
+				want := uuid.NewSHA1(uuid.NameSpaceURL, []byte("memro/session/"+tc.savedBy)).String()
+				if got.SessionID == nil || *got.SessionID != want {
+					t.Errorf("origin: expected writer conversation %s", want)
+				}
+			} else if got.SessionID != nil {
+				t.Error("origin: attributed an unlabeled decision to the finisher")
+			}
+		})
 	}
 }

@@ -21,16 +21,18 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { readCredentials } from "./keychain.js";
+import { accountConfig, readCredentials } from "./keychain.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
 import { readSeen } from "./inbox-seen.js";
-import { startMessageWake } from "./message-wake.js";
+import { createMessageWakeWorker } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
-import { createSearch } from "./local-search.js";
+import { lightSearch } from "./light-search.js";
+import { openLightStore, sqliteAvailable } from "./light-store.js";
+import { createSearch, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -60,13 +62,21 @@ export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.j
 // Nothing is ever dropped: past this many, `memro remember` suggests moving to an account.
 const WARN_AT = 50000;
 
-/** A small keyword memory that answers like the cloud's POST /memory and
- * GET /search, so the hooks and the CLI use it unchanged when offline.
- * It ranks by words (local-search.js), not by meaning as the cloud does. */
-export function createLocalMemory({ file = memoryFile(), now = () => Date.now() } = {}) {
+// Match the API's Unicode code-point limit. Most saves need no scan,
+// and even an oversized request never allocates an unbounded array.
+export const memoryMaxChars = 10_000;
+export function memoryTooLong(text) {
+  return text.length > memoryMaxChars &&
+    (text.length > 2 * memoryMaxChars || [...text].length > memoryMaxChars);
+}
+
+/** Local POST /memory and GET /search. Keyword search stays synchronous
+ * for hooks. Optional model inference runs in a separate worker. */
+export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
   let items = [];
   if (fs.existsSync(file)) {
-    try { items = JSON.parse(fs.readFileSync(file, "utf8")); } catch { items = null; }
+    const raw = fs.readFileSync(file, "utf8");
+    try { items = JSON.parse(raw); } catch { items = null; }
     if (!Array.isArray(items)) {
       // Never overwrite memories we can't read: keep the file aside and start a new one.
       const kept = `${file}.unreadable-${now()}`;
@@ -75,16 +85,23 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
       items = [];
     }
   }
-  const index = createSearch();
+  const store = sqliteAvailable() ? openLightStore(file) : null;
+  if (store) items = store.records();
+  const semantic = store && lightSearch(file, store, idleMs);
+  // One small, private repeat result per coordinator. Only cache complete
+  // local indexes. Imported validity windows require a fresh clock check.
+  const temporal = items.some(m => m.valid_from || m.valid_until);
+  let lastRecall;
+  const index = createSearch({ immutable: true }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
   // A save is acknowledged only once it is on disk: the new file is flushed before
   // it replaces the old one, and the folder after, so a crash keeps one or the other.
-  const save = () => {
+  const save = (next) => {
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true });
     const fd = fs.openSync(file + ".tmp", "w", 0o600);
     try {
-      fs.writeSync(fd, JSON.stringify(items));
+      fs.writeFileSync(fd, JSON.stringify(next));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -96,24 +113,56 @@ export function createLocalMemory({ file = memoryFile(), now = () => Date.now() 
     } catch { /* Windows can't open a folder; its rename is already durable */ }
   };
   return {
+    close() { store?.close(); return semantic?.close(); },
+    get supportsEmbeddings() { return !!semantic; },
+    get workerRunning() { return !!semantic?.running; },
+    get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
+      if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
       const item = { id: crypto.randomUUID(),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
-        content: text.slice(0, 10000), memory_type: String(type).slice(0, 40),
+        content: text, memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
-      items = [...items, item];
-      save();
+      const previous = items;
+      const next = [...previous, item];
+      if (store) {
+        const seq = store.insert(item);
+        semantic?.added(seq);
+      } else save(next);
+      lastRecall = undefined;
+      items = next;
+      index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
-    search({ query = "", limit = "10", project_id: project = "" }) {
+    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested }) {
       // This project's memories and global ones, never another project's (ADR 0044).
-      const results = index.rank(items, query, {
-        project, now: now(), limit: Math.min(Math.max(Number(limit) || 10, 1), 50),
+      const distinct = requested === "true";
+      const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
+      const ranked = scores => {
+        const results = index.rank(items, query, {
+          project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct,
+        });
+        const more = results.length > count;
+        if (more) results.pop();
+        return [200, { ...(scores && { search_mode: "hybrid" }), results, ...(distinct && { more }) }];
+      };
+      if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
+      const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
+      if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
+          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct) {
+        return Promise.resolve(structuredClone(lastRecall.result));
+      }
+      const size = items.length;
+      return semantic.scores(query).then(scores => {
+        const result = ranked(scores);
+        if (generation && scores && generation === semantic.generation && size === items.length) {
+          lastRecall = { generation, query, project, limit, distinct, result: structuredClone(result) };
+        }
+        return result;
       });
-      return [200, { results }];
     },
   };
 }
@@ -311,10 +360,17 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, out];
   }
 
-  function release({ resource, session_id: session = "default" }) {
+  function release({ resource, session_id: session = "default", lease_id: leaseID }) {
+    // `memro release` frees a stuck file by the lease ID that /active listed, as the cloud does.
+    const byID = leaseID && !resource && live().find((l) => l.id === leaseID);
+    if (byID) ({ resource, session } = byID);
     resource = normalize(resource);
     const l = alive(leases.get(resource));
-    if (!l || l.session !== session) return [404, "Active lease not found or not owned by caller"];
+    // Landing a branch supplies both forms. A delayed cleanup must not drop
+    // a replacement lease, even if the same session reclaimed the resource.
+    if (!l || l.session !== session || (leaseID != null && l.id !== leaseID)) {
+      return [404, "Active lease not found or not owned by caller"];
+    }
     if (resource.startsWith("agents/") && l.status && ["finished", "stopped", "crashed"].includes(l.status.state)) {
       history = [...history.filter((item) => item.resource !== resource), {
         lease_id: l.id, resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
@@ -362,7 +418,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   /** The batch for the cloud, and what to do with its answer. */
   // An agent's lease lasts as long as its run, so the lease ID names the run
   // and its generation. Prompting a run that ended finds no match (ADR 0050).
-  const runCard = (l, owner) => ({ agent_id: owner.agent_id, owner_id: owner.owner_id, run_id: l.id, generation: l.id, session_id: l.session });
+  const runCard = (l, owner) => ({ agent_id: owner.agent_id, owner_id: owner.owner_id, run_id: l.id, generation: l.id, session_id: l.session,
+    ...(shareIntents && l.status.attempt_id ? { attempt_id: l.status.attempt_id } : {}) });
   const isRun = (l) => l.resource === "agents/" + l.session && l.status?.state && !["finished", "stopped", "crashed"].includes(l.status.state);
 
   /** This machine's live runs, as the remote command runner checks them. */
@@ -501,7 +558,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
-  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = startMessageWake } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = createMessageWakeWorker() } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -543,7 +600,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         feed.changed();
       }
     },
-    onMessages: (intents) => {
+    onMessages: function queueWakes(intents) {
       const runs = c.controllableRuns(machine, {});
       const localSessions = new Set(runs.map((run) => run.session_id));
       const currentIDs = new Set(intents.map((item) => item.id).filter(Boolean));
@@ -561,7 +618,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         if (!seenBySession.has(target)) seenBySession.set(target, new Set(readSeen(target)));
         if (seenBySession.get(target).has(id)) pendingMessageWakes.delete(id);
       }
-      if (messageWakeBusy || !pendingMessageWakes.size) return;
+      if (messageWakeBusy || !pendingMessageWakes.size || closing) return;
       const pending = [...pendingMessageWakes.values()];
       const idleTargets = new Set(messageWakeTargets(pending, runs, seenBySession).map((run) => run.session_id));
       const candidateIntents = pending.filter((item) => idleTargets.has(/^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1]));
@@ -579,7 +636,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
           pendingMessageWakes.delete(item.id);
           settledMessageWakes.set(item.id, "unknown");
         }
-      }).finally(() => { messageWakeBusy = false; });
+      }).finally(() => {
+        messageWakeBusy = false;
+        // A second stream event can finish syncing while this worker runs.
+        // Completed IDs are gone, so drain only the newly queued messages.
+        if (pendingMessageWakes.size && !closing) queueWakes([...pendingMessageWakes.values()]);
+      });
     },
   });
   const syncMode = createSyncModeController();
@@ -613,7 +675,11 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     // not something else that took the port after it stopped.
     if (url.pathname === "/health") {
       const nonce = url.searchParams.get("nonce") || "";
-      return send(200, { ok: true, machine_id: machine, ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}) });
+      return send(200, {
+        ok: true, machine_id: machine,
+        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true }),
+        ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
+      });
     }
     if (req.method === "GET" && url.pathname === "/coordination/status" && req.headers.authorization === "Bearer " + token) {
       return send(200, { mode: c.syncMode(), machine_id: machine, last_peer_at: syncMode.peerSeenAt(), last_sync: lastSync });
@@ -637,8 +703,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       for await (const chunk of req) raw += chunk;
       try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
     }
-    const [code, out] = route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
-    send(code, out);
+    try {
+      const [code, out] = await route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
+      send(code, out);
+    } catch {
+      send(500, "Local operation failed. Check available disk space and permissions.");
+    }
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -708,10 +778,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   };
   let forcePending = false;
   let closing = false;
-  const streamTasks = new Map();
-  const streamControllers = new Map();
-  const streamCursors = new Map();
-  const streamRetryBackoffs = new Map();
+  let stream = null;
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -763,8 +830,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         retryDelay = SYNC_FAST_MS;
         const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
         c.setSyncMode(nextMode);
-        if (nextMode === "fast") ensureStreams();
-        else for (const controller of streamControllers.values()) controller.abort();
+        ensureStream(nextMode);
       } else {
         lastSync = { status: res.status, reason: rejectedEventsStatus == null
           ? "sync request was rejected"
@@ -788,71 +854,70 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (forcePending && !closing) tick(true);
     }
   };
-  const wait = (ms) => new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
-  const streamChanges = async (repoID) => {
-    const streamKey = repoID || "team";
-    while (!closing && cloud && c.syncMode() === "fast") {
-      const desired = new Set(["", ...c.projectRepoIDs()]);
-      if (!desired.has(repoID)) break;
-      const controller = new AbortController();
-      streamControllers.set(streamKey, controller);
-      const backoff = streamRetryBackoffs.get(streamKey) || createStreamRetryBackoff();
-      streamRetryBackoffs.set(streamKey, backoff);
-      let connected = false;
+  // A sender need not share a checkout with the recipient. Keep one team
+  // stream open while local agents are present, including during batch sync.
+  // A change of scope starts a fresh cursor and a catch-up sync on ready.
+  function ensureStream(mode) {
+    const wanted = mode === "fast" || c.controllableRuns(machine, {}).length > 0;
+    // The server rejects the whole subscription above 100 projects.
+    // Keep the team stream live and poll any overflow with regular sync.
+    const repos = [...new Set(c.projectRepoIDs())].sort().slice(0, 100);
+    const key = JSON.stringify(repos);
+    if (wanted && stream?.key === key) return;
+    stream?.controller.abort();
+    stream = null;
+    if (!wanted || closing || !cloud) return;
+    stream = { key, controller: new AbortController() };
+    void streamChanges(repos, stream.controller.signal);
+  }
+
+  async function streamChanges(repos, signal) {
+    const query = new URLSearchParams({ machine_id: machine });
+    for (const id of repos) query.append("repo_ids", id);
+    const backoff = createStreamRetryBackoff();
+    let cursor;
+    while (!signal.aborted) {
       try {
-        const query = new URLSearchParams({ machine_id: machine });
-        if (repoID) query.set("repo_id", repoID);
-        const cursor = streamCursors.get(streamKey);
         const headers = { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine };
         if (cursor) headers["Last-Event-ID"] = cursor;
-        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, {
-          headers,
-          signal: controller.signal,
-        });
-        if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
-        connected = true;
-        backoff.connected();
+        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, { headers, signal });
+        if (!response.ok || !response.body?.getReader) {
+          await response.body?.cancel?.();
+          throw new Error("stream unavailable");
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
-        while (!closing && c.syncMode() === "fast") {
+        while (!signal.aborted) {
           const chunk = await reader.read();
-          if (chunk.done) break;
+          if (chunk.done || signal.aborted) break;
           pending += decoder.decode(chunk.value, { stream: true });
+          pending = pending.replace(/\r\n/g, "\n");
           let boundary;
           while ((boundary = pending.indexOf("\n\n")) >= 0) {
-            const block = pending.slice(0, boundary);
+            const lines = pending.slice(0, boundary).split("\n");
             pending = pending.slice(boundary + 2);
-            const lines = block.split("\n");
-            const id = lines.find((line) => line.startsWith("id: "))?.slice(4).trim();
-            if (id) streamCursors.set(streamKey, id);
-            if (lines.some((line) => line === "event: change" || line === "event: coordination")) tick(true);
+            const id = lines.find(line => line.startsWith("id: "))?.slice(4).trim();
+            if (id) cursor = id;
+            if (lines.includes("event: ready")) backoff.connected();
+            if (lines.some(line => ["event: ready", "event: change", "event: coordination"].includes(line))) {
+              let presence = false;
+              try { presence = JSON.parse(lines.find(line => line.startsWith("data:"))?.slice(5) || "{}").kind === "presence"; }
+              catch { /* older servers send an untyped invalidation */ }
+              // Ordinary status echoes must not accelerate batch mode. Messages
+              // and commands still wake immediately, even during another sync.
+              void tick(!presence || syncMode.mode() === "fast");
+            }
           }
         }
-      } catch { /* reconnect while another machine is active */ }
-      finally {
-        if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
-      }
-      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) {
-        await wait(connected ? STREAM_RETRY_INITIAL_MS : backoff.failed());
-      }
-    }
-  };
-  function ensureStreams() {
-    if (!cloud || closing) return;
-    const desired = new Set(["", ...c.projectRepoIDs()]);
-    for (const [repoID, controller] of streamControllers) if (!desired.has(repoID === "team" ? "" : repoID)) controller.abort();
-    for (const repoID of desired) {
-      const streamKey = repoID || "team";
-      if (streamTasks.has(streamKey)) continue;
-      const task = streamChanges(repoID).finally(() => {
-        streamTasks.delete(streamKey);
-        if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) ensureStreams();
+      } catch { /* polling continues during reconnect */ }
+      if (signal.aborted) break;
+      await new Promise(resolve => {
+        const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+        const timer = setTimeout(done, backoff.failed());
+        timer.unref?.();
+        signal.addEventListener("abort", done, { once: true });
       });
-      streamTasks.set(streamKey, task);
     }
   }
   let updateTimer;
@@ -870,8 +935,10 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(wakeTimer);
     clearInterval(updateTimer);
     clearInterval(homeTimer);
-    for (const controller of streamControllers.values()) controller.abort();
+    stream?.controller.abort();
     conflictMonitor.stop();
+    startMessageWakeWorker.close?.();
+    memory?.close();
     feed.close();
     server.close(after);
     server.closeIdleConnections?.();
@@ -904,9 +971,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   // A test's coordinator outlived its temporary MEMRO_HOME and kept running (#457):
   // with its home gone there is nothing to serve or save, so it exits.
   if (onHomeGone) {
-    const home = path.join(memroHome(), ".memro");
+    // local.json holds the only credentials for reaching this coordinator.
+    // Its removal also lets Windows release SQLite before deleting the home.
+    const registration = localFile();
     homeTimer = setInterval(() => {
-      if (fs.existsSync(home)) return;
+      try { fs.statSync(registration); return; }
+      catch (err) { if (err.code !== "ENOENT") return; }
       close();
       onHomeGone();
     }, 1000);
@@ -967,9 +1037,7 @@ export async function adoptCloudClaims(cloud, c, fetchImpl = fetch, host = os.ho
 /** The cloud key memro connect saved, like the hook's loadConfig. */
 export function cloudConfig(env = process.env) {
   const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), env.MEMRO_API_KEY ? false : undefined) || {};
-  const apiKey = env.MEMRO_API_KEY || creds.api_key;
-  const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
-  return apiKey ? { api, apiKey } : null;
+  return accountConfig(creds, env);
 }
 
 // realpath: see hook.js; without it a symlinked path exited at once and never listened.

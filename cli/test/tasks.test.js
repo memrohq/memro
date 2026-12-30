@@ -318,7 +318,7 @@ test("task new --pr links the PR after creating the task, and rejects other URLs
 
 test("task done and task link call the finish and update endpoints", async () => {
   const calls = [];
-  const fetchImpl = async (url, init) => { calls.push({ method: init.method, url: url.replace("https://memro.test", ""), body: JSON.parse(init.body) }); return jsonResponse({ ok: true }); };
+  const fetchImpl = async (url, init) => { calls.push({ method: init.method, url: url.replace("https://memro.test", ""), body: JSON.parse(init.body) }); return jsonResponse(url.endsWith("/working-memory/finish") ? { promoted: 0 } : { ok: true }); };
   const opts = { api: "https://memro.test", key: "fake", fetchImpl, out: () => {} };
   await taskCommand(["done", "t1", "--pr", PR, "--commit", "abc1234"], opts);
   await taskCommand(["done", "t2", "--cancel", "--note", "superseded"], opts);
@@ -357,4 +357,53 @@ test("task add passes the requested base and test command through the CLI parser
   const land = parseArgs(["land", "--base", "release", "--test", "npm test"]);
   assert.equal(land.base, "release");
   assert.equal(land.test, "npm test");
+});
+
+test("task done reports lost decision saves without losing or repeating the task result", async () => {
+  for (const status of [0, 200, 403, 429, 503, 404]) {
+    const calls = [], warnings = [], output = [];
+    const task = { id: "tsk_abc", state: "completed" };
+    const fetchImpl = async (url) => {
+      calls.push(url);
+      if (url.endsWith("/tasks/tsk_abc/finish")) return jsonResponse(task);
+      if (!status) throw new Error("private transport detail");
+      return new Response("private server detail", { status });
+    };
+    const result = await taskCommand(["done", task.id], { api: "https://memro.test", key: "fake", fetchImpl,
+      out: value => output.push(value), warn: value => warnings.push(value) });
+    assert.deepEqual(result, task);
+    assert.deepEqual(output, [task]);
+    assert.equal(calls.length, 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /memro task retry-decisions tsk_abc/);
+    assert.doesNotMatch(warnings[0], /private/);
+  }
+});
+
+test("task done stays quiet without working memory and a retry never repeats completion", async () => {
+  const calls = [], warnings = [];
+  let state = "completed", missing = true;
+  const opts = { api: "https://memro.test", key: "fake", project: "github.com/acme/shop", out() {},
+    warn: message => warnings.push(message), fetchImpl: async (url, init) => {
+      calls.push([init.method, new URL(url).pathname, init.body && JSON.parse(init.body)]);
+      if (!url.endsWith("/working-memory/finish")) return jsonResponse({ id: "tsk_abc", state });
+      return missing ? new Response("No working memory for that key", { status: 404 }) : jsonResponse({ promoted: 1 });
+    } };
+  await taskCommand(["done", "tsk_abc"], opts);
+  assert.deepEqual(warnings, []);
+  const retry = ["retry-decisions", "tsk_abc"];
+  await assert.rejects(taskCommand(retry, opts), /working memory/i);
+  missing = false;
+  calls.length = 0;
+  await taskCommand(retry, opts);
+  assert.deepEqual(calls, [
+    ["GET", "/coordination/tasks/tsk_abc", undefined],
+    ["POST", "/coordination/working-memory/finish", { key: "tsk_abc", project_id: opts.project }],
+  ]);
+  state = "running";
+  calls.length = 0;
+  await assert.rejects(taskCommand(retry, opts), /finished task/);
+  assert.equal(calls.length, 1);
+  await assert.rejects(taskCommand([...retry, "--cancel"], opts), /Usage/);
+  assert.equal(calls.length, 1);
 });

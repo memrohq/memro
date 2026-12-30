@@ -18,7 +18,11 @@ type Config struct {
 	Port        int
 	BaseURL     string
 	DatabaseURL string
-	DBMaxConns  int32
+	// MigrateDatabaseURL, when set, runs startup migrations as a different
+	// role (the schema owner) so the server itself can run as a role that
+	// row-level security applies to (#513).
+	MigrateDatabaseURL string
+	DBMaxConns         int32
 	// DBWriteReserve connections are kept for writes: uncached searches use
 	// at most DBMaxConns - DBWriteReserve at once (#520).
 	DBWriteReserve   int
@@ -130,6 +134,7 @@ func Load() Config {
 	c := Config{
 		Port:                      envInt("PORT", 8081),
 		DatabaseURL:               os.Getenv("DATABASE_URL"),
+		MigrateDatabaseURL:        os.Getenv("MIGRATE_DATABASE_URL"),
 		DBMaxConns:                int32(envInt("DB_MAX_CONNECTIONS", 20)),
 		DBWriteReserve:            envInt("DB_WRITE_RESERVE", 0),
 		SearchOwnerLimit:          max(0, envInt("SEARCH_OWNER_LIMIT", 0)),

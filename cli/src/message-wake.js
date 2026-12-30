@@ -53,34 +53,52 @@ async function currentRun(local, expected) {
   };
 }
 
-export function startMessageWake(options, script = "./message-wake.js") {
-  return new Promise((resolve) => {
+// The coordinator serializes batches. Keep one isolated child warm during a
+// burst, then retire it. Never retry an ambiguous delivery after child exit.
+export function createMessageWakeWorker(launch = spawn) {
+  let child, idleTimer, pending;
+  const close = () => {
+    clearTimeout(idleTimer);
+    const old = child;
+    child = null;
+    old?.kill();
+    pending?.(null);
+    pending = null;
+  };
+  const wake = (options) => new Promise(resolve => {
+    if (pending) return resolve(null);
+    clearTimeout(idleTimer);
+    pending = resolve;
     try {
-      const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url))], { stdio: ["pipe", "pipe", "ignore"] });
-      let output = "";
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => { output += chunk; });
-      child.once("error", () => resolve(null));
-      child.once("close", (code) => {
-        if (code !== 0) return resolve(null);
-        try { resolve(JSON.parse(output)); } catch { resolve(null); }
-      });
-      child.stdin.on("error", () => {});
-      child.stdin.end(JSON.stringify(options));
-    } catch { resolve(null); }
+      if (!child) {
+        const worker = launch(process.execPath, [fileURLToPath(import.meta.url)], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+        child = worker;
+        const lost = () => { if (worker === child) close(); };
+        worker.once("error", lost);
+        worker.once("exit", lost);
+        worker.once("disconnect", lost);
+        worker.on("message", (outcomes) => {
+          if (worker !== child || !pending) return;
+          pending(outcomes);
+          pending = null;
+          idleTimer = setTimeout(close, 15000);
+          idleTimer.unref?.();
+        });
+      }
+      const target = child;
+      target.send(options, err => { if (err && target === child) close(); });
+    } catch { close(); }
   });
+  wake.close = close;
+  return wake;
 }
 
-async function main(stdin = process.stdin) {
-  let text = "";
-  for await (const chunk of stdin) text += chunk;
-  try {
-    const options = JSON.parse(text);
-    process.stdout.write(JSON.stringify(await messageWakeOutcomes(options.intents, options.runs, deliverToWindow, (run) => currentRun(options.local, run))));
-    return 0;
-  } catch { return 1; }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
-  main().then((code) => { process.exitCode = code; }, () => { process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href && process.send) {
+  process.on("message", async (options) => {
+    let result = null;
+    try {
+      result = await messageWakeOutcomes(options.intents, options.runs, deliverToWindow, run => currentRun(options.local, run));
+    } catch { /* unknown outcome */ }
+    if (process.connected) process.send(result);
+  });
 }
