@@ -5,8 +5,12 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"sync"
 	"testing"
+
+	"github.com/memrohq/memro/server/internal/api"
 )
 
 type listedSkill struct {
@@ -139,4 +143,77 @@ func TestBulkApprovalDoesNotIncludeSkills(t *testing.T) {
 	if err := json.Unmarshal(b, &result); err != nil || result.Count != 1 || len(result.Sample) != 1 || result.Sample[0] != "ordinary decision" {
 		t.Fatalf("preview %s: %v", b, err)
 	}
+}
+
+func TestSkillsAtCapCanReplaceButNotGrow(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.UnclaimedMaxMemories = 1 })
+	a := newAgent(t)
+	e.register(a)
+	for _, tc := range []struct {
+		name, file string
+		want       int
+	}{
+		{"deploy", "v1", 200}, {"deploy", "v2", 200}, {"other", "v3", 403},
+	} {
+		code, b := e.do(&a, "v2", "PUT", "/skills/"+tc.name, j(map[string]string{"description": "deploy", "file": tc.file}), nil)
+		e.must(tc.want, code, b, "save skill at cap")
+	}
+}
+
+func TestSkillsTopicOnlyChangesAndPromotion(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "topics", "topics": []string{"releases"}}, 200)
+	author, reader := e.person("member", team), e.person("member", team)
+	original := e.putSkill(author.key, "deploy", "v1", 200)
+	put := func(topic string, want int) string {
+		t.Helper()
+		code, b := e.do(nil, "", "PUT", "/skills/deploy", j(map[string]any{"file": "v1", "description": "Deploy the shop.", "from": "hermes", "topics": []string{topic}}), map[string]string{"Authorization": "Bearer " + author.key})
+		e.must(want, code, b, "save with topic")
+		var m struct{ ID string }
+		_ = json.Unmarshal(b, &m)
+		return m.ID
+	}
+	put("not valid", 400)
+	id := put("releases", 200)
+	if id == original || id == "" || put("releases", 200) != id {
+		t.Fatal("topic change should create exactly one revision")
+	}
+	code, b := e.do(nil, "", "POST", "/teams/"+team.String()+"/memories/"+id+"/promote", j(map[string]any{"project_id": shop, "reason": "Release process"}), map[string]string{"Authorization": "Bearer " + author.session})
+	e.must(200, code, b, "promote topic skill")
+	if got := e.skills(reader.key); len(got) != 1 || got[0].ID != id || got[0].Mine {
+		t.Fatalf("shared skills = %+v", got)
+	}
+}
+
+func TestSkillsInventoryCursor(t *testing.T) {
+	e := setup(t)
+	key := e.personalKey(e.person(""))
+	first := e.putSkill(key, "oldest", "one", 200)
+	for i := 0; i < 50; i++ {
+		e.putSkill(key, fmt.Sprintf("new-%d", i), "new", 200)
+	}
+	type page struct {
+		Skills []listedSkill
+		Next   string `json:"next_cursor"`
+	}
+	read := func(route string) page {
+		t.Helper()
+		var p page
+		if err := json.Unmarshal(e.keyGet(key, route), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := read("/skills")
+	if len(p.Skills) != 50 || p.Next == "" {
+		t.Fatal("missing cursor")
+	}
+	e.putSkill(key, "later", "late", 200)
+	p = read("/skills?cursor=" + url.QueryEscape(p.Next))
+	if len(p.Skills) != 1 || p.Skills[0].ID != first || p.Next != "" {
+		t.Fatalf("last page = %+v", p)
+	}
+	code, b := e.do(nil, "", "GET", "/skills?cursor=invalid", nil, map[string]string{"Authorization": "Bearer " + key})
+	e.must(400, code, b, "bad inventory cursor")
 }

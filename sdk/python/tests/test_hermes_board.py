@@ -151,6 +151,9 @@ def test_a_skill_the_agent_wrote_is_saved(tmp_path):
 
 
 @pytest.mark.parametrize("field, expected", [
+    ('description: "Deploy #1." # comment', "Deploy #1."),
+    ("description: >- # scope\n  Deploy #1.", "Deploy #1."),
+    ("description: Deploy # scope", "Deploy"),
     ("description: Deploy: the shop", "Deploy: the shop"),
     ('description: "Say \\"hi\\" first"', 'Say "hi" first'),
     ("description: 'It''s ours'", "It's ours"),

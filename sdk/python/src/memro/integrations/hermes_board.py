@@ -166,7 +166,13 @@ def skill_description(text: str) -> str:
     found = re.search(r"^description:(.*(?:\n(?:[ \t]+\S.*|[ \t]*$))*)", front.group(1), re.M) if front else None
     if not found:
         return ""
-    value = " ".join(re.sub(r"^\s*[|>][+-]?\d?[ \t]*\n", "", found.group(1)).split())
+    first, *rest = found.group(1).split("\n")
+    first = first.strip()
+    quoted = re.match(r"""^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?=[ \t]+#|$)""", first)
+    first = quoted.group(0) if quoted else re.sub(r"(?:^|[ \t])#.*", "", first).strip()
+    if re.fullmatch(r"[|>][+-]?\d?", first):
+        first = ""
+    value = " ".join(" ".join([first, *rest]).split())
     if len(value) > 1 and value[0] == value[-1] == '"':
         try:
             return str(json.loads(value))

@@ -135,3 +135,51 @@ test("sync and remove leave linked destinations alone", { skip: process.platform
   assert.match(read("original", mine.name, "SKILL.md"), /Run the tests/);
   assert.throws(() => installSkill(tool, { ...mine, name: "../bad" }), /Invalid skill name/);
 });
+
+test("comments after YAML values stay out of the installed name and description", () => {
+  for (const description of ['"Deploy #1." # note', "'Deploy #1.' # note", ">- # when\n  Deploy #1."]) {
+    const parsed = parseSkill("---\nname: deploy # note\ndescription: " + description + "\n---\nShip.");
+    assert.deepEqual(parsed, { name: "deploy", description: "Deploy #1.", body: "Ship." });
+  }
+  assert.match(safeSkill({ ...mine, file: "\n".repeat(32000) + "  ~~~ !\nx\n~~~" }), /~~~\nx/);
+});
+
+test("bare folders, installed fallback, ambiguous copies and topic flags", async t => {
+  const cwd = process.cwd();
+  process.chdir(home);
+  t.after(() => process.chdir(cwd));
+  const request = server([]);
+  fs.mkdirSync(at("deploy-shop"));
+  write(at(".claude", "skills", mine.name, "SKILL.md"), FILE);
+  await skillsCommand(["add", mine.name], { request, tools, out });
+  assert.equal(request.calls[0].json.from, "claude-code");
+  write(at(mine.name, "SKILL.md"), FILE + "new version");
+  await assert.rejects(skillsCommand(["add", mine.name], { request, tools, out }), /different versions/);
+  const { parseArgs } = await import("../src/cli.js");
+  const args = parseArgs(["skills", "add", mine.name, "--topic", "ship", "--topic", "ops"]).args;
+  await skillsCommand(args, { request, tools: [], out });
+  assert.deepEqual(request.calls.at(-1).json.topics, ["ship", "ops"]);
+  assert.match(request.calls.at(-1).json.file, /new version/);
+  await assert.rejects(skillsCommand(["add", mine.name, "--topic"], { request, tools, out }), /Usage/);
+});
+
+test("approval previews the installed description even on a later inventory page", async () => {
+  const skill = { ...mine, description: "Runs for every change." };
+  const fallback = server([skill]);
+  const request = async (route, opts) => {
+    if (route === "/skills") return { ok: true, data: { skills: [theirs], next_cursor: "page+2" } };
+    return fallback(route === "/skills?cursor=page%2B2" ? "/skills" : route, opts);
+  };
+  await skillsCommand(["share", mine.name, "--reason", "deploy"], { request, tools, out, person: "user", project: "p1",
+    ask: async () => { assert.equal(said[0], safeSkill(skill, "a teammate")); return "no"; } });
+  assert.equal(said.at(-1), "Not shared.");
+});
+
+test("remove recognizes an older version only for the same owner", async () => {
+  const skill = { ...mine, owner: "account-A" };
+  installSkill(tools[0], skill);
+  installSkill(tools[1], { ...skill, owner: "account-B" });
+  installSkill(tools[2], { ...skill, mine: false });
+  await skillsCommand(["remove", mine.name], { request: server([{ ...skill, id: "new" }]), tools, out });
+  assert.deepEqual(tools.map(tool => fs.existsSync(path.join(tool.into, mine.name, "SKILL.md"))), [false, true, true]);
+});

@@ -143,7 +143,7 @@ Usage
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
   npx memro-cli skills       List your agent skills; \`skills sync\` installs them in
                              Claude Code, Codex and Hermes (--team: your team's too)
-  npx memro-cli skills add <name|folder>
+  npx memro-cli skills add <name|folder> [--topic <name>]
                              Save a skill's SKILL.md so your other tools get it
   npx memro-cli skills share <name> --reason "<why>" | remove <name>
   npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
@@ -261,7 +261,7 @@ export function parseArgs(argv) {
       opts.inlineProjectKey = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
-    } else if (a.startsWith("--") && opts.command === "skills" && ["--team", "--project", "--reason"].includes(a)) {
+    } else if (a.startsWith("--") && opts.command === "skills" && ["--team", "--project", "--reason", "--topic"].includes(a)) {
       opts.args.push(a);
     } else if (opts.command === "share" && ["--project", "--topic", "--all", "--team", "--confirm", "--undo"].includes(a)) {
       opts.args.push(a);

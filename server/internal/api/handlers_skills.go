@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,7 +40,10 @@ type skill struct {
 // A version already shared with a team stays as it was shared.
 func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
-	var sk skill
+	var sk struct {
+		skill
+		Topics []string `json:"topics"`
+	}
 	if err := decodeJSON(body(r), &sk); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
@@ -62,7 +66,13 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnprocessableEntity, "This skill looks like it contains a secret, so it was not saved")
 		return
 	}
-	mine, err := s.store.ListSkills(r.Context(), a.ID, a.TenantID, nil, maxSkills)
+	topics, err := memoryTopics(sk.Topics)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	growth := 1
+	mine, err := s.store.ListSkills(r.Context(), a.ID, a.TenantID, nil, maxSkills, nil)
 	if err != nil {
 		slog.Error("list skills", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to retrieve skills")
@@ -73,7 +83,10 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		if old.Name != sk.Name {
 			continue
 		}
-		if old == sk {
+		if mine[i].TeamID == nil {
+			growth = 0
+		}
+		if old == sk.skill && slices.Equal(mine[i].Topics, topics) {
 			writeJSON(w, http.StatusOK, mine[i])
 			return
 		}
@@ -81,23 +94,26 @@ func (s *Server) saveSkill(w http.ResponseWriter, r *http.Request) {
 		// version determines whether this request changes anything.
 		break
 	}
-	meta, err := json.Marshal(map[string]any{"source": domain.SkillSource, "skill": sk})
+	meta, err := json.Marshal(map[string]any{"source": domain.SkillSource, "skill": sk.skill})
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to store skill")
 		return
 	}
-	now := time.Now().UTC()
+
 	content := "Skill " + sk.Name + ": " + sk.Description
 	m := &domain.Memory{
 		ID: uuid.New(), AgentID: a.ID, TenantID: a.TenantID, Content: content,
-		MemoryType: domain.Procedural, Visibility: domain.Private, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
+		MemoryType: domain.Procedural, Visibility: domain.Private, Topics: topics,
 		Confidence: 1, EntityTags: extract.Entities(content), RelationshipTypes: []string{}, Metadata: meta,
 	}
-	if !s.prepareMemory(w, r, a, m) {
+	if !s.prepareMemoryGrowth(w, r, a, m, growth) {
 		return
 	}
 	// Not saveMemory: a new version with the same description is no duplicate.
-	if err := s.store.SaveSkill(r.Context(), m, sk.Name, maxSkills); errors.Is(err, store.ErrSkillLimit) {
+	if err := s.store.SaveSkill(r.Context(), m, sk.Name, maxSkills, growth == 0); errors.Is(err, store.ErrSkillChanged) {
+		httpError(w, http.StatusConflict, "Skill changed while saving. Retry the upload.")
+		return
+	} else if errors.Is(err, store.ErrSkillLimit) {
 		httpError(w, http.StatusConflict, "You have 500 skills saved. Delete one first.")
 		return
 	} else if err != nil {
@@ -121,7 +137,19 @@ func skillOf(m *domain.Memory) skill {
 // person shared with the team, newest first.
 func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
-	mems, err := s.store.ListSkills(r.Context(), a.ID, a.TenantID, a.readTeam(), maxSkills)
+	const pageSize = 50
+	var before *store.SkillCursor
+	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+		date, key, _ := strings.Cut(cursor, "_")
+		at, err := time.Parse(time.RFC3339Nano, date)
+		id, idErr := uuid.Parse(key)
+		if err != nil || idErr != nil {
+			httpError(w, http.StatusBadRequest, "Invalid skill cursor")
+			return
+		}
+		before = &store.SkillCursor{CreatedAt: at, ID: id}
+	}
+	mems, err := s.store.ListSkills(r.Context(), a.ID, a.TenantID, a.readTeam(), pageSize+1, before)
 	if err != nil {
 		slog.Error("list skills", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to retrieve skills")
@@ -131,13 +159,27 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 		ID     uuid.UUID  `json:"id"`
 		TeamID *uuid.UUID `json:"team_id,omitempty"`
 		Mine   bool       `json:"mine"`
+		Owner  string     `json:"owner,omitempty"`
+		Topics []string   `json:"topics,omitempty"`
 		skill
+	}
+	next := ""
+	if len(mems) > pageSize {
+		mems = mems[:pageSize]
+		last := mems[pageSize-1]
+		next = last.CreatedAt.UTC().Format(time.RFC3339Nano) + "_" + last.ID.String()
 	}
 	out := []row{}
 	for i := range mems {
 		if sk := skillOf(&mems[i]); skillName.MatchString(sk.Name) {
-			out = append(out, row{mems[i].ID, mems[i].TeamID, mems[i].AgentID == a.ID, sk})
+			m := &mems[i]
+			item := row{ID: m.ID, TeamID: m.TeamID, Mine: m.AgentID == a.ID && m.TenantID == a.TenantID, Topics: m.Topics, skill: sk}
+			if item.Mine {
+				// Stable across versions, never attached to a teammate's copy.
+				item.Owner = uuid.NewSHA1(a.TenantID, []byte("skills/"+a.ID)).String()
+			}
+			out = append(out, item)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"skills": out})
+	writeJSON(w, http.StatusOK, map[string]any{"skills": out, "next_cursor": next})
 }

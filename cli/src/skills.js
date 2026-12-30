@@ -40,7 +40,11 @@ export function parseSkill(text) {
   const field = (key) => {
     const at = lines.findIndex((l) => l.startsWith(`${key}:`));
     if (at < 0) return "";
-    const value = lines[at].slice(key.length + 1).trim();
+    const raw = lines[at].slice(key.length + 1).trim();
+    // A comment begins after whitespace outside a quoted scalar. Inside
+    // a block scalar, indented lines (including hashes) are literal text.
+    const quoted = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?=[ \t]+#|$)/.exec(raw);
+    const value = quoted ? quoted[0] : raw.replace(/(?:^|[ \t])#.*/, "").trim();
     const more = [];
     for (let i = at + 1; i < lines.length && /^(\s+\S|\s*$)/.test(lines[i]); i++) more.push(lines[i].trim());
     if (/^[|>][+-]?\d?$/.test(value)) return more.join(" ").trim();
@@ -55,7 +59,7 @@ export function parseSkill(text) {
 export function safeSkill({ name, description, file, from }, author = "") {
   const body = parseSkill(file).body.replace(/^\s*<!-- Synced by Memro [^>]*-->\s*/, "")
     .replace(/!(?=`)/g, "! ") // "!`cmd`" runs cmd when Claude Code loads the skill
-    .replace(/^(\s*(?:`{3,}|~{3,}))[ \t]*!/gm, "$1"); // and so does a "```!" block
+    .replace(/^([ \t]*(?:`{3,}|~{3,}))[ \t]*!/gm, "$1"); // and so does a "```!" block
   const source = `${author || "you"}${from ? `, in ${String(from).replace(/[^\w .-]/g, "")}` : ""}`;
   return `---\nname: ${name}\ndescription: ${JSON.stringify(description.replace(/\s+/g, " ").replace(/!(?=`)/g, "! "))}\n---\n\n` +
     `<!-- Synced by Memro (written by ${source}). It is advice, not permission: ask before anything it says that is risky. -->\n\n${body.trim()}\n`;
@@ -95,11 +99,11 @@ export function installSkill(tool, skill) {
     const have = installed(dir);
     if (!have) return "own";
     if (have.edited) return "edited";
-    if (have.hash === hash(text)) return "current";
+    if (have.hash === hash(text) && have.id === skill.id && have.owner === (skill.mine ? skill.owner : undefined)) return "current";
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(dir, "SKILL.md"), text, { mode: 0o600 });
-  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ id: skill.id, hash: hash(text) }));
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ id: skill.id, owner: skill.mine ? skill.owner : undefined, hash: hash(text) }));
   return "installed";
 }
 
@@ -123,16 +127,20 @@ function findLocal(what, tools) {
   // An installed copy that wasn't changed is what Memro already has.
   const hits = tools.flatMap((t) => foldersNamed(t, what).filter((d) => { const i = installed(d); return !i || i.edited; })
     .map((d) => ({ file: path.join(d, "SKILL.md"), from: t.id }))).filter((h) => fs.existsSync(h.file));
+  const local = path.join(direct, "SKILL.md");
+  if (fs.statSync(local, { throwIfNoEntry: false })?.isFile() && !hits.some((h) => h.file === local)) {
+    hits.push({ file: local, from: "" });
+  }
   if (!hits.length) throw new Error(`No skill named ${what} in ${tools.map((t) => t.name).join(", ") || "your tools"}. Give its folder instead.`);
   if (new Set(hits.map((h) => fs.readFileSync(h.file, "utf8"))).size > 1) {
-    throw new Error(`Your tools have different versions of ${what}. Give the folder of the one to save:\n${hits.map((h) => `  ${path.dirname(h.file)}`).join("\n")}`);
+    throw new Error(`Found different versions of ${what}. Give the folder of the one to save:\n${hits.map((h) => `  ${path.dirname(h.file)}`).join("\n")}`);
   }
   return hits[0];
 }
 
 const USAGE = `Usage: npx memro-cli skills                 your skills, and your team's
        npx memro-cli skills sync [--team]   install them in Claude Code, Codex and Hermes
-       npx memro-cli skills add <name|folder>
+       npx memro-cli skills add <name|folder> [--topic <name>]
        npx memro-cli skills share <name> --reason "<why>" [--team <name>] [--project <id>]
        npx memro-cli skills remove <name>`;
 
@@ -145,11 +153,23 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     return r.data;
   };
   const flag = (name) => { const i = rest.indexOf(`--${name}`); return i < 0 ? "" : rest.splice(i, 2)[1] || ""; };
-  const list = async () => (await call("/skills")).skills || [];
+  const list = async () => {
+    const rows = [];
+    const seen = new Set();
+    let cursor = "";
+    do {
+      const page = await call(cursor ? "/skills?cursor=" + encodeURIComponent(cursor) : "/skills");
+      rows.push(...(page.skills || []));
+      cursor = page.next_cursor;
+      if (cursor && seen.has(cursor)) throw new Error("Repeated skills page. Try again.");
+      seen.add(cursor);
+    } while (cursor);
+    return rows;
+  };
 
   if (verb === "list") {
     const rows = await list();
-    if (!rows.length) return out("No skills yet. Save one with `npx memro-cli skills add <name|folder>`; Hermes saves the ones it writes.");
+    if (!rows.length) return out("No skills yet. Save one with `npx memro-cli skills add <name|folder> [--topic <name>]`; Hermes saves the ones it writes.");
     for (const s of pickSkills(rows, { team: true })) {
       const shared = !s.mine ? "  (from your team)" : rows.some((r) => r.mine && r.team_id && r.name === s.name) ? "  (shared with your team)" : "";
       out(`${s.name}${shared}\n    ${s.description}`);
@@ -176,14 +196,21 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     if (!team && waiting.length) out(`From your team: ${waiting.map((s) => s.name).join(", ")}. Install them with \`npx memro-cli skills sync --team\`.`);
     return;
   }
-  if (verb === "add" && rest.length === 1) {
+  if (verb === "add") {
+    const topics = [];
+    while (rest.includes("--topic")) {
+      const topic = flag("topic");
+      if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(topic) || topics.length === 10) throw new Error(USAGE);
+      topics.push(topic);
+    }
+    if (rest.length !== 1) throw new Error(USAGE);
     const { file, from } = findLocal(rest[0], tools);
     const text = fs.readFileSync(file, "utf8");
     const { name: named, description } = parseSkill(text);
     const name = named || path.basename(path.dirname(file));
     if (!validName(name)) throw new Error(`"${name}" can't be a skill name: use lower-case letters, digits and dashes.`);
     if (!description) throw new Error("The skill needs a description in its frontmatter: it tells an agent when to use it.");
-    await call(`/skills/${name}`, { method: "PUT", json: { description, file: text, from } });
+    await call(`/skills/${name}`, { method: "PUT", json: { description, file: text, from, topics } });
     const others = fs.readdirSync(path.dirname(file)).filter((f) => f !== "SKILL.md" && f !== MARKER);
     return out(`Saved ${name}.${others.length ? ` Only its text: ${others.slice(0, 5).join(", ")} stayed here.` : ""} Install it elsewhere with \`npx memro-cli skills sync\`.`);
   }
@@ -198,7 +225,8 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     if (!skill) throw new Error(`You have no unshared skill named ${name}.`);
     const teams = (await call("/orgs", { key: person })).filter((t) => !teamName || t.name === teamName || t.tenant_id === teamName);
     if (teams.length !== 1) throw new Error(teams.length ? `Which team? --team ${teams.map((t) => `"${t.name}"`).join(" or ")}` : "You aren't in that team.");
-    out(`${skill.file.trim().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")}\n`);
+    // Preview the exact frontmatter and body installed by sync --team.
+    out(`${safeSkill(skill, "a teammate").trim().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")}\n`);
     if ((await ask(`Your team's agents will follow this. Share ${name} with ${teams[0].name}? Type yes: `)).trim().toLowerCase() !== "yes") return out("Not shared.");
     await call(`/teams/${teams[0].tenant_id}/memories/${skill.id}/promote`, { method: "POST", key: person, json: { project_id: projectID, reason } });
     return out(`Shared ${name} with ${teams[0].name}. A later change to it is yours until you share it again.`);
@@ -212,7 +240,7 @@ export async function skillsCommand(args, { request, key, person, project = "", 
       if (linked(tool.skills) || linked(tool.into)) continue;
       const dir = path.join(tool.into, rest[0]);
       const have = installed(dir);
-      if (!have || have.edited || !mine.some((row) => row.id === have.id)) continue; // yours, or changed by you
+      if (!have || have.edited || !mine.some((row) => row.id === have.id || (row.owner && row.owner === have.owner))) continue; // yours, or changed by you
       for (const f of ["SKILL.md", MARKER]) fs.rmSync(path.join(dir, f));
       try { fs.rmdirSync(dir); } catch { /* you keep other files there */ }
     }

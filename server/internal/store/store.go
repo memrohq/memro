@@ -627,10 +627,11 @@ func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUI
 }
 
 var ErrSkillLimit = errors.New("skill limit reached")
+var ErrSkillChanged = errors.New("private skill changed during save")
 
 // SaveSkill serializes an owner's uploads. Never archive a version promoted
 // while the request was in flight, or leave two private versions on a race.
-func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, limit int) error {
+func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, limit int, replacing bool) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
 			return err
@@ -646,6 +647,14 @@ func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, li
 		if err != nil {
 			return err
 		}
+		// Quota was checked without holding a database connection. If the
+		// private copy was promoted or removed, a zero-growth check no
+		// longer covers this write. Retry with a fresh inventory.
+		if replacing && len(ids) == 0 {
+			return ErrSkillChanged
+		}
+		now := time.Now().UTC()
+		m.CreatedAt, m.DocumentDate, m.LastAccessedAt = now, now, now
 		for _, id := range ids {
 			if _, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, "a newer version of the skill"); err != nil {
 				return err
@@ -662,18 +671,27 @@ func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, li
 	})
 }
 
+type SkillCursor struct {
+	CreatedAt time.Time
+	ID        uuid.UUID
+}
+
 // ListSkills returns the skills an agent saved (domain.SkillSource), and those
 // its team shares, newest first, up to limit.
-func (s *Store) ListSkills(ctx context.Context, agentID string, tenantID uuid.UUID, team *domain.TeamScope, limit int) ([]domain.Memory, error) {
+func (s *Store) ListSkills(ctx context.Context, agentID string, tenantID uuid.UUID, team *domain.TeamScope, limit int, before *SkillCursor) ([]domain.Memory, error) {
 	args := []any{agentID, tenantID, domain.SkillSource}
 	owner := "(memories.agent_id = $1 AND memories.tenant_id = $2)"
 	if team != nil {
 		owner = "(" + owner + " OR (" + team.SharedSQL("memories.", &args) + "))"
 	}
+	if before != nil {
+		args = append(args, before.CreatedAt, before.ID)
+		owner += fmt.Sprintf(" AND (memories.created_at, memories.id) < ($%d, $%d)", len(args)-1, len(args))
+	}
 	args = append(args, limit)
 	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
 		WHERE `+owner+` AND metadata->>'source' = $3
-		ORDER BY created_at DESC LIMIT $`+fmt.Sprint(len(args)), args...))
+		ORDER BY created_at DESC, id DESC LIMIT $`+fmt.Sprint(len(args)), args...))
 }
 
 // ListMemoriesAsOf returns what the agent knew at asOf: memories created by
