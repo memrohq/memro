@@ -129,32 +129,33 @@ type CoordinationWorker struct {
 	LeaseExpiresAt time.Time    `json:"lease_expires_at"`
 }
 type Task struct {
-	ID             string           `json:"id"`
-	Repo           string           `json:"repo"`
-	Paths          []string         `json:"paths"`
-	Title          string           `json:"title"`
-	Brief          string           `json:"brief"`
-	State          string           `json:"state"`
-	After          []string         `json:"after"`
-	Base           string           `json:"base"`
-	Assignee       string           `json:"assignee"`
-	Machine        *string          `json:"machine"`
-	Review         string           `json:"review"`
-	Reviewer       *string          `json:"reviewer"`
-	RetryPolicy    TaskRetryPolicy  `json:"retry_policy"`
-	TestCommand    *string          `json:"test_command"`
-	Requires       TaskRequirements `json:"requires"`
-	Attempt        *TaskAttempt     `json:"attempt"`
-	Question       *TaskQuestion    `json:"question"`
-	Result         *TaskResult      `json:"result"`
-	BlockedReason  *string          `json:"blocked_reason"`
-	CreatedBy      TaskActor        `json:"created_by"`
-	CreatedAt      time.Time        `json:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at"`
-	ScopeKey       string           `json:"-"`
-	TeamID         *uuid.UUID       `json:"-"`
-	CurrentAttempt string           `json:"-"`
-	Overlaps       []TaskOverlap    `json:"overlaps,omitempty"`
+	AssignmentRevision int64            `json:"assignment_revision"`
+	ID                 string           `json:"id"`
+	Repo               string           `json:"repo"`
+	Paths              []string         `json:"paths"`
+	Title              string           `json:"title"`
+	Brief              string           `json:"brief"`
+	State              string           `json:"state"`
+	After              []string         `json:"after"`
+	Base               string           `json:"base"`
+	Assignee           string           `json:"assignee"`
+	Machine            *string          `json:"machine"`
+	Review             string           `json:"review"`
+	Reviewer           *string          `json:"reviewer"`
+	RetryPolicy        TaskRetryPolicy  `json:"retry_policy"`
+	TestCommand        *string          `json:"test_command"`
+	Requires           TaskRequirements `json:"requires"`
+	Attempt            *TaskAttempt     `json:"attempt"`
+	Question           *TaskQuestion    `json:"question"`
+	Result             *TaskResult      `json:"result"`
+	BlockedReason      *string          `json:"blocked_reason"`
+	CreatedBy          TaskActor        `json:"created_by"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
+	ScopeKey           string           `json:"-"`
+	TeamID             *uuid.UUID       `json:"-"`
+	CurrentAttempt     string           `json:"-"`
+	Overlaps           []TaskOverlap    `json:"overlaps,omitempty"`
 }
 type TaskEvent struct {
 	ID        string    `json:"id"`
@@ -208,13 +209,13 @@ func legalTaskTransition(from, to string) bool {
 	return false
 }
 
-const taskColumns = `id,scope_key,team_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at`
+const taskColumns = `id,scope_key,team_id,repo,paths,title,brief,state,after_tasks,base,assignee,machine,review,reviewer,retry_policy,requires,test_command,question,result,blocked_reason,created_by,current_attempt_id,created_at,updated_at,assignment_revision`
 
 func scanTask(row pgx.Row) (*Task, string, error) {
 	t := new(Task)
 	var deps, policy, requires, question, result, creator []byte
 	var attemptID *string
-	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Paths, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt)
+	err := row.Scan(&t.ID, &t.ScopeKey, &t.TeamID, &t.Repo, &t.Paths, &t.Title, &t.Brief, &t.State, &deps, &t.Base, &t.Assignee, &t.Machine, &t.Review, &t.Reviewer, &policy, &requires, &t.TestCommand, &question, &result, &t.BlockedReason, &creator, &attemptID, &t.CreatedAt, &t.UpdatedAt, &t.AssignmentRevision)
 	if err != nil {
 		return nil, "", err
 	}
@@ -808,7 +809,7 @@ func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 
 // UpdateTaskAssignment changes the owner of a task before a worker starts it.
 // The assignment event is written in the same transaction as the update.
-func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, expectedUpdatedAt *time.Time, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
+func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, expectedRevision *int64, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -826,7 +827,7 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	}
 	// Compare under the row lock. A cancelled pickup must not undo a
 	// reassignment that arrived while it was preparing the task.
-	if (expectedAssignee != nil && t.Assignee != *expectedAssignee) || (expectedUpdatedAt != nil && !t.UpdatedAt.Equal(*expectedUpdatedAt)) {
+	if (expectedAssignee != nil && t.Assignee != *expectedAssignee) || (expectedRevision != nil && t.AssignmentRevision != *expectedRevision) {
 		return nil, ErrTaskClaimConflict
 	}
 	newAssignee := t.Assignee
@@ -840,7 +841,7 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	// Return our own version, even if another writer takes the row as soon
 	// as we commit. A retry must never refer to a later pickup by this owner.
 	updated, attemptID, err := scanTask(tx.QueryRow(ctx, `UPDATE coordination_tasks
-        SET assignee=$3,machine=$4,updated_at=GREATEST(clock_timestamp(),updated_at + interval '1 microsecond')
+        SET assignee=$3,machine=$4,updated_at=clock_timestamp()
         WHERE scope_key=$1 AND id=$2 RETURNING `+taskColumns, scope, id, newAssignee, newMachine))
 	if err != nil {
 		return nil, err

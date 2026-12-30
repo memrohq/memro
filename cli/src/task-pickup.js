@@ -61,13 +61,14 @@ function canStart(state, now) {
 
 // A failed return belongs to one version of a ready assignment. Never
 // retry it after another assignment, even back to the same session.
-const returnKey = task => "task-return " + task.id + " " + task.updated_at;
-const pendingReturn = (session, task) => task.assignee === session && task.updated_at && sighted(session, returnKey(task));
+const assignmentVersion = task => task.assignment_revision ?? task.updated_at;
+const returnKey = task => "task-return " + task.id + " " + assignmentVersion(task);
+const pendingReturn = (session, task) => task.assignee === session && assignmentVersion(task) != null && sighted(session, returnKey(task));
 
 async function returnTask(api, session, task, assignee) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session, expected_updated_at: task.updated_at }, "PUT");
+      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session, expected_assignment_revision: task.assignment_revision }, "PUT");
       return;
     } catch (err) {
       // A missing or reassigned task is no longer ours to return.
@@ -75,7 +76,7 @@ async function returnTask(api, session, task, assignee) {
       if (err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) break;
     }
   }
-  if (task.updated_at) firstSighting(session, returnKey(task));
+  if (assignmentVersion(task) != null) firstSighting(session, returnKey(task));
 }
 
 /** Start this window's next task, or return null. Only a task from the
@@ -121,7 +122,7 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
           await abandon();
           continue;
         }
-        assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_updated_at: current.updated_at }, "PUT");
+        assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_assignment_revision: task.assignment_revision }, "PUT");
       }
     } catch {
       await abandon();

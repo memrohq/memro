@@ -311,7 +311,7 @@ test("cancelling pickup cannot undo a newer assignment", async () => {
 
 test("a rejected wake retries a failed return on the next idle check without waking twice", async () => {
   await event("Stop");
-  tasks = [any({ updated_at: "2026-12-30T00:00:00Z" })];
+  tasks = [any({ assignment_revision: 1, updated_at: "2026-12-30T00:00:00Z" })];
   const real = globalThis.fetch;
   let returns = 0;
   globalThis.fetch = async (url, init) => {
@@ -323,6 +323,7 @@ test("a rejected wake retries a failed return on the next idle check without wak
   await wake({ status: "working" });
   assert.equal(returns, 2);
   assert.equal(tasks[0].assignee, A);
+  Object.assign(tasks[0], { paths: ["other.js"], updated_at: "2026-12-30T00:00:03Z" });
   assert.deepEqual((await wake()).prompts, []);
   assert.equal(returns, 3);
   assert.equal(tasks[0].assignee, "any:claude");
@@ -350,26 +351,26 @@ test("a confirmed reassignment conflict ends cleanup immediately", async () => {
 
 test("a lost return response cannot undo a later pickup by the same session", async () => {
   await event("Stop");
-  tasks = [any({ updated_at: "2026-12-30T00:00:00Z" })];
+  tasks = [any({ assignment_revision: 1, updated_at: "2026-12-30T00:00:00Z" })];
   const real = globalThis.fetch;
   const returns = [];
   globalThis.fetch = async (url, init) => {
     if (init?.method !== "PUT") return real(url, init);
     const body = JSON.parse(init.body);
     if (body.assignee === A) {
-      tasks[0].updated_at = "2026-12-30T00:00:01Z";
+      tasks[0].assignment_revision = 2;
       return real(url, init);
     }
-    returns.push(body.expected_updated_at);
+    returns.push(body.expected_assignment_revision);
     if (returns.length === 1) {
       await real(url, init);
-      Object.assign(tasks[0], { assignee: A, updated_at: "2026-12-30T00:00:02Z" });
+      Object.assign(tasks[0], { assignee: A, assignment_revision: 4 });
       throw new Error("response lost");
     }
-    if (body.expected_updated_at && body.expected_updated_at !== tasks[0].updated_at) return new Response("", { status: 409 });
+    if (body.expected_assignment_revision && body.expected_assignment_revision !== tasks[0].assignment_revision) return new Response("", { status: 409 });
     return real(url, init);
   };
   await wake({ status: "working" });
   assert.equal(tasks[0].assignee, A);
-  assert.deepEqual(returns, ["2026-12-30T00:00:01Z", "2026-12-30T00:00:01Z"]);
+  assert.deepEqual(returns, [2, 2]);
 });

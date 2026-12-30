@@ -894,7 +894,8 @@ These are self-reported hints. Assignment and claim checks still apply.
 To change a queued or ready task's owner, send `assignee` and optionally
 `machine`. Include `expected_assignee` with `assignee` to update only if the
 current owner still matches. To guard against another pickup by that same
-owner, also pass the task's last `updated_at` as `expected_updated_at`.
+owner, also pass the task's `assignment_revision` as `expected_assignment_revision`.
+The revision advances on assignee or machine writes. A paths edit leaves it unchanged.
 The server checks both under the same row lock. A mismatch returns HTTP 409
 and leaves the task unchanged. Automatic pickup uses both checks.
 Send dependency or path changes in a separate request.
