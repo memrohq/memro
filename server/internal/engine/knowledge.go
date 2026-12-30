@@ -125,6 +125,9 @@ type factSlot struct {
 // factSlots returns every (subject, value) pair the slot patterns and the
 // "key: value" form find in a cleaned sentence.
 func factSlots(s string) []factSlot {
+	// A consolidated lesson labels its body. Compare the actual fact
+	// inside it, never all lessons as values of one shared key.
+	s = strings.TrimPrefix(s, "lesson: ")
 	var out []factSlot
 	for i, re := range reSlotPatterns {
 		if m := re.FindStringSubmatch(s); len(m) >= 3 && strings.TrimSpace(m[1]) != "" {

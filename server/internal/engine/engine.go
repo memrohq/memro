@@ -1497,10 +1497,10 @@ func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID u
 
 // --- Evolution ----------------------------------------------------------------
 
-// Bounds on one Evolve run, so its cost doesn't grow with the agent's history.
+// Bounds on source rows processed and written in one Evolve run.
 const (
-	maxEvolveEpisodes = 50 // episodes folded into one consolidated memory
-	// Consolidation concatenates verbatim. Keep long conversations as
+	maxEvolveEpisodes = 50 // episodes linked across all groups per turn
+	// Chronological summaries concatenate verbatim. Keep long conversations as
 	// independent sources with full confidence instead of duplicating them
 	// or truncating corrections. Even a full group fits one API memory.
 	summaryPrefix   = "Consolidated Summary: "
@@ -1508,8 +1508,8 @@ const (
 	maxEvolveFacts  = 300 // queued changes per manual run
 )
 
-// Evolve consolidates recent episodic memories into one semantic memory per
-// project and links contradicting profile/semantic memories with "updates"
+// Evolve consolidates recent episodes by project and recurring lesson,
+// and links contradicting profile/semantic memories with "updates"
 // relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
 	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, time.Time{})
@@ -1517,8 +1517,6 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 
 func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
 	var patterns []string
-	evolved := 0
-	involved := []uuid.UUID{}
 
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
@@ -1547,100 +1545,41 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 	if len(jobs) == 0 {
 		return &domain.EvolutionResult{PatternsIdentified: []string{"No evolution targets identified"}, Diff: json.RawMessage(`{"involved":[]}`)}, nil
 	}
-	// Only revisit projects with changed episodes. Previously unconsolidated
-	// episodes in those projects still count toward the three-episode threshold.
-	projects := []string{}
+	// The changed IDs select the exact project and lesson pairs to revisit.
+	// Older evidence for those same pairs still counts toward the threshold.
+	var changed []uuid.UUID
 	for _, job := range jobs {
-		if len(projects) == maxEvolveEpisodes {
-			break
-		}
 		if job.memory.MemoryType == domain.Episodic && job.memory.TeamID == nil {
-			project := ""
-			if job.memory.ProjectID != nil {
-				project = *job.memory.ProjectID
+			changed = append(changed, job.memory.ID)
+			if len(changed) == maxEvolveEpisodes {
+				break
 			}
-			projects = append(projects, project)
 		}
 	}
-	// Only episodes no earlier run has consolidated (they'd have a "derives"
-	// edge), so re-running Evolve never re-summarises the same memories; the
-	// oldest first, keeping each project together and skipping undersized groups.
-	rows, err := tx.Query(ctx, `SELECT id, content, COALESCE(project_id, '') FROM (
-			SELECT id, content, created_at, project_id, count(*) OVER (PARTITION BY project_id) AS group_size FROM memories m
-			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
-              AND team_id IS NULL AND COALESCE(project_id,'')=ANY($4::text[])
-              AND char_length(content) <= $5
-			  AND (fact_status IS NULL OR fact_status='confirmed')
-                  AND valid_from IS NULL AND valid_until IS NULL
-                  AND COALESCE(event_date, document_date, created_at) <= NOW()
-                  AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
-			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
-			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
-			 ) recent WHERE group_size >= 3
- ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects, maxEpisodeChars)
+	created, involved, moreEpisodes, err := consolidateEpisodes(ctx, tx, agentID, tenantID, changed)
 	if err != nil {
 		return nil, err
 	}
-	// Episodes by project ("" is global), in first-seen order.
-	type episodeGroup struct {
-		project  string
-		ids      []uuid.UUID
-		contents []string
-	}
-	var groups []*episodeGroup
-	byProject := map[string]*episodeGroup{}
-	for rows.Next() {
-		var id uuid.UUID
-		var c, project string
-		if err := rows.Scan(&id, &c, &project); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		g := byProject[project]
-		if g == nil {
-			g = &episodeGroup{project: project}
-			byProject[project] = g
-			groups = append(groups, g)
-		}
-		g.ids = append(g.ids, id)
-		g.contents = append(g.contents, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	type consolidation struct {
-		id      uuid.UUID
-		content string
-	}
-	var created []consolidation
-	for _, g := range groups {
-		if len(g.contents) < 3 {
-			continue
-		}
-		episodeIDs := g.ids
-		id := uuid.New()
-		consolidated := summaryPrefix + strings.Join(g.contents, "; ")
-		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types, project_id)
-			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}', NULLIF($5, ''))`,
-			id, agentID, tenantID, consolidated, g.project); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO memory_relations (id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
- SELECT gen_random_uuid(),$1,src,$2,'derives',0.8,$3 FROM unnest($4::uuid[]) src`, tenantID, id, agentID, episodeIDs); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE memories SET confidence = COALESCE(confidence, 1.0) * 0.5 WHERE id = ANY($1)`, episodeIDs); err != nil {
-			return nil, err
-		}
-		created = append(created, consolidation{id, consolidated})
-		evolved += len(episodeIDs)
-		involved = append(involved, episodeIDs...)
+	evolved := len(involved)
+	for range created {
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
+	if evolved > 0 && len(created) == 0 {
+		patterns = append(patterns, "Linked new evidence to recurring lessons")
+	}
 
+	// The 50-row limit can split a qualifying group. Keep the episode
+	// jobs queued until the next turn so a partial group is not stranded
+	// when the last event for its project was in this batch.
+	if moreEpisodes {
+		other := jobs[:0]
+		for _, job := range jobs {
+			if job.memory.MemoryType != domain.Episodic || job.memory.TeamID != nil {
+				other = append(other, job)
+			}
+		}
+		jobs = other
+	}
 	links, err := linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err

@@ -206,3 +206,277 @@ func TestEvolveLeavesLongTranscriptsIntact(t *testing.T) {
 		t.Fatalf("short events summarized %d times", n)
 	}
 }
+
+func TestEvolveRecurringLessons(t *testing.T) {
+	f := newEvolveFixture(t)
+	const lesson = "Lesson: Run migrations before starting the billing workers."
+	const other = "Lesson: Never run migrations before starting the billing workers."
+	const summaries = "SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"
+	const edges = "SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id WHERE m.agent_id=$1 AND m.tenant_id=$2 AND r.relation_type='derives'"
+	at := time.Now().Add(-time.Hour)
+	add := func(number int, text, project string) {
+		f.insert(fmt.Sprintf("Incident %d resolved.\n%s", number, text), "episodic", at.Add(time.Duration(number)*time.Second), project)
+	}
+	run := func() {
+		t.Helper()
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1, lesson, "shop")
+	add(2, lesson, "shop")
+	add(3, other, "shop")
+	add(4, lesson, "other")
+	run()
+	if f.count(summaries) != 0 || f.count(edges) != 0 {
+		t.Fatal("different projects and a negated lesson must not count toward repetition")
+	}
+	add(5, lesson, "shop")
+	run()
+	if f.count(summaries+" AND project_id='shop' AND content='"+lesson+"' AND source='evolve' AND author_type='system' AND visibility='private'") != 1 {
+		t.Fatal("expected one exact, attributed lesson without the incident details")
+	}
+	if f.count(edges) != 3 || f.count(edges+" AND m.project_id='shop' AND m.content LIKE '%"+lesson+"' AND m.confidence=1") != 3 {
+		t.Fatal("the three supporting incidents must remain intact and individually linked")
+	}
+	add(6, lesson, "shop")
+	run()
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 4 || f.count(queued) != 0 {
+		t.Fatal("new evidence should attach to the same lesson and the queue should drain")
+	}
+}
+
+func TestRecurringLessonNeedsDistinctCurrentEvidence(t *testing.T) {
+	f := newEvolveFixture(t)
+	const summaries = "SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"
+	const edges = "SELECT count(*) FROM memory_relations r JOIN memories m ON m.id=r.source_memory_id WHERE m.agent_id=$1 AND m.tenant_id=$2 AND r.relation_type='derives'"
+	at := time.Now().Add(-time.Hour)
+	add := func(context, lesson string) { f.insert(context+"\nLesson: "+lesson, "episodic", at, "operations") }
+	run := func() {
+		t.Helper()
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		add("Replay of incident A", "Limit exports to 1000 rows.")
+	}
+	add("Incident B", "Limit exports to 1000 rows.")
+	add("Incident C", "Limit exports to 5000 rows.")
+	add("Incident D", "Limit exports to 1000 rows.")
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO memory_relations(id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
+		SELECT gen_random_uuid(), $2, newer.id, old.id, 'updates', 1, $1 FROM memories newer, memories old
+		WHERE newer.agent_id=$1 AND old.agent_id=$1 AND newer.content LIKE 'Incident C%' AND old.content LIKE 'Incident D%'`, f.agent, f.tenant); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if f.count(summaries) != 0 {
+		t.Fatal("replays, different numbers or a replaced episode counted as corroboration")
+	}
+	add("Incident E", "Limit exports to 1000 rows.")
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 5 {
+		t.Fatal("expected three distinct observations and their replay history")
+	}
+	if _, err := f.pool.Exec(f.ctx, `UPDATE memories SET valid_until=now() WHERE agent_id=$1 AND memory_type='semantic'`, f.agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"F", "G", "H"} {
+		add("Incident "+id, "Limit exports to 1000 rows.")
+	}
+	run()
+	if f.count(summaries) != 1 || f.count(edges) != 5 {
+		t.Fatal("expired lesson revived or received new evidence")
+	}
+}
+
+func TestRecurringLessonsOnlyRevisitChangedGroups(t *testing.T) {
+	f := newEvolveFixture(t)
+	add := func(project, lesson string, number int) {
+		f.insert(fmt.Sprintf("Run %d.\nLesson: %s", number, lesson), "episodic", time.Now().Add(-time.Minute), project)
+	}
+	// Older episodes already seen by upkeep must not be revisited because
+	// the same lesson changed in a different project.
+	for i := range 3 {
+		add("billing", "Check invoices.", i)
+	}
+	if _, err := f.pool.Exec(f.ctx, "DELETE FROM memory_upkeep WHERE agent_id=$1", f.agent); err != nil {
+		t.Fatal(err)
+	}
+	add("billing", "Retry imports.", 1)
+	add("shop", "Check invoices.", 1)
+	run := func(want int) {
+		t.Helper()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MemoriesEvolved != want {
+			t.Fatalf("linked %d episodes, want %d", result.MemoriesEvolved, want)
+		}
+	}
+	run(0)
+	add("billing", "Check invoices.", 3)
+	run(4)
+}
+
+func TestRecurringLessonsResumeAtBatchBoundary(t *testing.T) {
+	f := newEvolveFixture(t)
+	add := func(round int) {
+		for i := range 18 {
+			f.insert(fmt.Sprintf("Run %d finished.\nLesson: Use isolated fixture %d.", round, i), "episodic", time.Now().Add(-time.Minute), "shop")
+		}
+	}
+	run := func() {
+		t.Helper()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.MemoriesEvolved > 50 {
+			t.Fatalf("exceeded work bound: %d", result.MemoriesEvolved)
+		}
+	}
+	add(1)
+	add(2)
+	run()
+	add(3)
+	for range 4 {
+		run()
+	}
+	if got := f.count("SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND memory_type='semantic'"); got != 18 {
+		t.Fatalf("got %d lessons, want all 18 after crossing the 50-episode batch boundary", got)
+	}
+	if f.count(queued) != 0 {
+		t.Fatal("upkeep did not drain")
+	}
+}
+
+// Same source load on both versions. The older engine builds a chronological
+// digest. The lesson-aware engine links the incidents to one reusable line.
+func BenchmarkRepeatedLesson(b *testing.B) {
+	f := newEvolveFixture(b)
+	at := time.Now().Add(-time.Hour)
+	for round := 0; b.Loop(); round++ {
+		b.StopTimer()
+		for i := range 8 {
+			f.insert(fmt.Sprintf("Worker %d run %d completed.\nLesson: Run migrations before starting the billing workers.", i, round), "episodic", at, "billing")
+		}
+		b.StartTimer()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.MemoriesEvolved != 8 {
+			b.Fatalf("linked %d of 8 sources", result.MemoriesEvolved)
+		}
+	}
+}
+
+// Three new incidents in a project with many unrelated singleton lessons.
+// The history is already processed, so only the new evidence should be grouped.
+func BenchmarkLessonHistory(b *testing.B) {
+	f := newEvolveFixture(b)
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO memories
+		(id,agent_id,tenant_id,project_id,content,memory_type,visibility,created_at,document_date,confidence,last_accessed_at)
+		SELECT gen_random_uuid(),$1,$2,'billing','Incident '||i||E'.\nLesson: Use fixture '||i||'.',
+			'episodic','private',now(),now(),1,now() FROM generate_series(1,10000) i`, f.agent, f.tenant); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, "DELETE FROM memory_upkeep WHERE agent_id=$1", f.agent); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.pool.Exec(f.ctx, "ANALYZE memories; ANALYZE memory_relations; ANALYZE memory_upkeep"); err != nil {
+		b.Fatal(err)
+	}
+	for round := 0; b.Loop(); round++ {
+		b.StopTimer()
+		for i := range 3 {
+			f.insert(fmt.Sprintf("New event %d.\nLesson: Enforce policy %d.", i, round), "episodic", time.Now().Add(-time.Minute), "billing")
+		}
+		b.StartTimer()
+		result, err := f.eng.Evolve(f.ctx, f.agent, f.tenant)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.MemoriesEvolved != 3 {
+			b.Fatalf("linked %d of 3 sources", result.MemoriesEvolved)
+		}
+	}
+}
+
+func TestIndependentLessonsSurviveUpkeep(t *testing.T) {
+	f := newEvolveFixture(t)
+	for _, lesson := range []string{"Run migrations before starting the billing workers.", "Retry failed imports with exponential backoff."} {
+		for i := range 3 {
+			f.insert(fmt.Sprintf("Incident %d resolved.\nLesson: %s", i, lesson), "episodic", time.Now().Add(-time.Hour), "shop")
+		}
+		// A second pass processes the generated semantic memory itself.
+		for range 2 {
+			if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if f.count(`SELECT count(*) FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND source='evolve'`) != 2 {
+		t.Fatal("expected two separate lessons")
+	}
+	if f.count(`SELECT count(*) FROM memory_relations r JOIN memories m ON r.target_memory_id=m.id
+		WHERE m.agent_id=$1 AND m.tenant_id=$2 AND m.source='evolve' AND r.relation_type='updates'`) != 0 {
+		t.Fatal("an unrelated lesson was superseded")
+	}
+}
+
+func TestLessonReplacementValidity(t *testing.T) {
+	f := newEvolveFixture(t)
+	at := time.Now().Add(-time.Hour)
+	add := func(i int) {
+		f.insert(fmt.Sprintf("Incident %d.\nLesson: Use isolated fixtures.", i), "episodic", at, "shop")
+	}
+	for i := range 3 {
+		add(i)
+	}
+	f.insert("Upcoming replacement", "semantic", at, "shop")
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := f.pool.Exec(f.ctx, sql, f.agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE memories SET valid_from=now()+interval '1 day' WHERE agent_id=$1 AND memory_type='semantic'`)
+	link := func(predicate string) {
+		exec(`INSERT INTO memory_relations(id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
+			SELECT gen_random_uuid(),n.tenant_id,n.id,m.id,'updates',1,$1 FROM memories n JOIN memories m ON m.agent_id=n.agent_id
+			WHERE n.agent_id=$1 AND n.content='Upcoming replacement' AND ` + predicate)
+	}
+	check := func(want int) {
+		t.Helper()
+		if _, err := f.eng.Evolve(f.ctx, f.agent, f.tenant); err != nil {
+			t.Fatal(err)
+		}
+		got := f.count(`SELECT count(*) FROM memory_relations r JOIN memories m ON r.target_memory_id=m.id
+			WHERE m.agent_id=$1 AND m.tenant_id=$2 AND m.source='evolve' AND r.relation_type='derives'`)
+		if got != want {
+			t.Fatalf("got %d evidence links, want %d", got, want)
+		}
+	}
+	link("m.content LIKE 'Incident 0.%'")
+	check(3)
+	link("m.source='evolve'")
+	add(3)
+	check(4)
+	exec(`UPDATE memories SET valid_from=NULL,valid_until=now()-interval '1 minute' WHERE agent_id=$1 AND content='Upcoming replacement'`)
+	add(4)
+	check(5)
+	exec(`UPDATE memories SET valid_until=NULL,fact_status='planned' WHERE agent_id=$1 AND content='Upcoming replacement'`)
+	add(5)
+	check(6)
+	exec(`UPDATE memories SET fact_status='confirmed' WHERE agent_id=$1 AND content='Upcoming replacement'`)
+	// An older effective date cannot displace the later lesson.
+	add(6)
+	check(7)
+	exec(`UPDATE memories SET valid_from=now() WHERE agent_id=$1 AND content='Upcoming replacement'`)
+	add(7)
+	check(7)
+}
