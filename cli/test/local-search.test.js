@@ -151,18 +151,55 @@ test("limited results preserve complete ranking, stable ties and fuzzy similarit
   }
 });
 
+test("historical recall resolves corrections at UTC day end without reusing present visibility", () => {
+  const items = [
+    { id: "a", content: "Invoices in dollars", created_at: "2024-02-29T23:59:59.999Z", project_id: "shop" },
+    { id: "b", content: "Invoices in cents", created_at: "2024-03-01T01:00:00+01:00", project_id: "shop", replaces: "a" },
+    { id: "c", content: "Invoices in euros", created_at: "2024-02-01", project_id: "bank", replaces: "a" },
+  ];
+  for (const semantic of [undefined, [0.6, 1, 1]]) {
+    const index = createSearch({ immutable: true });
+    const ids = query => index.rank(items, query, { project: "shop", semantic, limit: 1 }).map(m => m.id);
+    assert.deepEqual(ids("invoices"), ["b"]);
+    assert.deepEqual(ids("invoices as of 2024-02-29"), ["a"]);
+    assert.deepEqual(ids("invoices"), ["b"]);
+    assert.deepEqual(ids("What was true on 2024-02-28 for invoices?"), []);
+    assert.deepEqual(ids("What was true on 2024-02-29 for invoices?"), ["a"]);
+    assert.deepEqual(ids("invoices as of 2024-03-01"), ["b"]);
+    for (const literal of ["invoices as of 2023-02-29", "invoices as of 2020-01-01 to 2024-02-29",
+      "docs/invoices as of 2020-01-01.txt"]) assert.deepEqual(ids(literal), ["b"], literal);
+  }
+});
+
+test("a date-only snapshot orders effective facts and respects validity bounds before deduplication", () => {
+  const items = [
+    { id: "late", content: "Invoice policy", valid_from: "2024-02-29T23:59:59.999Z" },
+    { id: "copy", content: "Invoice policy", event_date: "2024-02-27" },
+    { id: "global", content: "Shared", document_date: "2024-02-26", valid_until: "2024-03-01" },
+    { id: "expired", valid_from: "2023-01-01", valid_until: "2024-02-29T23:59:59.999Z" },
+    { id: "plan", valid_from: "2023-01-01", fact_status: "planned", replaces: "late" },
+    { id: "invalid", valid_from: "invalid" },
+  ].map(m => ({ content: m.id, created_at: "2024-04-01", ...m }));
+  const found = createSearch().rank(items, "What was true on 2024-02-29?", { distinct: true, limit: 2 });
+  assert.deepEqual(found.map(m => [m.id, m.similarity]), [["late", 0], ["global", 0]]);
+});
+
 test("local MCP-style saves can explicitly correct an earlier memory across restart", async (t) => {
   const { createLocalMemory } = await import("../src/local.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-correction-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "local-memory.json");
-  const store = createLocalMemory({ file });
+  let now = Date.parse("2024-01-01");
+  const store = createLocalMemory({ file, now: () => now });
   const save = (project_id, content) => store.remember({ project_id, content })[1].id;
   const id = save("shop", "Invoices round to dollars");
   save("bank", `Replaces ${id}: Invoices round to euros`);
   assert.equal(store.search({ query: "dollars" })[1].results.length, 1);
+  now = Date.parse("2024-01-02");
   save("shop", `Replaces ${id}: Invoices round to cents`);
   const reopened = createLocalMemory({ file });
+  const past = reopened.search({ query: "invoices as of 2024-01-01", project_id: "shop" })[1].results;
+  assert.deepEqual(past.map(m => [m.id, m.similarity]), [[id, 1]]);
   assert.deepEqual(reopened.search({ query: "dollars", project_id: "shop" })[1].results, []);
   assert.equal(reopened.search({ query: "invoices", project_id: "shop" })[1].results.length, 1);
   assert.equal(reopened.search({ query: "euros", project_id: "bank" })[1].results.length, 1);

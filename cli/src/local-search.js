@@ -81,6 +81,20 @@ const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file
 // Hooks look up literal resource paths, including paths with spaces.
 const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
   && !/\.[\p{L}\p{N}_-]+$/u.test(query.trim());
+
+// Match the server's day precision (the end of the UTC day). Leave dates
+// in paths, ranges and malformed requests alone. Date.parse normalizes
+// e.g. February 30, so verify the calendar date after parsing.
+function historicalQuery(query) {
+  if (!query.includes("-") || !prose(query)) return;
+  const match = /\b(?:what was true on|as of)\s+(\d{4}-\d{2}-\d{2})\b/i.exec(query);
+  if (!match) return;
+  const at = Date.parse(match[1] + "T23:59:59.999Z");
+  if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== match[1]) return;
+  const topic = query.replace(match[0], " ").trim();
+  if (!/\d{4}-\d{2}-\d{2}/.test(topic)) return { at, topic };
+}
+
 export function relativeDay(query) {
   if (!prose(query)) return;
   // A range boundary or exclusion is not a request for that one day.
@@ -143,10 +157,14 @@ export function searchableContent(content) {
   return content.replace(CORRECTION, "");
 }
 
+const effectiveTime = m => Date.parse(m.valid_from ?? m.event_date ?? m.document_date ?? m.created_at);
+
 // Only explicit replacement evidence can hide a fact. A correction in a
 // different project or an inactive record must not suppress a visible note.
-function currentItems(items, docs, project, now) {
-  let size = 0, length = 0, temporal = false;
+function currentItems(items, docs, project, now, historical) {
+  // Historical visibility must never become the cached present, even
+  // when all the notes have only a creation timestamp.
+  let size = 0, length = 0, temporal = historical;
   const replaced = new Map();
   // Leave space for ordinary appends between full visibility passes.
   const capacity = items.length + Math.max(64, Math.ceil(items.length / 16));
@@ -157,6 +175,8 @@ function currentItems(items, docs, project, now) {
   items.forEach((m, i) => {
     if (m.valid_from || m.valid_until) temporal = true;
     if (project && m.project_id && m.project_id !== project) return;
+    // Exclude later corrections before collecting their replacement IDs.
+    if (historical && !(effectiveTime(m) <= now)) return;
     if (m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason ||
         m.fact_status === "planned" || m.fact_status === "cancelled" ||
         (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return;
@@ -274,6 +294,8 @@ export function createSearch({ immutable = false } = {}) {
       }
     },
     rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false } = {}) {
+      const history = historicalQuery(query);
+      if (history) query = history.topic;
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
       const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
@@ -281,15 +303,23 @@ export function createSearch({ immutable = false } = {}) {
       const subject = location || day ? telling.filter(t =>
         !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
       const wanted = subject.length ? subject : telling.length ? telling : unique;
-      if (!wanted.length || !items.length) return [];
+      if ((!history && !wanted.length) || !items.length) return [];
       const hints = questionHints(query, wanted);
-      if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
+      if (history || !immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
         while (docs.length < items.length) append(items[docs.length]);
-        snapshot = currentItems(items, docs, project, now);
+        snapshot = currentItems(items, docs, project, history?.at ?? now, !!history);
       }
       const { dates, lengths, visible, size, average } = snapshot;
       if (!size) return [];
+      // A date alone asks for a snapshot. There is no lexical match to
+      // report to the hooks, so use zero similarity and newest facts first.
+      if (!wanted.length) {
+        const compare = (a, b) => effectiveTime(items[b]) - effectiveTime(items[a]) || a - b;
+        const mask = visible.subarray(0, items.length);
+        const hits = distinct ? distinctHits(items, mask, limit, compare) : bestHits(mask, limit, compare);
+        return hits.map(i => ({ ...items[i], similarity: 0 }));
+      }
       const eligible = offsets => typeof offsets === "number" ? (visible[offsets] ? [offsets] : [])
         : size === docs.length ? offsets : offsets.filter(i => visible[i]);
       // Rank is synchronous. Reuse the scratch space for the next query.
