@@ -10,41 +10,55 @@ const [, , project, action, payload] = process.argv;
 if (!tools.valid(project)) throw Error('Choose a local Memro project.');
 const dir = path.join(__dirname, 'notes', project);
 fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+function readNote(file) {
+  try {
+    if (!fs.lstatSync(file).isFile()) return null;
+    const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (typeof item?.created_at !== 'string' || !Number.isFinite(Date.parse(item.created_at))) return null;
+    const { content } = tools.note(item.content);
+    return { content, created_at: new Date(item.created_at).toISOString() };
+  } catch { return null; }
+}
+
 function run(name, args) {
   if (name === 'remember' || name === 'import') {
     const item = tools.note(args.content);
     if (name === 'import' && args.created_at) item.created_at = new Date(args.created_at).toISOString();
     const id = crypto.createHash('sha256').update(tools.normalize(item.content)).digest('hex');
-    const file = path.join(dir, id + '.json');
-    // PRoot can emulate hard links with symlinks. Create a regular file
-    // exclusively so a concurrent save cannot replace the original timestamp.
-    let descriptor;
-    try {
-      descriptor = fs.openSync(file, 'wx', 0o600);
-    } catch (error) {
-      if (error.code === 'EEXIST') return { saved: false, duplicate: true };
-      throw error;
+    const legacy = readNote(path.join(dir, id + '.json'));
+    if (legacy && tools.normalize(legacy.content) === tools.normalize(item.content)) {
+      return { saved: false, duplicate: true };
     }
+    // Renaming a complete directory cannot replace another nonempty directory.
+    // A killed process can leave an ignored scratch directory, never a partial
+    // final note. This also avoids hard-link emulation on Android PRoot.
+    const target = path.join(dir, id + '.note');
+    const tmp = fs.mkdtempSync(path.join(dir, '.saving-'));
     try {
-      fs.writeFileSync(descriptor, JSON.stringify(item));
-    } catch (error) {
-      fs.rmSync(file, { force: true });
-      throw error;
+      fs.writeFileSync(path.join(tmp, 'data.json'), JSON.stringify(item), { flag: 'wx', mode: 0o600 });
+      try {
+        fs.renameSync(tmp, target);
+      } catch (error) {
+        const winner = fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory() &&
+          readNote(path.join(target, 'data.json'));
+        if (winner && tools.normalize(winner.content) === tools.normalize(item.content)) {
+          return { saved: false, duplicate: true };
+        }
+        throw error;
+      }
     } finally {
-      fs.closeSync(descriptor);
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
     return { saved: true };
   }
   if (name !== 'recall') throw Error('Unknown memory tool.');
   const notes = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
-    try {
-      const item = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
-      if (typeof item?.created_at !== 'string' || !Number.isFinite(Date.parse(item.created_at))) continue;
-      const { content } = tools.note(item.content);
-      notes.push({ content, created_at: new Date(item.created_at).toISOString() });
-    } catch { /* One unreadable or invalid note must not block agent startup. */ }
+    const file = path.join(dir, entry.name);
+    let note;
+    if (entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name)) note = readNote(file);
+    if (entry.isDirectory() && /^[a-f0-9]{64}\.note$/.test(entry.name)) note = readNote(path.join(file, 'data.json'));
+    if (note) notes.push(note);
   }
   return { results: tools.search(notes, args.query) };
 }

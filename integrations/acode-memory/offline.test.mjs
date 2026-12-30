@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -80,6 +81,15 @@ test('panel and independent stdio agents share notes in both directions', async 
   const [hello, recalled] = rpc('app', [['initialize', {}], read]);
   assert.match(hello.instructions, /Use cents/);
   assert.equal(JSON.parse(recalled.content[0].text).results.length, 3);
+  const digest = value => createHash('sha256').update(value.toLowerCase()).digest('hex');
+  // An interrupted old writer and an abandoned staging area must not block a retry.
+  writeFileSync(join(notes, digest('Same concurrent note') + '.json'), '');
+  const abandoned = mkdtempSync(join(notes, '.saving-'));
+  writeFileSync(join(abandoned, 'data.json'), '{');
+  const old = { content: 'Legacy note', created_at: '2026-01-01T00:00:00Z' };
+  writeFileSync(join(notes, digest(old.content) + '.json'), JSON.stringify(old));
+  const [prior] = rpc('app', [['tools/call', { name: 'remember', arguments: old }]]);
+  assert.ok(JSON.parse(prior.content[0].text).duplicate);
   const payload = Buffer.from(JSON.stringify({ content: 'Same concurrent note' })).toString('base64');
   const writes = await Promise.all(Array.from({ length: 6 }, async () => {
     const { stdout } = await promisify(execFile)(process.execPath, [join(home, '.memro/acode/memory.cjs'), 'app', 'remember', payload]);
@@ -89,4 +99,5 @@ test('panel and independent stdio agents share notes in both directions', async 
   assert.equal(writes.filter(w => w.duplicate).length, 5);
   const after = JSON.parse(rpc('app', [read])[0].content[0].text);
   assert.equal(after.results.filter(item => item.content === 'Same concurrent note').length, 1);
+  assert.equal(after.results.filter(item => item.content === old.content).length, 1);
 });
