@@ -185,8 +185,8 @@ test("remove recognizes an older version only for the same owner", async () => {
 });
 
 test("a repeated execution marker cannot turn into a runnable fence on sync", () => {
-  for (const fence of ["```!!", "```` ! !", "  ~~~!\t!!", "\u00a0```!"]) {
-    const skill = { ...mine, file: fence + "\nexample\n```" };
+  for (const fence of ["```!!", "> ```!!", "- ```!", "> 1. ~~~~!!", "```` ! !", "  ~~~!\t!!", "\u00a0```!"]) {
+    const skill = { ...mine, description: "Check " + fence, file: fence + "\nexample\n```" };
     const installed = safeSkill(skill);
     assert.doesNotMatch(installed, /(?:`{3,}|~{3,})[ \t]*!/);
     assert.equal(safeSkill({ ...skill, file: installed }), installed);
