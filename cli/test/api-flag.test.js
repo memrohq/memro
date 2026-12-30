@@ -173,3 +173,25 @@ test("connect again moves offline memories that an earlier upload left behind", 
   assert.ok(routes.includes("/memories/batch"), routes.join(" "));
   assert.equal(fs.existsSync(file), false);
 });
+
+test("status --staging skips the connected machine's daemon and uses only the staging key", async (t) => {
+  const previous = process.env.MEMROD_BIN;
+  const cwd = process.cwd();
+  const marker = path.join(home, "daemon-probed");
+  fs.writeFileSync(path.join(home, "status"), 'require("node:fs").writeFileSync("daemon-probed", "yes")');
+  t.after(() => {
+    process.chdir(cwd);
+    if (previous === undefined) delete process.env.MEMROD_BIN;
+    else process.env.MEMROD_BIN = previous;
+  });
+  process.chdir(home);
+  process.env.MEMROD_BIN = process.execPath;
+  const refused = await cli("status", "--staging");
+  assert.deepEqual(refused.calls, []);
+  assert.match(refused.error, /No saved key/);
+  const named = await cli("status", "--staging", "--key", "memro_sk_test");
+  assert.deepEqual(named.calls, ["https://api-staging.memro.co Bearer memro_sk_test"]);
+  assert.equal(fs.existsSync(marker), false);
+  await cli("status");
+  assert.equal(fs.existsSync(marker), true);
+});

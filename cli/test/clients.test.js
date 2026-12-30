@@ -327,7 +327,7 @@ test("/memro command: installs and removes for Claude Code and Codex in user and
 
   for (const [tool, userFile, projectFile] of [
     ["claude-code", path.join(HOME, ".claude", "commands", "memro.md"), path.join(project, ".claude", "commands", "memro.md")],
-    ["codex", path.join(HOME, ".codex", "prompts", "memro.md"), path.join(project, ".codex", "prompts", "memro.md")],
+    ["codex", path.join(HOME, ".agents", "skills", "memro", "SKILL.md"), path.join(project, ".agents", "skills", "memro", "SKILL.md")],
   ]) {
     assert.equal(boardCommandFile("user", project, tool), userFile);
     assert.equal(boardCommandFile("project", project, tool), projectFile);
@@ -338,6 +338,7 @@ test("/memro command: installs and removes for Claude Code and Codex in user and
     assert.ok(body.includes("npx memro-cli board"), tool);
     assert.ok(body.includes("npx memro-cli agents"), tool);
     assert.ok(body.includes(BOARD_COMMAND_MARKER), tool);
+    if (tool === "codex") assert.match(body, /^---\nname: memro\ndescription: .+\n---/);
 
     assert.deepEqual(installBoardCommand({ scope: "user", cwd: project, tool }), { file: userFile, status: "unchanged" });
 

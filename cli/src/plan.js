@@ -18,10 +18,10 @@ function cleanPath(value) {
 /** Resolve plan paths to repo-relative paths, rejecting paths outside the repo. */
 export function normalizePlanPaths(paths, cwd = process.cwd()) {
   const root = path.resolve(cwd);
+  // Only planRoots parses CLI delimiters. Resolved file names can contain commas.
   return [...new Set((Array.isArray(paths) ? paths : [paths])
-    .flatMap((value) => String(value || "").split(","))
     .map((value) => {
-      let file = value.trim();
+      let file = String(value || "").trim();
       if (!file) return "";
       if (path.isAbsolute(file)) {
         const relative = path.relative(root, path.resolve(file));
@@ -36,16 +36,35 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
     .filter(Boolean))].slice(0, MAX_PATHS);
 }
 
-/** Outside a repo (a folder holding several repos or worktrees, #492): each
- * path's repo root, with the paths in it, as absolute paths. */
+/** Group explicit paths by their nearest checkout, even inside a Git workspace.
+ * A plan started inside a repo must stay within that repo or its children. */
 export function planRoots(paths, cwd = process.cwd()) {
   const roots = new Map();
-  for (const value of (Array.isArray(paths) ? paths : [paths]).flatMap((v) => String(v || "").split(",")).map((v) => v.trim()).filter(Boolean)) {
-    const file = path.resolve(cwd, value);
-    let root = file;
-    while (!fs.existsSync(path.join(root, ".git")) && path.dirname(root) !== root) root = path.dirname(root);
-    if (!fs.existsSync(path.join(root, ".git"))) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
-    roots.set(root, [...(roots.get(root) || []), file]);
+  const workspace = gitRoot(path.resolve(cwd));
+  const boundary = workspace && fs.realpathSync(workspace);
+  const args = Array.isArray(paths) ? paths : [paths];
+  for (const arg of args) {
+    let input = String(arg || "").trim().replace(/\\/g, "/");
+    // A comma in the workspace name is part of an absolute path, not a separator.
+    const prefix = workspace && workspace.replace(/\\/g, "/") + "/";
+    while (input) {
+      const end = input.indexOf(",", prefix && input.startsWith(prefix) ? prefix.length : 0);
+      const value = (end < 0 ? input : input.slice(0, end)).trim();
+      input = end < 0 ? "" : input.slice(end + 1).trimStart();
+      if (!value) continue;
+      const requested = path.resolve(cwd, value);
+      // Resolve aliases even above Git checkouts. Stop at dangling links so
+      // realpath rejects them instead of treating them as ordinary new files.
+      let existing = requested;
+      while (path.dirname(existing) !== existing && !fs.lstatSync(existing, { throwIfNoEntry: false })) existing = path.dirname(existing);
+      const real = fs.realpathSync(existing);
+      if (boundary && !inside(boundary, real)) throw new Error(`${value} is outside the current Git workspace.`);
+      const file = path.resolve(real, path.relative(existing, requested));
+      const root = gitRoot(file);
+      if (!root) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
+      if (!roots.has(root)) roots.set(root, []);
+      roots.get(root).push(file);
+    }
   }
   return roots;
 }

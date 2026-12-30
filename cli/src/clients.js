@@ -715,30 +715,31 @@ export function removeMemoryTools({ scope = "user", cwd = process.cwd() } = {}) 
   return true;
 }
 
-// --- /memro slash command (Claude Code and Codex) --------------------------------------
+// --- /memro command (Claude Code) and $memro skill (Codex) --------------------------------------
 
 export const BOARD_COMMAND_MARKER = "<!-- memro:command -->";
 export const BOARD_COMMAND_CONTENT = `---
-description: Open the live Memro board
+name: memro
+description: Show active agents when the user asks for the Memro board.
 ---
 
 ${BOARD_COMMAND_MARKER}
-Run \`npx memro-cli board\` to open the live Memro board.
-
-If \`npx memro-cli board\` is not available or cannot open an interactive terminal view (for example, when there is no TTY or \`memrod\` is not installed), run \`npx memro-cli agents\` to show the current board instead and tell the user they can run \`npx memro-cli board\` directly in a terminal for the live view.
+In an interactive terminal, run \`npx memro-cli board\` to open the live board.
+Without a TTY or if the board fails to open, run \`npx memro-cli agents\` for a snapshot.
+Tell the user how to open the live view in their own terminal.
 `;
 
 export const BOARD_COMMAND_TARGETS = {
   "claude-code": (scope = "user", cwd = process.cwd()) =>
     path.join(scope === "project" ? path.join(cwd, ".claude") : path.join(home(), ".claude"), "commands", "memro.md"),
   codex: (scope = "user", cwd = process.cwd()) =>
-    path.join(scope === "project" ? path.join(cwd, ".codex") : codexHome(), "prompts", "memro.md"),
+    path.join(scope === "project" ? cwd : home(), ".agents", "skills", "memro", "SKILL.md"),
 };
 
 export const boardCommandFile = (scope = "user", cwd = process.cwd(), tool = "claude-code") =>
   BOARD_COMMAND_TARGETS[tool]?.(scope, cwd) ?? null;
 
-/** Install the `/memro` command file for Claude Code or Codex, leaving any
+/** Install the board shortcut for Claude Code or Codex, leaving any
  * user-written command file untouched. */
 export function installBoardCommand({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
   const file = boardCommandFile(scope, cwd, tool);

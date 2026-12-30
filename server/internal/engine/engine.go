@@ -157,8 +157,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		return nil, err
 	}
 	var semantic []uuid.UUID
+	var positiveSimilarity bool
 	if vec != nil {
-		semantic, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
+		semantic, positiveSimilarity, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
 		if err != nil {
 			return nil, err
 		}
@@ -181,10 +182,11 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 					cacheable = false
 				}
 				if partVector != nil {
-					ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
+					ids, positive, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
 					if searchErr != nil {
 						return nil, searchErr
 					}
+					positiveSimilarity = positiveSimilarity || positive
 					semantic = append(semantic, ids...)
 				}
 			}
@@ -200,7 +202,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			}
 		}
 	}
-	order, scores := fuseRRF(semantic, keyword, depth*2)
+	// RRF preserves input order on ties. During backfill the only
+	// indexed facts may be unrelated. Give lexical matches the tie
+	// when no query vector found a positive cosine similarity.
+	first, second := semantic, keyword
+	if !positiveSimilarity {
+		first, second = keyword, semantic
+	}
+	order, scores := fuseRRF(first, second, depth*2)
 	selectionScores := scores
 	reranked := false
 	if e.reranker != nil && len(order) > 0 {
@@ -866,15 +875,26 @@ const rrfK = 60.0
 // both lists). With unequal weights, or lists cut to limit before fusing, one
 // side's best match can rank below the other side's weakest and never be
 // returned.
-func fuseRRF(semantic, keyword []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UUID]float32) {
+func fuseRRF(first, second []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UUID]float32) {
 	scores := map[uuid.UUID]float32{}
 	var order []uuid.UUID
-	for _, list := range [][]uuid.UUID{semantic, keyword} {
-		for rank, id := range list {
+	// Preserve list priority for ties, but accumulate by rank. Decomposed
+	// queries can repeat an ID, and float32 addition depends on the order.
+	for _, list := range [][]uuid.UUID{first, second} {
+		for _, id := range list {
 			if _, ok := scores[id]; !ok {
 				order = append(order, id)
+				scores[id] = 0
 			}
-			scores[id] += float32(1 / (rrfK + float64(rank+1)))
+		}
+	}
+	for rank := range max(len(first), len(second)) {
+		weight := float32(1 / (rrfK + float64(rank+1)))
+		if rank < len(first) {
+			scores[first[rank]] += weight
+		}
+		if rank < len(second) {
+			scores[second[rank]] += weight
 		}
 	}
 	best := float32(2 / (rrfK + 1))
@@ -989,7 +1009,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 	return pending, err
 }
 
-func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
+func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, bool, error) {
 	defer since(ctx, "vector", time.Now())
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
 	sql := `SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
@@ -997,24 +1017,26 @@ func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("semantic search: %w", err)
+		return nil, false, fmt.Errorf("semantic search: %w", err)
 	}
 	defer rows.Close()
 	var ids []uuid.UUID
+	var positive bool
 	distances := make(map[uuid.UUID]float64, limit)
 	for rows.Next() {
 		var id uuid.UUID
 		var distance float64
 		var ok bool
 		if err := rows.Scan(&id, &ok, &distance); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		positive = positive || distance < 1
 		trusted[id] = ok
 		distances[id] = distance
 		ids = append(ids, id)
 	}
 	preferEvidence(ids, distances, trusted)
-	return ids, rows.Err()
+	return ids, positive, rows.Err()
 }
 
 type keywordHit struct {
