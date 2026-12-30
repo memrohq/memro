@@ -95,16 +95,25 @@ const resourceOf = (claim) => claim?.resource || "";
 const reasonOf = (claim) => claim?.reason || claim?.intent || "";
 
 /** Compare a task plan with live plans and current file claims in the same repo. */
-export function planOverlaps({ paths, claims = [], session = "", caller = "", repo = "", repoID = "" }) {
+export function planOverlaps(options) {
+  return planAdvice(options).overlaps;
+}
+
+export function planAdvice({ paths, branch, claims = [], session = "", caller = "", repo = "", repoID = "" }) {
   const mine = normalizePlanPaths(paths);
   const found = new Map();
+  const peers = [];
+  const ended = new Set();
   const now = Date.now();
   for (const claim of claims) {
     const other = sessionOf(claim);
     if (!other || other === session || other === caller || claim.released_at || Date.parse(claim.expires_at) <= now) continue;
     // Ended status cards remain in the local board's history. Ignore the
     // card itself, preserving any separate, still-live file leases.
-    if (resourceOf(claim).startsWith("agents/") && ["finished", "stopped", "crashed"].includes(claim.status?.state)) continue;
+    if (resourceOf(claim).startsWith("agents/") && ["finished", "stopped", "crashed"].includes(claim.status?.state)) {
+      ended.add(other);
+      continue;
+    }
     const resource = resourceOf(claim).replace(/\\/g, "/");
     const plan = decodePlan(reasonOf(claim));
     if (plan && repoID && !resource.startsWith(`plans/${repoID}/`)) continue;
@@ -123,6 +132,10 @@ export function planOverlaps({ paths, claims = [], session = "", caller = "", re
       const b = candidates.find((x) => pathsOverlap(a, x));
       return { planned: a, with_path: b };
     });
+    if (repoID && (!claimRepo || claimRepo === repoID) && !overlaps.length) {
+      if (plan) peers.push({ session: other, branch: plan.branch, paths: candidates });
+      else if (changed.length && claimRepo === repoID) peers.push({ session: other, title: claim.status.task, paths: changed });
+    }
     if (overlaps.length) {
       const row = found.get(other) || { session: other, branch: "", plan: false, changed: false, overlaps: [] };
       // A plan and a live edit can arrive in either order for the same session.
@@ -135,12 +148,71 @@ export function planOverlaps({ paths, claims = [], session = "", caller = "", re
       found.set(other, row);
     }
   }
-  return [...found.values()].map((row) => ({ ...row, overlaps: [...new Map(row.overlaps.map((x) => [`${x.planned}\0${x.with_path}`, x])).values()] }));
+  const overlaps = [...found.values()].map((row) => ({ ...row, overlaps: [...new Map(row.overlaps.map((x) => [`${x.planned}\0${x.with_path}`, x])).values()] }));
+  const check = contractCheck({ paths: mine, session, branch,
+    peers: peers.filter(p => !found.has(p.session) && !ended.has(p.session)) });
+  return { overlaps, check };
 }
 
 // Session IDs, branches and paths come from other agents' claims: keep them to one plain line.
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
 const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
+
+// A shared word alone is weak evidence. Require both a named artifact and
+// complementary operations. These are suggestions, never duplicate-work hits.
+const journeys = [
+  [/^(export|exported|exporter|exporting|contents|generate|generated)$/, /^(download|downloaded|downloader|filename|filenames)$/, "verify the filename and contents of the same download"],
+  [/^(serialize|serializer|encode|encoder)$/, /^(deserialize|deserializer|decode|decoder)$/, "round-trip the same record through both changes"],
+  [/^(save|write|persist)$/, /^(load|read|restore)$/, "read back the same record after saving it"],
+];
+const generic = new Set("test tests spec unit integration check verify ensure keep preserve file files name title data model service handler controller helper utils index main client server frontend backend browser python node javascript typescript json html with from into when this that should user".split(" "));
+
+// Keep signals from separate files apart. A plan touching invoice_export.py
+// and avatar.css says nothing about avatar downloads.
+function signals(title, paths) {
+  const result = new Map();
+  for (const file of paths) {
+    const name = path.posix.basename(file).replace(/\.[^.]+$/, "");
+    const words = (title + " " + name).replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z]+/g) || [];
+    const artifacts = words.filter(w => w.length >= 4 && w.length <= 40 && !generic.has(w)
+      && !journeys.some(([a, b]) => a.test(w) || b.test(w)));
+    for (const [a, b, check] of journeys) {
+      // A pair needs both sides of this operation (bit 1 and bit 2).
+      const roles = (words.some(w => a.test(w)) ? 1 : 0) | (words.some(w => b.test(w)) ? 2 : 0);
+      if (!roles) continue;
+      for (const word of artifacts) {
+        const key = check + "\0" + word;
+        result.set(key, { word, check, roles: (result.get(key)?.roles || 0) | roles });
+      }
+    }
+  }
+  return result;
+}
+
+const validSession = s => typeof s === "string" && s.length <= 80 && SESSION.test(s);
+function participant(session, branch) {
+  if (!session.startsWith("plan:")) return session;
+  return branch ? `the agent on ${oneLine(branch)}` : `the agent for ${session}`;
+}
+
+export function contractCheck({ paths, title = "", session, branch, peers }) {
+  if (!paths.length || !peers.length) return "";
+  const mine = signals(title, paths);
+  if (!mine.size) return "";
+  const keys = [...mine.keys()].sort();
+  const others = peers.filter(p => validSession(p.session) && p.session !== session && p.paths.length);
+  others.sort((a, b) => a.session < b.session ? -1 : a.session > b.session ? 1 : 0);
+  for (const peer of others) {
+    const other = signals(peer.title || "", peer.paths);
+    const match = keys.find(key => other.has(key) && (mine.get(key).roles | other.get(key).roles) === 3);
+    if (!match || paths.some(p => peer.paths.some(q => pathsOverlap(p, q)))) continue;
+    const { word, check } = mine.get(match);
+    const who = participant(peer.session, peer.branch);
+    const owner = validSession(session) && session < peer.session ? participant(session, branch) : who;
+    return `Memro: related ${word} work with ${who}. Agree on one shared contract check (suggested owner ${owner}): ${check}.`;
+  }
+  return "";
+}
 
 // Include our own leases here. Both agents should see the same order, even
 // though each omits its own plan from the list of competing sessions.
@@ -176,7 +248,7 @@ export function planFileOrder(overlaps, claims, repo, repoID) {
 }
 
 export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false, showHint = () => true }) {
-  const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
+  const { overlaps, check } = planAdvice({ paths, claims, session, repo, repoID });
   // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
   const notes = [];
@@ -199,6 +271,7 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
   const order = planFileOrder(overlaps, claims, repo, repoID);
   if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
   notes.push(...order);
+  if (check) notes.push(check);
   return notes.join("\n");
 }
 

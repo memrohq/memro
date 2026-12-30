@@ -17,7 +17,7 @@ import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
-import { encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
+import { contractCheck, encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planAdvice, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
@@ -28,7 +28,7 @@ import { sshCommand } from "./ssh.js";
 import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
+import { githubPRState, syncTaskSnapshot, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { deviceApprovalQR } from "./qr.js";
@@ -395,9 +395,13 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
   if (options.pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(options.pr)) throw new Error("--pr needs a GitHub pull request URL");
+  let peers = [];
   // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
   try {
-    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState });
+    const { tasks, finished } = await syncTaskSnapshot({ api, key, repo: options.repo, fetchImpl, prState });
+    peers = tasks.filter(t => t.repo === options.repo && ["claimed", "running"].includes(t.state)
+      && t.attempt?.worker?.session && !(Date.parse(t.attempt.lease_expires_at) <= Date.now()))
+      .map(t => ({ session: t.attempt.worker.session, title: t.title, paths: normalizePlanPaths(t.paths) }));
     for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
   } catch {
     // Best effort: without gh or the network the check still runs.
@@ -421,9 +425,10 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     throw new Error("Possible duplicate work. Rerun with --anyway if this is really separate work.");
   }
   if (!response.ok) throw new Error(data?.message || data?.error || `Memro API returned ${response.status}`);
+  const check = contractCheck({ paths: options.paths, title, session, peers });
   if (verb === "check") {
     const lines = overlapLines(data?.overlaps || []);
-    out(lines.length ? lines.join("\n") : "No overlapping work found.");
+    if (lines.length || !check) out(lines.length ? lines.join("\n") : "No overlapping work found.");
   } else {
     if (options.pr && data?.id) {
       const linked = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(data.id)}`, {
@@ -434,6 +439,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
     out(lines.join("\n"));
   }
+  if (check) out(check);
   return data;
 }
 
@@ -1707,7 +1713,7 @@ async function planIn(opts, { cwd, paths, branch }) {
   }
   const claims = active?.claims || [];
   const repo = repoOf(cwd);
-  const overlaps = planOverlaps({ paths, claims, session: identity.session, caller, repo, repoID: planRepo });
+  const { overlaps, check } = planAdvice({ paths, branch, claims, session: identity.session, caller, repo, repoID: planRepo });
   const order = planFileOrder(overlaps, claims, repo, planRepo);
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
@@ -1715,6 +1721,7 @@ async function planIn(opts, { cwd, paths, branch }) {
   }
   if (order.length) console.log(order.join("\n"));
   else if (overlaps.length) console.log("Work on another part first.");
+  if (check) console.log(check);
 }
 
 /** List, edit or delete the repo's rules in .memro/rules.md, the ones every
