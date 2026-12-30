@@ -1365,7 +1365,10 @@ function printManual(creds) {
 }
 
 async function status(opts) {
-  const bin = installedMemrod();
+  const creds = loadCredentials();
+  const other = otherServer(opts, creds);
+  // The local daemon reports the connected account, even when targeting another API.
+  const bin = other ? null : installedMemrod();
   if (bin) {
     const result = spawnSync(bin, ["status"], { encoding: "utf8", timeout: 5000 });
     if (result.status === 0) process.stdout.write(result.stdout);
@@ -1373,8 +1376,6 @@ async function status(opts) {
   }
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
-  const creds = loadCredentials();
-  const other = otherServer(opts, creds);
   const activeKey = opts.key || process.env.MEMRO_API_KEY || (other ? "" : creds?.api_key);
   if (creds && other && !activeKey) throw noKeyFor(opts.api);
   if (!creds && !activeKey) {
