@@ -6,7 +6,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createSearch, stem } from "../src/local-search.js";
+import { createSearch, relativeDay, stem } from "../src/local-search.js";
+
+test("a calendar boundary does not boost the day being excluded", () => {
+  for (const query of ["flights before today?", "books since yesterday", "not today", "today and yesterday",
+    "exports/today/report.txt", "read today.txt"]) assert.equal(relativeDay(query), undefined, query);
+  assert.equal(relativeDay("exports from yesterday"), "yesterday");
+  assert.equal(relativeDay("which videos did we finish today?"), "today");
+  const now = new Date(2026, 11, 30, 12).getTime();
+  const items = [28, 29, 30].map(day => ({
+    id: String(day), content: day === 28 ? "Launch videos" : "Launch videos and draft artwork",
+    created_at: new Date(2026, 11, day, 12).toISOString(),
+  }));
+  const search = createSearch({ immutable: true });
+  assert.equal(search.rank(items, "launch videos yesterday", { now })[0].id, "29");
+  assert.equal(search.rank(items, "launch videos before yesterday", { now })[0].id, "28");
+});
 
 const FACTS = [
   "Deploys go out on Tuesdays after the smoke test",
