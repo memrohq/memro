@@ -36,9 +36,9 @@ beforeEach(() => {
     if (pathname === "/coordination/tasks") { listed++; return Response.json({ tasks: structuredClone(tasks) }); }
     if (id && init.method === "PUT") {
       const task = tasks.find((item) => item.id === id);
-      if (task.state !== "ready") return new Response("", { status: 409 });
+      if (task.state !== "ready" || (body.expected_assignee != null && task.assignee !== body.expected_assignee)) return new Response("", { status: 409 });
       puts.push([id, body.assignee]);
-      return Response.json(Object.assign(task, body));
+      return Response.json(Object.assign(task, { assignee: body.assignee }));
     }
     if (id) return Response.json(tasks.find((item) => item.id === id));
     if (pathname === "/coordination/claim" && body.resource.startsWith("tasks/")) {
@@ -269,4 +269,32 @@ test("tasks beyond the three displayed notices stay unread for the next event", 
   const next = await event("Stop");
   assert.match(next?.systemMessage ?? "", /tsk_4/);
   assert.doesNotMatch(next.systemMessage, /tsk_[123]/);
+});
+
+test("a reset in one Codex window does not clear a second low quota window", async () => {
+  const file = path.join(cwd, "session.jsonl");
+  const now = Date.now() / 1000;
+  fs.writeFileSync(file, JSON.stringify({ payload: { rate_limits: {
+    primary: { used_percent: 100, resets_at: now - 60, window_minutes: 300 },
+    secondary: { used_percent: 90, resets_at: now + 3600, window_minutes: 10080 },
+  } } }));
+  tasks = [any({ assignee: "any:codex" })];
+  const result = await event("Stop", "codex:cccccccc", { transcript_path: file }, "codex");
+  assert.notEqual(result?.decision, "block");
+  assert.match(result?.systemMessage ?? "", /next task waiting/);
+  assert.deepEqual(puts, []);
+});
+
+test("cancelling pickup cannot undo a newer assignment", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") {
+      tasks[0].assignee = B;
+      settings({ start_tasks: false });
+    }
+    return real(url, init);
+  };
+  assert.notEqual((await event("Stop"))?.decision, "block");
+  assert.equal(tasks[0].assignee, B);
 });

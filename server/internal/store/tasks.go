@@ -808,7 +808,7 @@ func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 
 // UpdateTaskAssignment changes the owner of a task before a worker starts it.
 // The assignment event is written in the same transaction as the update.
-func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee *string, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
+func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -823,6 +823,11 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	}
 	if t.State != "queued" && t.State != "ready" {
 		return nil, ErrTaskTransition
+	}
+	// Compare under the row lock. A cancelled pickup must not undo a
+	// reassignment that arrived while it was preparing the task.
+	if expectedAssignee != nil && t.Assignee != *expectedAssignee {
+		return nil, ErrTaskClaimConflict
 	}
 	newAssignee := t.Assignee
 	if assignee != nil {

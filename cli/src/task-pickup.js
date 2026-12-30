@@ -55,8 +55,8 @@ export const asksPerson = (message) => /[?\uff1f][\s*_`"')\]]*$/.test(String(mes
 // old limit once its reported reset time has passed.
 function canStart(state, now) {
   if (state.state !== "idle" || state.asked !== false || state.auto_task) return false;
-  const quota = state.quota;
-  return !Number.isFinite(quota?.used_percent) || quota.used_percent < 85 || Date.parse(quota.resets_at) <= now;
+  const windows = state.quota_windows?.length ? state.quota_windows : [state.quota];
+  return windows.every(quota => !Number.isFinite(quota?.used_percent) || quota.used_percent < 85 || Date.parse(quota.resets_at) <= now);
 }
 
 /** Start this window's next task, or return null. Only a task from the
@@ -83,14 +83,14 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
         if (lease?.granted !== true) continue;
         const current = await api(route);
         if (current?.state !== "ready" || current.assignee !== task.assignee) continue;
-        await api(route, { assignee: session }, "PUT");
+        await api(route, { assignee: session, expected_assignee: task.assignee }, "PUT");
       }
     } catch { continue; /* taken, or Memro is unreachable: the next agent or turn tries again */ }
     // Recheck after the last network call on both the Stop and wake paths.
     let note = "";
     try { note = await memory(task.id); } catch { /* optional working memory */ }
     if (!ready() || await deliver(task, note) === false) {
-      if (open) await api(route, { assignee: task.assignee }, "PUT").catch(() => {});
+      if (open) await api(route, { assignee: task.assignee, expected_assignee: session }, "PUT").catch(() => {});
       return null;
     }
     firstSighting(session, "task-start " + task.id);

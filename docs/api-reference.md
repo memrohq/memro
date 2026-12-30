@@ -891,6 +891,12 @@ These are self-reported hints. Assignment and claim checks still apply.
 
 ### 🔒 `PUT /coordination/tasks/{id}`
 
+To change a queued or ready task's owner, send `assignee` and optionally
+`machine`. Include `expected_assignee` with `assignee` to update only if the
+current owner still matches. A mismatch returns HTTP 409 and leaves the task
+unchanged. Automatic pickup uses this check when taking and returning work.
+Send dependency or path changes in a separate request.
+
 Updates `after` and `requires` while a task is queued or ready. The server
 rejects dependency cycles on create and update with `400
 {"error":"dependency_cycle","path":[...]}`. Task ID dependencies are scoped

@@ -98,6 +98,10 @@ func TestTaskAssignmentCanChangeBeforeClaimAndIsAudited(t *testing.T) {
 		"assignee": "codex:runner", "machine": "host-a",
 	})
 	e.must(200, status, body, "assign ready task")
+	staleStatus, staleBody := taskCall(e, owner.key, "codex:old", "PUT", "/coordination/tasks/"+task.ID, map[string]any{
+		"expected_assignee": "codex:old", "assignee": "any:codex",
+	})
+	e.must(409, staleStatus, staleBody, "a stale rollback cannot overwrite the new assignment")
 	var assigned taskView
 	if err := json.Unmarshal(body, &assigned); err != nil {
 		t.Fatal(err)
