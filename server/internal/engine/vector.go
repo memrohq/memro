@@ -79,9 +79,10 @@ func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant 
 		}
 		return vectorIDs(rows, trusted)
 	}
-	// SET LOCAL applies only to this batch's implicit transaction.
+	// The batch shares one implicit transaction. A local set_config avoids
+	// the warning emitted by SET LOCAL outside an explicit BEGIN.
 	batch := &pgx.Batch{}
-	batch.Queue("SET LOCAL hnsw.iterative_scan = relaxed_order")
+	batch.Queue("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
 	batch.Queue(sql, args...)
 	results := e.pool.SendBatch(ctx, batch)
 	defer results.Close()
