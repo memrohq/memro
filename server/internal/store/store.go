@@ -951,6 +951,9 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
+			return err
+		}
 		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
@@ -958,7 +961,23 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		if old == nil {
 			return pgx.ErrNoRows
 		}
-		return insertMemory(ctx, tx, m)
+		// The deleted row is authoritative even if an undo raced this
+		// correction after the API loaded the original memory.
+		var assignment struct {
+			Team  *uuid.UUID `json:"team_id"`
+			Batch *uuid.UUID `json:"team_share_batch"`
+		}
+		if err := json.Unmarshal(old, &assignment); err != nil {
+			return err
+		}
+		m.TeamID = assignment.Team
+		if err := insertMemory(ctx, tx, m); err != nil {
+			return err
+		}
+		if assignment.Team != nil && assignment.Batch != nil {
+			_, err = tx.Exec(ctx, "UPDATE memories SET team_share_batch=$2 WHERE id=$1", m.ID, assignment.Batch)
+		}
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -974,6 +993,9 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockShareOwner(ctx, tx, agentID, tenantID); err != nil {
+		return nil, err
+	}
 	var row json.RawMessage
 	var archivedBy string
 	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive

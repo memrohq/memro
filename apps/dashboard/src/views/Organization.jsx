@@ -103,6 +103,7 @@ export default function Organization({ apiBase, auth, onCopy, notify, inviteToke
           <p className="text-[13px] text-muted">{org.name} · you're <span className="text-ink font-medium">{org.role}</span></p>
           <Usage key={`u-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} canRead={manage} />
           <Members key={`m-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} manage={manage} notify={notify} onCopy={onCopy} onLeft={loadOrgs} />
+          {["owner", "admin", "member"].includes(org.role) && <ShareExisting key={org.tenant_id} {...{ apiBase, auth, org, notify }} />}
           <Sharing key={`s-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} manage={manage} notify={notify} />
           {manage && <JoinRequests key={`j-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} />}
           {manage && <Domains key={`d-${org.tenant_id}`} apiBase={apiBase} auth={auth} org={org} notify={notify} onCopy={onCopy} />}
@@ -805,6 +806,52 @@ function Sharing({ apiBase, auth, org, manage, notify }) {
           ? <div className="flex justify-end"><button className="btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button></div>
           : <p className="text-[12px] text-subtle">Owners and admins can change this.</p>}
       </form>
+    </Panel>
+  );
+}
+
+function ShareExisting({ apiBase, auth, org, notify }) {
+  const [mode, setMode] = useState("project_id");
+  const [value, setValue] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [batch, setBatch] = useState(null);
+  const [busy, setBusy] = useState(false);
+  async function submit(action) {
+    setBusy(true);
+    try {
+      const json = action === "undo" ? { undo: batch } : { [mode]: mode === "all" ? true : value.trim() };
+      if (action === "share") json.confirm = preview.token;
+      const result = await api(apiBase, `/teams/${org.tenant_id}/memories/share`, { method: "POST", auth, json });
+      if (action === "preview") return setPreview(result);
+      setPreview(null);
+      setBatch(result.batch_id || null);
+      notify(action === "undo" ? "Sharing undone" : "Shared with " + org.name, result.count + " memories");
+    } catch (err) {
+      setPreview(null);
+      notify("Couldn't update sharing", err.message, true);
+    } finally { setBusy(false); }
+  }
+  return (
+    <Panel title="Share existing memories" description="Only your own memories covered by the team policy are eligible. Profile memories stay private.">
+      <fieldset disabled={busy} className="space-y-3 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <select className="input w-auto" aria-label="Selection" value={mode} onChange={e => { setMode(e.target.value); setValue(""); setPreview(null); }}>
+            <option value="project_id">Project</option><option value="topic">Topic</option><option value="all">All eligible memories</option>
+          </select>
+          {mode !== "all" && <input className="input flex-1" value={value} aria-label={mode === "topic" ? "Topic" : "Project ID"}
+            placeholder={mode === "topic" ? "Topic" : "Project ID"} onChange={e => { setValue(e.target.value); setPreview(null); }} />}
+          <button className="btn-secondary h-9" disabled={mode !== "all" && !value.trim()} onClick={() => submit("preview")}>Preview</button>
+        </div>
+        {preview && <div className="space-y-2">
+          <strong>{preview.count} eligible memories for {org.name}</strong>
+          <p className="break-words text-muted">{Object.entries(preview.projects).map(([name, n]) => (name || "Global") + " (" + n + ")").join(" · ")}</p>
+          {preview.sample.length > 0 && <p className="text-muted">Sample</p>}
+          {preview.sample.map((line, i) => <blockquote key={i} className="border-l pl-3 break-words">{line}</blockquote>)}
+          {preview.count > 0 && <button className="btn-primary h-9" onClick={() => submit("share")}>Share {preview.count} with {org.name}</button>}
+        </div>}
+        {batch && <div className="flex flex-wrap items-center gap-2"><button className="btn-secondary h-9" onClick={() => submit("undo")}>Undo last share</button>
+          <span className="text-xs text-muted break-all">Batch {batch}</span></div>}
+      </fieldset>
     </Panel>
   );
 }

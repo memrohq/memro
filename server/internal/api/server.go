@@ -235,6 +235,7 @@ func (s *Server) Handler() http.Handler {
 	protected("DELETE /identity/{id}/keys/{key}", s.revokeAgentKey)
 	protected("POST /memory", s.createMemory)
 	protected("POST /teams/{team_id}/memories/{id}/promote", s.shareMemoryToTeam)
+	protected("POST /teams/{team_id}/memories/share", s.bulkShareMemories)
 	protected("POST /memories/batch", s.createMemoriesBatch)
 	protected("GET /memory/agent/{agent_id}", s.listMemories)
 	protected("DELETE /memory/{id}", s.deleteMemory)

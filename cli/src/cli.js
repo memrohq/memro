@@ -67,6 +67,8 @@ Usage
                              Keep a fact for this project (on this machine when offline)
   npx memro-cli recall [--ids] <query>
                              What Memro remembers about it
+  memro share --team <id> --project <id> | --topic <name> | --all
+                             Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
@@ -249,6 +251,9 @@ export function parseArgs(argv) {
       opts.noQR = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
+    } else if (opts.command === "share" && ["--project", "--topic", "--all", "--team", "--confirm", "--undo"].includes(a)) {
+      opts.args.push(a);
+      if (a !== "--all") opts.args.push(argv[++i] || "");
     } else if (a === "--project") {
       projectFlag = true;
     } else if (a === "--scope") {
@@ -2333,6 +2338,11 @@ async function runCommand(opts) {
     case "remember": return remember(opts);
     case "recall": return recall(opts);
     case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
+    case "share": {
+      const { share } = await import("./share.js");
+      const api = opts.apiExplicit ? opts.api : account(opts, { keyOptional: true }).api;
+      return share(opts.args, api, personToken(api), request);
+    }
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
     case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
