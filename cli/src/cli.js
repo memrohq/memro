@@ -2388,7 +2388,10 @@ export async function main(argv) {
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");
-    if (status) return ui.line(lightSearchStatus(memoryFile()));
+    if (status) {
+      for (const line of lightSearchStatus(memoryFile()).split("\n")) ui.line(line);
+      return;
+    }
     await configureLight(path.dirname(memoryFile()), { provider: "keywords" });
     return ui.line("Saved keywords-only search. Existing notes, models and vectors are unchanged.");
   }

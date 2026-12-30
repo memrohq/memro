@@ -119,6 +119,7 @@ export function lightCoverage(file, { model, version, dims }) {
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync(database, { readOnly: true });
   try {
+    db.exec("PRAGMA busy_timeout=3000");
     return db.prepare(`SELECT count(*) AS total,
       count(*) FILTER (WHERE v.status='ready' AND v.dims>0 AND (? IS NULL OR v.dims=?)
         AND length(v.embedding)=4*v.dims) AS ready,

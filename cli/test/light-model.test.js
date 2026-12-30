@@ -248,7 +248,12 @@ test("keyword switch and status never probe a provider, start a daemon or touch 
   fs.writeFileSync(file, "[]");
   await assert.rejects(main([...args, "--model", "bad"]), /Usage/);
   await assert.rejects(main([...args, "--staging"]), /Choose Light/);
-  await main(["embeddings", "status"]);
+  const lines = [];
+  const output = t.mock.method(process.stdout, "write", text => { lines.push(text); return true; });
+  try { await main(["embeddings", "status"]); } finally { output.mock.restore(); }
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /Configured Light search/);
+  assert.match(lines[1], /No local index yet|Index unavailable/);
   await main(args);
   assert.match(lightSearchStatus(file), /keywords only/);
   assert.equal(fs.readFileSync(file, "utf8"), "[]");
