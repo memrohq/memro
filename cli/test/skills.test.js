@@ -141,7 +141,7 @@ test("comments after YAML values stay out of the installed name and description"
     const parsed = parseSkill("---\nname: deploy # note\ndescription: " + description + "\n---\nShip.");
     assert.deepEqual(parsed, { name: "deploy", description: "Deploy #1.", body: "Ship." });
   }
-  assert.match(safeSkill({ ...mine, file: "\n".repeat(32000) + "  ~~~ !\nx\n~~~" }), /~~~\nx/);
+  assert.match(safeSkill({ ...mine, file: "\n".repeat(32000) + "  ~~~ !\nx\n~~~" }), /~~~text\nx/);
 });
 
 test("bare folders, installed fallback, ambiguous copies and topic flags", async t => {
@@ -182,4 +182,13 @@ test("remove recognizes an older version only for the same owner", async () => {
   installSkill(tools[2], { ...skill, mine: false });
   await skillsCommand(["remove", mine.name], { request: server([{ ...skill, id: "new" }]), tools, out });
   assert.deepEqual(tools.map(tool => fs.existsSync(path.join(tool.into, mine.name, "SKILL.md"))), [false, true, true]);
+});
+
+test("a repeated execution marker cannot turn into a runnable fence on sync", () => {
+  for (const fence of ["```!!", "```` ! !", "  ~~~!\t!!", "\u00a0```!"]) {
+    const skill = { ...mine, file: fence + "\nexample\n```" };
+    const installed = safeSkill(skill);
+    assert.doesNotMatch(installed, /(?:`{3,}|~{3,})[ \t]*!/);
+    assert.equal(safeSkill({ ...skill, file: installed }), installed);
+  }
 });
