@@ -97,6 +97,23 @@ const peer = "codex:peer0001";
 const guard = "git branch -D topic";
 const extendedApiTimeout = new URL("../test-support/extended-api-timeouts.mjs", import.meta.url).href;
 
+// OpenCode spawns without an explicit env. Node can inherit the native
+// environment directly, so replacing the process.env object misses children.
+function pluginEnv(env) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(env)) {
+    if (process.env[key] === value) continue;
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
 function shell(tool, session, cwd, command, output) {
   const post = output !== undefined;
   const raw = { session_id: session, cwd, tool_input: { command } };
@@ -232,16 +249,15 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     const send = async (event, options = {}) => {
       const childEnv = options.git ? { ...env, PATH: gitPath } : env;
       if (plugin && event.hook_event_name === "PreToolUse") {
-        const saved = process.env;
+        const restore = pluginEnv(childEnv);
         const patch = event.tool_name === "apply_patch";
         const args = patch ? { patchText: event.tool_input.command } : event.tool_input;
         try {
-          process.env = childEnv;
           toast = null;
           await plugin["tool.execute.before"]({ tool: patch ? "apply_patch" : "bash", sessionID: session }, { args });
           return toast;
         } catch (error) { return { deny: error.message }; }
-        finally { process.env = saved; }
+        finally { restore(); }
       }
       if (events) {
         const name = event.hook_event_name || event.hookEventName || event.agent_action_name;
@@ -341,13 +357,16 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
         const handlers = {};
         const dispose = await v2.default.setup({ location: { directory: cwd }, session: { hook() {} },
           tool: { hook(name, callback) { handlers[name] = callback; } }, event: { subscribe: async function* () {} } });
-        const saved = process.env;
+        // Prove both plugin generations actually inherit the fixture environment.
+        const log = path.join(home, "plugin-env.log");
+        const restore = pluginEnv({ ...env, MEMRO_TEST_PLUGIN_LOG: log });
         try {
-          process.env = env;
           await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: create } }, { output: PR, metadata: { exit: 0 } });
           await handlers["execute.after"]({ tool: "bash", sessionID: session, input: { command: testCommand },
             status: "completed", result: { content: [], metadata: { exit: 0 } } });
-        } finally { process.env = saved; dispose(); }
+        } finally { restore(); dispose(); }
+        const inherited = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+        assert.deepEqual(inherited, [[hooks, "1"], [hooks, "1"]], "V1 and V2 inherit isolated hook settings");
       } else {
         await send(shell(id, session, cwd, create, PR));
         await send(shell(id, session, cwd, testCommand, "passed"));
@@ -382,13 +401,12 @@ for (const adapter of tools) test("installed hook conformance for " + adapter.id
     // Deliver an earlier callback after idle. Exercise the installed OpenCode
     // plugin clock before spawn, and the native event mappings for other tools.
     if (plugin) {
-      const saved = process.env;
+      const restore = pluginEnv(env);
       const clock = t.mock.method(Date, "now", () => promptStatus.event_at_ms);
       try {
-        process.env = env;
         await plugin["tool.execute.after"]({ tool: "bash", sessionID: session, args: { command: "npm test" } },
           { output: "passed", metadata: { exit: 0 } });
-      } finally { process.env = saved; clock.mock.restore(); }
+      } finally { restore(); clock.mock.restore(); }
     } else {
       const late = !adapter.pre ? adapter.prompt(session, cwd)
         : shell(id, session, cwd, "npm test", id === "cursor" ? undefined : "passed");
