@@ -18,6 +18,7 @@
     "Other"
   ],
   "activationEvents": [
+    "onStartupFinished",
     "onView:memro.memoryExplorer",
     "onCommand:memro.remember",
     "onCommand:memro.recall",
@@ -154,14 +155,16 @@
           "description": "Coordination session. Claims and intents are only visible to tools in the same session."
         },
         "memro.checkOnOpen": {
+          "scope": "machine",
           "type": "boolean",
           "default": false,
-          "description": "When a file is opened, check whether it is claimed. Sends the file's workspace-relative path to Memro."
+          "description": "Warn about active claims in trusted Git workspaces using the local coordinator or your configured Memro account."
         },
         "memro.autoClaimOnEdit": {
+          "scope": "machine",
           "type": "boolean",
           "default": false,
-          "description": "Claim a file automatically when you start editing it. Each claim is stored as a memory."
+          "description": "Share the repository and relative file name while editing in trusted workspaces. Release on save, close or idle."
         }
       }
     }
@@ -171,7 +174,7 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext .ts",
-    "test": "echo \"No tests configured\" && exit 0"
+    "test": "npm run compile && node --test test/coordination.test.cjs"
   },
   "devDependencies": {
     "@types/vscode": "^1.85.0",
