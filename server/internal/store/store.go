@@ -1186,3 +1186,17 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 	}
 	return v, nil
 }
+
+// ImportedMemories identifies prior receipts within the authenticated account.
+// The primary key also prevents concurrent retries from inserting a second copy.
+func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
+	rows, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory, len(rows))
+	for i := range rows {
+		found[rows[i].ID] = &rows[i]
+	}
+	return found, nil
+}

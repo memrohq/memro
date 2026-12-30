@@ -53,3 +53,19 @@ test("with nothing remembered offline it only reports the switch", async () => {
   assert.equal(called, false);
   assert.match(lines[0], /now syncs to your account/);
 });
+
+test("offline retries send the same per-memory ID after a lost response (#482)", async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-receipt-")), "local-memory.json");
+  const id = "c321c1db-1b30-484a-9154-a6bb73055d12";
+  fs.writeFileSync(file, JSON.stringify([{ id, content: "Keep this" }]));
+  const ids = [];
+  const requestFn = async (_, __, { json }) => {
+    ids.push(json.memories[0].metadata.offline_id);
+    if (ids.length === 1) throw Error("lost reply");
+    return { ok: true };
+  };
+  const send = () => importOffline(creds, { file, local: {}, requestFn, out: () => {} });
+  await assert.rejects(send(), /lost reply/);
+  await send();
+  assert.deepEqual(ids, [id, id]);
+});

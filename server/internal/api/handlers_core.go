@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -460,6 +461,24 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
+// An offline save already has a random ID before its first upload. Derive a
+// server ID per owner and payload, independent of batch boundaries. The caller
+// cannot choose an arbitrary database ID or collide with another account.
+func offlineImportID(a Agent, req createMemoryRequest) (uuid.UUID, bool) {
+	var origin struct {
+		Source string    `json:"source"`
+		ID     uuid.UUID `json:"offline_id"`
+	}
+	if json.Unmarshal(req.Metadata, &origin) != nil || origin.Source != "offline" || origin.ID == uuid.Nil {
+		return uuid.Nil, false
+	}
+	data, err := json.Marshal([]any{"memro-offline-v1", a.ID, req})
+	if err != nil {
+		return uuid.Nil, false
+	}
+	return uuid.NewHash(sha256.New(), a.TenantID, data, 8), true
+}
+
 func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	b := bytes.TrimSpace(body(r))
@@ -502,6 +521,7 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	memories := make([]*domain.Memory, len(items))
 	var totalTokens int64
+	var offlineIDs []uuid.UUID
 
 	for i, req := range items {
 		if req.AgentID != "" && req.AgentID != a.ID {
@@ -573,8 +593,36 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		m.TeamID = a.teamFor(m)
 
+		if id, ok := offlineImportID(a, req); ok {
+			m.ID = id
+			offlineIDs = append(offlineIDs, id)
+		}
 		memories[i] = m
 		totalTokens += extension.EstimateTokens(m.Content)
+	}
+
+	// Preserve response order but never bill, index, audit or notify a replay.
+	receipts := memories
+	if len(offlineIDs) > 0 {
+		known, err := s.store.ImportedMemories(r.Context(), a.ID, a.TenantID, offlineIDs)
+		if err != nil {
+			taskInternalError(w, "Failed to check offline imports", err)
+			return
+		}
+		memories = make([]*domain.Memory, 0, len(receipts))
+		for i, m := range receipts {
+			if prior, ok := known[m.ID]; ok {
+				receipts[i] = prior
+				totalTokens -= extension.EstimateTokens(m.Content)
+				continue
+			}
+			known[m.ID] = m
+			memories = append(memories, m)
+		}
+		if len(memories) == 0 {
+			batchReceipt(w, receipts)
+			return
+		}
 	}
 
 	if !s.allowWrite(w, r, a, len(memories)) {
@@ -644,6 +692,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	batchReceipt(w, receipts)
+}
+
+func batchReceipt(w http.ResponseWriter, memories []*domain.Memory) {
 	ids := make([]uuid.UUID, len(memories))
 	for i, m := range memories {
 		ids[i] = m.ID

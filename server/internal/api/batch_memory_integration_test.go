@@ -296,3 +296,39 @@ func TestBatchSaveCreatesUpdateEdges(t *testing.T) {
 		t.Fatalf("batch save made %d update edges to the older memory, want 1", edges)
 	}
 }
+
+func TestOfflineRetryAfterLostResponse(t *testing.T) {
+	e := setup(t)
+	a, b := newAgent(t), newAgent(t)
+	e.register(a)
+	e.register(b)
+	first, second := uuid.NewString(), uuid.NewString()
+	send := func(other bool, ids ...string) []uuid.UUID {
+		t.Helper()
+		var batch []map[string]any
+		for _, id := range ids {
+			batch = append(batch, map[string]any{"content": "same text", "metadata": map[string]any{"source": "offline", "offline_id": id}})
+		}
+		agent := &a
+		if other {
+			agent = &b
+		}
+		code, data := e.do(agent, "v2", "POST", "/memories/batch", j(batch), nil)
+		e.must(200, code, data, "offline import")
+		var result struct {
+			IDs []uuid.UUID `json:"ids"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil || len(result.IDs) != len(ids) {
+			t.Fatalf("invalid receipt %s", data)
+		}
+		return result.IDs
+	}
+	saved := send(false, first)[0]
+	retry := send(false, second, first)
+	if retry[1] != saved || retry[0] == saved {
+		t.Fatalf("lost response duplicated a memory or collapsed two saves: %v %v", saved, retry)
+	}
+	if send(true, first)[0] == saved {
+		t.Fatal("different accounts shared an import ID")
+	}
+}
