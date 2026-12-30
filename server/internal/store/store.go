@@ -958,7 +958,23 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		if old == nil {
 			return pgx.ErrNoRows
 		}
-		return insertMemory(ctx, tx, m)
+		// The deleted row is authoritative even if an undo raced this
+		// correction after the API loaded the original memory.
+		var assignment struct {
+			Team  *uuid.UUID `json:"team_id"`
+			Batch *uuid.UUID `json:"team_share_batch"`
+		}
+		if err := json.Unmarshal(old, &assignment); err != nil {
+			return err
+		}
+		m.TeamID = assignment.Team
+		if err := insertMemory(ctx, tx, m); err != nil {
+			return err
+		}
+		if assignment.Team != nil && assignment.Batch != nil {
+			_, err = tx.Exec(ctx, "UPDATE memories SET team_share_batch=$2 WHERE id=$1", m.ID, assignment.Batch)
+		}
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil

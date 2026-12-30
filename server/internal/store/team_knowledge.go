@@ -72,13 +72,10 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 		args := []any{agent, tenant, team}
 		where := `agent_id=$1 AND tenant_id=$2`
 		if undo {
-			// Audit entries survive connector metadata refreshes and type changes.
-			// Only the latest promotion can be undone by this batch.
-			where += ` AND team_id=$3 AND (SELECT a.after->>'batch_id' FROM audit_log a
-                WHERE a.tenant_id=$3 AND a.agent_id=$1 AND a.resource_id=memories.id::text
-                  AND a.action IN ('team_memory.promote','team_memory.unshare')
-                ORDER BY a.created_at DESC, a.id DESC LIMIT 1)=$4`
-			args = append(args, req.Undo.String())
+			// The batch and team change under the same row lock. Audit times
+			// cannot establish commit order across overlapping transactions.
+			where += ` AND team_id=$3 AND team_share_batch=$4`
+			args = append(args, req.Undo)
 		} else {
 			// No policy means no eligible personal rows. Use the same project and topic
 			// rules as team recall, including global memories only in all/topic mode.
@@ -142,11 +139,11 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 		}
 		batch := req.Undo
 		if undo {
-			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=NULL WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id=$4`, ids, agent, tenant, team)
+			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=NULL,team_share_batch=NULL WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id=$4`, ids, agent, tenant, team)
 		} else {
 			batch = uuid.New()
 			out.Batch = &batch
-			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=$4 WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id IS NULL`, ids, agent, tenant, team)
+			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=$4,team_share_batch=$5 WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id IS NULL`, ids, agent, tenant, team, batch)
 		}
 		if err != nil {
 			return err

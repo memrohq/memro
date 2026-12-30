@@ -136,7 +136,7 @@ func TestBulkSharingPreviewConsentAuditAndUndo(t *testing.T) {
 	call(e.person("viewer", team).session, req, 403)
 	call(author.session, map[string]any{}, 400)
 	req["confirm"] = preview["token"]
-	save("Bulk refund exception", shop, "semantic")
+	secondID := save("Bulk refund exception", shop, "semantic")
 	call(author.session, req, 409)
 	for _, selector := range []map[string]any{{"topic": "checkout"}, {"all": true}, {"project_id": shop}} {
 		preview = call(author.session, selector, 200)
@@ -162,17 +162,36 @@ func TestBulkSharingPreviewConsentAuditAndUndo(t *testing.T) {
 	if _, err := e.st.Pool.Exec(context.Background(), `UPDATE memories SET metadata='{}', memory_type='profile' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
+	ctx := context.Background()
+	var agent string
+	var tenant uuid.UUID
+	if err := e.st.Pool.QueryRow(ctx, "SELECT agent_id, tenant_id FROM memories WHERE id=$1", secondID).Scan(&agent, &tenant); err != nil {
+		t.Fatal(err)
+	}
+	old, err := e.st.GetMemory(ctx, uuid.MustParse(secondID), agent, tenant)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	replacement := *old
+	replacement.ID = uuid.New()
+	replacement.Content = "Updated refund exception"
+	if ok, err := e.st.ReplaceMemory(ctx, old.ID, &replacement, "correction"); err != nil || !ok {
+		t.Fatalf("correct: %v", err)
+	}
 	undo := map[string]any{"undo": done["batch_id"]}
 	if call(peer.session, undo, 200)["count"] != float64(0) {
 		t.Fatal("a peer undid another member's share")
 	}
 	if call(author.session, undo, 200)["count"] != float64(2) {
-		t.Fatal("undo failed")
+		t.Error("undo failed")
 	}
 	if slices.Contains(contents(e.keySearch(peer.key, "refund", shop)), "Bulk refund policy") {
 		t.Fatal("still shared after undo")
 	}
 	var count int
+	if err := e.st.Pool.QueryRow(ctx, "SELECT count(*) FROM memories WHERE id IN ($1,$2) AND team_id IS NULL", id, replacement.ID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("undo left a profile or correction shared: %d %v", count, err)
+	}
 	if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND resource_id=$2 AND action IN ('team_memory.promote','team_memory.unshare')`, team, id).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("audit %d %v", count, err)
 	}
