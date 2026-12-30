@@ -3,8 +3,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { Backend, EditorHolds, holder, locateFile, localBackend } from './coordination.js';
+import { Backend, EditorHolds, heldFile, locateFile, localBackend } from './coordination.js';
 import * as vscode from 'vscode';
+import { fileContext, messageHolder } from './file-context.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { MemoryWebviewProvider } from './webview.js';
@@ -432,6 +433,21 @@ export function activate(context: vscode.ExtensionContext) {
         if (!Array.isArray(data.claims)) throw Error('Invalid active work response');
         return data.claims;
       },
+      async message(to, from, text) {
+        const res = await client.callTool({ name: 'log_intent', arguments: {
+          holder_session: from, resource: 'inbox/' + to, intent: text, ttl: 7200,
+        } });
+        if (res.isError) throw Error('Message not confirmed.');
+      },
+      async recall(resource, project) {
+        if (!project) return [];
+        const res = await client.callTool({ name: 'recall', arguments: {
+          query: resource, project_id: project, limit: 10,
+        } });
+        const block = Array.isArray(res.content) && res.content[0];
+        if (res.isError || block?.type !== 'text') return [];
+        return JSON.parse(block.text);
+      },
       async claim(file, session) {
         const args = { resource: file.resource, holder_session: session };
         const res = await client.callTool({ name: 'claim_task', arguments: { ...args, intent: 'Editing in VS Code', ttl: 90 } });
@@ -442,6 +458,25 @@ export function activate(context: vscode.ExtensionContext) {
       },
     };
   }
+
+  // Only an explicit first-line hover in a trusted workspace starts recall.
+  // Render untrusted memories as escaped text without command or HTML support.
+  context.subscriptions.push(vscode.languages.registerHoverProvider({ scheme: 'file' }, {
+    async provideHover(document, position, token) {
+      const allowed = () => !!enabled('fileMemories') && !token.isCancellationRequested &&
+        !document.isClosed && vscode.window.activeTextEditor?.document === document;
+      if (position.line !== 0 || !allowed()) return;
+      const root = rootFor(document.uri);
+      if (!root) return;
+      const lines = await fileContext(root, document.uri.fsPath, backend, allowed);
+      if (!lines.length || !allowed()) return;
+      const text = new vscode.MarkdownString();
+      text.isTrusted = false;
+      text.supportHtml = false;
+      text.appendText(['Memro · About this file', ...lines].join('\n\n'));
+      return new vscode.Hover(text);
+    },
+  }));
 
   let revision = 0;
   let warned = '';
@@ -457,8 +492,9 @@ export function activate(context: vscode.ExtensionContext) {
       return;
     }
     try {
+      const target = await backend();
       const [claims, file] = await Promise.all([
-        backend().then(b => b.active()),
+        target.active(),
         check && root && uri ? locateFile(root, uri.fsPath) : undefined,
       ]);
       if (generation !== revision || editor !== vscode.window.activeTextEditor) return;
@@ -467,13 +503,32 @@ export function activate(context: vscode.ExtensionContext) {
         updateStatusBar('idle', '');
         return;
       }
-      const warning = holder(claims, file, editorSession);
+      const held = heldFile(claims, file, editorSession);
+      const warning = held?.warning;
       updateStatusBar(warning ? 'warn' : 'allow', warning || '');
       if (!warning) warned = '';
       else if (notify && warned !== file.resource + warning) {
         warned = file.resource + warning;
-        void vscode.window.showWarningMessage(warning, 'View active work', 'Edit anyway').then(action => {
+        const to = held?.recipient;
+        const actions = to ? ['Message the agent', 'View active work', 'Edit anyway'] : ['View active work', 'Edit anyway'];
+        void vscode.window.showWarningMessage(warning, ...actions).then(async action => {
           if (action === 'View active work') void vscode.commands.executeCommand('memro.memoryExplorer.focus');
+          if (action !== 'Message the agent' || !to) return;
+          const allowed = () => vscode.window.activeTextEditor === editor &&
+            !!(enabled('checkOnOpen') || enabled('autoClaimOnEdit'));
+          if (!allowed()) return;
+          const text = await vscode.window.showInputBox({
+            prompt: 'Message ' + to + ' about ' + file.resource,
+            validateInput: v => !v.trim() || v.trim().length > 2000 ? 'Enter 1 to 2000 characters.' : undefined,
+          });
+          if (!text) return;
+          try {
+            const sent = await messageHolder(target, file, editorSession, to, text, allowed);
+            if (sent) void vscode.window.showInformationMessage('Memro: Message queued for ' + to + '.');
+            else void vscode.window.showWarningMessage('Memro: The file or holder changed. Message not sent.');
+          } catch {
+            void vscode.window.showErrorMessage('Memro: Message delivery could not be confirmed.');
+          }
         });
       }
     } catch {

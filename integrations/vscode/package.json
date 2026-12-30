@@ -160,6 +160,12 @@
           "default": false,
           "description": "Warn about active claims in trusted Git workspaces using the local coordinator or your configured Memro account."
         },
+        "memro.fileMemories": {
+          "scope": "machine",
+          "type": "boolean",
+          "default": false,
+          "description": "Hover over the first line in a trusted Git checkout to see file-specific rules and memories. Shares the repo-relative resource and project ID with the local coordinator or configured MCP account."
+        },
         "memro.autoClaimOnEdit": {
           "scope": "machine",
           "type": "boolean",

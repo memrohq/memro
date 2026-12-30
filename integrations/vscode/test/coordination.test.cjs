@@ -7,7 +7,8 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { EditorHolds, holder, localBackend, locateFile } = require('../dist/coordination.js');
+const { fileContext, messageHolder } = require("../dist/file-context.js");
+const { EditorHolds, heldFile, holder, localBackend, locateFile } = require('../dist/coordination.js');
 
 const fixture = t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'memro-editor-'));
@@ -107,7 +108,96 @@ test('the CLI coordinator sees an editor hold and a stale release cannot drop a 
     const other = await backend.claim(file, 'codex:two');
     await assert.rejects(release());
     assert.match(holder(await backend.active(), file, 'vscode:one'), /codex:two/);
+    assert.equal(await messageHolder(backend, file, 'vscode:one', 'codex:two', 'Which part is safe to edit?', () => true), true);
+    const inbox = server.coordinator.routes['GET /coordination/active']({})[1].intents;
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].resource, 'inbox/codex:two');
+    assert.equal(inbox[0].session_id, 'vscode:one');
+    assert.equal(inbox[0].intent, 'Which part is safe to edit?');
+    for (const project_id of ['a', 'b']) {
+      const response = await fetch('http://127.0.0.1:' + server.port + '/memory', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + server.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'shop/src/test.ts uses project ' + project_id, project_id }),
+      });
+      assert.equal(response.status, 200);
+    }
+    const hits = await backend.recall(file.resource, 'a');
+    assert.deepEqual(hits.map(item => item.project_id), ['a']);
+    assert.deepEqual(await backend.recall(file.resource, ''), []);
     await other();
     assert.equal(holder(await backend.active(), file, 'vscode:one'), undefined);
   } finally { server.close(); }
+});
+
+test('only the same live holder can receive the typed message', async () => {
+  const file = { resource: 'shop/src/a.ts', repo_id: 'a' };
+  const session = 'vscode:me';
+  let recipient = 'codex:one';
+  const sent = [];
+  const backend = {
+    active: async () => [{ resource: 'shop/src', session_id: recipient }],
+    message: async (...args) => sent.push(args),
+  };
+  assert.equal(await messageHolder(backend, file, session, recipient, 'hello', () => false), false);
+  assert.equal(await messageHolder(backend, file, session, recipient, 'x'.repeat(2001), () => true), false);
+  recipient = 'codex:two';
+  assert.equal(await messageHolder(backend, file, session, 'codex:one', 'hello', () => true), false);
+  for (recipient of ['broadcast', 'codex:one/other', 'codex:one\nfake', 'codex:\u202efake', session]) {
+    assert.equal(heldFile(await backend.active(), file, session)?.recipient, undefined);
+    assert.equal(await messageHolder(backend, file, session, recipient, 'hello', () => true), false);
+  }
+  assert.deepEqual(sent, []);
+});
+
+test('file hover reads only scoped matches and local rules, including literal path characters', async t => {
+  const root = fixture(t);
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+  git('init', '-q');
+  git('remote', 'add', 'origin', 'https://user:private@example.org/o/Shop.git');
+  fs.mkdirSync(path.join(root, 'src'));
+  const file = path.join(root, 'src', '[id].ts');
+  fs.writeFileSync(file, 'never transmit this');
+  const metadata = path.join(root, '.memro');
+  fs.mkdirSync(metadata);
+  fs.writeFileSync(path.join(metadata, 'rules.md'), '- Check src/[id].ts first.\n- Ignore src/[id].tsx\n');
+  fs.writeFileSync(path.join(metadata, 'project'), 'pinned-shop\n');
+  const calls = [];
+  const backend = async () => ({
+    async recall(...args) {
+      calls.push(args);
+      return [
+        { content: 'Shop/src/[id].ts: round to cents.' },
+        { content: 'Shop/src/[id].ts: round to cents.' },
+        { content: 'other/src/[id].ts' },
+        { content: 'src/[id].ts.bak' },
+        { content: 'src/[id].ts', project_id: 'different' },
+        { content: 'src/[id].ts', superseded_by: 'current' },
+        { content: 'src/[id].ts', fact_status: 'planned' },
+        { content: 'src/[id].ts', valid_until: '2020-01-01' },
+        { content: 'src\\[id].ts memro_sk_example' },
+      ];
+    },
+  });
+  const read = (allowed = true) => fileContext(root, file, backend, () => allowed);
+  assert.deepEqual(await read(false), []);
+  assert.deepEqual(await read(), [
+    'Rule · Check src/[id].ts first.',
+    'Memory · Shop/src/[id].ts: round to cents.',
+    'Memory · src\\[id].ts [redacted]',
+  ]);
+  assert.deepEqual(calls, [['Shop/src/[id].ts', 'pinned-shop']]);
+  assert.deepEqual(await fileContext(root, file, async () => { throw Error('offline'); }, () => true),
+    ['Rule · Check src/[id].ts first.']);
+  fs.unlinkSync(path.join(metadata, 'project'));
+  await read();
+  assert.match(calls[1][1], /^[0-9a-f]{64}$/);
+  git('remote', 'remove', 'origin');
+  assert.deepEqual(await read(), ['Rule · Check src/[id].ts first.']);
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(file, path.join(metadata, 'project'));
+    fs.unlinkSync(path.join(metadata, 'rules.md'));
+    fs.symlinkSync(file, path.join(metadata, 'rules.md'));
+    assert.deepEqual(await read(), []);
+  }
+  assert.equal(calls.length, 2);
 });
