@@ -857,7 +857,7 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
         ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
         ...(m.created_at ? { document_date: m.created_at } : {}),
         ...(m.session_id && { session_id: m.session_id }),
-        metadata: { source: "offline", ...(m.saved_by && { agent_session: m.saved_by }) },
+        metadata: { source: "offline", ...(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.id) && { offline_id: m.id }), ...(m.saved_by && { agent_session: m.saved_by }) },
       }));
       if (!items.length) continue;
       const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });

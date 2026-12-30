@@ -1186,3 +1186,65 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 	}
 	return v, nil
 }
+
+// ImportedMemories returns prior receipts within this owner, including
+// archived IDs. Never return archived content or resurrect a deletion.
+func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
+	live, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+        WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory)
+	for i := range live {
+		found[live[i].ID] = &live[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = &domain.Memory{ID: id}
+	}
+	return found, rows.Err()
+}
+
+// COPY is atomic. If another machine won the insert after our receipt
+// check, remove exactly those IDs and retry only the still-new subset.
+func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Memory) ([]*domain.Memory, error) {
+	for len(pending) > 0 {
+		err := s.InsertMemories(ctx, pending)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			return pending, err
+		}
+		ids := make([]uuid.UUID, len(pending))
+		for i, m := range pending {
+			ids[i] = m.ID
+		}
+		known, lookupErr := s.ImportedMemories(ctx, pending[0].AgentID, pending[0].TenantID, ids)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(known) == 0 {
+			return nil, err
+		}
+		rest := pending[:0]
+		for _, m := range pending {
+			if prior := known[m.ID]; prior != nil {
+				// The ordered receipt slice references the same candidates,
+				// including duplicate IDs within the request.
+				*m = *prior
+			} else {
+				rest = append(rest, m)
+			}
+		}
+		pending = rest
+	}
+	return nil, nil
+}
