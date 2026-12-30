@@ -248,7 +248,8 @@ test("a new human wait while loading task memory prevents a stale wake", async (
   };
   assert.deepEqual((await wake()).prompts, []);
   assert.equal(tasks[0].assignee, "any:claude");
-  assert.equal(leases.size, 0, "a cancelled pickup releases its lease");
+  assert.deepEqual(puts, [], "eligibility is checked before claiming ownership");
+  assert.equal(leases.size, 0);
   assert.equal(readState(A).state, "waiting_for_you");
   globalThis.fetch = real;
   assert.equal((await event("Stop", B))?.decision, "block", "a peer can start immediately");
@@ -296,13 +297,53 @@ test("cancelling pickup cannot undo a newer assignment", async () => {
   tasks = [any()];
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    if (new URL(url).pathname === "/coordination/working-memory") {
+    const response = await real(url, init);
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === A) {
       tasks[0].assignee = B;
       settings({ start_tasks: false });
     }
-    return real(url, init);
+    return response;
   };
   assert.notEqual((await event("Stop"))?.decision, "block");
   assert.equal(tasks[0].assignee, B);
   assert.equal(leases.size, 0);
+});
+
+test("a rejected wake retries a failed return on the next idle check without waking twice", async () => {
+  await event("Stop");
+  tasks = [any({ updated_at: "2026-12-30T00:00:00Z" })];
+  const real = globalThis.fetch;
+  let returns = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === "any:claude") {
+      if (++returns <= 2) return new Response("", { status: 503 });
+    }
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  assert.equal(returns, 2);
+  assert.equal(tasks[0].assignee, A);
+  assert.deepEqual((await wake()).prompts, []);
+  assert.equal(returns, 3);
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(leases.size, 0);
+});
+
+test("a confirmed reassignment conflict ends cleanup immediately", async () => {
+  await event("Stop");
+  tasks = [any()];
+  const real = globalThis.fetch;
+  let returns = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT" && JSON.parse(init.body).assignee === "any:claude") {
+      returns++;
+      tasks[0].assignee = B;
+      return new Response("", { status: 409 });
+    }
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  await wake();
+  assert.equal(returns, 1);
+  assert.equal(tasks[0].assignee, B);
 });

@@ -59,6 +59,25 @@ function canStart(state, now) {
   return windows.every(quota => !Number.isFinite(quota?.used_percent) || quota.used_percent < 85 || Date.parse(quota.resets_at) <= now);
 }
 
+// A failed return belongs to one version of a ready assignment. Never
+// retry it after another assignment, even back to the same session.
+const returnKey = task => "task-return " + task.id + " " + task.updated_at;
+const pendingReturn = (session, task) => task.assignee === session && task.updated_at && sighted(session, returnKey(task));
+
+async function returnTask(api, session, task, assignee) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session }, "PUT");
+      return;
+    } catch (err) {
+      // A missing or reassigned task is no longer ours to return.
+      if (err.status === 404 || err.status === 409) return;
+      if (err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) break;
+    }
+  }
+  if (task.updated_at) firstSighting(session, returnKey(task));
+}
+
 /** Start this window's next task, or return null. Only a task from the
  * machine owner's own account: a teammate's text must not start work here.
  * `api(route, json, method)` calls Memro; `deliver` returns false when the
@@ -72,10 +91,20 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
   };
   if (!userId || !ready()) return null;
   for (const task of tasks.filter((item) => item.created_by?.user_id === userId)) {
+    if (pendingReturn(session, task)) {
+      const kind = TASK_TOOLS[session.split(":")[0]];
+      if (kind) await returnTask(api, session, task, "any:" + kind);
+      return null;
+    }
     if (sighted(session, "task-start " + task.id)) continue;
+    // Load context before changing ownership. A new question or withdrawn
+    // opt-in during this lookup then needs no compensating write.
+    let note = "";
+    try { note = await memory(task.id); } catch { /* optional working memory */ }
+    if (!ready()) return null;
     const route = "/coordination/tasks/" + task.id;
     const open = task.assignee !== session;
-    let lease;
+    let lease, assigned;
     const abandon = async () => {
       if (!lease?.granted) return;
       await api("/coordination/release", { resource: "tasks/" + task.id, session_id: session,
@@ -92,18 +121,16 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
           await abandon();
           continue;
         }
-        await api(route, { assignee: session, expected_assignee: task.assignee }, "PUT");
+        assigned = await api(route, { assignee: session, expected_assignee: task.assignee }, "PUT");
       }
     } catch {
       await abandon();
       continue;
     }
     // Recheck after the last network call on both the Stop and wake paths.
-    let note = "";
-    try { note = await memory(task.id); } catch { /* optional working memory */ }
     if (!ready() || await deliver(task, note) === false) {
       if (open) {
-        await api(route, { assignee: task.assignee, expected_assignee: session }, "PUT").catch(() => {});
+        await returnTask(api, session, assigned || task, task.assignee);
         await abandon();
       }
       return null;
@@ -165,13 +192,13 @@ export async function wakeIdle({ api: base, key, local, runs, now = Date.now, fe
     const response = await fetchImpl(target.url.replace(/\/+$/, "") + route, { method, signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${target.token}`, "X-Session-Id": session, ...(json ? { "Content-Type": "application/json" } : {}) },
       ...(json ? { body: JSON.stringify(json) } : {}) });
-    if (!response.ok) throw new Error(`${route}: ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`${route}: ${response.status}`), { status: response.status });
     return response.json();
   };
   const api = apiFor(waiting[0].session_id);
   const { tasks } = await api("/coordination/tasks?state=ready");
   const matches = waiting.map((run) => [run, tasksFor(tasks, run.session_id, run.session_id.split(":")[0], run.repo)
-    .filter((task) => !sighted(run.session_id, "task-wake " + task.id))]).filter(([, mine]) => mine.length);
+    .filter((task) => !sighted(run.session_id, "task-wake " + task.id) || pendingReturn(run.session_id, task))]).filter(([, mine]) => mine.length);
   if (!matches.length) return [];
   const { user_id: userId } = await api("/auth/whoami");
   const woken = [];
