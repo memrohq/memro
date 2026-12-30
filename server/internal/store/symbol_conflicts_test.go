@@ -99,6 +99,17 @@ func TestSymbolConflictsLiveScope(t *testing.T) {
 		resumed := local
 		resumed.Since = now.Add(time.Second)
 		count(1, []Lease{a}, []Presence{resumed}, ended)
+		// The sender can be ahead of the database clock. An unchanged
+		// session start still describes the run that just ended.
+		skewed := ended
+		skewed.CreatedAt = resumed.Since
+		count(0, []Lease{a}, []Presence{resumed}, skewed)
+		// A fresh run may start earlier on the same clock after correction.
+		skewed.CreatedAt = now.Add(9 * time.Minute)
+		resumed.Since = now.Add(5 * time.Minute)
+		count(1, []Lease{a}, []Presence{resumed}, skewed)
+		resumed.Since = skewed.CreatedAt.Add(time.Second)
+		count(1, []Lease{a}, []Presence{resumed}, skewed)
 		count(1, []Lease{a}, []Presence{local}, b, ended)
 		ended.ScopeKey = "user:another"
 		count(1, []Lease{a}, []Presence{local}, ended)
@@ -153,5 +164,33 @@ func TestContractConflictsMatchByName(t *testing.T) {
 	// A plain code symbol with no file still matches only at low severity.
 	if got := SymbolConflicts(symbolScope, []Lease{symbolLease("dev", "a", changeLogin, ""), symbolLease("other", "b", "", `{"name":"login"}`)}, nil, nil); len(got) != 1 || got[0].Severity != "low" {
 		t.Fatalf("code symbol without a file: %+v", got)
+	}
+}
+
+func TestSymbolConflictsIgnoreIdenticalCommittedSnapshot(t *testing.T) {
+	a := symbolLease("codex:reviewer", "HEAD", changeLogin, "")
+	b := symbolLease("codex:author", "feature", "", useLogin)
+	stamp := func(l Lease, digest string) Lease {
+		l.Status = json.RawMessage(strings.Replace(string(l.Status), `"v":1`, `"v":1,"symbol_snapshot":"`+digest+`"`, 1))
+		return l
+	}
+	for _, invalid := range []string{"123", "true", "{}", "[]", "null"} {
+		bad := a
+		bad.Status = json.RawMessage(strings.Replace(string(a.Status), `"v":1`, `"v":1,"symbol_snapshot":`+invalid, 1))
+		if got := SymbolConflicts(symbolScope, []Lease{bad, b}, nil, nil); len(got) != 1 {
+			t.Errorf("invalid snapshot %s dropped a conflict", invalid)
+		}
+	}
+	digest := strings.Repeat("a", 32)
+	for _, tc := range []struct {
+		left, right string
+		want        int
+	}{
+		{digest, digest, 0}, {digest, strings.Repeat("b", 32), 1}, {digest, "", 1}, {"", "", 1}, {"bad", "bad", 1},
+	} {
+		active := []Lease{stamp(a, tc.left), stamp(b, tc.right)}
+		if got := SymbolConflicts(symbolScope, active, nil, nil); len(got) != tc.want {
+			t.Errorf("snapshots %q and %q: got %d conflicts, want %d", tc.left, tc.right, len(got), tc.want)
+		}
 	}
 }

@@ -132,6 +132,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
 test("local coordinator preserves v1 symbols on active and historical sync and strips them in private mode", () => {
   const fields = projectSymbols([{ name: "run", kind: "function", file: "run.js", contract_changed: true }],
     [{ name: "work", defined_in: "lib.js" }]);
+  fields.symbol_snapshot = "c".repeat(32);
   for (const shareIntents of [true, false]) {
     const c = createCoordinator({ shareIntents });
     const claim = { resource: "agents/codex:one", session_id: "codex:one", status: { v: 1, state: "working", ...fields } };
@@ -207,6 +208,8 @@ test("installed worker follows the tracked base, then all eight adapters publish
   const opts = { cwd, mergeBase, head, shared: true, start: null };
   const warm = await waitForSymbols(opts, home, prompt, t.signal);
   assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.match(warm.symbol_snapshot, /^[a-f0-9]{32}$/);
+  assert.ok(!head.includes(warm.symbol_snapshot));
   assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
   assert.deepEqual(symbolStatus({ ...opts, head: "f".repeat(40) }), {});
   for (const tool of Object.keys(events)) {
@@ -225,7 +228,9 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.equal(claims.at(-1).changed_symbols, undefined);
   const next = { ...opts, head: nextHead };
   await waitForSymbols(next, home, prompt, t.signal);
-  assert.equal((await prompt("codex")).changed_symbols[0].name, "replacement");
+  const replacement = await prompt("codex");
+  assert.equal(replacement.changed_symbols[0].name, "replacement");
+  assert.notEqual(replacement.symbol_snapshot, warm.symbol_snapshot);
   fs.writeFileSync(prefs, '{"enabled":false,"share_intents":false}');
   const priv = await prompt("codex");
   assert.equal(priv.changed_files, undefined);
