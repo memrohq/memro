@@ -27,7 +27,7 @@ import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
 import { readSeen } from "./inbox-seen.js";
-import { startMessageWake } from "./message-wake.js";
+import { createMessageWakeWorker } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
@@ -550,7 +550,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
-  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = startMessageWake } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = createMessageWakeWorker() } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -851,7 +851,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   // A change of scope starts a fresh cursor and a catch-up sync on ready.
   function ensureStream(mode) {
     const wanted = mode === "fast" || c.controllableRuns(machine, {}).length > 0;
-    const repos = [...new Set(c.projectRepoIDs())].sort();
+    // The server rejects the whole subscription above 100 projects.
+    // Keep the team stream live and poll any overflow with regular sync.
+    const repos = [...new Set(c.projectRepoIDs())].sort().slice(0, 100);
     const key = JSON.stringify(repos);
     if (wanted && stream?.key === key) return;
     stream?.controller.abort();
@@ -890,7 +892,14 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
             const id = lines.find(line => line.startsWith("id: "))?.slice(4).trim();
             if (id) cursor = id;
             if (lines.includes("event: ready")) backoff.connected();
-            if (lines.some(line => ["event: ready", "event: change", "event: coordination"].includes(line))) void tick(true);
+            if (lines.some(line => ["event: ready", "event: change", "event: coordination"].includes(line))) {
+              let presence = false;
+              try { presence = JSON.parse(lines.find(line => line.startsWith("data:"))?.slice(5) || "{}").kind === "presence"; }
+              catch { /* older servers send an untyped invalidation */ }
+              // Ordinary status echoes must not accelerate batch mode. Messages
+              // and commands still wake immediately, even during another sync.
+              void tick(!presence || syncMode.mode() === "fast");
+            }
           }
         }
       } catch { /* polling continues during reconnect */ }
@@ -920,6 +929,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(homeTimer);
     stream?.controller.abort();
     conflictMonitor.stop();
+    startMessageWakeWorker.close?.();
     memory?.close();
     feed.close();
     server.close(after);

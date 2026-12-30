@@ -127,11 +127,13 @@ func (b *broker) listenOnce(ctx context.Context) error {
 }
 
 // changed tells every watcher of scopeKey's board that it changed.
-func (s *Server) changed(scopeKey string) {
+func (s *Server) changed(scopeKey string) { s.publishChange(scopeKey, false) }
+
+func (s *Server) publishChange(scopeKey string, presenceOnly bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := s.store.PublishCoordinationPush(ctx, scopeKey); err != nil {
+		if _, err := s.store.PublishCoordinationPush(ctx, scopeKey, presenceOnly); err != nil {
 			slog.Warn("coordination notify", "err", err)
 		}
 	}()

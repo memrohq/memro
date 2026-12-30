@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${MEMRO_TEST_DATABASE_URL:?Set a throwaway pgvector database URL with CREATEDB}"
+if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+  echo "Node.js 18 or newer is required for the wake benchmark." >&2
+  exit 2
+fi
 export SCALE_ROWS=${1:-10000} SCALE_DIMS=${SCALE_DIMS:-512} SCALE_AGENTS=${SCALE_AGENTS:-210} SCALE_SAMPLES=${SCALE_SAMPLES:-100}
 case "$SCALE_ROWS" in 10000|100000|1000000) ;; *) echo "Expected 10000, 100000 or 1000000" >&2; exit 2;; esac
 export SCALE_OUT

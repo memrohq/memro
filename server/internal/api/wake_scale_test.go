@@ -95,5 +95,5 @@ printf x >> "$HOME/received"
 		latencies[i] = time.Since(start)
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	fmt.Printf("SCALE Idle machine wake (loopback, terminal fixture, %d samples) p50 %v, p95 %v, max %v\n", samples, latencies[samples/2], latencies[samples*95/100], latencies[samples-1])
+	fmt.Printf("SCALE Idle machine wake (loopback, terminal fixture, %d samples) p50 %v, p95 %v, max %v\n", samples, latencies[(samples*50+99)/100-1], latencies[(samples*95+99)/100-1], latencies[samples-1])
 }

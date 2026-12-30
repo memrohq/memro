@@ -621,14 +621,18 @@ test("offline saves preserve 10,000 Unicode characters and reject overflow befor
 
 test("an idle machine shares one push stream across projects and drains wakes during a worker (#510)", async () => {
   const streams = [], batches = [];
-  const projects = ["a".repeat(64), "b".repeat(64)];
+  const projects = Array.from({ length: 101 }, (_, n) => n.toString(16).padStart(64, "0"));
+  let syncs = 0;
   let intents = [];
   let finish;
   const blocked = new Promise(resolve => { finish = resolve; });
   const s = await serve({
     port: 0, cloud: { api: "https://api.test", apiKey: "fixture" },
     fetchImpl: async (url, options) => {
-      if (!url.includes("/machines/stream")) return { ok: true, json: async () => ({ intents, project_repo_ids: projects, presence: [] }) };
+      if (!url.includes("/machines/stream")) {
+        syncs++;
+        return { ok: true, json: async () => ({ intents, project_repo_ids: projects, presence: [] }) };
+      }
       return new Response(new ReadableStream({ start(controller) {
         streams.push({ url: new URL(url), controller });
         options.signal.addEventListener("abort", () => controller.close());
@@ -647,7 +651,11 @@ test("an idle machine shares one push stream across projects and drains wakes du
     await s.tick(true);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(streams.length, 1, "no shared-repo peer is needed to receive an inbox message");
-    assert.deepEqual(streams[0].url.searchParams.getAll("repo_ids"), projects);
+    const initial = syncs;
+    streams[0].controller.enqueue(new TextEncoder().encode('id: 0\nevent: coordination\ndata: {"kind":"presence"}\n\n'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(syncs, initial, "presence echoes must not bypass batch throttling");
+    assert.deepEqual(streams[0].url.searchParams.getAll("repo_ids"), projects.slice(0, 100));
     const push = async id => {
       intents = [...intents, { id, resource: "inbox/" + session }];
       streams[0].controller.enqueue(new TextEncoder().encode(`id: ${id}\nevent: coordination\ndata: {}\n\n`));
@@ -661,4 +669,18 @@ test("an idle machine shares one push stream across projects and drains wakes du
     assert.deepEqual(batches, [["1"], ["2"]], "second notification does not wait for polling");
     assert.equal(streams.length, 1);
   } finally { finish(); s.close(); }
+});
+
+test("a burst reuses the wake process and rechecks the lease for each delivery (#510)", async (t) => {
+  const { createMessageWakeWorker } = await import("../src/message-wake.js");
+  const { spawn } = await import("../src/child.js");
+  let starts = 0;
+  const worker = createMessageWakeWorker((...args) => { starts++; return spawn(...args); });
+  t.after(() => worker.close());
+  const runs = [{ session_id: "codex:fixture", run_id: "invalid", state: "idle", workspace: { verified: true } }];
+  for (const id of ["one", "two"]) {
+    const intents = [{ id, resource: "inbox/codex:fixture" }];
+    assert.deepEqual(await worker({ intents, runs, local: {} }), [{ id, status: "not-issued" }]);
+  }
+  assert.equal(starts, 1);
 });
