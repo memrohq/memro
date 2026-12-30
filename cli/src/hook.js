@@ -630,7 +630,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     gitFresh ? Number(previous.commit_count || 0) : sameRoot && previous.start_commit
       ? gitAsync(cwd, "rev-list", "--count", `${previous.start_commit}..HEAD`).then(Number) : 0,
     changedStale ? changedSnapshotAsync(cwd, headProbe, details.switched)
-      : { files: previous.changed_files || [], mergeBase: previous.symbol_merge_base },
+      : { files: previous.checkout_files || previous.changed_files || [], mergeBase: previous.symbol_merge_base },
   ]);
   const branch = String(branchResult).slice(0, 120);
   const head = headResult;
@@ -642,7 +642,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
   sessionRepoIDs.set(session, repoId);
   sessionRepoNames.set(session, repoName);
-  const changed = ownChanges(snapshot.files, session, checkout);
+  const changed = ownChanges(snapshot.files, session, checkout, snapshot.mergeBase);
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
@@ -671,7 +671,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       });
       herdrFallback = resolved.cache;
       if (resolved.workspace.verified) workspace = resolved.workspace;
-      else workspace ??= { kind: "herdr", id: process.env.HERDR_PANE_ID || null, verified: false };
+      else workspace ??= { kind: "herdr", id: null, verified: false };
     }
   }
   const conflicts = sameRoot ? previous.conflicts || [] : [];
@@ -694,7 +694,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     ...(snapshot.error ? { git_error: redactTask(snapshot.error) } : {}),
     conflicts,
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
-    summary: String(details.summary || previous.summary || "").slice(0, 400),
+    summary: String(details.summary || (details.newPrompt || task !== previous.task ? "" : previous.summary) || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
     ...(request_id ? { request_id, action_digest, approval } : {}),
     ...(quota ? { quota } : {}),
@@ -726,13 +726,16 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_pending: true, status_failed: false, at: now, state_since: stateSince,
     ...(quotaReportDue ? { quota_reported_at: now } : {}),
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
+    checkout_files: snapshot.files, changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
     test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
+  // A process killed during the request cannot run a catch handler.
+  // Only clear the retry flag once this exact status was acknowledged.
+  let failed = true;
   try {
     const result = await call(cfg, "/coordination/claim", {
       resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
@@ -740,13 +743,14 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       ...taskContext(),
     });
     if (result?.granted === false) throw new Error("Status lease refused");
+    failed = false;
     if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
     return result;
-  } catch (error) {
-    // A locally cached card does not prove the coordinator received it.
+  } finally {
     const current = readState(session);
-    if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: true });
-    throw error;
+    if (current.at === now && current.event_at_ms === event_at_ms) {
+      writeState(session, { ...current, status_pending: false, status_failed: failed });
+    }
   }
 }
 
@@ -1620,7 +1624,9 @@ async function reapClosedTerminals(cfg, claims, currentSession) {
 // are still on disk; it is pruned when the session commits them and removed at
 // SessionEnd. The commit check reads other sessions' ledgers on this machine.
 const editsFile = (session) => path.join(memroHome(), ".memro", "hooks", `edits-${session.replace(/[^\w-]/g, "_")}.json`);
-const readEdits = (session) => { try { return JSON.parse(fs.readFileSync(editsFile(session), "utf8")); } catch { return []; } };
+// Branch attribution outlives the commit guard's uncommitted-edit ledger.
+const authoredFile = (session) => path.join(path.dirname(editsFile(session)), path.basename(editsFile(session)).replace(/^edits-/, "authored-"));
+const readEdits = (session, file = editsFile) => { try { return JSON.parse(fs.readFileSync(file(session), "utf8")); } catch { return []; } };
 function writeEdits(session, list) {
   try {
     fs.mkdirSync(path.dirname(editsFile(session)), { recursive: true });
@@ -1628,25 +1634,34 @@ function writeEdits(session, list) {
   } catch { /* the commit check then misses this edit */ }
 }
 
-/** A checkout's changed files that are this session's (#491): in a worktree
- * several agents share, a file another session on this machine edited, and
- * this one didn't, is theirs. Files nobody's edits name (the person's, or a
- * script's) stay with every session. */
-export function ownChanges(files, session, checkout) {
+/** When a checkout has an edit ledger, only credit edits recorded for
+ * this session. Keep unassigned changes in the local checkout snapshot. */
+export function ownChanges(files, session, checkout, mergeBase = "") {
   if (!files.length || !checkout) return files;
   const here = normalizedCheckout(checkout);
+  const inCheckout = (e) => normalizedCheckout(e.checkout) === here;
+  const mine = new Set(readEdits(session).filter(inCheckout).map(e => e.resource));
+  // Recheck committed blobs against the current branch. A checkout can
+  // switch branches while a different agent edits the same path.
+  const authored = readEdits(session, authoredFile).filter(inCheckout);
+  if (authored.length) {
+    const dir = checkout.slice(0, checkout.lastIndexOf("@"));
+    const current = committedBlobs(dir, mergeBase || "HEAD");
+    for (const e of authored) {
+      if (e.blob && current.get(e.rel) === e.blob) mine.add(e.resource);
+    }
+  }
+  if (mine.size) return files.filter((f) => mine.has(f.path));
   const dir = path.join(memroHome(), ".memro", "hooks");
-  const own = path.basename(editsFile(session));
-  const mine = new Set(readEdits(session).filter((e) => normalizedCheckout(e.checkout) === here).map((e) => e.resource));
-  const theirs = new Set();
-  let names = [];
-  try { names = fs.readdirSync(dir).filter((n) => n.startsWith("edits-") && n.endsWith(".json") && n !== own); } catch { return files; }
-  for (const n of names) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return files; }
+  for (const name of names) {
+    if (!/^(edits|authored)-.*\.json$/.test(name)) continue;
     try {
-      for (const e of JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))) if (normalizedCheckout(e.checkout) === here) theirs.add(e.resource);
+      if (JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).some(inCheckout)) return [];
     } catch { /* a ledger being rewritten: counted next time */ }
   }
-  return theirs.size ? files.filter((f) => mine.has(f.path) || !theirs.has(f.path)) : files;
+  return files;
 }
 
 const touchedFile = (session) => path.join(memroHome(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
@@ -1796,6 +1811,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     fs.rmSync(fileReceipts(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
+    fs.rmSync(authoredFile(session), { force: true });
     fs.rmSync(overlapsFile(session), { force: true });
     fs.rmSync(resolutionFile(session), { force: true });
     return null;
@@ -2001,8 +2017,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
   const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
     .some((invocation) => ["switch", "checkout", "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "pull"].includes(gitOperation(invocation)));
-  const retry = last.status_failed && input.hook_event_name === "PreToolUse"
-    && /^mcp__memro__(claim_task|heartbeat_task)$/.test(input.tool_name);
+  const retry = last.status_pending || last.status_failed;
   if (!retry && !moved && !switched && !shouldRefreshStatus(last, { now, task, test })) {
     // Publish branch and file metadata before commit/push overlap checks,
     // even during a burst. Avoid a second claim when already refreshing.
@@ -2023,6 +2038,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const event = input.hook_event_name;
   if (event === "PostToolUse") {
     const now = activityStep(input, tool);
+    const result = input.tool_response || {};
+    if (!input.is_error && !input.error && !result.is_error && !result.error && result.success !== false) {
+      const files = commandOf(input) ? shellFiles(commandOf(input)) : TOOLS[tool].files(input);
+      if (files.length) confirmEdits(session, files, input.cwd);
+    }
     // Committed files are no longer this session's uncommitted edits: drop them
     // now, not at Stop, so other sessions are credited with later changes (#491).
     if (coordination.gitCommandSegments(commandOf(input), input.cwd).some((invocation) => gitOperation(invocation) === "commit")) {
@@ -2075,7 +2095,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     }
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput } };
   }
-  const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
+  const command = commandOf(input);
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
   const warnings = ruleWarnings(input, tool, session);
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
@@ -2289,6 +2309,49 @@ export function filesStaged(command, cwd) {
 
 export const normalizedCheckout = coordination.normalizedCheckout;
 
+// A claim records intent. Only a successful write can supply the blob
+// that must later appear in a commit made after the tool ran.
+function confirmEdits(session, files, cwd) {
+  const edits = readEdits(session);
+  if (!edits.length) return;
+  let changed = false;
+  for (const file of files) {
+    const { resource, checkout, top } = fileLocation(file, cwd);
+    const edit = edits.find(e => e.resource === resource && e.checkout === checkout);
+    if (!edit || !top) continue;
+    const rel = resource.slice(resource.indexOf("/") + 1); // Git prefix handles path aliases.
+    const base = edit.pending_base || git(top, "rev-parse", "--verify", "HEAD");
+    delete edit.pending_base;
+    const absolute = path.join(top, rel);
+    let blob;
+    try {
+      // Git stores the link text, never the bytes at the destination.
+      blob = fs.lstatSync(absolute).isSymbolicLink()
+        ? execFileSync("git", ["hash-object", "--stdin"], { cwd: top, input: fs.readlinkSync(absolute, "buffer"), encoding: "utf8", timeout: 2000 }).trim()
+        : git(top, "hash-object", "--", rel);
+    } catch { continue; }
+    if (base && blob) {
+      Object.assign(edit, { base, blob, rel });
+      changed = true;
+    }
+  }
+  if (changed) writeEdits(session, edits);
+}
+
+function committedBlobs(dir, base) {
+  const blobs = new Map();
+  if (base === "HEAD") {
+    for (const row of git(dir, "ls-tree", "-rz", "HEAD").split("\0")) {
+      const tab = row.indexOf("\t");
+      if (tab > 0) blobs.set(row.slice(tab + 1), row.slice(0, tab).split(" ")[2]);
+    }
+  } else {
+    const diff = git(dir, "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD", "--").split("\0");
+    for (let i = 0; i + 1 < diff.length; i += 2) blobs.set(diff[i + 1], diff[i].split(" ")[3]);
+  }
+  return blobs;
+}
+
 /** Keep only ledger entries whose file is still changed on disk: a committed or
  * reverted file drops out, and so does one whose edit the user rejected. Run when the
  * turn ends, not at commit time, since a commit can still fail. */
@@ -2303,7 +2366,22 @@ function pruneEdits(session) {
     }
     return dirty.get(e.checkout).has(e.resource);
   });
-  if (keep.length !== edits.length) writeEdits(session, keep);
+  if (keep.length === edits.length) return;
+  // Only carry forward edits present in the commit. A rejected tool call
+  // or a reverted file must not confer authorship.
+  const committed = new Map();
+  const authored = readEdits(session, authoredFile);
+  for (const edit of edits) {
+    if (keep.includes(edit) || !edit.base || !edit.blob || !edit.rel) continue;
+    const key = edit.checkout + ":" + edit.base;
+    if (!committed.has(key)) {
+      const dir = edit.checkout.slice(0, edit.checkout.lastIndexOf("@"));
+      committed.set(key, committedBlobs(dir, edit.base));
+    }
+    if (committed.get(key).get(edit.rel) === edit.blob) authored.push(edit);
+  }
+  if (authored.length) fs.writeFileSync(authoredFile(session), JSON.stringify(authored.slice(-500)), { mode: 0o600 });
+  writeEdits(session, keep);
 }
 
 /** Refusal text when an add or commit would take files another live session in
@@ -2493,7 +2571,7 @@ function commandRepos(command, cwd) {
 
 /** Before a script runs: note what is already changed, to tell its writes apart afterwards. */
 export function shellSnapshot(input, session) {
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   // A snapshot left by a command that was refused must not be read after this one.
   if (!OPAQUE_WRITERS.test(command)) return fs.rmSync(shellSnapFile(session), { force: true });
   const repos = Object.fromEntries(commandRepos(command, input.cwd).map((top) => [top, dirtyFiles(top)]));
@@ -2511,7 +2589,7 @@ const SCRIPT_WRITES = /\bopen\([^)]*,\s*f?["'][^"']*[wax+]|write_(?:text|bytes)\
  * script may only read some of the files it names; shellWritesAfter claims
  * what it did change. */
 export async function scriptWritesHeld(cfg, input, session) {
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   if (!OPAQUE_WRITERS.test(command) || !SCRIPT_WRITES.test(command)) return null;
   const dirs = [input.cwd, ...[...command.matchAll(/(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)].map((m) => path.resolve(input.cwd, tilde(m[1].replace(/^(["'])(.*)\1$/, "$2"))))];
   const named = new Set();
@@ -2534,18 +2612,21 @@ export async function scriptWritesHeld(cfg, input, session) {
 /** After a script ran: claim the files it changed. They are written already, so
  * one held by another agent can't be refused, only reported, for the agent to check. */
 export async function shellWritesAfter(input, cfg, session, tool) {
-  if (input.tool_name !== "Bash") return null;
+  if (!commandOf(input)) return null;
   let snap;
   try { snap = JSON.parse(fs.readFileSync(shellSnapFile(session), "utf8")); fs.rmSync(shellSnapFile(session)); } catch { return null; }
   if (snap.id && input.tool_use_id && snap.id !== input.tool_use_id) return null;
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   const notes = [];
   for (const [top, before] of Object.entries(snap.repos || {})) {
     for (const [file, now] of Object.entries(dirtyFiles(top))) {
       // Another agent in this checkout may have saved files meanwhile: only the ones the command names are its own.
       if (before[file] === now || !command.includes(path.basename(file))) continue;
       const verdict = await claimFile(cfg, file, top, session, tool, { wait: false }).catch(() => null);
-      if (!verdict?.deny) continue;
+      if (!verdict?.deny) {
+        confirmEdits(session, [file], top);
+        continue;
+      }
       log({ tool, session, resource: verdict.resource, outcome: "unclaimed-write", holder: verdict.holder });
       notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.holder} is editing, without a claim. ` +
         `Check \`git -C "${top}" diff -- ${posix(path.relative(top, file))}\`: if it overwrote their work, put theirs back. ` +
@@ -2648,7 +2729,12 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     const touched = readTouched(session);
     if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
     const edits = readEdits(session);
-    if (!edits.some((e) => e.resource === resource && e.checkout === checkout)) writeEdits(session, [...edits, { resource, checkout }]);
+    const edit = edits.find(e => e.resource === resource && e.checkout === checkout) || { resource, checkout };
+    // The tool may write and commit before PostToolUse. Its starting
+    // revision must be captured here, before the write is allowed.
+    edit.pending_base = git(checkout.slice(0, checkout.lastIndexOf("@")), "rev-parse", "--verify", "HEAD");
+    if (!edits.includes(edit)) edits.push(edit);
+    writeEdits(session, edits);
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };

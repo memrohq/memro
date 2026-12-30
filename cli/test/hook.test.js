@@ -1211,6 +1211,56 @@ test("push overlap ignores ended agents and logs live holder state", async () =>
   assert.deepEqual(logged.at(-1).holders, [{ session: "codex:other123", state: "working" }]);
 });
 
+test("authorship follows confirmed edits across multiple commits, never a rejected edit (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "author-"));
+  const g = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=a@b", ...args], { cwd });
+  g("init", "-q");
+  g("remote", "add", "origin", "git@github.com:acme/app.git");
+  for (const file of ["a.js", "b.js", "rejected.js"]) fs.writeFileSync(path.join(cwd, file), "base");
+  g("add", "."); g("commit", "-qm", "base");
+  serve(() => ({ granted: true, claims: [] }));
+  const ledger = path.join(HOME, ".memro", "hooks", "authored-claude-code_abcdef12.json");
+  await handle(edit(path.join(cwd, "rejected.js"), { cwd }), cfg);
+  await handle(ev("Stop", { session_id: "abcdef123456", cwd }), cfg);
+  assert.equal(fs.existsSync(ledger), false, "the base commit cannot confirm a rejected edit");
+  for (const file of ["a.js", "b.js"]) {
+    const pre = edit(path.join(cwd, file), { cwd });
+    await handle(pre, cfg);
+    fs.writeFileSync(path.join(cwd, file), "changed");
+    await handle({ ...pre, hook_event_name: "PostToolUse", tool_response: { success: true } }, cfg);
+  }
+  for (const file of ["a.js", "b.js"]) g("commit", "-qm", file, "--", file);
+  await handle(bash("git commit -m a -- a.js && git commit -m b -- b.js", { cwd, hook_event_name: "PostToolUse" }), cfg);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger, "utf8")).map(e => e.resource).sort(), ["app/a.js", "app/b.js"]);
+  const file = locate("a.js", cwd);
+  const session = "claude-code:abcdef12";
+  assert.deepEqual(ownChanges([{ path: file.resource }], session, file.checkout), [{ path: file.resource }]);
+  g("checkout", "-q", "--detach", "HEAD~2");
+  fs.writeFileSync(path.join(cwd, "a.js"), "another session");
+  assert.deepEqual(ownChanges([{ path: file.resource }], session, file.checkout), [], "old commit is absent");
+
+});
+
+test("a write and commit in one command keeps its pre-tool base, including symlink writes (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "one-command-"));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=a@b", ...args], { cwd });
+  git("init", "-q");
+  git("config", "core.symlinks", "true");
+  fs.writeFileSync(path.join(cwd, "target"), "old");
+  git("add", "."); git("commit", "-qm", "base");
+  serve(() => ({ granted: true, claims: [] }));
+  await handle(edit(path.join(cwd, "peer.js"), { cwd, session_id: "abcabc001234" }), cfg);
+  const input = bash("echo changed > target && ln -s target link && git add . && git commit -m change", { cwd });
+  await handle(input, cfg);
+  fs.writeFileSync(path.join(cwd, "target"), "changed");
+  fs.symlinkSync("target", path.join(cwd, "link"));
+  git("add", "."); git("commit", "-qm", "change");
+  await handle({ ...input, hook_event_name: "PostToolUse", exit_code: 0 }, cfg);
+  const { checkout } = locate("target", cwd);
+  const files = ["target", "link"].map(file => ({ path: locate(file, cwd).resource }));
+  assert.deepEqual(ownChanges(files, "claude-code:abcdef12", checkout), files);
+});
+
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
   const repo = path.join(TEST_DIR, "rejected-edit");
   fs.mkdirSync(repo, { recursive: true });
@@ -1880,6 +1930,20 @@ test("a script's writes are claimed after it runs, and one into a held file is r
   assert.match(out.hookSpecificOutput.additionalContext, /git -C ".+" diff -- busy\.txt/);
 });
 
+test("Codex exec_command credits its own script writes in a shared checkout (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "codex-writes-"));
+  execFileSync("git", ["init", "-q"], { cwd });
+  serve(() => ({ granted: true, claims: [] }));
+  await handle(edit(path.join(cwd, "peer.js"), { cwd }), cfg);
+  const cmd = "python3 -c \"from pathlib import Path; Path('mine.js').write_text('codex')\"";
+  const input = { session_id: "feedbeef99", cwd, tool_name: "exec_command", tool_input: { cmd }, tool_use_id: "s1" };
+  await handle({ ...input, hook_event_name: "PreToolUse" }, cfg, "codex");
+  fs.writeFileSync(path.join(cwd, "mine.js"), "codex");
+  await handle({ ...input, hook_event_name: "PostToolUse", exit_code: 0 }, cfg, "codex");
+  const { resource, checkout } = locate("mine.js", cwd);
+  assert.deepEqual(ownChanges([{ path: resource }], "codex:feedbeef", checkout), [{ path: resource }]);
+});
+
 test("a script that writes a file another agent here is editing is refused before it runs", async () => {
   const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-pre-"));
   // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
@@ -2454,8 +2518,11 @@ test("in a shared checkout each session is credited only with the files it edite
     assert.deepEqual(ownChanges(files, "claude-code:r", checkout), files, "alone: the whole checkout");
     fs.writeFileSync(path.join(hooks, "edits-codex_a.json"), JSON.stringify([{ resource: "app/a.js", checkout }, { resource: "app/b.js", checkout: "/other@mac" }]));
     fs.writeFileSync(path.join(hooks, "edits-claude-code_r.json"), JSON.stringify([]));
-    assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), ["app/b.js", "app/manual.js"], "a.js is Codex's");
-    assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js", "app/b.js", "app/manual.js"]);
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), [], "reviewer owns no edits");
+    assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js"], "manual edits are not the agent’s");
+    fs.renameSync(path.join(hooks, "edits-codex_a.json"), path.join(hooks, "authored-codex_a.json"));
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout), [], "pruning commit holds does not hand them to a reviewer");
+    assert.deepEqual(ownChanges(files, "codex:a", checkout), [], "a path without commit evidence gives no credit");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -2654,6 +2721,58 @@ test("only the inbox reply command is suppressed on later agent messages", async
   assert.match(next, /message two/);
   assert.match(next, /not from the user/);
   assert.doesNotMatch(next, /To reply:/);
+});
+
+test("Codex processes in one Windows checkout resolve their own Herdr panes (#491)", () => {
+  const cwd = "C:/work";
+  const agents = [21, 22].map((pid) => ({ agent: "codex", pane_id: "w1:p" + pid, terminal_id: "t" + pid, cwd }));
+  const run = (_, args) => {
+    const pane_id = args.at(-1);
+    return JSON.stringify(args.includes("process-info") ? { result: { process_info: { pane_id,
+      foreground_processes: [{ pid: Number(pane_id.slice(4)), cwd }] } } } : { agents });
+  };
+  for (const parent of [21, 22, 23]) {
+    const { workspace } = herdrPaneForCodex("codex:session" + parent, cwd, { env: {}, run, parent, platform: "win32" });
+    assert.equal(workspace.id, parent === 23 ? null : "w1:p" + parent);
+  }
+});
+
+test("a killed prompt claim is retried on the next ordinary tool without the old summary (#491)", async () => {
+  const { readState } = await import("../src/status.js");
+  const session = sessionOf(ev("UserPromptSubmit"), "claude-code");
+  writeState(session, { summary: "earlier task", state: "working", at: Date.now() });
+  let unblock;
+  const pending = new Promise((resolve) => { unblock = resolve; });
+  serve((route) => route === "/coordination/claim" ? pending : {});
+  const prompt = handle(ev("UserPromptSubmit", { prompt: "Fix totals", status_only: true }), cfg);
+  try {
+    for (let i = 0; i < 100 && !calls.some(c => c.body?.status); i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(readState(session).status_pending, true);
+    assert.equal(readState(session).status_failed, false);
+    serve(inbox([]));
+    await handle(ev("PreToolUse", { tool_name: "Read", tool_input: { file_path: "/w/file" } }), cfg);
+    const latest = calls.find(c => c.body?.status).body.status;
+    assert.equal(latest.task, "Fix totals");
+    assert.equal(latest.summary, "");
+    assert.equal(readState(session).status_pending, false);
+    assert.equal(readState(session).status_failed, false);
+  } finally {
+    unblock({ granted: true });
+    await prompt;
+  }
+});
+
+test("a truncated git diff reports unknown changes (#491)", async () => {
+  const { changedSnapshotAsync } = await import("../src/status.js");
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "large-diff-"));
+  const git = (...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  fs.writeFileSync(path.join(cwd, "large.txt"), "x".repeat(3 * 1024 * 1024));
+  git("add", "large.txt");
+  const result = await changedSnapshotAsync(cwd);
+  assert.ok(result.error);
+  assert.deepEqual(result.files, []);
 });
 
 test("supervised terminal status carries the task and attempt only with intent sharing", async (t) => {
