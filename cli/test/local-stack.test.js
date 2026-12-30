@@ -266,33 +266,32 @@ test("Docker status discloses remote processing without probing a provider or pr
   assert.doesNotMatch(text, /fixture-secret/);
 });
 
-test("embeddings status routes the active Docker stack without opening an account or starting services", async t => {
+test("Ollama status counts only the saved model without probing the service", async t => {
   const { options } = fixture(t);
   await localStack("up", { ...options, choice: "ollama",
     discover: async () => ({ ollamaModel: "nomic-embed-text:latest" }) });
+  t.mock.method(globalThis, "fetch", () => assert.fail("provider probe"));
+  const docker = (args, opts) => {
+    if (!args.includes("psql")) return options.docker(args, opts);
+    assert.ok(args.includes("model=nomic-embed-text:latest"));
+    assert.ok(args.includes("width=0"));
+    return "0|2|0";
+  };
+  assert.match(await localStack("status", { ...options, docker }), /0 of 2 memories indexed · 0% coverage/);
+});
+
+test("embeddings status routes a Docker connection through the local socket guard", async t => {
+  const { options } = fixture(t);
+  await localStack("up", options);
   const { main } = await import("../src/cli.js");
-  const { default: child } = await import("node:child_process");
   const original = process.env;
-  process.env = { MEMRO_HOME: options.home, MEMRO_KEYCHAIN: "off" };
+  process.env = { ...original, MEMRO_HOME: options.home, MEMRO_KEYCHAIN: "off",
+    DOCKER_HOST: "ssh://example.invalid", DOCKER_CONTEXT: "" };
+  delete process.env.MEMRO_API_KEY;
+  delete process.env.MEMRO_API_URL;
   t.after(() => { process.env = original; });
-  const commands = [];
-  t.mock.method(child, "spawnSync", (bin, args) => {
-    commands.push([bin, ...args]);
-    const stdout = args[0] === "context" ? "unix:///var/run/docker.sock"
-      : args.includes("ps") ? "db\nbackend" : args.includes("psql") ? "0|2|0" : "unexpected";
-    return { status: 0, stdout };
-  });
-  const lines = [];
-  const output = t.mock.method(process.stdout, "write", text => { lines.push(text); return true; });
-  try {
-    await assert.rejects(main(["embeddings", "status", "--staging"]), /Choose Light/);
-    assert.equal(commands.length, 0);
-    await main(["embeddings", "status"]);
-  } finally { output.mock.restore(); }
-  assert.deepEqual(commands.map(c => c.slice(0, 2)),
-    [["docker", "context"], ["docker", "compose"], ["docker", "compose"]]);
-  assert.ok(commands[1].includes("ps") && commands[2].includes("model=nomic-embed-text:latest"));
-  assert.match(lines.join(""), /0 of 2 memories indexed · 0% coverage/);
+  await assert.rejects(main(["embeddings", "status", "--staging"]), /Choose Light/);
+  await assert.rejects(main(["embeddings", "status"]), /Select a local Docker socket/);
 });
 
 // Exercise the exact psql arguments and SQL on the hosted pgvector service.
