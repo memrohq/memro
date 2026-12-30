@@ -726,7 +726,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: true, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_pending: true, status_failed: false, at: now, state_since: stateSince,
     ...(quotaReportDue ? { quota_reported_at: now } : {}),
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
@@ -735,16 +735,23 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   // A process killed during the request cannot run a catch handler.
   // Only clear the retry flag once this exact status was acknowledged.
-  const result = await call(cfg, "/coordination/claim", {
-    resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
-    intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
-    ...taskContext(),
-  });
-  if (result?.granted === false) throw new Error("Status lease refused");
-  if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
-  const current = readState(session);
-  if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: false });
-  return result;
+  let failed = true;
+  try {
+    const result = await call(cfg, "/coordination/claim", {
+      resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
+      intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+      ...taskContext(),
+    });
+    if (result?.granted === false) throw new Error("Status lease refused");
+    failed = false;
+    if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
+    return result;
+  } finally {
+    const current = readState(session);
+    if (current.at === now && current.event_at_ms === event_at_ms) {
+      writeState(session, { ...current, status_pending: false, status_failed: failed });
+    }
+  }
 }
 
 // MEMRO_PARENT_SESSION is a per-child launcher contract; do not export it
@@ -1617,7 +1624,9 @@ async function reapClosedTerminals(cfg, claims, currentSession) {
 // are still on disk; it is pruned when the session commits them and removed at
 // SessionEnd. The commit check reads other sessions' ledgers on this machine.
 const editsFile = (session) => path.join(memroHome(), ".memro", "hooks", `edits-${session.replace(/[^\w-]/g, "_")}.json`);
-const readEdits = (session) => { try { return JSON.parse(fs.readFileSync(editsFile(session), "utf8")); } catch { return []; } };
+// Branch attribution outlives the commit guard's uncommitted-edit ledger.
+const authoredFile = (session) => path.join(path.dirname(editsFile(session)), path.basename(editsFile(session)).replace(/^edits-/, "authored-"));
+const readEdits = (session, file = editsFile) => { try { return JSON.parse(fs.readFileSync(file(session), "utf8")); } catch { return []; } };
 function writeEdits(session, list) {
   try {
     fs.mkdirSync(path.dirname(editsFile(session)), { recursive: true });
@@ -1631,13 +1640,13 @@ export function ownChanges(files, session, checkout) {
   if (!files.length || !checkout) return files;
   const here = normalizedCheckout(checkout);
   const inCheckout = (e) => normalizedCheckout(e.checkout) === here;
-  const mine = new Set(readEdits(session).filter(inCheckout).map((e) => e.resource));
+  const mine = new Set([...readEdits(session), ...readEdits(session, authoredFile)].filter(inCheckout).map((e) => e.resource));
   if (mine.size) return files.filter((f) => mine.has(f.path));
   const dir = path.join(memroHome(), ".memro", "hooks");
   let names;
   try { names = fs.readdirSync(dir); } catch { return files; }
   for (const name of names) {
-    if (!name.startsWith("edits-") || !name.endsWith(".json")) continue;
+    if (!/^(edits|authored)-.*\.json$/.test(name)) continue;
     try {
       if (JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).some(inCheckout)) return [];
     } catch { /* a ledger being rewritten: counted next time */ }
@@ -1792,6 +1801,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     fs.rmSync(fileReceipts(session), { force: true });
     fs.rmSync(touchedFile(session), { force: true });
     fs.rmSync(editsFile(session), { force: true });
+    fs.rmSync(authoredFile(session), { force: true });
     fs.rmSync(overlapsFile(session), { force: true });
     fs.rmSync(resolutionFile(session), { force: true });
     return null;
@@ -1997,7 +2007,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
   const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
     .some((invocation) => ["switch", "checkout", "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "pull"].includes(gitOperation(invocation)));
-  const retry = last.status_failed;
+  const retry = last.status_pending || last.status_failed;
   if (!retry && !moved && !switched && !shouldRefreshStatus(last, { now, task, test })) {
     // Publish branch and file metadata before commit/push overlap checks,
     // even during a burst. Avoid a second claim when already refreshing.
@@ -2298,7 +2308,22 @@ function pruneEdits(session) {
     }
     return dirty.get(e.checkout).has(e.resource);
   });
-  if (keep.length !== edits.length) writeEdits(session, keep);
+  if (keep.length === edits.length) return;
+  // Only carry forward edits present in the commit. A rejected tool call
+  // or a reverted file must not confer authorship.
+  const committed = new Map();
+  const authored = readEdits(session, authoredFile);
+  for (const edit of edits) {
+    if (keep.includes(edit)) continue;
+    if (!committed.has(edit.checkout)) {
+      const dir = edit.checkout.slice(0, edit.checkout.lastIndexOf("@"));
+      const paths = git(dir, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD");
+      committed.set(edit.checkout, new Set(paths.split("\0").filter(Boolean).map(f => locate(f, dir).resource)));
+    }
+    if (committed.get(edit.checkout).has(edit.resource)) authored.push(edit);
+  }
+  if (authored.length) fs.writeFileSync(authoredFile(session), JSON.stringify(authored.slice(-500)), { mode: 0o600 });
+  writeEdits(session, keep);
 }
 
 /** Refusal text when an add or commit would take files another live session in

@@ -2456,6 +2456,9 @@ test("in a shared checkout each session is credited only with the files it edite
     fs.writeFileSync(path.join(hooks, "edits-claude-code_r.json"), JSON.stringify([]));
     assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), [], "reviewer owns no edits");
     assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js"], "manual edits are not the agent’s");
+    fs.renameSync(path.join(hooks, "edits-codex_a.json"), path.join(hooks, "authored-codex_a.json"));
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout), [], "pruning commit holds does not hand them to a reviewer");
+    assert.deepEqual(ownChanges(files, "codex:a", checkout).map(f => f.path), ["app/a.js"]);
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -2680,12 +2683,14 @@ test("a killed prompt claim is retried on the next ordinary tool without the old
   const prompt = handle(ev("UserPromptSubmit", { prompt: "Fix totals", status_only: true }), cfg);
   try {
     for (let i = 0; i < 100 && !calls.some(c => c.body?.status); i++) await new Promise(r => setTimeout(r, 10));
-    assert.equal(readState(session).status_failed, true);
+    assert.equal(readState(session).status_pending, true);
+    assert.equal(readState(session).status_failed, false);
     serve(inbox([]));
     await handle(ev("PreToolUse", { tool_name: "Read", tool_input: { file_path: "/w/file" } }), cfg);
     const latest = calls.find(c => c.body?.status).body.status;
     assert.equal(latest.task, "Fix totals");
     assert.equal(latest.summary, "");
+    assert.equal(readState(session).status_pending, false);
     assert.equal(readState(session).status_failed, false);
   } finally {
     unblock({ granted: true });
