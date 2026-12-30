@@ -1211,6 +1211,36 @@ test("push overlap ignores ended agents and logs live holder state", async () =>
   assert.deepEqual(logged.at(-1).holders, [{ session: "codex:other123", state: "working" }]);
 });
 
+test("authorship follows confirmed edits across multiple commits, never a rejected edit (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "author-"));
+  const g = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=a@b", ...args], { cwd });
+  g("init", "-q");
+  g("remote", "add", "origin", "git@github.com:acme/app.git");
+  for (const file of ["a.js", "b.js", "rejected.js"]) fs.writeFileSync(path.join(cwd, file), "base");
+  g("add", "."); g("commit", "-qm", "base");
+  serve(() => ({ granted: true, claims: [] }));
+  const ledger = path.join(HOME, ".memro", "hooks", "authored-claude-code_abcdef12.json");
+  await handle(edit(path.join(cwd, "rejected.js"), { cwd }), cfg);
+  await handle(ev("Stop", { session_id: "abcdef123456", cwd }), cfg);
+  assert.equal(fs.existsSync(ledger), false, "the base commit cannot confirm a rejected edit");
+  for (const file of ["a.js", "b.js"]) {
+    const pre = edit(path.join(cwd, file), { cwd });
+    await handle(pre, cfg);
+    fs.writeFileSync(path.join(cwd, file), "changed");
+    await handle({ ...pre, hook_event_name: "PostToolUse", tool_response: { success: true } }, cfg);
+  }
+  for (const file of ["a.js", "b.js"]) g("commit", "-qm", file, "--", file);
+  await handle(bash("git commit -m a -- a.js && git commit -m b -- b.js", { cwd, hook_event_name: "PostToolUse" }), cfg);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ledger, "utf8")).map(e => e.resource).sort(), ["app/a.js", "app/b.js"]);
+  const file = locate("a.js", cwd);
+  const session = "claude-code:abcdef12";
+  assert.deepEqual(ownChanges([{ path: file.resource }], session, file.checkout), [{ path: file.resource }]);
+  g("checkout", "-q", "--detach", "HEAD~2");
+  fs.writeFileSync(path.join(cwd, "a.js"), "another session");
+  assert.deepEqual(ownChanges([{ path: file.resource }], session, file.checkout), [], "old commit is absent");
+
+});
+
 test("an edit that was claimed but never made (rejected) drops out of the ledger when the turn ends", async () => {
   const repo = path.join(TEST_DIR, "rejected-edit");
   fs.mkdirSync(repo, { recursive: true });
@@ -1880,6 +1910,20 @@ test("a script's writes are claimed after it runs, and one into a held file is r
   assert.match(out.hookSpecificOutput.additionalContext, /git -C ".+" diff -- busy\.txt/);
 });
 
+test("Codex exec_command credits its own script writes in a shared checkout (#491)", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "codex-writes-"));
+  execFileSync("git", ["init", "-q"], { cwd });
+  serve(() => ({ granted: true, claims: [] }));
+  await handle(edit(path.join(cwd, "peer.js"), { cwd }), cfg);
+  const cmd = "python3 -c \"from pathlib import Path; Path('mine.js').write_text('codex')\"";
+  const input = { session_id: "feedbeef99", cwd, tool_name: "exec_command", tool_input: { cmd }, tool_use_id: "s1" };
+  await handle({ ...input, hook_event_name: "PreToolUse" }, cfg, "codex");
+  fs.writeFileSync(path.join(cwd, "mine.js"), "codex");
+  await handle({ ...input, hook_event_name: "PostToolUse", exit_code: 0 }, cfg, "codex");
+  const { resource, checkout } = locate("mine.js", cwd);
+  assert.deepEqual(ownChanges([{ path: resource }], "codex:feedbeef", checkout), [{ path: resource }]);
+});
+
 test("a script that writes a file another agent here is editing is refused before it runs", async () => {
   const repo = fs.mkdtempSync(path.join(TEST_DIR, "script-pre-"));
   // Left for TEST_DIR's cleanup: on Windows the hook's background scan can still hold it.
@@ -2458,7 +2502,7 @@ test("in a shared checkout each session is credited only with the files it edite
     assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js"], "manual edits are not the agent’s");
     fs.renameSync(path.join(hooks, "edits-codex_a.json"), path.join(hooks, "authored-codex_a.json"));
     assert.deepEqual(ownChanges(files, "claude-code:r", checkout), [], "pruning commit holds does not hand them to a reviewer");
-    assert.deepEqual(ownChanges(files, "codex:a", checkout).map(f => f.path), ["app/a.js"]);
+    assert.deepEqual(ownChanges(files, "codex:a", checkout), [], "a path without commit evidence gives no credit");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;

@@ -642,7 +642,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
   sessionRepoIDs.set(session, repoId);
   sessionRepoNames.set(session, repoName);
-  const changed = ownChanges(snapshot.files, session, checkout);
+  const changed = ownChanges(snapshot.files, session, checkout, snapshot.mergeBase);
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
@@ -1636,11 +1636,21 @@ function writeEdits(session, list) {
 
 /** When a checkout has an edit ledger, only credit edits recorded for
  * this session. Keep unassigned changes in the local checkout snapshot. */
-export function ownChanges(files, session, checkout) {
+export function ownChanges(files, session, checkout, mergeBase = "") {
   if (!files.length || !checkout) return files;
   const here = normalizedCheckout(checkout);
   const inCheckout = (e) => normalizedCheckout(e.checkout) === here;
-  const mine = new Set([...readEdits(session), ...readEdits(session, authoredFile)].filter(inCheckout).map((e) => e.resource));
+  const mine = new Set(readEdits(session).filter(inCheckout).map(e => e.resource));
+  // Recheck committed blobs against the current branch. A checkout can
+  // switch branches while a different agent edits the same path.
+  const authored = readEdits(session, authoredFile).filter(inCheckout);
+  if (authored.length) {
+    const dir = checkout.slice(0, checkout.lastIndexOf("@"));
+    const current = committedBlobs(dir, mergeBase || "HEAD");
+    for (const e of authored) {
+      if (e.blob && current.get(e.rel) === e.blob) mine.add(e.resource);
+    }
+  }
   if (mine.size) return files.filter((f) => mine.has(f.path));
   const dir = path.join(memroHome(), ".memro", "hooks");
   let names;
@@ -2028,6 +2038,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const event = input.hook_event_name;
   if (event === "PostToolUse") {
     const now = activityStep(input, tool);
+    const result = input.tool_response || {};
+    if (!input.is_error && !input.error && !result.is_error && !result.error && result.success !== false) {
+      const files = commandOf(input) ? shellFiles(commandOf(input)) : TOOLS[tool].files(input);
+      if (files.length) confirmEdits(session, files, input.cwd);
+    }
     // Committed files are no longer this session's uncommitted edits: drop them
     // now, not at Stop, so other sessions are credited with later changes (#491).
     if (coordination.gitCommandSegments(commandOf(input), input.cwd).some((invocation) => gitOperation(invocation) === "commit")) {
@@ -2080,7 +2095,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     }
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput } };
   }
-  const command = input.tool_name === "Bash" ? String(input.tool_input?.command || "") : "";
+  const command = commandOf(input);
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
   const warnings = ruleWarnings(input, tool, session);
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
@@ -2294,6 +2309,41 @@ export function filesStaged(command, cwd) {
 
 export const normalizedCheckout = coordination.normalizedCheckout;
 
+// A claim records intent. Only a successful write can supply the blob
+// that must later appear in a commit made after the tool ran.
+function confirmEdits(session, files, cwd) {
+  const edits = readEdits(session);
+  if (!edits.length) return;
+  let changed = false;
+  for (const file of files) {
+    const { resource, checkout, top } = fileLocation(file, cwd);
+    const edit = edits.find(e => e.resource === resource && e.checkout === checkout);
+    if (!edit || !top) continue;
+    const rel = resource.slice(resource.indexOf("/") + 1); // Git prefix handles path aliases.
+    const base = git(top, "rev-parse", "--verify", "HEAD");
+    const blob = git(top, "hash-object", "--", rel);
+    if (base && blob) {
+      Object.assign(edit, { base, blob, rel });
+      changed = true;
+    }
+  }
+  if (changed) writeEdits(session, edits);
+}
+
+function committedBlobs(dir, base) {
+  const blobs = new Map();
+  if (base === "HEAD") {
+    for (const row of git(dir, "ls-tree", "-rz", "HEAD").split("\0")) {
+      const tab = row.indexOf("\t");
+      if (tab > 0) blobs.set(row.slice(tab + 1), row.slice(0, tab).split(" ")[2]);
+    }
+  } else {
+    const diff = git(dir, "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD", "--").split("\0");
+    for (let i = 0; i + 1 < diff.length; i += 2) blobs.set(diff[i + 1], diff[i].split(" ")[3]);
+  }
+  return blobs;
+}
+
 /** Keep only ledger entries whose file is still changed on disk: a committed or
  * reverted file drops out, and so does one whose edit the user rejected. Run when the
  * turn ends, not at commit time, since a commit can still fail. */
@@ -2314,13 +2364,13 @@ function pruneEdits(session) {
   const committed = new Map();
   const authored = readEdits(session, authoredFile);
   for (const edit of edits) {
-    if (keep.includes(edit)) continue;
-    if (!committed.has(edit.checkout)) {
+    if (keep.includes(edit) || !edit.base || !edit.blob || !edit.rel) continue;
+    const key = edit.checkout + ":" + edit.base;
+    if (!committed.has(key)) {
       const dir = edit.checkout.slice(0, edit.checkout.lastIndexOf("@"));
-      const paths = git(dir, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD");
-      committed.set(edit.checkout, new Set(paths.split("\0").filter(Boolean).map(f => locate(f, dir).resource)));
+      committed.set(key, committedBlobs(dir, edit.base));
     }
-    if (committed.get(edit.checkout).has(edit.resource)) authored.push(edit);
+    if (committed.get(key).get(edit.rel) === edit.blob) authored.push(edit);
   }
   if (authored.length) fs.writeFileSync(authoredFile(session), JSON.stringify(authored.slice(-500)), { mode: 0o600 });
   writeEdits(session, keep);
@@ -2513,7 +2563,7 @@ function commandRepos(command, cwd) {
 
 /** Before a script runs: note what is already changed, to tell its writes apart afterwards. */
 export function shellSnapshot(input, session) {
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   // A snapshot left by a command that was refused must not be read after this one.
   if (!OPAQUE_WRITERS.test(command)) return fs.rmSync(shellSnapFile(session), { force: true });
   const repos = Object.fromEntries(commandRepos(command, input.cwd).map((top) => [top, dirtyFiles(top)]));
@@ -2531,7 +2581,7 @@ const SCRIPT_WRITES = /\bopen\([^)]*,\s*f?["'][^"']*[wax+]|write_(?:text|bytes)\
  * script may only read some of the files it names; shellWritesAfter claims
  * what it did change. */
 export async function scriptWritesHeld(cfg, input, session) {
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   if (!OPAQUE_WRITERS.test(command) || !SCRIPT_WRITES.test(command)) return null;
   const dirs = [input.cwd, ...[...command.matchAll(/(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)].map((m) => path.resolve(input.cwd, tilde(m[1].replace(/^(["'])(.*)\1$/, "$2"))))];
   const named = new Set();
@@ -2554,18 +2604,21 @@ export async function scriptWritesHeld(cfg, input, session) {
 /** After a script ran: claim the files it changed. They are written already, so
  * one held by another agent can't be refused, only reported, for the agent to check. */
 export async function shellWritesAfter(input, cfg, session, tool) {
-  if (input.tool_name !== "Bash") return null;
+  if (!commandOf(input)) return null;
   let snap;
   try { snap = JSON.parse(fs.readFileSync(shellSnapFile(session), "utf8")); fs.rmSync(shellSnapFile(session)); } catch { return null; }
   if (snap.id && input.tool_use_id && snap.id !== input.tool_use_id) return null;
-  const command = String(input.tool_input?.command || "");
+  const command = commandOf(input);
   const notes = [];
   for (const [top, before] of Object.entries(snap.repos || {})) {
     for (const [file, now] of Object.entries(dirtyFiles(top))) {
       // Another agent in this checkout may have saved files meanwhile: only the ones the command names are its own.
       if (before[file] === now || !command.includes(path.basename(file))) continue;
       const verdict = await claimFile(cfg, file, top, session, tool, { wait: false }).catch(() => null);
-      if (!verdict?.deny) continue;
+      if (!verdict?.deny) {
+        confirmEdits(session, [file], top);
+        continue;
+      }
       log({ tool, session, resource: verdict.resource, outcome: "unclaimed-write", holder: verdict.holder });
       notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.holder} is editing, without a claim. ` +
         `Check \`git -C "${top}" diff -- ${posix(path.relative(top, file))}\`: if it overwrote their work, put theirs back. ` +
