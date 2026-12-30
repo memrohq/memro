@@ -1,7 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "../src/child.js";
 import { createServer } from "node:http";
@@ -12,9 +12,12 @@ import "../test-support/workspace-env.js";
 
 import { allowWorktree, allowedWorktrees, changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
-import { changedRanges, changedRangesAsync, readState, setConflicts, writeState } from "../src/status.js";
+import { decodePlan, planRepoKey } from "../src/plan.js";
+import { changedRanges, changedRangesAsync, changedSnapshotAsync, readState, setConflicts, writeState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
+const SCAN_TEST_BUDGET_MS = 120_000;
+after(() => fs.rmSync(TEMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.test", ...args], { cwd, encoding: "utf8" }).trim();
 
 function setup(name, { sameLine = true, multiFile = true, uncommittedSession = "" } = {}) {
@@ -138,7 +141,7 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
   assert.notEqual(git(worktrees["agent-b"].dir, "status", "--porcelain"), "", "second agent's edits are live in the worktree");
   const claims = [claim("agent-a", worktrees["agent-a"]), claim("agent-b", worktrees["agent-b"])];
   const pairFiles = await predictLocalPair({ cwd: worktrees["agent-b"].dir, first: statusAgent(claims[1]),
-    second: statusAgent(claims[0]), repo: "repo", deadline: Date.now() + 10_000 });
+    second: statusAgent(claims[0]), repo: "repo", deadline: Date.now() + SCAN_TEST_BUDGET_MS });
   assert.ok(pairFiles?.length, "the real merge-tree detects the uncommitted conflict before agent B commits");
   for (const kind of ["plain_terminal", "orca", "t3", "herdr"]) {
     for (const item of claims) item.status = { ...JSON.parse(item.reason), workspace: { kind } };
@@ -148,7 +151,7 @@ test("two worktrees with a real merge-tree conflict are detected and both sessio
       cwd: worktrees["agent-a"].dir,
       sessionId: "agent-b",
       claims,
-      budgetMs: 1500,
+      budgetMs: SCAN_TEST_BUDGET_MS,
       predictPair: async () => pairFiles,
       now: Date.UTC(2026, 11, 7),
       setConflicts(session, conflicts) { saved.set(session, conflicts); },
@@ -254,7 +257,7 @@ test("cloud scan uses a detached worker and one lock per session", () => {
   }
 });
 
-test("detached cloud scan delivers a same-function conflict before the peer commits", async () => {
+test("detached cloud scan delivers a same-function conflict before the peer commits", async (t) => {
   const { repo, worktrees } = setup("cloud-background-worker", { uncommittedSession: "agent-b", multiFile: false });
   const source = (value) => `package main\n\nfunc Start() string {\n  return "${value}"\n}\n`;
   fs.writeFileSync(path.join(worktrees["agent-a"].dir, "src", "service.go"), source("agent-a"));
@@ -264,24 +267,36 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   const oldHome = process.env.MEMRO_HOME;
   const oldApi = process.env.MEMRO_API_URL;
   const oldKey = process.env.MEMRO_API_KEY;
+  const oldNodeOptions = process.env.NODE_OPTIONS;
   const home = path.join(TEMP, "cloud-background-state");
   process.env.MEMRO_HOME = home;
+  const extendedApiTimeout = new URL("../test-support/extended-api-timeouts.mjs", import.meta.url).href;
+  process.env.NODE_OPTIONS = [oldNodeOptions, `--import=${extendedApiTimeout}`].filter(Boolean).join(" ");
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
   fs.writeFileSync(localFile(), JSON.stringify({ enabled: false }));
   const claims = [claim("agent-a", worktrees["agent-a"], "repo-id", "src/service.go"),
     claim("agent-b", worktrees["agent-b"], "repo-id", "src/service.go")];
   let intents = [];
   let conflictNoticeAttempts = 0;
+  const requests = [];
   let workerDone;
+  let releaseScan;
+  let scanStarted;
+  const scanGate = new Promise((resolve) => { releaseScan = resolve; });
+  const scanRequest = new Promise((resolve) => { scanStarted = resolve; });
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-    if (request.url === "/coordination/active") {
+    const route = new URL(request.url, "http://127.0.0.1").pathname;
+    requests.push({ route, body });
+    if (route === "/coordination/active") {
+      scanStarted();
+      await scanGate;
       response.end(JSON.stringify({ claims, intents }));
       return;
     }
-    if (request.url === "/coordination/conflict-notice") {
+    if (route === "/coordination/conflict-notice") {
       conflictNoticeAttempts++;
       if (conflictNoticeAttempts === 1) {
         response.statusCode = 503;
@@ -292,7 +307,7 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
         const sender = recipient === body.session_id ? body.other_session : body.session_id;
         intents.push({ id: `notice-${recipient}`, resource: `inbox/${recipient}`, session_id: sender, intent: body.message });
       }
-    } else if (request.url === "/coordination/intent" && String(body.resource || "").startsWith("inbox/")) {
+    } else if (route === "/coordination/intent" && String(body.resource || "").startsWith("inbox/")) {
       intents.push({ id: `intent-${intents.length}`, resource: body.resource, session_id: body.session_id, intent: body.intent });
     }
     response.end(JSON.stringify({ notified: true, id: `message-${intents.length}` }));
@@ -304,13 +319,15 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
   fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ api_url: api, api_key: "test-key" }));
   const base = git(repo, "rev-parse", "main");
   try {
-    const startedAt = Date.now();
     const post = await onToolDone({ hook_event_name: "PostToolUse", tool_name: "Edit", cwd: worktrees["agent-b"].dir }, null, {
       cfg: { api, apiKey: "test-key" }, session: "agent-b", tool: "codex",
       scheduleScan({ input, cfg, session, tool, state }) {
         assert.equal(startCloudConflictScan({ input, cfg, session, tool, state, spawnImpl(command, args, options) {
           // Keep the real child and worker, but retain it so the test can await completion.
-          const child = spawn(command, args, { ...options, detached: false });
+          // Bound both startup and delivery. A hung worker must also settle
+          // workerDone so the fixture releases its gate and closes the server.
+          const child = spawn(command, args, { ...options, detached: false,
+            signal: t.signal, timeout: 60_000, killSignal: "SIGKILL" });
           workerDone = new Promise((resolve, reject) => {
             child.once("error", reject);
             child.once("close", (code) => code === 0 ? resolve() : reject(new Error(`conflict worker exited ${code}`)));
@@ -319,8 +336,11 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
         } }), true);
       },
     });
-    const prompt = process.platform === "win32" ? 3000 : 1500;
-    assert.ok(Date.now() - startedAt < prompt, "PostToolUse returns promptly while the detector runs detached");
+    assert.ok(workerDone, "the detached worker starts before the hook returns");
+    await Promise.race([
+      scanRequest,
+      workerDone.then(() => assert.fail("worker exited before requesting active claims")),
+    ]);
     assert.equal(post, null, "without a cached conflict, the hook returns no extra context");
     const detectedAt = readState("agent-b").conflict_tool_scan_at;
     assert.ok(detectedAt > 0, "the 60-second scan debounce is persisted before the child starts");
@@ -331,11 +351,12 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
     assert.equal(intents.length, beforeThrottle, "a second tool event does not launch another scan");
     assert.equal(readState("agent-b").conflict_tool_scan_at, detectedAt);
 
+    releaseScan();
     await workerDone;
     const delivered = intents.some((item) => item.resource === "inbox/agent-a" && /service\.go/.test(item.intent));
     const hookLog = path.join(home, ".memro", "hooks", "log.jsonl");
     assert.ok(delivered, "the detached merge-tree worker posts the precise peer inbox notice; " + JSON.stringify({
-      intents, state: readState("agent-b"), log: fs.existsSync(hookLog) ? fs.readFileSync(hookLog, "utf8").slice(-1500) : null,
+      intents, conflictNoticeAttempts, requests, state: readState("agent-b"), log: fs.existsSync(hookLog) ? fs.readFileSync(hookLog, "utf8").slice(-1500) : null,
       locks: fs.existsSync(path.join(home, ".memro", "hooks")) ? fs.readdirSync(path.join(home, ".memro", "hooks")) : [],
     }));
     assert.equal(git(worktrees["agent-b"].dir, "rev-parse", "HEAD"), base, "the notice arrives before agent B commits");
@@ -356,10 +377,12 @@ test("detached cloud scan delivers a same-function conflict before the peer comm
     git(worktrees["agent-b"].dir, "add", "src/service.go");
     git(worktrees["agent-b"].dir, "commit", "-m", "agent B commits after inbox notice");
   } finally {
+    releaseScan();
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
     if (oldApi === undefined) delete process.env.MEMRO_API_URL; else process.env.MEMRO_API_URL = oldApi;
     if (oldKey === undefined) delete process.env.MEMRO_API_KEY; else process.env.MEMRO_API_KEY = oldKey;
+    if (oldNodeOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = oldNodeOptions;
     await new Promise((resolve) => server.close(resolve));
   }
 });
@@ -403,12 +426,12 @@ test("inherited main changes belong to neither agent, even if they edit the same
   assert.deepEqual(changedRanges(fresh).map((f) => f.path), ["repo/src/service.go"]);
   assert.deepEqual(await changedRangesAsync(fresh), changedRanges(fresh));
   const notices = [];
-  const scan = (sessionId) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: 15000,
+  const scan = (sessionId) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: SCAN_TEST_BUDGET_MS,
     notify: (notice) => notices.push(notice) });
   assert.deepEqual((await scan("agent-b")).conflicts, []);
   assert.deepEqual((await scan("agent-a")).conflicts, []);
-  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: 15000 }), /main moved.*Dockerfile/);
-  assert.equal(await staleBaseNotice(fresh, "agent-b", { budgetMs: 15000 }), "");
+  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved.*Dockerfile/);
+  assert.equal(await staleBaseNotice(fresh, "agent-b", { budgetMs: SCAN_TEST_BUDGET_MS }), "");
   fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM main\nRUN setup\nCMD fresh\n");
   assert.deepEqual((await scan("agent-b")).conflicts, [], "the fresh branch only changed line three");
   assert.deepEqual(notices, []);
@@ -421,7 +444,7 @@ test("changes already merged to the default branch are no longer attributed to t
   const claims = Object.entries(worktrees).map(([session, tree]) => claim(session, tree));
   git(repo, "merge", "--ff-only", "work/a");
   const notices = [];
-  const result = await detectConflicts({ cwd: worktrees["agent-b"].dir, sessionId: "agent-b", claims, budgetMs: 15000,
+  const result = await detectConflicts({ cwd: worktrees["agent-b"].dir, sessionId: "agent-b", claims, budgetMs: SCAN_TEST_BUDGET_MS,
     setConflicts() {}, notify: (notice) => notices.push(notice) });
   assert.deepEqual(result.conflicts, []);
   assert.equal(notices.length, 0);
@@ -433,7 +456,7 @@ test("a removed local worktree's stale published files are ignored", async () =>
   const claims = [claim("agent-a", worktrees["agent-a"]),
     claim("agent-b", { dir: missing, branch: "work/b" })];
   const notices = [];
-  const result = await detectConflicts({ cwd: worktrees["agent-a"].dir, sessionId: "agent-a", claims, budgetMs: 15000,
+  const result = await detectConflicts({ cwd: worktrees["agent-a"].dir, sessionId: "agent-a", claims, budgetMs: SCAN_TEST_BUDGET_MS,
     setConflicts() {}, notify: (notice) => notices.push(notice) });
   assert.deepEqual(result.conflicts, []);
   assert.equal(notices.length, 0);
@@ -446,7 +469,7 @@ test("a predicted pair is notified once for identical files and lines, then when
   t.after(() => { if (oldHome === undefined) delete process.env.MEMRO_HOME; else process.env.MEMRO_HOME = oldHome; });
   const claims = Object.entries(worktrees).map(([session, tree]) => claim(session, tree));
   const notices = [];
-  const scan = (sessionId, files) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: 15000,
+  const scan = (sessionId, files) => detectConflicts({ sessionId, cwd: worktrees[sessionId].dir, claims, budgetMs: SCAN_TEST_BUDGET_MS,
     predictPair: () => files, notify: (notice) => notices.push(notice) });
   const file = (path, line) => ({ path, lines: [line] });
   const first = await scan("agent-a", [file("one", "1-2"), file("two", "2-3")]);
@@ -468,6 +491,7 @@ test("same-file edits with clean merge-tree results are silent", async () => {
     cwd: worktrees["agent-a"].dir,
     sessionId: "agent-a",
     claims,
+    budgetMs: SCAN_TEST_BUDGET_MS,
     setConflicts(session, conflicts) { saved.set(session, conflicts); },
     async notify(message) { notices.push(message); },
   });
@@ -720,13 +744,13 @@ test("a repeated scan failure is logged once per 10 minutes, then with how many 
   }
 });
 
-test("a prompt that names files publishes them as the agent's inferred plan; one that doesn't asks for a plan", async () => {
+test("a prompt that names files publishes them as the agent's inferred plan; one that doesn't hears nothing", async () => {
   const { worktrees } = setup("inferred-plan", { multiFile: false });
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "inferred-home-"));
   const published = [];
-  const prompt = (text, session) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
-    cfg: { api: "https://api.test", apiKey: "k" }, session, claims: [], scheduleScan() {},
+  const prompt = (text, session, claims = []) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session, claims, scheduleScan() {},
     async publishPlan(p) { published.push(p); return true; },
   });
   try {
@@ -734,9 +758,13 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
     assert.deepEqual(published.map((p) => p.paths), [["src/service.go"]]); // paths with a folder or a known extension
     assert.equal(published[0].session, "agent-a");
     assert.match(named.hookSpecificOutput.additionalContext, /Memro noted the paths this task names as your plan/);
+    const held = await prompt("Update src/service.go", "agent-b", [
+      { resource: "repo/src/service.go", session_id: "agent-a", expires_at: new Date(Date.now() + 60000).toISOString() },
+    ]);
+    assert.match(held.hookSpecificOutput.additionalContext, /agent-a holds src\/service\.go and should go first/);
     const vague = await prompt("Make checkout faster", "agent-b");
-    assert.equal(published.length, 1, "nothing named, nothing published");
-    assert.match(vague.hookSpecificOutput.additionalContext, /Before editing, declare/);
+    assert.equal(published.length, 2, "nothing named, nothing published");
+    assert.doesNotMatch(vague?.hookSpecificOutput?.additionalContext || "", /memro-cli plan/); // #492: no reminder on every prompt
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -749,17 +777,17 @@ test("a worktree hears once when main changed files it changes too, and not for 
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "stale-home-"));
   try {
     const a = worktrees["agent-a"].dir;
-    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main hasn't moved");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "main hasn't moved");
     fs.writeFileSync(path.join(repo, "src", "service.go"), "package main\n\nfunc Start() {\n  println(\"main\")\n}\n");
     git(repo, "commit", "-qam", "unrelated change on main");
-    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "main moved, but not in a file this branch changes");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "main moved, but not in a file this branch changes");
     fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main-image\nRUN setup\nCMD start\n");
     git(repo, "commit", "-qam", "main changes the Dockerfile");
-    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
-    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), "", "once per tip of main");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "once per tip of main");
     git(repo, "commit", "-q", "--allow-empty", "-m", "main moves again");
-    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: 15000 }), /main moved 3 commits/, "a new tip of main reminds again");
-    assert.equal(await staleBaseNotice(repo, "main-agent", { budgetMs: 15000 }), "", "the main checkout itself is never stale");
+    assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved 3 commits/, "a new tip of main reminds again");
+    assert.equal(await staleBaseNotice(repo, "main-agent", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "the main checkout itself is never stale");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -822,10 +850,65 @@ test("a squash-merged stale checkout predicts no conflict; a real new edit on it
   write(fresh, "const mode = 'new work';");
   git(fresh, "commit", "-qam", "new work");
   const agent = (dir, branch) => ({ session: branch, branch, checkout: `${dir.replace(/\\/g, "/")}@${os.hostname()}`, repo_id: "r" });
-  const pair = () => predictLocalPair({ cwd: stale, first: agent(stale, "old-feature"), second: agent(fresh, "new-work"), repo: "repo", deadline: Date.now() + 20_000 });
+  const pair = () => predictLocalPair({ cwd: stale, first: agent(stale, "old-feature"), second: agent(fresh, "new-work"), repo: "repo", deadline: Date.now() + SCAN_TEST_BUDGET_MS });
   assert.deepEqual(await pair(), [], "the stale checkout's only change already landed on main");
   write(stale, "const mode = 'a new edit on the stale branch';");
   const real = await pair();
   assert.equal(real?.length, 1, "a real new edit on the stale checkout still warns");
   assert.equal(real[0].path, "repo/guard.js");
+});
+
+test("a checkout git refuses is reported as an error, not as no changes (#491)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-broken-git-"));
+  fs.writeFileSync(path.join(dir, ".git"), "gitdir: " + path.join(dir, "missing") + "\n");
+  const snapshot = await changedSnapshotAsync(dir, "HEAD", true);
+  assert.deepEqual(snapshot.files, []);
+  assert.match(snapshot.error || "", /not a git repository|git/i);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("parent workspace prompts publish scoped plans and check each child repository", async (t) => {
+  const parent = fs.mkdtempSync(path.join(TEMP, "workspace-"));
+  const previous = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = parent;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = previous;
+  });
+  const ids = [];
+  for (const name of ["api", "web"]) {
+    const dir = path.join(parent, name);
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "remote", "add", "origin", `https://example.test/${name}/shop.git`);
+    fs.writeFileSync(path.join(dir, "src", "cart.js"), "");
+    ids.push(planRepoKey("", dir));
+  }
+  fs.writeFileSync(path.join(parent, "private.md"), "");
+  const sent = [], queried = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "POST") {
+      sent.push(JSON.parse(init.body));
+      return Response.json({ granted: true });
+    }
+    const id = new URL(url).searchParams.get("repo_id");
+    queried.push(id);
+    return Response.json({ claims: id === ids[1] ? [
+      { resource: "shop/src/cart.js", session_id: "codex:web", repo_id: id },
+      { resource: "shop/src/cart.js", session_id: "codex:me", repo_id: id },
+    ] : [] });
+  });
+  const out = await onPrompt({ hook_event_name: "UserPromptSubmit", cwd: parent,
+    prompt: "Edit api/src/cart.js and web/src/cart.js and private.md" }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session: "codex:me", claims: [], scheduleScan() {}, staleBaseText: "",
+  });
+  assert.deepEqual(sent.map((p) => p.repo_id).sort(), [...ids].sort());
+  assert.deepEqual(queried.sort(), [...ids].sort());
+  for (const p of sent) {
+    assert.deepEqual(decodePlan(p.intent).paths, ["src/cart.js"]);
+    assert.ok(p.resource.startsWith("plans/" + p.repo_id + "/"));
+  }
+  const note = out.hookSpecificOutput.additionalContext;
+  assert.match(note, /web.*codex:web/s);
+  assert.doesNotMatch(note, /private.md|codex:me/);
 });

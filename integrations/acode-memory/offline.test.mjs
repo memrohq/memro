@@ -3,8 +3,9 @@
 import './build.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { promisify } from 'node:util';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -72,4 +73,18 @@ test('panel and independent stdio agents share notes in both directions', async 
   assert.equal((await api.localRequest('app', 'recall', { query: 'billing' })).results[0].content, 'Use UTC for billing');
   await api.localRequest('app', 'remember', { content: 'Use cents' });
   assert.equal(JSON.parse(rpc('app', [read])[0].content[0].text).results.length, 3);
+  const notes = join(home, '.memro/acode/notes/app');
+  for (const [i, bad] of ['{', 'null', '{"content":42,"created_at":"2026-01-01"}', '{"content":"bad","created_at":"x"}'].entries()) {
+    writeFileSync(join(notes, String(i).repeat(64) + '.json'), bad);
+  }
+  const [hello, recalled] = rpc('app', [['initialize', {}], read]);
+  assert.match(hello.instructions, /Use cents/);
+  assert.equal(JSON.parse(recalled.content[0].text).results.length, 3);
+  const payload = Buffer.from(JSON.stringify({ content: 'Same concurrent note' })).toString('base64');
+  const writes = await Promise.all(Array.from({ length: 6 }, async () => {
+    const { stdout } = await promisify(execFile)(process.execPath, [join(home, '.memro/acode/memory.cjs'), 'app', 'remember', payload]);
+    return JSON.parse(stdout);
+  }));
+  assert.equal(writes.filter(w => w.saved).length, 1);
+  assert.equal(writes.filter(w => w.duplicate).length, 5);
 });

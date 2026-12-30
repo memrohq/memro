@@ -24,7 +24,7 @@ test('Acode lifecycle, project scope, recall, save, messaging and disconnect', a
   const { id } = JSON.parse(readFileSync(new URL('plugin.json', import.meta.url)));
   const body = new Element();
   const calls = [];
-  let command, unload, copied, error;
+  let command, unload, copied, error, holdAgents;
   const commands = {
     addCommand(c) { assert.equal(c.name, id); command = c; },
     removeCommand(name) { assert.equal(name, id); command = null; }
@@ -39,6 +39,7 @@ test('Acode lifecycle, project scope, recall, save, messaging and disconnect', a
     assert.equal(new URL(url).origin, 'https://api.memro.co');
     assert.equal(options.followRedirect, false);
     calls.push({ url, ...options });
+    if (holdAgents && url.endsWith('/coordination/active')) return holdAgents(success);
     if (error) return failure({ status: error });
     success({ status: 200, data: JSON.stringify({
       results: [{ content: '<b>plain</b>' }, { content: 'other repo', project_id: 'different' }],
@@ -71,6 +72,18 @@ test('Acode lifecycle, project scope, recall, save, messaging and disconnect', a
   await find('Send to codex:123').click();
   assert.equal(calls[2].data.resource, 'inbox/codex:123');
   assert.equal(calls[2].data.ttl_seconds, 7200);
+  fill('Message to codex:123', 'Check UTC');
+  await find('Send to codex:123').click();
+  assert.notEqual(calls[2].data.session_id, calls[3].data.session_id);
+  let respond;
+  holdAgents = callback => { respond = callback; };
+  const pending = find('Agents').click();
+  find('Search project and global memories').children[0].oninput();
+  await new Promise(resolve => setTimeout(resolve, 350));
+  respond({ status: 200, data: JSON.stringify({ claims: [{ resource: 'agents/stale' }] }) });
+  await pending;
+  assert.ok(!find('Send to stale'));
+  assert.ok(find('Copy for chat'));
   error = 401;
   find('Search project and global memories').children[0].oninput();
   await new Promise(resolve => setTimeout(resolve, 350));

@@ -7,10 +7,45 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+- The CLI, hooks, plugin and memrod only send a saved key to its own server. Offline imports skip acknowledged batches on retry, and piped tests with an uncertain exit status show an unknown result ([#454](https://github.com/memrohq/memro/issues/454)).
+
+## [v0.1.15] - 2026-12-30
+
+This release includes `memro-cli` 0.1.23.
+
+### `memro-cli` 0.1.23
+
+- Search offline memories by meaning without Docker after a one-time model download. [#579](https://github.com/memrohq/memro/pull/579)
+- `memro release <file>` now frees a held file offline too. [#605](https://github.com/memrohq/memro/pull/605)
+- The CLI waits for confirmation before reporting that an offline memory was saved. [#593](https://github.com/memrohq/memro/pull/593)
+- `memro connect` guides you through setup. With a Memro account, `--tools lite|developer|full` chooses which tools agents see; offline setup is unaffected. [#578](https://github.com/memrohq/memro/pull/578)
+
+## [v0.1.14] - 2026-12-27
+
+This release includes `memro-cli` 0.1.21, `memro` (Python) 0.2.5, `memro-mcp` 0.2.6 and `@memro/sdk` 0.2.3.
+
+### Offline memory you can rely on
+
+- **Agents remember and recall with no account** (`memro-cli`): `connect --offline` adds a local MCP server (`remember`, `recall`, `get_active_work`, `claim_task`, `release_task`) to ten tools, so agents save what matters exactly as they do online. [#488](https://github.com/memrohq/memro/pull/488)
+- **Offline memories are never lost** (`memro-cli`): a save is confirmed only once it is on disk, the 5,000 limit that deleted the oldest memories is gone, and an unreadable memory file is kept aside instead of overwritten. [#483](https://github.com/memrohq/memro/pull/483)
+- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
+- **Better search for offline memory** (`memro-cli`): `recall` and the hooks now rank by how telling each word is, match word forms (deploy, deployed) and parts of code names (`cartTotal`), and search text in any script; Chinese, Japanese, Hindi or Russian memories could be saved but never found. 
+
+### Security
+
+- **A review of the whole codebase**, with its medium and low findings fixed: repository and peer input in the CLI, memrod approvals and task verification (sandboxed tests), the console (no ad tag, a Content-Security-Policy, typed device codes), the server's authorisation, limits, connectors and data integrity (migration 0084), the SDKs, the release workflow (least-privilege jobs, pinned actions, signed provenance for memrod binaries), the MCP server and the plugins. [#464](https://github.com/memrohq/memro/pull/464) [#467](https://github.com/memrohq/memro/pull/467) [#468](https://github.com/memrohq/memro/pull/468) [#471](https://github.com/memrohq/memro/pull/471) [#472](https://github.com/memrohq/memro/pull/472) [#474](https://github.com/memrohq/memro/pull/474) [#487](https://github.com/memrohq/memro/pull/487)
+- **Behaviour changes**: with no `METRICS_TOKEN`, `/metrics` answers only the server's own machine; a message signed `user` counts as the person's prompt only when the server says so; Linux dispatchers need `bubblewrap` for automatic verification; JavaScript's `agent.toJSON()` no longer includes the private key (use `agent.identity()`); the dashboard container listens on 8080.
+
+### Also in this release
+
 - **Delete your account**: `DELETE /account`, and a button on the dashboard's Account page, delete your account with its memories, files, keys, sessions and phones. Staff deleting an account now also clears its registered phones and personal coordination data, which used to stay. Distributions can refuse a deletion with `app.WithAccountGuard`, e.g. while a subscription is active.
 - **`memro` says when an update is out** (`memro-cli`): once a day, quick commands such as `status`, `doctor` and `agents` check npm and end with "Memro x.y.z is available … Update: npx memro-cli@latest doctor". Never offline, in CI or in scripts; `MEMRO_NO_UPDATE_CHECK=1` turns it off.
-- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
 - **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.
+- **Push without a key file**: on a Google Cloud VM, `FCM_PROJECT_ID` sends as the VM's own service account; iOS notifications for "Approve: …" waits carry Approve and Deny buttons. [#475](https://github.com/memrohq/memro/pull/475)
+- **Team keys explained** (`memro-cli`): `status` and `doctor` show whether a key is personal or for a team, and `connect` offers the team when the account joins one later. [#486](https://github.com/memrohq/memro/pull/486)
+- **Zed** in `memro connect`. [#479](https://github.com/memrohq/memro/pull/479)
+- **A README that gives memory and coordination equal weight.** [#466](https://github.com/memrohq/memro/pull/466)
+- **Steadier CLI tests**, and test runs no longer leave coordinators running. [#484](https://github.com/memrohq/memro/pull/484) [#485](https://github.com/memrohq/memro/pull/485)
 
 ## [v0.1.13] - 2026-12-26
 

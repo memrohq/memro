@@ -16,18 +16,30 @@ function run(name, args) {
     if (name === 'import' && args.created_at) item.created_at = new Date(args.created_at).toISOString();
     const id = crypto.createHash('sha256').update(tools.normalize(item.content)).digest('hex');
     const file = path.join(dir, id + '.json');
-    if (fs.existsSync(file)) return { saved: false, duplicate: true };
     const tmp = file + '.' + crypto.randomUUID();
-    fs.writeFileSync(tmp, JSON.stringify(item), { flag: 'wx', mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return { saved: true };
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(item), { flag: 'wx', mode: 0o600 });
+      // A hard link publishes a complete note without replacing another writer.
+      // Keep the store under the terminal's private home, on one filesystem.
+      fs.linkSync(tmp, file);
+      return { saved: true };
+    } catch (error) {
+      if (error.code === 'EEXIST') return { saved: false, duplicate: true };
+      throw error;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
   }
   if (name !== 'recall') throw Error('Unknown memory tool.');
   const notes = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
-    const item = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
-    notes.push(item);
+    try {
+      const item = JSON.parse(fs.readFileSync(path.join(dir, entry.name), 'utf8'));
+      if (typeof item?.created_at !== 'string' || !Number.isFinite(Date.parse(item.created_at))) continue;
+      const { content } = tools.note(item.content);
+      notes.push({ content, created_at: new Date(item.created_at).toISOString() });
+    } catch { /* One unreadable or invalid note must not block agent startup. */ }
   }
   return { results: tools.search(notes, args.query) };
 }

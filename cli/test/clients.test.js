@@ -29,7 +29,8 @@ test("every client adds and removes Memro without touching other servers", () =>
     if (c.id === "codex") continue;
     const file = c.file();
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const key = c.id === "opencode" ? "mcp" : c.id === "vscode" ? "servers" : "mcpServers";
+    const SERVER_KEYS = { opencode: "mcp", vscode: "servers", zed: "context_servers" };
+    const key = SERVER_KEYS[c.id] || "mcpServers";
     fs.writeFileSync(file, JSON.stringify({ theme: "dark", [key]: { other: { url: "x" } } }));
     c.add(conn);
     const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -48,7 +49,7 @@ test("client entries use each tool's format", () => {
     const c = findClient(id);
     c.add(conn);
     const cfg = JSON.parse(fs.readFileSync(c.file(), "utf8"));
-    return (cfg.mcpServers || cfg.servers || cfg.mcp).memro;
+    return (cfg.mcpServers || cfg.servers || cfg.mcp || cfg.context_servers).memro;
   };
   assert.deepEqual(entry("claude-code"), { type: "http", url: conn.mcpUrl, headers: { Authorization: "Bearer memro_sk_test" } });
   assert.equal(entry("antigravity").serverUrl, conn.mcpUrl);
@@ -58,6 +59,7 @@ test("client entries use each tool's format", () => {
   assert.equal(entry("vscode").type, "http");
   assert.equal(entry("cursor").url, conn.mcpUrl);
   assert.equal(entry("claude-desktop").command, "npx");
+  assert.deepEqual(entry("zed"), { source: "custom", url: conn.mcpUrl, headers: { Authorization: "Bearer memro_sk_test" } });
 });
 
 test("codex config.toml keeps other settings and replaces an old Memro block", () => {
@@ -142,14 +144,49 @@ test("Windsurf counts as installed only when the app or its command exists", () 
   assert.equal(windsurf.supportsScope("project"), false, "Windsurf has no per-project MCP config");
 });
 
-test("each tool's MCP URL carries its own coordination session", () => {
-  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity");
-  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code");
-  // A session the user set by hand is kept.
-  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine", "cursor"), "https://mcp.memro.co/mcp?session_id=mine");
+test("Zed adds and removes context_servers.memro and detects settings or binary", () => {
+  const zed = findClient("zed");
+  assert.equal(zed.supportsScope("user"), true);
+  assert.equal(zed.supportsScope("project"), false, "Zed settings.json is user-level");
+
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = path.join(HOME, "bin");
+    assert.equal(zed.detect(), false);
+
+    zed.add(conn);
+    const cfg = JSON.parse(fs.readFileSync(zed.file(), "utf8"));
+    assert.deepEqual(cfg.context_servers.memro, {
+      source: "custom",
+      url: conn.mcpUrl,
+      headers: { Authorization: "Bearer memro_sk_test" },
+    });
+    assert.equal(zed.detect(), true, "existing settings.json detects Zed");
+
+    assert.equal(zed.remove(), true);
+    const afterRemove = JSON.parse(fs.readFileSync(zed.file(), "utf8"));
+    assert.equal(afterRemove.context_servers.memro, undefined);
+    assert.equal(zed.remove(), false);
+
+    fs.rmSync(zed.file());
+    assert.equal(zed.detect(), false);
+    fs.mkdirSync(path.join(HOME, "bin"));
+    const exe = path.join(HOME, "bin", process.platform === "win32" ? "zed.EXE" : "zed");
+    fs.writeFileSync(exe, "", { mode: 0o755 });
+    assert.equal(zed.detect(), true, "zed command on PATH");
+  } finally {
+    process.env.PATH = savedPath;
+  }
+});
+
+test("each tool's MCP URL carries its own coordination session and the developer tool set", () => {
+  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
+  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code&tools=developer");
+  // A session or tool set the user set by hand is kept.
+  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine&tools=full", "cursor"), "https://mcp.memro.co/mcp?session_id=mine&tools=full");
   findClient("antigravity").add({ ...conn, mcpUrl: withSession(conn.mcpUrl, "antigravity") });
   const cfg = JSON.parse(fs.readFileSync(findClient("antigravity").file(), "utf8"));
-  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity");
+  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
 });
 
 // --- Pre-approved memory tools (Claude Code permissions.allow) -------------------

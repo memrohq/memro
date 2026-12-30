@@ -92,3 +92,43 @@ func TestSymbolConflictsPostgres(t *testing.T) {
 		})
 	}
 }
+
+// A method name alone can refer to an unrelated receiver. Keep the board
+// hint but don't consume the notification key before its file is known.
+func TestUnresolvedSymbolNoticeCanEscalate(t *testing.T) {
+	s := New(testdb.Pool(t))
+	ctx := t.Context()
+	scope := CoordinationScopeKey(uuid.New(), nil, "")
+	const change = `{"name":"Query","kind":"method","file":"server/internal/db/rls.go","contract_changed":true}`
+	notify := func(use, severity string, want bool) {
+		t.Helper()
+		a := symbolLease("codex:db", "rls", change, "")
+		b := symbolLease("codex:tasks", "suggest", "", use)
+		a.ScopeKey, b.ScopeKey = scope, scope
+		conflicts := SymbolConflicts(scope, []Lease{a, b}, nil, nil)
+		if len(conflicts) != 1 || conflicts[0].Severity != severity {
+			t.Fatalf("board: %+v", conflicts)
+		}
+		sent, err := s.NotifySymbolConflict(ctx, scope, "fixture", conflicts[0], b.HolderSession)
+		if err != nil || sent != want {
+			t.Fatalf("%s: sent=%t want %t, err=%v", severity, sent, want, err)
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		var inbox, events, keys int
+		err := s.Pool.QueryRow(ctx, `SELECT
+   (SELECT count(*) FROM coordination_intents WHERE scope_key=$1 AND resource LIKE 'inbox/%'),
+   (SELECT count(*) FROM coordination_events WHERE scope_key=$1 AND outcome='symbol-conflict-notified'),
+   (SELECT count(*) FROM coordination_conflict_notices WHERE scope_key=$1)`, scope).Scan(&inbox, &events, &keys)
+		if err != nil || inbox != 2*want || events != want || keys != want {
+			t.Fatalf("inbox=%d events=%d keys=%d, want %d pairs: %v", inbox, events, keys, want, err)
+		}
+	}
+	notify(`{"name":"Query"}`, "low", false)
+	check(0)
+	const resolved = `{"name":"Query","file":"server/internal/db/rls.go"}`
+	notify(resolved, "high", true)
+	notify(resolved, "high", false)
+	check(1)
+}

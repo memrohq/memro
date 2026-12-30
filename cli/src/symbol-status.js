@@ -4,6 +4,7 @@
 // Status reads only a bounded, projected cache. The detached process imports
 // the scanners and reads Git objects. It never modifies a session or a lease.
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
@@ -29,22 +30,42 @@ function relative(file) {
 // caller and used.defined_in is the only path we can publish for a use.
 export function projectSymbols(changed, used) {
   const definitions = new Map(), uses = new Map();
+  const seen = new Set(), ambiguous = new Set();
   for (const r of changed) {
     const file = relative(r?.file);
     const contract = contractKinds.has(r?.kind) && contractName(r?.name);
     if (!file || !(contract || (nameOK(r.name) && kinds.has(r.kind)))) continue;
-    const key = JSON.stringify([file, r.kind, r.name]);
+    // Keep old aliases even when another receiver has the new name.
+    const oldName = !contract && nameOK(r.previous_name) && r.previous_name !== r.name ? r.previous_name : "";
+    const oldFile = contract ? "" : relative(r.previous_file);
+    const moved = oldFile && oldFile !== file;
+    if (oldName || moved) ambiguous.add(JSON.stringify([oldFile || file, oldName || r.name]));
+    const key = JSON.stringify([file, r.kind, r.name, oldName, moved ? oldFile : ""]);
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
+    // The matcher sees path and name, even when TypeScript merges a class
+    // and an interface. Do this before truncation can hide the second row.
+    if (!prior) {
+      const identity = JSON.stringify([file, r.name]);
+      if (seen.has(identity)) ambiguous.add(identity);
+      seen.add(identity);
+    }
+    // Projection collapses methods with different receivers. An ambiguous
+    // digest must stay absent even if another matching method follows.
+    const id = !contract && !oldName && !moved && flag === true && typeof r.contract_id === "string" &&
+      /^[a-f0-9]{32}$/.test(r.contract_id) && (!prior || prior.contract_id === r.contract_id) ? r.contract_id : "";
+    if (prior && !id) delete prior.contract_id;
     if (!prior || flag === true || prior.contract_changed === null) {
-      // Callers on another branch still use the old name and path, so the
-      // server needs both to match a rename or a move (#292).
-      const oldName = !contract && nameOK(r.previous_name) && r.previous_name !== r.name ? r.previous_name : "";
-      const oldFile = contract ? "" : relative(r.previous_file);
       const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4)
         : oldName ? ["renamed to " + r.name] : [];
-      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(changes.length && { changes }),
-        ...(oldName && { previous_name: oldName }), ...(oldFile && oldFile !== file && { previous_file: oldFile }) });
+      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(id && { contract_id: id }), ...(changes.length && { changes }),
+        ...(oldName && { previous_name: oldName }), ...(moved && { previous_file: oldFile }) });
+    }
+  }
+  // Invalidate before the status cap can drop the rename or move itself.
+  if (ambiguous.size) {
+    for (const row of definitions.values()) {
+      if (ambiguous.has(JSON.stringify([row.file, row.name]))) delete row.contract_id;
     }
   }
   for (const r of used) {
@@ -60,7 +81,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v2", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v10", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {
@@ -90,7 +111,12 @@ export function symbolStatus({ cwd, mergeBase, head, shared, start = launch }) {
   if (mergeBase === head) return projectSymbols([], []);
   const file = cacheFile(mergeBase, head);
   const hit = cached(file);
-  if (hit) return hit;
+  if (hit) {
+    // A reviewer can have the same commit checked out under another branch.
+    // Bind to the pinned cache key, never to an identifier from the cache body.
+    const symbol_snapshot = createHash("sha256").update("memro-symbols-v1:" + head).digest("hex").slice(0, 32);
+    return { ...hit, symbol_snapshot };
+  }
   if (!start) return {};
   const lock = file + ".lock";
   try {

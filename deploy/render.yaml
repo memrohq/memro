@@ -20,6 +20,9 @@ services:
         value: info
       - key: TRUST_PROXY_HEADERS
         value: "true"
+      # Render appends the client address to X-Forwarded-For; it doesn't set X-Real-IP.
+      - key: PROXY_IP_HEADER
+        value: x-forwarded-for
 
 databases:
   - name: memro-db

@@ -50,49 +50,131 @@ export function tasksFor(tasks, session, tool, repo) {
 /** Whether the agent's last message leaves the person with a question. */
 export const asksPerson = (message) => /[?\uff1f][\s*_`"')\]]*$/.test(String(message || "").trim());
 
+// Match workerDrainThresholdPercent in coordination_budget.go. A window
+// with no quota report keeps its existing opt-in behavior. Stop using an
+// old limit once its reported reset time has passed.
+function canStart(state, now) {
+  if (state.state !== "idle" || state.asked !== false || state.auto_task) return false;
+  const windows = state.quota_windows?.length ? state.quota_windows : [state.quota];
+  return windows.every(quota => !Number.isFinite(quota?.used_percent) || quota.used_percent < 85 || Date.parse(quota.resets_at) <= now);
+}
+
+// A failed return belongs to one version of a ready assignment. Never
+// retry it after another assignment, even back to the same session.
+const assignmentVersion = task => task.assignment_revision ?? task.updated_at;
+const returnKey = task => "task-return " + task.id + " " + assignmentVersion(task);
+const pendingReturn = (session, task) => task.assignee === session && assignmentVersion(task) != null && sighted(session, returnKey(task));
+
+async function returnTask(api, session, task, assignee) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session, expected_assignment_revision: task.assignment_revision }, "PUT");
+      return;
+    } catch (err) {
+      // A missing or reassigned task is no longer ours to return.
+      if (err.status === 404 || err.status === 409) return;
+      if (err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) break;
+    }
+  }
+  if (assignmentVersion(task) != null) firstSighting(session, returnKey(task));
+}
+
 /** Start this window's next task, or return null. Only a task from the
  * machine owner's own account: a teammate's text must not start work here.
  * `api(route, json, method)` calls Memro; `deliver` returns false when the
  * agent certainly didn't get the task. */
-export async function takeTask({ api, session, tasks, userId, deliver = () => true }) {
-  const state = readState(session);
+export async function takeTask({ api, session, tasks, userId, memory, deliver = () => true, now = Date.now, minIdleMs = 0 }) {
   // One task after each prompt from the person, so nothing runs on unattended.
-  if (!userId || state.auto_task || state.asked) return null;
+  const ready = () => {
+    const state = readState(session);
+    const at = now();
+    return startsTasks() && canStart(state, at) && (!minIdleMs || at - state.at >= minIdleMs);
+  };
+  if (!userId || !ready()) return null;
   for (const task of tasks.filter((item) => item.created_by?.user_id === userId)) {
+    if (pendingReturn(session, task)) {
+      const kind = TASK_TOOLS[session.split(":")[0]];
+      if (kind) await returnTask(api, session, task, "any:" + kind);
+      return null;
+    }
     if (sighted(session, "task-start " + task.id)) continue;
+    // Load context before changing ownership. A new question or withdrawn
+    // opt-in during this lookup then needs no compensating write.
+    let note = "";
+    try { note = await memory(task.id); } catch { /* optional working memory */ }
+    if (!ready()) return null;
     const route = "/coordination/tasks/" + task.id;
     const open = task.assignee !== session;
+    let lease, assigned;
+    const abandon = async () => {
+      if (!lease?.granted) return;
+      await api("/coordination/release", { resource: "tasks/" + task.id, session_id: session,
+        lease_id: lease.lease_id, status: "abandoned" }).catch(() => {});
+    };
     try {
       if (open) {
         // Open to several agents: the lease lets one of them put its name on
         // the task, and the server refuses that once a worker has claimed it.
-        const lease = await api("/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
+        lease = await api("/coordination/claim", { resource: "tasks/" + task.id, session_id: session, intent: "starting an assigned task", ttl_seconds: 300 });
         if (lease?.granted !== true) continue;
-        const now = await api(route);
-        if (now?.state !== "ready" || now.assignee !== task.assignee) continue;
-        await api(route, { assignee: session }, "PUT");
+        const current = await api(route);
+        if (current?.state !== "ready" || current.assignee !== task.assignee) {
+          await abandon();
+          continue;
+        }
+        assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_assignment_revision: task.assignment_revision }, "PUT");
       }
-    } catch { continue; /* taken, or Memro is unreachable: the next agent or turn tries again */ }
-    if (await deliver(task) === false) {
-      if (open) await api(route, { assignee: task.assignee }, "PUT").catch(() => {});
+    } catch {
+      await abandon();
+      continue;
+    }
+    // Recheck after the last network call on both the Stop and wake paths.
+    if (!ready() || await deliver(task, note) === false) {
+      if (open) {
+        await returnTask(api, session, assigned || task, task.assignee);
+        await abandon();
+      }
       return null;
     }
     firstSighting(session, "task-start " + task.id);
     writeState(session, { ...readState(session), auto_task: true });
-    return task;
+    return { task, note };
   }
   return null;
+}
+
+/** A record's goal, decisions and latest lines, within about 300 tokens. */
+export function workingNote(wm, { others = false, session = "" } = {}) {
+  const lines = (wm?.lines || []).filter((l) => !others || l.session !== session);
+  if (!lines.length) return "";
+  // Chosen by priority (latest goal, last test, last step, then decisions and
+  // older steps) so the budget never drops the newest goal; shown in order.
+  const last = (kinds, n) => lines.filter((l) => kinds.includes(l.kind)).slice(-n).reverse();
+  const ranked = [...last(["goal"], 1), ...last(["test"], 1), ...last(["step"], 1), ...last(["decision", "question"], 4),
+    ...last(["tried"], 2), ...last(["step"], 3).slice(1)];
+  const text = (l) => `- ${l.kind}: ${terminalText(l.text).replace(/\s+/g, " ").slice(0, 200)}${l.session && l.session !== session ? ` (${terminalText(l.session).slice(0, 60)})` : ""}`;
+  const picked = new Set();
+  let size = 0;
+  for (const l of ranked) {
+    const t = text(l);
+    if (picked.has(l) || size + t.length > 1200) continue;
+    picked.add(l);
+    size += t.length;
+  }
+  return lines.filter((l) => picked.has(l)).map(text).join("\n");
 }
 
 const OPENING = "Memro: your next assigned task (";
 /** A prompt this module sent: the agent's work, not something the person typed. */
 export const isTaskPrompt = (prompt) => String(prompt || "").startsWith(OPENING);
 
-export const startTask = (task, session) => [
+export const startTask = (task, session, memory = "") => [
   `${OPENING}you are ${session}). The user turned on starting assigned tasks on this machine; this one comes from their own account.`,
   `Task ${task.id}: ${terminalText(task.title)}`, `Repo: ${terminalText(task.repo)}`,
   task.paths?.length && `Paths: ${task.paths.map(terminalText).join(", ")}`,
   `Brief: ${terminalText(task.brief).slice(0, 6000)}`,
+  // What earlier sessions on this task did and decided (ADR 0056).
+  memory && `This task's working memory:\n${memory}`,
   "Start it now, under the same rules and permissions as before. If it doesn't fit this checkout or needs a decision, say so and stop.",
 ].filter(Boolean).join("\n");
 
@@ -102,33 +184,34 @@ export async function wakeIdle({ api: base, key, local, runs, now = Date.now, fe
   const waiting = runs.filter((run) => {
     const state = readState(run.session_id);
     // A minute of quiet keeps this apart from the check at the turn's end.
-    return state.state === "idle" && state.asked === false && !state.auto_task && now() - state.at >= 60_000;
+    return canStart(state, now()) && now() - state.at >= 60_000;
   });
   if (!waiting.length || !startsTasks()) return [];
   const apiFor = (session) => async (route, json, method = json ? "POST" : "GET") => {
     // Hooks take the same lease from the local coordinator.
-    const target = local && route === "/coordination/claim" ? local : { url: base, token: key };
+    const target = local && (route === "/coordination/claim" || route === "/coordination/release") ? local : { url: base, token: key };
     const response = await fetchImpl(target.url.replace(/\/+$/, "") + route, { method, signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${target.token}`, "X-Session-Id": session, ...(json ? { "Content-Type": "application/json" } : {}) },
       ...(json ? { body: JSON.stringify(json) } : {}) });
-    if (!response.ok) throw new Error(`${route}: ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`${route}: ${response.status}`), { status: response.status });
     return response.json();
   };
   const api = apiFor(waiting[0].session_id);
   const { tasks } = await api("/coordination/tasks?state=ready");
   const matches = waiting.map((run) => [run, tasksFor(tasks, run.session_id, run.session_id.split(":")[0], run.repo)
-    .filter((task) => !sighted(run.session_id, "task-wake " + task.id))]).filter(([, mine]) => mine.length);
+    .filter((task) => !sighted(run.session_id, "task-wake " + task.id) || pendingReturn(run.session_id, task))]).filter(([, mine]) => mine.length);
   if (!matches.length) return [];
   const { user_id: userId } = await api("/auth/whoami");
   const woken = [];
   for (const [run, mine] of matches) {
     const session = run.session_id;
-    const task = await takeTask({ api: apiFor(session), session, tasks: mine, userId, deliver(next) {
+    const memory = async (id) => workingNote(await apiFor(session)(`/coordination/working-memory?key=${encodeURIComponent(id)}`).catch(() => null), { session });
+    const picked = await takeTask({ api: apiFor(session), session, tasks: mine, userId, memory, now, minIdleMs: 60_000, deliver(next, note) {
       firstSighting(session, "task-wake " + next.id); // one try each
-      const sent = deliverToWindow(run, startTask(next, session), programs);
+      const sent = deliverToWindow(run, startTask(next, session, note), programs);
       return Boolean(sent) && sent.status !== "rejected"; // unconfirmed counts as sent, or it could start twice
     } });
-    if (task) woken.push({ session, task: task.id });
+    if (picked) woken.push({ session, task: picked.task.id });
   }
   return woken;
 }

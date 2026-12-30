@@ -40,6 +40,9 @@ func (s *Server) normalizeCoordinationResource(ctx context.Context, scopeKey, re
 // different holders: the request's session_id, else X-Session-Id, else the
 // credential (API key or signing key), else the dashboard.
 func coordinationSession(r *http.Request, agent Agent, fromBody string) string {
+	if agent.AgentToken != nil { // the server named this agent; it can't speak as another (ADR 0055)
+		return agent.AgentToken.Session
+	}
 	if fromBody != "" {
 		return qualifyBareSession(store.NormalizeCoordinationSession(fromBody), agent)
 	}
@@ -143,6 +146,9 @@ func (s *Server) coordinationClaim(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	hasStatus := strings.HasPrefix(req.Resource, "agents/") && len(req.Status) > 0
+	if hasStatus {
+		req.Status = withTrust(req.Status, trustLevel(agent)) // the board shows it; the client can't set it
+	}
 	var result *store.ClaimResult
 	var err error
 	if hasStatus {

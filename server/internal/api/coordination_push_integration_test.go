@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -19,8 +20,12 @@ func openMachineStream(t *testing.T, e *env, key, machine, cursor string, repoID
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	streamURL := e.srv.URL + "/coordination/machines/stream?machine_id=" + machine
-	if len(repoIDs) > 0 && repoIDs[0] != "" {
+	if len(repoIDs) == 1 && repoIDs[0] != "" {
 		streamURL += "&repo_id=" + repoIDs[0]
+	} else if len(repoIDs) > 1 {
+		for _, repoID := range repoIDs {
+			streamURL += "&repo_ids=" + repoID
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
@@ -140,6 +145,79 @@ func TestProjectMachineCoordinationStreamUsesProjectScope(t *testing.T) {
 	e.must(http.StatusOK, status, body, "claim in project scope")
 	if got := nextMachineStreamID(t, reader); got <= cursor {
 		t.Fatalf("project push cursor %d did not advance from %d", got, cursor)
+	}
+}
+
+func TestMachineStreamCoversTeamAndProjectScopesAndClosesWhenProjectAccessIsLost(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	member := e.person("member", team)
+	repoID := registerSharedCoordinationProject(t, e, owner)
+	grantCoordinationProject(t, e, owner, repoID, member, true)
+	status, body := taskCall(e, member.key, "codex:stream-member", "POST", "/coordination/sync", map[string]any{
+		"machine_id": "multi-scope-machine", "project_ids": []string{repoID}, "leases": []any{},
+	})
+	e.must(http.StatusOK, status, body, "sync project member machine")
+	resp, reader, cursor := openMachineStream(t, e, member.key, "multi-scope-machine", "", repoID)
+	defer resp.Body.Close()
+
+	status, body = taskCall(e, owner.key, "codex:stream-owner", "POST", "/coordination/claim", map[string]any{
+		"resource": "team/change.js", "session_id": "codex:team-change",
+	})
+	e.must(http.StatusOK, status, body, "change team scope")
+	cursor = nextMachineStreamID(t, reader)
+	status, body = taskCall(e, owner.key, "codex:stream-owner", "POST", "/coordination/claim", map[string]any{
+		"resource": "memro/project-change.js", "repo_id": repoID, "repo_name": "memro", "session_id": "codex:project-change",
+	})
+	e.must(http.StatusOK, status, body, "change project scope")
+	if next := nextMachineStreamID(t, reader); next <= cursor {
+		t.Fatalf("project cursor %d did not advance from team cursor %d", next, cursor)
+	}
+
+	grantCoordinationProject(t, e, owner, repoID, member, false)
+	status, body = taskCall(e, owner.key, "codex:stream-owner", "POST", "/coordination/claim", map[string]any{
+		"resource": "memro/revoked-change.js", "repo_id": repoID, "repo_name": "memro", "session_id": "codex:revoked-change",
+	})
+	e.must(http.StatusOK, status, body, "notify revoked project scope")
+	closed := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, resp.Body); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream remained open after access to one subscribed scope was lost")
+	}
+}
+
+func TestMessageSendToMachineStreamLatencyP95Under250ms(t *testing.T) {
+	e := setup(t)
+	_, session := e.dashboardSession(uniqueEmail("message-stream-latency"))
+	key := e.createKey(session)
+	for _, machine := range []string{"machine-a", "machine-b"} {
+		code, body := e.do(nil, "", http.MethodPost, "/coordination/sync", j(map[string]any{"machine_id": machine, "leases": []any{}}), bearer(key))
+		e.must(http.StatusOK, code, body, "register "+machine)
+	}
+	resp, reader, cursor := openMachineStream(t, e, key, "machine-a", "")
+	defer resp.Body.Close()
+	const samples = 100
+	latencies := make([]time.Duration, 0, samples)
+	for i := 0; i < samples; i++ {
+		started := time.Now()
+		code, body := e.do(nil, "", http.MethodPost, "/coordination/intent", j(map[string]any{
+			"resource": "inbox/codex:recipient", "intent": fmt.Sprintf("wake sample %d", i), "session_id": "codex:sender",
+		}), bearer(key))
+		e.must(http.StatusOK, code, body, "send inbox message")
+		next := nextMachineStreamID(t, reader)
+		latencies = append(latencies, time.Since(started))
+		if next <= cursor {
+			t.Fatalf("cursor %d did not advance from %d", next, cursor)
+		}
+		cursor = next
+	}
+	sort.Slice(latencies, func(a, b int) bool { return latencies[a] < latencies[b] })
+	p50, p95 := latencies[samples/2], latencies[samples*95/100]
+	t.Logf("message send to machine stream wake over %d messages: p50 %v, p95 %v, max %v", samples, p50, p95, latencies[samples-1])
+	if p95 >= 250*time.Millisecond {
+		t.Fatalf("message send to machine stream p95 %v, want under 250ms", p95)
 	}
 }
 

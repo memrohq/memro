@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/memrohq/memro/server/internal/recallcache"
 )
 
 var ErrDisabled = errors.New("embedding provider not configured")
@@ -30,15 +32,19 @@ type Provider struct {
 	http     *http.Client
 
 	mu       sync.Mutex
-	cache    map[string]cacheEntry
+	cache    *recallcache.Cache[[]float32]
+	flights  map[string]*flight
 	maxCache int
 	Hits     atomic.Uint64
 	Misses   atomic.Uint64
 }
 
-type cacheEntry struct {
+type flight struct {
+	done    chan struct{}
 	vec     []float32
-	expires time.Time
+	err     error
+	cancel  context.CancelFunc
+	waiting int
 }
 
 const queryCacheTTL = time.Hour
@@ -48,7 +54,8 @@ const queryCacheTTL = time.Hour
 func New(provider, model, openAIKey, voyageKey, baseURL string, maxCache int) *Provider {
 	p := &Provider{
 		http:     &http.Client{Timeout: 30 * time.Second},
-		cache:    map[string]cacheEntry{},
+		cache:    recallcache.New[[]float32](maxCache, 32<<20, queryCacheTTL),
+		flights:  make(map[string]*flight),
 		maxCache: maxCache,
 	}
 	switch provider {
@@ -91,38 +98,57 @@ func (p *Provider) Dimension() int {
 
 // EmbedQuery embeds a single query string, using a TTL cache.
 func (p *Provider) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
-	now := time.Now()
-	p.mu.Lock()
-	if e, ok := p.cache[text]; ok && now.Before(e.expires) {
-		p.mu.Unlock()
-		p.Hits.Add(1)
-		return e.vec, nil
-	}
-	p.mu.Unlock()
-	p.Misses.Add(1)
-
-	vecs, err := p.EmbedBatch(ctx, []string{text})
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
-	if len(p.cache) >= p.maxCache {
-		// Drop expired entries first, then arbitrary ones until there is room.
-		for k, e := range p.cache {
-			if now.After(e.expires) {
-				delete(p.cache, k)
-			}
+	if v, ok := p.cache.Get(text, time.Now()); ok {
+		p.mu.Unlock()
+		p.Hits.Add(1)
+		return v, nil
+	}
+	p.Misses.Add(1)
+	f := p.flights[text]
+	if f == nil {
+		// A single canceled caller must not abort another caller's lookup.
+		shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		f = &flight{done: make(chan struct{}), cancel: cancel}
+		p.flights[text] = f
+		go p.fetchQuery(shared, text, f)
+	}
+	f.waiting++
+	p.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.vec, f.err
+	case <-ctx.Done():
+		p.mu.Lock()
+		f.waiting--
+		if f.waiting == 0 && p.flights[text] == f {
+			delete(p.flights, text)
+			f.cancel()
 		}
-		for k := range p.cache {
-			if len(p.cache) < p.maxCache {
-				break
-			}
-			delete(p.cache, k)
+		p.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (p *Provider) fetchQuery(ctx context.Context, text string, f *flight) {
+	defer f.cancel()
+	vecs, err := p.EmbedBatch(ctx, []string{text})
+	if err == nil {
+		f.vec = vecs[0]
+	}
+	f.err = err
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.flights[text] == f {
+		delete(p.flights, text)
+		if err == nil {
+			p.cache.Set(text, "", f.vec, cap(f.vec)*4, time.Now())
 		}
 	}
-	p.cache[text] = cacheEntry{vec: vecs[0], expires: now.Add(queryCacheTTL)}
-	p.mu.Unlock()
-	return vecs[0], nil
+	close(f.done)
 }
 
 type CacheStats struct {
@@ -134,7 +160,7 @@ type CacheStats struct {
 func (p *Provider) CacheStats() CacheStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return CacheStats{Size: len(p.cache), MaxSize: p.maxCache, Hits: p.Hits.Load(), Misses: p.Misses.Load(), TTLSeconds: int(queryCacheTTL.Seconds())}
+	return CacheStats{Size: p.cache.Len(), MaxSize: p.maxCache, Hits: p.Hits.Load(), Misses: p.Misses.Load(), TTLSeconds: int(queryCacheTTL.Seconds())}
 }
 
 // EmbedBatch embeds several texts in one call (no cache).
@@ -142,6 +168,13 @@ func (p *Provider) EmbedBatch(ctx context.Context, texts []string) ([][]float32,
 	if !p.Enabled() {
 		return nil, ErrDisabled
 	}
+	if p.LocalBGE() {
+		return p.embedLocalChunks(ctx, texts)
+	}
+	return p.embedInputs(ctx, texts)
+}
+
+func (p *Provider) embedInputs(ctx context.Context, texts []string) ([][]float32, error) {
 	var out struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`

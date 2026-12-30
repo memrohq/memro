@@ -12,6 +12,7 @@ import hashlib
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dotenv import load_dotenv
 from urllib.parse import parse_qs, quote
@@ -49,35 +50,17 @@ except Exception:
 # memro-cli writes the same guidance into tools' global instruction files for
 # clients that ignore this; keep the two in step.
 INSTRUCTIONS = """\
-Memro is the user's long-term memory, shared across their AI tools and sessions.
-
-Use it without being asked:
-- At the start of a task or conversation, call `recall` with a short query about \
-the task (project, topic, people involved) and use what comes back.
-- Before answering about earlier work, decisions, rules or preferences ("what did \
-we decide about X?", "what's our rule for Y?"), call `recall` first, before \
-searching files: Memro holds what was decided, and files can be incomplete.
-- Before acting on or advising about something with a history (a deploy, a \
-release, a post, an account), `recall` it first.
-- Call `remember` with one short, self-contained sentence when something will \
-matter in a later session: a decision and why, a fix or workflow worth reusing, \
-a preference or correction from the user, or an important project constraint. \
-Name the project, and date decisions and events.
-- When a recalled memory is wrong or out of date, or already says what you'd \
-save, call `update_memory` with its id, the corrected sentence and why, instead \
-of saving a second one.
-
-Types: "semantic" for facts ("Memro uses PostgreSQL"), "profile" for the user's \
-preferences and working style ("User prefers reviewing migrations before \
-deploys"), "procedural" for how-tos ("To run integration tests, start PostgreSQL \
-first"), "episodic" for significant events ("The billing isolation tests \
-passed"). If unsure, leave the type out and Memro chooses.
-
-Don't save routine events (connecting a tool, starting a session), status \
-that goes stale ("PR open", "next: …"; save the outcome instead), facts Memro already has (recall first), or summaries of a whole \
-conversation. Never store secrets (API keys, passwords, tokens, private keys) or \
-anything the user asks you not to keep. Don't announce routine saves; mention a \
-memory only when it changes your answer."""
+Use Memro without being asked. Call `recall` at task start and before answering \
+about prior work, decisions, rules or preferences, before searching files. \
+Before acting on anything with a history, recall it first. Include the project \
+and distinguishing details. Verify artifact paths before sharing them.
+Call `remember` for lasting decisions and reasons, fixes, constraints, preferences \
+and final artifact paths. Use one sentence with the project and relevant date. \
+Correct a memory with `update_memory`, its ID and the reason.
+Types are "semantic" (fact), "profile" (preference), "procedural" (how-to) and \
+"episodic" (event). If unsure, leave the type out.
+Skip duplicates, routine events, status that goes stale and conversation summaries. \
+Never save secrets or anything excluded by the user or project. Keep routine saves quiet."""
 
 # recall's floor when the agent sets none. Measured on a real account (2026-12-12):
 # relevant hits scored 0.33-0.73, unrelated queries' top hits 0.12-0.21.
@@ -89,6 +72,9 @@ sse = SseServerTransport("/messages/")
 
 # Context variables for request-scoped state
 current_session_id: ContextVar[str] = ContextVar("session_id", default="default")
+# The connection's tool set (?tools=developer in its MCP URL, written by
+# memro connect); empty means MEMRO_MCP_TOOLS, then every tool (#512).
+current_tools: ContextVar[str] = ContextVar("tools", default="")
 
 # Every window of a tool shares the connection's session (?session_id=claude-code),
 # so the Memro hooks fill in the window's own holder, the one they claim files
@@ -128,6 +114,7 @@ class AuthRequired(Exception):
 # still open a session (its tool calls fail at the API right away).
 _api_key_agents: "OrderedDict[str, tuple]" = OrderedDict()
 _api_key_lock = threading.Lock()
+_api_key_pending: dict[str, Future] = {}
 API_KEY_CACHE_SIZE = int(os.getenv("MCP_KEY_CACHE_SIZE", "10000"))
 API_KEY_CACHE_TTL = float(os.getenv("MCP_KEY_CACHE_TTL", "300"))
 API_KEY_PREFIX = "memro_sk_"
@@ -150,20 +137,41 @@ class ForwardingClient(MemroClient):
 
 def agent_for_api_key(api_key: str) -> Agent:
     digest = hashlib.sha256(api_key.encode()).hexdigest()
-    now = time.monotonic()
     with _api_key_lock:
-        hit = _api_key_agents.get(digest)
-        if hit and now - hit[1] < API_KEY_CACHE_TTL:
-            _api_key_agents.move_to_end(digest)
-            return hit[0]
-    base_url = os.getenv("MEMRO_BASE_URL", "http://localhost:8081")
-    agent = Agent.from_api_key(api_key, client=ForwardingClient(base_url, api_key=api_key))
-    with _api_key_lock:
-        _api_key_agents[digest] = (agent, now)
-        _api_key_agents.move_to_end(digest)
-        while len(_api_key_agents) > API_KEY_CACHE_SIZE:
+        now = time.monotonic()
+        # Fixed expiry, in insertion order. Hits must not extend a credential's life.
+        while _api_key_agents:
+            _, added = next(iter(_api_key_agents.values()))
+            if now - added < API_KEY_CACHE_TTL:
+                break
             _api_key_agents.popitem(last=False)
-    return agent
+        hit = _api_key_agents.get(digest)
+        if hit:
+            return hit[0]
+        pending = _api_key_pending.get(digest)
+        if pending is None:
+            _api_key_pending[digest] = lookup = Future()
+    if pending is not None:
+        return pending.result()
+
+    # Only callers with the same key wait for this lookup. No I/O under the lock.
+    try:
+        base_url = os.getenv("MEMRO_BASE_URL", "http://localhost:8081")
+        agent = Agent.from_api_key(api_key, client=ForwardingClient(base_url, api_key=api_key))
+        with _api_key_lock:
+            if API_KEY_CACHE_SIZE > 0 and API_KEY_CACHE_TTL > 0:
+                _api_key_agents[digest] = (agent, time.monotonic())
+                while len(_api_key_agents) > API_KEY_CACHE_SIZE:
+                    _api_key_agents.popitem(last=False)
+        lookup.set_result(agent)
+        return agent
+    except BaseException as exc:
+        lookup.set_exception(exc)
+        raise
+    finally:
+        with _api_key_lock:
+            del _api_key_pending[digest]
+
 
 # Logs go to stderr (stdout is the stdio transport). Tool arguments contain
 # memory content and are never logged.
@@ -227,10 +235,23 @@ async def list_tools() -> list[Tool]:
     unique: dict[str, Tool] = {}
     for tool in _all_tools():
         unique.setdefault(tool.name, tool)
-    # MEMRO_MCP_TOOLS=recall,remember lists only those: every listed tool's
-    # definition is read again on each model call (~5k tokens for all of them).
-    keep = {t.strip() for t in os.getenv("MEMRO_MCP_TOOLS", "").split(",") if t.strip()}
-    return [t for t in unique.values() if not keep or t.name in keep]
+    # MEMRO_MCP_TOOLS=recall,remember lists only those, or names a profile:
+    # every listed tool's definition is read again on each model call (~5k
+    # tokens for all of them).
+    names = [t.strip() for t in (current_tools.get() or os.getenv("MEMRO_MCP_TOOLS", "")).split(",") if t.strip()]
+    if not names or "full" in names:
+        return list(unique.values())
+    keep = set().union(*(TOOL_PROFILES.get(t, {t}) for t in names))
+    return [t for t in unique.values() if t.name in keep]
+
+
+# Named tool sets for MEMRO_MCP_TOOLS (#492). "full", or nothing set, is every tool.
+TOOL_PROFILES: dict[str, set[str]] = {}
+TOOL_PROFILES["lite"] = {"recall", "remember", "update_memory"}
+TOOL_PROFILES["developer"] = TOOL_PROFILES["lite"] | {
+    "pre_action_check", "claim_task", "heartbeat_task", "release_task", "handoff_task",
+    "get_active_work", "log_intent",
+}
 
 
 # A memory's type, for the remember tools. No default: an omitted type lets the
@@ -285,7 +306,8 @@ def _all_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "limit": {"type": "integer", "default": 5},
+                    "limit": {"type": "integer", "default": 5,
+                              "description": "How many memories to return (1-50; larger values return 50). Raise it for a broad question."},
                     "type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "profile"]},
                     "context_mode": {
                         "type": "string", "enum": ["session"],
@@ -298,7 +320,7 @@ def _all_tools() -> list[Tool]:
                     "token_budget": {
                         "type": "integer",
                         "description": "Return the best-ranked memories that fit in about this many tokens, "
-                                       "skipping superseded and duplicate ones. Limit defaults to 50 when set.",
+                                       "skipping superseded and duplicate ones. Limit defaults to about one memory per 30 tokens when set.",
                     },
                 },
                 "required": ["query"],
@@ -480,6 +502,7 @@ def _all_tools() -> list[Tool]:
             tool.inputSchema["properties"]["project_id"] = PROJECT_PROP
         if tool.name in ("remember", "remember_with_context"):
             tool.inputSchema["properties"]["scope"] = SCOPE_PROP
+            tool.inputSchema["properties"]["holder_session"] = HOLDER_SESSION_PROP
     return tools
 
 def _text(value) -> CallToolResult:
@@ -503,9 +526,13 @@ def _limit(args: dict, default: int) -> int:
         return default
 
 
+def _json_bytes(item: dict) -> int:
+    return len(json.dumps(item, separators=(",", ":"), default=str, ensure_ascii=False).encode("utf-8"))
+
+
 def _tokens(item: dict) -> int:
-    # shortcut: ~4 chars per token, off by ~20% for non-English text; use a real tokenizer if budgets must be exact.
-    return len(json.dumps(item, separators=(",", ":"), default=str)) // 4 + 1
+    # shortcut: ~4 UTF-8 bytes per token, off by ~20% for non-English text; use a real tokenizer if budgets must be exact.
+    return _json_bytes(item) // 4 + 1
 
 
 def _fit_budget(items: list, budget: int) -> list:
@@ -524,41 +551,72 @@ def _fit_budget(items: list, budget: int) -> list:
     return out
 
 
-def _fit_context_budget(contexts: list, budget: int) -> list:
-    """Keep newest-first session groups, trimming chronological items to budget."""
-    out, seen, used = [], set(), 0
-    for context in contexts:
-        kept = []
-        for item in context.get("items", []):
-            key = " ".join(item.get("content", "").lower().split())
-            if not key or key in seen:
+def _fit_context_budget(contexts: list, budget: int, rank: dict[str, int] | None = None) -> list:
+    """Spend on matches first, then add neighbors only to sessions with a retained hit."""
+    # Account for the compact response, including session metadata and commas.
+    remaining = 4 * budget - 1 - _json_bytes({"contexts": []})
+    seen = set()
+    selected = [set() for _ in contexts]
+    groups = 0
+    for matches in (True, False):
+        for context, kept in zip(contexts, selected):
+            if not matches and not kept:
                 continue
-            cost = _tokens(item)
-            if used + cost > budget:
-                continue
-            seen.add(key)
-            used += cost
-            kept.append(item)
-        if kept:
-            out.append({**context, "items": kept})
-    return out
+            items = context.get("items", [])
+            indices = [i for i, item in enumerate(items) if item.get("matched", True) == matches]
+            if matches and rank is not None:
+                indices = [i for i in indices if items[i].get("memory_id") in rank]
+                indices.sort(key=lambda i: rank[items[i]["memory_id"]])
+            for index in indices:
+                item = items[index]
+                key = " ".join(item.get("content", "").lower().split())
+                if not key or key in seen or item.get("is_superseded") or item.get("superseded_by"):
+                    continue
+                cost = _json_bytes(item)
+                if kept:
+                    cost += 1
+                else:
+                    cost += _json_bytes({**context, "items": []}) + int(groups > 0)
+                if cost > remaining:
+                    continue
+                remaining -= cost
+                if not kept:
+                    groups += 1
+                kept.add(index)
+                seen.add(key)
+    return [{**context, "items": [item for i, item in enumerate(context["items"]) if i in kept]}
+            for context, kept in zip(contexts, selected) if kept]
+
+
+# Validity labels the API returns with a search result; MCP passes on the set ones.
+STALE_FIELDS = ("fact_status", "valid_from", "valid_until", "inactive_reason")
 
 
 def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolResult:
     """Executes one tool. Runs in a worker thread: the SDK is synchronous."""
+    if name in ("remember", "remember_with_context"):
+        supplied = args.get("context_metadata") if name == "remember_with_context" else None
+        metadata = dict(supplied) if isinstance(supplied, dict) else {}
+        window = str(args.get("holder_session") or session_id or "")
+        conversation = args.get("session_id")
+        # A bare tool name is shared across windows. Never join their histories.
+        if ":" in window and not window.startswith("ua:"):
+            derived = uuid.uuid5(uuid.NAMESPACE_URL, "memro/session/" + window)
+            conversation = conversation or str(derived)
+            metadata["agent_session"] = ("mcp-window:" + derived.hex[:12]
+                                         if window.startswith("mcp:") else window)
     if name == "remember":
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
                                 visibility=args.get("visibility", "private"),
-                                event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                is_atomic=bool(args.get("is_atomic", False)),
+                                event_date=args.get("event_date"), session_id=conversation,
+                                is_atomic=bool(args.get("is_atomic", False)), metadata=metadata or None,
                                 project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered: {memory.content[:100]} (ID: {memory.id})")
 
     if name == "remember_with_context":
-        metadata = args.get("context_metadata")
         memory = agent.remember(content=args.get("content"), type=_memory_type(args),
-                                event_date=args.get("event_date"), session_id=args.get("session_id"),
-                                metadata=metadata if isinstance(metadata, dict) else None,
+                                event_date=args.get("event_date"), session_id=conversation,
+                                metadata=metadata or None,
                                 project_id=args.get("project_id"), scope=args.get("scope"))
         return _text(f"Remembered with context: {memory.content[:100]} (ID: {memory.id})")
 
@@ -569,8 +627,12 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             budget = max(0, int(args.get("token_budget") or 0))
         except (TypeError, ValueError):
             budget = 0
-        default = MAX_LIMIT if budget else (5 if name == "recall" else 15)
+        # A budget fits roughly one memory per 60 tokens. Ask for twice that,
+        # since superseded and duplicate ones are skipped, but not always
+        # MAX_LIMIT (#492: 50 results for a 500-token budget).
+        default = min(MAX_LIMIT, max(10, budget // 30)) if budget else (5 if name == "recall" else 15)
         context_mode = args.get("context_mode")
+        api_start = time.monotonic()
         response = agent.client.search(agent_id=agent.agent_id, private_key=agent._private_key,
                                        query=args.get("query"), limit=_limit(args, default),
                                        memory_type=args.get("type"), resolve_conflicts=True,
@@ -578,6 +640,7 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
                                        min_similarity=args.get("min_similarity"),
                                        project_id=args.get("project_id"),
                                        return_response=bool(context_mode))
+        _timing.api_ms = (time.monotonic() - api_start) * 1000
         results = response.get("results", []) if isinstance(response, dict) else response
         contexts = response.get("contexts", []) if isinstance(response, dict) else []
         if args.get("min_similarity") is None:
@@ -587,20 +650,26 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             # A session is kept only for a match that cleared the floor.
             kept = {r["memory_id"] for r in results}
             contexts = [c for c in contexts if any(i.get("matched") and i.get("memory_id") in kept for i in c.get("items", []))]
+        if budget and context_mode and isinstance(response, dict):
+            rank = {r["memory_id"]: i for i, r in enumerate(results) if not r.get("is_superseded")}
+            payload = {"contexts": _fit_context_budget(contexts, budget, rank)}
+            return _text(json.dumps(payload, separators=(",", ":"), default=str, ensure_ascii=False))
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
-                  **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {})}
+                  **{k: r[k] for k in ("saved_by", "session_id") if r.get(k)},
+                  **({"evidence": r["evidence"]} if r.get("evidence") else {}),
+                  **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {}),
+                  # Whether a fact still holds, so an agent can tell old from current.
+                  **{k: r[k] for k in STALE_FIELDS if r.get(k) not in (None, "", "active")}}
                  for r in results]
-        if budget:
-            if context_mode and isinstance(response, dict):
-                return _text({"contexts": _fit_context_budget(contexts, budget)})
-            # Compact JSON so the output matches what _tokens counted.
-            return _text(json.dumps(_fit_budget(items, budget), separators=(",", ":"), default=str))
         if context_mode and isinstance(response, dict):
-            return _text({"results": items, "contexts": contexts})
-        return _text(items)
+            payload = {"results": items, "contexts": contexts}
+        else:
+            payload = _fit_budget(items, budget) if budget else items
+        # Keep the complete response shape without spending context on indentation.
+        return _text(json.dumps(payload, separators=(",", ":"), default=str, ensure_ascii=False))
 
     if name == "get_recent_memories":
         memories = agent.get_recent(limit=_limit(args, 10), type=args.get("type"), project_id=args.get("project_id"))
@@ -757,15 +826,29 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
     return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Unknown tool: {name}")])
 
 
+_timing = threading.local()
+
+
+def _timed_tool(agent: Agent, session_id: str, name: str, args: dict) -> tuple[CallToolResult, str]:
+    """Runs a tool and says how long its API call took, when it made one."""
+    _timing.api_ms = None
+    result = _run_tool(agent, session_id, name, args)
+    return result, "" if _timing.api_ms is None else f" | api_ms={_timing.api_ms:.0f}"
+
+
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> CallToolResult:
     """Runs a tool as the connection's agent, off the event loop so one slow
     API call does not stall other users' requests."""
     try:
         agent = current_request_agent()
-        logger.info(f"Tool call: {name} | agent={agent.agent_id[:12]}")
+        started = time.monotonic()
         # to_thread copies the context, so the caller's IP is still forwarded.
-        return await asyncio.to_thread(_run_tool, agent, current_session_id.get(), name, arguments or {})
+        result = await asyncio.to_thread(_timed_tool, agent, current_session_id.get(), name, arguments or {})
+        # Time only, never the query (#492: trace where a slow recall spends it).
+        logger.info("Tool call: %s | agent=%s | total_ms=%.0f%s", name, agent.agent_id[:12],
+                    (time.monotonic() - started) * 1000, result[1])
+        return result[0]
     except MemroError as e:
         return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Memro API error {e.status_code}: {e.message}")])
     except AuthRequired as e:
@@ -786,6 +869,10 @@ class AuthMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        # Serving HTTP at all means there are many users, however the app was
+        # started (uvicorn directly, no MCP_TRANSPORT): no environment fallbacks.
+        global HTTP_MODE
+        HTTP_MODE = True
 
         path = scope.get("path", "")
         query_string = scope.get("query_string", b"").decode()
@@ -813,10 +900,12 @@ class AuthMiddleware:
         t_ip = current_client_ip.set(client_ip)
         t_sid = current_session_id.set(session_id or "default")
         t_auth = current_auth_info.set({"agent_id": agent_id, "token": token})
-        
+        t_tools = current_tools.set(params.get("tools", [""])[0][:500])
+
         try:
             await self.app(scope, receive, send)
         finally:
+            current_tools.reset(t_tools)
             current_auth_info.reset(t_auth)
             current_session_id.reset(t_sid)
             current_client_ip.reset(t_ip)
@@ -858,8 +947,12 @@ def _unauthorized(message: str) -> JSONResponse:
 async def _authenticate_request():
     """Resolve the caller's agent, or return an error response."""
     auth = current_auth_info.get()
+    started = time.monotonic()
     try:
-        return await asyncio.to_thread(resolve_agent, auth.get("agent_id"), auth.get("token")), None
+        agent = await asyncio.to_thread(resolve_agent, auth.get("agent_id"), auth.get("token"))
+        if (ms := (time.monotonic() - started) * 1000) >= 100:
+            logger.info("Slow credential check | auth_ms=%.0f", ms)  # a cache miss, or a slow API
+        return agent, None
     except AuthRequired as e:
         return None, _unauthorized(str(e))
     except MemroError as e:
@@ -934,10 +1027,16 @@ class StreamableHTTPApp:
         token = current_auth_info.get().get("token") or ""
         if not token.startswith(API_KEY_PREFIX):
             return await _unauthorized("Send Authorization: Bearer <memro_sk_ API key>. Run `npx memro-cli connect` to get one.")(scope, receive, send)
-        _, error = await _authenticate_request()
+        agent, error = await _authenticate_request()
         if error is not None:
             return await error(scope, receive, send)
-        await session_manager.handle_request(scope, receive, send)
+        # Reuse this request's identity. A second lookup inside call_tool
+        # could otherwise perform blocking I/O on the event loop after eviction.
+        token_ctx = current_agent.set(agent)
+        try:
+            await session_manager.handle_request(scope, receive, send)
+        finally:
+            current_agent.reset(token_ctx)
 
 
 @contextlib.asynccontextmanager

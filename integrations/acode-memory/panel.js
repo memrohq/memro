@@ -121,7 +121,8 @@
         busy = true;
         status.textContent = 'Working…';
         try {
-          status.textContent = await fn() || '';
+          const message = await fn();
+          if (message !== null) status.textContent = message || '';
         } catch (e) {
           status.textContent = e instanceof TypeError ? 'Connection failed. Check your network and try again.' : e.message;
         } finally { busy = false; }
@@ -234,10 +235,17 @@
     }
     query.oninput = () => refresh(300);
     if (!local) button('Agents', async () => {
-      ++revision;
+      const version = ++revision;
       clearTimeout(timer);
       results.replaceChildren();
-      const data = await request('/coordination/active');
+      let data;
+      try {
+        data = await request('/coordination/active');
+      } catch (error) {
+        if (version !== revision || dialog !== panel) return null;
+        throw error;
+      }
+      if (version !== revision || dialog !== panel) return null;
       const agents = (data.claims || []).filter(c => /^agents\/[\w.:-]+$/.test(c.resource));
       for (const agent of agents) {
         const to = agent.resource.slice(7);
@@ -247,7 +255,7 @@
         button('Send to ' + to, async () => {
           const intent = draft.value.trim();
           if (!intent) throw Error('Enter a message.');
-          await request('/coordination/intent', { resource: 'inbox/' + to, intent, session_id: 'acode', ttl_seconds: 7200 });
+          await request('/coordination/intent', { resource: 'inbox/' + to, intent, session_id: 'acode-' + crypto.randomUUID(), ttl_seconds: 7200 });
           if (draft.value.trim() === intent) draft.value = '';
           return 'Queued for ' + to + ' for up to two hours.';
         }, results);

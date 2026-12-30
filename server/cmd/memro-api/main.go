@@ -20,6 +20,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "local-init" {
+		if err := runLocalInit(); err != nil {
+			slog.Error("local setup failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	_ = godotenv.Load()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel()})))
 
