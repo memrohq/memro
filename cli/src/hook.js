@@ -648,7 +648,9 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
   const tests = details.test || previous.test || { command: "", ok: null, at: "" };
-  const quota = details.quota || previous.quota || null;
+  // The board shows one window. Local pickup needs both after the first reset.
+  const quotaWindows = details.quotaWindows || previous.quota_windows;
+  const quota = quotaWindows?.[0] || previous.quota || null;
   const quotaReportDue = tool === "codex" && Number.isFinite(quota?.used_percent) &&
     (quota.used_percent !== previous.quota?.used_percent || now - Number(previous.quota_reported_at || 0) >= 60_000);
   // Old prs caches mixed arbitrary tool output with real mutations.
@@ -733,7 +735,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
     checkout_files: snapshot.files, changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
-    test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
+    test: tests, quota, quota_windows: quotaWindows, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   // A process killed during the request cannot run a catch handler.
   // Only clear the retry flag once this exact status was acknowledged.
   let failed = true;
@@ -816,7 +818,7 @@ function sayOnce(session, text) {
 }
 
 /** The agent's newest message to the user, from its transcript. */
-const toolQuota = (input, tool) => tool === "codex" ? codexQuota(input.transcript_path || input.rollout_path || input.session_log_path) : null;
+const toolQuota = (input, tool) => tool === "codex" ? codexWindows(input.transcript_path || input.rollout_path || input.session_log_path) : null;
 const transcriptText = (input, tool) => lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool);
 
 /** One line for a tool call: what it ran, edited, read or searched. Never its output. */
@@ -1505,15 +1507,24 @@ async function assignedTasks(cfg, session, tool, repo, prompt) {
 }
 
 /** One line per task this window hasn't been told about, or "". */
-const taskNotice = (tasks, session) => tasks.filter((task) => firstSighting(session, "task-notice " + task.id)).slice(0, 3)
-  .map((task) => `Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`).join("\n");
+function taskNotice(tasks, session) {
+  const notes = [];
+  for (const task of tasks) {
+    if (!firstSighting(session, "task-notice " + task.id)) continue;
+    notes.push(`Memro: next task waiting for this agent: ${terminalText(task.title).replace(/\s+/g, " ").slice(0, 200)} (${task.id}).`);
+    if (notes.length === 3) break;
+  }
+  return notes.join("\n");
+}
 
 /** The task this window starts now that its turn is over, or null. */
 async function nextTask(cfg, session, tasks, lastMessage) {
   writeState(session, { ...readState(session), asked: asksPerson(lastMessage) });
   if (!tasks.length || !startsTasks()) return null;
   const me = await call(cfg, "/auth/whoami", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  return takeTask({ session, tasks, userId: me?.user_id, api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
+  return takeTask({ session, tasks, userId: me?.user_id,
+    memory: async (id) => workingNote(await fetchWorking(cfg, session, id), { session }),
+    api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
 }
 
 /** A busy agent hears about a waiting task at a tool call, checked once a minute. */
@@ -1798,6 +1809,10 @@ export function lastAssistantText(file, tool = "claude-code") {
  * null: { used_percent, window_minutes, resets_at }. Codex writes these to its
  * session file; the board shows them so work can move before a limit (#296). */
 export function codexQuota(file) {
+  return codexWindows(file)?.[0] ?? null;
+}
+
+function codexWindows(file) {
   try {
     const size = fs.statSync(file).size;
     const fd = fs.openSync(file, "r");
@@ -1810,10 +1825,11 @@ export function codexQuota(file) {
         const limits = JSON.parse(line).payload?.rate_limits;
         const windows = [limits?.primary, limits?.secondary].filter((w) => Number.isFinite(w?.used_percent));
         if (!windows.length) continue;
-        const w = windows.reduce((a, b) => (b.used_percent > a.used_percent ? b : a));
-        return { used_percent: Math.min(100, Math.max(0, w.used_percent)),
+        return windows.sort((a, b) => b.used_percent - a.used_percent).map(w => ({
+          used_percent: Math.min(100, Math.max(0, w.used_percent)),
           ...(Number.isFinite(w.window_minutes) ? { window_minutes: w.window_minutes } : {}),
-          ...(Number.isFinite(w.resets_at) ? { resets_at: new Date(w.resets_at * 1000).toISOString() } : {}) };
+          ...(Number.isFinite(w.resets_at) ? { resets_at: new Date(w.resets_at * 1000).toISOString() } : {}),
+        }));
       } catch { /* a line cut at the start of the buffer */ }
     }
   } catch { /* no session file */ }
@@ -1948,7 +1964,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
       approval: input.memro_approval,
       workspaceFor,
-      quota: toolQuota(input, tool),
+      quotaWindows: toolQuota(input, tool),
     });
     // An approval hook is observational. Never decide a request or consume
     // messages on an event that cannot inject them into the model context.
@@ -1993,9 +2009,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
-      const next = await nextTask(cfg, session, tasks, lastMessage);
-      if (next) return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
-        reason: startTask(next, session, workingNote(await fetchWorking(cfg, session, next.id), { session })) };
+      const picked = await nextTask(cfg, session, tasks, lastMessage);
+      if (picked) {
+        const { task: next, note } = picked;
+        return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
+          reason: startTask(next, session, note) };
+      }
       await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
       const waiting = taskNotice(tasks, session);
       return waiting ? { systemMessage: waiting } : null;
@@ -2140,7 +2159,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   // A hook is a short-lived process. Finish the bounded claim before returning,
   // including when a test or PR completes after the first working claim.
   try {
-    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched, quota: toolQuota(input, tool) });
+    await postStatus(cfg, session, "working", null, task, input.cwd, tool, { eventAt, now, test, workspaceFor, roots, switched, quotaWindows: toolQuota(input, tool) });
   } catch {
     log({ tool, session, outcome: "status-unavailable" }, true);
   }
