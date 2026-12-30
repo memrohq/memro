@@ -67,7 +67,7 @@ const pendingReturn = (session, task) => task.assignee === session && task.updat
 async function returnTask(api, session, task, assignee) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session }, "PUT");
+      await api("/coordination/tasks/" + task.id, { assignee, expected_assignee: session, expected_updated_at: task.updated_at }, "PUT");
       return;
     } catch (err) {
       // A missing or reassigned task is no longer ours to return.
@@ -121,7 +121,7 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
           await abandon();
           continue;
         }
-        assigned = await api(route, { assignee: session, expected_assignee: task.assignee }, "PUT");
+        assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_updated_at: current.updated_at }, "PUT");
       }
     } catch {
       await abandon();

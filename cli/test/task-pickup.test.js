@@ -347,3 +347,29 @@ test("a confirmed reassignment conflict ends cleanup immediately", async () => {
   assert.equal(returns, 1);
   assert.equal(tasks[0].assignee, B);
 });
+
+test("a lost return response cannot undo a later pickup by the same session", async () => {
+  await event("Stop");
+  tasks = [any({ updated_at: "2026-12-30T00:00:00Z" })];
+  const real = globalThis.fetch;
+  const returns = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method !== "PUT") return real(url, init);
+    const body = JSON.parse(init.body);
+    if (body.assignee === A) {
+      tasks[0].updated_at = "2026-12-30T00:00:01Z";
+      return real(url, init);
+    }
+    returns.push(body.expected_updated_at);
+    if (returns.length === 1) {
+      await real(url, init);
+      Object.assign(tasks[0], { assignee: A, updated_at: "2026-12-30T00:00:02Z" });
+      throw new Error("response lost");
+    }
+    if (body.expected_updated_at && body.expected_updated_at !== tasks[0].updated_at) return new Response("", { status: 409 });
+    return real(url, init);
+  };
+  await wake({ status: "working" });
+  assert.equal(tasks[0].assignee, A);
+  assert.deepEqual(returns, ["2026-12-30T00:00:01Z", "2026-12-30T00:00:01Z"]);
+});

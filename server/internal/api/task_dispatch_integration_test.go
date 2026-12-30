@@ -982,3 +982,27 @@ func TestTrustedVerifierKeyAutoApprovesReviewNone(t *testing.T) {
 		t.Fatalf("trusted verification did not auto-approve: %s", body)
 	}
 }
+
+func TestStaleTaskReturnCannotUndoPickupBySameSession(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+		"repo": "memro", "title": "shared task", "brief": "retry pickup", "assignee": "codex:runner",
+	})
+	e.must(201, status, body, "create assigned task")
+	var task struct {
+		ID        string `json:"id"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(body, &task); err != nil || task.UpdatedAt == "" {
+		t.Fatalf("missing task version: %s", body)
+	}
+	route := "/coordination/tasks/" + task.ID
+	restore := map[string]any{"assignee": "any:codex", "expected_assignee": "codex:runner", "expected_updated_at": task.UpdatedAt}
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, restore)
+	e.must(200, status, body, "return task with current version")
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, map[string]any{"assignee": "codex:runner", "expected_assignee": "any:codex"})
+	e.must(200, status, body, "same session picks up task again")
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, restore)
+	e.must(409, status, body, "retry with old version must not undo new pickup")
+}

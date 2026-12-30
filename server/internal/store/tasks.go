@@ -808,7 +808,7 @@ func taskAssigneeEligible(assignee, session, kind, userID string) bool {
 
 // UpdateTaskAssignment changes the owner of a task before a worker starts it.
 // The assignment event is written in the same transaction as the update.
-func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
+func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assignee, expectedAssignee *string, expectedUpdatedAt *time.Time, machineSet bool, machine *string, actor TaskActor) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -826,7 +826,7 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	}
 	// Compare under the row lock. A cancelled pickup must not undo a
 	// reassignment that arrived while it was preparing the task.
-	if expectedAssignee != nil && t.Assignee != *expectedAssignee {
+	if (expectedAssignee != nil && t.Assignee != *expectedAssignee) || (expectedUpdatedAt != nil && !t.UpdatedAt.Equal(*expectedUpdatedAt)) {
 		return nil, ErrTaskClaimConflict
 	}
 	newAssignee := t.Assignee
@@ -837,7 +837,15 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	if machineSet {
 		newMachine = machine
 	}
-	if _, err = tx.Exec(ctx, `UPDATE coordination_tasks SET assignee=$3,machine=$4,updated_at=NOW() WHERE scope_key=$1 AND id=$2`, scope, id, newAssignee, newMachine); err != nil {
+	// Return our own version, even if another writer takes the row as soon
+	// as we commit. A retry must never refer to a later pickup by this owner.
+	updated, attemptID, err := scanTask(tx.QueryRow(ctx, `UPDATE coordination_tasks
+        SET assignee=$3,machine=$4,updated_at=GREATEST(clock_timestamp(),updated_at + interval '1 microsecond')
+        WHERE scope_key=$1 AND id=$2 RETURNING `+taskColumns, scope, id, newAssignee, newMachine))
+	if err != nil {
+		return nil, err
+	}
+	if err = loadTaskAttempt(ctx, tx, updated, attemptID); err != nil {
 		return nil, err
 	}
 	note := ""
@@ -850,7 +858,7 @@ func (s *Store) UpdateTaskAssignment(ctx context.Context, scope, id string, assi
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return s.GetTask(ctx, scope, id)
+	return updated, nil
 }
 
 func (s *Store) ValidateTaskAttempt(ctx context.Context, scope, id, attemptID string) error {
