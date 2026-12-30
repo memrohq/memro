@@ -30,7 +30,7 @@ const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, node
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 const { encodePlan, planRepoKey } = await import("../src/plan.js");
-const { onToolDone } = await import("../src/conflicts.js");
+const { onToolDone, adviceFile } = await import("../src/conflicts.js");
 // How the hook names a file outside git: resolved against the agent's folder
 // (on Windows that can be another drive than this process's), forward slashes.
 // The checkout of /x/a.js is the root: /x doesn't exist, so the nearest folder.
@@ -342,6 +342,40 @@ test("a timed-out tool cannot consume a late prediction", async () => {
   serve(respond);
   const next = await run(input, cfg, "claude-code", 10000);
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js:3-5/);
+});
+
+test("a timed-out prompt leaves cached and inbox predictions pending", async () => {
+  const input = ev("UserPromptSubmit");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/cached.js", lines: "1-2" }] }]);
+  const respond = inbox([{ id: "late", session_id: "codex:other", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." }]);
+  let release;
+  const gate = new Promise(done => { release = done; });
+  serve(async route => {
+    if (route === "/coordination/active") await gate;
+    return respond(route);
+  });
+  await run(input, cfg, "claude-code", 20);
+  release();
+  await new Promise(done => setTimeout(done, 100));
+  serve(respond);
+  const next = await handle(input, cfg);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /cached\.js/);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js/);
+});
+
+test("a busy prediction receipt file defers an inbox notice without consuming it", async () => {
+  const input = ev("PreToolUse", { tool_name: "Read" });
+  const lock = adviceFile(sessionOf(input)) + ".lock";
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, String(process.pid));
+  serve(inbox([{ id: "busy", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/busy.js:1-2. Work elsewhere." }]));
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /busy\.js/);
+  fs.unlinkSync(lock);
+  assert.match((await handle(input, cfg))?.hookSpecificOutput?.additionalContext ?? "", /busy\.js/);
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /busy\.js/);
 });
 
 test("a stale status write cannot undo delivery of a cached conflict", async () => {

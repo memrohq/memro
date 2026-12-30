@@ -1104,7 +1104,7 @@ export function isPrediction(message) {
 
 // Combine live state and inbox echoes across tool calls and prompts. Prefer current ranges
 // over older copies, including those still in transit from another machine.
-export function conflictAdvice(session, notices) {
+export function conflictAdvice(session, notices, acknowledge) {
   const state = readState(session);
   const pending = new Map();
   for (const item of state.conflicts || []) {
@@ -1128,27 +1128,47 @@ export function conflictAdvice(session, notices) {
     pending.set(peer, { signature: conflictSignature(files), details });
   }
   if (!pending.size) return "";
+  // One writer owns the whole read/modify/rename. A competing hook can
+  // retry on the next event without waiting or consuming an inbox notice.
   const file = adviceFile(session);
-  let seen;
-  try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
-  catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
-  const notes = [];
-  for (const [peer, { signature, details, branch }] of pending) {
-    if (seen.get(peer) === signature) continue;
-    seen.set(peer, signature);
-    notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+  const lock = file + ".lock";
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    if (err.code === "EEXIST") {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.unlinkSync(lock);
+      } catch { /* already released */ }
+    }
+    return "";
   }
-  if (notes.length) {
-    const tmp = file + "." + crypto.randomUUID();
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + "." + crypto.randomUUID();
+  try {
+    let seen;
+    try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
+    catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
+    const notes = [];
+    for (const [peer, { signature, details, branch }] of pending) {
+      if (seen.get(peer) === signature) continue;
+      seen.delete(peer);
+      seen.set(peer, signature);
+      notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+    }
+    if (notes.length) {
       fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
       fs.renameSync(tmp, file);
-    } catch {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
     }
+    if (notices.length) {
+      try { acknowledge?.(); } catch { /* receipt still suppresses repeats */ }
+    }
+    return notes.join("\n");
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    return "";
+  } finally {
+    try { fs.unlinkSync(lock); } catch { /* best effort */ }
   }
-  return notes.join("\n");
 }
 
 /** Start a detached cloud detector and return without waiting for Git or network I/O. */
@@ -1205,7 +1225,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], showHint, staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], acknowledge, deliverySignal, showHint, staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -1213,9 +1233,8 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = [conflictAdvice(session, notices), staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
-  if (!showPlan) return appendPromptContext(ctx, advice);
-  const plans = await promptPlans(task, input.cwd);
+  const stale = staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session);
+  const plans = showPlan ? await promptPlans(task, input.cwd) : [];
   const guidance = await Promise.all(plans.map(async ({ cwd, label, paths }) => {
     const repoID = planRepoKey("", cwd);
     // The hook's active snapshot covers its starting repo. A child project
@@ -1228,6 +1247,10 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
     const note = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred, showHint });
     return label && note ? `[${label}] ${note}` : note;
   }));
+  // Plan lookups can also outlive the prompt. Commit delivery only after
+  // all async work is complete and the client is still waiting.
+  if (deliverySignal?.aborted) return ctx;
+  const advice = [conflictAdvice(session, notices, acknowledge), stale].filter(Boolean).join("\n");
   return appendPromptContext(ctx, [...guidance, advice].filter(Boolean).join("\n\n"));
 }
 

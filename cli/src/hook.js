@@ -1421,14 +1421,14 @@ const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 function predictionNotices(messages, session) {
   const predictions = messages.filter(coordination.isPrediction);
   if (!predictions.length) return [];
-  return unread(predictions, session)
+  return unread(predictions, session, false)
     .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) }));
 }
 
-function unread(intents, session) {
+function unread(intents, session, mark = true) {
   const seen = readSeen(session);
   const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
-  if (fresh.length) {
+  if (mark && fresh.length) {
     fs.mkdirSync(path.dirname(seenFile(session)), { recursive: true });
     // Messages expire within two hours, so the newest 200 ids are plenty.
     fs.writeFileSync(seenFile(session), JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)));
@@ -1991,8 +1991,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     ].filter(Boolean);
     const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
+    if (deliverySignal?.aborted) return reply;
     const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText,
+    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText, deliverySignal,
+      acknowledge: () => unread(notices, session),
       showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
   }
 
@@ -2014,8 +2016,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
   const batch = Array.isArray(messages) ? unique(messages.filter(Boolean)) : [];
   let advice = "";
   if (canDeliver && (!h?.permissionDecision || h.permissionDecision === "allow")) {
-    try { advice = coordination.conflictAdvice(session, predictionNotices(batch, session)); }
-    catch { /* advisory state must never replace a tool response */ }
+    try {
+      const notices = predictionNotices(batch, session);
+      advice = coordination.conflictAdvice(session, notices, () => unread(notices, session));
+    } catch { /* advisory state must never replace a tool response */ }
   }
   let inbox = [];
   if (batch.length) {
