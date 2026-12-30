@@ -80,11 +80,12 @@ contract change wins when several definitions share that identity.
 
 A changed declaration may include `contract_id`, the first 32 lowercase hex
 digits of SHA-256 over a versioned JSON array of path, kind, name, owner,
-visibility, parameters, result, shape and modifiers. Version 5 includes Go
+visibility, parameters, result, shape and modifiers. Version 6 includes Go
 receiver pointer and type parameter bindings, JavaScript generator and
 private markers, the distinction between arrow and function expressions,
 and Python decorators in the modifiers. Class shapes include constructor
-signatures. Bodies and receiver variable names are omitted.
+signatures. TypeScript function declarations retain callable return types.
+Bodies and receiver variable names are omitted.
 When both branches report the same unambiguous declaration at the same
 path, the board skips that caller warning. Missing or malformed IDs retain
 the warning. This hint never grants permission or changes file claims.

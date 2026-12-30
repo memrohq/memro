@@ -219,7 +219,8 @@ function braces(source, go, deadline) {
       if (!single && (v[j] !== "(" || !end[j])) { i = next(i); continue; }
       const result = next(j);
       let body = result;
-      while (body < limit && ![";", "{", "=>", "}"].includes(v[body])) body = next(body);
+      // In a regular function, => can belong to a callable return type.
+      while (body < limit && ![";", "{", "}"].includes(v[body]) && !(arrow && v[body] === "=>")) body = next(body);
       if (!go && v[body] === "{" && v[result] === ":" && ["{", "=>"].includes(v[next(body)])) body = next(body);
       // A call to new API() references the class name API.
       // Include every overload in the class shape, stopping before its body.
@@ -353,7 +354,7 @@ function compare(file, previous, before, after) {
     const id = changed && previous === file && row.kind !== "constant" &&
       (row.kind !== "method" || identifier.test(row.owner)) &&
       !changes.includes("removed") && !changes.includes("renamed")
-      ? createHash("sha256").update(JSON.stringify(["memro-contract-v5", file, row.kind, row.name,
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v6", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
@@ -499,7 +500,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v7",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v8",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v7", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v8", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -315,4 +315,18 @@ test("switching a function expression to an arrow changes the contract for new c
   assert.deepEqual(onlyForm.changes, ["modifiers"]);
   assert.equal(onlyForm.contract_id, id(arrow));
   assert.equal(id(regular.replace("{}", "{ work(); }")), id(regular));
+});
+
+test("TypeScript callable return annotations keep their result and separate body edits", () => {
+  const file = "load.ts";
+  const signature = (arg, result, value) =>
+    `export function load(x: ${arg}): () => ${result} { return () => ${value}; }`;
+  const before = signature("number", "number", "1");
+  const a = signature("string", "number", "1");
+  const b = signature("string", "string", "'one'");
+  const row = (before, after) => symbolsInFile({ file, before, after })[0];
+  assert.ok(row(before, a).contract_id && row(before, b).contract_id);
+  assert.notEqual(row(before, a).contract_id, row(before, b).contract_id);
+  assert.deepEqual(row(a, b).changes, ["return_type"]);
+  assert.deepEqual(row(a, signature("string", "number", "2")).changes, ["body"]);
 });
