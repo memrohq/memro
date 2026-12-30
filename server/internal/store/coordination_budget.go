@@ -69,16 +69,26 @@ func (s *Store) ReportWorkerBudget(ctx context.Context, scope string, report Wor
 	if machine != report.Machine {
 		return WorkerBudgetState{}, 0, fmt.Errorf("worker machine does not match registration")
 	}
-	var reportedAt time.Time
-	if err := tx.QueryRow(ctx, `INSERT INTO coordination_worker_budget
+	// Quota hooks and task completion reports arrive independently. The
+	// worker row is already locked. Merge the two signals in the upsert so
+	// missing quota cannot put a drained worker back into rotation.
+	state := WorkerBudgetState{WorkerBudgetReport: report}
+	if err := tx.QueryRow(ctx, `INSERT INTO coordination_worker_budget AS b
 		(scope_key,worker_id,machine,session,tool,slots_free,remaining_quota_percent,drain_only,last_task_type,last_task_cost_usd,last_task_duration_ms,last_task_outcome,reported_at)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
 		ON CONFLICT(scope_key,worker_id) DO UPDATE SET machine=EXCLUDED.machine,session=EXCLUDED.session,tool=EXCLUDED.tool,
-		slots_free=EXCLUDED.slots_free,remaining_quota_percent=EXCLUDED.remaining_quota_percent,drain_only=EXCLUDED.drain_only,last_task_type=EXCLUDED.last_task_type,
-		last_task_cost_usd=EXCLUDED.last_task_cost_usd,last_task_duration_ms=EXCLUDED.last_task_duration_ms,
-		last_task_outcome=EXCLUDED.last_task_outcome,reported_at=NOW() RETURNING reported_at`,
+		slots_free=EXCLUDED.slots_free,
+		remaining_quota_percent=COALESCE(EXCLUDED.remaining_quota_percent,b.remaining_quota_percent),
+		drain_only=CASE WHEN EXCLUDED.remaining_quota_percent IS NULL THEN b.drain_only ELSE EXCLUDED.drain_only END,
+		last_task_type=CASE WHEN EXCLUDED.last_task_type='' THEN b.last_task_type ELSE EXCLUDED.last_task_type END,
+		last_task_cost_usd=CASE WHEN EXCLUDED.last_task_type='' THEN b.last_task_cost_usd ELSE EXCLUDED.last_task_cost_usd END,
+		last_task_duration_ms=CASE WHEN EXCLUDED.last_task_type='' THEN b.last_task_duration_ms ELSE EXCLUDED.last_task_duration_ms END,
+		last_task_outcome=CASE WHEN EXCLUDED.last_task_type='' THEN b.last_task_outcome ELSE EXCLUDED.last_task_outcome END,
+		reported_at=NOW()
+		RETURNING remaining_quota_percent,drain_only,last_task_type,last_task_cost_usd,last_task_duration_ms,last_task_outcome,reported_at`,
 		scope, report.WorkerID, report.Machine, report.Session, report.Tool, report.SlotsFree, report.RemainingPercent, drain, report.LastTaskType,
-		report.LastTaskCostUSD, report.LastTaskDuration, report.LastTaskOutcome).Scan(&reportedAt); err != nil {
+		report.LastTaskCostUSD, report.LastTaskDuration, report.LastTaskOutcome).Scan(
+		&state.RemainingPercent, &state.DrainOnly, &state.LastTaskType, &state.LastTaskCostUSD, &state.LastTaskDuration, &state.LastTaskOutcome, &state.ReportedAt); err != nil {
 		return WorkerBudgetState{}, 0, err
 	}
 	if report.LastTaskType != "" {
@@ -92,6 +102,7 @@ func (s *Store) ReportWorkerBudget(ctx context.Context, scope string, report Wor
 	}
 
 	reassigned := 0
+	// Only a fresh low-quota report identifies a session to drain.
 	if drain {
 		rows, err := tx.Query(ctx, `SELECT id,state FROM coordination_tasks WHERE scope_key=$1 AND assignee=$2 AND state IN ('queued','ready') ORDER BY created_at FOR UPDATE`, scope, report.Session)
 		if err != nil {
@@ -126,7 +137,7 @@ func (s *Store) ReportWorkerBudget(ctx context.Context, scope string, report Wor
 	if err := tx.Commit(ctx); err != nil {
 		return WorkerBudgetState{}, 0, err
 	}
-	return WorkerBudgetState{WorkerBudgetReport: report, DrainOnly: drain, ReportedAt: reportedAt}, reassigned, nil
+	return state, reassigned, nil
 }
 
 func (s *Store) WorkerBudgetStates(ctx context.Context, scope string) ([]WorkerBudgetState, error) {

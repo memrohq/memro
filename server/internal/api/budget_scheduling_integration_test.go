@@ -94,3 +94,58 @@ func TestWorkerBudgetReportIsScopedAndValidatesQuota(t *testing.T) {
 	})
 	e.must(400, status, body, "reject invalid quota")
 }
+
+func TestWorkerQuotaAndTaskReportsArriveSeparately(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	scope := "team:" + team.String()
+	registerTaskWorker(e, owner.key, "machine-quota", "worker-quota", 1)
+	report := func(fields map[string]any) (float64, bool, string) {
+		t.Helper()
+		fields["machine"], fields["worker_id"] = "machine-quota", "worker-quota"
+		fields["session"], fields["tool"], fields["slots_free"] = "codex:quota", "codex", 1
+		status, body := taskCall(e, owner.key, "codex:quota", "POST", "/coordination/workers/budget", fields)
+		e.must(200, status, body, "submit partial report")
+		var reply struct {
+			Worker struct {
+				Remaining float64 `json:"remaining_quota_percent"`
+				Drain     bool    `json:"drain_only"`
+				Outcome   string  `json:"last_task_outcome"`
+			} `json:"worker"`
+		}
+		if err := json.Unmarshal(body, &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Worker.Remaining, reply.Worker.Drain, reply.Worker.Outcome
+	}
+	report(map[string]any{"remaining_quota_percent": 15})
+	remaining, drain, outcome := report(map[string]any{"last_task_id": "tsk_done", "last_task_type": "bugfix", "last_task_duration_ms": 42000, "last_task_cost_usd": 0.18, "last_task_outcome": "success"})
+	if !drain || remaining != 15 || outcome != "success" {
+		t.Errorf("task completion cleared drain: remaining=%v drain=%v outcome=%q", remaining, drain, outcome)
+	}
+	var free int
+	if err := e.st.Pool.QueryRow(t.Context(), "SELECT slots_free FROM coordination_workers WHERE scope_key=$1 AND worker_id='worker-quota'", scope).Scan(&free); err != nil || free != 0 {
+		t.Errorf("drained worker slots = %d, want 0, err=%v", free, err)
+	}
+	remaining, drain, outcome = report(map[string]any{"remaining_quota_percent": 90})
+	if drain || remaining != 90 || outcome != "success" {
+		t.Errorf("quota refresh lost task outcome: remaining=%v drain=%v outcome=%q", remaining, drain, outcome)
+	}
+
+	if err := e.st.Pool.QueryRow(t.Context(), "SELECT slots_free FROM coordination_workers WHERE scope_key=$1 AND worker_id='worker-quota'", scope).Scan(&free); err != nil || free != 1 {
+		t.Errorf("recovered worker slots = %d, want 1, err=%v", free, err)
+	}
+	states, err := e.st.WorkerBudgetStates(t.Context(), scope)
+	if err != nil || len(states) != 1 {
+		t.Fatalf("worker states = %+v, err=%v", states, err)
+	}
+	got := states[0]
+	if got.LastTaskCostUSD == nil || *got.LastTaskCostUSD != 0.18 || got.LastTaskDuration == nil || *got.LastTaskDuration != 42000 || got.LastTaskType != "bugfix" {
+		t.Fatalf("quota heartbeat lost previous task measurements: %+v", got)
+	}
+	report(map[string]any{"last_task_id": "tsk_next", "last_task_type": "review", "last_task_outcome": "failed"})
+	states, err = e.st.WorkerBudgetStates(t.Context(), scope)
+	if err != nil || len(states) != 1 || states[0].LastTaskCostUSD != nil || states[0].LastTaskDuration != nil {
+		t.Fatalf("new task inherited old measurements: %+v, err=%v", states, err)
+	}
+}
