@@ -618,3 +618,47 @@ test("offline saves preserve 10,000 Unicode characters and reject overflow befor
   assert.equal(results[0].content.length, content.length);
   assert.equal(results[0].content, content);
 });
+
+test("an idle machine shares one push stream across projects and drains wakes during a worker (#510)", async () => {
+  const streams = [], batches = [];
+  const projects = ["a".repeat(64), "b".repeat(64)];
+  let intents = [];
+  let finish;
+  const blocked = new Promise(resolve => { finish = resolve; });
+  const s = await serve({
+    port: 0, cloud: { api: "https://api.test", apiKey: "fixture" },
+    fetchImpl: async (url, options) => {
+      if (!url.includes("/machines/stream")) return { ok: true, json: async () => ({ intents, project_repo_ids: projects, presence: [] }) };
+      return new Response(new ReadableStream({ start(controller) {
+        streams.push({ url: new URL(url), controller });
+        options.signal.addEventListener("abort", () => controller.close());
+      } }));
+    },
+    startMessageWakeWorker: async ({ intents: batch }) => {
+      batches.push(batch.map(item => item.id));
+      if (batches.length === 1) await blocked;
+      return batch.map(item => ({ id: item.id, status: "applied" }));
+    },
+  });
+  try {
+    const session = "codex:push510";
+    call(s.coordinator, "POST /coordination/claim", { resource: "agents/" + session, session_id: session, intent: "idle",
+      status: { state: "idle", workspace: { verified: true, kind: "herdr", id: "pane" } } });
+    await s.tick(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(streams.length, 1, "no shared-repo peer is needed to receive an inbox message");
+    assert.deepEqual(streams[0].url.searchParams.getAll("repo_ids"), projects);
+    const push = async id => {
+      intents = [...intents, { id, resource: "inbox/" + session }];
+      streams[0].controller.enqueue(new TextEncoder().encode(`id: ${id}\nevent: coordination\ndata: {}\n\n`));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await push("1");
+    await push("2");
+    assert.deepEqual(batches, [["1"]]);
+    finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(batches, [["1"], ["2"]], "second notification does not wait for polling");
+    assert.equal(streams.length, 1);
+  } finally { finish(); s.close(); }
+});
