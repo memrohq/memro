@@ -218,6 +218,9 @@ function braces(source, go, deadline) {
       let body = result;
       while (body < limit && ![";", "{", "=>", "}"].includes(v[body])) body = next(body);
       if (!go && v[body] === "{" && v[result] === ":" && ["{", "=>"].includes(v[next(body)])) body = next(body);
+      // A call to new API() references the class name API.
+      // Include every overload in the class shape, stopping before its body.
+      if (method && name === "constructor") fields.push(text(start, result));
       const code = body + Number(arrow);
       const until = v[code] === "{" ? next(code) : arrow ? statement(code, limit) : body;
       rows.push({ ...row, kind: parent ? "method" : "function", parameters: text(generic, result),
@@ -274,6 +277,7 @@ function python(source, deadline) {
       let until = colon + 1;
       while (until < limit && (line[until] === line[colon] || col[until] > indent)) until = next(until);
       const cls = keyword === "class";
+      if (owner && !cls && (name === "__init__" || name === "__new__")) fields.push(text(start, colon));
       rows.push({ name, owner, kind: cls ? "class" : owner ? "method" : "function",
         exported: !name.startsWith("_"), parameters: text(i + 2, result), result: text(result, colon),
         modifiers: text(start, i), body: cls ? "" : text(colon + 1, until) });
@@ -346,7 +350,7 @@ function compare(file, previous, before, after) {
     const id = changed && previous === file && row.kind !== "constant" &&
       (row.kind !== "method" || identifier.test(row.owner)) &&
       !changes.includes("removed") && !changes.includes("renamed")
-      ? createHash("sha256").update(JSON.stringify(["memro-contract-v3", file, row.kind, row.name,
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v4", file, row.kind, row.name,
         row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
@@ -492,7 +496,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v5",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v6",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

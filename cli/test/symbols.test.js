@@ -194,7 +194,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   assert.deepEqual(rows.find(r => r.name === "gone").changes, ["removed"]);
   assert.equal(rows.find(r => r.name === "fallback").contract_changed, null);
   assert.equal(rows.find(r => r.name === "Name").file, "new file.js");
-  const cache = path.join(root, ".memro", "symbols", "v5", mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "v6", mergeBase + "-" + head + ".json");
   assert.doesNotMatch(fs.readFileSync(cache, "utf8"), /fixture body only|return|upstream|dirty/);
   const warm = performance.now();
   const missing = path.join(root, "not a checkout");
@@ -282,5 +282,23 @@ for (const [label, file, plain, variant] of [
     assert.ok(change.changes.includes("modifiers"));
     if (file === "api.js") assert.ok(change.changes.includes("unexported"));
     assert.doesNotMatch(JSON.stringify(b), /staticmethod|wrap|trace|\[B,A\]/);
+  });
+}
+
+for (const [file, source] of [
+  ["api.ts", (field, arg, body) => `export class API { value: ${field}; constructor(x: ${arg}) { ${body} } }`],
+  ["api.py", (field, arg, body) => `from __future__ import annotations\nclass API:\n    value: ${field}\n    def __init__(self, x: ${arg}): ${body}\n`],
+]) {
+  test(file + " class IDs include constructor signatures but exclude their bodies", () => {
+    const before = source("number", "number", "work()");
+    const change = (arg, body = "work()") => symbolsInFile({ file, before, after: source("string", arg, body) })
+      .find(row => row.name === "API");
+    const caller = change("string"), other = change("boolean");
+    assert.ok(caller.contract_id && other.contract_id);
+    assert.notEqual(caller.contract_id, other.contract_id);
+    assert.equal(change("string", "other()").contract_id, caller.contract_id);
+    const changes = after => symbolsInFile({ file, before, after }).some(row => row.name === "API");
+    assert.equal(changes(source("number", "boolean", "work()")), true);
+    assert.equal(changes(source("number", "number", "other()")), false);
   });
 }
