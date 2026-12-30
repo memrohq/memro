@@ -70,7 +70,7 @@ their own limited history.
   same project and allow a project memory to update an eligible global
   memory. Never compare two different projects. Preserve ownership, tenant
   and visibility checks in both the save path and the background worker.
-- **Separate possible and confirmed updates.** A possible correction gets a
+- **Compare two live facts.** A possible correction gets a
   reviewable `associated` edge. Both facts remain visible. Only a confirmed
   correction gets an `updates` edge that ranks the older fact down. Keep the
   older fact for historical questions. The current recall resolver can
@@ -81,18 +81,31 @@ their own limited history.
   before the worker runs, after it flags a possible pair, after a failed
   comparison, and after confirmation. Only the last case should rank down
   the earlier fact on the basis of a correction.
-- **Require evidence throughout recall.** Confirmation means an explicit
-  replacement by the owner or a recorded approval by an authorized reviewer.
-  Persist the confirming actor, event and decision alongside the relation
-  using server-controlled fields. Never infer approval from an edge type,
-  confidence threshold, default fact status or caller-supplied metadata.
-  Save-time and background similarity checks can propose associations only.
-  Treat legacy `updates` edges as pending unless a trusted audit event
-  establishes confirmation. Keep their history and allow review. Before
-  rollout, apply the same confirmation predicate to candidate exclusion,
-  graph expansion, resolution and scoring. Invalidate affected caches when
-  confirmation changes. Test old auto-linked pairs and approved replacements
-  in keyword, vector and hybrid recall, including cached reads.
+- **Record decisions independently of graph edges.** Write a scoped,
+  server-controlled decision record in the same transaction as the change.
+  Include the event ID, owner and tenant, actor, decision, timestamp, prior
+  memory ID and successor ID. Owner replacement archives the original, so
+  reference its archive entry in this record without requiring a live
+  foreign key to the old row. The decision survives archival and remains
+  subject to the account's deletion policy. Test commit and rollback,
+  including removal of the original's graph edges. Historical lookup must
+  use authorized archive access for this path.
+- **Review inferred links.** Between live memories, only an authorized
+  approval for that pair confirms an update. Similarity checks can propose
+  associations only. Treat legacy `updates` edges as pending without trusted
+  approval evidence. Include those pending pairs in `AnalyzeConflicts`
+  alongside proposed associations, deduplicated by pair. Suppress an open
+  proposal only after a decision for that proposal, including rejection.
+  Rejection keeps both facts eligible. Verify that a legacy pair can be
+  reviewed exactly once and cannot be decided by another account.
+- **Use one confirmation check.** Apply it before candidate exclusion, graph
+  expansion, resolution, scoring and consolidation. In particular,
+  `noActiveReplacementSQL` must keep both episode evidence and earlier
+  lessons eligible for unconfirmed pairs. Compare an unconfirmed legacy edge
+  with the same fixture without the edge. The resulting lessons and evidence
+  must match. Repeat after approval to verify the replacement is respected.
+  Invalidate affected caches when decisions change. Cover keyword, vector
+  and hybrid recall, including cached reads.
 - **Allow delayed linking.** A save can return once the memory and its pending
   work are durable. It need not wait for the comparison. The worker retries
   outstanding work within the existing batch limits. Until confirmation,
