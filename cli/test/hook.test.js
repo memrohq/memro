@@ -2454,8 +2454,8 @@ test("in a shared checkout each session is credited only with the files it edite
     assert.deepEqual(ownChanges(files, "claude-code:r", checkout), files, "alone: the whole checkout");
     fs.writeFileSync(path.join(hooks, "edits-codex_a.json"), JSON.stringify([{ resource: "app/a.js", checkout }, { resource: "app/b.js", checkout: "/other@mac" }]));
     fs.writeFileSync(path.join(hooks, "edits-claude-code_r.json"), JSON.stringify([]));
-    assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), ["app/b.js", "app/manual.js"], "a.js is Codex's");
-    assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js", "app/b.js", "app/manual.js"]);
+    assert.deepEqual(ownChanges(files, "claude-code:r", checkout).map((f) => f.path), [], "reviewer owns no edits");
+    assert.deepEqual(ownChanges(files, "codex:a", checkout).map((f) => f.path), ["app/a.js"], "manual edits are not the agent’s");
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
     else process.env.MEMRO_HOME = oldHome;
@@ -2654,6 +2654,56 @@ test("only the inbox reply command is suppressed on later agent messages", async
   assert.match(next, /message two/);
   assert.match(next, /not from the user/);
   assert.doesNotMatch(next, /To reply:/);
+});
+
+test("Codex processes in one Windows checkout resolve their own Herdr panes (#491)", () => {
+  const cwd = "C:/work";
+  const agents = [21, 22].map((pid) => ({ agent: "codex", pane_id: "w1:p" + pid, terminal_id: "t" + pid, cwd }));
+  const run = (_, args) => {
+    const pane_id = args.at(-1);
+    return JSON.stringify(args.includes("process-info") ? { result: { process_info: { pane_id,
+      foreground_processes: [{ pid: Number(pane_id.slice(4)), cwd }] } } } : { agents });
+  };
+  for (const parent of [21, 22, 23]) {
+    const { workspace } = herdrPaneForCodex("codex:session" + parent, cwd, { env: {}, run, parent, platform: "win32" });
+    assert.equal(workspace.id, parent === 23 ? null : "w1:p" + parent);
+  }
+});
+
+test("a killed prompt claim is retried on the next ordinary tool without the old summary (#491)", async () => {
+  const { readState } = await import("../src/status.js");
+  const session = sessionOf(ev("UserPromptSubmit"), "claude-code");
+  writeState(session, { summary: "earlier task", state: "working", at: Date.now() });
+  let unblock;
+  const pending = new Promise((resolve) => { unblock = resolve; });
+  serve((route) => route === "/coordination/claim" ? pending : {});
+  const prompt = handle(ev("UserPromptSubmit", { prompt: "Fix totals", status_only: true }), cfg);
+  try {
+    for (let i = 0; i < 100 && !calls.some(c => c.body?.status); i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(readState(session).status_failed, true);
+    serve(inbox([]));
+    await handle(ev("PreToolUse", { tool_name: "Read", tool_input: { file_path: "/w/file" } }), cfg);
+    const latest = calls.find(c => c.body?.status).body.status;
+    assert.equal(latest.task, "Fix totals");
+    assert.equal(latest.summary, "");
+    assert.equal(readState(session).status_failed, false);
+  } finally {
+    unblock({ granted: true });
+    await prompt;
+  }
+});
+
+test("a truncated git diff reports unknown changes (#491)", async () => {
+  const { changedSnapshotAsync } = await import("../src/status.js");
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "large-diff-"));
+  const git = (...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  fs.writeFileSync(path.join(cwd, "large.txt"), "x".repeat(3 * 1024 * 1024));
+  git("add", "large.txt");
+  const result = await changedSnapshotAsync(cwd);
+  assert.ok(result.error);
+  assert.deepEqual(result.files, []);
 });
 
 test("supervised terminal status carries the task and attempt only with intent sharing", async (t) => {

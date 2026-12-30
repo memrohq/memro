@@ -630,7 +630,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     gitFresh ? Number(previous.commit_count || 0) : sameRoot && previous.start_commit
       ? gitAsync(cwd, "rev-list", "--count", `${previous.start_commit}..HEAD`).then(Number) : 0,
     changedStale ? changedSnapshotAsync(cwd, headProbe, details.switched)
-      : { files: previous.changed_files || [], mergeBase: previous.symbol_merge_base },
+      : { files: previous.checkout_files || previous.changed_files || [], mergeBase: previous.symbol_merge_base },
   ]);
   const branch = String(branchResult).slice(0, 120);
   const head = headResult;
@@ -671,7 +671,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       });
       herdrFallback = resolved.cache;
       if (resolved.workspace.verified) workspace = resolved.workspace;
-      else workspace ??= { kind: "herdr", id: process.env.HERDR_PANE_ID || null, verified: false };
+      else workspace ??= { kind: "herdr", id: null, verified: false };
     }
   }
   const conflicts = sameRoot ? previous.conflicts || [] : [];
@@ -694,7 +694,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     ...(snapshot.error ? { git_error: redactTask(snapshot.error) } : {}),
     conflicts,
     other_checkouts: roots.slice(1).map((root) => posix(root) + "@" + os.hostname()),
-    summary: String(details.summary || previous.summary || "").slice(0, 400),
+    summary: String(details.summary || (details.newPrompt || task !== previous.task ? "" : previous.summary) || "").slice(0, 400),
     ...(shareIntents ? { changed_files: changed, ...symbols } : {}),
     ...(request_id ? { request_id, action_digest, approval } : {}),
     ...(quota ? { quota } : {}),
@@ -726,28 +726,25 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     shareIntents && "memro-files:" + files.join(","), shareIntents && workspaceTag(workspace));
   // A newer stop may have finished while Git or workspace probes were running.
   if (staleStatus(readState(session), status)) return;
-  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: false, at: now, state_since: stateSince,
+  writeState(session, { ...previous, ...status, request_id, action_digest, approval, session, status: safeStatus, status_failed: true, at: now, state_since: stateSince,
     ...(quotaReportDue ? { quota_reported_at: now } : {}),
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
+    checkout_files: snapshot.files, changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
     test: tests, quota, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
-  try {
-    const result = await call(cfg, "/coordination/claim", {
-      resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
-      intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
-      ...taskContext(),
-    });
-    if (result?.granted === false) throw new Error("Status lease refused");
-    if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
-    return result;
-  } catch (error) {
-    // A locally cached card does not prove the coordinator received it.
-    const current = readState(session);
-    if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: true });
-    throw error;
-  }
+  // A process killed during the request cannot run a catch handler.
+  // Only clear the retry flag once this exact status was acknowledged.
+  const result = await call(cfg, "/coordination/claim", {
+    resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
+    intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+    ...taskContext(),
+  });
+  if (result?.granted === false) throw new Error("Status lease refused");
+  if (quotaReportDue) reports.push(reportWorkerQuota(cfg, session, tool, quota).catch(() => {}));
+  const current = readState(session);
+  if (current.at === now && current.event_at_ms === event_at_ms) writeState(session, { ...current, status_failed: false });
+  return result;
 }
 
 // MEMRO_PARENT_SESSION is a per-child launcher contract; do not export it
@@ -1628,25 +1625,24 @@ function writeEdits(session, list) {
   } catch { /* the commit check then misses this edit */ }
 }
 
-/** A checkout's changed files that are this session's (#491): in a worktree
- * several agents share, a file another session on this machine edited, and
- * this one didn't, is theirs. Files nobody's edits name (the person's, or a
- * script's) stay with every session. */
+/** When a checkout has an edit ledger, only credit edits recorded for
+ * this session. Keep unassigned changes in the local checkout snapshot. */
 export function ownChanges(files, session, checkout) {
   if (!files.length || !checkout) return files;
   const here = normalizedCheckout(checkout);
+  const inCheckout = (e) => normalizedCheckout(e.checkout) === here;
+  const mine = new Set(readEdits(session).filter(inCheckout).map((e) => e.resource));
+  if (mine.size) return files.filter((f) => mine.has(f.path));
   const dir = path.join(memroHome(), ".memro", "hooks");
-  const own = path.basename(editsFile(session));
-  const mine = new Set(readEdits(session).filter((e) => normalizedCheckout(e.checkout) === here).map((e) => e.resource));
-  const theirs = new Set();
-  let names = [];
-  try { names = fs.readdirSync(dir).filter((n) => n.startsWith("edits-") && n.endsWith(".json") && n !== own); } catch { return files; }
-  for (const n of names) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return files; }
+  for (const name of names) {
+    if (!name.startsWith("edits-") || !name.endsWith(".json")) continue;
     try {
-      for (const e of JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))) if (normalizedCheckout(e.checkout) === here) theirs.add(e.resource);
+      if (JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).some(inCheckout)) return [];
     } catch { /* a ledger being rewritten: counted next time */ }
   }
-  return theirs.size ? files.filter((f) => mine.has(f.path) || !theirs.has(f.path)) : files;
+  return files;
 }
 
 const touchedFile = (session) => path.join(memroHome(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
@@ -2001,8 +1997,7 @@ async function refreshToolStatus(input, cfg, session, tool, now, workspaceFor) {
   const moved = roots && JSON.stringify(roots) !== JSON.stringify(last.active_roots);
   const switched = input.hook_event_name === "PostToolUse" && roots && coordination.gitCommandSegments(commandOf(input), input.cwd)
     .some((invocation) => ["switch", "checkout", "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "pull"].includes(gitOperation(invocation)));
-  const retry = last.status_failed && input.hook_event_name === "PreToolUse"
-    && /^mcp__memro__(claim_task|heartbeat_task)$/.test(input.tool_name);
+  const retry = last.status_failed;
   if (!retry && !moved && !switched && !shouldRefreshStatus(last, { now, task, test })) {
     // Publish branch and file metadata before commit/push overlap checks,
     // even during a burst. Avoid a second claim when already refreshing.
