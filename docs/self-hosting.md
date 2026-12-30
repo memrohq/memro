@@ -82,6 +82,7 @@ All settings are environment variables. The common ones:
 | `ALLOW_LEGACY_SIGNATURES` | `false` | Accept legacy v1 signatures (disabled by default; set `true` only if older clients require it) |
 | `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_SECONDS` | `200`, `60` | |
 | `MEMORY_SOFT_CAP` | `1000` | Memories per agent |
+| `SEARCH_HNSW_MIN_DOCUMENTS` | `0` (off) | First [build the optional indexes](operations.md). Positive values opt into approximate vector recall at this many searchable documents in the owner and project scope, including global notes. Team, type, validity and status filters stay exact. Measure top-ten overlap with exact search on representative queries first. Even a full page can omit close neighbors. Set to zero and restart to restore exact search. |
 | `SEARCH_AGGREGATE_PER_SESSION` | `0` (off) | For questions that count or total things ("how many…", "list all…"), return at most this many results per conversation so more conversations are covered. `3` is the tested value (ADR 0022). A request's own `max_per_session` wins |
 | `IDENTITY_POW_BITS` | `20` | Proof-of-work difficulty for agent registration (about a second of CPU) |
 | `IDENTITY_POW_REQUIRED` | `false` | Reject registrations without a proof; turn on once your clients send one |

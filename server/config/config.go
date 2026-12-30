@@ -107,6 +107,8 @@ type Config struct {
 	SearchMMREnabled bool
 	// SearchMinSimilarity is the calibrated abstention floor; 0 disables it.
 	SearchMinSimilarity float32
+	// Approximate search is opt-in. Zero keeps all vector searches exact.
+	SearchHNSWMinDocuments int
 	// Local ranking/decomposition experiments are opt-in and never call a hosted model.
 	SearchRerankEnabled bool
 	SearchRerankURL     string
@@ -148,6 +150,7 @@ func Load() Config {
 		SearchMaxPerSession:       envInt("SEARCH_MAX_PER_SESSION", 2),
 		SearchMMREnabled:          envBool("SEARCH_MMR_ENABLED", true),
 		SearchMinSimilarity:       envFloat32("SEARCH_MIN_SIMILARITY", 0),
+		SearchHNSWMinDocuments:    envInt("SEARCH_HNSW_MIN_DOCUMENTS", 0),
 		SearchRerankEnabled:       envBool("SEARCH_RERANK_ENABLED", false),
 		SearchRerankURL:           strings.TrimSpace(os.Getenv("SEARCH_RERANK_URL")),
 		SearchDecompose:           envBool("SEARCH_QUERY_DECOMPOSITION", false),
