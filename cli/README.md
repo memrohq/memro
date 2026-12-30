@@ -61,6 +61,17 @@ and new notes are indexed in the background. Keyword search remains usable
 while the model loads or when a search times out. Each model and revision
 keeps its own vectors, including when dimensions match.
 
+After upgrading, run `memro doctor` and restart your connected tools so they
+load the updated local MCP launcher. If an older offline coordinator is still
+running, wait for your agents to finish, then run `memro local off`,
+`memro local on` and `memro doctor` in order. Use `memro recall` to check a
+known memory. If you disabled automatic hook updates, repeat your offline
+setup with the updated CLI first.
+
+Offline memories can contain up to 10,000 Unicode characters. Split longer
+entries before saving. If a save cannot be confirmed, check `memro recall`
+before retrying so you don't save a duplicate.
+
 On first use, Memro copies existing notes to `~/.memro/local-memory.sqlite`
 in one transaction. It keeps the old file as `local-memory.json.migrated`
 after commit. Back up the SQLite file with the coordinator stopped. Models

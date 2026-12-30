@@ -2221,6 +2221,9 @@ export async function main(argv) {
       if (answer?.value !== "use") return ui.cancelled("Nothing changed.");
     }
     const { configureLight } = await import("./light-search.js");
+    // This command returns before the usual CLI hook refresh. A user upgrading
+    // from keyword-only search may run it as their first command.
+    autoUpdateHooks();
     await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
     const target = await offlineCoordinator();
     return ui.line(target ? "Reindexing in the background. Keyword search stays available."
