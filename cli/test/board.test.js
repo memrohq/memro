@@ -172,6 +172,19 @@ test("conflicts combine mirrored reports and retain one-sided ranges", () => {
   ].join("\n"));
 });
 
+test("ended sessions cannot keep conflicts alive in either direction", () => {
+  const report = (peer) => ({ with: peer, files: [{ path: "file" }] });
+  const live = lease("codex:a", { conflicts: [report("claude:b")] });
+  for (const state of ["finished", "stopped", "crashed"]) {
+    const ended = lease("claude:b", { state, conflicts: [report("codex:a")] });
+    assert.equal(renderConflicts(agentRows([ended, live])), "No predicted conflicts.");
+    assert.equal(renderConflicts(agentRows([ended])), "No predicted conflicts.");
+    const resumed = lease("claude:b", { state: "working" }, 300);
+    assert.equal(renderConflicts(agentRows([ended, live, resumed])), "claude:b ↔ codex:a\n  file");
+  }
+  assert.equal(renderConflicts(agentRows([live])), "claude:b ↔ codex:a\n  file");
+});
+
 test("conflicts ignore malformed reports and sanitize terminal text", () => {
   const view = (conflicts) => renderConflicts(agentRows([lease("codex:a", { conflicts })]));
   for (const invalid of [undefined, {}, [null, {}, { with: "codex:a", files: [{ path: "x" }] },

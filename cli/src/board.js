@@ -195,14 +195,21 @@ export function renderAgents(rows, now = Date.now()) {
 // Hooks publish the same overlap to both sessions. Group reciprocal reports
 // by pair and keep distinct file ranges, including ones reported by one side.
 export function renderConflicts(rows) {
+  // Local status history can retain the last conflict after a terminal
+  // closes. A missing peer alone is not evidence that its session ended.
+  const ended = new Set();
+  for (const [session, item] of rows) {
+    const state = text(item.status?.status?.state) || text(item.status?.reason).match(legacyStates)?.[1];
+    if (["finished", "stopped", "crashed"].includes(state?.toLowerCase())) ended.add(text(session));
+  }
   const pairs = new Map();
   for (const [session, item] of rows) {
     const reports = item.status?.status?.conflicts;
     const source = text(session);
-    if (!source || !Array.isArray(reports)) continue;
+    if (!source || ended.has(source) || !Array.isArray(reports)) continue;
     for (const report of reports) {
       const peer = text(report?.with);
-      if (!peer || peer === source || !Array.isArray(report.files)) continue;
+      if (!peer || peer === source || ended.has(peer) || !Array.isArray(report.files)) continue;
       const names = [source, peer].sort();
       const key = JSON.stringify(names);
       for (const file of report.files) {
