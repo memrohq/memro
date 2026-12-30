@@ -142,6 +142,19 @@ test("release and handoff free the file, and the next claimer gets the note", ()
   assert.equal(next.handoff_from, "s1");
 });
 
+test("memro release frees a file by the lease ID that active lists", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
+  const [, active] = call(c, "GET /coordination/active");
+  const lease = active.claims.find((l) => l.resource === "r/x.js").lease_id;
+  assert.equal(call(c, "POST /coordination/release", { lease_id: "unknown" })[0], 404);
+  assert.equal(call(c, "POST /coordination/release", { lease_id: lease, status: "abandoned" })[0], 200);
+  assert.equal(call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s2" })[1].granted, true);
+  // A stale ID from before the reclaim never frees the new holder.
+  assert.equal(call(c, "POST /coordination/release", { lease_id: lease })[0], 404);
+  assert.equal(call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s3" })[1].granted, false);
+});
+
 test("sync sends what this machine holds and takes back other machines' work", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "editing a.js [/w@mac]" });
