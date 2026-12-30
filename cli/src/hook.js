@@ -1438,6 +1438,9 @@ function unread(intents, session, mark = true, deferred = []) {
       try {
         fs.writeFileSync(tmp, JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)), { mode: 0o600 });
         fs.renameSync(tmp, file);
+      } catch {
+        // Keep ordinary messages pending without losing prepared guidance.
+        return deferred;
       } finally {
         try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
       }

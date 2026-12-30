@@ -368,6 +368,25 @@ test("a timed-out prompt leaves ordinary messages and predictions pending", asyn
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js/);
 });
 
+test("a failed ordinary receipt leaves prompt conflict guidance intact", async () => {
+  const { seenFile } = await import("../src/inbox-seen.js");
+  const input = ev("UserPromptSubmit");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/cached.js", lines: "1-2" }] }]);
+  serve(inbox([{ id: "ordinary", session_id: "user", intent: "please review" }]));
+  // A directory in place of the file makes only the ordinary receipt rename fail.
+  const file = seenFile(session);
+  fs.mkdirSync(file, { recursive: true });
+  const first = await run(input, cfg, "claude-code", 10000);
+  assert.match(first?.hookSpecificOutput?.additionalContext ?? "", /cached\.js/);
+  fs.rmdirSync(file);
+  const next = await handle(input, cfg);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /please review/);
+  assert.doesNotMatch(JSON.stringify(next), /cached\.js/);
+});
+
 test("Stop retries a stale inbox lock and delivers the pending message exactly once", async () => {
   const { seenFile, readSeen } = await import("../src/inbox-seen.js");
   const input = ev("Stop");
