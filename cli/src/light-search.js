@@ -48,14 +48,17 @@ export function lightSearchStatus(file) {
   // A configured Ollama model is external input. Do not print arbitrary
   // settings, provider credentials or note content in terminal diagnostics.
   const label = provider === "ollama" ? "Ollama" : provider + " · " + profile.model;
-  const prefix = "Configured Light search · " + label + "\n";
+  const detail = provider === "local" ? (profile.bytes / 1e6).toFixed(1) + " MB download · on device"
+    : provider === "ollama" ? "local service" : "sends notes and searches to the provider · API charges may apply";
+  const prefix = "Configured Light search · " + label + " · " + detail + "\n";
   if (!sqliteAvailable()) return prefix + "Index unavailable in this Node runtime. Use Node with node:sqlite.";
   let counts;
   try { counts = lightCoverage(file, profile); }
   catch { return prefix + "Cannot read the local index. Run memro doctor."; }
   if (!counts) return prefix + "No local index yet.";
   return prefix + counts.ready + " of " + counts.total + " notes indexed" +
-    (counts.failed ? " · " + counts.failed + " failed" : "") + ".";
+    (counts.failed ? " · " + counts.failed + " failed" : "") +
+    (counts.total ? " · " + Math.floor(100 * counts.ready / counts.total) + "% coverage" : "") + ".";
 }
 
 export async function configureLight(root, config, download = installModel) {

@@ -119,6 +119,8 @@ Usage
                              Check local embedding options without downloading a model
   npx memro-cli embeddings status
                              Show Light search settings and how many notes have vectors
+  npx memro-cli embeddings rebuild
+                             Rebuild Light vectors with the installed model or local Ollama
   npx memro-cli embeddings use keywords
                              Use keywords only, keeping notes and existing model files
   npx memro-cli embeddings use local --model <name> [--yes]
@@ -2415,12 +2417,22 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
 
 export async function main(argv) {
   const opts = parseArgs(argv);
-  if (opts.command === "embeddings" && (opts.args[0] === "status" ||
+  if (opts.command === "embeddings" && (["status", "rebuild"].includes(opts.args[0]) ||
       (opts.args[0] === "use" && opts.args[1] === "keywords"))) {
     const status = opts.args[0] === "status";
-    if (opts.args.length !== (status ? 1 : 2)) throw Error("Usage: memro embeddings status | memro embeddings use keywords");
+    const rebuild = opts.args[0] === "rebuild";
+    if (opts.args.length !== (status || rebuild ? 1 : 2)) throw Error("Usage: memro embeddings status | rebuild | use keywords");
     if (!savedOffline() || opts.apiExplicit || opts.key || process.env.MEMRO_API_KEY) {
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
+    }
+    if (rebuild) {
+      const { rebuildLight } = await import("./light-rebuild.js");
+      const result = await rebuildLight(memoryFile(), (done, total) => {
+        if (done === 0 || done % 100 === 0) ui.line("Rebuilding Light index · " + done + " of " + total);
+      });
+      ui.line(result.count ? "Light index rebuilt · " + result.count + " indexed" : "No local notes to rebuild.");
+      if (result.restart) ui.warn(restartOffline);
+      return;
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");
     if (status) {
