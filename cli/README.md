@@ -53,6 +53,14 @@ has yesterday’s video exports?”, matching notes with paths and notes saved
 on that local calendar day get a ranking boost. Check that a path still
 exists before relying on it.
 
+In an empty Git repository without an origin, the offline CLI and the
+local server CLI use the ID in `.memro/project`. The first use creates
+it, even before the first commit. Keep this file when moving the project.
+If the marker cannot be written, Memro uses a local identifier based on
+the checkout and its Git metadata. Older notes saved without any project
+remain global because they contain no reliable record of their original
+repo. Save a project-specific copy from inside its repository if needed.
+
 To check where an answer came from, run `memro recall --sources "topic"`.
 Add `--ids` to see memory IDs alongside the available writer and session
 labels. For team results, the server may also return the author. A writer

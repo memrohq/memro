@@ -1041,11 +1041,26 @@ export function projectOf(cwd = process.cwd(), session = "") {
     if (pinned) return pinned;
     const remote = repoIdentity(cwd);
     if (remote) return remote;
+    // A blocked marker must never turn a project write into a global one.
+    // Remember a fallback locally so a later writable checkout keeps its ID.
+    // Git resolves aliases in --show-toplevel. Include the Git directory's
+    // creation time so a replacement repository at the same path starts fresh.
+    let born = "";
+    try { born = fs.statSync(path.join(top, ".git")).birthtimeMs; } catch { /* unusual Git layout */ }
+    const digest = createHash("sha256").update(JSON.stringify([top, born])).digest("hex");
+    const fallback = path.join(memroHome(), ".memro", "local-projects", digest);
+    const previous = fs.existsSync(fallback);
     try {
       fs.mkdirSync(path.join(top, ".memro"), { recursive: true });
-      fs.writeFileSync(path.join(top, ".memro", "project"), `${randomUUID()}\n`, { flag: "wx" }); // wx: two hooks at once keep the first id
+      fs.writeFileSync(path.join(top, ".memro", "project"), `${previous ? digest : randomUUID()}\n`, { flag: "wx" });
     } catch { /* another hook wrote it first, or a read-only checkout */ }
-    return readProjectFile(top);
+    const stored = readProjectFile(top);
+    if (stored) return stored;
+    try {
+      fs.mkdirSync(path.dirname(fallback), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(fallback, "", { flag: "wx", mode: 0o600 });
+    } catch { /* already recorded, or the home is read-only too */ }
+    return digest;
   }
   const stops = new Set([path.resolve(os.homedir()), path.resolve(memroHome())]);
   for (let dir = path.resolve(cwd); !stops.has(dir) && path.dirname(dir) !== dir; dir = path.dirname(dir)) {
