@@ -74,10 +74,13 @@ their own limited history.
   reviewable `associated` edge. Both facts remain visible. Only a confirmed
   correction gets an `updates` edge that ranks the older fact down. Keep the
   older fact for historical questions. The current recall resolver can
-  infer supersession from short conflicting text alone. For a pair flagged
-  as a possible update, the proposed resolver must skip that inference
-  until a confirmation exists. Test both retrieval and final ranking with
-  a pending pair, then repeat after confirmation.
+  infer supersession from short conflicting text alone. Under this proposal
+  text similarity alone never establishes supersession. Require affirmative
+  confirmation, including while one or both records still await comparison.
+  If comparison fails, keep both facts eligible. Test retrieval and ranking
+  before the worker runs, after it flags a possible pair, after a failed
+  comparison, and after confirmation. Only the last case should rank down
+  the earlier fact on the basis of a correction.
 - **Allow delayed linking.** A save can return once the memory and its pending
   work are durable. It need not wait for the comparison. The worker retries
   outstanding work within the existing batch limits. Until confirmation,
