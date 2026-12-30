@@ -504,3 +504,23 @@ Streamable HTTP at `https://mcp.memro.co/mcp` with the header
 
 Repository: [github.com/memrohq/memro](https://github.com/memrohq/memro) · Documentation: [https://memro.co](https://memro.co)
 License: Source available under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Free for non-commercial use; commercial use through Memro Cloud or a commercial license.
+
+### Share existing memories with a team
+
+Sign in with `memro login`. In the dashboard, open **Organization → Share existing memories**, or preview a selection in the terminal.
+
+```sh
+memro share --team <team-id> --project <project-id>
+memro share --team <team-id> --topic checkout
+memro share --team <team-id> --all
+```
+
+Review the count, projects and sample. Repeat the same command with
+`--confirm <preview-token>` to share. If the selection changes, preview it
+again. Only your personal memories covered by the team policy are eligible.
+Profile memories stay private. Each shared memory keeps its author and has an
+audit entry. Keep the batch ID to undo that share later.
+
+```sh
+memro share --team <team-id> --undo <batch-id>
+```
