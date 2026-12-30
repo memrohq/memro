@@ -82,6 +82,9 @@ const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file
 const prose = query => /\s/.test(query) && !/[\\/]/.test(query);
 export function relativeDay(query) {
   if (!prose(query)) return;
+  // A range boundary or exclusion is not a request for that one day.
+  // Leave these to ordinary ranking until we support range filtering.
+  if (/\b(?:before|after|since|until|through|excluding|except|not|prior to|earlier than|other than)\s+(?:today|yesterday|yday|yester)\b/i.test(query)) return;
   const today = /\btoday\b(?!\.\w)/i.test(query);
   const yesterday = /\b(?:yesterday|yday|yester)\b(?!\.\w)/i.test(query);
   if (today !== yesterday) return today ? "today" : "yesterday";
