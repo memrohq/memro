@@ -47,10 +47,9 @@ const authHeader = ({ apiKey, envKey }) => (envKey ? `Bearer \${${KEY_ENV}}` : `
 export function withSession(mcpUrl, sessionId, tools) {
   const u = new URL(mcpUrl);
   if (!u.searchParams.has("session_id")) u.searchParams.set("session_id", sessionId);
-  // The developer tool set: memory plus claims, handoffs and active work, about
-  // half the tokens of all 26 tools on every model call (#512). --tools picks another.
+  // Desktop chat starts with memory only. Coding clients keep coordination.
   if (tools) u.searchParams.set("tools", tools);
-  else if (!u.searchParams.has("tools")) u.searchParams.set("tools", MCP_TOOLS);
+  else if (!u.searchParams.has("tools")) u.searchParams.set("tools", sessionId === "claude-desktop" ? "lite" : MCP_TOOLS);
   return u.toString();
 }
 export const MCP_TOOLS = "developer";

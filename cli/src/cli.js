@@ -190,8 +190,9 @@ Options
   --no-hooks                 Skip agent reporting and file coordination hooks
   --no-memory                Skip the memory tools (coordination only)
   --tools lite|developer|full
-                             New offline clients with hooks use Lite (recall and
-                             remember). Developer adds manual coordination.
+                             Offline clients with hooks start on Lite. Hosted
+                             coding tools start on Developer and Claude Desktop
+                             starts on Lite. Developer adds manual coordination.
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
@@ -878,8 +879,13 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
 }
 
 // The tool set a tool already uses, so connecting again keeps a lite or full choice.
-function toolsIn(file) {
-  try { return new URL(readServer(file)?.url).searchParams.get("tools"); } catch { return null; }
+export function toolsIn(file) {
+  try {
+    // Hosted entries predating the profile flag used developer on reconnect.
+    // Only a new entry should receive the current client-specific default.
+    const url = readServer(file)?.url;
+    return url ? new URL(url).searchParams.get("tools") || "developer" : null;
+  } catch { return null; }
 }
 
 // A connect step that asks its own question again.
