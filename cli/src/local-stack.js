@@ -9,6 +9,18 @@ import { ensureWeights, modelEnvironment, modelService, selectModel } from "./lo
 import { memroHome } from "./home.js";
 import { readCredentials, writeCredentials } from "./keychain.js";
 
+// Pin the multi-platform release manifest so a fresh stack gets local-init.
+const DEFAULT_IMAGE = "ghcr.io/memrohq/memro:0.1.15@sha256:085c4856e2e0ef1e3ea786cc3d626a090bbce3ecce7a745b95eea4664ab2752d";
+
+function serverImage(saved, env) {
+  const image = saved ? saved.image : env.MEMRO_LOCAL_IMAGE || DEFAULT_IMAGE;
+  if (typeof image !== "string" || !/^[a-zA-Z0-9./:@_-]+$/.test(image)) {
+    if (saved) throw Error("Restore the original local server image before reconnecting.");
+    throw Error("Set MEMRO_LOCAL_IMAGE to a trusted Memro server build with local-init.");
+  }
+  return image;
+}
+
 export function composeSpec({ image, password, port }, selection = { choice: "keywords" }, env = {}) {
   const spec = {
     services: {
@@ -98,9 +110,9 @@ export function localServerOption({ env = process.env, home = memroHome(env), do
   if (connection && connection.local_stack !== saved?.project) {
     throw Error("Restore the original local server settings before reconnecting.");
   }
-  if (!(saved?.image || env.MEMRO_LOCAL_IMAGE)) {
-    if (connection) throw Error("Restore the original local server image before reconnecting.");
-    return { available: false, reason: "The local server is not set up." };
+  try { serverImage(saved, env); } catch (err) {
+    if (connection) throw err;
+    return { available: false, reason: err.message };
   }
   try {
     const options = { cwd: home, env: { ...env, COMPOSE_DISABLE_ENV_FILE: "1" }, timeout: 1500 };
@@ -154,8 +166,7 @@ async function manage(action, home, env, docker, optionsModel = {}) {
   if (action === "up" && fs.existsSync(active) && !ownsActive()) {
     throw Error("An existing Memro connection was found. Use a separate MEMRO_HOME for local setup.");
   }
-  const image = saved?.image || env.MEMRO_LOCAL_IMAGE;
-  if (!image || !/^[a-zA-Z0-9./:@_-]+$/.test(image)) throw Error("Set MEMRO_LOCAL_IMAGE to a trusted Memro server build with local-init.");
+  const image = serverImage(saved, env);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("COMPOSE_")));
   childEnv.COMPOSE_DISABLE_ENV_FILE = "1";

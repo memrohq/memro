@@ -149,13 +149,10 @@ environment variable. Light does not write the key to its search settings.
 ### Preview the single-user Docker server
 
 Use this for the Go API, local PostgreSQL and a persistent task board.
-This preview needs a trusted image built from a server checkout containing
-`memro-api local-init`. The 0.1.14 image predates that command. From the
-repository root, with Docker Compose v2 and the CLI installed, run
+With Docker Compose v2 running and the CLI installed, start a fresh server
+using the pinned Memro 0.1.15 image for amd64 and arm64.
 
 ```sh
-docker build -t memro-local:dev server
-export MEMRO_LOCAL_IMAGE=memro-local:dev
 memro local up --client codex,claude-code --embeddings local
 memro local status
 memro remember "Use pnpm for this project"
@@ -163,6 +160,9 @@ memro recall pnpm
 memro agents
 memro local down
 ```
+
+To use a custom build with `memro-api local-init`, set `MEMRO_LOCAL_IMAGE`
+before the first start. Subsequent starts reuse the saved image.
 
 The first start may download images. The server listens on a loopback port and
 keeps its database and files in named Docker
