@@ -179,6 +179,7 @@ Options
   --key <key>                Use a specific API key (memro_sk_...) instead of saved credentials
   --env-key                  Claude Code and Codex read the key from $MEMRO_API_KEY
                              instead of storing it in their config (safe to commit)
+  --inline-project-key       Allow a raw API key in project config files
   --yes, -y                  Don't ask: use every detected tool
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
@@ -246,6 +247,8 @@ export function parseArgs(argv) {
       opts.noQR = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
+    } else if (a === "--inline-project-key" && opts.command === "connect") {
+      opts.inlineProjectKey = true;
     } else if (a === "--project") {
       projectFlag = true;
     } else if (a === "--scope") {
@@ -304,6 +307,7 @@ export function parseArgs(argv) {
   if (opts.offline && opts.sshHost) throw new Error("Offline setup cannot use --ssh.");
   if (opts.sshDryRun && !opts.sshHost) throw new Error("--dry-run needs `connect --ssh <host>`.");
 
+  if (opts.inlineProjectKey && opts.envKey) throw new Error("Choose either --env-key or --inline-project-key.");
   opts.scopeExplicit = projectFlag || Boolean(scopeFlagValue);
   opts.scope = projectFlag ? "project" : (scopeFlagValue || "user");
   opts.api = checkURL((opts.api || process.env.MEMRO_API_URL || ENVIRONMENTS.prod).replace(/\/+$/, ""), "API");
@@ -1091,6 +1095,19 @@ async function connect(opts) {
   }
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd });
 
+  // Project files may already be tracked. Refuse inline credentials before
+  // signing in or moving offline memories, even with --yes.
+  const projectEnv = opts.memory && scope === "project" && !opts.inlineProjectKey;
+  if (projectEnv) {
+    const skipped = targets.filter((c) => !c.supportsEnvKey);
+    if (skipped.length) {
+      const reason = skipped.map((c) => c.name).join(", ") + " would store your API key in project files. Use machine-wide setup or explicitly allow this with --inline-project-key.";
+      targets = targets.filter((c) => c.supportsEnvKey);
+      if (!targets.length) throw new Error(reason);
+      ui.warn("Skipped " + reason);
+    }
+  }
+
   ui.info("Join your team first, then choose it on the approval page.");
   ui.line("A team key uses the shared board and the team’s memory sharing policy.");
   let creds = null;
@@ -1169,7 +1186,7 @@ async function connect(opts) {
   const hooked = new Set();
   for (const c of targets) {
     try {
-      const envKey = Boolean(opts.envKey && c.supportsEnvKey);
+      const envKey = Boolean((projectEnv || opts.envKey) && c.supportsEnvKey);
       if (opts.memory) {
         c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd))) }, { scope, cwd });
         ok++;
@@ -1220,7 +1237,7 @@ async function connect(opts) {
   ui.gap();
   if (usedEnvKey) {
     ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);
-    ui.line(ui.c.dim(`(the key is in ${tilde(CREDENTIALS())}, or create one in the dashboard → API keys).`));
+    ui.line(ui.c.dim("Use a key from the dashboard. Keep it out of the repository."));
     ui.gap();
   }
   ui.outro(

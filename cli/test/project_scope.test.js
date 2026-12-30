@@ -402,3 +402,39 @@ test("connect says which memory a folder uses, and --project pins it", async () 
   assert.match(memoryLine("project", folder), /uses \.memro\/project/);
   assert.match(memoryLine("user", folder), /kept per repo/, "once pinned, the folder has its own memory");
 });
+
+test("project connect defaults to references and requires consent for inline keys (#455)", async (t) => {
+  const { main } = await import("../src/cli.js");
+  const cwd = process.cwd();
+  process.chdir(PROJECT_DIR);
+  t.after(() => process.chdir(cwd));
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    calls.push(url);
+    return new Response("{}", { status: 200 });
+  });
+  let output = "";
+  t.mock.method(process.stdout, "write", (line) => { output += line; return true; });
+  const connect = (...args) => main(["connect", "--project", "--yes", "--key", conn.apiKey,
+    "--no-hooks", "--no-instructions", "--client", ...args]);
+  const globalConfig = findClient("codex").file("user", PROJECT_DIR);
+  fs.mkdirSync(path.dirname(globalConfig), { recursive: true });
+  fs.writeFileSync(globalConfig, "# machine-wide setup");
+  await assert.rejects(connect("cursor"), /--inline-project-key/);
+  assert.deepEqual(calls, []);
+  await connect("claude,codex,cursor");
+  assert.match(output, /Skipped Cursor/);
+  assert.equal(fs.existsSync(path.join(PROJECT_DIR, ".cursor", "mcp.json")), false);
+  const config = (name) => fs.readFileSync(findClient(name).file("project", PROJECT_DIR), "utf8");
+  for (const client of ["claude", "codex"]) {
+    assert.match(config(client), /MEMRO_API_KEY/);
+    assert.ok(!config(client).includes(conn.apiKey));
+  }
+  await connect("codex", "--inline-project-key");
+  assert.ok(config("codex").includes(conn.apiKey));
+  await connect("codex");
+  assert.ok(!config("codex").includes(conn.apiKey));
+  assert.equal(fs.readFileSync(globalConfig, "utf8"), "# machine-wide setup");
+  assert.ok(!output.includes(conn.apiKey));
+  assert.throws(() => parseArgs(["connect", "--env-key", "--inline-project-key"]), /either/);
+});

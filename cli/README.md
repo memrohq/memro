@@ -350,24 +350,24 @@ any previous handoff as unverified.
 > * If two projects use the same API key, they share the same agent memory.
 > * For true isolation between distinct client projects, supply a separate API key created for a distinct agent:
 >   ```bash
->   npx memro-cli connect --project --key memro_sk_client_specific_key
+>   # Set MEMRO_API_KEY for this project before launching the tools.
+>   npx memro-cli connect --project --client claude,codex
 >   ```
 
 ### Keeping the key out of project files
 
-Project config files hold your API key, so `connect` adds them to
-`.gitignore`. To commit them instead (so a team shares one setup), pass
-`--env-key`: Claude Code (`.mcp.json`) and Codex (`.codex/config.toml`) then
-read the key from the `MEMRO_API_KEY` environment variable, and each person sets
-their own:
+By default, project setup for Claude Code and Codex reads `MEMRO_API_KEY` from
+the environment. Set it in the environment that launches each tool. Each
+teammate should use their own key.
 
 ```bash
-npx memro-cli connect --project --client claude,codex --env-key
-export MEMRO_API_KEY=memro_sk_...   # in your shell profile
+npx memro-cli connect --project --client claude,codex
 ```
 
-Other tools keep the key in their config file, because apps started from the
-Dock or Start menu don't see your shell's environment.
+Memro skips project clients that require a raw key. Use machine-wide setup for
+those clients. If you explicitly choose `--inline-project-key`, all selected
+project clients store the key in their config files. Keep those files private.
+Adding a file to .gitignore cannot protect a file Git already tracks.
 
 Claude Code asks once, the first time you run `claude` in the project, before
 it uses a server from a shared `.mcp.json`; approve `memro` there.
@@ -483,6 +483,7 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--scope <user|project>`: Explicitly select configuration scope (`user` default).
 * `--client <ids>`: Only configure these tools, comma-separated (e.g. `--client claude,cursor`).
 * `--key <key>`: Use a specific API key (`memro_sk_...`) instead of default credentials.
+* `--inline-project-key` allows the raw key in project files. Keep those files private.
 * `--env-key`: Claude Code and Codex read the key from `$MEMRO_API_KEY` instead of storing it (see above).
 * `-y, --yes`: Configure every detected tool without prompting.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
