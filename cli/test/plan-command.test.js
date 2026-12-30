@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { shortSessionId } from "../src/workspace.js";
+import { decodePlan } from "../src/plan.js";
 
 test("manual plans from a workspace ignore the caller's hook and history but keep live peer edits", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "plan-command-"));
@@ -65,4 +66,59 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
   assert.match(ordered, /codex:peer holds src\/cart\.js and should go first/);
   assert.match(ordered, /overlap with codex:editor.*tax\.js.*coordinate via memro send/i);
   assert.doesNotMatch(ordered, /Work on another part first/);
+});
+
+test("a Git workspace publishes separate plans for itself, a nested repo and its linked worktree", async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plan-nested-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspace = path.join(home, "workspace");
+  const repo = path.join(workspace, "shop");
+  const linked = path.join(workspace, "feature");
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd });
+  for (const [cwd, name] of [[workspace, "workspace"], [repo, "shop"]]) {
+    git(cwd, "init", "-q", "-b", "main");
+    git(cwd, "remote", "add", "origin", `https://example.test/acme/${name}.git`);
+  }
+  git(repo, "-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "base");
+  git(repo, "worktree", "add", "-q", "-b", "feature", linked);
+
+  const saved = [], scopes = [];
+  const server = createServer(async (req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.method === "POST") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      saved.push(JSON.parse(raw));
+      return res.end(JSON.stringify({ granted: true }));
+    }
+    scopes.push(new URL(req.url, "http://localhost").searchParams.get("repo_id"));
+    res.end(JSON.stringify({ claims: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
+  const plan = (...args) => promisify(execFile)(process.execPath, [cli, "plan", ...args], {
+    cwd: workspace, encoding: "utf8", timeout: 15000, env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, MEMRO_HOME: home,
+      MEMRO_API_URL: "http://127.0.0.1:" + server.address().port, MEMRO_API_KEY: "fixture", MEMRO_DISABLE_AUTO_UPDATE: "1",
+    },
+  });
+  await plan("README.md", "shop/src/new.js,feature/src/new.js", path.join(repo, "docs"));
+  assert.equal(saved.length, 3);
+  assert.ok(saved.every((row) => row.repo_id));
+  assert.notEqual(saved[0].repo_id, saved[1].repo_id);
+  assert.equal(saved[1].repo_id, saved[2].repo_id);
+  assert.deepEqual(scopes, saved.map((row) => row.repo_id));
+  assert.equal(new Set(saved.map((row) => row.resource)).size, 3);
+  assert.deepEqual(saved.map(({ intent }) => {
+    const { branch, paths, checkout } = decodePlan(intent);
+    return [branch, paths, checkout];
+  }), [[workspace, "main", ["README.md"]], [repo, "main", ["src/new.js", "docs"]], [linked, "feature", ["src/new.js"]]]
+    .map(([cwd, branch, paths]) => [branch, paths, `${cwd.replace(/\\/g, "/")}@${os.hostname()}`]));
+
+  git(linked, "switch", "--quiet", "--detach");
+  saved.length = 0;
+  await assert.rejects(plan("README.md", "feature/file.js"), /named branch/);
+  assert.equal(saved.length, 0, "validate all branches before publishing any plan");
 });

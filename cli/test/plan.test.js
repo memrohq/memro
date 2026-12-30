@@ -217,3 +217,22 @@ test("file order groups exact holds and leaves the rest of a directory unassigne
   assert.doesNotMatch(planPrompt({ ...options, paths: ["src"] }), /should go first/);
   assert.equal(planPrompt({ ...options, paths: ["src/a.js"], session: "codex:peer" }), "");
 });
+
+test("explicit plans resolve from the calling directory and stay inside the Git workspace", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "plan-scope-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const repo = path.join(home, "repo");
+  const sibling = path.join(home, "sibling");
+  const cwd = path.join(repo, "src");
+  for (const dir of [cwd, path.join(repo, ".git"), path.join(sibling, ".git")]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(sibling, path.join(cwd, "external"), process.platform === "win32" ? "junction" : "dir");
+  const nested = path.join(repo, "nested");
+  fs.mkdirSync(path.join(nested, ".git"), { recursive: true });
+  fs.symlinkSync(nested, path.join(cwd, "alias"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(planRoots(["alias/new.js", "../nested/readme.md"], cwd).get(nested),
+    [path.join(nested, "new.js"), path.join(nested, "readme.md")]);
+  assert.deepEqual(normalizePlanPaths(planRoots(["new.js", "../README.md"], cwd).get(repo), repo), ["src/new.js", "README.md"]);
+  for (const file of ["../../sibling/x", path.join(sibling, "x"), "external/new/x"]) {
+    assert.throws(() => planRoots([file], cwd), /outside the current Git workspace/);
+  }
+});

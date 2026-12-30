@@ -36,16 +36,27 @@ export function normalizePlanPaths(paths, cwd = process.cwd()) {
     .filter(Boolean))].slice(0, MAX_PATHS);
 }
 
-/** Outside a repo (a folder holding several repos or worktrees, #492): each
- * path's repo root, with the paths in it, as absolute paths. */
+/** Group explicit paths by their nearest checkout, even inside a Git workspace.
+ * A plan started inside a repo must stay within that repo or its children. */
 export function planRoots(paths, cwd = process.cwd()) {
   const roots = new Map();
+  const workspace = gitRoot(path.resolve(cwd));
+  const boundary = workspace && fs.realpathSync(workspace);
   for (const value of (Array.isArray(paths) ? paths : [paths]).flatMap((v) => String(v || "").split(",")).map((v) => v.trim()).filter(Boolean)) {
-    const file = path.resolve(cwd, value);
-    let root = file;
-    while (!fs.existsSync(path.join(root, ".git")) && path.dirname(root) !== root) root = path.dirname(root);
-    if (!fs.existsSync(path.join(root, ".git"))) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
-    roots.set(root, [...(roots.get(root) || []), file]);
+    let file = path.resolve(cwd, value.replace(/\\/g, "/"));
+    if (workspace && !inside(workspace, file)) throw new Error(`${value} is outside the current Git workspace.`);
+    // Resolve aliases before picking the checkout, including for files yet to be created.
+    if (workspace) {
+      let existing = file;
+      while (path.dirname(existing) !== existing && !fs.existsSync(existing)) existing = path.dirname(existing);
+      const real = fs.realpathSync(existing);
+      if (!inside(boundary, real)) throw new Error(`${value} is outside the current Git workspace.`);
+      file = path.resolve(workspace, path.relative(boundary, real), path.relative(existing, file));
+    }
+    const root = gitRoot(file);
+    if (!root) throw new Error(`${value} isn't inside a Git repo, so Memro can't tell which repo the plan is for.`);
+    if (!roots.has(root)) roots.set(root, []);
+    roots.get(root).push(file);
   }
   return roots;
 }
