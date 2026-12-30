@@ -43,7 +43,10 @@ last test result, files changed and not committed, and open questions.
   on one branch stay separate, and each new task gets a fresh ID.
 - **Show the record** after compaction, on a task handoff or when a session
   resumes that task. A new session on the same branch needs an explicit task
-  match before it receives the record.
+  match before it receives the record. On recovery, keep the live task
+  lookup for the current review decision and correction feedback. If the
+  lookup fails, mark the review state unknown and retry before treating
+  any corrections as complete.
 - **Keep file handoffs available for 30 days.** On a file claim, look up the
   latest eligible handoff by coordination scope and file, even across tasks.
   Retain the addressed handoff summary independently of task expiry. Apply
@@ -70,7 +73,11 @@ their own limited history.
 - **Separate possible and confirmed updates.** A possible correction gets a
   reviewable `associated` edge. Both facts remain visible. Only a confirmed
   correction gets an `updates` edge that ranks the older fact down. Keep the
-  older fact for historical questions.
+  older fact for historical questions. The current recall resolver can
+  infer supersession from short conflicting text alone. For a pair flagged
+  as a possible update, the proposed resolver must skip that inference
+  until a confirmation exists. Test both retrieval and final ranking with
+  a pending pair, then repeat after confirmation.
 - **Allow delayed linking.** A save can return once the memory and its pending
   work are durable. It need not wait for the comparison. The worker retries
   outstanding work within the existing batch limits. Until confirmation,
