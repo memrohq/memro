@@ -80,7 +80,13 @@ const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s
 const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
 // Hooks look up literal resource paths, including paths with spaces.
 const prose = query => /\s/.test(query) && !/[\\/]/.test(query);
-export const relativeDay = query => prose(query) ? /\b(today|yesterday)\b/i.exec(query)?.[1].toLowerCase() : undefined;
+export function relativeDay(query) {
+  if (!prose(query)) return;
+  const today = /\btoday\b(?!\.\w)/i.test(query);
+  const yesterday = /\b(?:yesterday|yday|yester)\b(?!\.\w)/i.test(query);
+  if (today !== yesterday) return today ? "today" : "yesterday";
+}
+const DAY_WORDS = new Set(["today", "yesterday", "yday", "yester"].map(stem));
 
 function dayRange(day, now) {
   const start = new Date(now);
@@ -232,7 +238,7 @@ export function createSearch({ immutable = false } = {}) {
       const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
       const day = relativeDay(query);
       const subject = location || day ? telling.filter(t =>
-        !(location && LOCATION_WORDS.has(t)) && !(day && t === stem(day))) : telling;
+        !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
       const wanted = subject.length ? subject : telling.length ? telling : unique;
       if (!wanted.length || !items.length) return [];
       if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
@@ -332,6 +338,7 @@ export function createSearch({ immutable = false } = {}) {
       }
       // Only rerank eligible hits. Keep similarity as lexical coverage for
       // hooks, and preserve the gap between full and partial hybrid matches.
+      let datedExact;
       if ((location || day) && subject.length) {
         const range = day && dayRange(day, now);
         for (let i = 0; i < scores.length; i++) {
@@ -340,12 +347,19 @@ export function createSearch({ immutable = false } = {}) {
           if (location && (docs[i].hasPath ??= PATH.test(docs[i].content))) bonus += 0.35;
           if (range) {
             const time = dates ? dates[i] : Date.parse(items[i].created_at);
-            if (time >= range[0] && time < range[1]) bonus += 0.45;
+            if (time >= range[0] && time < range[1]) {
+              // For a complete lexical match the requested calendar day is
+              // more specific than term frequency. Keep other days as fallback.
+              if (matched[i] === wanted.length && (!semantic || scores[i] >= 3)) {
+                (datedExact ??= new Set()).add(i);
+              }
+              bonus += 0.45;
+            }
           }
           scores[i] += bonus * (semantic ? 1 : scores[i]);
         }
       }
-      const compare = (a, b) => scores[b] - scores[a]
+      const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const hits = bestHits(scores, limit, compare);
       return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));

@@ -6,7 +6,18 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 ## Run locally without an account
 
-With the CLI installed, run `memro offline --yes` to set up detected tools.
+On first use, run `npx memro-cli connect`, choose **Quick start on this
+computer**, then confirm the tools. This enables local keyword search and
+coordination across projects without an account or a model download.
+For a custom scope, search model or storage provider, choose **Only on this
+computer** instead. With the CLI installed, `memro offline --yes` sets up
+detected tools without prompts.
+
+The first offline setup runs a temporary demo. It saves a note, reopens
+the store, finds the note and shows two simulated agents taking turns on
+a file. The demo uses isolated data and removes it afterwards. Run
+`npx memro-cli demo` to try it separately without configuring any tools.
+
 To install with no network at all, copy the repository's `cli/` folder
 to a computer with Node.js 18 or newer. From the folder containing `cli/`, run
 
@@ -22,11 +33,13 @@ Memro account is required. Memro keeps this memory on this computer. Your
 agent may still send its context to its own model provider. Existing account
 connections are preserved and must be disconnected before switching modes.
 
-To give the agent just `recall` and `remember`, run
-`memro offline --client codex --tools lite` and restart the agent.
-Hooks still coordinate file edits. In Codex, approve them once with `/hooks`.
-Reconnect with `--tools developer` to restore the three manual coordination
-tools. Reconnecting without `--tools` keeps the existing offline profile.
+New offline clients with file coordination hooks default to **Lite**.
+Agents get `recall` and `remember`. Hooks coordinate file edits. In Codex,
+approve them once with `/hooks`. Clients without file hooks keep manual
+coordination tools. Reconnecting preserves the existing offline profile.
+To switch an existing Codex installation, run
+`memro offline --client codex --tools lite` and restart Codex.
+Use `--tools developer` to restore the three manual coordination tools.
 
 Offline recall looks in the current project and global memory. Outside a
 project it searches global memory only. For questions like “Which folder
@@ -41,17 +54,20 @@ replace the sample text with the corrected fact. Offline search
 hides the original only within the same project and keeps it on disk.
 Ordinary text similarities never establish a correction.
 
-In the default profile, pass `token_budget` to the local MCP `recall`
+Lite returns up to three distinct results by default. If you see `more: true`,
+increase `limit` to see more matches. Each result retains its full text,
+ID and timestamp. In the developer profile, pass `token_budget` to the local MCP `recall`
 tool, for example `{"query":"invoice","token_budget":500}`. Memro estimates
 four UTF-8 bytes per token, including JSON and attribution. It skips duplicate
 and oversized results and returns whole facts in rank order. If you see
 `budget_exceeded: true`, increase the budget or omit it to see longer notes.
 An explicit `limit` bounds the candidates searched before packing.
-Lite returns up to five results by default and accepts `limit` too.
 
 From the repository's `cli/` directory, run `uv run bench/local-context.py`
-to count compact tool definitions and installed offline guidance using
-`o200k_base`. Supply a previous CLI package directory as an optional argument
+to time a fresh offline Codex setup in a temporary directory and count compact
+tool definitions and installed guidance using `o200k_base`. Timing excludes
+package installation, human input, client restart and hook approval.
+Supply a previous CLI package directory as an optional argument
 for a comparison. Client formatting and recalled content add tokens separately.
 
 Run `node bench/local-artifacts.mjs` to measure the rank of the intended
@@ -519,7 +535,7 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
 * `--no-hooks`: Do not add the hooks. Besides claiming each file before it is edited, they save rules you state in a prompt ("never…", "always…", "from now on…") and show a repo's saved rules at every prompt. They go into `.memro/rules.md` in the repo: edit it by hand or with `npx memro-cli rules` (`rules edit <n> <text>`, `rules delete <n>`, and `rules import` for rules saved in your account earlier), and commit it to share them.
 * `--no-memory`: Set up coordination only, without the memory tools.
-* `--tools lite|developer|full` selects which Memro tools agents see (default `developer`). Lite offers `recall` and `remember` locally. Hosted Lite also includes `update_memory`.
+* `--tools lite|developer|full` selects which Memro tools agents see. New offline clients with file hooks default to Lite. Hosted connections default to developer. Hosted Lite also includes `update_memory`.
 * `--staging`, `--local` or `--api <url>`: Target another Memro server (e.g. self-hosted: `--api https://memro.example.com`).
 
 **Update notice.** Once a day, quick commands (`status`, `doctor`, `agents`, `send`, …) ask npm for the latest `memro-cli` and, if it's newer, end with one line saying so. It never runs offline (`connect --offline`), in CI, or when output isn't a terminal. Turn it off with `MEMRO_NO_UPDATE_CHECK=1` (or `NO_UPDATE_NOTIFIER=1`).

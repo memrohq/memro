@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "./child.js";
 import { readCredentials } from "./keychain.js";
 import { memroHome } from "./home.js";
+import { searchableContent } from "./local-search.js";
 
 const installed = import.meta.url.endsWith("/memro-mcp.mjs");
 const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", name), "utf8"));
@@ -37,12 +38,13 @@ const tools = [
 
 // Keep injected fields in the schema so clients can validate hook edits.
 // Lite omits manual coordination tools. Hooks still coordinate file writes.
+const injected = { type: "string" };
 const liteTools = [
   tool("remember", "Save a fact.", {
-    content: { ...string, maxLength: memoryMaxChars }, project_id, holder_session,
+    content: { ...string, maxLength: memoryMaxChars }, project_id: injected, holder_session: injected,
   }, ["content"]),
   tool("recall", "Find saved facts.", {
-    query: string, project_id, limit: { type: "integer", minimum: 1, maximum: 50 },
+    query: string, project_id: injected, limit: { type: "integer", minimum: 1, maximum: 50 },
   }, ["query"]),
 ];
 
@@ -124,8 +126,8 @@ function validate(name, args, available) {
   if (!schema || !args || typeof args !== "object" || Array.isArray(args)) throw Error("Invalid tool or arguments");
   for (const field of schema.required) if (!Object.hasOwn(args, field)) throw Error("Missing " + field);
   for (const [key, value] of Object.entries(args)) {
-    const rule = schema.properties[key];
     if (!Object.hasOwn(schema.properties, key)) throw Error("Invalid " + key);
+    const rule = key === "project_id" ? project_id : schema.properties[key];
     if (rule.type === "integer") {
       if (!Number.isInteger(value) || value < rule.minimum || value > rule.maximum) throw Error("Invalid " + key);
       continue;
@@ -196,11 +198,27 @@ async function call(name, args, session, available) {
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.
   // Match hosted recall's bounded shortlist and respect an explicit limit.
-  const limit = args.limit ?? (available === liteTools ? 5 : Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30))));
+  const lite = available === liteTools;
+  const limit = args.limit ?? (lite ? 3 : Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30))));
   const found = await request("/search?" + new URLSearchParams({
-    query: args.query, limit: String(limit), project_id: project_id || session,
+    query: args.query, limit: String(lite ? Math.min(50, limit + 5) : limit), project_id: project_id || session,
   }));
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
+  if (lite) {
+    // Keep complete facts and their correction IDs. Avoid repeating session
+    // UUIDs, similarity scores and the current project ID on every hit.
+    const results = [], seen = new Set();
+    for (const row of found.results) {
+      const content = searchableContent(row.content);
+      const key = JSON.stringify([row.project_id, content]);
+      if (seen.has(key)) continue;
+      if (results.length === limit) return { results, more: true };
+      seen.add(key);
+      results.push({ id: row.id, content, created_at: row.created_at,
+        ...(!row.project_id && { scope: "global" }) });
+    }
+    return { results };
+  }
   return args.token_budget ? fitRecallBudget(found.results, args.token_budget) : found;
 }
 
