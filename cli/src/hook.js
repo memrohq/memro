@@ -1758,7 +1758,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     }
   }
 
-  const ending = event === "SessionEnd" ? { event_at_ms: eventAt, state: "finished" } : null;
+  const ending = event === "SessionEnd" ? { event_at_ms: eventAt, machine: os.hostname(), state: "finished" } : null;
   if (ending && staleStatus(readState(session), ending)) return null;
   if (event === "SessionStart" || event === "SessionEnd") {
     try { fs.rmSync(briefingFile(session), { force: true }); } catch { /* best effort */ }
