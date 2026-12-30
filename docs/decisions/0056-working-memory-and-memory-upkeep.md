@@ -112,7 +112,12 @@ their own limited history.
   recall may still return both facts.
 - **Reuse incremental consolidation.** Feed promoted decisions into the same
   bounded checks as other saves. Keep the existing worker and manual
-  `mee_evolve` path for changed memories.
+  `mee_evolve` path for changed memories. When confirmation rules change,
+  requeue the episodes in each affected group, including groups previously
+  skipped because of legacy edges. Use the existing batch limits and a
+  resumable backfill so a drained queue needs no new memory writes. Test
+  this by draining the queue under the old rule, applying the change and
+  comparing lessons and evidence with a control group that had no edge.
 
 ## Alternatives considered
 
