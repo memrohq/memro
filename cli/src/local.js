@@ -27,7 +27,7 @@ import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
 import { startConflictMonitor } from "./conflicts.js";
 import { readSeen } from "./inbox-seen.js";
-import { startMessageWake } from "./message-wake.js";
+import { createMessageWakeWorker } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
@@ -558,7 +558,7 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
-  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = startMessageWake } = {}) {
+  onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = createMessageWakeWorker() } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
   const token = settings.token || crypto.randomBytes(24).toString("hex");
@@ -600,7 +600,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         feed.changed();
       }
     },
-    onMessages: (intents) => {
+    onMessages: function queueWakes(intents) {
       const runs = c.controllableRuns(machine, {});
       const localSessions = new Set(runs.map((run) => run.session_id));
       const currentIDs = new Set(intents.map((item) => item.id).filter(Boolean));
@@ -618,7 +618,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         if (!seenBySession.has(target)) seenBySession.set(target, new Set(readSeen(target)));
         if (seenBySession.get(target).has(id)) pendingMessageWakes.delete(id);
       }
-      if (messageWakeBusy || !pendingMessageWakes.size) return;
+      if (messageWakeBusy || !pendingMessageWakes.size || closing) return;
       const pending = [...pendingMessageWakes.values()];
       const idleTargets = new Set(messageWakeTargets(pending, runs, seenBySession).map((run) => run.session_id));
       const candidateIntents = pending.filter((item) => idleTargets.has(/^inbox\/(.+)$/.exec(String(item.resource || ""))?.[1]));
@@ -636,7 +636,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
           pendingMessageWakes.delete(item.id);
           settledMessageWakes.set(item.id, "unknown");
         }
-      }).finally(() => { messageWakeBusy = false; });
+      }).finally(() => {
+        messageWakeBusy = false;
+        // A second stream event can finish syncing while this worker runs.
+        // Completed IDs are gone, so drain only the newly queued messages.
+        if (pendingMessageWakes.size && !closing) queueWakes([...pendingMessageWakes.values()]);
+      });
     },
   });
   const syncMode = createSyncModeController();
@@ -773,10 +778,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   };
   let forcePending = false;
   let closing = false;
-  const streamTasks = new Map();
-  const streamControllers = new Map();
-  const streamCursors = new Map();
-  const streamRetryBackoffs = new Map();
+  let stream = null;
   const tick = async (force = false) => {
     forcePending ||= force;
     if (closing || inFlight || !cloud) return;
@@ -828,8 +830,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
         retryDelay = SYNC_FAST_MS;
         const nextMode = syncMode.observe(answer?.presence || [], c.snapshot().leases, machine);
         c.setSyncMode(nextMode);
-        if (nextMode === "fast") ensureStreams();
-        else for (const controller of streamControllers.values()) controller.abort();
+        ensureStream(nextMode);
       } else {
         lastSync = { status: res.status, reason: rejectedEventsStatus == null
           ? "sync request was rejected"
@@ -853,71 +854,70 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (forcePending && !closing) tick(true);
     }
   };
-  const wait = (ms) => new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
-  const streamChanges = async (repoID) => {
-    const streamKey = repoID || "team";
-    while (!closing && cloud && c.syncMode() === "fast") {
-      const desired = new Set(["", ...c.projectRepoIDs()]);
-      if (!desired.has(repoID)) break;
-      const controller = new AbortController();
-      streamControllers.set(streamKey, controller);
-      const backoff = streamRetryBackoffs.get(streamKey) || createStreamRetryBackoff();
-      streamRetryBackoffs.set(streamKey, backoff);
-      let connected = false;
+  // A sender need not share a checkout with the recipient. Keep one team
+  // stream open while local agents are present, including during batch sync.
+  // A change of scope starts a fresh cursor and a catch-up sync on ready.
+  function ensureStream(mode) {
+    const wanted = mode === "fast" || c.controllableRuns(machine, {}).length > 0;
+    // The server rejects the whole subscription above 100 projects.
+    // Keep the team stream live and poll any overflow with regular sync.
+    const repos = [...new Set(c.projectRepoIDs())].sort().slice(0, 100);
+    const key = JSON.stringify(repos);
+    if (wanted && stream?.key === key) return;
+    stream?.controller.abort();
+    stream = null;
+    if (!wanted || closing || !cloud) return;
+    stream = { key, controller: new AbortController() };
+    void streamChanges(repos, stream.controller.signal);
+  }
+
+  async function streamChanges(repos, signal) {
+    const query = new URLSearchParams({ machine_id: machine });
+    for (const id of repos) query.append("repo_ids", id);
+    const backoff = createStreamRetryBackoff();
+    let cursor;
+    while (!signal.aborted) {
       try {
-        const query = new URLSearchParams({ machine_id: machine });
-        if (repoID) query.set("repo_id", repoID);
-        const cursor = streamCursors.get(streamKey);
         const headers = { Authorization: "Bearer " + cloud.apiKey, Accept: "text/event-stream", "X-Session-Id": "local:" + machine };
         if (cursor) headers["Last-Event-ID"] = cursor;
-        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, {
-          headers,
-          signal: controller.signal,
-        });
-        if (!response.ok || !response.body?.getReader) throw new Error("stream unavailable");
-        connected = true;
-        backoff.connected();
+        const response = await fetchImpl(`${cloud.api}/coordination/machines/stream?${query}`, { headers, signal });
+        if (!response.ok || !response.body?.getReader) {
+          await response.body?.cancel?.();
+          throw new Error("stream unavailable");
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
-        while (!closing && c.syncMode() === "fast") {
+        while (!signal.aborted) {
           const chunk = await reader.read();
-          if (chunk.done) break;
+          if (chunk.done || signal.aborted) break;
           pending += decoder.decode(chunk.value, { stream: true });
+          pending = pending.replace(/\r\n/g, "\n");
           let boundary;
           while ((boundary = pending.indexOf("\n\n")) >= 0) {
-            const block = pending.slice(0, boundary);
+            const lines = pending.slice(0, boundary).split("\n");
             pending = pending.slice(boundary + 2);
-            const lines = block.split("\n");
-            const id = lines.find((line) => line.startsWith("id: "))?.slice(4).trim();
-            if (id) streamCursors.set(streamKey, id);
-            if (lines.some((line) => line === "event: change" || line === "event: coordination")) tick(true);
+            const id = lines.find(line => line.startsWith("id: "))?.slice(4).trim();
+            if (id) cursor = id;
+            if (lines.includes("event: ready")) backoff.connected();
+            if (lines.some(line => ["event: ready", "event: change", "event: coordination"].includes(line))) {
+              let presence = false;
+              try { presence = JSON.parse(lines.find(line => line.startsWith("data:"))?.slice(5) || "{}").kind === "presence"; }
+              catch { /* older servers send an untyped invalidation */ }
+              // Ordinary status echoes must not accelerate batch mode. Messages
+              // and commands still wake immediately, even during another sync.
+              void tick(!presence || syncMode.mode() === "fast");
+            }
           }
         }
-      } catch { /* reconnect while another machine is active */ }
-      finally {
-        if (streamControllers.get(streamKey) === controller) streamControllers.delete(streamKey);
-      }
-      if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) {
-        await wait(connected ? STREAM_RETRY_INITIAL_MS : backoff.failed());
-      }
-    }
-  };
-  function ensureStreams() {
-    if (!cloud || closing) return;
-    const desired = new Set(["", ...c.projectRepoIDs()]);
-    for (const [repoID, controller] of streamControllers) if (!desired.has(repoID === "team" ? "" : repoID)) controller.abort();
-    for (const repoID of desired) {
-      const streamKey = repoID || "team";
-      if (streamTasks.has(streamKey)) continue;
-      const task = streamChanges(repoID).finally(() => {
-        streamTasks.delete(streamKey);
-        if (!closing && c.syncMode() === "fast" && new Set(["", ...c.projectRepoIDs()]).has(repoID)) ensureStreams();
+      } catch { /* polling continues during reconnect */ }
+      if (signal.aborted) break;
+      await new Promise(resolve => {
+        const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+        const timer = setTimeout(done, backoff.failed());
+        timer.unref?.();
+        signal.addEventListener("abort", done, { once: true });
       });
-      streamTasks.set(streamKey, task);
     }
   }
   let updateTimer;
@@ -935,8 +935,9 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     clearInterval(wakeTimer);
     clearInterval(updateTimer);
     clearInterval(homeTimer);
-    for (const controller of streamControllers.values()) controller.abort();
+    stream?.controller.abort();
     conflictMonitor.stop();
+    startMessageWakeWorker.close?.();
     memory?.close();
     feed.close();
     server.close(after);

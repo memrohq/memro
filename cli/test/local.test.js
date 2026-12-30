@@ -618,3 +618,92 @@ test("offline saves preserve 10,000 Unicode characters and reject overflow befor
   assert.equal(results[0].content.length, content.length);
   assert.equal(results[0].content, content);
 });
+
+test("an idle machine shares one push stream across projects and drains wakes during a worker (#510)", async () => {
+  const streams = [], batches = [];
+  const projects = Array.from({ length: 101 }, (_, n) => n.toString(16).padStart(64, "0"));
+  let syncs = 0;
+  let intents = [];
+  let finish;
+  const blocked = new Promise(resolve => { finish = resolve; });
+  const s = await serve({
+    port: 0, cloud: { api: "https://api.test", apiKey: "fixture" },
+    fetchImpl: async (url, options) => {
+      if (!url.includes("/machines/stream")) {
+        syncs++;
+        return { ok: true, json: async () => ({ intents, project_repo_ids: projects, presence: [] }) };
+      }
+      return new Response(new ReadableStream({ start(controller) {
+        streams.push({ url: new URL(url), controller });
+        options.signal.addEventListener("abort", () => controller.close());
+      } }));
+    },
+    startMessageWakeWorker: async ({ intents: batch }) => {
+      batches.push(batch.map(item => item.id));
+      if (batches.length === 1) await blocked;
+      return batch.map(item => ({ id: item.id, status: "applied" }));
+    },
+  });
+  try {
+    const session = "codex:push510";
+    call(s.coordinator, "POST /coordination/claim", { resource: "agents/" + session, session_id: session, intent: "idle",
+      status: { state: "idle", workspace: { verified: true, kind: "herdr", id: "pane" } } });
+    await s.tick(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(streams.length, 1, "no shared-repo peer is needed to receive an inbox message");
+    const initial = syncs;
+    streams[0].controller.enqueue(new TextEncoder().encode('id: 0\nevent: coordination\ndata: {"kind":"presence"}\n\n'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(syncs, initial, "presence echoes must not bypass batch throttling");
+    assert.deepEqual(streams[0].url.searchParams.getAll("repo_ids"), projects.slice(0, 100));
+    const push = async id => {
+      intents = [...intents, { id, resource: "inbox/" + session }];
+      streams[0].controller.enqueue(new TextEncoder().encode(`id: ${id}\nevent: coordination\ndata: {}\n\n`));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await push("1");
+    await push("2");
+    assert.deepEqual(batches, [["1"]]);
+    finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(batches, [["1"], ["2"]], "second notification does not wait for polling");
+    assert.equal(streams.length, 1);
+  } finally { finish(); s.close(); }
+});
+
+test("a burst reuses the wake process and rechecks the lease for each delivery (#510)", async (t) => {
+  const { createMessageWakeWorker } = await import("../src/message-wake.js");
+  const { spawn } = await import("../src/child.js");
+  const { createServer } = await import("node:http");
+  const workspace = { kind: "t3", id: "fixture", verified: true };
+  const runs = [{ session_id: "codex:fixture", run_id: "lease", generation: "lease", state: "idle", workspace }];
+  let starts = 0, lookups = 0, state = "idle";
+  const server = createServer((req, res) => {
+    if (req.url !== "/coordination/active" || req.headers.authorization !== "Bearer test") return res.writeHead(403).end();
+    lookups++;
+    res.end(JSON.stringify({ claims: [{ resource: "agents/codex:fixture", agent: "local", session_id: "codex:fixture",
+      lease_id: "lease", status: { state, workspace } }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const local = { url: "http://127.0.0.1:" + server.address().port, token: "test" };
+  // Isolate the terminal adapter in the subprocess on every platform.
+  const bin = fs.mkdtempSync(path.join(HOME, "fixture-"));
+  // Run Node as the isolated t3 executable. Its first argument ("thread")
+  // names this fixture script, so no installed terminal can receive a wake.
+  const terminal = path.join(bin, process.platform === "win32" ? "t3.exe" : "t3");
+  try { fs.symlinkSync(process.execPath, terminal, "file"); }
+  catch { fs.copyFileSync(process.execPath, terminal); }
+  fs.writeFileSync(path.join(bin, "thread"), 'if (process.argv[2] !== "send" || process.argv[3] !== "fixture") process.exit(1);');
+  const worker = createMessageWakeWorker((node, args, opts) => {
+    starts++;
+    return spawn(node, args, { ...opts, cwd: bin, env: { PATH: bin, PATHEXT: ".EXE", HOME, USERPROFILE: HOME } });
+  });
+  t.after(() => worker.close());
+  const deliver = id => worker({ intents: [{ id, resource: "inbox/codex:fixture" }], runs, local });
+  assert.deepEqual(await deliver("one"), [{ id: "one", status: "applied" }]);
+  state = "working";
+  assert.deepEqual(await deliver("two"), [{ id: "two", status: "not-issued" }]);
+  assert.equal(lookups, 2);
+  assert.equal(starts, 1);
+});
