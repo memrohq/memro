@@ -349,7 +349,11 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (byID) ({ resource, session } = byID);
     resource = normalize(resource);
     const l = alive(leases.get(resource));
-    if (!l || l.session !== session) return [404, "Active lease not found or not owned by caller"];
+    // Landing a branch supplies both forms. A delayed cleanup must not drop
+    // a replacement lease, even if the same session reclaimed the resource.
+    if (!l || l.session !== session || (leaseID != null && l.id !== leaseID)) {
+      return [404, "Active lease not found or not owned by caller"];
+    }
     if (resource.startsWith("agents/") && l.status && ["finished", "stopped", "crashed"].includes(l.status.state)) {
       history = [...history.filter((item) => item.resource !== resource), {
         lease_id: l.id, resource, session: l.session, since: iso(l.created), released_at: iso(now()), repo_id: l.repo_id || "", sync_mode: syncMode,
