@@ -951,6 +951,9 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
+			return err
+		}
 		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
@@ -958,7 +961,23 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		if old == nil {
 			return pgx.ErrNoRows
 		}
-		return insertMemory(ctx, tx, m)
+		// The deleted row is authoritative even if an undo raced this
+		// correction after the API loaded the original memory.
+		var assignment struct {
+			Team  *uuid.UUID `json:"team_id"`
+			Batch *uuid.UUID `json:"team_share_batch"`
+		}
+		if err := json.Unmarshal(old, &assignment); err != nil {
+			return err
+		}
+		m.TeamID = assignment.Team
+		if err := insertMemory(ctx, tx, m); err != nil {
+			return err
+		}
+		if assignment.Team != nil && assignment.Batch != nil {
+			_, err = tx.Exec(ctx, "UPDATE memories SET team_share_batch=$2 WHERE id=$1", m.ID, assignment.Batch)
+		}
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -974,6 +993,9 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockShareOwner(ctx, tx, agentID, tenantID); err != nil {
+		return nil, err
+	}
 	var row json.RawMessage
 	var archivedBy string
 	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive
@@ -1185,4 +1207,66 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// ImportedMemories returns prior receipts within this owner, including
+// archived IDs. Never return archived content or resurrect a deletion.
+func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
+	live, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+        WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory)
+	for i := range live {
+		found[live[i].ID] = &live[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = &domain.Memory{ID: id}
+	}
+	return found, rows.Err()
+}
+
+// COPY is atomic. If another machine won the insert after our receipt
+// check, remove exactly those IDs and retry only the still-new subset.
+func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Memory) ([]*domain.Memory, error) {
+	for len(pending) > 0 {
+		err := s.InsertMemories(ctx, pending)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			return pending, err
+		}
+		ids := make([]uuid.UUID, len(pending))
+		for i, m := range pending {
+			ids[i] = m.ID
+		}
+		known, lookupErr := s.ImportedMemories(ctx, pending[0].AgentID, pending[0].TenantID, ids)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(known) == 0 {
+			return nil, err
+		}
+		rest := pending[:0]
+		for _, m := range pending {
+			if prior := known[m.ID]; prior != nil {
+				// The ordered receipt slice references the same candidates,
+				// including duplicate IDs within the request.
+				*m = *prior
+			} else {
+				rest = append(rest, m)
+			}
+		}
+		pending = rest
+	}
+	return nil, nil
 }

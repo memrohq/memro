@@ -234,14 +234,19 @@ export function discoverHerdr(session, cwd, {
     if (match) return result({ kind: "herdr", id: match.pane_id, verified: true });
     if (!session.startsWith("codex:") || agents.some((a) => sessionMatches(nativeId(a), session))) return unknown();
     const candidates = agents.filter((a) => unidentifiedCodex(a) && sameDirectory(a.foreground_cwd || a.cwd, cwd));
-    if (candidates.length !== 1) return unknown();
-    const agent = candidates[0];
-    const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) return unknown();
-    const proc = foreground(agent, run, where, Math.min(80, remaining));
-    if (!sameDirectory(proc?.cwd, cwd) || !hasParent(proc.pid, parent, platform, run, deadline)) return unknown();
-    return result({ kind: "herdr", id: agent.pane_id, verified: true, source: "codex_ancestry",
-      terminal_id: agent.terminal_id, pid: proc.pid, cwd });
+    // Multiple panes can run Codex in the same checkout. Directory alone
+    // proves nothing. Require exactly one ancestry match within the budget.
+    let matchByPid;
+    for (const agent of candidates) {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) return unknown();
+      const proc = foreground(agent, run, where, Math.min(80, remaining));
+      if (!sameDirectory(proc?.cwd, cwd) || !hasParent(proc.pid, parent, platform, run, deadline)) continue;
+      if (matchByPid) return unknown();
+      matchByPid = { kind: "herdr", id: agent.pane_id, verified: true, source: "codex_ancestry",
+        terminal_id: agent.terminal_id, pid: proc.pid, cwd };
+    }
+    return matchByPid ? result(matchByPid) : unknown();
   } catch (error) {
     if (error.code !== "ENOENT" && !cached?.unavailable) onUnavailable?.();
     const failed = unknown();
@@ -256,7 +261,7 @@ export const WORKSPACE_ADAPTERS = [
     if (env.HERDR_ENV !== "1") return null;
     const resolved = discoverHerdr(session, cwd, { env, run, cached: herdrCache.get(session) });
     herdrCache.set(session, resolved.cache);
-    return resolved.workspace.verified ? resolved.workspace : { kind: "herdr", id: env.HERDR_PANE_ID || null, verified: false };
+    return resolved.workspace.verified ? resolved.workspace : { kind: "herdr", id: null, verified: false };
   } },
   { kind: "orca", detect(session, env, run, cwd) {
     if (!env.ORCA_TERMINAL_HANDLE) return null;

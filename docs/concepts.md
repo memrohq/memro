@@ -118,11 +118,36 @@ links do not establish causation.
 | Endpoint | Does |
 |---|---|
 | `POST /mee/reason` | Answers a question from memory. Simple questions return the best match; *why/how* questions can follow outgoing links from the best hit, or return the direct match if no path is available. |
-| `POST /mee/evolve` | When there are 3+ episodic memories from the last 30 days, writes one consolidated semantic memory (linked to them with `derives`) and halves the episodes' confidence. Also links short, contradicting profile/semantic memories with `updates`. |
+| `POST /mee/evolve` | Consolidates eligible short episodes within each project and links contradicting facts with `updates`. See the lesson format below. |
 | `POST /mee/resolve` | Given two conflicting memories, picks the more trustworthy (recency, access frequency, confidence). |
 | `GET /memory/chain/{id}` | A memory and its directly linked memories visible to the caller. The related list can be empty. |
 | `GET /mee/timeline/{id}` | The audit history of a memory (for example when it was created). |
 | `GET /analyze/conflicts` | Counts recorded updates and unresolved possible updates. Up to 20 possible updates include both memory IDs for comparison with `POST /mee/resolve`. Compare returns a recommendation and leaves both memories intact. |
+
+### Repeated lessons
+
+When saving a short episodic memory, put a reusable observation on a final line of its own.
+
+```text
+The deploy stalled until we applied the missing schema change.
+Lesson: Run migrations before starting the billing workers.
+```
+
+After three distinct episodes with the same final `Lesson: ` line in the past 30 days,
+Memro saves that line once as a private semantic memory. The episodes must
+belong to the same agent and project. Keep qualifications and exceptions on
+the lesson line. The wording must match exactly, including numbers and negations,
+apart from trailing whitespace. A repeated import of identical text counts once.
+The system records the lesson as unverified. More matching episodes link to
+the active lesson through `derives` without reducing their confidence. Use
+`GET /memory/chain/{id}` to inspect the supporting episodes.
+
+The current limit is 197 characters per source episode. Longer notes stay
+separate. Short episodes without a lesson line continue to form chronological
+summaries in groups of at least three, with their confidence halved. Each run
+links at most 50 source episodes. A changed episode triggers a check of its
+project and lesson line, including older eligible evidence for the same lesson.
+Team memories are excluded.
 
 ## Files
 

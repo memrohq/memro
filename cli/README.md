@@ -6,7 +6,18 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 ## Run locally without an account
 
-With the CLI installed, run `memro offline --yes` to set up detected tools.
+On first use, run `npx memro-cli connect`, choose **Quick start on this
+computer**, then confirm the tools. This enables local keyword search and
+coordination across projects without an account or a model download.
+For a custom scope, search model or storage provider, choose **Only on this
+computer** instead. With the CLI installed, `memro offline --yes` sets up
+detected tools without prompts.
+
+The first offline setup runs a temporary demo. It saves a note, reopens
+the store, finds the note and shows two simulated agents taking turns on
+a file. The demo uses isolated data and removes it afterwards. Run
+`npx memro-cli demo` to try it separately without configuring any tools.
+
 To install with no network at all, copy the repository's `cli/` folder
 to a computer with Node.js 18 or newer. From the folder containing `cli/`, run
 
@@ -22,23 +33,118 @@ Memro account is required. Memro keeps this memory on this computer. Your
 agent may still send its context to its own model provider. Existing account
 connections are preserved and must be disconnected before switching modes.
 
-Offline recall gives a boost to matches in the current project. To correct
-a fact through the local MCP server, copy its ID from the `remember` or
-`recall` result. Start the new memory with `Replaces <id>: `, followed by
-the corrected fact. Use the full UUID without angle brackets. Offline search
+New offline clients with file coordination hooks default to **Lite**.
+Agents get `recall` and `remember`. Hooks coordinate file edits. In Codex,
+approve them once with `/hooks`. Clients without file hooks keep manual
+coordination tools. Reconnecting preserves the existing offline profile.
+To switch an existing Codex installation, run
+`memro offline --client codex --tools lite` and restart Codex.
+Use `--tools developer` to restore the three manual coordination tools.
+
+Offline recall looks in the current project and global memory. Outside a
+project it searches global memory only. For questions like “Which folder
+has yesterday’s video exports?”, matching notes with paths and notes saved
+on that local calendar day get a ranking boost. Check that a path still
+exists before relying on it.
+
+To correct a fact, run `memro recall --ids "topic"` or copy the ID from
+the local MCP result. Run `memro remember "Replaces <id>: corrected fact"`
+in the original project. Use the full UUID without angle brackets and
+replace the sample text with the corrected fact. Offline search
 hides the original only within the same project and keeps it on disk.
 Ordinary text similarities never establish a correction.
 
-For smaller agent prompts, pass `token_budget` to the local MCP `recall`
+Lite returns up to three distinct results by default. If you see `more: true`,
+increase `limit` to see more matches. Each result retains its full text,
+ID and timestamp. In the developer profile, pass `token_budget` to the local MCP `recall`
 tool, for example `{"query":"invoice","token_budget":500}`. Memro estimates
 four UTF-8 bytes per token, including JSON and attribution. It skips duplicate
 and oversized results and returns whole facts in rank order. If you see
 `budget_exceeded: true`, increase the budget or omit it to see longer notes.
 An explicit `limit` bounds the candidates searched before packing.
 
+From the repository's `cli/` directory, run `uv run bench/local-context.py`
+to time a fresh offline Codex setup in a temporary directory and count compact
+tool definitions and installed guidance using `o200k_base`. Timing excludes
+package installation, human input, client restart and hook approval.
+Supply a previous CLI package directory as an optional argument
+for a comparison. Client formatting and recalled content add tokens separately.
+
+Run `node bench/local-artifacts.mjs` to measure the rank of the intended
+note for 12 synthetic keyword queries. Pass a previous `src/local-search.js`
+file to compare both versions on the same notes. This small example covers
+folder and date questions, plus ordinary keyword and path lookups. It does
+not measure semantic recall or overall accuracy.
+
 If another user already runs a coordinator on port 47817, set the environment
 variable `MEMRO_LOCAL_PORT` to a free port before your first save. Memro
 remembers that port for subsequent sessions.
+
+### Android terminals
+
+In Termux, update the installed packages before installing Node.js and Git.
+
+```sh
+pkg update && pkg upgrade
+pkg install nodejs-lts git
+npx memro-cli connect --offline --yes
+npx memro-cli status
+```
+
+In Acode's Alpine terminal, start with Node.js and Git installed and run
+the same two `npx` commands. The [Android test](https://github.com/memrohq/memro/issues/447)
+ran Claude Code in Acode. Its native binary didn't start in Termux.
+You can still use `npx memro-cli remember` and `npx memro-cli recall` there.
+
+Run `npx memro-cli doctor` to check the setup. With memory enabled, look for
+`local stdio` and restart the agent to load its memory tools. A fresh
+`--no-memory` setup registers coordination hooks alone.
+
+Offline mode keeps the phone separate from your computer. To share a board,
+connect both to the same account or team. Each machine has its own checkout,
+so overlapping changes can trigger a warning without blocking the edit.
+
+### Search by meaning on one computer
+
+Run `memro connect`, choose local memory and select **Light**. With built-in
+`node:sqlite` enabled (Node 22.13+ or 24 LTS), the first search choice uses
+BGE small English, 8-bit. Press Enter to accept it or choose **Keywords only**
+to avoid model downloads. Older Node versions keep file-based keyword search.
+Use the same Node version for the coordinator and CLI after migration.
+
+Light verifies each model, tokenizer and WebAssembly file against a pinned
+SHA-256 digest before use. The default download totals 45.5 MB from Hugging
+Face and jsDelivr. After setup it works offline without Docker, a database
+service or native packages. The current project and global memories compete
+for results. Full keyword matches rank first. File hooks always use keywords
+so they never wait for inference.
+
+To switch later, run `memro embeddings use local --model bge-small-en-v1.5`.
+The CLI asks before downloading. Use `--yes` for unattended setup. Existing
+and new notes are indexed in the background. Keyword search remains usable
+while the model loads or when a search times out. Each model and revision
+keeps its own vectors, including when dimensions match.
+
+After upgrading, run `memro doctor` and restart your connected tools so they
+load the updated local MCP launcher. If an older offline coordinator is still
+running, wait for your agents to finish, then run `memro local off`,
+`memro local on` and `memro doctor` in order. Use `memro recall` to check a
+known memory. If you disabled automatic hook updates, repeat your offline
+setup with the updated CLI first.
+
+Offline memories can contain up to 10,000 Unicode characters. Split longer
+entries before saving. If a save cannot be confirmed, check `memro recall`
+before retrying so you don't save a duplicate.
+
+On first use, Memro copies existing notes to `~/.memro/local-memory.sqlite`
+in one transaction. It keeps the old file as `local-memory.json.migrated`
+after commit. Back up the SQLite file with the coordinator stopped. Models
+under `~/.memro/models` can be downloaded again by repeating setup.
+
+Ollama appears when a supported local embedding model is installed. Explicitly
+selecting OpenAI or Voyage sends existing notes, new notes and queries to that
+provider and may incur charges. The coordinator needs the corresponding
+environment variable. Light does not write the key to its search settings.
 
 ### Preview the single-user Docker server
 
@@ -102,6 +208,13 @@ receives the completion note through its hooks. For tasks dispatched with
 session recovers the latest correction after compaction. The local API key
 cannot grant human approval.
 
+If `memro task done` reports that saving decisions was not confirmed, the
+task has already finished. Run `memro task retry-decisions <id>` from the
+same repository and account before the working memory expires. The server
+keeps previously saved decisions in their original projects, even if you
+retry elsewhere. New decisions use the current project. The retry does
+not send a second task completion notice.
+
 To test from the repository root with `MEMRO_LOCAL_IMAGE` set, run
 `node cli/e2e/local-stack.mjs`. It uses a temporary home, a separate
 Compose project and keyword search. It simulates worker transitions and
@@ -138,8 +251,8 @@ npx memro-cli connect --project
 2. Shows a code and opens the Memro dashboard. Sign in and press **Connect**.
 3. Receives a new API key (revocable in the dashboard → API keys) and stores
    it in `~/.memro/credentials.json` (readable only by you). Reuses existing credentials
-   by default, or accepts `--key <key>`. Every key of one account reads the same
-   memory; a key from another Memro account gives a project its own memory.
+   by default, or accepts `--key <key>`. For project connections using an environment variable, the tool reads
+   the key from its launch environment. A setup flag cannot override that value later.
 4. Adds the Memro MCP server to each tool you picked:
 
 | Tool | Global (`--scope user`) | Project (`--project`) |
@@ -303,29 +416,31 @@ any previous handoff as unverified.
 
 ## Configuration Scope vs. Memory Identity
 
-> **Important**: Using `--project` changes where the MCP integration and instructions are configured (in the current directory rather than your user home folder). However, **memories are tied to your Agent ID and API key**, not the project directory.
-> 
-> * If two projects use the same API key, they share the same agent memory.
-> * For true isolation between distinct client projects, supply a separate API key created for a distinct agent:
->   ```bash
->   npx memro-cli connect --project --key memro_sk_client_specific_key
->   ```
+`--project` adds a configuration for this checkout and leaves your machine-wide
+setup in place. To use a different account, set `MEMRO_API_KEY` for this
+project in your shell or secret manager before running connect. Launch Claude
+Code or Codex from that same environment. Passing `--key` to connect alone
+does not change the account those tools use at startup.
 
 ### Keeping the key out of project files
 
-Project config files hold your API key, so `connect` adds them to
-`.gitignore`. To commit them instead (so a team shares one setup), pass
-`--env-key`: Claude Code (`.mcp.json`) and Codex (`.codex/config.toml`) then
-read the key from the `MEMRO_API_KEY` environment variable, and each person sets
-their own:
+By default, project setup for Claude Code and Codex reads `MEMRO_API_KEY` from
+the environment. Set it in the environment that launches each tool. Each
+teammate should use their own key.
 
 ```bash
-npx memro-cli connect --project --client claude,codex --env-key
-export MEMRO_API_KEY=memro_sk_...   # in your shell profile
+npx memro-cli connect --project --client claude,codex
 ```
 
-Other tools keep the key in their config file, because apps started from the
-Dock or Start menu don't see your shell's environment.
+Memro skips project clients that require a raw key. Use machine-wide setup for
+those clients. If you explicitly choose `--inline-project-key`, all selected
+project clients store the key in their config files. Keep those files private.
+Adding a file to .gitignore cannot protect a file Git already tracks.
+
+If you reconnect after storing a key inline, Codex's first backup at
+`.codex/config.toml.memro-backup` can still contain the raw key. Delete the
+backup or exclude it from Git before committing project files. Rotate the
+key if it was ever committed.
 
 Claude Code asks once, the first time you run `claude` in the project, before
 it uses a server from a shared `.mcp.json`; approve `memro` there.
@@ -441,11 +556,13 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--scope <user|project>`: Explicitly select configuration scope (`user` default).
 * `--client <ids>`: Only configure these tools, comma-separated (e.g. `--client claude,cursor`).
 * `--key <key>`: Use a specific API key (`memro_sk_...`) instead of default credentials.
+* `--inline-project-key` allows the raw key in project files. Keep those files private.
 * `--env-key`: Claude Code and Codex read the key from `$MEMRO_API_KEY` instead of storing it (see above).
 * `-y, --yes`: Configure every detected tool without prompting.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
 * `--no-hooks`: Do not add the hooks. Besides claiming each file before it is edited, they save rules you state in a prompt ("never…", "always…", "from now on…") and show a repo's saved rules at every prompt. They go into `.memro/rules.md` in the repo: edit it by hand or with `npx memro-cli rules` (`rules edit <n> <text>`, `rules delete <n>`, and `rules import` for rules saved in your account earlier), and commit it to share them.
 * `--no-memory`: Set up coordination only, without the memory tools.
+* `--tools lite|developer|full` selects the tools a client sees. New offline clients with file hooks use Lite. New hosted connections use `developer` for coding tools and `lite` for Claude Desktop. Hosted Lite also includes `update_memory`. Reconnecting to the hosted service preserves the prior choice unless you pass the flag. [Session measurements](https://github.com/memrohq/memro/blob/main/mcp/README.md#tool-profile-cost).
 * `--staging`, `--local` or `--api <url>`: Target another Memro server (e.g. self-hosted: `--api https://memro.example.com`).
 
 **Update notice.** Once a day, quick commands (`status`, `doctor`, `agents`, `send`, …) ask npm for the latest `memro-cli` and, if it's newer, end with one line saying so. It never runs offline (`connect --offline`), in CI, or when output isn't a terminal. Turn it off with `MEMRO_NO_UPDATE_CHECK=1` (or `NO_UPDATE_NOTIFIER=1`).
@@ -461,3 +578,23 @@ Streamable HTTP at `https://mcp.memro.co/mcp` with the header
 
 Repository: [github.com/memrohq/memro](https://github.com/memrohq/memro) · Documentation: [https://memro.co](https://memro.co)
 License: Source available under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Free for non-commercial use; commercial use through Memro Cloud or a commercial license.
+
+### Share existing memories with a team
+
+Sign in with `memro login`. In the dashboard, open **Organization → Share existing memories**, or preview a selection in the terminal.
+
+```sh
+memro share --team <team-id> --project <project-id>
+memro share --team <team-id> --topic checkout
+memro share --team <team-id> --all
+```
+
+Review the count, projects and sample. Repeat the same command with
+`--confirm <preview-token>` to share. If the selection changes, preview it
+again. Only your personal memories covered by the team policy are eligible.
+Profile memories stay private. Each shared memory keeps its author and has an
+audit entry. Keep the batch ID to undo that share later.
+
+```sh
+memro share --team <team-id> --undo <batch-id>
+```

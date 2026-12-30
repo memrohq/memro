@@ -284,7 +284,15 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 			taskInternalError(w, "Failed to list tasks", err)
 			return
 		}
-		writeRedactedJSON(w, 200, map[string]any{"tasks": tasks})
+		page := map[string]any{"tasks": tasks}
+		q := r.URL.Query()
+		if q.Get("include_running_titles") == "1" && q.Get("state") == "ready" && q.Get("repo") == "" && q.Get("assignee") == "" && q.Get("machine") == "" {
+			// Optional context must not prevent pickup of ready tasks.
+			if titles, err := s.store.RunningTaskTitles(r.Context(), scope); err == nil {
+				page["running_titles"] = titles
+			}
+		}
+		writeRedactedJSON(w, 200, page)
 		return
 	}
 	if !s.taskWriteAllowed(w, a) {
@@ -583,6 +591,23 @@ func (s *Server) coordinationTaskGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		taskInternalError(w, "Failed to read task", err)
+		return
+	}
+	if r.URL.Query().Get("suggest") == "true" {
+		scope, project, ok := s.coordinationProjectScope(w, r, a, t.Repo)
+		if !ok {
+			return
+		}
+		repo, details := store.NormalizeRepoID(t.Repo), true
+		if project != nil {
+			repo, details = project.RepoID, project.ShareIntents
+		}
+		suggestions, err := s.store.TaskSuggestions(r.Context(), coordinationScope(a), scope, repo, t, details)
+		if err != nil {
+			taskInternalError(w, "Failed to suggest task receivers", err)
+			return
+		}
+		writeRedactedJSON(w, 200, map[string]any{"task_id": t.ID, "repo": repo, "suggestions": suggestions})
 		return
 	}
 	writeRedactedJSON(w, 200, t)
@@ -1099,15 +1124,25 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		After    *[]string               `json:"after"`
-		Requires *store.TaskRequirements `json:"requires"`
-		Paths    *[]string               `json:"paths"`
-		Assignee *string                 `json:"assignee"`
-		Machine  json.RawMessage         `json:"machine"`
-		PRURL    *string                 `json:"pr_url"`
+		After            *[]string               `json:"after"`
+		Requires         *store.TaskRequirements `json:"requires"`
+		Paths            *[]string               `json:"paths"`
+		Assignee         *string                 `json:"assignee"`
+		ExpectedAssignee *string                 `json:"expected_assignee"`
+		ExpectedRevision *int64                  `json:"expected_assignment_revision"`
+		Machine          json.RawMessage         `json:"machine"`
+		PRURL            *string                 `json:"pr_url"`
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, 400, "invalid task update")
+		return
+	}
+	if req.ExpectedRevision != nil && req.ExpectedAssignee == nil {
+		httpError(w, 400, "expected_assignment_revision requires expected_assignee")
+		return
+	}
+	if req.ExpectedAssignee != nil && req.Assignee == nil {
+		httpError(w, 400, "expected_assignee requires an assignee")
 		return
 	}
 	if req.PRURL != nil {
@@ -1164,7 +1199,11 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 			value = safeTaskText(strings.TrimSpace(value))
 			machine = &value
 		}
-		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, machineSet, machine, taskActor(a, taskSession(r, a)))
+		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, req.ExpectedAssignee, req.ExpectedRevision, machineSet, machine, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskClaimConflict) {
+			httpError(w, 409, "Task assignment has changed")
+			return
+		}
 		if errors.Is(err, store.ErrTaskNotFound) {
 			httpError(w, 404, "Task not found")
 			return

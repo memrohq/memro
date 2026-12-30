@@ -170,7 +170,28 @@ The phone never shows a code for someone else to approve.
 3. The screen polls `POST /auth/pair/status {"token"}` until `used` is true,
    then shows "Phone connected" with `device_name`.
 
-Both steps are audited (`device.pair_create`, `device.pair`).
+A code expires when its issuing session ends, even if two minutes haven't
+passed. Signing out of the issuing screen leaves an already paired phone
+signed in. Creating and redeeming codes are audited as `device.pair_create`
+and `device.pair`.
+
+### List and revoke paired phones
+
+Use a signed-in session for both routes. An API key receives HTTP 403.
+
+- `GET /auth/pair/devices` returns a `devices` array with one entry per
+  active QR sign-in, newest first. Each entry has `id`, `device_name`,
+  `paired_at`, `expires_at`, and `current`. The last field is true for the
+  session making the request. Treat the phone's name as untrusted text.
+  Names can repeat, so use the ID to select a session.
+- `DELETE /auth/pair/devices/{id}` signs out that session and returns
+  HTTP 204. The server records `device.pair_revoke` with the revoked ID.
+  Unknown, expired, already revoked, and other users' IDs return HTTP 404.
+  Other phones, desktop sessions, and API keys keep working.
+
+Only new pairings appear in the list. Sessions created before migration
+0097 have no reliable device association and expire normally. If a QR
+code was issued before the upgrade, refresh it before scanning.
 
 ## Dashboard sign-in
 

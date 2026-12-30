@@ -378,3 +378,12 @@ func TestSentimentAndNegationAreWholeWords(t *testing.T) {
 		}
 	}
 }
+
+func TestLessonMarkerIsNotASubject(t *testing.T) {
+	if got := DetectContradiction("Lesson: Run migrations first.", "Lesson: Retry failed imports."); got != 0 {
+		t.Fatalf("unrelated lessons conflict: %v", got)
+	}
+	if got := DetectContradiction("Lesson: Billing contact: Ana", "Billing contact: Marco"); got < 0.7 {
+		t.Fatalf("missed a correction inside a lesson: %v", got)
+	}
+}

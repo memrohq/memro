@@ -209,3 +209,70 @@ test("coordination only with nothing to coordinate stops before signing in", asy
   assert.match(output, /No tools selected\. Nothing changed\./);
   assert.deepEqual(seen, [], "it contacted the server");
 });
+
+test("a failed hook install never strands a new client in automatic Lite", t => {
+  const { env, run } = offlineHome(t);
+  fs.mkdirSync(env.CODEX_HOME, { recursive: true });
+  const config = path.join(env.CODEX_HOME, "config.toml");
+  fs.writeFileSync(path.join(env.CODEX_HOME, "hooks.json"), "{");
+  assert.match(run("offline", "--client", "codex"), /No tool was configured/);
+  assert.ok(!fs.existsSync(config) || !fs.readFileSync(config, "utf8").includes("--tools=lite"));
+  run("offline", "--client", "codex", "--no-hooks");
+  assert.doesNotMatch(fs.readFileSync(config, "utf8"), /--tools=lite/);
+});
+
+test("disabled hooks keep manual tools unless Lite is explicit", t => {
+  const { env, run } = offlineHome(t);
+  const dir = path.join(env.HOME, ".claude");
+  fs.mkdirSync(dir, { recursive: true });
+  const settings = path.join(dir, "settings.json");
+  fs.writeFileSync(settings, JSON.stringify({ disableAllHooks: true }));
+  const args = () => JSON.parse(fs.readFileSync(path.join(env.HOME, ".claude.json"), "utf8")).mcpServers.memro.args;
+  assert.match(run("offline", "--client", "claude-code"), /Automatic coordination is off/);
+  assert.equal(args().includes("--tools=lite"), false);
+  run("offline", "--client", "claude-code", "--tools", "lite");
+  assert.equal(args().includes("--tools=lite"), true);
+  assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).disableAllHooks, true);
+});
+
+test("recall --ids accepts server memory_id and local id", async t => {
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ results: [{ memory_id: "from-server", content: "one" }, { id: "local-id", content: "two" }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = offlineHome(t);
+  const output = await runAsync(env, "recall", "--ids", "example", "--api", "http://127.0.0.1:" + server.address().port,
+    "--key", "memro_sk_test");
+  assert.match(output, /^from-server  undated  one/m);
+  assert.match(output, /^local-id  undated  two/m);
+});
+
+test("connecting again keeps the tool set chosen with --tools", async (t) => {
+  const { env } = offlineHome(t);
+  const { api } = await fakeAccount(t);
+  const key = { ...env, MEMRO_API_KEY: "memro_sk_test" };
+  await runAsync(key, "connect", "--api", api, "--client", "codex", "--tools", "lite");
+  const tools = () => fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8").match(/tools=(\w+)/)?.[1];
+  assert.equal(tools(), "lite");
+  await runAsync(key, "connect", "--api", api, "--client", "codex");
+  assert.equal(tools(), "lite", "a plain reconnect reset the tool set");
+  await runAsync(key, "connect", "--api", api, "--client", "codex", "--tools", "full");
+  assert.equal(tools(), "full");
+});
+
+test("connect --ssh passes --tools to the remote machine", (t) => {
+  const { run } = offlineHome(t);
+  assert.match(run("connect", "--ssh", "buildbox", "--dry-run", "--tools", "lite"), /connect --yes --tools lite on the remote host/);
+});
+
+test("disconnecting an offline machine mentions no key or dashboard", (t) => {
+  const { env, run } = offlineHome(t);
+  run("connect", "--offline", "--client", "codex");
+  const output = execFileSync(process.execPath, [bin, "disconnect", "--yes"],
+    { env: { ...env, MEMRO_API_KEY: "memro_sk_in_env" }, cwd: env.HOME, encoding: "utf8", timeout: 30000 });
+  assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in ~[\\/]\.memro/);
+  assert.doesNotMatch(output, /dashboard|Revoke/, "a key in the environment doesn't make this an account");
+});

@@ -272,13 +272,12 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.Changed {
-		for _, scope := range allScopes {
-			s.changed(scope)
+	// Sync publishes presence and activity. Inbox intents and commands
+	// use changed separately and must bypass the batch sync interval.
+	for _, scope := range allScopes {
+		if req.Changed || len(eventsByScope[scope]) > 0 {
+			s.publishChange(scope, true)
 		}
-	}
-	for scope := range eventsByScope {
-		s.changed(scope)
 	}
 
 	presence := []store.Presence{}

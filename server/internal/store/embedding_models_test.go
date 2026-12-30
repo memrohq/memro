@@ -78,7 +78,7 @@ func TestEmbeddingMigrationKeepsExistingVector(t *testing.T) {
  INSERT INTO memory_embeddings VALUES ('00000000-0000-0000-0000-000000000001','original','[1,0]','2026-01-01 00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
-	migration, err := migrations.FS.ReadFile("0093_embedding_models.sql")
+	migration, err := migrations.FS.ReadFile("0099_embedding_models.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

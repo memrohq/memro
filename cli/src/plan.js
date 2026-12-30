@@ -123,21 +123,63 @@ export function planOverlaps({ paths, claims = [], session = "", caller = "", re
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
 const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
-export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false }) {
+// Include our own leases here. Both agents should see the same order, even
+// though each omits its own plan from the list of competing sessions.
+export function planFileOrder(overlaps, claims, repo, repoID) {
+  if (!repo || !overlaps.length) return [];
+  const files = new Set(overlaps.flatMap(row => row.overlaps.map(pair => pair.planned)));
+  const holders = new Map();
+  const now = Date.now();
+  for (const claim of claims) {
+    const resource = resourceOf(claim).replace(/\\/g, "/");
+    if (!resource.startsWith(repo + "/") || claim.released_at) continue;
+    const file = resource.slice(repo.length + 1);
+    const scope = claim.repo_id || claim.status?.repo_id;
+    if (!files.has(file) || (repoID && scope && scope !== repoID)) continue;
+    const expires = Date.parse(claim.expires_at);
+    if (expires <= now) continue;
+    const who = sessionOf(claim);
+    // A synced presence row without an expiry can contradict a local hold.
+    // Keep that warning, but never break a tie using arrival order.
+    const exclusive = !claim.mode || claim.mode === "exclusive";
+    const known = expires > now && exclusive && typeof who === "string" && SESSION.test(who)
+      && who.length <= 80 && !who.startsWith("plan:");
+    if (!known || (holders.has(file) && holders.get(file) !== who)) holders.set(file, null);
+    else holders.set(file, who);
+  }
+  const byHolder = new Map();
+  for (const [file, who] of holders) {
+    if (!who) continue;
+    if (!byHolder.has(who)) byHolder.set(who, []);
+    byHolder.get(who).push(oneLine(file));
+  }
+  return [...byHolder].map(([who, paths]) => `Memro: ${who} holds ${paths.join(", ")} and should go first.`);
+}
+
+export function planPrompt({ claims = [], paths = [], session = "", repo = "", repoID = "", inferred = false, showHint = () => true }) {
   const overlaps = planOverlaps({ paths, claims, session, repo, repoID });
   // Recorded for the agent from its task: it doesn't have to run anything (ADR 0047).
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
-  const notes = inferred
-    ? [`Memro noted the paths this task names as your plan, so other agents see them: ${normalizePlanPaths(paths).join(", ")}. If you'll work elsewhere, update it with \`npx memro-cli plan <paths...>\`; files stay free to edit.`]
-    : [];
-  for (const row of overlaps) {
-    const details = row.overlaps.map((x) => `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
-    const who = oneLine(row.session), branch = oneLine(row.branch);
-    const reply = SESSION.test(who) && who.length <= 80 ? ` or coordinate with \`memro send ${who} "<message>"\`` : "";
-    const what = row.plan && row.changed ? "has overlapping plans and active edits"
-      : row.changed ? "is already changing overlapping files" : "is planning overlapping files";
-    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}. Work on another part first${reply}.`);
+  const notes = [];
+  if (inferred) {
+    const hint = "If you'll work elsewhere, update it with `npx memro-cli plan <paths...>`; files stay free to edit.";
+    const names = normalizePlanPaths(paths).join(", ");
+    notes.push(showHint(hint) ? `Memro noted the paths this task names as your plan, so other agents see them: ${names}. ${hint}`
+      : `Memro plan: ${names}`);
   }
+  for (const row of overlaps) {
+    const details = row.overlaps.map((x) => x.planned === x.with_path
+      ? oneLine(x.planned) : `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
+    const who = oneLine(row.session), branch = oneLine(row.branch);
+    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`memro send ${who} "<message>"\`.` : "";
+    const what = row.plan && row.changed ? "has overlapping plans and active edits"
+      : row.changed ? "is already changing overlapping files"
+      : row.plan ? "is planning overlapping files" : "has an overlapping claim";
+    notes.push(`Memro: ${who}${branch ? ` on ${branch}` : ""} ${what}: ${details}.${reply}`);
+  }
+  const order = planFileOrder(overlaps, claims, repo, repoID);
+  if (overlaps.length && !order.length) notes[notes.length - 1] += " Work on another part first.";
+  notes.push(...order);
   return notes.join("\n");
 }
 

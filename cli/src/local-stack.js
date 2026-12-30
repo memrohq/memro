@@ -46,7 +46,7 @@ export function composeSpec({ image, password, port }, selection = { choice: "ke
 
 function runDocker(args, options) {
   const result = spawnSync("docker", args, { ...options, encoding: "utf8", stdio: "pipe" });
-  if (result.error?.code === "ENOENT") throw Error("Install Docker with Compose v2 to run the local server.");
+  if (result.error?.code === "ENOENT") throw Object.assign(Error("Install Docker with Compose v2 to run the local server."), { code: "ENOENT" });
   if (result.status !== 0) {
     // Compose diagnostics may include expanded configuration. Never echo them.
     if (/ghcr\.io/i.test(result.stderr) && /denied|forbidden|unauthorized/i.test(result.stderr)) {
@@ -86,7 +86,7 @@ export function localServerOption({ env = process.env, home = memroHome(env), do
   if (fs.existsSync(active)) {
     try { connection = read(active); } catch { /* Refuse to overwrite unreadable credentials. */ }
     if (connection?.mode === "local" && !connection.local_stack) {
-      return { available: false, reason: "Use a separate MEMRO_HOME for Docker." };
+      return { available: false };
     }
     if (!connection?.local_stack) throw Error("Keep the existing connection or use a separate MEMRO_HOME.");
   }
@@ -100,16 +100,16 @@ export function localServerOption({ env = process.env, home = memroHome(env), do
   }
   if (!(saved?.image || env.MEMRO_LOCAL_IMAGE)) {
     if (connection) throw Error("Restore the original local server image before reconnecting.");
-    return { available: false, reason: "Full setup needs a local server image (MEMRO_LOCAL_IMAGE)." };
+    return { available: false, reason: "The local server is not set up." };
   }
   try {
     const options = { cwd: home, env: { ...env, COMPOSE_DISABLE_ENV_FILE: "1" }, timeout: 1500 };
     requireLocalDocker(env, docker, options);
     docker(["compose", "version", "--short"], options);
     docker(["info", "--format", "{{.ServerVersion}}"], options);
-  } catch {
+  } catch (err) {
     if (connection) throw Error("Start Docker to reconnect to your local server.");
-    return { available: false, reason: "Local Docker with Compose v2 unavailable." };
+    return { available: false, reason: err.code === "ENOENT" ? "Docker is not installed." : "Docker is unavailable on this computer." };
   }
   return { available: true, active: !!connection, saved: saved && (saved.embeddings || "keywords") };
 }

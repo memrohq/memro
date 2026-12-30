@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/google/uuid"
 
 	"github.com/memrohq/memro/server/internal/auth"
 )
@@ -35,10 +38,15 @@ func (s *Server) createPairToken(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to create a pairing code")
 		return
 	}
-	expires := time.Now().Add(pairTokenTTL)
-	if err := s.store.CreatePairToken(r.Context(), hash, *a.UserID, a.TenantID, expires); err != nil {
+	issuer := auth.HashToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	expires, ok, err := s.store.CreatePairToken(r.Context(), hash, issuer, *a.UserID, a.TenantID, time.Now().Add(pairTokenTTL))
+	if err != nil {
 		slog.Error("create pair token", "err", err)
 		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if !ok {
+		httpError(w, http.StatusUnauthorized, "Sign in again to pair a phone")
 		return
 	}
 	s.audit(r, a, "device.pair_create", nil)
@@ -86,41 +94,82 @@ func (s *Server) redeemPairToken(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "token is required")
 		return
 	}
-	device := strings.TrimSpace(req.DeviceName)
+	device := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, req.DeviceName))
 	if r := []rune(device); len(r) > 60 {
-		device = string(r[:60])
+		device = strings.TrimSpace(string(r[:60]))
+	}
+	if device == "" {
+		device = "phone"
 	}
 	ctx := r.Context()
-	userID, tenantID, email, ok, err := s.store.RedeemPairToken(ctx, auth.HashToken(req.Token), device)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Database error")
-		return
-	}
-	if !ok {
-		httpError(w, http.StatusUnauthorized, "This pairing code has expired or was already used. Show a new one.")
-		return
-	}
-	if is, _, err := s.store.Suspended(ctx, &userID, tenantID); err == nil && is {
-		httpError(w, http.StatusForbidden, "This account is suspended. Contact Memro.")
-		return
-	}
 	token, hash, err := auth.NewSessionToken()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to create session")
 		return
 	}
-	if err := s.store.CreateSession(ctx, userID, tenantID, hash, time.Now().Add(sessionTTL)); err != nil {
-		slog.Error("create paired session", "err", err)
-		httpError(w, http.StatusInternalServerError, "Failed to create session")
+	owner, err := s.store.RedeemPairToken(ctx, auth.HashToken(req.Token), device, hash, time.Now().Add(sessionTTL))
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
-	actor := Agent{UserID: &userID, TenantID: tenantID, Via: "session"}
-	if id, err := s.store.GetIdentityByUser(ctx, userID); err == nil && id != nil {
+	if owner == nil {
+		httpError(w, http.StatusUnauthorized, "This pairing code has expired or was already used. Show a new one.")
+		return
+	}
+	if owner.Suspended {
+		httpError(w, http.StatusForbidden, "This account is suspended. Contact Memro.")
+		return
+	}
+	actor := Agent{UserID: &owner.UserID, TenantID: owner.TenantID, Via: "session"}
+	if id, err := s.store.GetIdentityByUser(ctx, owner.UserID); err == nil && id != nil {
 		actor.ID = id.ID
 	}
-	if device == "" {
-		device = "phone"
-	}
 	s.audit(r, actor, "device.pair", &device)
-	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user_id": userID.String(), "email": email})
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user_id": owner.UserID.String(), "email": owner.Email})
+}
+
+// GET /auth/pair/devices lists only the signed-in person's live QR sessions.
+func (s *Server) pairedDevices(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !requireSession(w, a) || a.UserID == nil {
+		return
+	}
+	current := auth.HashToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	devices, err := s.store.PairedDevices(r.Context(), *a.UserID, a.TenantID, current)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+// DELETE /auth/pair/devices/{id} signs out one phone without touching other sessions.
+func (s *Server) revokePairedDevice(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !requireSession(w, a) || a.UserID == nil {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid device ID")
+		return
+	}
+	deleted, err := s.store.RevokePairedDevice(r.Context(), *a.UserID, a.TenantID, id)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if !deleted {
+		httpError(w, http.StatusNotFound, "Paired device not found")
+		return
+	}
+	resource := id.String()
+	s.audit(r, a, "device.pair_revoke", &resource)
+	w.WriteHeader(http.StatusNoContent)
 }
