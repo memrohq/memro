@@ -85,6 +85,17 @@ test("an offline machine reaches a named server only with a key for it", async (
   assert.deepEqual(refused.calls, []);
 });
 
+test("board and run use the saved server with an environment key and no URL", async (t) => {
+  save({ ...SAVED, api_url: "https://staging.example.com" });
+  process.env.MEMRO_API_KEY = "memro_sk_env";
+  process.env.MEMROD_BIN = path.join(home, "absent-memrod");
+  t.after(() => { delete process.env.MEMRO_API_KEY; delete process.env.MEMROD_BIN; });
+  for (const command of ["board", "run"]) {
+    const result = await cli(command, "--api", SAVED.api_url);
+    assert.match(result.error, /works with the server this machine is connected to/);
+  }
+});
+
 test("board and run refuse a server this machine isn't connected to", async () => {
   for (const command of [["board"], ["run", "codex", "a task"]]) {
     const { calls, error } = await cli(...command, "--local", "--key", "memro_sk_mine");

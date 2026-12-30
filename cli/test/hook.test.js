@@ -2334,6 +2334,9 @@ test("a turn's end keeps the agent's plan; the session's end frees it", async ()
 });
 
 test("conditional shell options and failed chains cannot prove a test result", () => {
+  for (const command of ["! npm test", "true || npm test", "set -e; cd missing && npm test; echo done"]) {
+    assert.equal(testsDecideExit(command), false, command);
+  }
   assert.equal(testsDecideExit("false && set -e; npm test; echo done"), false);
   assert.equal(testsDecideExit("set -e; npm test && echo ok; echo done"), false);
   assert.equal(testsDecideExit("npm test && git status", true), false);

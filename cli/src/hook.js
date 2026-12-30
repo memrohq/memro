@@ -878,8 +878,10 @@ export function testsDecideExit(command = "", failed = false) {
       if (option[2].includes("o") && option[3] === "pipefail") pipefail = option[1] === "-";
     }
     if (!isTestCommand(parts[i])) continue;
-    // Bash suppresses errexit for a test on the left of &&.
-    const exitsOnFailure = stopsOnError && parts[i + 1] !== "&&";
+    // A negation inverts the result; an OR list can skip the test entirely.
+    if (/^\s*\(*\s*!\s/.test(parts[i]) || parts[i - 1] === "||") return false;
+    // Either side of a conditional chain can reach a later successful command.
+    const exitsOnFailure = stopsOnError && parts[i + 1] !== "&&" && parts[i - 1] !== "&&";
     for (let op = i + 1; op < parts.length; op += 2) {
       const by = parts[op].trim();
       if (by === "&&" || (by.startsWith("|") && by !== "||" && pipefail)) continue;

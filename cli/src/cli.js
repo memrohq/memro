@@ -2301,10 +2301,14 @@ export async function main(argv) {
 const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 async function runCommand(opts) {
-  if (["board", "run"].includes(opts.command) && opts.apiExplicit && otherServer(opts, loadCredentials()) &&
-      !(process.env.MEMRO_API_KEY && sameAPI(opts.api, process.env.MEMRO_API_URL || ENVIRONMENTS.prod))) {
-    throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
-      `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use `npx memro-cli agents` with the same flags" : ""}.`);
+  if (["board", "run"].includes(opts.command) && opts.apiExplicit) {
+    // Match memrod.loadConfig: an environment key alone keeps the saved URL.
+    const saved = loadCredentials();
+    const effective = process.env.MEMRO_API_URL || saved?.api_url || ENVIRONMENTS.prod;
+    if (!sameAPI(opts.api, effective) || (!process.env.MEMRO_API_KEY && otherServer(opts, saved))) {
+      throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
+        `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use \`npx memro-cli agents\` with the same flags" : ""}.`);
+    }
   }
   switch (opts.command) {
     case "init": return init(opts);
