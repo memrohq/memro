@@ -79,12 +79,15 @@ const ARTIFACT = /\b(?:saved?|stored?|files?|exports?|outputs?|videos?|renders?|
 const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s]+/u;
 const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
 // Hooks look up literal resource paths, including paths with spaces.
-const prose = query => /\s/.test(query) && !/[\\/]/.test(query);
+const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
+  && !/\.[\p{L}\p{N}_-]+$/u.test(query.trim());
 export function relativeDay(query) {
   if (!prose(query)) return;
   // A range boundary or exclusion is not a request for that one day.
   // Leave these to ordinary ranking until we support range filtering.
-  if (/\b(?:before|after|since|until|through|excluding|except|not|prior to|earlier than|other than)\s+(?:today|yesterday|yday|yester)\b/i.test(query)) return;
+  if (/\bbetween\b.+\band\b/i.test(query) ||
+      /\b(?:before|after|since|until|through|excluding|except|not|prior to|earlier than|other than)\s+(?:(?:for|from|on|as of)\s+)?(?:today|yesterday|yday|yester)\b/i.test(query) ||
+      /\b(?:today|yesterday|yday|yester)\s+(?:to|through|until)\s+/i.test(query)) return;
   const today = /\btoday\b(?!\.\w)/i.test(query);
   const yesterday = /\b(?:yesterday|yday|yester)\b(?!\.\w)/i.test(query);
   if (today !== yesterday) return today ? "today" : "yesterday";
@@ -235,7 +238,7 @@ export function createSearch({ immutable = false } = {}) {
         await new Promise((next) => setImmediate(next));
       }
     },
-    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic } = {}) {
+    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false } = {}) {
       const unique = [...new Set(terms(query, { query: true }))];
       const telling = unique.filter((t) => !STOP.has(t));
       const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
@@ -364,10 +367,29 @@ export function createSearch({ immutable = false } = {}) {
       }
       const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
-      const hits = bestHits(scores, limit, compare);
+      const hits = distinct ? distinctHits(items, scores, limit, compare) : bestHits(scores, limit, compare);
       return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
     },
   };
+}
+
+// Grow the shortlist only when duplicate copies would hide a distinct hit.
+// Retain the best-ranked copy, with its own ID, in each project.
+function distinctHits(items, scores, limit, compare) {
+  let count = limit;
+  for (;;) {
+    const ranked = bestHits(scores, count, compare);
+    const hits = [], seen = new Set();
+    for (const i of ranked) {
+      const key = JSON.stringify([items[i].project_id || "", searchableContent(items[i].content)]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hits.push(i);
+      if (hits.length >= limit) return hits;
+    }
+    if (ranked.length < count || count >= items.length || !Number.isInteger(count) || count <= 0) return hits;
+    count = Math.min(count * 2, items.length);
+  }
 }
 
 // Keep the worst retained hit at the root, so most candidates cost one

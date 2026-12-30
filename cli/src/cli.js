@@ -929,18 +929,18 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
         continue;
       }
+      if (opts.hooks && HOOK_TARGETS[c.id]) {
+        installHooks({ scope, cwd, tool: c.id });
+        hooked.add(c.id);
+      }
       let lite = false;
       if (opts.memory) {
         // Never remove manual claims on upgrades or when hooks are unavailable.
         const hook = HOOK_TARGETS[c.id];
         const coordinates = Boolean(hook?.plugin) || Object.keys(hook?.events ?? {}).some(e => /^(pretooluse|beforetool)$/i.test(e));
-        const autoLite = !preserveRemote && !existing && opts.hooks && coordinates;
+        const autoLite = !preserveRemote && !existing && hooked.has(c.id) && coordinates;
         lite = opts.tools ? opts.tools === "lite" : existing?.profile === "lite" || autoLite;
         c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
-      }
-      if (opts.hooks && HOOK_TARGETS[c.id]) {
-        installHooks({ scope, cwd, tool: c.id });
-        hooked.add(c.id);
       }
       const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);
       if (file) {
@@ -2084,7 +2084,8 @@ async function recall(opts) {
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
   for (const m of results) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
-    console.log(`${opts.ids && m.id ? m.id + "  " : ""}${date}  ${display(m.content)}`);
+    const id = m.id ?? m.memory_id;
+    console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
   }
 }
 

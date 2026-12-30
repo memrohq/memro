@@ -58,8 +58,21 @@ async function target() {
     const nonce = randomUUID();
     const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const health = res.ok && await res.json();
-    if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) return { url, token, memoryMaxChars: health.memory_max_chars };
+    if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) {
+      return { url, token, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search };
+    }
   } catch { /* starting up or not yet listening */ }
+}
+
+// Docker and older coordinators expose only the first 50 raw candidates.
+// A full page there cannot tell us whether another distinct fact exists.
+function boundedSearch(route) {
+  if (!route.startsWith("/search?")) return route;
+  const params = new URLSearchParams(route.slice(8));
+  if (!params.has("distinct")) return route;
+  params.delete("distinct");
+  params.set("limit", "50");
+  return "/search?" + params;
 }
 
 async function request(route, body) {
@@ -67,6 +80,7 @@ async function request(route, body) {
   const file = path.join(memroHome(), ".memro", "credentials.json");
   const creds = readCredentials(file, false);
   if (creds?.local_stack) {
+    route = boundedSearch(route);
     const stack = settings("stack/settings.json");
     const active = creds.api_key ? creds : readCredentials(file);
     if (!Number.isInteger(stack.port) || stack.port < 1 || stack.port > 65535 ||
@@ -100,6 +114,7 @@ async function request(route, body) {
     }
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  if (!local.distinct) route = boundedSearch(route);
   if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
     throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
   }
@@ -201,25 +216,28 @@ async function call(name, args, session, available) {
   const lite = available === liteTools;
   const limit = args.limit ?? (lite ? 3 : Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30))));
   const found = await request("/search?" + new URLSearchParams({
-    query: args.query, limit: String(lite ? Math.min(50, limit + 5) : limit), project_id: project_id || session,
+    query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
   }));
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  if (lite) {
-    // Keep complete facts and their correction IDs. Avoid repeating session
-    // UUIDs, similarity scores and the current project ID on every hit.
-    const results = [], seen = new Set();
-    for (const row of found.results) {
-      const content = searchableContent(row.content);
-      const key = JSON.stringify([row.project_id, content]);
-      if (seen.has(key)) continue;
-      if (results.length === limit) return { results, more: true };
-      seen.add(key);
-      results.push({ id: row.id, content, created_at: row.created_at,
-        ...(!row.project_id && { scope: "global" }) });
-    }
-    return { results };
-  }
+  if (lite) return liteResults(found, limit);
   return args.token_budget ? fitRecallBudget(found.results, args.token_budget) : found;
+}
+
+export function liteResults(found, limit) {
+  const results = [], seen = new Set();
+  for (const row of found.results) {
+    const content = searchableContent(row.content);
+    const key = JSON.stringify([row.project_id ?? row.scope, content]);
+    if (seen.has(key)) continue;
+    if (results.length === limit) return { results, more: true };
+    seen.add(key);
+    const global = row.scope === "global" || row.project_id === "";
+    results.push({ id: row.id ?? row.memory_id, content, created_at: row.created_at,
+      ...(global && { scope: "global" }) });
+  }
+  if (found.more) return { results, more: true };
+  if (found.more == null && found.results.length === 50) return { results, truncated: true };
+  return { results };
 }
 
 export async function serveMCP(profile) {

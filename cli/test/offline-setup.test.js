@@ -210,6 +210,32 @@ test("coordination only with nothing to coordinate stops before signing in", asy
   assert.deepEqual(seen, [], "it contacted the server");
 });
 
+test("a failed hook install never strands a new client in automatic Lite", t => {
+  const { env, run } = offlineHome(t);
+  fs.mkdirSync(env.CODEX_HOME, { recursive: true });
+  const config = path.join(env.CODEX_HOME, "config.toml");
+  fs.writeFileSync(path.join(env.CODEX_HOME, "hooks.json"), "{");
+  assert.match(run("offline", "--client", "codex"), /No tool was configured/);
+  assert.ok(!fs.existsSync(config) || !fs.readFileSync(config, "utf8").includes("--tools=lite"));
+  run("offline", "--client", "codex", "--no-hooks");
+  assert.doesNotMatch(fs.readFileSync(config, "utf8"), /--tools=lite/);
+});
+
+test("recall --ids accepts server memory_id and local id", async t => {
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ results: [{ memory_id: "from-server", content: "one" }, { id: "local-id", content: "two" }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = offlineHome(t);
+  const output = await runAsync(env, "recall", "--ids", "example", "--api", "http://127.0.0.1:" + server.address().port,
+    "--key", "memro_sk_test");
+  assert.match(output, /^from-server  undated  one/m);
+  assert.match(output, /^local-id  undated  two/m);
+});
+
 test("connecting again keeps the tool set chosen with --tools", async (t) => {
   const { env } = offlineHome(t);
   const { api } = await fakeAccount(t);
