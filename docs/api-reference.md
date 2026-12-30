@@ -496,8 +496,10 @@ With a team key:
 - `POST /memory` saves to the team (except `profile`), and takes `topics`
   (up to 10 lower-case words) for topic sharing.
 - `GET /search`, `GET /search/temporal` and `GET /memory/agent/{id}` also
-  return what the team's policy shares, limited to the current project;
-  search results carry `author` (the saver's email). A teammate's newer
+  return what the team's policy shares, limited to the current project.
+  Each result and session neighbor carries its own `scope` (`personal` or
+  `team`). Team memories include the saver's email in `author` when available.
+  Personal memories omit the email. A teammate's newer
   memory in the same project marks an older one superseded.
 - `PUT` and `DELETE /memory/{id}` work on a teammate's shared memory for
   owners and admins (`404` for members).

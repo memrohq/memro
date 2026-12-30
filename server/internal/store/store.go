@@ -483,7 +483,11 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, '')`
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, ''),
+    CASE WHEN team_id IS NULL THEN '' ELSE COALESCE((
+      SELECT u.email FROM agent_identities ai JOIN users u ON u.id = ai.user_id
+      WHERE ai.id = memories.agent_id AND ai.tenant_id = memories.tenant_id
+    ), '') END`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
@@ -491,9 +495,13 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy, &m.Author)
 	if err != nil {
 		return m, err
+	}
+	m.Scope = "personal"
+	if m.TeamID != nil {
+		m.Scope = "team"
 	}
 	m.MemoryType = domain.MemoryType(memType)
 	m.Visibility = domain.Visibility(vis)
@@ -628,7 +636,7 @@ func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID u
 		UNION ALL
 		SELECT (jsonb_populate_record(NULL::memories, a.memory)).* FROM memory_archive a
 		WHERE a.agent_id = $1 AND a.tenant_id = $2 AND a.archived_at > $3 AND (a.memory->>'created_at')::timestamptz <= $3
-	) m WHERE TRUE`
+	) memories WHERE TRUE`
 	args := []any{agentID, tenantID, asOf}
 	if memType != "" {
 		args = append(args, memType)

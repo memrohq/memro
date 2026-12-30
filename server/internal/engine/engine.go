@@ -474,6 +474,13 @@ type contextAccumulator struct {
 	latest  time.Time
 }
 
+// Follow each row's own author, including unmatched neighbors. A personal
+// memory must never acquire a user email from its saving agent.
+const authorJoins = `LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
+		LEFT JOIN users u ON u.id = ai.user_id`
+
+const attributionColumns = `CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END, COALESCE(u.email, '')`
+
 // buildSessionContexts returns each matched memory plus its nearest previous
 // and next memory in the same session. Items are chronological within a
 // session; sessions are newest-first so current values are seen before older
@@ -516,8 +523,8 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
-		SELECT m.id, m.session_id, m.content, m.memory_type, COALESCE(m.author_type,''), m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,'')
-		FROM visible m JOIN context_ids c ON c.id = m.id
+		SELECT m.id, m.session_id, m.content, m.memory_type, COALESCE(m.author_type,''), m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,''), `+attributionColumns+`
+		FROM visible m JOIN context_ids c ON c.id = m.id `+authorJoins+`
 		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("session context: %w", err)
@@ -530,7 +537,7 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 		var item domain.ContextItem
 		var created time.Time
 		var eventDate, documentDate *time.Time
-		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &item.Evidence, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus, &item.SavedBy); err != nil {
+		if err := rows.Scan(&id, &sessionID, &item.Content, &item.MemoryType, &item.Evidence, &created, &eventDate, &documentDate, &item.ValidFrom, &item.ValidUntil, &item.FactStatus, &item.SavedBy, &item.Scope, &item.Author); err != nil {
 			return nil, false, err
 		}
 		contextIDs = append(contextIDs, id)
@@ -1171,11 +1178,10 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		model = e.embed.Model()
 	}
 	rows, err := e.pool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
-			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, COALESCE(u.email, ''),m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
-			CASE WHEN m.team_id IS NULL THEN 'personal' ELSE 'team' END,COALESCE(m.saved_by,'')
+			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
+			`+attributionColumns+`,COALESCE(m.saved_by,'')
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
-		LEFT JOIN agent_identities ai ON m.team_id IS NOT NULL AND ai.id = m.agent_id AND ai.tenant_id = m.tenant_id
-		LEFT JOIN users u ON u.id = ai.user_id
+		`+authorJoins+`
 		WHERE m.id = ANY($1)`, ids, qvec, len(vec), model)
 	if err != nil {
 		return nil, err
@@ -1189,7 +1195,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.Author, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.SavedBy); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.Author, &r.SavedBy); err != nil {
 			return nil, err
 		}
 		r.Evidence = evidence(r.Evidence)
@@ -1346,6 +1352,8 @@ type TemporalQuery struct {
 }
 
 type TemporalItem struct {
+	Scope  string `json:"scope"`
+	Author string `json:"author,omitempty"`
 	domain.Validity
 	MemoryID        string  `json:"memory_id"`
 	Content         string  `json:"content"`
@@ -1411,8 +1419,8 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 	}
 	args = append(args, q.Limit*3)
 	sql := fmt.Sprintf(`SELECT m.id, m.content, COALESCE(m.document_date, m.created_at), m.event_date,
-			COALESCE(m.is_atomic, false),m.valid_from,m.valid_until,COALESCE(m.fact_status,''), %s
-		FROM memories m%s WHERE %s ORDER BY %s LIMIT $%d`, simExpr, join, where, order, len(args))
+			COALESCE(m.is_atomic, false),m.valid_from,m.valid_until,COALESCE(m.fact_status,''), %s, `+attributionColumns+`
+		FROM memories m%s `+authorJoins+` WHERE %s ORDER BY %s LIMIT $%d`, simExpr, join, where, order, len(args))
 
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -1430,7 +1438,7 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 		var doc time.Time
 		var ev *time.Time
 		var sim float32
-		if err := rows.Scan(&id, &it.Content, &doc, &ev, &it.IsAtomic, &it.ValidFrom, &it.ValidUntil, &it.FactStatus, &sim); err != nil {
+		if err := rows.Scan(&id, &it.Content, &doc, &ev, &it.IsAtomic, &it.ValidFrom, &it.ValidUntil, &it.FactStatus, &sim, &it.Scope, &it.Author); err != nil {
 			return nil, err
 		}
 		ageDays := max(float32(0), float32(int(now.Sub(doc).Hours()/24)))
