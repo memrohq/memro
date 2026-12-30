@@ -227,8 +227,8 @@ npx memro-cli connect --project
 2. Shows a code and opens the Memro dashboard. Sign in and press **Connect**.
 3. Receives a new API key (revocable in the dashboard → API keys) and stores
    it in `~/.memro/credentials.json` (readable only by you). Reuses existing credentials
-   by default, or accepts `--key <key>`. Every key of one account reads the same
-   memory; a key from another Memro account gives a project its own memory.
+   by default, or accepts `--key <key>`. For project connections using an environment variable, the tool reads
+   the key from its launch environment. A setup flag cannot override that value later.
 4. Adds the Memro MCP server to each tool you picked:
 
 | Tool | Global (`--scope user`) | Project (`--project`) |
@@ -392,29 +392,31 @@ any previous handoff as unverified.
 
 ## Configuration Scope vs. Memory Identity
 
-> **Important**: Using `--project` changes where the MCP integration and instructions are configured (in the current directory rather than your user home folder). However, **memories are tied to your Agent ID and API key**, not the project directory.
-> 
-> * If two projects use the same API key, they share the same agent memory.
-> * For true isolation between distinct client projects, supply a separate API key created for a distinct agent:
->   ```bash
->   npx memro-cli connect --project --key memro_sk_client_specific_key
->   ```
+`--project` adds a configuration for this checkout and leaves your machine-wide
+setup in place. To use a different account, set `MEMRO_API_KEY` for this
+project in your shell or secret manager before running connect. Launch Claude
+Code or Codex from that same environment. Passing `--key` to connect alone
+does not change the account those tools use at startup.
 
 ### Keeping the key out of project files
 
-Project config files hold your API key, so `connect` adds them to
-`.gitignore`. To commit them instead (so a team shares one setup), pass
-`--env-key`: Claude Code (`.mcp.json`) and Codex (`.codex/config.toml`) then
-read the key from the `MEMRO_API_KEY` environment variable, and each person sets
-their own:
+By default, project setup for Claude Code and Codex reads `MEMRO_API_KEY` from
+the environment. Set it in the environment that launches each tool. Each
+teammate should use their own key.
 
 ```bash
-npx memro-cli connect --project --client claude,codex --env-key
-export MEMRO_API_KEY=memro_sk_...   # in your shell profile
+npx memro-cli connect --project --client claude,codex
 ```
 
-Other tools keep the key in their config file, because apps started from the
-Dock or Start menu don't see your shell's environment.
+Memro skips project clients that require a raw key. Use machine-wide setup for
+those clients. If you explicitly choose `--inline-project-key`, all selected
+project clients store the key in their config files. Keep those files private.
+Adding a file to .gitignore cannot protect a file Git already tracks.
+
+If you reconnect after storing a key inline, Codex's first backup at
+`.codex/config.toml.memro-backup` can still contain the raw key. Delete the
+backup or exclude it from Git before committing project files. Rotate the
+key if it was ever committed.
 
 Claude Code asks once, the first time you run `claude` in the project, before
 it uses a server from a shared `.mcp.json`; approve `memro` there.
@@ -530,6 +532,7 @@ project whose `.mcp.json` overrides it; Claude Code itself uses the project's.
 * `--scope <user|project>`: Explicitly select configuration scope (`user` default).
 * `--client <ids>`: Only configure these tools, comma-separated (e.g. `--client claude,cursor`).
 * `--key <key>`: Use a specific API key (`memro_sk_...`) instead of default credentials.
+* `--inline-project-key` allows the raw key in project files. Keep those files private.
 * `--env-key`: Claude Code and Codex read the key from `$MEMRO_API_KEY` instead of storing it (see above).
 * `-y, --yes`: Configure every detected tool without prompting.
 * `--no-instructions`: Do not add Memro guidance to instruction files (`CLAUDE.md`, `AGENTS.md`, etc.).
