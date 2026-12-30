@@ -344,13 +344,14 @@ test("a timed-out tool cannot consume a late prediction", async () => {
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js:3-5/);
 });
 
-test("a timed-out prompt leaves cached and inbox predictions pending", async () => {
+test("a timed-out prompt leaves ordinary messages and predictions pending", async () => {
   const input = ev("UserPromptSubmit");
   const session = sessionOf(input);
   serve(inbox([]));
   await handle(input, cfg);
   setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/cached.js", lines: "1-2" }] }]);
-  const respond = inbox([{ id: "late", session_id: "codex:other", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." }]);
+  const respond = inbox([{ id: "ordinary", session_id: "user", intent: "please review" },
+    { id: "late", session_id: "codex:other", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." }]);
   let release;
   const gate = new Promise(done => { release = done; });
   serve(async route => {
@@ -362,8 +363,24 @@ test("a timed-out prompt leaves cached and inbox predictions pending", async () 
   await new Promise(done => setTimeout(done, 100));
   serve(respond);
   const next = await handle(input, cfg);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /please review/);
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /cached\.js/);
   assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js/);
+});
+
+test("Stop retries a stale inbox lock and delivers the pending message exactly once", async () => {
+  const { seenFile, readSeen } = await import("../src/inbox-seen.js");
+  const input = ev("Stop");
+  const session = sessionOf(input);
+  const lock = seenFile(session) + ".lock";
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, "1");
+  const stale = new Date(Date.now() - 61_000);
+  fs.utimesSync(lock, stale, stale);
+  serve(inbox([{ id: "urgent", session_id: "user", intent: "please review" }]));
+  assert.equal((await handle(input, cfg))?.decision, "block");
+  assert.deepEqual(readSeen(session), ["urgent"]);
+  assert.notEqual((await handle(input, cfg))?.decision, "block");
 });
 
 test("overlapping message and prediction acknowledgements preserve both seen IDs", async () => {

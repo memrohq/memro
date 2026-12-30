@@ -1425,7 +1425,7 @@ function predictionNotices(messages, session) {
     .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) }));
 }
 
-function unread(intents, session, mark = true) {
+function unread(intents, session, mark = true, deferred = []) {
   const mine = intents.filter((m) => m.resource === `inbox/${session}`);
   if (!mine.length) return [];
   const file = seenFile(session);
@@ -1443,7 +1443,19 @@ function unread(intents, session, mark = true) {
       }
     }
     return fresh;
-  }, []);
+  }, deferred);
+}
+
+// Stop may be the last chance to deliver a message in a plain terminal.
+// Retry a stale or busy writer briefly, without delaying an empty inbox.
+async function stopInbox(messages, session, signal) {
+  for (const delay of [0, 5, 15, 30]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (signal?.aborted) break;
+    const inbox = unread(messages, session, true, null);
+    if (inbox !== null) return inbox;
+  }
+  return [];
 }
 
 // Messages come from other agents: strip control characters (terminal escapes) before showing them.
@@ -1968,11 +1980,13 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
     // Predictions never restart a turn at Stop. Keep them for a tool or prompt.
     const messages = unique([...mine, ...(active?.intents || [])]);
-    const inbox = unread(messages.filter((m) => !coordination.isPrediction(m) &&
-      (event === "UserPromptSubmit" || !stuckNotice(m))), session);
-    // A message from the apps is the person's prompt: show it in the agent's activity.
-    shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
+    const ordinary = messages.filter((m) => !coordination.isPrediction(m) &&
+      (event === "UserPromptSubmit" || !stuckNotice(m)));
+    const sharePrompts = inbox => shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
+      const inbox = await stopInbox(ordinary, session, deliverySignal);
+      if (deliverySignal?.aborted) return null;
+      sharePrompts(inbox);
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
@@ -1990,6 +2004,16 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
     const prNote = event === "UserPromptSubmit" && tool !== "cursor" ? prNotices(messages, session, firstSighting) : "";
     const [behindNote, staleBaseText] = await Promise.all([behindWork, staleBaseWork]);
+    if (deliverySignal?.aborted) return null;
+    const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
+    const guidance = await coordination.onPrompt(input, null, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText, deliverySignal,
+      acknowledge: () => unread(notices, session),
+      showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
+    // Plan publication may outlive the prompt. Only consume the ordinary
+    // inbox once all asynchronous work is done and the client is waiting.
+    if (deliverySignal?.aborted) return null;
+    const inbox = unread(ordinary, session);
+    sharePrompts(inbox);
     const inboxText = inbox.length && formatMessages(inbox, session);
     const notes = [
       prNote,
@@ -1998,14 +2022,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       behindNote,
       taskNotice(tasks, session),
       inboxText,
+      guidance?.hookSpecificOutput?.additionalContext,
     ].filter(Boolean);
-    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
+    return notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
-    if (deliverySignal?.aborted) return reply;
-    const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText, deliverySignal,
-      acknowledge: () => unread(notices, session),
-      showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
   }
 
   if (event !== "PreToolUse" && event !== "PostToolUse") return null;
