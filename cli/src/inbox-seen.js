@@ -14,3 +14,24 @@ export const readSeen = (session, home = memroHome()) => {
     return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
   } catch { return []; }
 };
+
+// Hooks for the same session can overlap. Hold the lock across the entire
+// synchronous read/modify/write, or leave the messages for the next event.
+export function withReceiptLock(file, update, deferred) {
+  const lock = file + ".lock";
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    if (err.code === "EEXIST") {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 60_000) fs.unlinkSync(lock);
+      } catch { /* already released */ }
+    }
+    return deferred;
+  }
+  try { return update(); }
+  finally {
+    try { fs.unlinkSync(lock); } catch { /* best effort */ }
+  }
+}

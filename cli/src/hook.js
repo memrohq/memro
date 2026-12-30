@@ -37,7 +37,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readSeen, seenFile } from "./inbox-seen.js";
+import { readSeen, seenFile, withReceiptLock } from "./inbox-seen.js";
 import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText, workingNote } from "./task-pickup.js";
@@ -214,11 +214,14 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
     : input.hook_event_name === "SessionEnd" ? SESSION_END_BUDGET_MS
       : ["PreToolUse", "PostToolUse"].includes(input.hook_event_name) ? TOOL_EVENT_BUDGET_MS : EVENT_BUDGET_MS;
   let timer;
-  const late = new Promise((done) => { timer = setTimeout(() => done(LATE), Math.max(1, Math.floor(budgetMs * 0.8))); });
+  const delivery = new AbortController();
+  const late = new Promise((done) => {
+    timer = setTimeout(() => { delivery.abort(); done(LATE); }, Math.max(1, Math.floor(budgetMs * 0.8)));
+  });
   // Start after arming the deadline. Several legacy sync probes can block the
   // event loop briefly; their configured child-process timeouts remain the cap.
   const started = Date.now();
-  const full = Promise.resolve().then(() => handle(input, cfg, tool));
+  const full = Promise.resolve().then(() => handle(input, cfg, tool, undefined, delivery.signal));
   let outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-over-budget" : `${input.hook_event_name || "hook"}-over-budget`;
   try {
     const out = await Promise.race([full, late]);
@@ -1415,15 +1418,47 @@ const fetchInbox = (cfg, session, timeout = INBOX_TIMEOUT_MS) =>
 const fromPerson = (m) => m.from_person === true;
 const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 
-function unread(intents, session) {
-  const seen = readSeen(session);
-  const fresh = intents.filter((m) => m.resource === `inbox/${session}` && !seen.includes(m.id));
-  if (fresh.length) {
-    fs.mkdirSync(path.dirname(seenFile(session)), { recursive: true });
-    // Messages expire within two hours, so the newest 200 ids are plenty.
-    fs.writeFileSync(seenFile(session), JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)));
+function predictionNotices(messages, session) {
+  const predictions = messages.filter(coordination.isPrediction);
+  if (!predictions.length) return [];
+  return unread(predictions, session, false)
+    .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) }));
+}
+
+function unread(intents, session, mark = true, deferred = []) {
+  const mine = intents.filter((m) => m.resource === `inbox/${session}`);
+  if (!mine.length) return [];
+  const file = seenFile(session);
+  return withReceiptLock(file, () => {
+    const seen = readSeen(session);
+    const fresh = mine.filter((m) => !seen.includes(m.id));
+    if (mark && fresh.length) {
+      // Keep readers outside the hook from seeing a partially written list.
+      const tmp = file + "." + randomUUID();
+      try {
+        fs.writeFileSync(tmp, JSON.stringify([...seen, ...fresh.map((m) => m.id)].slice(-200)), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } catch {
+        // Keep ordinary messages pending without losing prepared guidance.
+        return deferred;
+      } finally {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      }
+    }
+    return fresh;
+  }, deferred);
+}
+
+// Stop may be the last chance to deliver a message in a plain terminal.
+// Retry a stale or busy writer briefly, without delaying an empty inbox.
+async function stopInbox(messages, session, signal) {
+  for (const delay of [0, 5, 15, 30]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (signal?.aborted) break;
+    const inbox = unread(messages, session, true, null);
+    if (inbox !== null) return inbox;
   }
-  return fresh;
+  return [];
 }
 
 // Messages come from other agents: strip control characters (terminal escapes) before showing them.
@@ -1809,7 +1844,7 @@ async function behindAsync(cwd, session) {
 
 
 /** What to print for one hook event: a hook response, or null to stay silent. */
-export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
+export async function handle(input, cfg, tool = "claude-code", workspaceFor, deliverySignal) {
   if (!TOOLS[tool]) return null;
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
@@ -1861,6 +1896,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
     if (await releaseFiles(cfg, session, { all: true, ending }) === false || resumedSince(readState(session), ending)) return null;
     fs.rmSync(seenFile(session), { force: true });
+    fs.rmSync(coordination.adviceFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
     fs.rmSync(fileReceipts(session), { force: true });
@@ -1945,14 +1981,15 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     const [, active, older, mine, , { tasks = [], titles }] = await Promise.all([status, quiet ? none : call(cfg, "/coordination/active", undefined, session).catch(() => none), rules,
       quiet ? [] : fetchInbox(cfg, session), shared, quiet ? {} : assignedTasks(cfg, session, tool, repo, event === "UserPromptSubmit")]);
     if (!quiet) await reapClosedTerminals(cfg, active?.claims || [], session);
-    // A prediction is an FYI. Leave it unread until a prompt, even if a
-    // regular message in the same batch restarts the turn at Stop.
+    // Predictions never restart a turn at Stop. Keep them for a tool or prompt.
     const messages = unique([...mine, ...(active?.intents || [])]);
-    const inbox = unread(messages.filter((m) => !coordination.isPrediction(m) &&
-      (event === "UserPromptSubmit" || !stuckNotice(m))), session);
-    // A message from the apps is the person's prompt: show it in the agent's activity.
-    shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
+    const ordinary = messages.filter((m) => !coordination.isPrediction(m) &&
+      (event === "UserPromptSubmit" || !stuckNotice(m)));
+    const sharePrompts = inbox => shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
+      const inbox = await stopInbox(ordinary, session, deliverySignal);
+      if (deliverySignal?.aborted) return null;
+      sharePrompts(inbox);
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
@@ -1970,6 +2007,16 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     if (event === "UserPromptSubmit") for (const _rule of earlier) log({ tool, session, outcome: "rule-shown" });
     const prNote = event === "UserPromptSubmit" && tool !== "cursor" ? prNotices(messages, session, firstSighting) : "";
     const [behindNote, staleBaseText] = await Promise.all([behindWork, staleBaseWork]);
+    if (deliverySignal?.aborted) return null;
+    const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
+    const guidance = await coordination.onPrompt(input, null, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText, deliverySignal,
+      acknowledge: () => unread(notices, session),
+      showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
+    // Plan publication may outlive the prompt. Only consume the ordinary
+    // inbox once all asynchronous work is done and the client is waiting.
+    if (deliverySignal?.aborted) return null;
+    const inbox = unread(ordinary, session);
+    sharePrompts(inbox);
     const inboxText = inbox.length && formatMessages(inbox, session);
     const notes = [
       prNote,
@@ -1978,13 +2025,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       behindNote,
       taskNotice(tasks, session),
       inboxText,
+      guidance?.hookSpecificOutput?.additionalContext,
     ].filter(Boolean);
-    const reply = notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
+    return notes.length ? { ...terminalNotice(inbox, tool), ...(tool === "opencode" && (inbox.length || prNote) && { inbox: [inboxText, prNote].filter(Boolean).join("\n") }),
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: notes.join("\n\n") } } : null;
-    const notices = event === "UserPromptSubmit" ? unread(messages.filter(coordination.isPrediction), session)
-      .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) })) : [];
-    return coordination.onPrompt(input, reply, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText,
-      showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
   }
 
   if (event !== "PreToolUse" && event !== "PostToolUse") return null;
@@ -1996,17 +2040,30 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     canDeliver ? fetchInbox(cfg, session, TIMEOUT_MS) : [],
     canDeliver && event === "PostToolUse" ? waitingTasks(cfg, session, tool, input.cwd).catch(() => "") : "",
   ]);
-  const reply = !waiting ? handled : { ...handled, hookSpecificOutput: { hookEventName: event, ...handled?.hookSpecificOutput,
-    additionalContext: [handled?.hookSpecificOutput?.additionalContext, waiting].filter(Boolean).join("\n\n") } };
-  if (!messages.length) return reply;
-  let inbox;
-  try { inbox = unread(unique(messages).filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
-  catch { return reply; } // A read-only inbox must not override a tool denial.
-  if (!inbox.length) return reply;
-  shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
-  const h = reply?.hookSpecificOutput;
-  return { ...reply, ...terminalNotice(inbox, tool), hookSpecificOutput: {
-    hookEventName: event, ...h, additionalContext: [h?.additionalContext, formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
+  // The client has already received the fallback. Do not acknowledge
+  // messages or conflict advice in a discarded tool response.
+  if (deliverySignal?.aborted) return handled;
+  // The local monitor can publish a conflict without posting an inbox message.
+  // Never consume advice on a status update or a tool awaiting permission.
+  const h = handled?.hookSpecificOutput;
+  const batch = Array.isArray(messages) ? unique(messages.filter(Boolean)) : [];
+  let advice = "";
+  if (canDeliver && (!h?.permissionDecision || h.permissionDecision === "allow")) {
+    try {
+      const notices = predictionNotices(batch, session);
+      advice = coordination.conflictAdvice(session, notices, () => unread(notices, session));
+    } catch { /* advisory state must never replace a tool response */ }
+  }
+  let inbox = [];
+  if (batch.length) {
+    try { inbox = unread(batch.filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
+    catch { /* a read-only inbox must not override a tool denial */ }
+  }
+  if (!waiting && !advice && !inbox.length) return handled;
+  if (inbox.length) shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
+  return { ...handled, ...terminalNotice(inbox, tool), hookSpecificOutput: {
+    hookEventName: event, ...h,
+    additionalContext: [h?.additionalContext, waiting, advice, inbox.length && formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
   } };
 }
 

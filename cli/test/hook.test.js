@@ -24,13 +24,13 @@ process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, sharesIntents, turnLines, workingNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, testsDecideExit, whereOf } = await import("../src/hook.js");
-const { writeState } = await import("../src/status.js");
+const { readState, writeState, setConflicts } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
 const cfg = { api: "https://api.test", apiKey: "memro_sk_test" };
 const { encodePlan, planRepoKey } = await import("../src/plan.js");
-const { onToolDone } = await import("../src/conflicts.js");
+const { onToolDone, adviceFile } = await import("../src/conflicts.js");
 // How the hook names a file outside git: resolved against the agent's folder
 // (on Windows that can be another drive than this process's), forward slashes.
 // The checkout of /x/a.js is the root: /x doesn't exist, so the nearest folder.
@@ -311,20 +311,170 @@ test("stuck notes wait through tools and Stop, then reach the next prompt once",
   assert.doesNotMatch(await prompt(), /waits for db/);
 });
 
-test("predictions wait through tools and Stop, then repeat only when the peer's ranges change", async () => {
+test("a cached conflict reaches an active Codex once, even without an inbox message", async () => {
+  serve(inbox([]));
+  const post = ev("PostToolUse", { tool_name: "Bash", tool_input: { command: "node --test" } });
+  const session = sessionOf(post, "codex");
+  await handle(ev("UserPromptSubmit"), cfg, "codex");
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "shop/src/format.js", lines: "3-5" }] }]);
+  const first = await handle(post, cfg, "codex");
+  assert.equal(first?.hookSpecificOutput?.hookEventName, "PostToolUse");
+  assert.match(first.hookSpecificOutput.additionalContext, /conflict with codex:peer.*format\.js:3-5/);
+  assert.equal(first.hookSpecificOutput.permissionDecision, undefined);
+  assert.equal(first.systemMessage, undefined);
+  assert.doesNotMatch(JSON.stringify(await handle(post, cfg, "codex")), /format\.js/);
+  assert.doesNotMatch(JSON.stringify(await handle(ev("UserPromptSubmit"), cfg, "codex")), /format\.js/);
+});
+
+test("a timed-out tool cannot consume a late prediction", async () => {
+  const message = { id: "late", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." };
+  const input = ev("PostToolUse", { tool_name: "Read" });
+  const respond = inbox([message]);
+  let release;
+  const gate = new Promise(done => { release = done; });
+  serve(async route => {
+    if (route === "/coordination/active") await gate;
+    return respond(route);
+  });
+  assert.equal(await run(input, cfg, "claude-code", 20), null);
+  release();
+  await new Promise(done => setImmediate(done));
+  serve(respond);
+  const next = await run(input, cfg, "claude-code", 10000);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js:3-5/);
+});
+
+test("a timed-out prompt leaves ordinary messages and predictions pending", async () => {
+  const input = ev("UserPromptSubmit");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/cached.js", lines: "1-2" }] }]);
+  const respond = inbox([{ id: "ordinary", session_id: "user", intent: "please review" },
+    { id: "late", session_id: "codex:other", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." }]);
+  let release;
+  const gate = new Promise(done => { release = done; });
+  serve(async route => {
+    if (route === "/coordination/active") await gate;
+    return respond(route);
+  });
+  await run(input, cfg, "claude-code", 20);
+  release();
+  await new Promise(done => setTimeout(done, 100));
+  serve(respond);
+  const next = await handle(input, cfg);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /please review/);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /cached\.js/);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js/);
+});
+
+test("a failed ordinary receipt leaves prompt conflict guidance intact", async () => {
+  const { seenFile } = await import("../src/inbox-seen.js");
+  const input = ev("UserPromptSubmit");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/cached.js", lines: "1-2" }] }]);
+  serve(inbox([{ id: "ordinary", session_id: "user", intent: "please review" }]));
+  // A directory in place of the file makes only the ordinary receipt rename fail.
+  const file = seenFile(session);
+  fs.mkdirSync(file, { recursive: true });
+  const first = await run(input, cfg, "claude-code", 10000);
+  assert.match(first?.hookSpecificOutput?.additionalContext ?? "", /cached\.js/);
+  fs.rmdirSync(file);
+  const next = await handle(input, cfg);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /please review/);
+  assert.doesNotMatch(JSON.stringify(next), /cached\.js/);
+});
+
+test("Stop retries a stale inbox lock and delivers the pending message exactly once", async () => {
+  const { seenFile, readSeen } = await import("../src/inbox-seen.js");
+  const input = ev("Stop");
+  const session = sessionOf(input);
+  const lock = seenFile(session) + ".lock";
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, "1");
+  const stale = new Date(Date.now() - 61_000);
+  fs.utimesSync(lock, stale, stale);
+  serve(inbox([{ id: "urgent", session_id: "user", intent: "please review" }]));
+  assert.equal((await handle(input, cfg))?.decision, "block");
+  assert.deepEqual(readSeen(session), ["urgent"]);
+  assert.notEqual((await handle(input, cfg))?.decision, "block");
+});
+
+test("overlapping message and prediction acknowledgements preserve both seen IDs", async () => {
+  const { readSeen, seenFile } = await import("../src/inbox-seen.js");
+  const input = ev("PostToolUse", { tool_name: "Read" });
+  const session = sessionOf(input);
+  const file = seenFile(session);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file + ".lock", String(process.pid));
+  serve(inbox([{ id: "prediction", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/race.js:1-2. Work elsewhere." },
+    { id: "real", session_id: "user", intent: "please review" }]));
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /please review|race\.js/);
+  fs.writeFileSync(file, JSON.stringify(["other"]));
+  fs.unlinkSync(file + ".lock");
+  const next = await handle(input, cfg);
+  assert.match(next.hookSpecificOutput.additionalContext, /please review/);
+  assert.match(next.hookSpecificOutput.additionalContext, /race\.js/);
+  assert.deepEqual(readSeen(session).sort(), ["other", "prediction", "real"]);
+  assert.notEqual((await handle(ev("Stop"), cfg))?.decision, "block");
+});
+
+test("a busy prediction receipt file defers an inbox notice without consuming it", async () => {
+  const input = ev("PreToolUse", { tool_name: "Read" });
+  const lock = adviceFile(sessionOf(input)) + ".lock";
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, String(process.pid));
+  serve(inbox([{ id: "busy", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/busy.js:1-2. Work elsewhere." }]));
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /busy\.js/);
+  fs.unlinkSync(lock);
+  assert.match((await handle(input, cfg))?.hookSpecificOutput?.additionalContext ?? "", /busy\.js/);
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /busy\.js/);
+});
+
+test("a stale status write cannot undo delivery of a cached conflict", async () => {
+  serve(inbox([]));
+  const input = ev("PreToolUse", { tool_name: "Read" });
+  const session = sessionOf(input);
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/seen.js", lines: "1-2" }] }]);
+  const stale = readState(session);
+  assert.match((await handle(input, cfg)).hookSpecificOutput.additionalContext, /seen\.js/);
+  writeState(session, stale);
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /seen\.js/);
+});
+
+test("status events and denied edits leave the prediction for a deliverable hook", async () => {
+  const input = edit("/x/a.js");
+  const session = sessionOf(input);
+  serve(inbox([]));
+  await handle({ ...input, tool_name: "Read" }, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/board.go", lines: "1-3" }] }]);
+  serve(() => ({ granted: false, holder_session: "codex", holder_resource: "/x", intent: `refactor x [${ROOT_CHECKOUT}]` }));
+  assert.doesNotMatch(JSON.stringify(await handle({ ...input, status_only: true }, cfg)), /board\.go/);
+  const denied = await handle(input, cfg);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.doesNotMatch(JSON.stringify(denied), /board\.go/);
+  const read = await handle({ ...input, tool_name: "Read" }, cfg);
+  assert.match(read?.hookSpecificOutput?.additionalContext ?? "", /board\.go:1-3/);
+});
+
+test("predictions share tool context with messages, never wake at Stop and fall back to prompts", async () => {
   const prediction = (id, range, sender = "codex:peer") => ({ id, session_id: sender,
     intent: `Memro predicts a real merge conflict with codex:peer (feature) in repo/board.go:${range}. Work on another task first.` });
-  serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts")]));
-  for (const event of ["PreToolUse", "PostToolUse", "Stop"]) {
-    const out = await handle(ev(event, { tool_name: "Read" }), cfg);
-    assert.doesNotMatch(JSON.stringify(out), /board\.go/);
-    assert.notEqual(out?.decision, "block");
-  }
+  serve(inbox([prediction("a", "1-2"), prediction("b", "1-3", "memro-conflicts"),
+    { id: "note", session_id: "codex:other", intent: "tests passed" }]));
+  const first = await handle(ev("PreToolUse", { tool_name: "Read" }), cfg);
+  const context = first.hookSpecificOutput.additionalContext;
+  assert.match(context, /conflict with codex:peer.*board\.go/);
+  assert.equal(context.match(/board\.go/g).length, 1);
+  assert.match(context, /tests passed/);
+  assert.doesNotMatch(first.systemMessage, /board\.go/);
   const prompt = async () => (await handle(ev("UserPromptSubmit"), cfg))?.hookSpecificOutput?.additionalContext || "";
-  const first = await prompt();
-  assert.match(first, /conflict with codex:peer.*board\.go/);
-  assert.equal(first.match(/board\.go/g).length, 1);
+  assert.doesNotMatch(await prompt(), /board\.go/);
   serve(inbox([prediction("c", "4-7,10-12")]));
+  assert.notEqual((await handle(ev("Stop"), cfg))?.decision, "block");
   assert.match(await prompt(), /board\.go:4-7,10-12/, "changed line ranges are a new warning");
   serve(inbox([prediction("d", "2-3", "codex:another"), { id: "real", session_id: "user", intent: "please review" }]));
   const stop = await handle(ev("Stop"), cfg);
