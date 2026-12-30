@@ -2380,6 +2380,53 @@ test("reads and searches don't post a status each time; edits and commands do", 
   assert.equal(statusPosts(), afterCommand + 1, "a new command updates the status");
 });
 
+test("a delayed SessionEnd retries cleanup if the newer end lost its lease lookup (#271)", async () => {
+  const session = "codex:feedbeef";
+  let terminal;
+  let offline = true;
+  serve((route, body) => {
+    if (route === "/coordination/claim") terminal = body.status;
+    if (route === "/coordination/active") {
+      if (offline) throw new Error("lookup failed");
+      return { claims: [
+        { session_id: session, resource: "agents/" + session, status: terminal },
+        { session_id: session, resource: "app/old.js" },
+      ] };
+    }
+    return { granted: true };
+  });
+  const end = at => handle(ev("SessionEnd", { memro_event_at_ms: at, status_only: true }), cfg, "codex");
+  await assert.rejects(end(300), /lookup failed/);
+  assert.equal(terminal.state, "finished");
+  offline = false;
+  await end(200);
+  assert.deepEqual(calls.filter(c => c.route === "/coordination/release").map(c => c.body.resource).sort(),
+    ["agents/" + session, "app/old.js"]);
+  assert.equal(terminal.event_at_ms, 300);
+});
+
+test("a delayed SessionEnd cannot remove a resumed Codex session or its new holds (#271)", async () => {
+  const { createCoordinator } = await import("../src/local.js");
+  const c = createCoordinator();
+  const session = "codex:feedbeef";
+  const send = (event, at, extra = {}) => handle(ev(event, { memro_event_at_ms: at, status_only: true, ...extra }), cfg, "codex");
+  const active = () => c.routes["GET /coordination/active"]({})[1].claims;
+  serve((route, body) => c.routes[(body ? "POST " : "GET ") + route]?.(body || {})[1] || {});
+  await send("SessionEnd", 100);
+  assert.equal(active().find(row => row.session_id === session)?.status.state, "finished");
+  await send("SessionStart", 200, { source: "resume" });
+  await send("UserPromptSubmit", 300, { prompt: "Continue the migration" });
+  await send("PreToolUse", 400, { tool_name: "exec_command", tool_input: { cmd: "git status" } });
+  c.routes["POST /coordination/claim"]({ session_id: session, resource: "app/new.js" });
+  await send("SessionEnd", 150);
+  const rows = active().filter(row => row.session_id === session);
+  assert.deepEqual(rows.map(row => row.resource).sort(), ["agents/" + session, "app/new.js"]);
+  assert.equal(rows.find(row => row.status).status.state, "working");
+  assert.equal(rows.find(row => row.status).status.task, "Continue the migration");
+  await send("SessionEnd", 500);
+  assert.deepEqual(active().map(row => row.status?.state), ["finished"]);
+});
+
 test("a turn's end keeps the agent's plan; the session's end frees it", async () => {
   const session = "claude-code:plan0000";
   const held = [
