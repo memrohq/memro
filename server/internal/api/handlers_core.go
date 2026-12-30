@@ -646,7 +646,21 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			m.CreatedAt, m.LastAccessedAt, previous = created, created, created
 		}
 	}
-	if err := s.store.InsertMemories(r.Context(), memories); err != nil {
+	var insertErr error
+	if len(offlineIDs) == 0 {
+		insertErr = s.store.InsertMemories(r.Context(), memories)
+	} else {
+		memories, insertErr = s.store.InsertImportedMemories(r.Context(), memories)
+		if insertErr == nil && len(memories) == 0 {
+			batchReceipt(w, receipts)
+			return
+		}
+		totalTokens = 0
+		for _, m := range memories {
+			totalTokens += extension.EstimateTokens(m.Content)
+		}
+	}
+	if err := insertErr; err != nil {
 		slog.Error("store batch memories", "err", err, "count", len(memories))
 		httpError(w, http.StatusInternalServerError, "Failed to store batch memories")
 		return

@@ -1187,16 +1187,53 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 	return v, nil
 }
 
-// ImportedMemories identifies prior receipts within the authenticated account.
-// The primary key also prevents concurrent retries from inserting a second copy.
+// ImportedMemories returns prior receipts within this owner, including
+// archived IDs. Never return archived content or resurrect a deletion.
 func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
-	rows, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memories WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)
+    UNION ALL SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
 	if err != nil {
 		return nil, err
 	}
-	found := make(map[uuid.UUID]*domain.Memory, len(rows))
-	for i := range rows {
-		found[rows[i].ID] = &rows[i]
+	defer rows.Close()
+	found := make(map[uuid.UUID]*domain.Memory)
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = &domain.Memory{ID: id}
 	}
-	return found, nil
+	return found, rows.Err()
+}
+
+// COPY is atomic. If another machine won the insert after our receipt
+// check, remove exactly those IDs and retry only the still-new subset.
+func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Memory) ([]*domain.Memory, error) {
+	for len(pending) > 0 {
+		err := s.InsertMemories(ctx, pending)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			return pending, err
+		}
+		ids := make([]uuid.UUID, len(pending))
+		for i, m := range pending {
+			ids[i] = m.ID
+		}
+		known, lookupErr := s.ImportedMemories(ctx, pending[0].AgentID, pending[0].TenantID, ids)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(known) == 0 {
+			return nil, err
+		}
+		rest := pending[:0]
+		for _, m := range pending {
+			if known[m.ID] == nil {
+				rest = append(rest, m)
+			}
+		}
+		pending = rest
+	}
+	return nil, nil
 }

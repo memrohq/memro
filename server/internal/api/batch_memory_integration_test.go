@@ -331,4 +331,28 @@ func TestOfflineRetryAfterLostResponse(t *testing.T) {
 	if send(true, first)[0] == saved {
 		t.Fatal("different accounts shared an import ID")
 	}
+	ident, err := e.st.GetIdentity(t.Context(), a.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.st.ArchiveMemory(t.Context(), saved, a.id, ident.TenantID, "test", "removed"); err != nil {
+		t.Fatal(err)
+	}
+	if send(false, first)[0] != saved {
+		t.Fatal("missing archived receipt")
+	}
+	if count, err := e.st.CountMemories(t.Context(), a.id); err != nil || count != 1 {
+		t.Fatalf("archived memory was recreated: %d %v", count, err)
+	}
+	// Simulate a second uploader winning after the preflight receipt check.
+	prior, err := e.st.GetMemory(t.Context(), retry[0], a.id, ident.TenantID)
+	if err != nil || prior == nil {
+		t.Fatalf("missing original import: %v", err)
+	}
+	next := *prior
+	next.ID = uuid.New()
+	inserted, err := e.st.InsertImportedMemories(t.Context(), []*domain.Memory{prior, &next})
+	if err != nil || len(inserted) != 1 || inserted[0].ID != next.ID {
+		t.Fatalf("concurrent import: %v %v", inserted, err)
+	}
 }
