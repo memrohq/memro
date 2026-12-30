@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Terminal output for memro-cli: one visual language for the whole flow.
 //
 //   ┌  Memro connect  api.memro.co
@@ -7,7 +10,7 @@
 //   │
 //   └  Done.
 //
-// Every line is cut to the terminal width, so a frame that is redrawn always
+// Live lines are cut to the terminal width, so a frame that is redrawn always
 // takes exactly as many rows as it has lines (wrapped lines are what made
 // redraws drift and repeat titles).
 
@@ -44,8 +47,9 @@ export const S = {
   ok: "✔",
   radioOn: "●",
   radioOff: "○",
-  checkOn: "◉",
-  checkOff: "○",
+  // Squares for "pick any", dots for "pick one", so the two never look alike.
+  checkOn: "◼",
+  checkOff: "◻",
   cursor: "›",
 };
 
@@ -113,6 +117,9 @@ export const intro = (title, detail = "") =>
 export const gap = () => out(bar());
 /** A line inside the current section. */
 export const line = (s = "") => out(s ? `${bar()}  ${s}` : bar());
+// Commands appear after the picker closes. Let narrow terminals wrap
+// them naturally so a copy never contains a truncated command.
+export const command = (s) => process.stdout.write(`${bar()}    ${c.accent(s)}\n`);
 /** A finished step: its question and the answer under it. */
 export function answered(title, answer) {
   out(`${c.green(S.done)}  ${title}`);

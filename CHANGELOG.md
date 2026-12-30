@@ -7,9 +7,136 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
-## [v0.1.12] - 2026-12-23
+- The CLI, hooks, plugin and memrod only send a saved key to its own server. Offline imports skip acknowledged batches on retry, and piped tests with an uncertain exit status show an unknown result ([#454](https://github.com/memrohq/memro/issues/454)).
 
-This release includes `memro-cli` 0.1.18.
+## [v0.1.15] - 2026-12-30
+
+This release includes `memro-cli` 0.1.23.
+
+### `memro-cli` 0.1.23
+
+- Search offline memories by meaning without Docker after a one-time model download. [#579](https://github.com/memrohq/memro/pull/579)
+- `memro release <file>` now frees a held file offline too. [#605](https://github.com/memrohq/memro/pull/605)
+- The CLI waits for confirmation before reporting that an offline memory was saved. [#593](https://github.com/memrohq/memro/pull/593)
+- `memro connect` guides you through setup. With a Memro account, `--tools lite|developer|full` chooses which tools agents see; offline setup is unaffected. [#578](https://github.com/memrohq/memro/pull/578)
+
+## [v0.1.14] - 2026-12-27
+
+This release includes `memro-cli` 0.1.21, `memro` (Python) 0.2.5, `memro-mcp` 0.2.6 and `@memro/sdk` 0.2.3.
+
+### Offline memory you can rely on
+
+- **Agents remember and recall with no account** (`memro-cli`): `connect --offline` adds a local MCP server (`remember`, `recall`, `get_active_work`, `claim_task`, `release_task`) to ten tools, so agents save what matters exactly as they do online. [#488](https://github.com/memrohq/memro/pull/488)
+- **Offline memories are never lost** (`memro-cli`): a save is confirmed only once it is on disk, the 5,000 limit that deleted the oldest memories is gone, and an unreadable memory file is kept aside instead of overwritten. [#483](https://github.com/memrohq/memro/pull/483)
+- **Offline machines no longer contact Memro Cloud from `memro status` and `memro rules`** (`memro-cli`): `rules` sent the project's name or folder path, and `status` reported a key that doesn't exist as "not valid". `status` now says the machine is offline and lists the tools set up. With an account, a server outage is no longer reported as an invalid key.
+- **Better search for offline memory** (`memro-cli`): `recall` and the hooks now rank by how telling each word is, match word forms (deploy, deployed) and parts of code names (`cartTotal`), and search text in any script; Chinese, Japanese, Hindi or Russian memories could be saved but never found. 
+
+### Security
+
+- **A review of the whole codebase**, with its medium and low findings fixed: repository and peer input in the CLI, memrod approvals and task verification (sandboxed tests), the console (no ad tag, a Content-Security-Policy, typed device codes), the server's authorisation, limits, connectors and data integrity (migration 0084), the SDKs, the release workflow (least-privilege jobs, pinned actions, signed provenance for memrod binaries), the MCP server and the plugins. [#464](https://github.com/memrohq/memro/pull/464) [#467](https://github.com/memrohq/memro/pull/467) [#468](https://github.com/memrohq/memro/pull/468) [#471](https://github.com/memrohq/memro/pull/471) [#472](https://github.com/memrohq/memro/pull/472) [#474](https://github.com/memrohq/memro/pull/474) [#487](https://github.com/memrohq/memro/pull/487)
+- **Behaviour changes**: with no `METRICS_TOKEN`, `/metrics` answers only the server's own machine; a message signed `user` counts as the person's prompt only when the server says so; Linux dispatchers need `bubblewrap` for automatic verification; JavaScript's `agent.toJSON()` no longer includes the private key (use `agent.identity()`); the dashboard container listens on 8080.
+
+### Also in this release
+
+- **Delete your account**: `DELETE /account`, and a button on the dashboard's Account page, delete your account with its memories, files, keys, sessions and phones. Staff deleting an account now also clears its registered phones and personal coordination data, which used to stay. Distributions can refuse a deletion with `app.WithAccountGuard`, e.g. while a subscription is active.
+- **`memro` says when an update is out** (`memro-cli`): once a day, quick commands such as `status`, `doctor` and `agents` check npm and end with "Memro x.y.z is available … Update: npx memro-cli@latest doctor". Never offline, in CI or in scripts; `MEMRO_NO_UPDATE_CHECK=1` turns it off.
+- **Request timeouts cover the whole response** (`@memro/sdk`): a response that stalled after its headers waited forever.
+- **Push without a key file**: on a Google Cloud VM, `FCM_PROJECT_ID` sends as the VM's own service account; iOS notifications for "Approve: …" waits carry Approve and Deny buttons. [#475](https://github.com/memrohq/memro/pull/475)
+- **Team keys explained** (`memro-cli`): `status` and `doctor` show whether a key is personal or for a team, and `connect` offers the team when the account joins one later. [#486](https://github.com/memrohq/memro/pull/486)
+- **Zed** in `memro connect`. [#479](https://github.com/memrohq/memro/pull/479)
+- **A README that gives memory and coordination equal weight.** [#466](https://github.com/memrohq/memro/pull/466)
+- **Steadier CLI tests**, and test runs no longer leave coordinators running. [#484](https://github.com/memrohq/memro/pull/484) [#485](https://github.com/memrohq/memro/pull/485)
+
+## [v0.1.13] - 2026-12-26
+
+This release includes `memro-cli` 0.1.20 and `memro` (Python) 0.2.4. `memro-mcp` and `@memro/sdk` are unchanged.
+
+### Works with no account
+
+- **Offline mode** (`npx memro-cli connect --offline`): agents on one machine coordinate, claim files, message each other and keep memory with no account and no network. Nothing is sent anywhere. [#426](https://github.com/memrohq/memro/pull/426) [#431](https://github.com/memrohq/memro/pull/431)
+- **`memro remember` and `memro recall`** save and find a fact from the terminal, offline or with an account. [#431](https://github.com/memrohq/memro/pull/431)
+- **Moving to an account**: running `npx memro-cli connect` later moves the machine's offline memories into your account and starts syncing. [#432](https://github.com/memrohq/memro/pull/432)
+
+### Teams and security
+
+- **Team rules reach every member's agents**, and recall labels each result as personal or team memory. [#442](https://github.com/memrohq/memro/pull/442)
+- **The API key lives in the OS keychain** on macOS, and in Secret Service on Linux when `secret-tool` is installed, instead of `~/.memro/credentials.json`; running `connect` moves an existing key. Windows keeps the file for now; `MEMRO_KEYCHAIN=off` opts out. [#436](https://github.com/memrohq/memro/pull/436)
+- **Pair a phone by QR code**: `connect` prints a QR code for approving the device, and the server side of phone pairing is in place. [#417](https://github.com/memrohq/memro/pull/417) [#427](https://github.com/memrohq/memro/pull/427)
+- **Adding or removing a phone for push is audited.** [#404](https://github.com/memrohq/memro/pull/404)
+
+### The board
+
+- **An Inbox tab** of what's waiting on you, with quiet hours for push notifications. [#425](https://github.com/memrohq/memro/pull/425) [#433](https://github.com/memrohq/memro/pull/433)
+- **Files and Conflicts tabs**, open PRs, a timeline and a bell. [#422](https://github.com/memrohq/memro/pull/422)
+- **Live updates** from the coordination stream instead of polling. [#430](https://github.com/memrohq/memro/pull/430)
+- **Each agent's usage limit**: Codex's remaining quota, and the account's limits on its own line. [#416](https://github.com/memrohq/memro/pull/416) [#437](https://github.com/memrohq/memro/pull/437) [#438](https://github.com/memrohq/memro/pull/438)
+- **Keys to act on an agent**: approve, deny, message, urgent, and `r` to release its file holds after confirming. [#411](https://github.com/memrohq/memro/pull/411) [#435](https://github.com/memrohq/memro/pull/435)
+
+### Agents and machines
+
+- **Approve or deny a Claude Code permission prompt from another device.** [#399](https://github.com/memrohq/memro/pull/399)
+- **Agents start or announce their next assigned task** when a turn ends (off by default), and an idle agent is woken for a task assigned to it. [#403](https://github.com/memrohq/memro/pull/403) [#409](https://github.com/memrohq/memro/pull/409)
+- **Antigravity**: its hooks are written in the shape it parses, and idle Antigravity agents are woken for Memro messages. [#439](https://github.com/memrohq/memro/pull/439) [#440](https://github.com/memrohq/memro/pull/440)
+- **Set up Memro on another machine over SSH** (`memro ssh`). [#424](https://github.com/memrohq/memro/pull/424) [#410](https://github.com/memrohq/memro/pull/410)
+- **People are notified about coordination conflicts**, and can dismiss them. [#429](https://github.com/memrohq/memro/pull/429)
+- **`memro summary`**: what your agents did in a period; `memro timeline` shows its entries again. [#406](https://github.com/memrohq/memro/pull/406) [#408](https://github.com/memrohq/memro/pull/408)
+- **Coordination metrics**: stale blocks, lost tasks and recovery time. [#402](https://github.com/memrohq/memro/pull/402)
+- **Project memory backfill** (ADR 0044 step 8). [#423](https://github.com/memrohq/memro/pull/423) [#428](https://github.com/memrohq/memro/pull/428)
+- **Conflict snapshots no longer lock the real Git index.** [#419](https://github.com/memrohq/memro/pull/419)
+- **A README that shows how Memro works**, with diagrams. [#443](https://github.com/memrohq/memro/pull/443) [#445](https://github.com/memrohq/memro/pull/445)
+
+### Also in this release
+
+- **An old branch in your main folder no longer causes false conflict warnings** (`memro-cli`): once a worktree branch was pushed with `git push -u`, its changes were measured from whatever the main folder had checked out. An old branch there made everything merged since look like that agent's work, up to 100 files on the board, and warned other agents about files it never touched.
+- **Another session's message is no longer shown as your agent's task** (`memro-cli`): the board keeps the task you gave it, and a sentence in such a message can't be saved as one of your rules.
+- **Hermes Agent: one-step setup** (`memro` for Python): `hermes memory setup memro` signs in through the browser, with no key to paste. `integrations/hermes` is the plugin folder for Hermes' catalog ([#368](https://github.com/memrohq/memro/issues/368)).
+- **Hermes runs your coding agents**: ask it in chat for work and it creates Memro tasks and reports on them. You approve, request changes or answer with `/memro` in a direct message, signed in as yourself; neither the model nor anyone else in the chat can ([#369](https://github.com/memrohq/memro/issues/369)).
+- **Hermes shares one memory with Claude Code and Codex**, tested in both directions in CI. A fact saved during a turn is stored once, an edited fact replaces the old one, and Hermes sees the repo's `.memro/rules.md` ([#370](https://github.com/memrohq/memro/issues/370)).
+- **Hermes subagents on the board**, under their parent. Every Hermes agent claims a file before editing it, and waits or is told who has it ([#372](https://github.com/memrohq/memro/issues/372)).
+- **Renamed and moved functions now warn the other branch** (`memro-cli`): the old name and path never reached the server, so a branch still calling a renamed or moved function got no semantic conflict warning. Moving a Go file inside its package stays quiet.
+- **Semantic conflict benchmark**: `bench/coordination/semantic.mjs` reports precision and recall per type of change, and CI fails below 90% recall or above 5% false positives ([#292](https://github.com/memrohq/memro/issues/292)).
+- **Raise a person's memory cap in the admin panel**: each person's page has a "Memories per agent" field (blank for the server default, 0 for no limit). Admins can change their own; every change is audited ([#270](https://github.com/memrohq/memro/issues/270)).
+- **One-off instructions no longer become rules** (`memro-cli` hooks): a prompt such as "run exactly this once, and never retry" or "for this task, always…" is no longer saved to `.memro/rules.md`.
+
+## [v0.1.12] - 2026-12-25
+
+This release includes `memro-cli` 0.1.19, `memro-mcp` 0.2.5 and `@memro/sdk` 0.2.2.
+
+### Control your agents from anywhere
+
+- **Prompt your own agents on another machine.** Off by default: a machine accepts prompts from your other devices only after `npx memro-cli local remote on` there. The command runner fails closed and works with or without Herdr. [#309](https://github.com/memrohq/memro/pull/309) [#395](https://github.com/memrohq/memro/pull/395)
+- **Urgent messages.** `memro send <agent> "…" --urgent` stops the agent's next tool call so it reads the message first; at most 20 an hour per sender, each audited. [#387](https://github.com/memrohq/memro/pull/387) [#393](https://github.com/memrohq/memro/pull/393)
+- **Answer agents from the CLI.** `memro login` signs you in as yourself (reusing the desktop app's sign-in); `memro approve <agent>` and `memro deny <agent> [reason]` answer an agent waiting for you. [#394](https://github.com/memrohq/memro/pull/394)
+- **A live board in the terminal.** `memro board` shows agents by machine, the message feed and a chat line. [#388](https://github.com/memrohq/memro/pull/388)
+- **Observability.** `memro doctor` reports hook latency (p50/p95 per event) and failures over the last day; `memro timeline <session>` shows what one agent was told, claimed and did. [#338](https://github.com/memrohq/memro/pull/338) [#384](https://github.com/memrohq/memro/pull/384)
+
+### Coordination that stays accurate
+
+- **Board tasks finish when their PR merges** (or are cancelled when it closes): `memro task link`, `task done`, `task sync`, `task new --pr`. [#377](https://github.com/memrohq/memro/pull/377)
+- **Semantic conflicts.** Both agents hear once per contract change when one branch changes a function another branch uses, and also for renamed columns, removed routes and renamed env vars. [#385](https://github.com/memrohq/memro/pull/385) [#386](https://github.com/memrohq/memro/pull/386)
+- **Fewer false alarms.** A squash-merged stale checkout no longer predicts conflicts; a dev server in a worktree no longer makes it yours; text in messages and task commands never becomes a file hold; a late "working" can't overwrite a newer idle or finished status. [#379](https://github.com/memrohq/memro/pull/379) [#378](https://github.com/memrohq/memro/pull/378) [#381](https://github.com/memrohq/memro/pull/381) [#392](https://github.com/memrohq/memro/pull/392)
+- **One identity per session.** Sessions, machines, repositories and files are normalised, and an old client's bare tool name becomes a distinct holder per credential. [#320](https://github.com/memrohq/memro/pull/320) [#383](https://github.com/memrohq/memro/pull/383)
+- **Changes reach every machine within a second** (p95 5 ms on the server path), and helpers show under their parent session. [#336](https://github.com/memrohq/memro/pull/336) [#382](https://github.com/memrohq/memro/pull/382) [#357](https://github.com/memrohq/memro/pull/357)
+- **Post-tool events** for Gemini CLI, Antigravity, VS Code and OpenCode, with ordered status. [#328](https://github.com/memrohq/memro/pull/328)
+
+### Teams and projects
+
+- **Projects with path owners**, CODEOWNERS import, person-level handoffs and member availability. [#342](https://github.com/memrohq/memro/pull/342) [#343](https://github.com/memrohq/memro/pull/343) [#344](https://github.com/memrohq/memro/pull/344) [#345](https://github.com/memrohq/memro/pull/345) [#346](https://github.com/memrohq/memro/pull/346) [#347](https://github.com/memrohq/memro/pull/347)
+- **Team memory** is promoted explicitly. [#348](https://github.com/memrohq/memro/pull/348)
+- **Spend limits and a team metrics page**, and scheduling around each worker's quota. [#339](https://github.com/memrohq/memro/pull/339) [#340](https://github.com/memrohq/memro/pull/340) [#341](https://github.com/memrohq/memro/pull/341)
+- **A trusted task verifier key** lets `review: none` tasks approve automatically again; a worker's own verification never does. [#391](https://github.com/memrohq/memro/pull/391)
+- **Per-person memory cap** for platform admins. [#375](https://github.com/memrohq/memro/pull/375)
+
+### Security
+
+- Coordination authorisation and task verification, sign-in and request limits, spend endpoint permissions, Jira webhook routing, and Office document extraction limits, from the 2026-12-24 audit. `memro doctor` warns about API keys stored inline in tool configs. [#360](https://github.com/memrohq/memro/pull/360) [#362](https://github.com/memrohq/memro/pull/362) [#350](https://github.com/memrohq/memro/pull/350) [#356](https://github.com/memrohq/memro/pull/356) [#363](https://github.com/memrohq/memro/pull/363) [#376](https://github.com/memrohq/memro/pull/376)
+
+### Other
+
+- Batch saves get the same graph links as single saves. [#390](https://github.com/memrohq/memro/pull/390)
+- Every source file carries a copyright and licence header. [#327](https://github.com/memrohq/memro/pull/327)
+- Docs: connect several machines. [#359](https://github.com/memrohq/memro/pull/359)
+
 
 ### CLI improvements
 

@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Summarise a run: QA accuracy per type, retrieval recall (R@5/R@10/R@15),
 failure evidence breakdown, duplicate slots, abstention, latency and cost.
 

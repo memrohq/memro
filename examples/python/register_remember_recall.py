@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """
 Complete runnable example for Memro Python SDK:
   1. Register identity (or connect from environment / API key)

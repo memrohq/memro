@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -14,7 +17,7 @@ process.env.XDG_CONFIG_HOME = path.join(HOME, ".config");
 process.env.CODEX_HOME = path.join(HOME, ".codex");
 process.env.MEMRO_NO_CLAUDE_CLI = "1";
 
-const { CLIENTS, MCP_REMOTE_VERSION, MEMORY_TOOLS, allowMemoryTools, findClient, hookSettingsFile, installHooks, removeHooks, removeMemoryTools, stripCodexServer, withSession } = await import("../src/clients.js");
+const { BOARD_COMMAND_CONTENT, BOARD_COMMAND_MARKER, CLIENTS, MCP_REMOTE_VERSION, MEMORY_TOOLS, allowMemoryTools, boardCommandFile, findClient, hookSettingsFile, installBoardCommand, installHooks, removeBoardCommand, removeHooks, removeMemoryTools, stripCodexServer, withSession } = await import("../src/clients.js");
 const conn = { mcpUrl: "https://mcp.memro.co/mcp", apiKey: "memro_sk_test" };
 
 beforeEach(() => {
@@ -26,7 +29,8 @@ test("every client adds and removes Memro without touching other servers", () =>
     if (c.id === "codex") continue;
     const file = c.file();
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const key = c.id === "opencode" ? "mcp" : c.id === "vscode" ? "servers" : "mcpServers";
+    const SERVER_KEYS = { opencode: "mcp", vscode: "servers", zed: "context_servers" };
+    const key = SERVER_KEYS[c.id] || "mcpServers";
     fs.writeFileSync(file, JSON.stringify({ theme: "dark", [key]: { other: { url: "x" } } }));
     c.add(conn);
     const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -45,7 +49,7 @@ test("client entries use each tool's format", () => {
     const c = findClient(id);
     c.add(conn);
     const cfg = JSON.parse(fs.readFileSync(c.file(), "utf8"));
-    return (cfg.mcpServers || cfg.servers || cfg.mcp).memro;
+    return (cfg.mcpServers || cfg.servers || cfg.mcp || cfg.context_servers).memro;
   };
   assert.deepEqual(entry("claude-code"), { type: "http", url: conn.mcpUrl, headers: { Authorization: "Bearer memro_sk_test" } });
   assert.equal(entry("antigravity").serverUrl, conn.mcpUrl);
@@ -55,6 +59,7 @@ test("client entries use each tool's format", () => {
   assert.equal(entry("vscode").type, "http");
   assert.equal(entry("cursor").url, conn.mcpUrl);
   assert.equal(entry("claude-desktop").command, "npx");
+  assert.deepEqual(entry("zed"), { source: "custom", url: conn.mcpUrl, headers: { Authorization: "Bearer memro_sk_test" } });
 });
 
 test("codex config.toml keeps other settings and replaces an old Memro block", () => {
@@ -139,14 +144,49 @@ test("Windsurf counts as installed only when the app or its command exists", () 
   assert.equal(windsurf.supportsScope("project"), false, "Windsurf has no per-project MCP config");
 });
 
-test("each tool's MCP URL carries its own coordination session", () => {
-  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity");
-  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code");
-  // A session the user set by hand is kept.
-  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine", "cursor"), "https://mcp.memro.co/mcp?session_id=mine");
+test("Zed adds and removes context_servers.memro and detects settings or binary", () => {
+  const zed = findClient("zed");
+  assert.equal(zed.supportsScope("user"), true);
+  assert.equal(zed.supportsScope("project"), false, "Zed settings.json is user-level");
+
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = path.join(HOME, "bin");
+    assert.equal(zed.detect(), false);
+
+    zed.add(conn);
+    const cfg = JSON.parse(fs.readFileSync(zed.file(), "utf8"));
+    assert.deepEqual(cfg.context_servers.memro, {
+      source: "custom",
+      url: conn.mcpUrl,
+      headers: { Authorization: "Bearer memro_sk_test" },
+    });
+    assert.equal(zed.detect(), true, "existing settings.json detects Zed");
+
+    assert.equal(zed.remove(), true);
+    const afterRemove = JSON.parse(fs.readFileSync(zed.file(), "utf8"));
+    assert.equal(afterRemove.context_servers.memro, undefined);
+    assert.equal(zed.remove(), false);
+
+    fs.rmSync(zed.file());
+    assert.equal(zed.detect(), false);
+    fs.mkdirSync(path.join(HOME, "bin"));
+    const exe = path.join(HOME, "bin", process.platform === "win32" ? "zed.EXE" : "zed");
+    fs.writeFileSync(exe, "", { mode: 0o755 });
+    assert.equal(zed.detect(), true, "zed command on PATH");
+  } finally {
+    process.env.PATH = savedPath;
+  }
+});
+
+test("each tool's MCP URL carries its own coordination session and the developer tool set", () => {
+  assert.equal(withSession("https://mcp.memro.co/mcp", "antigravity"), "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
+  assert.equal(withSession("http://127.0.0.1:8080/mcp?x=1", "claude-code"), "http://127.0.0.1:8080/mcp?x=1&session_id=claude-code&tools=developer");
+  // A session or tool set the user set by hand is kept.
+  assert.equal(withSession("https://mcp.memro.co/mcp?session_id=mine&tools=full", "cursor"), "https://mcp.memro.co/mcp?session_id=mine&tools=full");
   findClient("antigravity").add({ ...conn, mcpUrl: withSession(conn.mcpUrl, "antigravity") });
   const cfg = JSON.parse(fs.readFileSync(findClient("antigravity").file(), "utf8"));
-  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity");
+  assert.equal(cfg.mcpServers.memro.serverUrl, "https://mcp.memro.co/mcp?session_id=antigravity&tools=developer");
 });
 
 // --- Pre-approved memory tools (Claude Code permissions.allow) -------------------
@@ -277,4 +317,59 @@ test("Codex registers and removes edit and Bash post-tool hooks", () => {
   assert.equal(removeHooks({ tool: "codex" }), true);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PostToolUse, undefined);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).hooks?.PermissionRequest, undefined);
+});
+
+test("/memro command: installs and removes for Claude Code and Codex in user and project scope", () => {
+  const project = path.join(HOME, "work", "app");
+  fs.mkdirSync(project, { recursive: true });
+
+  assert.equal(boardCommandFile("user", project, "cursor"), null);
+
+  for (const [tool, userFile, projectFile] of [
+    ["claude-code", path.join(HOME, ".claude", "commands", "memro.md"), path.join(project, ".claude", "commands", "memro.md")],
+    ["codex", path.join(HOME, ".agents", "skills", "memro", "SKILL.md"), path.join(project, ".agents", "skills", "memro", "SKILL.md")],
+  ]) {
+    assert.equal(boardCommandFile("user", project, tool), userFile);
+    assert.equal(boardCommandFile("project", project, tool), projectFile);
+
+    const added = installBoardCommand({ scope: "user", cwd: project, tool });
+    assert.deepEqual(added, { file: userFile, status: "added" });
+    const body = fs.readFileSync(userFile, "utf8");
+    assert.ok(body.includes("npx memro-cli board"), tool);
+    assert.ok(body.includes("npx memro-cli agents"), tool);
+    assert.ok(body.includes(BOARD_COMMAND_MARKER), tool);
+    if (tool === "codex") assert.match(body, /^---\nname: memro\ndescription: .+\n---/);
+
+    assert.deepEqual(installBoardCommand({ scope: "user", cwd: project, tool }), { file: userFile, status: "unchanged" });
+
+    // An older Memro-managed command file is updated in place.
+    fs.writeFileSync(userFile, `${BOARD_COMMAND_MARKER}\nold\n`);
+    assert.deepEqual(installBoardCommand({ scope: "user", cwd: project, tool }), { file: userFile, status: "updated" });
+    assert.equal(fs.readFileSync(userFile, "utf8"), BOARD_COMMAND_CONTENT);
+
+    // Project scope writes to the project directory.
+    assert.deepEqual(installBoardCommand({ scope: "project", cwd: project, tool }), { file: projectFile, status: "added" });
+    assert.equal(fs.existsSync(projectFile), true);
+
+    assert.equal(removeBoardCommand({ scope: "user", cwd: project, tool }), true);
+    assert.equal(fs.existsSync(userFile), false);
+    assert.equal(removeBoardCommand({ scope: "user", cwd: project, tool }), false);
+    assert.equal(removeBoardCommand({ scope: "project", cwd: project, tool }), true);
+    assert.equal(fs.existsSync(projectFile), false);
+  }
+});
+
+test("/memro command: leaves a user-written command file untouched", () => {
+  const file = boardCommandFile("user", HOME, "claude-code");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "My custom /memro prompt\n");
+
+  assert.deepEqual(installBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }), { file, status: "kept-own" });
+  assert.equal(fs.readFileSync(file, "utf8"), "My custom /memro prompt\n");
+  assert.equal(removeBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }), false);
+  assert.equal(fs.readFileSync(file, "utf8"), "My custom /memro prompt\n");
+  fs.writeFileSync(file, "");
+  assert.equal(installBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }).status, "kept-own");
+  assert.equal(removeBoardCommand({ scope: "user", cwd: HOME, tool: "claude-code" }), false);
+  assert.equal(fs.readFileSync(file, "utf8"), "");
 });

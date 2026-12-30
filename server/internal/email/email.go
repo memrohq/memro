@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package email sends Memro's emails (today: sign-in codes) over SMTP, as
 // multipart plain text + HTML.
 package email

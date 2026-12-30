@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package extract pulls structure out of memory text: event dates, entity
 // tags, atomic facts, file types and PDF text.
 package extract

@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import asyncio
 from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client

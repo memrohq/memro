@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """The remember tools pass the caller's memory type through, and leave it out
 when the caller does, so the server classifies the memory."""
 import os

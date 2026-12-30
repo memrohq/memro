@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
@@ -37,8 +40,8 @@ test("a toggles all, enter confirms, escape and ctrl-c cancel", () => {
 test("render shows the selection, the cursor and hints", () => {
   const lines = render(initialState(items), "Pick").map(strip);
   assert.match(lines[0], /Pick/);
-  assert.ok(lines.some((l) => l.includes("› ◉ Claude Code")));
-  assert.ok(lines.some((l) => l.includes("○ Cursor  not detected")));
+  assert.ok(lines.some((l) => l.includes("› ◼ Claude Code")));
+  assert.ok(lines.some((l) => l.includes("◻ Cursor  not detected")));
   assert.match(lines.at(-1), /2 selected/);
 });
 
@@ -116,3 +119,12 @@ test("promptText asks a question and returns trimmed text", async () => {
   assert.equal(await prom, "memro_sk_prompt_test");
 });
 
+
+test("left and backspace go back a step only when the caller allows it", async () => {
+  const { reduce, reduceSingle, initialState, initialSingleState } = await import("../src/picker.js");
+  for (const name of ["left", "backspace"]) {
+    assert.equal(reduceSingle({ ...initialSingleState([{ label: "a" }, { label: "b" }]), canBack: true }, { name }).back, true);
+    assert.equal(reduce({ ...initialState([{ label: "a" }]), canBack: true }, { name }).back, true);
+    assert.equal(reduceSingle(initialSingleState([{ label: "a" }]), { name }).back, undefined, "the first question has no back");
+  }
+});

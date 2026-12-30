@@ -1,4 +1,5 @@
-// Required Notice: Copyright 2026 Memro (https://memro.co)
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 package store
 
 import (
@@ -16,6 +17,7 @@ import (
 
 var ErrCommandPayloadConflict = errors.New("command_id was already used with a different payload")
 var ErrCommandNotFound = errors.New("command not found for this machine")
+var ErrMachineRunnerBound = errors.New("machine already has a fresh command runner binding")
 
 type QueuedCommand struct {
 	Payload      json.RawMessage
@@ -64,13 +66,31 @@ func (s *Store) MachineSyncAgent(ctx context.Context, scope, machine string) (ag
 	return agentID, runnerKeyID, err == nil, err
 }
 
+// CommandsQueued reports whether a machine has commands it has not pulled yet,
+// so its coordinator only starts the runner when there is work.
+func (s *Store) CommandsQueued(ctx context.Context, scope, machine string) (bool, error) {
+	var queued bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM coordination_commands
+		WHERE scope_key=$1 AND machine_id=$2 AND status='queued' AND expires_at>NOW())`, scope, normalizeCommandMachine(machine)).Scan(&queued)
+	return queued, err
+}
+
 // BindMachineRunner keeps command credentials separate from the machine's
 // presence rows, which remain shared with the local coordinator protocol.
 func (s *Store) BindMachineRunner(ctx context.Context, scope, machine, agentID string, runnerKeyID uuid.UUID) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO coordination_machine_command_keys(scope_key,machine_id,agent_id,runner_key_id,updated_at)
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO coordination_machine_command_keys(scope_key,machine_id,agent_id,runner_key_id,updated_at)
 		VALUES ($1,$2,$3,$4,NOW()) ON CONFLICT (scope_key,machine_id) DO UPDATE
-		SET agent_id=EXCLUDED.agent_id,runner_key_id=EXCLUDED.runner_key_id,updated_at=NOW()`, scope, normalizeCommandMachine(machine), agentID, runnerKeyID)
-	return err
+		SET agent_id=EXCLUDED.agent_id,runner_key_id=EXCLUDED.runner_key_id,updated_at=NOW()
+		WHERE coordination_machine_command_keys.updated_at <= NOW()-$5::interval
+		   OR (coordination_machine_command_keys.agent_id=EXCLUDED.agent_id AND coordination_machine_command_keys.runner_key_id=EXCLUDED.runner_key_id)`,
+		scope, normalizeCommandMachine(machine), agentID, runnerKeyID, PresenceFresh)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrMachineRunnerBound
+	}
+	return nil
 }
 
 // EnqueueCommand is idempotent for a sender and command ID. The payload hash

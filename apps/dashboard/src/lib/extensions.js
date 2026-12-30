@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * Optional views a deployment adds to the dashboard without changing its
  * code. They are listed in /extensions.json (same origin):

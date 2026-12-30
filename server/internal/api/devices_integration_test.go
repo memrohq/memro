@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 import (
@@ -36,5 +39,17 @@ func TestDevicesRegisterAndRemove(t *testing.T) {
 	e.must(204, code, b, "remove")
 	if ts := tokens(); len(ts) != 0 {
 		t.Fatalf("tokens after remove = %v", ts)
+	}
+	// Adding or removing a phone is audited, without the push token.
+	var registered, unregistered, leaked int
+	if err := e.st.Pool.QueryRow(context.Background(), `SELECT
+		count(*) FILTER (WHERE action = 'device.push.register' AND after->>'platform' = 'ios'),
+		count(*) FILTER (WHERE action = 'device.push.unregister'),
+		count(*) FILTER (WHERE concat(resource_id, before::text, after::text, reason) LIKE '%phone-1%')
+		FROM audit_log WHERE agent_id = $1`, agent.id).Scan(&registered, &unregistered, &leaked); err != nil {
+		t.Fatal(err)
+	}
+	if registered != 2 || unregistered != 1 || leaked != 0 {
+		t.Fatalf("audit register=%d unregister=%d token leaks=%d, want 2, 1, 0", registered, unregistered, leaked)
 	}
 }

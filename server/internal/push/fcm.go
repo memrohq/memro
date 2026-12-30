@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package push sends phone notifications through Firebase Cloud Messaging
 // (HTTP v1), which reaches Android directly and iPhones through APNs.
 package push
@@ -78,6 +81,19 @@ func NewFCM(serviceAccountJSON string) (*FCM, error) {
 
 // accessToken returns an OAuth token for FCM, cached until five minutes
 // before it expires (Google issues them for an hour).
+// metadataTokenURL is where a Google Cloud VM gets its service account's tokens.
+const metadataTokenURL = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+
+// NewFCMFromMetadata sends as the Google Cloud VM's own service account, which
+// needs permission to send FCM messages in projectID. No key file is involved.
+func NewFCMFromMetadata(projectID string) *FCM {
+	return &FCM{
+		projectID: projectID, tokenURI: metadataTokenURL,
+		sendURL: "https://fcm.googleapis.com/v1/projects/" + url.PathEscape(projectID) + "/messages:send",
+		client:  &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
 func (f *FCM) accessToken(ctx context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -85,6 +101,14 @@ func (f *FCM) accessToken(ctx context.Context) (string, error) {
 		return f.access, nil
 	}
 	now := time.Now()
+	if f.key == nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.tokenURI, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Metadata-Flavor", "Google")
+		return f.exchange(req, now)
+	}
 	enc := base64.RawURLEncoding
 	header := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 	claims, _ := json.Marshal(map[string]any{
@@ -103,6 +127,11 @@ func (f *FCM) accessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return f.exchange(req, now)
+}
+
+// exchange makes a token request and keeps the token until shortly before it expires.
+func (f *FCM) exchange(req *http.Request, now time.Time) (string, error) {
 	res, err := f.client.Do(req)
 	if err != nil {
 		return "", err
@@ -129,11 +158,16 @@ func (f *FCM) Send(ctx context.Context, token, title, body string, data map[stri
 	if err != nil {
 		return err
 	}
+	aps := map[string]string{"sound": "default"}
+	// data["category"] picks the iOS buttons shown on the notification (Approve, Deny).
+	if category := data["category"]; category != "" {
+		aps["category"] = category
+	}
 	msg, _ := json.Marshal(map[string]any{"message": map[string]any{
 		"token":        token,
 		"notification": map[string]string{"title": title, "body": body},
 		"data":         data,
-		"apns":         map[string]any{"payload": map[string]any{"aps": map[string]string{"sound": "default"}}},
+		"apns":         map[string]any{"payload": map[string]any{"aps": aps}},
 	}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.sendURL, bytes.NewReader(msg))
 	if err != nil {

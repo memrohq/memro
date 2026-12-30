@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Command memro-api runs the community edition of the Memro HTTP API.
 package main
 
@@ -17,6 +20,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "local-init" {
+		if err := runLocalInit(); err != nil {
+			slog.Error("local setup failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	_ = godotenv.Load()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel()})))
 

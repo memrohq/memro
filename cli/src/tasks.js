@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import fs from "node:fs";
 import { spawnSync } from "./child.js";
 
@@ -15,8 +18,47 @@ function defaultTargetBranch(cwd) {
   throw new Error("Couldn't determine the repo's target branch; pass --base <branch|commit>.");
 }
 
+const OPEN_TASK = new Set(["queued", "ready", "blocked", "needs_attention"]);
+const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
+
+/** A GitHub PR's state from gh: { state: MERGED|CLOSED|OPEN, commit }, or null when gh can't tell. */
+export function githubPRState(url) {
+  const r = spawnSync("gh", ["pr", "view", url, "--json", "state,mergeCommit"], { encoding: "utf8", timeout: 15000 });
+  if (r.status !== 0) return null;
+  try {
+    const data = JSON.parse(r.stdout);
+    return { state: data.state, commit: data.mergeCommit?.oid || "" };
+  } catch {
+    return null;
+  }
+}
+
+/** Finish open tasks whose linked PR merged (completed) or closed unmerged (cancelled) (#324). */
+export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25 } = {}) {
+  const query = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+  const res = await fetchImpl(`${api}/coordination/tasks${query}`, { headers: { Authorization: `Bearer ${key}` } });
+  if (!res.ok) return [];
+  const data = await res.json();
+  const finished = [];
+  const tasks = (data?.tasks || []).filter((t) => OPEN_TASK.has(t.state) && PR_URL.test(t.result?.pr_url || "")).slice(0, limit);
+  for (const task of tasks) {
+    const pr = prState(task.result.pr_url);
+    if (pr?.state !== "MERGED" && pr?.state !== "CLOSED") continue;
+    const body = pr.state === "MERGED"
+      ? { state: "completed", pr_url: task.result.pr_url, ...(pr.commit ? { merge_commit: pr.commit } : {}) }
+      : { state: "cancelled", pr_url: task.result.pr_url, note: "PR closed without merging" };
+    const done = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(task.id)}/finish`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (done.ok) finished.push({ id: task.id, title: task.title, state: body.state, pr: task.result.pr_url });
+  }
+  return finished;
+}
+
 /** Parse and execute the public task command against /coordination/tasks. */
-export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, fetchImpl = fetch, out = console.log } = {}) {
+// `session` names the agent running the command, so the server can tell it
+// when a task it handed out is done and tell its worker the review (#492).
+export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log, warn = console.error } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -24,7 +66,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     try {
       response = await fetchImpl(`${api}/coordination/tasks${route}`, {
         method,
-        headers: { Authorization: `Bearer ${requestKey}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+        headers: { Authorization: `Bearer ${requestKey}`, ...(session && requestKey === key ? { "X-Session-Id": session } : {}), ...(json ? { "Content-Type": "application/json" } : {}) },
         ...(json ? { body: JSON.stringify(json) } : {}),
       });
     } catch (err) {
@@ -43,7 +85,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
   };
   const humanKey = () => {
     const token = humanToken;
-    if (!token) throw new Error("This action needs MEMRO_HUMAN_SESSION_TOKEN from a signed-in human session; agent API keys cannot answer, review, or recover tasks.");
+    if (!token) throw new Error("This needs you signed in as yourself: run `npx memro-cli login` (or set MEMRO_HUMAN_SESSION_TOKEN). Agent API keys cannot answer, review or recover tasks.");
     return token;
   };
 
@@ -76,7 +118,6 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     if (options.brief.startsWith("@")) options.brief = fs.readFileSync(options.brief.slice(1), "utf8");
     if (!options.brief.trim()) throw new Error("Task brief cannot be empty");
     if (options.review && !["human", "agent", "none"].includes(options.review)) throw new Error("--review must be human, agent or none");
-    if (options.review === "agent" && !options.reviewer) options.review = "human";
     if (options.assignee?.startsWith("any:") && !options.requires?.tool) {
       (options.requires ||= {}).tool = options.assignee.slice(4);
     }
@@ -144,8 +185,21 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return result;
   }
 
+  if (verb === "sync") {
+    const finished = await syncTaskPRs({ api, key, fetchImpl });
+    out(finished.length ? finished.map((t) => `${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (${t.pr})`).join("\n") : "No linked PRs have merged or closed.");
+    return finished;
+  }
+
   const id = args.shift();
   if (!id) throw new Error(`Usage: memro task ${verb || "<list|show|answer|approve|changes>"} <id> [value]`);
+  if (verb === "suggest") {
+    if (args.length || !/^tsk_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Usage: memro task suggest <id>");
+    const result = await call(`/${encodeURIComponent(id)}?suggest=true`);
+    if (!Array.isArray(result?.suggestions)) throw new Error("This server does not support task suggestions.");
+    out(result);
+    return result;
+  }
   if (verb === "show") {
     const result = await call(`/${encodeURIComponent(id)}`);
     out(result);
@@ -157,6 +211,60 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     if (!attemptID) throw new Error(`Task ${id} has no current attempt; refresh the task and retry.`);
     return attemptID;
   };
+  if (verb === "link") {
+    const url = args.shift();
+    if (!url || !PR_URL.test(url)) throw new Error("Usage: memro task link <id> <https://github.com/owner/repo/pull/N>");
+    const result = await call(`/${encodeURIComponent(id)}`, { method: "PUT", json: { pr_url: url } });
+    out(result);
+    return result;
+  }
+  // Finishing the task notifies its creator. Retry only the separate,
+  // deduplicated promotion so a temporary error cannot resend that notice.
+  const saveDecisions = async (retry) => {
+    const response = await fetchImpl(`${api}/coordination/working-memory/finish`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: id, ...(project ? { project_id: project } : {}) }),
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (response?.status === 404 && (await response.text()).trim() === "No working memory for that key") {
+      if (retry) throw new Error("No working memory remains for this task.");
+      return;
+    }
+    if (!response?.ok) throw new Error(response ? `HTTP ${response.status}` : "connection failed");
+    const receipt = await response.json().catch(() => null);
+    if (!Number.isSafeInteger(receipt?.promoted) || receipt.promoted < 0) throw new Error("No decision save receipt.");
+    return receipt;
+  };
+  if (verb === "retry-decisions") {
+    if (args.length || !/^tsk_\w+$/.test(id)) throw new Error("Usage: memro task retry-decisions <id>");
+    const task = await call(`/${id}`);
+    if (!["completed", "cancelled"].includes(task?.state)) throw new Error("Only a finished task can retry saving decisions.");
+    const saved = await saveDecisions(true);
+    out(saved);
+    return saved;
+  }
+  if (verb === "done") {
+    const json = { state: "completed" };
+    for (let i = 0; i < args.length; i++) {
+      const name = args[i];
+      if (name === "--cancel") { json.state = "cancelled"; continue; }
+      const value = args[++i];
+      if (!["--pr", "--commit", "--note"].includes(name)) throw new Error(`Unexpected task done argument: ${name}`);
+      if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
+      if (name === "--pr") json.pr_url = value;
+      else if (name === "--commit") json.merge_commit = value;
+      else json.note = value;
+    }
+    const result = await call(`/${encodeURIComponent(id)}/finish`, { method: "POST", json });
+    if (/^tsk_\w+$/.test(id)) {
+      try { await saveDecisions(false); }
+      catch {
+        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`memro task retry-decisions ${id}\`.`);
+      }
+    }
+    out(result);
+    return result;
+  }
   if (verb === "answer") {
     const answer = args.join(" ").trim();
     if (!answer) throw new Error('Usage: memro task answer <id> "<text>"');
@@ -168,7 +276,8 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
   }
   if (verb === "approve" || verb === "changes") {
     const note = args.join(" ").trim();
-    const requestKey = humanKey();
+    // An agent may send back a review "agent" task it created; approving is a person's.
+    const requestKey = verb === "changes" && !humanToken && session ? key : humanKey();
     const attempt_id = await currentAttemptID();
     const result = await call(`/${encodeURIComponent(id)}/review`, {
       method: "POST",
@@ -179,6 +288,14 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     return result;
   }
   if (verb === "recover") {
+    if (!args.length) {
+      const preview = await call(`/${encodeURIComponent(id)}/recover`);
+      if (preview.suggest_retry === true && /^tsk_[a-zA-Z0-9]+$/.test(id) && /^att_[a-zA-Z0-9]+$/.test(preview.attempt_id)) {
+        preview.retry_command = `memro task recover ${id} --action retry --attempt-id ${preview.attempt_id}`;
+      }
+      out(preview);
+      return preview;
+    }
     let action = "", attemptId = "", note = "";
     for (let i = 0; i < args.length; i++) {
       const name = args[i];
@@ -194,5 +311,5 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     out(result);
     return result;
   }
-  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, answer, approve or changes.`);
+  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, link, done, sync, answer, approve or changes.`);
 }

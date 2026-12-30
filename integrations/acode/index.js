@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 (function() {
     const PLUGIN_ID = 'memro-mcp';
     const DEFAULT_IP = 'localhost';
@@ -48,10 +51,15 @@
         }
     };
 
+    // Code and chat go to this address: keep the scheme the user typed, and use
+    // https for anything that isn't this phone or the local network.
     const buildFullUrl = (input) => {
-        let clean = input?.trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
+        const typed = input?.trim() || '';
+        let clean = typed.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
         if (!clean || clean.length < 3) clean = DEFAULT_IP;
-        return `http://${clean}:${PORT}`;
+        const local = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(clean) || clean.endsWith('.local');
+        const scheme = /^https:\/\//i.test(typed) || !local ? 'https' : 'http';
+        return `${scheme}://${clean}:${PORT}`;
     };
 
     let currentBackendUrl = buildFullUrl(localStorage.getItem('memro-ai-ip'));
@@ -211,13 +219,21 @@ Rules:
 
     const escapeRegExp = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    /** Lists what a batch of tool calls will change and asks before doing it. */
+    /** Shows text to approve; what doesn't fit is named as not shown, never dropped silently. */
+    const preview = (text, prefix, max = 30) => {
+        const all = String(text ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').split('\n');
+        const shown = all.slice(0, max).map(l => `${prefix} ${l}`);
+        if (all.length > max) shown.push(`${prefix} … ${all.length - max} more lines not shown`);
+        return shown;
+    };
+
+    /** Lists what a batch of tool calls will change, with the text itself, and asks before doing it. */
     const confirmActions = async (calls) => {
         const lines = [];
         for (const { name, args } of calls) {
-            if (name === 'scaffold') (args.files || []).forEach(f => lines.push(`write  ${f.path}`));
-            if (name === 'multi_edit') (args.edits || []).forEach(e => lines.push(`edit   ${e.path}`));
-            if (name === 'ast_edit') lines.push(`edit   ${args.path} (${args.target})`);
+            if (name === 'scaffold') (args.files || []).forEach(f => lines.push(`write  ${f.path}`, ...preview(f.content, '+')));
+            if (name === 'multi_edit') (args.edits || []).forEach(e => lines.push(`edit   ${e.path}`, ...preview(e.find, '-'), ...preview(e.replace, '+')));
+            if (name === 'ast_edit') lines.push(`edit   ${args.path} (${args.target})`, ...preview(args.new_code, '+'));
             if (name === 'delete') (args.paths || []).forEach(p => lines.push(`DELETE ${p}`));
         }
         if (!lines.length) return false;

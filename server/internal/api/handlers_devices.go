@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -37,6 +40,8 @@ func (s *Server) registerDevice(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to register device")
 		return
 	}
+	// A registered phone receives agents' task text, so record who added it. Never the token.
+	s.auditChange(r, agentFrom(r), "device.push.register", nil, nil, map[string]any{"platform": req.Platform}, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -111,6 +116,7 @@ func (s *Server) unregisterDevice(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to remove device")
 		return
 	}
+	s.audit(r, agentFrom(r), "device.push.unregister", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -145,8 +151,14 @@ func (s *Server) pushIfWaiting(scopeKey, resource, intent string) {
 			slog.Error("push tokens", "err", err)
 			return
 		}
+		data := map[string]string{"session": session}
+		// A `memro run` agent asking to run something ("Approve: …") reads yes or no:
+		// the app offers Approve and Deny on the notification for it.
+		if strings.Contains(what, "Approve: ") {
+			data["category"] = "MEMRO_APPROVAL"
+		}
 		for _, t := range tokens {
-			err := s.push.Send(ctx, t, session+" is waiting for you", what, map[string]string{"session": session})
+			err := s.push.Send(ctx, t, session+" is waiting for you", what, data)
 			if errors.Is(err, push.ErrUnregistered) {
 				_ = s.store.DeletePushDevice(ctx, "", t)
 			} else if err != nil {

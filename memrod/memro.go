@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package main
 
 import (
@@ -9,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,9 +42,12 @@ func readTask(session string) string {
 	return string(b)
 }
 
+// The task can be an approval prompt holding a command: private to this user, and redacted.
 func writeTask(session, task string) {
-	_ = os.MkdirAll(memroDir("hooks"), 0o755)
-	_ = os.WriteFile(sessionFile("task", session, ".txt"), []byte(task), 0o644)
+	_ = os.MkdirAll(memroDir("hooks"), 0o700)
+	file := sessionFile("task", session, ".txt")
+	_ = os.WriteFile(file, []byte(redactTask(task)), 0o600)
+	_ = os.Chmod(file, 0o600) // an existing file keeps its old mode otherwise
 }
 
 // memro talks to the Memro server, or to this machine's coordinator for the
@@ -60,18 +68,46 @@ var localRoutes = map[string]bool{"/coordination/claim": true, "/coordination/re
 // loadConfig reads the key `memro connect` saved, or $MEMRO_API_KEY / $MEMRO_API_URL.
 func loadConfig() (*memro, error) {
 	var creds struct {
-		APIKey string `json:"api_key"`
-		APIURL string `json:"api_url"`
+		APIKey   string `json:"api_key"`
+		APIURL   string `json:"api_url"`
+		KeyStore string `json:"api_key_store"`
 	}
 	if b, err := os.ReadFile(memroDir("credentials.json")); err == nil {
 		_ = json.Unmarshal(b, &creds)
 	}
-	key := cmp(os.Getenv("MEMRO_API_KEY"), creds.APIKey)
+	if creds.APIKey == "" && creds.KeyStore == "keychain" && os.Getenv("MEMRO_API_KEY") == "" {
+		creds.APIKey = keychainKey(strings.TrimRight(cmp(creds.APIURL, "https://api.memro.co"), "/"))
+	}
+	saved := strings.TrimRight(cmp(creds.APIURL, "https://api.memro.co"), "/")
+	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), saved), "/")
+	key := os.Getenv("MEMRO_API_KEY")
+	if key == "" && creds.APIKey != "" && api != saved {
+		// A saved key only goes to the server it was made for.
+		return nil, fmt.Errorf("no saved key for %s: set MEMRO_API_KEY, or run `npx memro-cli connect --api %s`", api, api)
+	}
+	key = cmp(key, creds.APIKey)
 	if key == "" {
 		return nil, errors.New("not connected: run `npx memro-cli connect` first, so approvals can reach your phone")
 	}
-	api := strings.TrimRight(cmp(os.Getenv("MEMRO_API_URL"), creds.APIURL, "https://api.memro.co"), "/")
 	return &memro{api: api, key: key, client: &http.Client{Timeout: 10 * time.Second}}, nil
+}
+
+// keychainKey reads the key memro-cli moved into the OS keychain (#284).
+func keychainKey(account string) string {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("security", "find-generic-password", "-s", "memro", "-a", account, "-w")
+	case "linux":
+		cmd = exec.Command("secret-tool", "lookup", "service", "memro", "account", account)
+	default:
+		return ""
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func cmp(v ...string) string {

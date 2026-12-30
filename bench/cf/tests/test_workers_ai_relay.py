@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Relay tests against a stand-in Workers AI endpoint (no network)."""
 import json
 import pathlib

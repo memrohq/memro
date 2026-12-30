@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """update_memory and delete_memory send the right requests (ADR 0032)."""
 import json
 import os
@@ -64,7 +67,9 @@ def test_recall_ranks_and_marks_superseded():
     c = SearchClient()
     out = text(srv._run_tool(agent(c), "s", "recall", {"query": "where does Ana live"}))
     assert c.kw["resolve_conflicts"] is True
-    assert '"superseded_by": "new"' in out and out.count("superseded_by") == 1
+    new, old = json.loads(out)
+    assert "superseded_by" not in new
+    assert old["superseded_by"] == new["id"] == "new"
 
 
 def test_recall_can_request_grouped_session_context():

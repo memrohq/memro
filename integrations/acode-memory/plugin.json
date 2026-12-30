@@ -1,0 +1,13 @@
+{
+  "id": "co.memro.memory",
+  "name": "Memro — Project Memory",
+  "version": "0.2.2",
+  "main": "index.js",
+  "icon": "icon.png",
+  "readme": "readme.md",
+  "changelogs": "changelogs.md",
+  "author": { "name": "Memro", "url": "https://memro.co" },
+  "minVersionCode": 1002,
+  "price": 0,
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

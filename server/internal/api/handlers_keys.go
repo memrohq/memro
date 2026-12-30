@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -5,11 +8,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/memrohq/memro/server/internal/auth"
+	"github.com/memrohq/memro/server/internal/store"
 )
 
 const deviceCodeTTL = 10 * time.Minute
@@ -28,6 +33,29 @@ func requireSession(w http.ResponseWriter, a Agent) bool {
 func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	res := map[string]any{"agent_id": a.ID, "tenant_id": a.TenantID, "user_id": a.UserID, "auth": a.Via}
+	// A personal key only learns whether reconnecting could offer a team.
+	// Do not expose a directory of the owner's other memberships.
+	if a.Via == "api_key" && a.UserID != nil && a.EndUser == "" {
+		memberships, err := s.store.Memberships(r.Context(), *a.UserID)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, "Database error")
+			return
+		}
+		res["key_scope"] = "personal"
+		for _, m := range memberships {
+			if m.Role == store.RoleBilling {
+				continue
+			}
+			if a.Team == nil {
+				res["team_available"] = true
+				break
+			}
+			if m.TenantID == a.Team.ID {
+				res["key_scope"], res["team_name"], res["team_id"] = "team", m.Name, m.TenantID
+				break
+			}
+		}
+	}
 	// The dashboard shows the admin portal to Memro staff (ADR 0028).
 	if a.Via == "session" && a.UserID != nil {
 		admin, _ := s.store.IsPlatformAdmin(r.Context(), *a.UserID)
@@ -52,12 +80,21 @@ func (s *Server) deviceCode(w http.ResponseWriter, r *http.Request) {
 	if utf8.RuneCountInString(name) > 60 {
 		name = string([]rune(name)[:60])
 	}
+	requestUserAgent := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(r.UserAgent(), ""))
+	if len(requestUserAgent) > 512 {
+		requestUserAgent = string([]rune(requestUserAgent)[:512])
+	}
 	deviceCode, userCode, err := auth.NewDeviceCode()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to create code")
 		return
 	}
-	if err := s.store.CreateDeviceCode(r.Context(), auth.HashToken(deviceCode), userCode, name, time.Now().Add(deviceCodeTTL)); err != nil {
+	if err := s.store.CreateDeviceCode(r.Context(), auth.HashToken(deviceCode), userCode, name, s.clientIP(r), requestUserAgent, time.Now().Add(deviceCodeTTL)); err != nil {
 		slog.Error("create device code", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to create code")
 		return
@@ -149,7 +186,10 @@ func (s *Server) deviceInfo(w http.ResponseWriter, r *http.Request) {
 	case time.Now().After(d.ExpiresAt):
 		status = "expired"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"client_name": d.ClientName, "created_at": d.CreatedAt, "expires_at": d.ExpiresAt, "status": status})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"client_name": d.ClientName, "request_ip": d.RequestIP, "request_user_agent": d.RequestUserAgent,
+		"created_at": d.CreatedAt, "expires_at": d.ExpiresAt, "status": status,
+	})
 }
 
 // POST /auth/device/approve {"user_code": "…"} — connect the waiting CLI to
@@ -209,6 +249,9 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name   string     `json:"name"`
 		TeamID *uuid.UUID `json:"team_id"` // a key for a team the signed-in person belongs to (ADR 0045)
+		// TaskVerifier makes a key for the dispatcher's verifier (#361): it can
+		// submit trusted verifications, which let review:none tasks auto-approve.
+		TaskVerifier bool `json:"task_verifier"`
 	}
 	_ = decodeJSON(body(r), &req)
 	if req.TeamID != nil && !s.isTeamMember(w, r, a, *req.TeamID) {
@@ -232,6 +275,15 @@ func (s *Server) createAPIKey(w http.ResponseWriter, r *http.Request) {
 		slog.Error("create api key", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to create key")
 		return
+	}
+	if req.TaskVerifier {
+		if err := s.store.MarkTaskVerifierKey(r.Context(), id); err != nil {
+			slog.Error("mark task verifier key", "err", err)
+			httpError(w, http.StatusInternalServerError, "Failed to create key")
+			return
+		}
+		keyID := id.String()
+		s.audit(r, a, "api_key.task_verifier", &keyID)
 	}
 	if req.TeamID != nil {
 		if err := s.store.SetAPIKeyTeam(r.Context(), id, *req.TeamID); err != nil {

@@ -1,6 +1,10 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Status reads only a bounded, projected cache. The detached process imports
 // the scanners and reads Git objects. It never modifies a session or a lease.
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
@@ -8,6 +12,10 @@ import { memroHome } from "./home.js";
 
 const LIMIT = 200;
 const kinds = new Set(["function", "method", "class", "type", "interface", "constant"]);
+// Schema, route and env contracts (#291) have namespaced names, not identifiers.
+const contractKinds = new Set(["column", "table", "route", "env"]);
+const contractName = name => typeof name === "string" && Buffer.byteLength(name) <= 160 &&
+  /^(?:column|table|route|env):[\w./{}:-]+$/.test(name) && !/(?:memro_sk_|github_pat_|gh[pousr]_)/i.test(name);
 const oid = id => typeof id === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id);
 const nameOK = name => typeof name === "string" && Buffer.byteLength(name) <= 120 &&
   /^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(name) && !/^(?:memro_sk_|github_pat_|gh[pousr]_)/i.test(name);
@@ -22,18 +30,46 @@ function relative(file) {
 // caller and used.defined_in is the only path we can publish for a use.
 export function projectSymbols(changed, used) {
   const definitions = new Map(), uses = new Map();
+  const seen = new Set(), ambiguous = new Set();
   for (const r of changed) {
     const file = relative(r?.file);
-    if (!file || !nameOK(r.name) || !kinds.has(r.kind)) continue;
-    const key = JSON.stringify([file, r.kind, r.name]);
+    const contract = contractKinds.has(r?.kind) && contractName(r?.name);
+    if (!file || !(contract || (nameOK(r.name) && kinds.has(r.kind)))) continue;
+    // Keep old aliases even when another receiver has the new name.
+    const oldName = !contract && nameOK(r.previous_name) && r.previous_name !== r.name ? r.previous_name : "";
+    const oldFile = contract ? "" : relative(r.previous_file);
+    const moved = oldFile && oldFile !== file;
+    if (oldName || moved) ambiguous.add(JSON.stringify([oldFile || file, oldName || r.name]));
+    const key = JSON.stringify([file, r.kind, r.name, oldName, moved ? oldFile : ""]);
     const flag = typeof r.contract_changed === "boolean" ? r.contract_changed : null;
     const prior = definitions.get(key);
+    // The matcher sees path and name, even when TypeScript merges a class
+    // and an interface. Do this before truncation can hide the second row.
+    if (!prior) {
+      const identity = JSON.stringify([file, r.name]);
+      if (seen.has(identity)) ambiguous.add(identity);
+      seen.add(identity);
+    }
+    // Projection collapses methods with different receivers. An ambiguous
+    // digest must stay absent even if another matching method follows.
+    const id = !contract && !oldName && !moved && flag === true && typeof r.contract_id === "string" &&
+      /^[a-f0-9]{32}$/.test(r.contract_id) && (!prior || prior.contract_id === r.contract_id) ? r.contract_id : "";
+    if (prior && !id) delete prior.contract_id;
     if (!prior || flag === true || prior.contract_changed === null) {
-      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag });
+      const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4)
+        : oldName ? ["renamed to " + r.name] : [];
+      definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(id && { contract_id: id }), ...(changes.length && { changes }),
+        ...(oldName && { previous_name: oldName }), ...(moved && { previous_file: oldFile }) });
+    }
+  }
+  // Invalidate before the status cap can drop the rename or move itself.
+  if (ambiguous.size) {
+    for (const row of definitions.values()) {
+      if (ambiguous.has(JSON.stringify([row.file, row.name]))) delete row.contract_id;
     }
   }
   for (const r of used) {
-    if (!nameOK(r?.name)) continue;
+    if (!nameOK(r?.name) && !(contractKinds.has(r?.kind) && contractName(r?.name))) continue;
     const file = relative(r.defined_in);
     uses.set(JSON.stringify([file, r.name]), { name: r.name, ...(file && { file }) });
   }
@@ -45,7 +81,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v1", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v10", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {
@@ -75,7 +111,12 @@ export function symbolStatus({ cwd, mergeBase, head, shared, start = launch }) {
   if (mergeBase === head) return projectSymbols([], []);
   const file = cacheFile(mergeBase, head);
   const hit = cached(file);
-  if (hit) return hit;
+  if (hit) {
+    // A reviewer can have the same commit checked out under another branch.
+    // Bind to the pinned cache key, never to an identifier from the cache body.
+    const symbol_snapshot = createHash("sha256").update("memro-symbols-v1:" + head).digest("hex").slice(0, 32);
+    return { ...hit, symbol_snapshot };
+  }
   if (!start) return {};
   const lock = file + ".lock";
   try {

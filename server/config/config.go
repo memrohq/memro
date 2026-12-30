@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package config loads server configuration from environment variables.
 package config
 
@@ -12,10 +15,19 @@ import (
 )
 
 type Config struct {
-	Port             int
-	BaseURL          string
-	DatabaseURL      string
-	DBMaxConns       int32
+	Port        int
+	BaseURL     string
+	DatabaseURL string
+	// MigrateDatabaseURL, when set, runs startup migrations as a different
+	// role (the schema owner) so the server itself can run as a role that
+	// row-level security applies to (#513).
+	MigrateDatabaseURL string
+	DBMaxConns         int32
+	// DBWriteReserve connections are kept for writes: uncached searches use
+	// at most DBMaxConns - DBWriteReserve at once (#520).
+	DBWriteReserve   int
+	SearchOwnerLimit int
+	SearchQueueWait  time.Duration
 	DBMinConns       int32
 	MigrateOnStartup bool
 
@@ -24,18 +36,22 @@ type Config struct {
 	// TrustProxyHeaders makes the server read the client IP from
 	// X-Forwarded-For / X-Real-IP. Enable only behind a reverse proxy.
 	TrustProxyHeaders bool
+	// ProxyIPHeader is the header the proxy sets itself: "x-real-ip" (nginx,
+	// Caddy; the default) or "x-forwarded-for" (its last entry, e.g. Render).
+	ProxyIPHeader string
 	// AllowLegacySignatures accepts v1 signatures (timestamp + body only).
 	// v1 does not bind the method, path or query, so it should be turned off
 	// once every SDK sends v2 signatures.
 	AllowLegacySignatures bool
 	AllowedOrigins        []string
 
-	EmbeddingProvider string
-	EmbeddingModel    string
-	OpenAIAPIKey      string
-	VoyageAPIKey      string
-	EmbeddingBaseURL  string
-	EmbeddingCacheMax int
+	EmbeddingProvider     string
+	EmbeddingModel        string
+	OpenAIAPIKey          string
+	VoyageAPIKey          string
+	EmbeddingBaseURL      string
+	EmbeddingCacheMax     int
+	EmbeddingQueryTimeout time.Duration
 
 	FileStoragePath string
 	MaxBodyBytes    int64
@@ -105,6 +121,9 @@ type Config struct {
 	// Set, phones signed in to the mobile app get a push when an agent waits
 	// for the user.
 	FCMServiceAccountJSON string
+	// FCMProjectID, with no service account JSON, sends pushes as the Google
+	// Cloud VM's own service account (from the metadata server): no key file.
+	FCMProjectID string
 
 	// WorkspaceRunPublicKey verifies short-lived, repo/task-scoped tokens signed
 	// by the Memro Cloud host control plane. Empty disables hosted run auth.
@@ -115,7 +134,11 @@ func Load() Config {
 	c := Config{
 		Port:                      envInt("PORT", 8081),
 		DatabaseURL:               os.Getenv("DATABASE_URL"),
+		MigrateDatabaseURL:        os.Getenv("MIGRATE_DATABASE_URL"),
 		DBMaxConns:                int32(envInt("DB_MAX_CONNECTIONS", 20)),
+		DBWriteReserve:            envInt("DB_WRITE_RESERVE", 0),
+		SearchOwnerLimit:          max(0, envInt("SEARCH_OWNER_LIMIT", 0)),
+		SearchQueueWait:           time.Duration(envInt("SEARCH_QUEUE_WAIT_MS", 3000)) * time.Millisecond,
 		DBMinConns:                int32(envInt("DB_MIN_CONNECTIONS", 2)),
 		MigrateOnStartup:          envBool("MIGRATE_ON_STARTUP", true),
 		GraphWriteEdges:           envBool("GRAPH_WRITE_EDGES", false),
@@ -131,12 +154,14 @@ func Load() Config {
 		RateLimitMax:              envInt("RATE_LIMIT_MAX", 200),
 		RateLimitWindow:           time.Duration(envInt("RATE_LIMIT_WINDOW_SECONDS", 60)) * time.Second,
 		TrustProxyHeaders:         envBool("TRUST_PROXY_HEADERS", false),
+		ProxyIPHeader:             strings.ToLower(strings.TrimSpace(os.Getenv("PROXY_IP_HEADER"))),
 		AllowLegacySignatures:     envBool("ALLOW_LEGACY_SIGNATURES", false),
 		EmbeddingProvider:         strings.ToLower(env("EMBEDDING_PROVIDER", "openai")),
 		EmbeddingModel:            os.Getenv("EMBEDDING_MODEL"),
 		OpenAIAPIKey:              os.Getenv("OPENAI_API_KEY"),
 		VoyageAPIKey:              env("VOYAGE_API_KEY", os.Getenv("ANTHROPIC_API_KEY")),
 		EmbeddingBaseURL:          os.Getenv("EMBEDDING_BASE_URL"),
+		EmbeddingQueryTimeout:     time.Duration(envInt("EMBEDDING_QUERY_TIMEOUT_MS", 0)) * time.Millisecond,
 		EmbeddingCacheMax:         envInt("EMBEDDING_CACHE_SIZE", 2048),
 		FileStoragePath:           env("FILE_STORAGE_PATH", "./data/files"),
 		MaxBodyBytes:              int64(envInt("MAX_BODY_BYTES", 10_000_000)),
@@ -153,6 +178,7 @@ func Load() Config {
 		MetricsToken:              strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		DevLogOTP:                 envBool("DEV_LOG_OTP", false),
 		FCMServiceAccountJSON:     strings.TrimSpace(os.Getenv("FCM_SERVICE_ACCOUNT_JSON")),
+		FCMProjectID:              strings.TrimSpace(os.Getenv("FCM_PROJECT_ID")),
 		WorkspaceRunPublicKey:     strings.TrimSpace(os.Getenv("MEMRO_WORKSPACE_RUN_PUBLIC_KEY")),
 		AppURL:                    strings.TrimRight(env("APP_URL", "http://localhost:5173"), "/"),
 		MCPURL:                    env("MCP_URL", "http://localhost:8080/mcp"),

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // T7 (claude-d, updateQty) + T4 (claude-b, itemCount) + T1 (claude-a, removeItem) + T10 (claude-e, hasItem).
 import { test } from "node:test";
 import assert from "node:assert/strict";

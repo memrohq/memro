@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package store contains all Postgres queries used by the API.
 package store
 
@@ -200,8 +203,18 @@ func (s *Store) RevokeAgentKey(ctx context.Context, agentID, publicKey string) e
 }
 
 func (s *Store) DeleteIdentity(ctx context.Context, id string) error {
-	_, err := s.Pool.Exec(ctx, `DELETE FROM agent_identities WHERE id = $1`, id)
-	return err
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM agent_identities WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if err := deleteScopes(ctx, tx, "agent:"+id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // --- Users & sessions ---------------------------------------------------------
@@ -271,6 +284,19 @@ type APIKey struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 	// TeamID is the team the key acts in (ADR 0045); nil is personal.
 	TeamID *uuid.UUID `json:"team_id"`
+}
+
+// MarkTaskVerifierKey lets key id submit trusted task verifications (#361).
+func (s *Store) MarkTaskVerifierKey(ctx context.Context, id uuid.UUID) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE api_keys SET task_verifier = TRUE WHERE id = $1`, id)
+	return err
+}
+
+// IsTaskVerifierKey reports whether an unrevoked key id may verify tasks.
+func (s *Store) IsTaskVerifierKey(ctx context.Context, id uuid.UUID) (bool, error) {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM api_keys WHERE id = $1 AND task_verifier AND revoked_at IS NULL)`, id).Scan(&ok)
+	return ok, err
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, id, tenantID uuid.UUID, agentID, name, prefix, hash string) error {
@@ -393,32 +419,34 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id uuid.UUID, agentID string) 
 // --- Device-code login ---------------------------------------------------------------
 
 type DeviceCode struct {
-	UserCode   string
-	ClientName string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	ApprovedAt *time.Time
-	ConsumedAt *time.Time
-	AgentID    *string
-	TenantID   *uuid.UUID
-	TeamID     *uuid.UUID // the team the key will act in (ADR 0045), when chosen
+	UserCode         string
+	ClientName       string
+	RequestIP        string
+	RequestUserAgent string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	ApprovedAt       *time.Time
+	ConsumedAt       *time.Time
+	AgentID          *string
+	TenantID         *uuid.UUID
+	TeamID           *uuid.UUID // the team the key will act in (ADR 0045), when chosen
 }
 
-func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName string, expires time.Time) error {
+func (s *Store) CreateDeviceCode(ctx context.Context, deviceHash, userCode, clientName, requestIP, requestUserAgent string, expires time.Time) error {
 	_, err := s.Pool.Exec(ctx, `DELETE FROM device_codes WHERE expires_at < NOW() - INTERVAL '1 day'`)
 	if err != nil {
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, expires_at)
-		VALUES ($1, $2, $3, $4)`, deviceHash, userCode, clientName, expires)
+	_, err = s.Pool.Exec(ctx, `INSERT INTO device_codes (device_code_hash, user_code, client_name, request_ip, request_user_agent, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`, deviceHash, userCode, clientName, requestIP, requestUserAgent, expires)
 	return err
 }
 
 func (s *Store) DeviceCodeByUserCode(ctx context.Context, userCode string) (*DeviceCode, error) {
 	var d DeviceCode
-	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
+	err := s.Pool.QueryRow(ctx, `SELECT user_code, client_name, request_ip, request_user_agent, created_at, expires_at, approved_at, consumed_at, agent_id, tenant_id
 		FROM device_codes WHERE user_code = $1`, userCode).
-		Scan(&d.UserCode, &d.ClientName, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
+		Scan(&d.UserCode, &d.ClientName, &d.RequestIP, &d.RequestUserAgent, &d.CreatedAt, &d.ExpiresAt, &d.ApprovedAt, &d.ConsumedAt, &d.AgentID, &d.TenantID)
 	return nilIfNoRows(&d, err)
 }
 
@@ -451,29 +479,32 @@ func (s *Store) DeviceCodeStatus(ctx context.Context, deviceHash string) (*Devic
 
 // --- Memories -----------------------------------------------------------------
 
-const memoryColumns = `m.id, m.agent_id, m.tenant_id, m.content, m.memory_type, m.visibility, m.created_at, m.file_id, m.asset_url,
-	COALESCE(m.document_date, m.created_at), m.event_date, m.session_id, COALESCE(m.is_atomic, false),
-	COALESCE(m.entity_tags, '{}'), COALESCE(m.relationship_types, '{}'), COALESCE(m.access_count, 0),
-	COALESCE(m.confidence, 1.0), COALESCE(m.last_accessed_at, m.created_at), m.metadata, COALESCE(m.source, ''),
-	COALESCE(m.author_type, ''), m.project_id, m.team_id, COALESCE(m.topics, '{}'), m.valid_from, m.valid_until, COALESCE(m.fact_status, ''),
-	COALESCE((SELECT u.email FROM agent_identities ai JOIN users u ON u.id=ai.user_id WHERE ai.id=m.agent_id AND ai.tenant_id=m.tenant_id LIMIT 1),m.agent_id),
-	CASE WHEN m.team_id IS NULL THEN 'personal' WHEN m.project_id IS NULL THEN 'team:global' ELSE 'team:'||m.project_id END`
+const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility, created_at, file_id, asset_url,
+	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
+	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
+	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, ''),
+    CASE WHEN team_id IS NULL THEN '' ELSE COALESCE((
+      SELECT u.email FROM agent_identities ai JOIN users u ON u.id = ai.user_id
+      WHERE ai.id = memories.agent_id AND ai.tenant_id = memories.tenant_id
+    ), '') END`
 
 func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var m domain.Memory
 	var memType, vis string
 	var meta []byte
-	var projectID *string
-	var teamID *uuid.UUID
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &projectID, &teamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.Author, &m.Scope)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy, &m.Author)
 	if err != nil {
 		return m, err
 	}
+	m.Scope = "personal"
+	if m.TeamID != nil {
+		m.Scope = "team"
+	}
 	m.MemoryType = domain.MemoryType(memType)
 	m.Visibility = domain.Visibility(vis)
-	m.ProjectID, m.TeamID = projectID, teamID
 	if len(meta) > 0 {
 		m.Metadata = json.RawMessage(meta)
 	}
@@ -520,15 +551,15 @@ func memoryValues(m *domain.Memory) []any {
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
 		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, nullable(m.Source),
-		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus),
+		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus), nullable(m.SavedBy),
 	}
 }
 
 func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
 	_, err := db.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`, memoryValues(m)...)
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status, saved_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`, memoryValues(m)...)
 	return err
 }
 
@@ -542,7 +573,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
 		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
-		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status",
+		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status", "saved_by",
 	}, pgx.CopyFromSlice(len(memories), func(i int) ([]any, error) {
 		return memoryValues(memories[i]), nil
 	}))
@@ -557,34 +588,42 @@ func (s *Store) CountMemories(ctx context.Context, agentID string) (int, error) 
 
 func (s *Store) ListMemories(ctx context.Context, agentID string, tenantID uuid.UUID, memType, visibility, project string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
 	args := []any{agentID, tenantID}
-	owner := "(m.agent_id = $1 AND m.tenant_id = $2)"
+	owner := "(agent_id = $1 AND tenant_id = $2)"
 	if len(team) > 0 && team[0] != nil { // and what the agent's team shares (ADR 0045)
-		owner = "(" + owner + " OR (" + team[0].SharedSQL("m.", &args) + "))"
+		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
 	}
-	q := `SELECT ` + memoryColumns + ` FROM memories m WHERE ` + owner
+	q := `SELECT ` + memoryColumns + ` FROM memories WHERE ` + owner
 	if memType != "" {
 		args = append(args, memType)
-		q += fmt.Sprintf(" AND m.memory_type = $%d", len(args))
+		q += fmt.Sprintf(" AND memory_type = $%d", len(args))
 	}
 	if visibility != "" {
 		args = append(args, visibility)
-		q += fmt.Sprintf(" AND m.visibility = $%d", len(args))
+		q += fmt.Sprintf(" AND visibility = $%d", len(args))
 	}
 	if project != "" { // this project's and global memories (ADR 0044)
 		args = append(args, project)
-		q += fmt.Sprintf(" AND (m.project_id IS NULL OR m.project_id = $%d)", len(args))
+		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
-	q += fmt.Sprintf(" ORDER BY m.created_at DESC LIMIT $%d", len(args))
+	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
 	return collectMemories(s.Pool.Query(ctx, q, args...))
 }
 
 // ListRules returns the rules the memory hooks saved for a repo (metadata
 // source "memro-hook", repo <repo>), newest first, up to limit.
-func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int) ([]domain.Memory, error) {
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories m
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 AND m.metadata->>'source' = 'memro-hook' AND m.metadata->>'repo' = $3
-		ORDER BY m.created_at DESC LIMIT $4`, agentID, tenantID, repo, limit))
+// With a team scope it also returns the rules the team shares (ADR 0045, #300):
+// a rule promoted to the team reaches every member's agents in that project,
+// while a member's unpromoted rules stay theirs.
+func (s *Store) ListRules(ctx context.Context, agentID string, tenantID uuid.UUID, repo string, limit int, team ...*domain.TeamScope) ([]domain.Memory, error) {
+	args := []any{agentID, tenantID, repo, limit}
+	owner := "(agent_id = $1 AND tenant_id = $2)"
+	if len(team) > 0 && team[0] != nil {
+		owner = "(" + owner + " OR (" + team[0].SharedSQL("", &args) + "))"
+	}
+	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+		WHERE `+owner+` AND metadata->>'source' = 'memro-hook' AND metadata->>'repo' = $3
+		ORDER BY created_at DESC LIMIT $4`, args...))
 }
 
 // ListMemoriesAsOf returns what the agent knew at asOf: memories created by
@@ -597,33 +636,33 @@ func (s *Store) ListMemoriesAsOf(ctx context.Context, agentID string, tenantID u
 		UNION ALL
 		SELECT (jsonb_populate_record(NULL::memories, a.memory)).* FROM memory_archive a
 		WHERE a.agent_id = $1 AND a.tenant_id = $2 AND a.archived_at > $3 AND (a.memory->>'created_at')::timestamptz <= $3
-	) m WHERE TRUE`
+	) memories WHERE TRUE`
 	args := []any{agentID, tenantID, asOf}
 	if memType != "" {
 		args = append(args, memType)
-		q += fmt.Sprintf(" AND m.memory_type = $%d", len(args))
+		q += fmt.Sprintf(" AND memory_type = $%d", len(args))
 	}
 	if visibility != "" {
 		args = append(args, visibility)
-		q += fmt.Sprintf(" AND m.visibility = $%d", len(args))
+		q += fmt.Sprintf(" AND visibility = $%d", len(args))
 	}
 	if project != "" { // this project's and global memories (ADR 0044)
 		args = append(args, project)
-		q += fmt.Sprintf(" AND (m.project_id IS NULL OR m.project_id = $%d)", len(args))
+		q += fmt.Sprintf(" AND (project_id IS NULL OR project_id = $%d)", len(args))
 	}
 	args = append(args, limit)
-	q += fmt.Sprintf(" ORDER BY m.created_at DESC LIMIT $%d", len(args))
+	q += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
 	return collectMemories(s.Pool.Query(ctx, q, args...))
 }
 
 func (s *Store) AllMemories(ctx context.Context, agentID string, tenantID uuid.UUID) ([]domain.Memory, error) {
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories m
-		WHERE m.agent_id = $1 AND m.tenant_id = $2 ORDER BY m.created_at DESC`, agentID, tenantID))
+	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+		WHERE agent_id = $1 AND tenant_id = $2 ORDER BY created_at DESC`, agentID, tenantID))
 }
 
 func (s *Store) GetMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID) (*domain.Memory, error) {
-	m, err := scanMemory(s.Pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories m
-		WHERE m.id = $1 AND m.agent_id = $2 AND m.tenant_id = $3`, id, agentID, tenantID))
+	m, err := scanMemory(s.Pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM memories
+		WHERE id = $1 AND agent_id = $2 AND tenant_id = $3`, id, agentID, tenantID))
 	return nilIfNoRows(&m, err)
 }
 
@@ -641,9 +680,16 @@ func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, 
 // --- Embeddings ---------------------------------------------------------------
 
 func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantID uuid.UUID, agentID, model string, vec []float32) error {
+	// Match the identity deletion cascade's lock order before taking the
+	// memory FK. The revision trigger updates this owner after the insert.
+	// KEY SHARE permits revision updates but waits for a concurrent delete,
+	// so a job whose owner disappeared becomes a no-op.
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
-		SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM memories WHERE id = $1)
-		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
+		SELECT m.id, m.tenant_id, m.agent_id, $4, $5, $6
+		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
+		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
+		FOR KEY SHARE OF a
+		ON CONFLICT (memory_id, model) DO UPDATE SET dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
 	return err
@@ -659,9 +705,26 @@ type PendingEmbedding struct {
 // MemoriesNeedingEmbedding returns memories with no embedding for the
 // current model, e.g. after a model change or a failed embedding call.
 func (s *Store) MemoriesNeedingEmbedding(ctx context.Context, model string, limit int) ([]PendingEmbedding, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id, m.agent_id, m.tenant_id, m.content FROM memories m
-		LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = $1
-		WHERE e.memory_id IS NULL ORDER BY m.created_at DESC LIMIT $2`, model, limit)
+	return s.MemoriesNeedingEmbeddingAfter(ctx, model, nil, limit)
+}
+
+// MemoriesNeedingEmbeddingAfter walks the primary keys in the same order on
+// both sides. Only fetch full memory bodies for the bounded set of missing
+// IDs. A nil cursor includes the first row even if it has the zero UUID.
+func (s *Store) MemoriesNeedingEmbeddingAfter(ctx context.Context, model string, after *uuid.UUID, limit int) ([]PendingEmbedding, error) {
+	rows, err := s.Pool.Query(ctx, `WITH missing AS MATERIALIZED (
+		SELECT m.id FROM (
+			SELECT id FROM memories WHERE id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000')
+			AND id IS DISTINCT FROM $3 ORDER BY id
+		) m LEFT JOIN (
+			SELECT memory_id FROM memory_embeddings WHERE model=$1
+			AND memory_id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY memory_id
+		) e ON e.memory_id=m.id
+		WHERE e.memory_id IS NULL ORDER BY m.id LIMIT $2
+	)
+	SELECT m.id,m.agent_id,m.tenant_id,m.content FROM missing s
+	CROSS JOIN LATERAL (SELECT id,agent_id,tenant_id,content FROM memories WHERE id=s.id LIMIT 1) m
+	ORDER BY m.id`, model, limit, after)
 	if err != nil {
 		return nil, err
 	}
@@ -844,11 +907,12 @@ type AuditRecord struct {
 	After      any
 	Reason     string
 	RequestID  string
+	Trust      string // person, declared, authenticated, isolated (ADR 0055)
 }
 
 const auditInsert = `INSERT INTO audit_log (agent_id, tenant_id, action, resource_id, ip_addr, actor_type, source,
-		before, after, reason, request_id)
-	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''))`
+		before, after, reason, request_id, trust)
+	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''),NULLIF($12,''))`
 
 func (r AuditRecord) args() []any {
 	js := func(v any) any {
@@ -859,7 +923,7 @@ func (r AuditRecord) args() []any {
 		return b
 	}
 	return []any{r.AgentID, r.TenantID, r.Action, r.ResourceID, r.IP, r.ActorType, r.Source,
-		js(r.Before), js(r.After), r.Reason, r.RequestID}
+		js(r.Before), js(r.After), r.Reason, r.RequestID, r.Trust}
 }
 
 func (s *Store) Record(ctx context.Context, r AuditRecord) error {
@@ -882,19 +946,19 @@ func (s *Store) RecordMany(ctx context.Context, recs []AuditRecord) error {
 // ArchiveMemory moves one of the agent's memories into memory_archive, so it
 // leaves every search and listing but can be restored. It returns the archived
 // row and the memory's file, if any.
-func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
-	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, reason)
+func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
+	return archiveMemory(ctx, s.Pool, id, agentID, tenantID, archivedBy, reason)
 }
 
-func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, reason string) (json.RawMessage, *uuid.UUID, error) {
+func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
 	// Delete first: of two concurrent archives (or updates) only one gets the row.
 	var row json.RawMessage
 	var fileID *uuid.UUID
 	err := db.QueryRow(ctx, `WITH d AS (DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING *)
 		INSERT INTO memory_archive (id, tenant_id, agent_id, memory, archived_by, reason)
-		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $2, NULLIF($4,'') FROM d
+		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $5, NULLIF($4,'') FROM d
 		ON CONFLICT (id) DO UPDATE SET memory = EXCLUDED.memory, archived_at = NOW(), reason = EXCLUDED.reason
-		RETURNING memory, (memory->>'file_id')::uuid`, id, agentID, tenantID, reason).Scan(&row, &fileID)
+		RETURNING memory, (memory->>'file_id')::uuid`, id, agentID, tenantID, reason, archivedBy).Scan(&row, &fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -912,14 +976,33 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, reason)
+		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
+			return err
+		}
+		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
 		}
 		if old == nil {
 			return pgx.ErrNoRows
 		}
-		return insertMemory(ctx, tx, m)
+		// The deleted row is authoritative even if an undo raced this
+		// correction after the API loaded the original memory.
+		var assignment struct {
+			Team  *uuid.UUID `json:"team_id"`
+			Batch *uuid.UUID `json:"team_share_batch"`
+		}
+		if err := json.Unmarshal(old, &assignment); err != nil {
+			return err
+		}
+		m.TeamID = assignment.Team
+		if err := insertMemory(ctx, tx, m); err != nil {
+			return err
+		}
+		if assignment.Team != nil && assignment.Batch != nil {
+			_, err = tx.Exec(ctx, "UPDATE memories SET team_share_batch=$2 WHERE id=$1", m.ID, assignment.Batch)
+		}
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -935,21 +1018,50 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockShareOwner(ctx, tx, agentID, tenantID); err != nil {
+		return nil, err
+	}
 	var row json.RawMessage
-	err = tx.QueryRow(ctx, `DELETE FROM memory_archive WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING memory`,
-		id, agentID, tenantID).Scan(&row)
+	var archivedBy string
+	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive
+		WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 FOR UPDATE`, id, agentID, tenantID).Scan(&row, &archivedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	// The row is put back column for column; columns added later get their defaults.
-	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, $1)`, row); err != nil {
-		return nil, err
+	// A team owner or admin may archive a teammate's memory, but the memory's
+	// owner cannot undo that moderation action.
+	if archivedBy != agentID {
+		return nil, nil
 	}
 	var m domain.Memory
 	if err := json.Unmarshal(row, &m); err != nil {
+		return nil, err
+	}
+	if m.TeamID != nil {
+		var member bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM tenant_members tm
+			JOIN agent_identities ai ON ai.user_id=tm.user_id
+			WHERE tm.tenant_id=$1 AND ai.id=$2 AND ai.tenant_id=$3
+		)`, *m.TeamID, agentID, tenantID).Scan(&member); err != nil {
+			return nil, err
+		}
+		if !member {
+			m.TeamID = nil
+			row, err = json.Marshal(&m)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM memory_archive WHERE id=$1 AND agent_id=$2 AND tenant_id=$3`, id, agentID, tenantID); err != nil {
+		return nil, err
+	}
+	// The row is put back column for column; columns added later get their defaults.
+	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, $1)`, row); err != nil {
 		return nil, err
 	}
 	return &m, tx.Commit(ctx)
@@ -1120,4 +1232,66 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// ImportedMemories returns prior receipts within this owner, including
+// archived IDs. Never return archived content or resurrect a deletion.
+func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
+	live, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+        WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory)
+	for i := range live {
+		found[live[i].ID] = &live[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = &domain.Memory{ID: id}
+	}
+	return found, rows.Err()
+}
+
+// COPY is atomic. If another machine won the insert after our receipt
+// check, remove exactly those IDs and retry only the still-new subset.
+func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Memory) ([]*domain.Memory, error) {
+	for len(pending) > 0 {
+		err := s.InsertMemories(ctx, pending)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			return pending, err
+		}
+		ids := make([]uuid.UUID, len(pending))
+		for i, m := range pending {
+			ids[i] = m.ID
+		}
+		known, lookupErr := s.ImportedMemories(ctx, pending[0].AgentID, pending[0].TenantID, ids)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(known) == 0 {
+			return nil, err
+		}
+		rest := pending[:0]
+		for _, m := range pending {
+			if prior := known[m.ID]; prior != nil {
+				// The ordered receipt slice references the same candidates,
+				// including duplicate IDs within the request.
+				*m = *prior
+			} else {
+				rest = append(rest, m)
+			}
+		}
+		pending = rest
+	}
+	return nil, nil
 }

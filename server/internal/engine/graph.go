@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package engine
 
 import (
@@ -140,6 +143,7 @@ func (e *Engine) rerankHybridResults(hybridResults []domain.SearchResult, edges 
 // It is strictly budgeted, tenant- and agent-scoped, and protects Recall@5 by never
 // displacing the top 5 hybrid results.
 func (e *Engine) ExpandGraph(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, hybridResults []domain.SearchResult) ([]domain.SearchResult, *domain.GraphDiagnostics) {
+	defer since(ctx, "graph", time.Now())
 	if !q.GraphRetrievalEnabled {
 		return hybridResults, &domain.GraphDiagnostics{Applied: false, Reason: "disabled"}
 	}

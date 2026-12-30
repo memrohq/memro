@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package testdb gives each integration test binary a fresh Postgres database.
 // Call os.Exit(testdb.Run(m, "package")) from TestMain and Pool(t) in fixtures.
 package testdb

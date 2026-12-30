@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
@@ -106,16 +109,86 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 		uuid.New(), scopeKey, "inbox/"+session, agentID, otherSession, message); err != nil {
 		return false, err
 	}
+	peopleNotified, err := s.insertPersonConflictNotices(ctx, tx, scopeKey, pairKey, session, otherSession, session, agentID, resource, message)
+	if err != nil {
+		return false, err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
 		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
 		VALUES ($1, $2, $3, $4, 'conflict-pair-notified', $5, $6, '')`,
 		scopeKey, agentID, sessionOrDefault(session), tool, resource, otherSession); err != nil {
 		return false, err
 	}
+	if peopleNotified {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+			(scope_key,agent_id,session,tool,outcome,resource,holder,detail)
+			VALUES($1,$2,$3,$4,'person-conflict-notified',$5,$6,$7)`,
+			scopeKey, agentID, sessionOrDefault(session), tool, resource, otherSession, message); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// NotifySymbolConflict sends both agents of a symbol conflict one inbox
+// message, once per contract change (#290): the key is the conflict's
+// signature and the two sessions, and unlike NotifyConflictPair it never
+// repeats on a timer. A new change to the symbol is a new signature.
+func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID string, c SymbolConflict, currentSessions ...string) (bool, error) {
+	// A name-only match belongs on the board. Leave the notice key free
+	// so a later resolved reference can still notify both sides.
+	if c.Severity == "low" {
+		return false, nil
+	}
+	pair := []string{c.ChangedBy, c.UsedBy}
+	sort.Strings(pair)
+	sum := sha256.Sum256([]byte(strings.Join(append(pair, c.Signature()), "\x00")))
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `INSERT INTO coordination_conflict_notices (scope_key, pair_key, notified_at)
+		VALUES ($1, $2, NOW()) ON CONFLICT (scope_key, pair_key) DO NOTHING`, scopeKey, hex.EncodeToString(sum[:]))
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	message := c.Notice()
+	for _, to := range [][2]string{{c.ChangedBy, c.UsedBy}, {c.UsedBy, c.ChangedBy}} {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
+			(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+			VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+			uuid.New(), scopeKey, "inbox/"+to[0], agentID, to[1], message); err != nil {
+			return false, err
+		}
+	}
+	currentSession := ""
+	if len(currentSessions) > 0 {
+		currentSession = currentSessions[0]
+	}
+	peopleNotified, err := s.insertPersonConflictNotices(ctx, tx, scopeKey, hex.EncodeToString(sum[:]), c.ChangedBy, c.UsedBy, currentSession, agentID,
+		c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, message)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+		(scope_key, agent_id, session, tool, outcome, resource, holder, detail)
+		VALUES ($1, $2, $3, 'server', 'symbol-conflict-notified', $4, $5, $6)`,
+		scopeKey, agentID, c.ChangedBy, c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, c.UsedBy, strings.Join(c.Changes, ", ")); err != nil {
+		return false, err
+	}
+	if peopleNotified {
+		if _, err := tx.Exec(ctx, `INSERT INTO coordination_events
+			(scope_key,agent_id,session,tool,outcome,resource,holder,detail)
+			VALUES($1,$2,$3,'server','person-conflict-notified',$4,$5,$6)`,
+			scopeKey, agentID, c.ChangedBy, c.Repo+"/"+c.DefinedIn+"#"+c.Symbol, c.UsedBy, message); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit(ctx)
 }
 
 // CoordinationEvents lists a scope's events since a time, newest first.

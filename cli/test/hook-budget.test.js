@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -5,6 +8,20 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 import { run } from "../src/hook.js";
+
+// Hook logs and state go to a temporary home, never the developer's real ~/.memro.
+const budgetHome = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-budget-home-"));
+process.env.MEMRO_HOME = budgetHome;
+fs.mkdirSync(path.join(budgetHome, ".memro"));
+fs.writeFileSync(path.join(budgetHome, ".memro", "local.json"), '{"enabled":false}');
+test.after(() => fs.rmSync(budgetHome, { recursive: true, force: true, maxRetries: 5 }));
+
+// The slow-Git and SessionEnd cases also run against the suite home.
+test.before(() => {
+  const settings = path.join(process.env.MEMRO_HOME, ".memro");
+  fs.mkdirSync(settings, { recursive: true });
+  fs.writeFileSync(path.join(settings, "local.json"), '{"enabled":false}');
+});
 
 const stalledFetch = (_url, { signal } = {}) => new Promise((_resolve, reject) => {
   const abort = () => reject(signal.reason || new Error("stalled request aborted"));
@@ -49,6 +66,11 @@ for (const [tool, input] of Object.entries(stalledPrompts)) {
 
 test("the shorter Codex SessionEnd deadline is bounded too", async (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "memro hook end "));
+  // Isolate the stalled API deadline from host Git startup. The next test
+  // explicitly exercises slow Git.
+  const previous = process.env;
+  process.env = { ...previous, MEMRO_HOME: cwd, PATH: cwd };
+  t.after(() => { process.env = previous; });
   const conflictScan = process.env.MEMRO_DISABLE_CONFLICT_SCAN;
   process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
   fs.mkdirSync(path.join(cwd, ".memro"), { recursive: true });

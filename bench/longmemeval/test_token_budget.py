@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Offline checks for the TOKEN_BUDGET and BASELINE=full arms (no server, no OpenAI).
 
     uv run --with pytest --with requests --with pynacl --with pydantic pytest -q test_token_budget.py

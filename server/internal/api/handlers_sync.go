@@ -1,7 +1,11 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -21,6 +25,7 @@ const (
 func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MachineID   string                    `json:"machine_id"`
+		Host        string                    `json:"host"`
 		Changed     bool                      `json:"changed"`
 		Reconnected bool                      `json:"reconnected"`
 		ProjectIDs  []string                  `json:"project_ids"`
@@ -94,6 +99,14 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range req.Leases {
 		item := &req.Leases[i]
+		item.Status = withoutTrust(item.Status) // a relayed status can't prove a trust level
+		if item.ParentSession == "" {
+			var status struct {
+				ParentSession string `json:"parent_session"`
+			}
+			_ = json.Unmarshal(item.Status, &status)
+			item.ParentSession = status.ParentSession
+		}
 		item.Machine = req.MachineID
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
@@ -115,6 +128,14 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	historyByScope := map[string][]store.Presence{}
 	for i := range req.History {
 		item := &req.History[i]
+		item.Status = withoutTrust(item.Status)
+		if item.ParentSession == "" {
+			var status struct {
+				ParentSession string `json:"parent_session"`
+			}
+			_ = json.Unmarshal(item.Status, &status)
+			item.ParentSession = status.ParentSession
+		}
 		scope, project, ok := resolve(item.RepoID)
 		if !ok {
 			if failed {
@@ -166,17 +187,38 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		lastSync[scope] = last
 		wasOffline[scope] = req.Reconnected || !found || time.Since(last) > store.PresenceFresh
 	}
-	if err := s.store.ReplacePresenceInScopes(r.Context(), teamScope, req.MachineID, rowsByScope, projectScopes); err != nil {
+	if err := s.store.ReplacePresenceInScopes(r.Context(), teamScope, req.MachineID, rowsByScope, projectScopes, agent.UserID); err != nil {
 		slog.Error("sync presence", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to record this machine's claims")
 		return
 	}
+	endedParents := []string{}
+	for _, item := range req.History {
+		var status struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(item.Status, &status) == nil && (status.State == "finished" || status.State == "stopped" || status.State == "crashed") {
+			endedParents = append(endedParents, item.Session)
+		}
+	}
+	for _, scope := range allScopes {
+		expired, err := s.store.ExpireOrphanedHelpers(r.Context(), scope, endedParents)
+		if err != nil {
+			taskInternalError(w, "Failed to expire child agent presence", err)
+			return
+		}
+		if len(expired) > 0 {
+			historyByScope[scope] = append(historyByScope[scope], expired...)
+		}
+	}
 	// Command queue runner identity stays bound to the organisation scope.
 	if agent.KeyID != nil {
 		if err := s.store.BindMachineRunner(r.Context(), teamScope, req.MachineID, agent.ID, *agent.KeyID); err != nil {
-			slog.Error("bind machine runner", "err", err)
-			httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
-			return
+			if !errors.Is(err, store.ErrMachineRunnerBound) {
+				slog.Error("bind machine runner", "err", err)
+				httpError(w, http.StatusInternalServerError, "Failed to bind this machine's command runner")
+				return
+			}
 		}
 	}
 	for scope, history := range historyByScope {
@@ -225,17 +267,17 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 					s.pushIfWaiting(scope, item.Resource, item.Intent)
 				} else {
 					s.pushIfStatus(scope, item.Resource, item.Status)
+					go s.notifySymbolConflicts(scope, agent.ID, strings.TrimPrefix(item.Resource, "agents/"), item.Status)
 				}
 			}
 		}
 	}
-	if req.Changed {
-		for _, scope := range allScopes {
-			s.changed(scope)
+	// Sync publishes presence and activity. Inbox intents and commands
+	// use changed separately and must bypass the batch sync interval.
+	for _, scope := range allScopes {
+		if req.Changed || len(eventsByScope[scope]) > 0 {
+			s.publishChange(scope, true)
 		}
-	}
-	for scope := range eventsByScope {
-		s.changed(scope)
 	}
 
 	presence := []store.Presence{}
@@ -291,7 +333,20 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(projectRepoIDs)
 	sort.Strings(denied)
-	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents,
+	commandsQueued, err := s.store.CommandsQueued(r.Context(), teamScope, req.MachineID)
+	if err != nil {
+		// The sync itself worked. The next one asks again.
+		slog.Error("check queued commands", "err", err)
+	}
+	sessions := make([]string, 0, len(req.Leases))
+	for _, lease := range req.Leases {
+		sessions = append(sessions, lease.Session)
+	}
+	tasksReadyAt, err := s.store.TasksReadyAt(r.Context(), teamScope, strings.TrimSpace(req.Host), sessions)
+	if err != nil {
+		slog.Error("check ready tasks", "err", err)
+	}
+	writeRedactedJSON(w, http.StatusOK, map[string]any{"presence": presence, "intents": intents, "skipped_events": skippedEvents, "commands_queued": commandsQueued, "tasks_ready_at": tasksReadyAt,
 		"project_repo_ids": projectRepoIDs, "denied_repo_ids": denied})
 }
 
@@ -303,6 +358,7 @@ func lifecycleStatusJSON(raw []byte) []byte {
 		V          any    `json:"v,omitempty"`
 		State      string `json:"state,omitempty"`
 		StateSince string `json:"state_since,omitempty"`
+		EventAtMS  any    `json:"event_at_ms,omitempty"`
 		Tool       string `json:"tool,omitempty"`
 		Machine    string `json:"machine,omitempty"`
 		Platform   string `json:"platform,omitempty"`

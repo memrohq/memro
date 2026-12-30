@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """
 Low-level HTTP client for the Memro API.
 
@@ -193,11 +196,11 @@ class MemroClient:
 
     def get_identity(self, agent_id: str) -> dict:
         """Whether an agent is registered: {id, created_at}. The owner is not public."""
-        return self._json("GET", f"/identity/{agent_id}", auth=False)
+        return self._json("GET", f"/identity/{quote(agent_id, safe='')}", auth=False)
 
     def delete_identity(self, agent_id: str, private_key: Optional[str] = None) -> None:
         """Delete the agent and all of its memories, files, keys and webhooks."""
-        self.request("DELETE", f"/identity/{agent_id}", agent_id=agent_id, private_key=private_key)
+        self.request("DELETE", f"/identity/{quote(agent_id, safe='')}", agent_id=agent_id, private_key=private_key)
 
     # ── Memories ────────────────────────────────────────────────────────────
 
@@ -264,12 +267,12 @@ class MemroClient:
         project_id lists that project's and global memories."""
         params = {"memory_type": memory_type, "visibility": visibility, "limit": limit, "as_of": as_of,
                   "project_id": project_id}
-        return self._json("GET", f"/memory/agent/{agent_id}", params=params, agent_id=agent_id, private_key=private_key)
+        return self._json("GET", f"/memory/agent/{quote(agent_id, safe='')}", params=params, agent_id=agent_id, private_key=private_key)
 
     def delete_memory(self, agent_id: str, private_key: Optional[str], memory_id: str) -> bool:
         """Delete a memory. Returns False if it does not exist."""
         try:
-            self.request("DELETE", f"/memory/{memory_id}", agent_id=agent_id, private_key=private_key)
+            self.request("DELETE", f"/memory/{quote(memory_id, safe='')}", agent_id=agent_id, private_key=private_key)
             return True
         except MemroError as e:
             if e.status_code == 404:
@@ -291,7 +294,7 @@ class MemroClient:
 
     def export(self, agent_id: str, private_key: Optional[str] = None) -> dict:
         """Every memory the agent has: {agent_id, exported_at, total, memories}."""
-        return self._json("GET", f"/export/{agent_id}", agent_id=agent_id, private_key=private_key)
+        return self._json("GET", f"/export/{quote(agent_id, safe='')}", agent_id=agent_id, private_key=private_key)
 
     # ── Search ──────────────────────────────────────────────────────────────
 
@@ -387,10 +390,10 @@ class MemroClient:
         return self._json("POST", "/mee/evolve", agent_id=agent_id, private_key=private_key)
 
     def timeline(self, agent_id: str, private_key: Optional[str], memory_id: str) -> dict:
-        return self._json("GET", f"/mee/timeline/{memory_id}", agent_id=agent_id, private_key=private_key)
+        return self._json("GET", f"/mee/timeline/{quote(memory_id, safe='')}", agent_id=agent_id, private_key=private_key)
 
     def memory_chain(self, agent_id: str, private_key: Optional[str], memory_id: str) -> dict:
-        return self._json("GET", f"/memory/chain/{memory_id}", agent_id=agent_id, private_key=private_key)
+        return self._json("GET", f"/memory/chain/{quote(memory_id, safe='')}", agent_id=agent_id, private_key=private_key)
 
     def analyze_conflicts(self, agent_id: str, private_key: Optional[str] = None) -> dict:
         return self._json("GET", "/analyze/conflicts", agent_id=agent_id, private_key=private_key)
@@ -442,7 +445,7 @@ class MemroClient:
             raise
 
     def list_webhooks(self, agent_id: str, private_key: Optional[str] = None, event_type: str = "memory_created") -> List[str]:
-        return self._json("GET", f"/hooks/{event_type}", agent_id=agent_id, private_key=private_key)
+        return self._json("GET", f"/hooks/{quote(event_type, safe='')}", agent_id=agent_id, private_key=private_key)
 
     # ── Coordination ────────────────────────────────────────────────────────
 
@@ -455,8 +458,20 @@ class MemroClient:
         session_id: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         mode: Optional[str] = None,
+        status: Optional[Dict[str, Any]] = None,
+        repo_id: Optional[str] = None,
+        repo_name: Optional[str] = None,
+        hook_probe: bool = False,
     ) -> dict:
         body: Dict[str, Any] = {"resource": resource, "intent": intent}
+        if status:  # the agent status protocol (ADR 0041), on agents/<session> claims
+            body["status"] = status
+        if repo_id:
+            body["repo_id"] = repo_id
+        if repo_name:
+            body["repo_name"] = repo_name
+        if hook_probe:  # a refusal may be advisory: the caller reports real waits itself
+            body["hook_probe"] = True
         if session_id:
             body["session_id"] = session_id
         if ttl_seconds:
@@ -493,6 +508,8 @@ class MemroClient:
         lease_id: Optional[str] = None,
         status: str = "completed",
         session_id: Optional[str] = None,
+        repo_id: Optional[str] = None,
+        repo_name: Optional[str] = None,
     ) -> dict:
         body: Dict[str, Any] = {"status": status}
         if session_id:
@@ -501,6 +518,10 @@ class MemroClient:
             body["resource"] = resource
         if lease_id:
             body["lease_id"] = lease_id
+        if repo_id:  # the same repo the claim named
+            body["repo_id"] = repo_id
+        if repo_name:
+            body["repo_name"] = repo_name
         return self._json("POST", "/coordination/release", json_body=body, agent_id=agent_id, private_key=private_key)
 
     def coordination_handoff(

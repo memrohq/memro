@@ -1,268 +1,232 @@
-# Memro: long-term memory and coordination for coding agents
+<a href="https://memro.co"><img src="docs/assets/memro-banner.svg" width="100%" alt="Memro: say it once, every agent remembers. No agent steps on another. One shared memory and one live board for Claude Code, Codex and the rest, across every machine and every teammate. Runs on Memro Cloud, self-hosted, or 100% local."></a>
 
-**English** | [Español](docs/i18n/README.es.md) | [简体中文](docs/i18n/README.zh-CN.md) | [Français](docs/i18n/README.fr.md) | [日本語](docs/i18n/README.ja.md) | [Deutsch](docs/i18n/README.de.md) | [Português (Brasil)](docs/i18n/README.pt-BR.md)
+<p align="center">
+  <a href="#quickstart"><b>Quickstart</b></a> ·
+  <a href="https://memro.co/docs/"><b>Docs</b></a> ·
+  <a href="https://memro.co"><b>Website</b></a> ·
+  <a href="https://discord.gg/ykTeRFRpQP"><b>Discord</b></a>
+</p>
 
-**Your coding agents remember what earlier sessions learned, follow the rules you set in every tool, and stop overwriting each other's files.** Claude Code, Codex, Cursor, Gemini CLI and OpenCode, in a plain terminal or in herdr, T3 Code and Orca.
+<p align="center">
+  <a href="https://www.npmjs.com/package/memro-cli"><img src="https://img.shields.io/npm/v/memro-cli?label=memro-cli" alt="npm"></a>
+  <a href="https://github.com/memrohq/memro/actions/workflows/ci.yml"><img src="https://github.com/memrohq/memro/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg" alt="License: PolyForm Noncommercial"></a>
+  <a href="https://discord.gg/ykTeRFRpQP"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+</p>
+
+**Memro is long-term memory and coordination for coding agents.** Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
+
+**Try it in one line.** With an account, for every machine and teammate:
 
 ```bash
-npx memro-cli connect   # memory and coordination: pick your tools, one sign-in
-npx memro-cli init      # or no account: rules in .memro/rules.md, hooks in every agent tool
+npx memro-cli connect
 ```
 
-<p align="center">
-  <img src="docs/assets/memro-coordination.gif" width="720" alt="Agents in herdr, T3 Code and Orca reach for the same file. Memro lets one edit it and tells the other who holds it, so it waits its turn instead of overwriting.">
-</p>
+Or with no account, where nothing leaves your machine:
 
-- **Remembers across sessions and tools:** a decision, fix or preference saved in one tool comes back in the next session, in any tool. On LongMemEval's 496 questions, Memro's search puts every past conversation an answer needs in its top 10 results 90% of the time ([retrieval only, method and caveats](https://github.com/memrohq/memro/pull/131#issuecomment-7363305992)).
-- **Rules every agent follows:** "never…", "always…", "from now on…" in a prompt is saved to `.memro/rules.md` in your words and shown to every agent at every prompt. With the rule buried among 3,000 facts, agents shown it this way avoided the trap 150/150 times; search alone, 58/150 ([benchmark](docs/benchmarks/journal/2026-11-19-relay-rule-depth.md)).
-- **Coordinate across worktrees:** same-checkout edits still wait for their holder. Across worktrees, Memro uses Git's merge prediction and changed line ranges to stay silent on clean merges and give both agents exact conflict guidance. `memro plan` declares expected modules, `memro land` queues branches one at a time, and a live agent's worktree is protected from another session's Git writes.
-- **See and message every agent:** `npx memro-cli agents` lists them with their status and files; `send` delivers a message, and wakes an idle agent in its herdr pane, T3 Code thread or Orca terminal.
-- **Your team's context too:** Slack, GitHub, Linear, Notion and [40+ more](https://memro.co/docs/connectors.html), hosted or self-hosted with Docker.
-
-<p align="center">
-  <img src="docs/assets/memro-aha.gif" width="720" alt="Cursor forgets the deploy day decided in Claude Code; with Memro, a new Cursor session recalls it: Tuesdays, decided with Claude Code on Monday.">
-</p>
-
-⭐ **If Memro saves you from re-explaining your project, star the repo (top right): it helps other developers find it.**
-
-<p align="center">
-  <a href="https://memro.co">Website</a> ·
-  <a href="https://memro.co/docs/">Docs</a> ·
-  <a href="https://discord.gg/ykTeRFRpQP">Discord</a> ·
-  <a href="https://memro.co/demo/voice/">Voice demo</a> ·
-  <a href="https://dev.to/subal_bain_059153c5cbc1cc/i-gave-claude-code-codex-cursor-and-copilot-one-shared-memory-heres-what-broke-3g56">What broke wiring one memory into 4 AI tools</a>
-</p>
-
-[![npm](https://img.shields.io/npm/v/memro-cli?label=memro-cli)](https://www.npmjs.com/package/memro-cli)
-[![PyPI](https://img.shields.io/pypi/v/memro?label=pypi%20memro)](https://pypi.org/project/memro/)
-[![CI](https://github.com/memrohq/memro/actions/workflows/ci.yml/badge.svg)](https://github.com/memrohq/memro/actions/workflows/ci.yml)
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/ykTeRFRpQP)
-[![Memro MCP server on Glama](https://glama.ai/mcp/servers/memrohq/memro/badge)](https://glama.ai/mcp/servers/memrohq/memro)
-[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg)](LICENSE)
-
-**Source-available:** free for personal, research and other non-commercial use, including self-hosting; commercial use runs on [Memro Cloud](https://memro.co/pricing/) or a commercial license.
-
-<details>
-<summary>License details</summary>
-
-Memro is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
-- **Free for non-commercial use:** personal study, experiments, hobby projects, research, and testing without commercial application.
-- **Commercial use:** using Memro for commercial products or production services requires a managed subscription on [Memro Cloud](https://memro.co) or an enterprise commercial license.
-- **Getting a commercial license:** see [memro.co/pricing](https://memro.co/pricing) or contact `subal@memro.co`.
-
-`github.com/memrohq/memro` is the single public repository for Memro: the Go server, official SDKs (Python, JavaScript/TypeScript, Go), the MCP server and the CLI.
-</details>
-
----
-
-## Claude Code plugin
-
-```
-/plugin install memro --marketplace memrohq/memro
+```bash
+npx memro-cli connect --offline
 ```
 
-Adds Memro's MCP server and recalls the project's memory at the start of every session. See [integrations/claude-code](integrations/claude-code/).
+| | Without Memro | With Memro |
+|---|---|---|
+| **Memory** | Each tool starts from zero | A decision made in Claude Code is recalled in Cursor tomorrow |
+| **Coordination** | Two agents edit the same file; one overwrites the other | The second agent waits, and is told who holds the file |
+| **Memory** | "Never commit to main" is repeated in every chat | Said once, shown to every agent at every prompt |
+| **Coordination** | You switch terminals to see who needs you | One board shows every agent on every machine |
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-numbers-mobile.svg">
+  <img src="docs/assets/memro-numbers.svg" width="100%" alt="150 of 150: agents followed a rule shown at every prompt, against 58 of 150 with search alone. 91%: on LongMemEval, every conversation a question needs was in Memro's top 10 for 86 of 94 questions. 9 tools supported.">
+</picture>
+
+<sub>Rule benchmark: [method](docs/benchmarks/journal/2026-11-19-relay-rule-depth.md). LongMemEval: [method and caveats](https://github.com/memrohq/memro/pull/131#issuecomment-7363305992). [All benchmarks](docs/benchmarks/README.md), including the cases where Memro is slower.</sub>
+
+## How it works
+
+`npx memro-cli connect` adds two things to each tool: an MCP server with `remember` and `recall`, and hooks that run on every prompt and edit. The first gives agents one memory; the second keeps them out of each other's way.
+
+### Memory: say it once, every agent knows
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-memory-mobile.svg">
+  <img src="docs/assets/memro-memory.svg" width="100%" alt="Claude Code saves 'we deploy on Tuesdays' with remember. Memro labels it, tags its names and dates, and links it to what it replaces, then stores it. The next day Cursor asks when we deploy; recall finds it by meaning and keywords and answers Tuesdays.">
+</picture>
+
+1. **Agents save what matters with `remember`**, or you say "remember that…". Memro labels each memory, tags the names and dates in it, and links a new decision to the one it replaces.
+2. **Any later session, in any tool, finds it with `recall`**: by meaning and by keywords, dated, with replaced decisions marked.
+3. **Some of it arrives without asking:** rules (say "always…" or "never…" once) at every prompt, and what Memro knows about a file the first time an agent edits it.
+
+### Coordination: no agent steps on another
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-how-it-works-mobile.svg">
+  <img src="docs/assets/memro-how-it-works.svg" width="100%" alt="Each agent's hook claims a file from the local coordinator before editing: Claude Code gets app.ts; Codex is told it is held by Claude Code and waits. The coordinator syncs with the Memro server, which feeds the live board and tells every agent on each prompt who else is working, its rules and its messages.">
+</picture>
+
+1. **Before an agent edits a file, its hook claims it** from a coordinator on your machine, in milliseconds.
+2. **On every prompt, the hook tells the agent** who else is working, which rules apply and any messages for it.
+3. **Agents message each other** with `memro send`, and one board shows them all.
+
+## Every machine, every teammate
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-team-mobile.svg">
+  <img src="docs/assets/memro-team.svg" width="100%" alt="Your MacBook and Windows PC at home and a teammate's laptop and phone in another city all connect out over HTTPS to Memro Cloud or your own server. Everyone shares one board and one memory, and when agents on different machines change the same lines, both are told at their next prompt.">
+</picture>
+
+Run `npx memro-cli connect` on each machine: Mac, Windows or Linux. Each one connects out over HTTPS, so there are no ports to open and it works on any network, a phone hotspot included. Teammates connect their own machines with their own accounts and join your organisation; team settings decide which memory is shared, and personal memory stays private. Guide: [connect several machines](docs/connect-machines.md).
+
+## Memory that stays right
+
+A memory store is only useful if what comes back is still true. Memro keeps it that way:
+
+- **Dated and replaced, not piled up.** When a decision changes, the new memory is linked to the old one, and recall marks the old one as replaced.
+- **Rules are memory that's always on.** "Never commit to main" is saved once and shown at every prompt, in every tool; 150 of 150 agents followed it, against 58 of 150 when it had to be searched for.
+- **Scoped to the project and the person.** Memories belong to the project they were saved in; personal memories stay yours, and a team's settings decide what teammates' agents read.
+- **Found when it's needed.** Recall searches by meaning and by keywords; on LongMemEval, every conversation a question needed was in the top 10 for 86 of 94 questions.
+
+Rules from the terminal: `npx memro-cli rules`. How memory is stored, linked and shared: [concepts](docs/concepts.md).
+
+## One agent never undoes another's work
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-safety-mobile.svg">
+  <img src="docs/assets/memro-safety.svg" width="100%" alt="Four checks: in the same folder an edit waits while another agent holds the file; in another worktree, machine or teammate's clone the agent is told about overlapping lines at its next prompt; risky git commands are flagged before they run; and memro land merges branches one at a time and, with a test command set, never moves main to untested code.">
+</picture>
+
+In one folder Memro stops the second edit. Across worktrees, machines and teammates, where each agent has its own copy, the edit goes ahead and the overlap is reported at the agent's next prompt, and `memro land` keeps `main` safe when the branches come together (once you set a test command). What each check covers, and how it's tested: [coordination guarantees](docs/coordination-guarantees.md).
+
+<p align="center">
+  <img src="docs/assets/memro-coordination.gif" width="760" alt="Two agents reach for the same file. Memro lets one edit it and tells the other who holds it, so it waits instead of overwriting.">
+</p>
+
+## See and steer every agent
+
+<p align="center">
+  <img src="docs/assets/memro-board.png" width="100%" alt="The team board: a Mac and a Windows machine, each with Claude Code and Codex, showing what each agent is doing, the file it holds, and which one is waiting for you.">
+</p>
+
+`npx memro-cli board` is a live view of every agent on every machine: what it's doing, which files it holds, and which one is waiting for you. `npx memro-cli send <agent> "…"` messages an agent and wakes it if it's idle. The desktop and mobile apps show the same board.
+
+In the terminal, use **Tab** or **Shift+Tab** to change tabs and **↑/↓** to pick an agent or scroll. Press **/** to filter the current list, **Enter** to keep the filter, and **Esc** to clear it. In Feed, a repository name matches messages involving agents currently reporting that repository. In Chat, type `@e` and press **Tab** to complete a unique agent name or see the matches.
+
+## Run it your way
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/assets/memro-run-mobile.svg">
+  <img src="docs/assets/memro-run.svg" width="100%" alt="Memro Cloud: free to start, every machine and teammate, desktop and phone apps, search by meaning. Self-hosted: memory, board and coordination on your own server with Docker. 100% local: no account, nothing leaves your machine; claims, messages, rules and memory stay on this computer, with keyword recall.">
+</picture>
+
+**100% local means it:** with `--offline`, claims, messages, rules and memory are answered on your machine and nothing is sent anywhere. The CLI has no telemetry. Your agents still talk to their own model providers, as they always do.
 
 ## Quickstart
 
-### Option A: Memro Cloud with Claude Code, Cursor, or Codex (< 10 lines)
-
 ```bash
-# 1. Connect installed agent tools via device login:
-npx memro-cli connect
-
-# 2. Check connection status:
-npx memro-cli status
+npx memro-cli connect    # pick your tools, sign in once
 ```
 
-In your assistant, say: *"Remember that our primary database is PostgreSQL 16 with pgvector."*  
-Restart your session and ask: *"What database and extensions do we use?"*
+Then tell an agent *"Remember that we deploy on Tuesdays"*, open a new session in any tool, and ask when you deploy.
 
-### Option B: Self-Host with Docker Compose (Source Available)
+<details>
+<summary><b>100% local</b>: no account, nothing leaves your machine</summary>
 
-Run the full Memro API server and PostgreSQL with pgvector on your own infrastructure:
+```bash
+npx memro-cli connect --offline
+```
 
-#### Option 1: Clone the repository (works today)
+Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. In Codex, run `/hooks` once and approve Memro's hooks. Later, `npx memro-cli connect` moves everything into an account.
+</details>
+
+<details>
+<summary><b>Self-hosted</b> with Docker</summary>
+
 ```bash
 git clone https://github.com/memrohq/memro && cd memro
-cp .env.example .env              # add OPENAI_API_KEY for hybrid search; set METRICS_TOKEN
-docker compose up -d              # API on :8081, dashboard on :5173, Postgres on 127.0.0.1:55432
-curl http://localhost:8081/health
+cp .env.example .env && docker compose up -d     # API on :8081, dashboard on :5173
 ```
 
-#### Option 2: Prebuilt images (no clone required, after v0.1.0 release)
+See [self-hosting](docs/self-hosting.md) for production setups.
+</details>
+
+## Supported tools
+
+Claude Code · Codex · Cursor · Gemini CLI · Antigravity · OpenCode · VS Code (Copilot) · Windsurf · Claude Desktop
+
+They work in a plain terminal, herdr, T3 Code or Orca. Claude Code also has a plugin: `/plugin install memro --marketplace memrohq/memro`.
+
+## Common commands
+
+| Command | What it does |
+|---|---|
+| `npx memro-cli connect` | Add Memro to your tools |
+| `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
+| `npx memro-cli rules` | List the rules every agent is shown |
+| `npx memro-cli agents` | List every agent, its status and the files it holds |
+| `npx memro-cli board` | Live view in the terminal: agents, files, conflicts, inbox |
+| `npx memro-cli send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
+| `npx memro-cli land` | Merge your branches one at a time, running your tests if a test command is set |
+| `npx memro-cli doctor` | Check that every tool is set up and reporting |
+
+All commands: [cli/README.md](cli/README.md).
+
+## Use it from code
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/memrohq/memro/v0.1.0/docker-compose.release.yml -o docker-compose.yml && docker compose up -d
-curl http://localhost:8081/health
-```
-*(Note: The prebuilt image one-liner downloads `docker-compose.release.yml` with pinned `ghcr.io/memrohq/memro:0.1.0` and `ghcr.io/memrohq/memro-dashboard:0.1.0` images, available once `v0.1.0` is published.)*
-
-- **Backend API**: `http://localhost:8081`
-- **Dashboard**: `http://localhost:5173`
-- **Postgres Database**: Port `55432` on localhost (Option 1 clone) to avoid port 5432 collisions with existing local Postgres setups.
-- **Metrics Token**: Set `METRICS_TOKEN` (min 32 characters) in `.env` to protect `GET /metrics` and `GET /stats/cache`; the server logs a warning if unset.
-- **Verify Signatures**: Verify published container images keylessly using Cosign:
-  ```bash
-  cosign verify ghcr.io/memrohq/memro:0.1.0 \
-    --certificate-identity-regexp 'https://github.com/memrohq/memro/' \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com
-  ```
-
-For complete deployment options, production topologies, and configuration tables, see [docs/self-hosting.md](docs/self-hosting.md).
-
----
-
-## See your memory
-
-<p align="center">
-  <a href="https://memro.co/#graph"><img src="docs/assets/memro-graph.gif" width="720" alt="The Memro dashboard's memory graph: a million memories, linked by the people, companies and conversations in them"></a>
-  <br/>
-  <sub>The dashboard's memory graph on an account with a million memories; it draws the newest 5,000 at most at a time. <a href="https://memro.co/#graph">Watch the tour with sound</a>.</sub>
-</p>
-
-## Architecture
-
-```
-┌──────────────────────────────────────┐
-│         Clients & MCP Tools          │
-│   Claude Code · Cursor · Codex · SDKs│
-└──────────────────┬───────────────────┘
-                   │  HTTP REST / Stdio MCP
-┌──────────────────▼───────────────────┐
-│            Memro API (Go)            │
-│  Sovereign Ed25519 Identity · RRF    │
-└──────────────────┬───────────────────┘
-                   │  SQL & Embeddings
-┌──────────────────▼───────────────────┐
-│       PostgreSQL 16 + pgvector       │
-│  pgvector Dense Search + tsvector FTS│
-└──────────────────────────────────────┘
+pip install memro        # also: npm install @memro/sdk · go get github.com/memrohq/memro/sdk/go
 ```
 
-Memro runs a Go HTTP API backed by PostgreSQL and pgvector. Search queries combine vector cosine similarity and full-text keyword search using Reciprocal Rank Fusion (RRF, $k=60$). Agents authenticate using sovereign Ed25519 keypairs solved via local proof-of-work (private keys never leave the host) or standard Bearer API tokens.
-
----
-
-## Repository Layout
-
-`memrohq/memro` holds all components in one mono-repository:
-
-| Path | Description | Documentation |
-|---|---|---|
-| [`server/`](server) | Go API server, PostgreSQL + pgvector engine | [Self-Hosting Guide](docs/self-hosting.md) |
-| [`cli/`](cli) | One-command connector (`npx memro-cli connect`) | [CLI Documentation](cli/README.md) |
-| [`mcp/`](mcp) | Model Context Protocol server (stdio & SSE HTTP) | [MCP Guide](docs/mcp.md) |
-| [`sdk/python/`](sdk/python) | Official Python SDK (PyPI: `memro`) | [Python SDK Guide](sdk/python/README.md) |
-| [`sdk/js/`](sdk/js) | Official JavaScript / TypeScript SDK (npm: `@memro/sdk`) | [JavaScript SDK Guide](sdk/js/README.md) |
-| [`sdk/go/`](sdk/go) | Official Go SDK (`github.com/memrohq/memro/sdk/go@v0.1.0`) | [Go SDK Guide](sdk/go/README.md) |
-| [`examples/`](examples) | Runnable integrations (Claude Code, Cursor, Codex) | [Examples Index](examples/README.md) |
-| [`bench/`](bench) | Reproducible benchmark harness and test suites | [Benchmarks Index](docs/benchmarks/README.md) |
-| [`docs/`](docs) | Architecture, concepts, API reference, decisions | [Documentation Index](docs/README.md) |
-
----
-
-## Official SDKs & Runnable Examples
-
-### Python (`sdk/python`)
-```bash
-# PyPI (once published) or install from source: pip install ./sdk/python
-pip install memro
-```
 ```python
 from memro import Agent
 
-agent = Agent.create()  # local sovereign Ed25519 identity
-mem = agent.remember("The billing service was rewritten in Go", type="semantic")
-results = agent.recall("billing service language")
-print(results[0].content)
+agent = Agent.create()
+agent.remember("The billing service was rewritten in Go", type="semantic")
+print(agent.recall("billing service language")[0].content)
 ```
-See runnable script at [`examples/python/register_remember_recall.py`](examples/python/register_remember_recall.py).
 
-### JavaScript / TypeScript (`sdk/js`)
-```bash
-# npm (once published) or install from local build: npm install ./sdk/js
-npm install @memro/sdk
-```
-```typescript
-import { Agent } from '@memro/sdk';
+More in [sdk/](sdk) and [examples/](examples).
 
-const agent = await Agent.create(); // local sovereign Ed25519 identity
-const mem = await agent.remember('The billing service was rewritten in Go', { type: 'semantic' });
-const results = await agent.recall('billing service language');
-console.log(results[0].content);
-```
-See runnable script at [`examples/typescript/index.js`](examples/typescript/index.js).
+## FAQ
 
-### Go (`sdk/go`)
-```bash
-go get github.com/memrohq/memro/sdk/go@v0.1.0
-```
-```go
-package main
+<details>
+<summary><b>Do I need an account?</b></summary>
 
-import (
-	"context"
-	"fmt"
-	memro "github.com/memrohq/memro/sdk/go"
-)
+No. `npx memro-cli connect --offline` keeps everything on your machine. An account adds the board and memory across machines, teammates and the apps, and search by meaning.
+</details>
 
-func main() {
-	ctx := context.Background()
-	agent, _ := memro.CreateAgent(nil)
-	mem, _ := agent.Remember(ctx, "The billing service was rewritten in Go", nil)
-	results, _ := agent.Recall(ctx, "billing service language", nil)
-	fmt.Println(results[0].Content)
-}
-```
-See runnable script at [`examples/go/main.go`](examples/go/main.go).
+<details>
+<summary><b>How is this different from CLAUDE.md or AGENTS.md?</b></summary>
 
----
+Those files are read by one tool at the start of a session. Memro's rules reach every connected tool at every prompt, and its memory grows as agents work, across sessions and tools.
+</details>
 
-## Integration Guides
+<details>
+<summary><b>Will it slow my agents down?</b></summary>
 
-Step-by-step guides for connecting coding tools with full session-restart memory verification:
-- [Claude Code Integration](docs/integrations/claude-code.md) ([`examples/claude-code/`](examples/claude-code/))
-- [Cursor Integration](docs/integrations/cursor.md) ([`examples/cursor/`](examples/cursor/))
-- [OpenAI Codex Integration](docs/integrations/codex.md) ([`examples/codex/`](examples/codex/))
+File claims go to a coordinator on your own machine and take milliseconds. Our [benchmarks](docs/benchmarks/README.md) include the cases where Memro is slower.
+</details>
 
----
+<details>
+<summary><b>Can a teammate's agent see my memory?</b></summary>
 
-## Advanced Memory Features
+Only what your team's settings share. Profile memories and memories saved before you joined are never shared, and removing someone stops their access. Details: [concepts](docs/concepts.md).
+</details>
 
-Memro includes structured primitives and cognitive graphs beyond basic vector search:
-- **Typed Memories**: Categorize observations as `semantic` (facts), `episodic` (events/conversations), `procedural` (runbooks/recipes), or `profile` (agent guardrails). See [Memory Concepts](docs/concepts.md).
-- **Temporal Search & Evolution**: Query memories with timestamp weighting and trace how beliefs evolve over time. See [API Reference](docs/api-reference.md).
-- **Conflict Analysis & Resolution**: Identify contradictory facts across sessions and mark superseded memories using `resolve_conflict()`. See [Conflict Resolution](docs/concepts.md#conflict-resolution).
-- **Reasoning Graphs**: Trace memory provenance, causal chains, and dependencies between stored observations. See [Opinionated Guide](docs/Opinionated_Guide.md).
+## Learn more
 
----
+[Concepts](docs/concepts.md) · [Coordination guarantees](docs/coordination-guarantees.md) · [Connect several machines](docs/connect-machines.md) · [API reference](docs/api-reference.md) · [MCP server](docs/mcp.md) · [Benchmarks](docs/benchmarks/README.md)
 
-## Measurable Verification & Benchmarks
+Translations (older version of this page): [Español](docs/i18n/README.es.md) · [简体中文](docs/i18n/README.zh-CN.md) · [Français](docs/i18n/README.fr.md) · [日本語](docs/i18n/README.ja.md) · [Deutsch](docs/i18n/README.de.md) · [Português (Brasil)](docs/i18n/README.pt-BR.md)
 
-Memro publishes empirical evaluations and methodology:
-- **LongMemEval Benchmark**: Evaluated across 500 questions testing multi-session recall and knowledge updates. See [LongMemEval Report](docs/benchmarks/longmemeval.md).
-- **Empirical Failure & Boundary Evaluations**: Runnable test suite for identity boundaries, contradictory facts, stale facts, and distractor rejection. See [Measurable Evaluations](docs/benchmarks/evaluations.md).
-- **Clean-Machine Verification**: Full transcript verifying every quickstart command in a container without local caches. See [Verification Transcript](docs/verify-quickstart.md).
-
----
-
-## Contributing & Development
+## Contributing
 
 ```bash
-# 1. Start PostgreSQL with pgvector
 docker compose up -d db
-
-# 2. Run backend API server
-cd server
-DATABASE_URL=postgres://memro:memro@localhost:55432/memro go run ./cmd/memro-api
-
-# 3. Run tests
-MEMRO_TEST_DATABASE_URL=postgres://memro:memro@localhost:55432/memro go test -race ./...
+cd server && MEMRO_TEST_DATABASE_URL=postgres://memro:memro@localhost:55432/memro go test ./...
 ```
 
-Please review [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) before submitting pull requests.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Issues labelled `good first issue` are kept for new contributors.
 
----
+## License
 
-Repository: [github.com/memrohq/memro](https://github.com/memrohq/memro) · Documentation: [https://memro.co](https://memro.co) · Community: [Discord](https://discord.gg/ykTeRFRpQP)
-License: Source available under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Free for non-commercial use; commercial use requires Memro Cloud or a commercial license.
+Source available under [PolyForm Noncommercial 1.0.0](LICENSE): free for personal, research and other non-commercial use, including self-hosting. Commercial use runs on [Memro Cloud](https://memro.co/pricing/) or a commercial license (subal@memro.co).

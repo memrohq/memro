@@ -155,6 +155,44 @@ The CLI never sees your email or session. It follows the OAuth device flow
 
 Use the same flow to connect your own CLI or desktop app.
 
+## Pairing a phone by QR code
+
+The mobile app signs in by scanning a QR code on a screen where you're
+already signed in (the desktop app or the dashboard), with no email code.
+The phone never shows a code for someone else to approve.
+
+1. The signed-in screen calls `POST /auth/pair` (session only, at most 20 an
+   hour) and shows the returned `token` as a QR code. It expires after two
+   minutes and works once. The server keeps only its hash.
+2. The phone sends `POST /auth/pair/redeem {"token", "device_name"}` and gets
+   its own session (`token`, `user_id`, `email`), never a copy of the
+   screen's. Redeem attempts are limited to 20 an hour per address.
+3. The screen polls `POST /auth/pair/status {"token"}` until `used` is true,
+   then shows "Phone connected" with `device_name`.
+
+A code expires when its issuing session ends, even if two minutes haven't
+passed. Signing out of the issuing screen leaves an already paired phone
+signed in. Creating and redeeming codes are audited as `device.pair_create`
+and `device.pair`.
+
+### List and revoke paired phones
+
+Use a signed-in session for both routes. An API key receives HTTP 403.
+
+- `GET /auth/pair/devices` returns a `devices` array with one entry per
+  active QR sign-in, newest first. Each entry has `id`, `device_name`,
+  `paired_at`, `expires_at`, and `current`. The last field is true for the
+  session making the request. Treat the phone's name as untrusted text.
+  Names can repeat, so use the ID to select a session.
+- `DELETE /auth/pair/devices/{id}` signs out that session and returns
+  HTTP 204. The server records `device.pair_revoke` with the revoked ID.
+  Unknown, expired, already revoked, and other users' IDs return HTTP 404.
+  Other phones, desktop sessions, and API keys keep working.
+
+Only new pairings appear in the list. Sessions created before migration
+0097 have no reliable device association and expire normally. If a QR
+code was issued before the upgrade, refresh it before scanning.
+
 ## Dashboard sign-in
 
 `POST /auth/login {"email"}` emails a 6-digit code (valid 15 minutes; at

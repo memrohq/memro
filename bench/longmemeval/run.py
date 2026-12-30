@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """LongMemEval_S on Memro: ingest each question's chat history into a fresh
 agent, retrieve with Memro's hybrid search, and answer with an LLM.
 
@@ -322,7 +325,7 @@ def ask(prompt, model=ANSWER_MODEL, usage=None):
 
 def session_facts(q, sid, date, session):
     """EXTRACT_MODEL's facts from one session, cached on disk across runs."""
-    f = FACTS_CACHE / q["question_id"] / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', sid)}.json"
+    f = FACTS_CACHE / re.sub(r'[^A-Za-z0-9_.-]', '_', q["question_id"]) / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', sid)}.json"
     if f.exists():
         return json.loads(f.read_text())
     text = "\n".join(f"{t['role'].capitalize()}: {t['content']}" for t in session)

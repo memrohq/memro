@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Dumps every issue and pull request of a repo with its comments, as the GitHub
 connector reads them (the issues API and issue comments), to data/<repo>.json.
 

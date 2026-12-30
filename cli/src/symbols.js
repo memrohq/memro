@@ -1,12 +1,16 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Committed symbols for semantic conflict prediction. Parsers are local and
 // synchronous. Only the projected changes below may leave this module.
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "./child.js";
 import { debugFailure } from "./conflicts.js";
 import { memroHome } from "./home.js";
 import { references, usedInTree } from "./symbol-uses.js";
+import { contractChanges, contractUses } from "./contracts.js";
 
 const MAX_FILE = 256 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -109,8 +113,12 @@ function braces(source, go, deadline) {
       check(deadline);
       const start = i;
       if (!go) while (i < limit && modifiers.has(v[i]) && v[i + 1] !== "(") i++;
+      // A generator method's star precedes its name, after any modifiers.
+      if (!go && owner && v[i] === "*") i++;
+      // Keep the public lookup name so making a method private still warns callers.
+      if (!go && owner && v[i] === "#") i++;
       const flags = v.slice(start, i);
-      const exported = go ? false : owner ? !flags.includes("private") : flags.includes("export");
+      const exported = go ? false : owner ? !flags.includes("private") && !flags.includes("#") : flags.includes("export");
       if (exported && !owner && v[i] === "{" && end[i]) {
         for (let j = i + 1; j < end[i]; j++) {
           if (identifier.test(v[j]) && v[j] !== "as" && v[j - 1] !== "as") exports.add(v[j]);
@@ -129,10 +137,22 @@ function braces(source, go, deadline) {
       let parent = owner;
       if (go && keyword === "func" && v[j] === "(" && end[j]) {
         const receiver = v.slice(j + 1, end[j]);
-        parent = receiver.slice(0, receiver.includes("[") ? receiver.indexOf("[") : undefined).at(-1);
+        // T and *T have different method sets. The receiver variable
+        // itself is local and must not affect the contract.
+        if (receiver.includes("*")) flags.push("*");
+        // The final identifier before any type arguments names the receiver,
+        // including (r (*Reader)) and unnamed (*Reader[T]) receivers.
+        const args = receiver.indexOf("[");
+        const base = args < 0 ? receiver : receiver.slice(0, args);
+        // Pair[A,B] and Pair[B,A] bind a result named A to different slots.
+        if (args >= 0) flags.push(text(j + 1 + args, next(j + 1 + args)));
+        parent = base.findLast(token => identifier.test(token)) || "?";
         j = next(j);
       }
-      if (v[j] === "*") j++;
+      if (v[j] === "*") {
+        if (!go && keyword === "function") flags.push("*");
+        j++;
+      }
       const name = v[j++];
       if (!name || !identifier.test(name)) { i = next(i); continue; }
       const visible = go ? publicGo(name) : exported;
@@ -174,8 +194,16 @@ function braces(source, go, deadline) {
         }
         arrow = !expression;
         row.shape = text(j, eq);
+        // Only regular functions can be constructed with new. Include the
+        // form in comparisons as well as the digest, even with identical args.
+        row.modifiers += arrow ? " arrow" : " function";
         if (v[eq + 1] === "async") row.modifiers += " async";
-        j = expression ? value + (v[value + 1] === "(" ? 1 : 2) : value;
+        j = value;
+        if (expression) {
+          j++;
+          if (v[j] === "*") { row.modifiers += " *"; j++; }
+          if (identifier.test(v[j])) j++; // optional local function name
+        }
       }
       if (!arrow && !expression && !method && keyword !== (go ? "func" : "function")) { i = next(i); continue; }
       const generic = j;
@@ -191,8 +219,12 @@ function braces(source, go, deadline) {
       if (!single && (v[j] !== "(" || !end[j])) { i = next(i); continue; }
       const result = next(j);
       let body = result;
-      while (body < limit && ![";", "{", "=>", "}"].includes(v[body])) body = next(body);
+      // In a regular function, => can belong to a callable return type.
+      while (body < limit && ![";", "{", "}"].includes(v[body]) && !(arrow && v[body] === "=>")) body = next(body);
       if (!go && v[body] === "{" && v[result] === ":" && ["{", "=>"].includes(v[next(body)])) body = next(body);
+      // A call to new API() references the class name API.
+      // Include every overload in the class shape, stopping before its body.
+      if (method && name === "constructor") fields.push(text(start, result));
       const code = body + Number(arrow);
       const until = v[code] === "{" ? next(code) : arrow ? statement(code, limit) : body;
       rows.push({ ...row, kind: parent ? "method" : "function", parameters: text(generic, result),
@@ -215,6 +247,10 @@ function python(source, deadline) {
     for (let i = from; i < limit;) {
       check(deadline);
       const start = i, indent = col[i];
+      // Collect decorator expressions with the declaration, including multiline
+      // calls. Only their contribution to the signature digest leaves the parser.
+      while (i < limit && v[i] === "@") i = statement(i, limit);
+      if (i >= limit) break;
       if (v[i] === "async") i++;
       const keyword = v[i], name = v[i + 1];
       if (!owner && keyword === "type" && name && identifier.test(name)) {
@@ -245,6 +281,7 @@ function python(source, deadline) {
       let until = colon + 1;
       while (until < limit && (line[until] === line[colon] || col[until] > indent)) until = next(until);
       const cls = keyword === "class";
+      if (owner && !cls && (name === "__init__" || name === "__new__")) fields.push(text(start, colon));
       rows.push({ name, owner, kind: cls ? "class" : owner ? "method" : "function",
         exported: !name.startsWith("_"), parameters: text(i + 2, result), result: text(result, colon),
         modifiers: text(start, i), body: cls ? "" : text(colon + 1, until) });
@@ -311,10 +348,18 @@ function compare(file, previous, before, after) {
   const out = [];
   function emit(row, changes, from) {
     if (!changes.length || (row.kind === "constant" && !row.exported && !from?.exported)) return;
+    // A rebase can preserve an API across different commits and bodies.
+    // Never fingerprint constant values or the old side of a rename/removal.
+    const changed = changes.some(change => change !== "body");
+    const id = changed && previous === file && row.kind !== "constant" &&
+      (row.kind !== "method" || identifier.test(row.owner)) &&
+      !changes.includes("removed") && !changes.includes("renamed")
+      ? createHash("sha256").update(JSON.stringify(["memro-contract-v6", file, row.kind, row.name,
+        row.owner, row.exported, ...comparisons.map(([field]) => row[field])])).digest("hex").slice(0, 32) : "";
     out.push({ file, name: row.name, kind: row.kind, ...(row.owner && { owner: row.owner }),
       ...(from && from.name !== row.name && { previous_name: from.name }),
       ...(previous !== file && { previous_file: previous }),
-      contract_changed: changes.some(change => change !== "body"), changes });
+      contract_changed: changed, changes, ...(id && { contract_id: id }) });
   }
   for (const row of after) {
     let from = old.get(key(row));
@@ -326,7 +371,9 @@ function compare(file, previous, before, after) {
     old.delete(key(from));
     const changes = [];
     if (row.name !== from.name) changes.push("renamed");
-    if (previous !== file) changes.push("moved");
+    // Go callers import the package, so a file moved inside it breaks none of them.
+    const samePackage = file.endsWith(".go") && path.posix.dirname(file) === path.posix.dirname(previous);
+    if (previous !== file && !samePackage) changes.push("moved");
     if (row.exported !== from.exported) changes.push(row.exported ? "exported" : "unexported");
     for (const [field, reason] of comparisons) if (row[field] !== from[field]) changes.push(reason);
     if (!changes.length && row.body !== from.body) changes.push("body");
@@ -453,7 +500,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", "v1",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v8",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {
@@ -480,6 +527,8 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     const rows = mode === "used"
       ? await usedInTree({ files, tree, read, parsers, deadline })
       : await definitions(run, files, parsers, deadline);
+    // Schema, route and env contracts come from the same diff (#291).
+    rows.push(...(mode === "used" ? contractUses(files) : contractChanges(files)));
     check(deadline);
     if (parsers === symbolParsers) {
       const tmp = cache + "." + randomUUID();

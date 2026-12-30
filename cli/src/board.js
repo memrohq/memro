@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Read-only views of reconciled agentRows. No process probes, Git calls or
 // age-based state transitions: a quiet terminal can still be alive.
 import fs from "node:fs";
@@ -23,11 +26,18 @@ const decode = (s) => { try { return decodeURIComponent(s); } catch { return "";
 const list = (value) => Array.isArray(value) ? value : [];
 const unique = (values) => [...new Set(values.map(text).filter(Boolean))];
 const date = (time) => Date.parse(time) || 0;
-function age(at, now) {
-  if (!at) return "unknown age";
+function elapsed(at, now) {
   const s = Math.max(0, Math.floor((now - at) / 1000));
-  return (s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" :
-    s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d") + " ago";
+  return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" :
+    s < 86400 ? Math.floor(s / 3600) + "h" : Math.floor(s / 86400) + "d";
+}
+function age(at, now) {
+  return at ? elapsed(at, now) + " ago" : "unknown age";
+}
+
+// Flag the age of the report without inferring that the agent stopped.
+function staleWorking(a, now) {
+  return a.state === "working" && a.at > 0 && now - a.at > 10 * 60_000;
 }
 
 const legacyStates = /^(working|idle|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
@@ -68,10 +78,22 @@ function describe(session, { status: claim, files, holdHost }) {
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
     task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
-    changed: unique(changed), files: unique(files), results: status.results || {}, symbols: symbolSummary(status),
+    changed: unique(changed), files: unique(files), results: status.results || {}, trust: ["authenticated", "isolated"].includes(status.trust) ? status.trust : "", git_error: text(status.git_error).slice(0, 200), symbols: symbolSummary(status),
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
-    reported: !!claim?.resource,
+    reported: !!claim?.resource, quota: status.quota,
   };
+}
+
+// "85% of weekly limit used · resets in 2d", so work can move before a limit (#296).
+export function quotaLine(quota, now = Date.now()) {
+  const used = Number(quota?.used_percent);
+  if (!Number.isFinite(used)) return "";
+  const minutes = Number(quota.window_minutes);
+  const window = minutes === 10080 ? "weekly" : minutes === 1440 ? "daily" : minutes > 0 && minutes % 60 === 0 ? minutes / 60 + "-hour" : "";
+  const resets = date(quota.resets_at);
+  const left = resets && resets > now ? Math.ceil((resets - now) / 3600_000) : 0;
+  return [`${Math.round(used)}% of ${window ? window + " " : ""}limit used${used >= 100 ? " (limit reached)" : ""}`,
+    left && "resets in " + (left < 48 ? left + "h" : Math.round(left / 24) + "d")].filter(Boolean).join(" · ");
 }
 
 function groups(rows, machines) {
@@ -122,7 +144,10 @@ function heading(agents, now) {
 export function renderMachines(rows, now, expected) {
   return groups(rows, true).map((agents) => {
     const counts = new Map();
-    for (const { state } of agents) counts.set(state, (counts.get(state) || 0) + 1);
+    for (const agent of agents) {
+      const state = staleWorking(agent, now) ? "working (stale)" : agent.state;
+      counts.set(state, (counts.get(state) || 0) + 1);
+    }
     const totals = [...counts].map(([state, n]) => n + " " + state.replaceAll("_", " ")).join(", ");
     return heading(agents, now) + " · " + totals + "\n  " + hookInfo(agents.map((a) => a.hook), expected);
   }).join("\n\n") || "No machine has an active agent status on this account.";
@@ -131,7 +156,9 @@ export function renderMachines(rows, now, expected) {
 const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
 function renderAgent(a, now) {
   const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
-  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, state + (a.local ? " (local hook)" : ""), a.at && age(a.at, now),
+  const updated = staleWorking(a, now) ? "stale " + elapsed(a.at, now) : a.at && age(a.at, now);
+  // Shown only when the server verified more than a name the agent chose (ADR 0055).
+  const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, a.trust && "identity " + a.trust, state + (a.local ? " (local hook)" : ""), updated,
     a.sync && "sync " + a.sync].filter(Boolean).join(" · ")];
   if (a.task) lines.push("Task  " + a.task);
   if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));
@@ -139,6 +166,7 @@ function renderAgent(a, now) {
   if (a.step && a.step !== a.task) lines.push("Last step  " + a.step);
   if (a.changed.length) lines.push("Changed  " + a.changed.join(", "));
   else if (Number.isInteger(a.results.files_changed) && a.results.files_changed > 0) lines.push("Changed  " + a.results.files_changed);
+  else if (a.results.files_changed === null && a.git_error) lines.push("Changed  unknown (" + a.git_error + ")");
   if (a.symbols) lines.push("Symbols  " + a.symbols);
   if (a.files.length) lines.push("Holds  " + a.files.join(", "));
   const last = a.results.last_pr;
@@ -146,6 +174,8 @@ function renderAgent(a, now) {
   const prs = unique(list(a.results.prs).filter(prUrl)).filter((url) => !event || url !== last.url);
   if (prs.length) lines.push("PRs  " + prs.join(", "));
   if (event) lines.push("PR " + last.action + " " + last.url);
+  const quota = quotaLine(a.quota, now);
+  if (quota) lines.push("Quota  " + quota);
   const tests = a.results.tests;
   const command = commandPreview(tests?.command);
   if (command || typeof tests?.ok === "boolean") {

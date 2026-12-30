@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -40,6 +43,9 @@ func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 		res, err = s.engine.MemoryGraph(ctx, agentID, tid, limit)
 	default:
 		httpError(w, http.StatusNotFound, "Not found")
+		return
+	}
+	if busy(w, err) {
 		return
 	}
 	if err != nil {

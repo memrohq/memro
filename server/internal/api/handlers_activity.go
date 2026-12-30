@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -26,6 +29,14 @@ func (s *Server) coordinationSettingsGet(w http.ResponseWriter, r *http.Request)
 // PUT /coordination/settings {"share_activity": bool}: off also deletes the
 // activity already shared.
 func (s *Server) coordinationSettingsPut(w http.ResponseWriter, r *http.Request) {
+	agent, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if agent.Team != nil && !agent.teamCan(permPolicyManage) {
+		httpError(w, http.StatusForbidden, "Your role in this team cannot manage activity settings")
+		return
+	}
 	var req struct {
 		ShareActivity *bool `json:"share_activity"`
 	}
@@ -33,7 +44,7 @@ func (s *Server) coordinationSettingsPut(w http.ResponseWriter, r *http.Request)
 		httpError(w, http.StatusBadRequest, "share_activity (true or false) is required")
 		return
 	}
-	scopeKey := coordinationScope(agentFrom(r))
+	scopeKey := coordinationScope(agent)
 	if err := s.store.SetShareActivity(r.Context(), scopeKey, *req.ShareActivity); err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to save settings")
 		return

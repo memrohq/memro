@@ -1,11 +1,15 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { withReceiptLock } from "./inbox-seen.js";
 import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
-import { encodePlan, firstPlanPrompt, pathsMentionedInPrompt, planPrompt, planRepoKey } from "./plan.js";
+import { encodePlan, firstPlanPrompt, promptPlans, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
 import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
@@ -290,14 +294,54 @@ export function endedSessions(claims) {
   return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
 }
 
-/** Return the live owner of any worktree a git write would mutate. */
-export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false }) {
+// Where a file hold was taken: the last "[<checkout>]" tag of its reason, as
+// hook.js whereOf reads it (kept here to avoid an import cycle).
+const heldIn = (reason = "") => [...(String(reason).match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)]
+  .map((m) => m[1]).find((t) => !/^(herdr|t3|orca) /.test(t) && !/^memro-(branch|files|machine):/.test(t)) || "";
+
+const allowFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "allow-worktree.json");
+
+/** Worktrees a person approved for other sessions' git writes, until each approval expires. */
+export function allowedWorktrees(now = Date.now()) {
+  try {
+    return new Set(Object.entries(JSON.parse(fs.readFileSync(allowFile(), "utf8"))).filter(([, until]) => until > now).map(([checkout]) => checkout));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Let other sessions' git writes into the worktree at dir for `minutes` (memro allow). */
+export function allowWorktree(dir, minutes = 10, now = Date.now()) {
+  const root = gitTop(dir);
+  if (!root) throw new Error(`${dir} is not inside a git worktree`);
+  const checkout = normalizedCheckout(checkoutTag(root));
+  let all = {};
+  try { all = JSON.parse(fs.readFileSync(allowFile(), "utf8")); } catch { /* first approval */ }
+  for (const [k, until] of Object.entries(all)) if (until <= now) delete all[k];
+  all[checkout] = now + minutes * 60_000;
+  fs.mkdirSync(path.dirname(allowFile()), { recursive: true });
+  fs.writeFileSync(allowFile(), JSON.stringify(all));
+  return { root, until: new Date(all[checkout]) };
+}
+
+/** Return the live owner of any worktree a git write would mutate. A session
+ * whose only trace in a worktree is its reported folder (a dev server or
+ * watcher it started there) doesn't keep out the session that holds the files
+ * it edited there (#358). */
+export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false, allowed = new Set() }) {
   if (approved) return null;
   const ended = endedSessions(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
     const here = normalizedCheckout(checkoutTag(root));
+    if (allowed.has(here)) continue;
+    const editors = new Set(claims.filter((c) => !String(c.resource || "").startsWith("agents/") && c.session_id && !ended.has(c.session_id)
+      && heldIn(c.reason) && normalizedCheckout(heldIn(c.reason)) === here).map((c) => c.session_id));
+    // The writer holds files here and nobody else does: it is the one editing
+    // this worktree, whoever else reports the folder. Holds never add an owner;
+    // shared checkouts keep their finer per-file checks.
+    if (editors.has(sessionId) && editors.size === 1) continue;
     for (const claim of claims) {
       if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
@@ -391,36 +435,27 @@ export function rangeOverlaps(first = [], second = []) {
   return files.slice(0, MAX_FILES);
 }
 
-function snapshotFromIndex(cwd, deadline) {
-  const head = run(cwd, ["rev-parse", "HEAD"], { deadline });
+/** The checkout as a commit no branch points to: staged, unstaged and
+ * untracked work. It uses a private copy of the index. Git stopped at a
+ * timeout leaves its lock behind, and a lock on the real index would block
+ * the user's next commit. The copy keeps Git's record of unchanged files, so
+ * only changed ones are read. */
+export async function snapshotWorktree(cwd, deadline) {
   const index = path.join(os.tmpdir(), `memro-conflict-index-${process.pid}-${crypto.randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: index };
+  const [head, headTree, top, source] = (await runAsync(cwd, ["rev-parse", "HEAD", "HEAD^{tree}", "--show-toplevel", "--git-path", "index"], { deadline })).split(/\r?\n/);
   try {
-    run(cwd, ["read-tree", head], { env, deadline });
-    run(cwd, ["add", "-A", "--", "."], { env, deadline });
-    const tree = run(cwd, ["write-tree"], { env, deadline });
-    const ref = run(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
+    try { fs.copyFileSync(path.resolve(cwd, source), index); }
+    catch { await runAsync(top, ["read-tree", head], { env, deadline }); }
+    await runAsync(top, ["add", "-A", "--", "."], { env, deadline });
+    const tree = await runAsync(top, ["write-tree"], { env, deadline });
+    if (tree === headTree) return { ref: head, owned: false };
+    const ref = await runAsync(top, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
     return { ref, owned: true };
   } finally {
     fs.rmSync(index, { force: true });
     fs.rmSync(`${index}.lock`, { force: true });
   }
-}
-
-async function snapshotWorktree(cwd, deadline) {
-  const untracked = await runAsync(cwd, ["ls-files", "--others", "--exclude-standard"], { deadline });
-  if (!untracked) {
-    try {
-      const ref = await runAsync(cwd, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "stash", "create", "Memro conflict snapshot"],
-        { deadline });
-      if (ref) return { ref, owned: true };
-      return { ref: await runAsync(cwd, ["rev-parse", "HEAD"], { deadline }), owned: false };
-    } catch (error) {
-      if (error.code === "MEMRO_SCAN_BUDGET" || Date.now() >= deadline) throw error;
-      // A slow stash snapshot can fall back to the explicit temporary-index path.
-    }
-  }
-  return snapshotFromIndex(cwd, deadline);
 }
 
 function conflictFiles(cwd, left, right, deadline) {
@@ -502,16 +537,37 @@ async function ownDiff(cwd, ref, target, paths, deadline) {
   return { base, files: parseDiffRanges(diff) };
 }
 
+// A side's version of a file that once existed on the target branch has
+// already landed there (a squash merge leaves no shared commit), so it is not
+// that side's own change. Looks back at most 300 commits per path (#334).
+async function landedOnTarget(cwd, ref, target, path, deadline) {
+  try {
+    const [blob, log] = await Promise.all([
+      runAsync(cwd, ["rev-parse", "--verify", "--quiet", `${ref}:${path}`], { deadline }),
+      runAsync(cwd, ["log", "--raw", "--no-abbrev", "--format=", "-n", "300", target, "--", path], { deadline }),
+    ]);
+    return Boolean(blob) && log.split("\n").some((line) => line.split(/\s+/)[3] === blob);
+  } catch (error) {
+    if (error.code === "MEMRO_SCAN_BUDGET") throw error;
+    return false;
+  }
+}
+
 async function overlapRangesFromDiffsAsync(cwd, left, right, conflicts, deadline) {
-  const target = targetBranch(cwd, deadline);
-  if (!target) return [];
-  const [a, b] = await Promise.all([left, right].map(({ ref, branch }) =>
-    ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || target, conflicts, deadline)));
+  const primary = targetBranch(cwd, deadline);
+  if (!primary) return [];
+  const targets = await Promise.all([left, right].map(({ ref }) => splitTarget(cwd, ref, primary, deadline)));
+  const [a, b] = await Promise.all([left, right].map(({ ref, branch }, i) =>
+    ownDiff(cwd, ref, configuredBase(cwd, branch, deadline) || targets[i], conflicts, deadline)));
   const overlaps = rangeOverlaps(a.files, b.files);
+  const landed = new Set();
+  await Promise.all(conflicts.flatMap((path) => [left, right].map(async ({ ref }, i) => {
+    if (await landedOnTarget(cwd, ref, targets[i], path, deadline)) landed.add(path);
+  })));
   return conflicts.flatMap((path) => {
     const first = a.files.find((item) => item.path === path);
     const second = b.files.find((item) => item.path === path);
-    if (!first || !second) return [];
+    if (!first || !second || landed.has(path)) return [];
     const overlap = overlaps.find((item) => item.path === path);
     // Git can conflict on adjacent edits. Only trust that fallback when
     // neither side has inherited changes from a newer target.
@@ -549,8 +605,33 @@ function branchFor(agent, cwd, deadline) {
 }
 
 // The primary worktree is the landing target used by memro land.
+// The primary branch, or its origin copy when that is newer: a primary
+// checkout left behind would make main's own history look like branch edits.
 function targetBranch(cwd, deadline) {
-  return primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  const local = primaryBranch(run(cwd, ["worktree", "list", "--porcelain"], { deadline }));
+  if (!local) return "";
+  try {
+    const remote = `origin/${local}`;
+    run(cwd, ["rev-parse", "--verify", "--quiet", `refs/remotes/${remote}`], { deadline });
+    run(cwd, ["merge-base", "--is-ancestor", local, remote], { deadline });
+    return remote;
+  } catch {
+    return local;
+  }
+}
+
+/** `primary`, or origin's default branch when `ref` split off from that later:
+ * an old feature branch left in the primary checkout is not what it was cut from. */
+async function splitTarget(cwd, ref, primary, deadline) {
+  if (/^(?:origin\/)?(?:main|master)$/.test(primary)) return primary;
+  const git = (...args) => runAsync(cwd, args, { deadline }).catch((error) => {
+    if (error.code === "MEMRO_SCAN_BUDGET") throw error;
+    return "";
+  });
+  const fallback = await git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") || "origin/main";
+  const [here, there] = await Promise.all([primary, fallback].map((target) => git("merge-base", target, ref)));
+  if (!there || here === there) return primary;
+  return !here || await git("rev-list", "--topo-order", "--max-count=1", here, there) === there ? fallback : primary;
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
@@ -864,6 +945,7 @@ export function startConflictMonitor({
   probeTerminal = probeClosedTerminal,
   endSession = () => {},
   timers = globalThis,
+  budgetMs = DETECT_BUDGET_MS,
 }) {
   // Sessions whose status changed since the last scan; none means scan every local agent.
   let changedSessions = new Set();
@@ -908,7 +990,7 @@ export function startConflictMonitor({
       const cwd = fs.existsSync(agent.checkout.slice(0, at)) ? agent.checkout.slice(0, at) : "";
       if (!cwd) continue;
       currentSession = agent.session;
-      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify });
+      await detectConflicts({ cwd, sessionId: agent.session, claims, setConflicts, notify, budgetMs });
     }
   };
   const scheduler = createConflictScheduler(scan, { debounceMs, everyMs, timers });
@@ -933,7 +1015,7 @@ function localSettings() {
   catch { return {}; }
 }
 
-async function activeCoordination(cfg, session) {
+async function activeCoordination(cfg, session, repoID = "") {
   const local = localSettings();
   const localUrl = local.enabled && local.port && local.token ? `http://127.0.0.1:${local.port}` : "";
   const deadline = Date.now() + 300;
@@ -942,7 +1024,7 @@ async function activeCoordination(cfg, session) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
-      const response = await fetch(`${base}/coordination/active`, {
+      const response = await fetch(`${base}/coordination/active${repoID ? "?repo_id=" + encodeURIComponent(repoID) : ""}`, {
         headers: { Authorization: `Bearer ${token}`, "X-Session-Id": session },
         signal: AbortSignal.timeout(remaining),
       });
@@ -1009,6 +1091,9 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
 }
 
 const sessionKey = (session) => String(session || "unknown").replace(/[^\w-]/g, "_");
+// Status writers may finish out of order. Keep delivery receipts separate
+// so publishing an older status snapshot cannot undo a delivered warning.
+export const adviceFile = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-seen-${sessionKey(session)}.json`);
 const cloudScanLock = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-scan-${sessionKey(session)}.lock`);
 
 // Older workers also posted a second copy from "memro-conflicts".
@@ -1018,9 +1103,9 @@ export function isPrediction(message) {
     (message.session_id === "memro-conflicts" || PREDICTION.test(message.intent));
 }
 
-// Combine live state and inbox echoes at the prompt. Prefer current ranges
+// Combine live state and inbox echoes across tool calls and prompts. Prefer current ranges
 // over older copies, including those still in transit from another machine.
-function conflictAdvice(session, notices) {
+export function conflictAdvice(session, notices, acknowledge) {
   const state = readState(session);
   const pending = new Map();
   for (const item of state.conflicts || []) {
@@ -1032,23 +1117,47 @@ function conflictAdvice(session, notices) {
     const match = PREDICTION.exec(message.intent);
     if (!match) continue;
     const peer = message.session_id === "memro-conflicts" ? match[1] : message.session_id;
-    if (!peer || peer === session || pending.has(peer)) continue;
-    const details = match[2];
-    const files = details.split(/, (?=[^,]+:\d)/).flatMap((part) => {
-      const parsed = part.match(/^(.*?):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)/);
+    if (!peer || peer === session || pending.has(peer) || !/^[\w.@-]+(?::[\w.@-]+)*$/.test(peer)) continue;
+    // The message is another agent's text: only well-formed file:lines pairs are
+    // repeated, so nothing else can pass as Memro's own advice.
+    const files = match[2].split(/, (?=[^,]+:\d)/).flatMap((part) => {
+      const parsed = part.match(/^([\w./@+-]{1,300}):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/);
       return parsed ? [{ path: parsed[1], lines: parsed[2].split(",") }] : [];
     });
+    if (!files.length) continue;
+    const details = files.map((f) => `${f.path}:${f.lines.join(",")}`).join(", ");
     pending.set(peer, { signature: conflictSignature(files), details });
   }
-  const seen = new Map(state.conflict_advice_seen || []);
-  const notes = [];
-  for (const [peer, { signature, details, branch }] of pending) {
-    if (seen.get(peer) === signature) continue;
-    seen.set(peer, signature);
-    notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
-  }
-  if (notes.length) writeState(session, { ...state, conflict_advice_seen: [...seen].slice(-200) });
-  return notes.join("\n");
+  if (!pending.size) return "";
+  // One writer owns the whole read/modify/rename. A competing hook can
+  // retry on the next event without waiting or consuming an inbox notice.
+  const file = adviceFile(session);
+  return withReceiptLock(file, () => {
+    const tmp = file + "." + crypto.randomUUID();
+    try {
+      let seen;
+      try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
+      catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
+      const notes = [];
+      for (const [peer, { signature, details, branch }] of pending) {
+        if (seen.get(peer) === signature) continue;
+        seen.delete(peer);
+        seen.set(peer, signature);
+        notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+      }
+      if (notes.length) {
+        fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      }
+      if (notices.length) {
+        try { acknowledge?.(); } catch { /* receipt still suppresses repeats */ }
+      }
+      return notes.join("\n");
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      return "";
+    }
+  }, "");
 }
 
 /** Start a detached cloud detector and return without waiting for Git or network I/O. */
@@ -1105,7 +1214,7 @@ export async function runCloudConflictWorker({ cwd, session, cfg } = {}) {
 }
 
 /** Hook facade: request a task plan once and report prompt-visible overlaps. */
-export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
+export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaims, notices = [], acknowledge, deliverySignal, showHint, staleBaseText, tool = "claude-code", scheduleScan = startCloudConflictScan, publishPlan = publishInferredPlan } = {}) {
   if (input.hook_event_name !== "UserPromptSubmit") return ctx;
   const task = String(input.prompt || "").trim();
   if (!session) return ctx;
@@ -1113,20 +1222,25 @@ export async function onPrompt(input, ctx, { cfg, session, claims: suppliedClaim
   const showPlan = Boolean(cfg && task && firstPlanPrompt(session, task));
   const state = readState(session);
   try { scheduleScan({ input, cfg, session, tool, state }); } catch { /* advisory detector failures do not delay the prompt */ }
-  const advice = [conflictAdvice(session, notices), staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session)].filter(Boolean).join("\n");
-  const claims = suppliedClaims || [];
-  if (!showPlan) return appendPromptContext(ctx, advice);
-  const cwd = input.cwd || process.cwd();
-  const paths = await pathsMentionedInPrompt(task, input.cwd);
-  const repoID = planRepoKey("", cwd);
-  // The task names files: publish them as this agent's plan (inferred) so others
-  // see it before anyone edits, instead of asking the agent to run a command.
-  let inferred = false;
-  if (paths.length) {
+  const stale = staleBaseText ?? await staleBaseNotice(input.cwd || process.cwd(), session);
+  const plans = showPlan ? await promptPlans(task, input.cwd) : [];
+  const guidance = await Promise.all(plans.map(async ({ cwd, label, paths }) => {
+    const repoID = planRepoKey("", cwd);
+    // The hook's active snapshot covers its starting repo. A child project
+    // may have a different access scope and needs its own snapshot.
+    const snapshot = label && !repoID.startsWith("local")
+      ? activeCoordination(cfg, session, repoID) : null;
+    let inferred = false;
     try { inferred = await publishPlan({ cfg, session, repoID, paths, cwd }); } catch { /* advisory */ }
-  }
-  const guidance = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred });
-  return appendPromptContext(ctx, [guidance, advice].filter(Boolean).join("\n\n"));
+    const claims = snapshot ? (await snapshot).claims || [] : suppliedClaims || [];
+    const note = planPrompt({ claims, session, repo: repoName(cwd), repoID, paths, inferred, showHint });
+    return label && note ? `[${label}] ${note}` : note;
+  }));
+  // Plan lookups can also outlive the prompt. Commit delivery only after
+  // all async work is complete and the client is still waiting.
+  if (deliverySignal?.aborted) return ctx;
+  const advice = [conflictAdvice(session, notices, acknowledge), stale].filter(Boolean).join("\n");
+  return appendPromptContext(ctx, [...guidance, advice].filter(Boolean).join("\n\n"));
 }
 
 function isEditOrShellTool(name = "") {
@@ -1158,13 +1272,15 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
   if (!cfg || !session) return null;
   if (command && gitWriteTargets(command, input.cwd).length && process.env.MEMRO_ALLOW_OWNED_WORKTREE_GIT_WRITE !== "1") {
     const claims = await activeClaims(cfg, session);
-    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims });
+    const owner = ownedWorktreeWrite({ command, cwd: input.cwd, sessionId: session, claims, allowed: allowedWorktrees() });
     if (owner) {
       const permissionDecision = tool === "claude-code" ? "ask" : "deny";
+      const root = gitTop(input.cwd) || input.cwd;
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision,
         permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
           + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
-          + " needs the user's approval before another session can change this worktree." } };
+          + " needs the user's approval before another session can change this worktree."
+          + (permissionDecision === "deny" ? " Ask the user; to approve, they run: npx memro-cli allow \"" + root + "\" (allows it for 10 minutes), then retry." : "") } };
     }
   }
   return null;
@@ -1174,13 +1290,14 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
  * on the agent's own plan resource; the local coordinator first, then the cloud.
  * Returns whether it was recorded. Never slows the prompt by more than ~0.5 s. */
 export async function publishInferredPlan({ cfg, session, repoID, paths, cwd }) {
-  const key = crypto.createHash("sha256").update(`${repoID}\0${session}`).digest("hex").slice(0, 24);
+  const key = crypto.createHash("sha256").update(`${repoID}\0${session}\0${cwd}`).digest("hex").slice(0, 24);
   const [branch, top] = await Promise.all([
     runAsync(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], { timeout: 500 }).catch(() => ""),
     runAsync(cwd, ["rev-parse", "--show-toplevel"], { timeout: 500 }).catch(() => ""),
   ]);
   const checkout = top ? `${top.replace(/\\/g, "/")}@${os.hostname()}` : "";
-  const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session, ttl_seconds: 7200,
+  const body = JSON.stringify({ resource: `plans/${repoID}/${key}`, session_id: session,
+    ...(!repoID.startsWith("local") && { repo_id: repoID }), ttl_seconds: 7200,
     intent: encodePlan({ paths, branch, checkout, inferred: true }) });
   const local = localSettings();
   const targets = [

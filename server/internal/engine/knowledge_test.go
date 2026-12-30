@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package engine
 
 import (
@@ -264,6 +267,15 @@ func TestDetectContradictionChangesAndTraps(t *testing.T) {
 	}
 }
 
+func TestChangeReplacesWithUnicodeSubject(t *testing.T) {
+	// Lowercasing U+023A expands from two UTF-8 bytes to three. Match offsets
+	// computed from cleaned text must never be used to slice the original bytes.
+	subject := strings.Repeat("Ⱥ", 20)
+	if !changeReplaces(subject+" moved to Rome", subject+" is in Paris") {
+		t.Fatal("Unicode subject location change was not recognized")
+	}
+}
+
 func TestNearDuplicate(t *testing.T) {
 	same := [][2]string{
 		{"The API server is written in Go.", "The API server is written in Go."},
@@ -364,5 +376,31 @@ func TestSentimentAndNegationAreWholeWords(t *testing.T) {
 		if c := DetectContradiction(p[0], p[1]); c < 0.7 {
 			t.Errorf("%q vs %q: %v, want >= 0.7", p[0], p[1], c)
 		}
+	}
+}
+
+func TestLessonMarkerIsNotASubject(t *testing.T) {
+	if got := DetectContradiction("Lesson: Run migrations first.", "Lesson: Retry failed imports."); got != 0 {
+		t.Fatalf("unrelated lessons conflict: %v", got)
+	}
+	if got := DetectContradiction("Lesson: Billing contact: Ana", "Billing contact: Marco"); got < 0.7 {
+		t.Fatalf("missed a correction inside a lesson: %v", got)
+	}
+}
+
+func TestFuseRRFEqualRanksPreserveFirstListPriority(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	first, second := make([]uuid.UUID, 47), make([]uuid.UUID, 47)
+	for i := range first {
+		first[i], second[i] = uuid.New(), uuid.New()
+	}
+	first[31], first[38], first[46] = b, a, b
+	second[31], second[38], second[46] = a, b, a
+	for _, want := range []uuid.UUID{b, a} {
+		top, scores := fuseRRF(first, second, 2)
+		if scores[a] != scores[b] || len(top) != 2 || top[0] != want {
+			t.Fatalf("equal rank contributions should prefer %v, got %v (scores %v, %v)", want, top, scores[a], scores[b])
+		}
+		first, second = second, first
 	}
 }

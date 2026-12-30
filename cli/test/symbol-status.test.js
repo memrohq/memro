@@ -1,10 +1,12 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { setTimeout as sleep } from "node:timers/promises";
 import "../test-support/workspace-env.js";
 import { isolateGit } from "../test-support/git-env.js";
 import { execFileSync } from "../src/child.js";
@@ -31,19 +33,60 @@ function fixture(t) {
   return { home, hooks, prefs };
 }
 
-test("projection keeps only names, kinds, contract flags and relative definition paths", () => {
+// The worker can miss its scan budget under load. The next prompt retries
+// after the worker's lock expires. Always close the watcher on test timeout.
+async function waitForSymbols(opts, home, prompt, signal) {
+  const directory = path.join(home, ".memro", "symbols", "status-v10");
+  fs.mkdirSync(directory, { recursive: true });
+  const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
+  while (!signal.aborted) {
+    const ready = symbolStatus(opts);
+    if (ready.changed_symbols) return ready;
+    const retryAt = (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? 0) + 30_001;
+    if (retryAt <= Date.now()) {
+      await prompt("codex");
+      continue;
+    }
+    await new Promise((resolve, reject) => {
+      const watcher = fs.watch(directory, finish);
+      const timer = setTimeout(finish, Math.max(1, retryAt - Date.now()));
+      function finish() {
+        clearTimeout(timer);
+        watcher.close();
+        signal.removeEventListener("abort", finish);
+        resolve();
+      }
+      watcher.once("error", error => { reject(error); finish(); });
+      signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted || symbolStatus(opts).changed_symbols) finish();
+    });
+  }
+  signal.throwIfAborted();
+}
+
+test("projection keeps only names (old and new), kinds, contract flags and relative definition paths", () => {
   const fn = { name: "login", file: "auth\\login.ts", kind: "function", contract_changed: false,
-    body: "never copy source", previous_name: "old", owner: "Class", parameters: "private arguments" };
+    previous_file: "C:\\user\\login.ts", body: "never copy source", previous_name: "old", owner: "Class", parameters: "private arguments" };
   const use = { name: "login", file: "caller.ts", defined_in: "auth/login.ts", line: 200, spec: "secret comment" };
   const result = projectSymbols([fn, { ...fn, contract_changed: true }, { ...fn, name: "bad()" },
     ...["C:\\user\\x", "c:/user/x", "\\\\host\\share", "/tmp/file", "../escape", "a/../b", "folder\ncode"]
       .map(file => ({ ...fn, file }))], [use, use, { name: "other", file: "caller.ts" },
       { name: "fallback", defined_in: "C:/work/file" }, { name: "bad()" }]);
   assert.deepEqual(result, {
-    changed_symbols: [{ name: "login", kind: "function", file: "auth/login.ts", contract_changed: true }],
+    changed_symbols: [{ name: "login", kind: "function", file: "auth/login.ts", contract_changed: true,
+      changes: ["renamed to login"], previous_name: "old" }],
     used_symbols: [{ name: "login", file: "auth/login.ts" }, { name: "other" }, { name: "fallback" }],
     changed_symbols_dropped: 0, used_symbols_dropped: 0,
   });
+});
+
+test("a rename or move keeps the old name and path that other branches still use (#292)", () => {
+  const row = { name: "grandTotal", kind: "function", file: "src/money.js", contract_changed: true };
+  const only = (extra) => projectSymbols([{ ...row, ...extra }], []).changed_symbols[0];
+  const renamed = only({ previous_name: "total", previous_file: "src/price.js" });
+  assert.deepEqual(renamed, { ...row, changes: ["renamed to grandTotal"], previous_name: "total", previous_file: "src/price.js" });
+  assert.deepEqual(only(renamed), renamed, "unchanged when read back from the cache");
+  assert.deepEqual(only({ previous_name: "ghp_abcdefghijklmnopqrstu", previous_file: "/home/me/price.js" }), row, "secrets and absolute paths stay out");
 });
 
 test("independent caps count unique symbols dropped, including uses repeated on many lines", () => {
@@ -73,7 +116,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v1", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v10", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -89,6 +132,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
 test("local coordinator preserves v1 symbols on active and historical sync and strips them in private mode", () => {
   const fields = projectSymbols([{ name: "run", kind: "function", file: "run.js", contract_changed: true }],
     [{ name: "work", defined_in: "lib.js" }]);
+  fields.symbol_snapshot = "c".repeat(32);
   for (const shareIntents of [true, false]) {
     const c = createCoordinator({ shareIntents });
     const claim = { resource: "agents/codex:one", session_id: "codex:one", status: { v: 1, state: "working", ...fields } };
@@ -116,10 +160,19 @@ const events = {
   windsurf: { agent_action_name: "pre_user_prompt", trajectory_id: "sample01", tool_info: { user_prompt: "Check it" } },
 };
 
-test("installed worker follows the tracked base, then all eight adapters publish the pinned result", async t => {
+test("installed worker follows the tracked base, then all eight adapters publish the pinned result", { timeout: 180_000 }, async t => {
   const { home, hooks, prefs } = fixture(t);
   fs.writeFileSync(path.join(home, "package.json"), '{"type":"module"}');
+  // A timed-out Git probe caches an empty snapshot for 30 seconds. Give the
+  // real Git probes in this fixture time to finish before testing the worker.
   installHookFiles(hooks);
+  fs.renameSync(path.join(hooks, "child.js"), path.join(hooks, "real-child.js"));
+  fs.writeFileSync(path.join(hooks, "child.js"), `
+    export * from "./real-child.js";
+    import { execFile as run } from "./real-child.js";
+    export const execFile = (file, args, options, callback) =>
+      run(file, args, file === "git" ? { ...options, timeout: 10_000 } : options, callback);
+  `);
   const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
   const cwd = path.join(home, "repo");
   fs.mkdirSync(cwd);
@@ -153,9 +206,13 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.ok(cold.changed_files.some(row => row.path.endsWith("caller.ts")));
   assert.equal(cold.changed_symbols, undefined);
   const opts = { cwd, mergeBase, head, shared: true, start: null };
-  for (let i = 0; i < 120 && !symbolStatus(opts).changed_symbols; i++) await sleep(40);
-  const warm = symbolStatus(opts);
-  assert.deepEqual(warm.changed_symbols, [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  const warm = await waitForSymbols(opts, home, prompt, t.signal);
+  assert.equal(warm.changed_symbols.length, 1);
+  const [{ contract_id, ...published }] = warm.changed_symbols;
+  assert.match(contract_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual([published], [{ name: "session", kind: "function", file: "caller.ts", contract_changed: true }]);
+  assert.match(warm.symbol_snapshot, /^[a-f0-9]{32}$/);
+  assert.ok(!head.includes(warm.symbol_snapshot));
   assert.deepEqual(warm.used_symbols, [{ name: "login", file: "auth.ts" }]);
   assert.deepEqual(symbolStatus({ ...opts, head: "f".repeat(40) }), {});
   for (const tool of Object.keys(events)) {
@@ -173,12 +230,64 @@ test("installed worker follows the tracked base, then all eight adapters publish
   assert.ok(claims.length > prior);
   assert.equal(claims.at(-1).changed_symbols, undefined);
   const next = { ...opts, head: nextHead };
-  for (let i = 0; i < 120 && !symbolStatus(next).changed_symbols; i++) await sleep(40);
-  assert.equal((await prompt("codex")).changed_symbols[0].name, "replacement");
+  await waitForSymbols(next, home, prompt, t.signal);
+  const replacement = await prompt("codex");
+  assert.equal(replacement.changed_symbols[0].name, "replacement");
+  assert.notEqual(replacement.symbol_snapshot, warm.symbol_snapshot);
   fs.writeFileSync(prefs, '{"enabled":false,"share_intents":false}');
   const priv = await prompt("codex");
   assert.equal(priv.changed_files, undefined);
   for (const key of Object.keys(warm)) assert.equal(priv[key], undefined);
   fs.writeFileSync(prefs, "{");
   assert.equal((await prompt("codex")).changed_symbols, undefined);
+});
+
+test("a shared declaration keeps its digest through body edits and cache projection", async () => {
+  const { symbolsInFile } = await import("../src/symbols.js");
+  const row = (type, body) => symbolsInFile({ file: "lib.go",
+    after: `package lib\nfunc (r *Reader) Load(value ${type}) error { ${body} }\n` })[0];
+  const original = row("string", "return nil");
+  const projected = projectSymbols([original], []).changed_symbols[0];
+  assert.match(projected.contract_id, /^[0-9a-f]{32}$/);
+  assert.equal(projected.contract_id, row("string", "panic(0)").contract_id);
+  assert.notEqual(projected.contract_id, row("int", "return nil").contract_id);
+  assert.deepEqual(projectSymbols([projected], []).changed_symbols[0], projected);
+  assert.doesNotMatch(JSON.stringify(projected), /Reader|value|string|return nil/);
+  for (const bad of ["source", 123, {}, undefined]) {
+    assert.equal(projectSymbols([{ ...original, contract_id: bad }], []).changed_symbols[0].contract_id, undefined);
+  }
+  const other = { ...original, contract_id: "b".repeat(32) };
+  assert.equal(projectSymbols([original, other, original], []).changed_symbols[0].contract_id, undefined);
+});
+
+test("a renamed receiver still warns when another method shares either name", () => {
+  const method = (name, extra = {}) => ({ name, file: "lib/lib.go", kind: "method",
+    contract_changed: true, contract_id: "a".repeat(32), ...extra });
+  const renamed = method("Save", { previous_name: "Load", contract_id: undefined });
+  const moved = method("Load", { file: "new/lib.go", previous_file: "lib/lib.go", contract_id: undefined });
+  for (const changes of [
+    [method("Load"), renamed, method("Save")],
+    [method("Save"), renamed, method("Load")],
+    [method("Load"), moved, method("Load", { file: "new/lib.go" })],
+  ]) {
+    const { changed_symbols: rows } = projectSymbols(changes, []);
+    assert.equal(rows.find(r => r.file === "lib/lib.go" && r.name === "Load").contract_id, undefined);
+    assert.ok(rows.some(r => r.previous_name === "Load" || r.previous_file === "lib/lib.go"));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
+  const capped = projectSymbols([method("Load"), ...Array.from({ length: 199 }, (_, i) => method("f" + i)), renamed], []);
+  assert.equal(capped.changed_symbols_dropped, 1);
+  assert.equal(capped.changed_symbols[0].contract_id, undefined);
+});
+
+test("different declaration kinds invalidate shared IDs before the status limit", () => {
+  const row = (name, kind) => ({ name, kind, file: "a.ts", contract_changed: true, contract_id: "a".repeat(32) });
+  const filler = Array.from({ length: 199 }, (_, i) => row("f" + i, "function"));
+  for (const [a, b] of [["class", "interface"], ["interface", "class"]]) {
+    const { changed_symbols: rows, changed_symbols_dropped } = projectSymbols([row("X", a), ...filler, row("X", b)], []);
+    assert.equal(changed_symbols_dropped, 1);
+    assert.equal(rows[0].contract_id, undefined);
+    assert.equal(rows[1].contract_id, "a".repeat(32));
+    assert.deepEqual(projectSymbols(rows, []).changed_symbols, rows);
+  }
 });

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
@@ -72,6 +75,10 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.gate(w, r, a, extension.MetricIngestBytes, int64(len(data))) {
+		return
+	}
+	// An image is analysed with a vision model: the same plan check as /upload/image.
+	if extract.FileType(h.Filename) == "image" && !s.allowImages(w, r, a) {
 		return
 	}
 	id := uuid.New()
@@ -280,7 +287,7 @@ func (s *Server) uploadImage(w http.ResponseWriter, r *http.Request) {
 	}
 	desc, err := s.describeImage(r, data, mimeType)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "Vision analysis failed: "+err.Error())
+		serverError(w, err, "Vision analysis failed")
 		return
 	}
 	id := uuid.New()

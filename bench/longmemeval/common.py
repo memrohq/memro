@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Shared settings for the LongMemEval run: the OpenAI key (from ../.env, never
 printed), prices, and a cost ledger that every OpenAI call goes through so the
 run stops at a hard budget."""

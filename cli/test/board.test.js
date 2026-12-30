@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -25,6 +28,21 @@ test("machines uses newest live rows, folds host casing, and counts each state o
   assert.match(view, /mac · macOS · last seen 1h ago · 1 idle/);
   assert.doesNotMatch(view, /offline|crashed|connect there/);
   assert.match(view, /0\.1\.18\+123456789abc/);
+});
+
+test("only working reports older than ten minutes are marked stale", () => {
+  const minute = 60_000;
+  const old = lease("codex:old", {}, 42 * minute);
+  const rows = agentRows([old, lease("codex:live", {}, 10 * minute)]);
+  assert.match(renderAgents(rows, now), /working · stale 42m(?! ago)/);
+  assert.match(renderMachines(rows, now, current), /1 working, 1 working \(stale\)/);
+  assert.match(renderAgents(agentRows([lease("codex:s", {}, 10 * minute + 1)]), now), /working · stale 10m/);
+  for (const claim of [lease("codex:s", {}, 10 * minute), { ...old, heartbeat_at: undefined },
+    lease("codex:s", { state: "idle" }, 42 * minute), lease("codex:s", { state: "waiting_for_you" }, 42 * minute)]) {
+    const row = agentRows([claim]);
+    assert.doesNotMatch(renderAgents(row, now), /stale/);
+    assert.doesNotMatch(renderMachines(row, now, current), /stale/);
+  }
 });
 
 test("hook versions distinguish missing data, different builds, outdated and newer releases", async () => {
@@ -223,4 +241,12 @@ test("doctor does not mistake unrelated, rejected, stale or failed probes for de
     if (mode === "cleanup") assert.match(result.message, /Cleanup unconfirmed/);
   }
   assert.equal((await probeBoard({})).skipped, true);
+});
+
+test("the board names a verified identity and stays quiet about a declared one (ADR 0055)", () => {
+  assert.match(renderAgents(agentRows([lease("codex:dock-1", { trust: "authenticated" })]), now), /codex:dock-1 · Codex · identity authenticated · working/);
+  assert.match(renderAgents(agentRows([lease("codex:cloud", { trust: "isolated" })]), now), /identity isolated/);
+  for (const trust of ["declared", "person", "made-up", undefined]) {
+    assert.doesNotMatch(renderAgents(agentRows([lease("codex:s", { trust })]), now), /identity/);
+  }
 });

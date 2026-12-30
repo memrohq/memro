@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """A caching /v1/embeddings relay to Cloudflare Workers AI, for evaluation.
 
 Memro's server is pointed at it (EMBEDDING_BASE_URL, EMBEDDING_MODEL=@cf/...)

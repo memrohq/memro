@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """LoCoMo on Memro: held-out evaluation only.
 
 LoCoMo (snap-research/locomo, CC BY-NC 4.0) confirms improvements developed on

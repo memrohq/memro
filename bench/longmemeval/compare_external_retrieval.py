@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Paired session-recall comparison for retrieval JSONL from different systems.
 
 Memro rows use ``top10_sessions`` / ``answer_session_ids``; Mem0 and

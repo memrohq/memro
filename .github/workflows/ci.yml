@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  headers:
+    name: Source license headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/check_source_headers.sh
+
   server:
     name: Server (Go)
     runs-on: ubuntu-latest
@@ -102,6 +109,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       MEMRO_TEST_BASE_URL: http://localhost:8081
+      MEMRO_TEST_API_LOG: /tmp/api.log # holds the sign-in codes the Hermes test needs
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -118,7 +126,7 @@ jobs:
         working-directory: server
         run: |
           go build -o /tmp/memro-api ./cmd/memro-api
-          DATABASE_URL=postgres://memro:memro@localhost:5432/memro ALLOW_LEGACY_SIGNATURES=false \
+          DATABASE_URL=postgres://memro:memro@localhost:5432/memro ALLOW_LEGACY_SIGNATURES=false DEV_LOG_OTP=true \
             RATE_LIMIT_MAX=5000 FILE_STORAGE_PATH=/tmp/memro-files /tmp/memro-api > /tmp/api.log 2>&1 &
           for i in $(seq 30); do curl -sf localhost:8081/health && exit 0; sleep 1; done
           cat /tmp/api.log; exit 1
@@ -133,6 +141,14 @@ jobs:
       - name: Go SDK
         working-directory: sdk/go
         run: go test -race ./...
+      - name: Task handoff through Claude Code and Codex hooks
+        env:
+          MEMRO_TEST_DATABASE_URL: postgres://memro:memro@localhost:5432/memro
+          MEMRO_REQUIRE_DB_TESTS: "1"
+        run: |
+          npm ci --prefix cli --ignore-scripts
+          cd server
+          go test -tags handoff_e2e -count=1 -run '^TestHandoffThroughCLIAndHooks$' ./internal/api
       - name: Local-first coordination (two machines, the installed hook)
         run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: API log on failure
@@ -221,6 +237,27 @@ jobs:
         with:
           name: coordination-v3-fake-worktrees
           path: bench/runs/coordination/ci-worktrees-v3/results.jsonl
+
+  coordination-semantic:
+    name: Semantic conflicts (precision and recall)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: npm ci
+        working-directory: cli
+      - run: node bench/coordination/semantic.mjs --check --out bench/runs/coordination/ci-semantic/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coordination-semantic
+          path: bench/runs/coordination/ci-semantic/results.json
 
   dashboard:
     name: Dashboard

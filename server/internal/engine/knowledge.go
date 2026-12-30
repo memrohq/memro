@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package engine
 
 import (
@@ -122,6 +125,9 @@ type factSlot struct {
 // factSlots returns every (subject, value) pair the slot patterns and the
 // "key: value" form find in a cleaned sentence.
 func factSlots(s string) []factSlot {
+	// A consolidated lesson labels its body. Compare the actual fact
+	// inside it, never all lessons as values of one shared key.
+	s = strings.TrimPrefix(s, "lesson: ")
 	var out []factSlot
 	for i, re := range reSlotPatterns {
 		if m := re.FindStringSubmatch(s); len(m) >= 3 && strings.TrimSpace(m[1]) != "" {
@@ -136,11 +142,13 @@ func factSlots(s string) []factSlot {
 
 var (
 	// "deploys moved to tuesdays", "memro moved its data from mongodb to postgres"
-	reChange = regexp.MustCompile(`^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
+	reChange    = regexp.MustCompile(`^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
+	reChangeRaw = regexp.MustCompile(`(?i)^(.+?)\s+(?:has\s+|have\s+|had\s+|was\s+|were\s+)?(?:moved|changed|switched|shifted|migrated)\b(.*?)\s+to\s+(.+)$`)
 	// "the team offsite is in lisbon", "deploys happen on fridays"
-	reWhereWhen  = regexp.MustCompile(`^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
-	reTimeWord   = regexp.MustCompile(`\b(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|mornings?|afternoons?|evenings?|nights?|daily|weekly|monthly|january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}(:\d\d)?\s*(am|pm))\b`)
-	reProperName = regexp.MustCompile(`\b[A-Z][a-z]`)
+	reWhereWhen    = regexp.MustCompile(`^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
+	reWhereWhenRaw = regexp.MustCompile(`(?i)^(.+?)\s+(?:is|are|was|were|happens?|takes?\s+place|(?:is|are)\s+held)\s+(?:in|on|at|every)\b`)
+	reTimeWord     = regexp.MustCompile(`\b(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|mornings?|afternoons?|evenings?|nights?|daily|weekly|monthly|january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}(:\d\d)?\s*(am|pm))\b`)
+	reProperName   = regexp.MustCompile(`\b[A-Z][a-z]`)
 	// "invoice 1042", "order #77", "PR 57", "#12"
 	reIdentifier = regexp.MustCompile(`(?:\b(?:invoice|order|ticket|issue|pr|case|ref|id|no)\s*#?|#)\s*\d+`)
 	// "the cluster endpoint is db-old.internal:5432"
@@ -156,7 +164,10 @@ var (
 // leaves "Ana is in the design team" alone.
 func changeReplaces(changeRaw, otherRaw string) bool {
 	change, other := cleanText(changeRaw), cleanText(otherRaw)
-	m := reChange.FindStringSubmatch(change)
+	return matchesChange(changeRaw, otherRaw, other, reChange.FindStringSubmatch(change))
+}
+
+func matchesChange(changeRaw, otherRaw, other string, m []string) bool {
 	if m == nil {
 		return false
 	}
@@ -175,13 +186,18 @@ func changeReplaces(changeRaw, otherRaw string) bool {
 		reEndpoint.MatchString(m[2]) && reEndpoint.MatchString(strings.TrimRight(to, ".")) {
 		return true
 	}
-	loc := reWhereWhen.FindStringSubmatchIndex(other)
-	if loc == nil || normSubject(other[loc[2]:loc[3]]) != subj {
+	otherRaw = strings.TrimSpace(otherRaw)
+	loc := reWhereWhenRaw.FindStringSubmatchIndex(otherRaw)
+	if loc == nil || normSubject(cleanText(otherRaw[loc[2]:loc[3]])) != subj {
 		return false
 	}
-	// cleanText only lowercases and trims, so offsets map back to the raw text.
-	otherVal := strings.TrimSpace(strings.TrimSpace(otherRaw)[loc[1]:])
-	toRaw := strings.TrimSpace(strings.TrimSpace(changeRaw)[strings.LastIndex(change, to):])
+	changeRaw = strings.TrimSpace(changeRaw)
+	changeLoc := reChangeRaw.FindStringSubmatchIndex(changeRaw)
+	if changeLoc == nil {
+		return false
+	}
+	otherVal := strings.TrimSpace(otherRaw[loc[1]:])
+	toRaw := strings.TrimSpace(changeRaw[changeLoc[6]:changeLoc[7]])
 	if tA, tB := reTimeWord.MatchString(to), reTimeWord.MatchString(strings.ToLower(otherVal)); tA || tB {
 		return tA && tB
 	}
@@ -191,7 +207,10 @@ func changeReplaces(changeRaw, otherRaw string) bool {
 // NearDuplicate reports whether two memories say the same thing in nearly the
 // same words: at least three content words each, and 80% of them shared.
 func NearDuplicate(a, b string) bool {
-	wa, wb := contentWords(a), contentWords(b)
+	return nearDuplicateWords(contentWords(a), contentWords(b))
+}
+
+func nearDuplicateWords(wa, wb map[string]bool) bool {
 	if len(wa) < 3 || len(wb) < 3 {
 		return false
 	}
@@ -287,7 +306,64 @@ func DetectContradiction(a, b string) float32 {
 // contradiction if isAggregation is true (since differing numbers across dates in aggregation
 // queries are distinct additive items rather than contradictions).
 func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
-	al, bl := cleanText(a), cleanText(b)
+	left, right := newComparison(a), newComparison(b)
+	return left.contradiction(&right, isAggregation)
+}
+
+// One comparison per result, local to a single recall. Parse each feature
+// only when its rule is reached. A nil match is also worth caching.
+type comparison struct {
+	raw, clean                  string
+	slots                       []factSlot
+	change                      []string
+	negated, positive, negative bool
+	slotted, parsed, quantified bool
+	words                       map[string]bool
+	quantityText                string
+	numbers                     []string
+}
+
+func newComparison(raw string) comparison {
+	return comparison{raw: raw, clean: cleanText(raw)}
+}
+
+func (c *comparison) contentWords() map[string]bool {
+	if c.words == nil {
+		c.words = contentWords(c.raw)
+	}
+	return c.words
+}
+
+func (c *comparison) factSlots() []factSlot {
+	if !c.slotted {
+		c.slots = factSlots(c.clean)
+		c.slotted = true
+	}
+	return c.slots
+}
+
+func (c *comparison) parse() {
+	if c.parsed {
+		return
+	}
+	c.parsed = true
+	c.change = reChange.FindStringSubmatch(c.clean)
+	c.negated = reNegation.MatchString(c.clean)
+	c.positive = rePositive.MatchString(c.clean)
+	c.negative = reNegative.MatchString(c.clean)
+}
+
+func (c *comparison) quantities() {
+	if c.quantified {
+		return
+	}
+	c.quantified = true
+	c.quantityText = reIdentifier.ReplaceAllString(c.clean, " ")
+	c.numbers = reDurationOrNumber.FindAllString(c.quantityText, -1)
+}
+
+func (left *comparison) contradiction(right *comparison, isAggregation bool) float32 {
+	al, bl := left.clean, right.clean
 	if al == bl || al == "" || bl == "" {
 		return 0
 	}
@@ -297,8 +373,8 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	// e.g. "user prefers TypeScript" vs "user prefers Python"
 	// Slots of the same kind are compared; "X is Y" and "X: Y" are one kind, so
 	// "the renewal owner is Marco" and "renewal owner: Ana" meet.
-	for _, sa := range factSlots(al) {
-		for _, sb := range factSlots(bl) {
+	for _, sa := range left.factSlots() {
+		for _, sb := range right.factSlots() {
 			if sa.kind == sb.kind && sa.subj == sb.subj && sa.val != sb.val &&
 				!strings.Contains(sa.val, sb.val) && !strings.Contains(sb.val, sa.val) {
 				return 0.75
@@ -308,13 +384,14 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 
 	// A change statement ("deploys moved to tuesdays") replaces an earlier
 	// statement of where or when the same subject was.
-	if changeReplaces(a, b) || changeReplaces(b, a) {
+	left.parse()
+	right.parse()
+	if matchesChange(left.raw, right.raw, bl, left.change) || matchesChange(right.raw, left.raw, al, right.change) {
 		return 0.75
 	}
 
 	// 2. Direct Negation with common root topic
-	negA, negB := reNegation.MatchString(al), reNegation.MatchString(bl)
-	if negA != negB {
+	if left.negated != right.negated {
 		stripNeg := func(s string) string {
 			return strings.Join(strings.Fields(reNegation.ReplaceAllString(s, " ")), " ")
 		}
@@ -331,9 +408,7 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	}
 
 	// 3. Sentiment / polarity flip
-	aPos, aNeg := rePositive.MatchString(al), reNegative.MatchString(al)
-	bPos, bNeg := rePositive.MatchString(bl), reNegative.MatchString(bl)
-	if (aPos && bNeg) || (aNeg && bPos) {
+	if (left.positive && right.negative) || (left.negative && right.positive) {
 		if sameClaim(al, bl, append(slices.Clone(positiveWords), negativeWords...)) {
 			return 0.7
 		}
@@ -352,9 +427,10 @@ func DetectContradictionWithIntent(a, b string, isAggregation bool) float32 {
 	// miles at the park") is not enough.
 	// Identifiers ("invoice 1042", "#57") name different things; they aren't
 	// quantities that changed.
-	qa, qb := reIdentifier.ReplaceAllString(al, " "), reIdentifier.ReplaceAllString(bl, " ")
-	numsA := reDurationOrNumber.FindAllString(qa, -1)
-	numsB := reDurationOrNumber.FindAllString(qb, -1)
+	left.quantities()
+	right.quantities()
+	qa, qb := left.quantityText, right.quantityText
+	numsA, numsB := left.numbers, right.numbers
 	if len(numsA) > 0 && len(numsB) > 0 && !slices.ContainsFunc(numsA, func(n string) bool { return slices.Contains(numsB, n) }) {
 		if wordJaccard(reDurationOrNumber.ReplaceAllString(qa, " "), reDurationOrNumber.ReplaceAllString(qb, " ")) >= 0.6 {
 			return 0.75

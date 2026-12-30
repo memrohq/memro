@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { useCallback, useEffect, useState } from "react";
 import { Panel, Icon, Modal, Field, Empty, timeAgo, PageHeader, Skeleton } from "../components/ui";
 import { api } from "../lib/api";
@@ -96,6 +99,9 @@ export default function Keys({ apiBase, auth, onCopy, notify }) {
                     {k.name}
                     {k.team_id && <span className="inline-block ml-2 mt-1 text-[11px] font-normal text-muted border border-line rounded px-1.5 py-0.5">{teamName(k.team_id)} team</span>}
                   </p>
+                  {!k.team_id && teams.length > 0 && k.name?.startsWith("Memro CLI (") && (
+                    <p className="text-[12px] text-muted">This machine uses a personal key. Run <code>npx memro-cli connect</code> on it and pick your team to join its board.</p>
+                  )}
                   <p className="text-[11.5px] leading-5 text-subtle font-mono mt-1 break-words">{k.prefix}… · created {timeAgo(k.created_at)} · {k.last_used_at ? `used ${timeAgo(k.last_used_at)}` : "never used"}</p>
                 </div>
                 <button className="btn-ghost text-danger shrink-0" onClick={() => setRevoking(k)}>Revoke</button>

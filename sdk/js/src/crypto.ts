@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 /**
  * ed25519 signing for Memro agents that own their key (tweetnacl: pure JS,
  * works in Node.js, Deno, Bun and browsers). Agents that use an API key do
@@ -83,7 +86,12 @@ function leadingZeroBits(digest: Uint8Array): number {
  * over `memro-identity-v1:<publicKey>:<timestamp>:<nonce>` starts with
  * `difficulty` zero bits. Difficulty 20 takes about a second.
  */
+export const MAX_POW_DIFFICULTY = 28; // about 256 times the default; the server chooses it
+
 export function solvePow(publicKey: string, difficulty: number, timestamp = Math.floor(Date.now() / 1000)): { timestamp: number; nonce: string } {
+  if (!(difficulty <= MAX_POW_DIFFICULTY)) {
+    throw new Error(`memro: the server asks for proof-of-work difficulty ${difficulty}, above the ${MAX_POW_DIFFICULTY} this SDK accepts`);
+  }
   const enc = new TextEncoder();
   const prefix = enc.encode(`${POW_PREFIX}:${publicKey}:${timestamp}:`);
   for (let i = 0; ; i++) {

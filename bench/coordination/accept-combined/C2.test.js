@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // T8 (claude-d, formatCart) + T5 (claude-b, separators): formatCart must use the shared formatPrice.
 import { test } from "node:test";
 import assert from "node:assert/strict";

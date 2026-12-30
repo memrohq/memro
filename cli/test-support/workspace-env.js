@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { beforeEach } from "node:test";
 
 // Workspace adapters have a priority order. A real terminal inherited from

@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Relay benchmark: does an agent that picks up another's work avoid its known
 mistakes? Agent A gets a task plus a fact from the user that the code doesn't
 show; a fresh agent B then gets a related task whose obvious solution breaks

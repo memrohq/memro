@@ -1,15 +1,18 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { coordinatorHome, trackCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Isolate HOME so tests never touch the real ~/.memro.
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-local-test-"));
-process.env.HOME = HOME;
-process.env.USERPROFILE = HOME;
-const { adoptCloudClaims, createCoordinator, createSyncModeController, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const HOME = coordinatorHome(test, "memro-local-test-");
+const { adoptCloudClaims, createCoordinator, createSyncModeController, messageWakeTargets, nextStreamRetry, createStreamRetryBackoff, normalize, overlaps, serve, readLocal } = await import("../src/local.js");
+const { messageWakeOutcomes } = await import("../src/message-wake.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
 
@@ -139,6 +142,19 @@ test("release and handoff free the file, and the next claimer gets the note", ()
   assert.equal(next.handoff_from, "s1");
 });
 
+test("memro release frees a file by the lease ID that active lists", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });
+  const [, active] = call(c, "GET /coordination/active");
+  const lease = active.claims.find((l) => l.resource === "r/x.js").lease_id;
+  assert.equal(call(c, "POST /coordination/release", { lease_id: "unknown" })[0], 404);
+  assert.equal(call(c, "POST /coordination/release", { lease_id: lease, status: "abandoned" })[0], 200);
+  assert.equal(call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s2" })[1].granted, true);
+  // A stale ID from before the reclaim never frees the new holder.
+  assert.equal(call(c, "POST /coordination/release", { lease_id: lease })[0], 404);
+  assert.equal(call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s3" })[1].granted, false);
+});
+
 test("sync sends what this machine holds and takes back other machines' work", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/a.js", session_id: "s1", intent: "editing a.js [/w@mac]" });
@@ -162,6 +178,13 @@ test("sync sends what this machine holds and takes back other machines' work", (
   assert.deepEqual(b.elsewhere, [{ holder_session: "codex:9", resource: "r/b.js", intent: "refactor [/other@laptop]", machine: "m2" }]);
 });
 
+test("sync preserves a helper's parent session", () => {
+  const c = createCoordinator();
+  call(c, "POST /coordination/claim", { resource: "agents/helper", session_id: "helper", parent_session: "parent", status: { state: "working", parent_session: "parent" } });
+  assert.equal(c.syncPayload("m1").payload.leases[0].parent_session, "parent");
+  assert.equal(call(c, "GET /coordination/active")[1].claims[0].parent_session, "parent");
+});
+
 test("sync announces every project repo used by active leases, history and events", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "memro/a.js", session_id: "s1", repo_id: "repo-a" });
@@ -178,9 +201,9 @@ test("with share_intents off, only the checkout tag leaves the machine", () => {
 test("with share_intents off, synced agent status contains only lifecycle fields", () => {
   const c = createCoordinator({ shareIntents: false });
   call(c, "POST /coordination/claim", { resource: "agents/codex:s", session_id: "codex:s", intent: "working · private-repo — private task [C:/secret]",
-    status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
+    parent_session: "parent", status: { v: 1, state: "working", state_since: "2026-12-07T10:00:00Z", parent_session: "parent", task: "private task", repo: "private-repo", workspace: { kind: "terminal", id: "C:/secret", verified: false }, changed_files: [{ path: "repo/secret.go", lines: ["1-2"] }] } });
   const status = c.syncPayload("m").payload.leases[0].status;
-  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "platform", "state", "state_since", "tool", "v"]);
+  assert.deepEqual(Object.keys(status).sort(), ["hook", "machine", "parent_session", "platform", "state", "state_since", "tool", "v"]);
   assert.equal(JSON.stringify(status).includes("private"), false);
 });
 
@@ -328,8 +351,11 @@ test("claims survive a restart of the coordinator", async () => {
     body: JSON.stringify({ resource: "r/keep.js", session_id: session }),
   }).then((r) => r.json());
   const first = await serve({ port: 0, cloud: null });
-  assert.equal((await claim(first, "s1")).granted, true);
-  first.close(); // saves on close, as on SIGTERM
+  try {
+    assert.equal((await claim(first, "s1")).granted, true);
+  } finally {
+    first.close(); // saves on close, as on SIGTERM
+  }
   const synced = [];
   const second = await serve({ port: 0, cloud: { api: "https://api.test", apiKey: "memro_sk_test" }, fetchImpl: async (_url, init) => {
     synced.push(JSON.parse(init.body));
@@ -354,18 +380,18 @@ test("on start, this machine's claims made through the cloud are taken over and 
   const cloud = async (url, init = {}) => {
     if (url.endsWith("/coordination/active")) {
       return { ok: true, json: async () => ({ claims: [
-        { resource: "agents/codex:win", session_id: "codex:win", reason: "working [C:/work@this-host]", status, repo_id: "repo1", expires_at: later },
-        { resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
+        { lease_id: "agent-id", resource: "agents/codex:win", session_id: "codex:win", reason: "working [C:/work@this-host]", status, repo_id: "repo1", expires_at: later },
+        { lease_id: "file-id", resource: "r/mine.js", session_id: "claude-code:aa", reason: "Claude Code editing mine.js [/w@this-host]", expires_at: later },
         { resource: "r/theirs.js", session_id: "codex:bb", reason: "editing [/w@other-host]", expires_at: later },
         { resource: "r/synced.js", session_id: "x", reason: "editing [/w@this-host]", expires_at: later, machine: "m9" },
       ] }) };
     }
-    released.push(JSON.parse(init.body).resource);
+    released.push(JSON.parse(init.body).lease_id);
     return { ok: true, json: async () => ({}) };
   };
   const c = createCoordinator();
-  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host"), 2);
-  assert.deepEqual(released, ["agents/codex:win", "r/mine.js"]);
+  assert.equal(await adoptCloudClaims({ api: "https://api.test", apiKey: "k" }, c, cloud, "this-host", () => true), 2);
+  assert.deepEqual(released, ["agent-id", "file-id"]);
   const agent = c.syncPayload("this-host").payload.leases.find((p) => p.session === "codex:win");
   assert.deepEqual(agent.status, status);
   assert.equal(agent.repo_id, "repo1");
@@ -376,23 +402,25 @@ test("on start, this machine's claims made through the cloud are taken over and 
 });
 
 // Windows needs admin rights for symlinks, and its paths don't go through /tmp-style links.
-test("the coordinator starts when run through a symlinked path", { skip: process.platform === "win32" }, async () => {
+test("the coordinator starts through a symlink and exits at test teardown", { skip: process.platform === "win32" }, async (t) => {
   const link = path.join(HOME, "linked-local.mjs");
   fs.symlinkSync(fileURLToPath(new URL("../src/local.js", import.meta.url)), link);
-  const port = 47000 + Math.floor(Math.random() * 900);
   const { spawn } = await import("../src/child.js");
-  const child = spawn(process.execPath, [link], { env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore" });
-  try {
-    let ok = false;
-    for (let i = 0; i < 40 && !ok; i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      ok = (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok === true;
+  let child;
+  await t.test("the test owns its listening coordinator", async (sub) => {
+    const port = 47000 + Math.floor(Math.random() * 900);
+    child = trackCoordinator(sub, spawn(process.execPath, [link], {
+      env: { ...process.env, MEMRO_LOCAL_PORT: String(port) }, stdio: "ignore",
+    }));
+    while (readLocal().pid !== child.pid) {
+      sub.signal.throwIfAborted();
+      assert.equal(child.exitCode, null, "coordinator exited before publishing its own PID");
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
-    assert.ok(ok, "listening, not exited at once");
-  } finally {
-    child.kill();
-    fs.rmSync(link, { force: true });
-  }
+    assert.equal(readLocal().port, port);
+    assert.ok((await fetch(`http://127.0.0.1:${port}/health`)).ok);
+  });
+  assert.ok(child.exitCode !== null || child.signalCode !== null, "teardown waited for the child's exit");
 });
 
 test("the coordinator says which session changed, skips events, and notices other machines' agents", () => {
@@ -407,4 +435,275 @@ test("the coordinator says which session changed, skips events, and notices othe
   assert.deepEqual(seen, ["s1", null, undefined], "a new remote agent status rescans everyone once");
   c.syncPayload("m1").done({ presence: [{ ...teammate, status: { ...teammate.status, changed_files: [{ path: "repo/b.js", lines: ["1-1"] }] } }] });
   assert.equal(seen.length, 4, "a remote agent's new files rescan again");
+});
+
+test("new inbox messages wake only idle verified sessions once", () => {
+  const idle = { session_id: "codex:idle", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
+  const working = { session_id: "codex:working", state: "working", workspace: { verified: true, kind: "herdr", id: "pane-b" } };
+  const unverified = { session_id: "codex:unverified", state: "idle", workspace: { verified: false, kind: "herdr", id: "pane-c" } };
+  const delivered = [];
+  const seen = new Map([[idle.session_id, new Set()]]);
+  const c = createCoordinator({ onMessages: (intents) => {
+    delivered.push(...messageWakeTargets(intents, [idle, working, unverified], seen));
+    for (const item of intents) if (item.resource === `inbox/${idle.session_id}`) seen.get(idle.session_id).add(item.id);
+  } });
+  const messages = [
+    { id: "m1", resource: "inbox/codex:idle" },
+    { id: "m2", resource: "inbox/codex:working" },
+    { id: "m3", resource: "inbox/codex:unverified" },
+    { id: "m4", resource: "inbox/codex:idle" },
+  ];
+  c.syncPayload("machine").done({ intents: messages });
+  c.syncPayload("machine").done({ intents: messages });
+  assert.deepEqual(delivered, [idle], "working and unverified sessions stay untouched, and duplicate/seen messages wake once");
+});
+
+test("message wake worker revalidates identity, generation and idle state before sending", async () => {
+  const run = { session_id: "codex:idle", run_id: "run-1", generation: "run-1", state: "idle", workspace: { verified: true, kind: "herdr", id: "pane-a" } };
+  const intents = [{ id: "m1", resource: "inbox/codex:idle" }];
+  let deliveries = 0;
+  const stale = { ...run, state: "working" };
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => { deliveries++; return { status: "applied" }; }, async () => stale),
+    [{ id: "m1", status: "not-issued" }]);
+  assert.equal(deliveries, 0, "a run that stopped being idle is not sent a wake");
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => null), [{ id: "m1", status: "not-issued" }]);
+  assert.deepEqual(await messageWakeOutcomes(intents, [run], () => ({ status: "applied" })), [{ id: "m1", status: "applied" }]);
+});
+
+test("serve does not wake a message twice across repeated syncs after settled or unknown outcomes", async () => {
+  const cases = [
+    { name: "settled", ids: ["m-applied", "m-failed", "m-unknown"], result: (intents) => intents.map((item, i) => ({ id: item.id, status: ["applied", "failed", "unknown"][i] })) },
+    { name: "worker-crash", ids: ["m-crash"], result: () => null },
+  ];
+  for (const scenario of cases) {
+    const intents = scenario.ids.map((id, index) => ({ id, resource: `inbox/codex:${scenario.name}-${index}` }));
+    let workerCalls = 0;
+    let syncCalls = 0;
+    const s = await serve({
+      port: 0,
+      cloud: { api: "https://api.test", apiKey: "memro_sk_test" },
+      fetchImpl: async () => {
+        syncCalls++;
+        return { ok: true, json: async () => ({ presence: [], intents }) };
+      },
+      startMessageWakeWorker: async ({ intents: batch }) => {
+        workerCalls++;
+        return scenario.result(batch);
+      },
+    });
+    try {
+      for (let i = 0; i < scenario.ids.length; i++) {
+        const session = `codex:${scenario.name}-${i}`;
+        call(s.coordinator, "POST /coordination/claim", {
+          resource: `agents/${session}`, session_id: session, intent: "idle",
+          status: { state: "idle", workspace: { verified: true, kind: "herdr", id: `pane-${i}` } },
+        });
+      }
+      await s.tick(true);
+      for (let i = 0; i < 80 && workerCalls === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(workerCalls, 1, "the initial sync starts one worker batch");
+      for (let i = 0; i < 3; i++) {
+        await s.tick(true);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(syncCalls >= 2, "the same inbox intents were returned by repeated syncs");
+      assert.equal(workerCalls, 1, "applied, failed and unknown outcomes are not re-delivered");
+    } finally { s.close(); }
+  }
+});
+
+test("stream reconnect backoff doubles to 30 seconds", () => {
+  const delays = [nextStreamRetry(500), nextStreamRetry(1000), nextStreamRetry(2000)];
+  assert.deepEqual(delays, [1000, 2000, 4000]);
+  assert.equal(nextStreamRetry(15_000), 30_000);
+  assert.equal(nextStreamRetry(30_000), 30_000);
+  const backoff = createStreamRetryBackoff();
+  assert.deepEqual([backoff.failed(), backoff.failed(), backoff.failed()], [500, 1000, 2000]);
+  backoff.connected();
+  assert.equal(backoff.failed(), 500, "a successful response resets the refused-stream backoff");
+});
+
+test("offline memory keeps this project's and global facts, never another project's", async (ctx) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
+  let t = Date.parse("2026-12-25T10:00:00Z");
+  const mem = createLocalMemory({ file, now: () => (t += 1000) });
+  mem.remember({ content: "bad session", session_id: "-".repeat(36), project_id: "bad" });
+  assert.equal(mem.search({ query: "bad", project_id: "bad" })[1].results[0].session_id, undefined);
+  mem.remember({ content: "deploys go out on Tuesdays", project_id: "shop" });
+  mem.remember({ content: "deploys need a second reviewer", project_id: "bank" });
+  mem.remember({ content: "prefer small deploys", project_id: "" });
+  assert.equal(mem.remember({ content: "  " })[0], 400);
+  const [, { results }] = mem.search({ query: "deploys tuesdays", project_id: "shop" });
+  assert.deepEqual(results.map((m) => m.content), ["deploys go out on Tuesdays", "prefer small deploys"]);
+  assert.equal(results[0].similarity, 1);
+  // It survives a restart.
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  const [, again] = reopened.search({ query: "reviewer", project_id: "bank" });
+  assert.equal(again.results[0].content, "deploys need a second reviewer");
+});
+
+test("offline memory never drops anything, however many there are", async (ctx) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-")), "local-memory.json");
+  const many = Array.from({ length: 6000 }, (_, i) => ({ id: `m${i}`, content: `fact number${i}`, memory_type: "semantic", project_id: "", created_at: "2026-12-25T10:00:00Z" }));
+  fs.writeFileSync(file, JSON.stringify(many));
+  const mem = createLocalMemory({ file });
+  const [, saved] = mem.remember({ content: "the newest one" });
+  assert.equal(saved.stored, 6001);
+  assert.equal(mem.search({ query: "number0" })[1].results[0].id, "m0", "the oldest is still there");
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  assert.equal(reopened.search({ query: "newest" })[1].results[0].content, "the newest one", "and the newest survives a restart");
+  assert.equal(reopened.search({ query: "number5999" })[1].results[0].id, "m5999");
+  assert.equal(fs.existsSync(file + ".tmp"), false);
+});
+
+test("an unreadable memory file is kept aside, never overwritten", async (ctx) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-"));
+  const file = path.join(dir, "local-memory.json");
+  fs.writeFileSync(file, '[{"id":"a","content":"half writ');
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  ctx.after(() => { process.stderr.write = write; });
+  const mem = createLocalMemory({ file, now: () => 42 });
+  assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
+  mem.remember({ content: "a fresh start" });
+  mem.close();
+  const reopened = createLocalMemory({ file });
+  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
+  assert.equal(reopened.search({ query: "fresh" })[1].results.length, 1);
+});
+
+test("cloud adoption retains the remote copy until a checkpoint succeeds", async () => {
+  const released = [];
+  const row = { resource: "repo/shared", lease_id: "old", session_id: "worker", reason: "edit [repo@host]",
+    expires_at: new Date(Date.now() + 60000).toISOString() };
+  const cloud = async (url, init) => {
+    if (url.endsWith("/active")) return { ok: true, json: async () => ({ claims: [row] }) };
+    released.push(JSON.parse(init.body));
+    return { ok: true };
+  };
+  const adopt = save => adoptCloudClaims({ api: "https://api.test", apiKey: "fixture" }, createCoordinator(), cloud, "host", save);
+  await adopt(() => false);
+  assert.deepEqual(released, []);
+  await adopt(() => true);
+  assert.equal(released.length, 1);
+  assert.equal(released[0].lease_id, "old");
+  assert.equal(released[0].resource, undefined);
+  delete row.lease_id;
+  await adopt(() => true);
+  assert.equal(released.length, 1);
+});
+
+test("offline saves preserve 10,000 Unicode characters and reject overflow before writing", async (t) => {
+  const { createLocalMemory } = await import("../src/local.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-save-limit-"));
+  const file = path.join(dir, "local-memory.json");
+  let mem = createLocalMemory({ file });
+  t.after(() => { mem.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const content = "boundary " + "x".repeat(9990) + "🧭";
+  assert.equal(mem.remember({ content })[0], 200);
+  const [status, error] = mem.remember({ content: content + "!" });
+  assert.equal(status, 400);
+  assert.match(error.message, /10,000/);
+  mem.close();
+  mem = createLocalMemory({ file });
+  const [, { results }] = mem.search({ query: "boundary" });
+  assert.equal(results.length, 1);
+  assert.equal(results[0].content.length, content.length);
+  assert.equal(results[0].content, content);
+});
+
+test("an idle machine shares one push stream across projects and drains wakes during a worker (#510)", async () => {
+  const streams = [], batches = [];
+  const projects = Array.from({ length: 101 }, (_, n) => n.toString(16).padStart(64, "0"));
+  let syncs = 0;
+  let intents = [];
+  let finish;
+  const blocked = new Promise(resolve => { finish = resolve; });
+  const s = await serve({
+    port: 0, cloud: { api: "https://api.test", apiKey: "fixture" },
+    fetchImpl: async (url, options) => {
+      if (!url.includes("/machines/stream")) {
+        syncs++;
+        return { ok: true, json: async () => ({ intents, project_repo_ids: projects, presence: [] }) };
+      }
+      return new Response(new ReadableStream({ start(controller) {
+        streams.push({ url: new URL(url), controller });
+        options.signal.addEventListener("abort", () => controller.close());
+      } }));
+    },
+    startMessageWakeWorker: async ({ intents: batch }) => {
+      batches.push(batch.map(item => item.id));
+      if (batches.length === 1) await blocked;
+      return batch.map(item => ({ id: item.id, status: "applied" }));
+    },
+  });
+  try {
+    const session = "codex:push510";
+    call(s.coordinator, "POST /coordination/claim", { resource: "agents/" + session, session_id: session, intent: "idle",
+      status: { state: "idle", workspace: { verified: true, kind: "herdr", id: "pane" } } });
+    await s.tick(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(streams.length, 1, "no shared-repo peer is needed to receive an inbox message");
+    const initial = syncs;
+    streams[0].controller.enqueue(new TextEncoder().encode('id: 0\nevent: coordination\ndata: {"kind":"presence"}\n\n'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(syncs, initial, "presence echoes must not bypass batch throttling");
+    assert.deepEqual(streams[0].url.searchParams.getAll("repo_ids"), projects.slice(0, 100));
+    const push = async id => {
+      intents = [...intents, { id, resource: "inbox/" + session }];
+      streams[0].controller.enqueue(new TextEncoder().encode(`id: ${id}\nevent: coordination\ndata: {}\n\n`));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    await push("1");
+    await push("2");
+    assert.deepEqual(batches, [["1"]]);
+    finish();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(batches, [["1"], ["2"]], "second notification does not wait for polling");
+    assert.equal(streams.length, 1);
+  } finally { finish(); s.close(); }
+});
+
+test("a burst reuses the wake process and rechecks the lease for each delivery (#510)", async (t) => {
+  const { createMessageWakeWorker } = await import("../src/message-wake.js");
+  const { spawn } = await import("../src/child.js");
+  const { createServer } = await import("node:http");
+  const workspace = { kind: "t3", id: "fixture", verified: true };
+  const runs = [{ session_id: "codex:fixture", run_id: "lease", generation: "lease", state: "idle", workspace }];
+  let starts = 0, lookups = 0, state = "idle";
+  const server = createServer((req, res) => {
+    if (req.url !== "/coordination/active" || req.headers.authorization !== "Bearer test") return res.writeHead(403).end();
+    lookups++;
+    res.end(JSON.stringify({ claims: [{ resource: "agents/codex:fixture", agent: "local", session_id: "codex:fixture",
+      lease_id: "lease", status: { state, workspace } }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const local = { url: "http://127.0.0.1:" + server.address().port, token: "test" };
+  // Isolate the terminal adapter in the subprocess on every platform.
+  const bin = fs.mkdtempSync(path.join(HOME, "fixture-"));
+  // Run Node as the isolated t3 executable. Its first argument ("thread")
+  // names this fixture script, so no installed terminal can receive a wake.
+  const terminal = path.join(bin, process.platform === "win32" ? "t3.exe" : "t3");
+  try { fs.symlinkSync(process.execPath, terminal, "file"); }
+  catch { fs.copyFileSync(process.execPath, terminal); }
+  fs.writeFileSync(path.join(bin, "thread"), 'if (process.argv[2] !== "send" || process.argv[3] !== "fixture") process.exit(1);');
+  const worker = createMessageWakeWorker((node, args, opts) => {
+    starts++;
+    return spawn(node, args, { ...opts, cwd: bin, env: { PATH: bin, PATHEXT: ".EXE", HOME, USERPROFILE: HOME } });
+  });
+  t.after(() => worker.close());
+  const deliver = id => worker({ intents: [{ id, resource: "inbox/codex:fixture" }], runs, local });
+  assert.deepEqual(await deliver("one"), [{ id: "one", status: "applied" }]);
+  state = "working";
+  assert.deepEqual(await deliver("two"), [{ id: "two", status: "not-issued" }]);
+  assert.equal(lookups, 2);
+  assert.equal(starts, 1);
 });

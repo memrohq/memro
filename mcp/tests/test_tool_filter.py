@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """MEMRO_MCP_TOOLS lists only the named tools; unset, every tool is listed."""
 import anyio
 

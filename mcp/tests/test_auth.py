@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Every hosted request must bring its own credential, and a connection only
 ever acts as the agent it authenticated as."""
 import os
@@ -110,3 +113,68 @@ def test_x_real_ip_is_only_trusted_when_configured(monkeypatch, trusted, want):
 
     TestClient(srv.AuthMiddleware(app)).get("/healthz", headers={"X-Real-IP": "203.0.113.9"})
     assert seen["ip"] == want
+
+
+def test_serving_http_never_falls_back_to_the_servers_own_key(client, monkeypatch):
+    # Started without MCP_TRANSPORT (e.g. `uvicorn memro_mcp.server:starlette_app`).
+    monkeypatch.setattr(srv, "HTTP_MODE", False)
+    client.get("/healthz")
+    assert srv.HTTP_MODE is True
+    with pytest.raises(srv.AuthRequired):
+        srv.resolve_agent()
+
+
+def test_expiry_reclaims_other_clients_and_hits_do_not_extend_ttl(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0]
+    monkeypatch.setattr(srv, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(srv, "API_KEY_CACHE_TTL", 10)
+    monkeypatch.setattr(srv, "API_KEY_CACHE_SIZE", 3)
+    monkeypatch.setattr(srv, "_api_key_agents", srv.OrderedDict())
+    monkeypatch.setattr(srv.Agent, "from_api_key", lambda key, client: FakeAgent(key))
+    lookup = srv._real_agent_for_api_key
+    first = lookup("memro_sk_a")
+    clock[0] = 5
+    second = lookup("memro_sk_b")
+    assert lookup("memro_sk_a") is first
+    clock[0] = 10
+    assert lookup("memro_sk_b") is second
+    assert len(srv._api_key_agents) == 1
+    assert lookup("memro_sk_a") is not first
+
+
+def test_concurrent_key_lookup_and_failure_retry(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    calls = []
+
+    def resolve(key, client):
+        calls.append(key)
+        if key == "memro_sk_a":
+            started.set()
+            assert release.wait(5)
+        if key == "memro_sk_failed":
+            raise srv.AuthRequired()
+        return FakeAgent(key)
+
+    monkeypatch.setattr(srv.Agent, "from_api_key", resolve)
+    monkeypatch.setattr(srv, "_api_key_agents", srv.OrderedDict())
+    lookup = srv._real_agent_for_api_key
+    with ThreadPoolExecutor(4) as pool:
+        first = pool.submit(lookup, "memro_sk_a")
+        assert started.wait(5)
+        second = pool.submit(lookup, "memro_sk_a")
+        try:
+            assert pool.submit(lookup, "memro_sk_b").result(timeout=3).agent_id == "memro_sk_b"
+        finally:
+            release.set()
+        assert first.result() is second.result()
+    assert calls.count("memro_sk_a") == 1
+    for _ in range(2):
+        with pytest.raises(srv.AuthRequired):
+            lookup("memro_sk_failed")
+    assert calls.count("memro_sk_failed") == 2
+    assert not srv._api_key_pending

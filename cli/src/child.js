@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // The CLI, installed hooks and tests all run in hosts that can lack a console.
 // Set the option last so a caller's options cannot turn a console back on.
 import child from "node:child_process";

@@ -107,6 +107,29 @@ func TestSpendLimitsAreTeamScoped(t *testing.T) {
 	}
 }
 
+func TestWatchOnlyTeamViewerCannotReportSpend(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	viewer := e.person("viewer", team)
+
+	status, body := humanTaskCall(e, viewer.session, team, "POST", "/coordination/spend/report", map[string]any{
+		"event_id": "viewer-cost-1", "run_id": "viewer-run", "project": "atlas", "amount_usd": 0.4,
+	})
+	e.must(403, status, body, "watch-only viewer cannot report spend")
+
+	status, body = humanTaskCall(e, owner.session, team, "GET", "/coordination/spend/today", nil)
+	e.must(200, status, body, "read spend totals after rejected report")
+	var totals struct {
+		TodayUSD float64 `json:"today_usd"`
+	}
+	if err := json.Unmarshal(body, &totals); err != nil {
+		t.Fatal(err)
+	}
+	if totals.TodayUSD != 0 {
+		t.Fatalf("rejected viewer report changed the spend ledger: %s", body)
+	}
+}
+
 func TestZeroSpendCapBlocksZeroEstimate(t *testing.T) {
 	e := setup(t)
 	team, owner := e.newTeam()

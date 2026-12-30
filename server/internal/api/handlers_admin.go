@@ -1,7 +1,14 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
+	"github.com/memrohq/memro/server/internal/store"
+
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -142,7 +149,7 @@ func (s *Server) adminTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /admin/users/{id}/{action}: suspend {"reason"}, unsuspend, sign-out,
-// revoke-keys. DELETE /admin/users/{id} {"confirm": email} deletes the person
+// revoke-keys, memory-cap {"memory_cap": n|null}. DELETE /admin/users/{id} {"confirm": email} deletes the person
 // with their own agents' memories and files.
 func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 	a, id, ok := s.adminID(w, r)
@@ -150,7 +157,9 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if a.UserID != nil && *a.UserID == id {
+	// The guard stops staff locking themselves out. A memory cap can't do that,
+	// and an admin's own agents reach the cap too (#270).
+	if a.UserID != nil && *a.UserID == id && r.PathValue("action") != "memory-cap" {
 		httpError(w, http.StatusConflict, "You can't do this to your own account")
 		return
 	}
@@ -167,7 +176,10 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusConflict, "Remove their staff rights first")
 		return
 	}
-	var req struct{ Reason, Confirm string }
+	var req struct {
+		Reason, Confirm string
+		MemoryCap       json.RawMessage `json:"memory_cap"`
+	}
 	_ = decodeJSON(body(r), &req)
 	result := map[string]any{}
 	switch action {
@@ -177,6 +189,20 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 	case "unsuspend":
 		_, err = s.store.SetSuspended(ctx, "user", id, false, "")
 		s.forgetSuspension()
+	case "memory-cap":
+		// null restores the server default; 0 is unlimited.
+		var limit *int
+		if len(req.MemoryCap) == 0 || json.Unmarshal(req.MemoryCap, &limit) != nil || (limit != nil && *limit < 0) {
+			httpError(w, http.StatusBadRequest, "memory_cap must be a whole number of memories per agent (0 for unlimited), or null for the server default")
+			return
+		}
+		err = s.store.SetUserMemoryCap(ctx, id, limit)
+		result["memory_cap"] = limit
+		if limit == nil {
+			req.Reason = "memory cap reset to the server default"
+		} else {
+			req.Reason = fmt.Sprintf("memory cap set to %d per agent", *limit)
+		}
 	case "sign-out":
 		result["sessions"], err = s.store.DeleteSessions(ctx, id)
 	case "revoke-keys":
@@ -190,18 +216,7 @@ func (s *Server) adminUserAction(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusConflict, "They are the only owner of "+strings.Join(orgs, ", ")+". Make someone else an owner, or delete the organisation, first.")
 			return
 		}
-		var agents []string
-		if agents, err = s.store.UserAgents(ctx, id); err == nil {
-			for _, ag := range agents {
-				if err = s.deleteAgentData(ctx, ag); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			_, err = s.store.DeleteUser(ctx, id)
-		}
-		result["agents"] = len(agents)
+		result["agents"], err = s.deleteUserData(ctx, id)
 	default:
 		httpError(w, http.StatusNotFound, "Unknown action")
 		return
@@ -334,4 +349,25 @@ func (s *Server) forgetSuspension() {
 	s.suspMu.Lock()
 	s.susp = nil
 	s.suspMu.Unlock()
+}
+
+// POST /admin/memory-projects/backfill?apply=true — give existing memories a
+// project where that is certain (ADR 0044 step 8). Without apply=true it is a
+// dry run that reports what it would assign and writes nothing.
+func (s *Server) adminBackfillMemoryProjects(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.requirePlatformAdmin(w, r, a) {
+		return
+	}
+	apply := r.URL.Query().Get("apply") == "true"
+	report, err := s.store.BackfillMemoryProjects(r.Context(), !apply, func(done store.ProjectBackfill) store.AuditRecord {
+		return s.auditRecord(r, a, "memory.project_backfill", nil, nil, map[string]int{
+			"from_source": done.FromSource, "from_text": done.FromText, "edges_dropped": done.EdgesDropped}, "")
+	})
+	if err != nil {
+		slog.Error("memory project backfill", "err", err)
+		httpError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }

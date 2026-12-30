@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package domain holds the core types shared across the backend. JSON field
 // names match the wire format the SDKs and MCP server already use.
 package domain
@@ -50,6 +53,10 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	// Read-time attribution matches SearchResult. Personal memories omit email.
+	Scope   string `json:"scope,omitempty"`
+	Author  string `json:"author,omitempty"`
+	SavedBy string `json:"saved_by,omitempty"`
 	Validity
 	ID                uuid.UUID       `json:"id"`
 	AgentID           string          `json:"agent_id"`
@@ -75,8 +82,6 @@ type Memory struct {
 	// "system"); empty for memories stored before ADR 0032.
 	Source     string `json:"source,omitempty"`
 	AuthorType string `json:"author_type,omitempty"`
-	Author     string `json:"author"`
-	Scope      string `json:"scope"`
 	// The project the memory belongs to (ADR 0044); nil is global, found in
 	// every project.
 	ProjectID *string `json:"project_id,omitempty"`
@@ -208,6 +213,8 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`
@@ -224,9 +231,10 @@ type SearchResult struct {
 	SessionID    *string  `json:"session_id,omitempty"`
 	AssetURL     *string  `json:"asset_url"`
 	IsSuperseded bool     `json:"is_superseded,omitempty"`
-	// Author identifies the person or agent that saved the memory.
-	Author       string           `json:"author"`
-	Scope        string           `json:"scope"`
+	// Author is the email of the person whose agent saved a team memory.
+	Author string `json:"author,omitempty"`
+	// Scope says where the memory comes from: "personal" or "team" (#300).
+	Scope        string           `json:"scope,omitempty"`
 	SupersededBy *string          `json:"superseded_by,omitempty"`
 	Graph        *ResultGraphInfo `json:"graph,omitempty"`
 }
@@ -261,30 +269,22 @@ type SearchContext struct {
 }
 
 type ContextItem struct {
+	// Read-time attribution matches SearchResult. Personal memories omit email.
+	Scope    string `json:"scope,omitempty"`
+	Author   string `json:"author,omitempty"`
+	SavedBy  string `json:"saved_by,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`
 	Content        string  `json:"content"`
 	MemoryType     string  `json:"memory_type"`
-	Author         string  `json:"author"`
-	Scope          string  `json:"scope"`
 	CreatedAt      string  `json:"created_at"`
 	EventDate      *string `json:"event_date,omitempty"`
 	DocumentDate   *string `json:"document_date,omitempty"`
 	Matched        bool    `json:"matched"`
 	IsSuperseded   bool    `json:"is_superseded,omitempty"`
 	SupersededBy   *string `json:"superseded_by,omitempty"`
-}
-
-// MemoryScope names the boundary from which a memory was recalled.
-func MemoryScope(teamID *uuid.UUID, projectID *string) string {
-	if teamID == nil {
-		return "personal"
-	}
-	if projectID == nil || *projectID == "" {
-		return "team:global"
-	}
-	return "team:" + *projectID
 }
 
 // --- Memory engine results ----------------------------------------------------

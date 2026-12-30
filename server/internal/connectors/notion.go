@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package connectors
 
 import (
@@ -15,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/memrohq/memro/server/internal/metrics"
@@ -632,15 +636,22 @@ type notionWebhookPayload struct {
 // is set to it, that request is logged for the operator and every other
 // request is refused. After that, only signed events are accepted, and only
 // connections to that workspace that chose the page act on them.
+var notionTokenLoggedAt atomic.Int64
+
 func (m *Manager) NotionWebhook(ctx context.Context, hdr http.Header, body []byte) int {
 	var p notionWebhookPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return http.StatusBadRequest
 	}
 	if m.cfg.NotionWebhookSecret == "" {
+		// Anyone can post here before the secret is set: log a token at most every ten
+		// minutes, and only Notion accepting it makes it the one to configure.
 		if p.VerificationToken != "" && p.Type == "" {
-			slog.Warn("notion webhook verification request: set NOTION_WEBHOOK_SECRET to this token and redeploy, then verify the subscription in Notion",
-				"verification_token", p.VerificationToken)
+			if now := m.now().Unix(); now-notionTokenLoggedAt.Load() >= 600 {
+				notionTokenLoggedAt.Store(now)
+				slog.Warn("notion webhook verification request: paste this token into Notion's verification form; only once Notion accepts it, set NOTION_WEBHOOK_SECRET to it and redeploy (logged at most every 10 minutes)",
+					"verification_token", p.VerificationToken)
+			}
 			return http.StatusOK
 		}
 		return http.StatusServiceUnavailable

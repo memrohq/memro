@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import * as vscode from 'vscode';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -72,8 +75,13 @@ async function connect(): Promise<Client> {
   const apiKey = await secrets.get(API_KEY_SECRET);
   if (!apiKey) throw new Error('Missing API key');
 
-  // The server scopes claims and intents by the session in the URL.
+  // The key goes to this URL: only over https, or plain http to this computer.
   const url = new URL(mcpUrl);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && local))) {
+    throw new Error(`memro.mcpUrl must be https (or http://localhost): ${url.origin}`);
+  }
+  // The server scopes claims and intents by the session in the URL.
   url.searchParams.set('session_id', currentSessionId);
   // Streamable HTTP with the key in a header: it never appears in a URL or log.
   const transport = new StreamableHTTPClientTransport(url, {

@@ -124,23 +124,18 @@ memory = MemroMemory(agent=agent)
 
 ## Hermes Agent
 
-Install `memro` in the Python environment used by [Nous Research's Hermes Agent](https://hermes-agent.nousresearch.com/docs/developer-guide/memory-provider-plugin), then select the provider:
+Install `memro` in the Python environment used by [Nous Research's Hermes Agent](https://hermesagent.com), then set it up:
 
 ```bash
 pip install memro
 hermes memory setup memro
 ```
 
-The setup command stores `MEMRO_API_KEY` in Hermes' secret configuration. You can also set it in the environment and add this to `~/.hermes/config.yaml`:
+Approve the code in your browser and start a new session. There is no key to paste.
 
-```yaml
-memory:
-  provider: memro
-```
+Hermes then shares one memory with Claude Code, Codex and Cursor, claims files before editing them, shows its subagents on the board, and can give your coding agents work from chat. See the [Hermes guide](https://github.com/memrohq/memro/blob/main/docs/integrations/hermes.md).
 
-Memro recalls relevant memories and messages from other agents before a turn, saves completed primary-session exchanges in the background, and mirrors Hermes' built-in memory writes. Subagent and cron contexts do not write. The provider adds `memro_recall`, `memro_remember`, `memro_agents`, and `memro_send` tools. Hermes' built-in `MEMORY.md` and `USER.md` continue to work alongside Memro.
-
-Memory content and messages are sent to the configured Memro server. Do not save secrets in Memro. If Memro is unavailable, the provider leaves the conversation running without recalled context.
+Memory content, messages and tasks are sent to the configured Memro server. Do not save secrets in Memro. If Memro is unavailable, the conversation carries on without it.
 
 ## Low-level client
 

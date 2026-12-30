@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // T9 (claude-e, totalWithTax) + T2 (claude-c, total takes options): tax still applies to the plain total.
 import { test } from "node:test";
 import assert from "node:assert/strict";

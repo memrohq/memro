@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Local FastEmbed server exposing the OpenAI embeddings wire format.
 
 Use only for local retrieval experiments where API embeddings are unavailable

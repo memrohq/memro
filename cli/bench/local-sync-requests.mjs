@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Claims-only request-rate comparison for one machine with four agents.
 // Each agent edits ten files per minute, one claim + release per edit.
 // No API key or external service is used; cloud requests are counted locally.

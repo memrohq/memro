@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import nacl from 'tweetnacl';
@@ -142,4 +145,33 @@ test('the project is sent on every memory call, and batch items keep their own',
   const items = batch.memories ?? batch;
   assert.equal(items[0].project_id, undefined);
   assert.equal(items[1].project_id, p);
+});
+
+test('the timeout also covers a response body that stalls after its headers', { timeout: 5000 }, async () => {
+  const fetch = async (url, { signal }) => new Response(new ReadableStream({
+    start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason)); },
+  }), { status: 200 });
+  const c = new MemroClient({ baseUrl: 'http://x.test', apiKey: 'memro_sk_x', timeout: 50, fetch });
+  const keepAlive = setTimeout(() => {}, 4000);
+  try {
+    await assert.rejects(c.whoami(), { name: 'AbortError' });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+test('an agent never serialises its private key implicitly', async () => {
+  const { solvePow, MAX_POW_DIFFICULTY } = await import('../dist/esm/index.js');
+  const kp = generateKeypair();
+  const agent = Agent.fromIdentity({ agent_id: kp.publicKey, private_key: kp.privateKey });
+  assert.doesNotMatch(JSON.stringify({ agent }), new RegExp(kp.privateKey));
+  assert.equal(agent.identity().private_key, kp.privateKey);
+  assert.throws(() => solvePow('pk', MAX_POW_DIFFICULTY + 1), /above/);
+});
+
+test('path segments are encoded', async () => {
+  let seen = '';
+  const client = new MemroClient({ apiKey: 'memro_sk_test', baseUrl: 'https://api.example', fetch: async (url) => { seen = url; return new Response('{}', { status: 200 }); } });
+  await client.export('../admin?x=1');
+  assert.equal(new URL(seen).pathname, '/export/..%2Fadmin%3Fx%3D1');
 });

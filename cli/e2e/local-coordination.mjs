@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Live end-to-end test of local-first coordination (ADR 0038) against a real
 // Memro server: three "machines" (separate homes, coordinators and ports) run
 // the installed hook, sync to the server, and see each other.

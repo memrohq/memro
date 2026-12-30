@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package config
 
 import "testing"
@@ -72,5 +75,14 @@ func TestMemoryUpdateDetectionDefaultsOn(t *testing.T) {
 	t.Setenv("MEMORY_UPDATE_DETECTION", "false")
 	if Load().MemoryUpdateDetection {
 		t.Fatal("MEMORY_UPDATE_DETECTION=false should disable save-time checks")
+	}
+}
+
+func TestOwnerSearchLimit(t *testing.T) {
+	for input, want := range map[string]int{"": 0, "-1": 0, "bad": 0, "3": 3} {
+		t.Setenv("SEARCH_OWNER_LIMIT", input)
+		if got := Load().SearchOwnerLimit; got != want {
+			t.Errorf("%q: got %d want %d", input, got, want)
+		}
 	}
 }

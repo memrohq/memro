@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """recall with token_budget packs the best memories that fit, minus superseded and duplicate ones."""
 import json
 import os
@@ -40,7 +43,7 @@ def test_budget_drops_superseded_and_duplicates_and_fits():
     ]
     items, kw = recall(results, token_budget=100)
     assert [i["id"] for i in items] == ["m1", "m5"]
-    assert kw["limit"] == srv.MAX_LIMIT
+    assert kw["limit"] == 10  # room to skip superseded and duplicate ones
     assert sum(srv._tokens(i) for i in items) <= 100
 
 
@@ -66,3 +69,124 @@ def test_context_budget_keeps_grouping_and_newest_sessions_first():
     fitted = srv._fit_context_budget(contexts, 100)
     assert [c["session_id"] for c in fitted] == ["new", "old"]
     assert sum(srv._tokens(item) for c in fitted for item in c["items"]) <= 100
+
+
+def test_compact_recall_preserves_text_and_session_contexts():
+    results = [hit(1, "Line 1\n  Line 2 — 東京", 0.9)]
+    contexts = [{"session_id": "s", "items": [{"memory_id": "m1", "matched": True}]}]
+    client = StubClient(results)
+    agent = SimpleNamespace(client=client, agent_id="a1", _private_key=None)
+    for name in ("recall", "recall_multi_session"):
+        args = {"query": "billing"}
+        client.results = results
+        raw = srv._run_tool(agent, "s", name, args).content[0].text
+        items = json.loads(raw)
+        assert items[0]["content"] == results[0]["content"]
+        assert raw == json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+        assert "東京" in raw
+        client.results = {"results": results, "contexts": contexts}
+        raw = srv._run_tool(agent, "s", name, {**args, "context_mode": "session"}).content[0].text
+        assert json.loads(raw) == {"results": items, "contexts": contexts}
+        assert "\n" not in raw
+def test_budget_asks_for_about_as_many_results_as_fit(monkeypatch):
+    # #492: a 500-token budget asked the API for 50 results.
+    client = StubClient([hit(i, "x", 0.9) for i in range(3)])
+    agent = SimpleNamespace(client=client, agent_id="a1", _private_key=None)
+    for budget, want in ((500, 16), (100, 10), (10_000, srv.MAX_LIMIT)):
+        srv._run_tool(agent, "s", "recall", {"query": "q", "token_budget": budget})
+        assert client.kw["limit"] == want
+
+
+def test_recall_passes_on_validity_labels():
+    rows = [hit(1, "Old staging host", 0.9), hit(2, "Current host", 0.8)]
+    rows[0].update(fact_status="historical", valid_until="2026-12-01T00:00:00Z", inactive_reason="superseded")
+    rows[1].update(fact_status="active", valid_from=None)
+    agent = SimpleNamespace(client=StubClient(rows), agent_id="a1", _private_key=None)
+    old, new = json.loads(srv._run_tool(agent, "s", "recall", {"query": "host"}).content[0].text)
+    assert old["fact_status"] == "historical" and old["inactive_reason"] == "superseded" and old["valid_until"]
+    assert not {"fact_status", "valid_from", "valid_until", "inactive_reason"} & set(new)
+
+
+def test_tool_profiles(monkeypatch):
+    import asyncio
+    names = lambda: {t.name for t in asyncio.run(srv.list_tools())}
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "lite")
+    assert names() == {"recall", "remember", "update_memory"}
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "developer")
+    assert {"recall", "claim_task", "release_task", "get_active_work"} <= names() and "export_memories" not in names()
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "lite,export_memories")
+    assert names() == {"recall", "remember", "update_memory", "export_memories"}
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "full")
+    assert len(names()) > 20
+    monkeypatch.setenv("MEMRO_MCP_TOOLS", "lite,full")  # Codex on #506: full wins
+    assert len(names()) > 20
+
+
+def test_connection_chooses_its_tools(monkeypatch):
+    import asyncio
+    monkeypatch.delenv("MEMRO_MCP_TOOLS", raising=False)
+    token = srv.current_tools.set("developer")
+    try:
+        names = {t.name for t in asyncio.run(srv.list_tools())}
+    finally:
+        srv.current_tools.reset(token)
+    assert "claim_task" in names and "export_memories" not in names
+    assert len({t.name for t in asyncio.run(srv.list_tools())}) > 20  # no ?tools=: every tool
+
+
+def test_session_budget_reserves_matches_before_neighbors_and_counts_the_envelope():
+    first = {"memory_id": "m1", "content": "Current plan is 東京.", "matched": True,
+             "evidence": "user", "saved_by": "codex:12345678"}
+    second = {"memory_id": "m2", "content": "Run the review on Tuesday.", "matched": True}
+    neighbor = {"memory_id": "n", "content": "Previous discussion " * 4, "matched": False}
+    contexts = [{"session_id": "new", "latest_at": "2026-12-01", "items": [neighbor, first]},
+                {"session_id": "old", "latest_at": "2026-11-01", "items": [second]}]
+    expected = {"contexts": [{**contexts[0], "items": [first]}, contexts[1]]}
+    data = {"results": [hit(1, first["content"], .9), hit(2, second["content"], .8)], "contexts": contexts}
+    budget = srv._tokens(expected)
+    result, _ = recall(data, context_mode="session", token_budget=budget)
+    assert result == expected
+    assert srv._tokens(result) <= budget
+    full, _ = recall(data, context_mode="session", token_budget=500)
+    assert full == {"contexts": contexts}
+
+
+def test_no_neighbor_only_groups_or_filtered_matches_in_budgeted_sessions():
+    weak = {**hit(1, "Weak match", .9), "similarity": .01}
+    current = hit(2, "Current answer " * 30, .8)
+    items = [{"memory_id": "m1", "content": weak["content"], "matched": True},
+             {"memory_id": "n", "content": "A tiny neighbor", "matched": False},
+             {"memory_id": "old", "content": "Old answer", "is_superseded": True, "matched": False},
+             {"memory_id": "m2", "content": current["content"], "matched": True}]
+    data = {"results": [weak, current], "contexts": [{"session_id": "s", "items": items}]}
+    result, _ = recall(data, context_mode="session", token_budget=80)
+    assert result == {"contexts": []}
+    full, _ = recall(data, context_mode="session", token_budget=500)
+    assert full["contexts"][0]["items"] == [items[1], items[3]]
+
+
+def test_session_budget_uses_rank_within_a_session_then_restores_chronology():
+    early = {"memory_id": "m1", "content": "Earlier answer", "matched": True}
+    late = {"memory_id": "m2", "content": "Best answer", "matched": True}
+    data = {"results": [hit(2, late["content"], .9), hit(1, early["content"], .7)],
+            "contexts": [{"session_id": "s", "items": [early, late]}]}
+    expected = {"contexts": [{"session_id": "s", "items": [late]}]}
+    result, _ = recall(data, context_mode="session", token_budget=srv._tokens(expected) + 2)
+    assert result == expected
+    result, _ = recall(data, context_mode="session", token_budget=200)
+    assert result["contexts"][0]["items"] == [early, late]
+
+
+def test_many_sessions_fit_the_estimated_output_budget():
+    contexts = [
+        {"session_id": f"sess-{n}", "latest_at": "2026-12-28T00:00:00Z",
+         "items": [{"memory_id": f"{n}-{k}", "content": f"Discussion {n} {k}. " * (2 if k == 1 else 6),
+                    "matched": k == 1} for k in range(3)]}
+        for n in range(10)
+    ]
+    for budget in (100, 250, 500, 1000):
+        kept = srv._fit_context_budget(contexts, budget)
+        assert srv._tokens({"contexts": kept}) <= budget
+        assert kept and all(any(i["matched"] for i in c["items"]) for c in kept)
+        if budget >= 500:
+            assert len(kept) == len(contexts)

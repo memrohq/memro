@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
@@ -346,7 +349,8 @@ test("a Go signature change blocks old callers before tests and names both branc
   fs.writeFileSync(path.join(caller, "caller.go"), 'package combined\nfunc Call() { Greet("world") }\n');
   git(caller, "add", "caller.go");
   git(caller, "commit", "-qm", "add caller");
-  execFileSync("go", ["build", "./..."], { cwd: caller, timeout: 10000 });
+  // The first build on a fresh machine also compiles the standard library.
+  execFileSync("go", ["build", "./..."], { cwd: caller, timeout: 60_000 });
   const first = await land(api, { args: ["--test", "node --version"] });
   assert.equal(first.code, 0, first.out);
   assert.match(first.out, /go build \.\/\.\.\.[\s\S]*go vet \.\/\.\.\.[\s\S]*Testing change-signature/);

@@ -1,26 +1,38 @@
-import { execFile, execFileSync, spawnSync } from "./child.js";
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess } from "./workspace.js";
+import { randomUUID } from "node:crypto";
+import { updateNotice } from "./update-check.js";
+import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
-import { autoUpdateHooks, installHookFiles, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, installHooks, onPath, removeHooks, removeMemoryTools, withSession } from "./clients.js";
+import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, BOARD_COMMAND_TARGETS, installBoardCommand, removeBoardCommand, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState } from "./status.js";
-import { localFile, readLocal } from "./local.js";
-import { installedMemrod, run } from "./run.js";
-import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged } from "./hook.js";
-import { encodePlan, normalizePlanPaths, planLeaseIdentity, planOverlaps, planRepoKey } from "./plan.js";
-import { rangeOverlaps, rangesBetween } from "./conflicts.js";
-import { pick, pickOne, promptText } from "./picker.js";
+import { hasPendingMemories, pendingTransfer } from "./light-store.js";
+import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
+import { board, installedMemrod, run } from "./run.js";
+import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
+import { encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planOverlaps, planRepoKey, planRoots } from "./plan.js";
+import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderMachines } from "./board.js";
-import { codexTrusts, diagnose, probeBoard } from "./doctor.js";
-import { installInstructions, uninstallInstructions } from "./instructions.js";
+import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
+import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
+import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { taskCommand } from "./tasks.js";
+import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
+import { answer, login, personToken } from "./person.js";
+import { summaryLines } from "./summary.js";
+import { deviceApprovalQR } from "./qr.js";
+import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, sameAPI, writeCredentials } from "./keychain.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -31,6 +43,8 @@ const ENVIRONMENTS = {
 const CREDENTIALS = () => path.join(memroHome(), ".memro", "credentials.json");
 const SSH_SESSION = () => path.join(memroHome(), ".memro", "ssh-session.json");
 
+const CONNECT_STAR = "★ If Memro helps, star it on GitHub: github.com/memrohq/memro";
+
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
 Usage
@@ -38,19 +52,53 @@ Usage
                              add the hooks that save the rules you state, show them
                              to every agent and warn when an edit breaks one
   npx memro-cli connect      Sign in and add Memro to Claude Code, Codex, Cursor,
-                             Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf
-                             and Claude Desktop
+                             Antigravity, OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop
+                             --no-qr prints the approval link without a QR code
+  npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
+                             Set up another machine over SSH using your SSH config
+  memro offline --yes             Set up local memory for detected tools, no account
+  npx memro-cli demo         Try memory and file coordination with temporary data
+  npx memro-cli connect --offline
+                             No account and no network: agents on this machine see
+                             each other, are warned before editing the same file and
+                             can message each other; upgrade later with connect
+  npx memro-cli mcp          Serve offline memory and coordination over stdio
+  npx memro-cli remember "<fact>"
+                             Keep a fact for this project (on this machine when offline)
+  npx memro-cli recall [--ids] <query>
+                             What Memro remembers about it
+  memro share --team <id> --project <id> | --topic <name> | --all
+                             Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
   npx memro-cli machines     List reporting machines, hook versions and agent counts
+  memro agent list           Local coordinator snapshot as JSON
+  memro agent inspect <id>   Session state, current task and file claims
+  memro agent wait <id> --until blocked|idle|working|completed|failed|stopped|disconnected
+  memro events --watch       Live runtime transitions as JSON lines
   npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
+                             and review from the CLI; reuses the desktop app's sign-in
+  npx memro-cli approve <agent>
+                             Allow what an agent is waiting for you to approve
+  npx memro-cli deny <agent> [reason]
+                             Refuse it; the reason goes to the agent as its instruction
+  npx memro-cli board         A live board in the terminal: agents by machine, the
+                             message feed, and a chat line to message an agent
+  npx memro-cli timeline <session>
+                             What one agent was told, claimed, warned about and did
+  npx memro-cli summary [--since 12h]
+                             What every agent did: PRs, tests, tasks, conflicts, cost
   npx memro-cli plan <paths...>
                              Declare the directories or modules this worktree expects to change
   npx memro-cli release <file>
                              Free a file an agent left held (a closed or crashed
                              window), by its name in \`agents\`, e.g. memro/README.md
+  npx memro-cli allow [folder] [--minutes N]
+                             Approve git writes by other agents into a worktree a
+                             live agent owns, for 10 minutes (when Memro blocked one)
   npx memro-cli claim <resource> [--shared|--advisory] [--minutes N] [--reason "..."]
                              Hold a shared resource your agents and teammates use,
                              such as port/3000@laptop, migration/0054 or
@@ -59,14 +107,32 @@ Usage
                              holder; advisory only lets others know
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
-  npx memro-cli send <agent> <message>
+  npx memro-cli send <agent> <message> [--urgent]
                              Message an agent (a name from \`agents\`); Claude Code
-                             and Codex read it at the next prompt, tool call or stop
+                             and Codex read it at the next prompt, tool call or stop;
+                             --urgent stops its next tool call so it reads it first
+  npx memro-cli note <text> [--kind decision|question|tried]
+                             Add a line to this task's working memory (default:
+                             a decision); kept as a project memory when the task ends
+  npx memro-cli embeddings list
+                             Check local embedding options without downloading a model
+  npx memro-cli embeddings use local --model <name> [--yes]
+                             Switch the Light model and rebuild its index in the background
+  npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
+  npx memro-cli local down|status
+                             Manage the single-user Docker server on this computer
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
+  npx memro-cli local tasks on|off
+                             Whether an agent that is idle or finishes its turn
+                             starts its next assigned task (off by default; it shows a notice)
+  npx memro-cli local remote on|off
+                             Whether you can prompt this machine's agents, and answer
+                             Claude Code's permission prompts, from your other
+                             devices (off by default; teammates never can)
   npx memro-cli rules        List this repo's rules (.memro/rules.md), the ones every
                              agent here is shown at each prompt
   npx memro-cli rules edit <n> <text>
@@ -74,6 +140,10 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
+                             Finish a board task by hand (or cancel it); task link
+                             <id> <pr-url> finishes it automatically when the PR
+                             merges or closes, which task sync, new and check notice
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -89,8 +159,10 @@ Usage
   npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--machine <name>] [--anyway]
   npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
+  npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
+  npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
                              Answers, reviews and recovery need a human session token in
                              $MEMRO_HUMAN_SESSION_TOKEN; agent API keys are rejected.
@@ -112,17 +184,24 @@ Options
   --key <key>                Use a specific API key (memro_sk_...) instead of saved credentials
   --env-key                  Claude Code and Codex read the key from $MEMRO_API_KEY
                              instead of storing it in their config (safe to commit)
+  --inline-project-key       Allow a raw API key in project config files
   --yes, -y                  Don't ask: use every detected tool
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
   --no-hooks                 Skip agent reporting and file coordination hooks
+  --no-memory                Skip the memory tools (coordination only)
+  --tools lite|developer|full
+                             Offline clients with hooks start on Lite. Hosted
+                             coding tools start on Developer and Claude Desktop
+                             starts on Lite. Developer adds manual coordination.
   --staging | --local        Use staging or a local server instead of Memro Cloud
   --api <url>                Use a specific Memro API (self-hosted)
   --from <agent>             With send: who the message is from (default: you)
 `;
 
 export function parseArgs(argv) {
-  const opts = { command: null, clients: null, yes: false, api: null, instructions: true, hooks: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
+  if (argv[0] === "offline") argv = ["connect", "--offline", ...argv.slice(1)];
+  const opts = { command: null, clients: null, yes: false, api: null, apiExplicit: false, instructions: true, hooks: true, memory: true, scope: null, key: null, envKey: false, args: [], from: null, base: null, here: false, listen: false, passthrough: [] };
   let projectFlag = false;
   let scopeFlagValue = null;
 
@@ -131,6 +210,11 @@ export function parseArgs(argv) {
     if (a === "--" && opts.command === "run") {
       opts.passthrough = argv.slice(i + 1); // the agent's own flags
       break;
+    } else if (a === "--embeddings" && opts.command === "local") {
+      opts.embeddings = argv[++i];
+      if (!opts.embeddings || !["keywords", "local", "ollama", "openai", "voyage"].includes(opts.embeddings)) {
+        throw Error("Choose --embeddings keywords|local|ollama|openai|voyage");
+      }
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
     } else if (a === "--listen" && opts.command === "run") {
@@ -141,13 +225,39 @@ export function parseArgs(argv) {
       opts.yes = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
+    } else if (a === "--urgent" && opts.command === "send") {
+      opts.urgent = true;
+    } else if (a === "--offline" && (opts.command === "connect" || opts.command === "init")) {
+      opts.offline = true;
+    } else if (a === "--email" && opts.command === "login") {
+      opts.email = argv[++i];
+    } else if (a === "--ssh" && opts.command === "connect") {
+      opts.sshHost = argv[++i];
+      if (!opts.sshHost || opts.sshHost.startsWith("-")) throw new Error("--ssh needs a host or user@host");
+    } else if (a === "--agent" && opts.command === "connect") {
+      opts.sshAgent = argv[++i];
+      if (!opts.sshAgent || opts.sshAgent.startsWith("-")) throw new Error("--agent needs an agent name");
+    } else if (a === "--dry-run" && opts.command === "connect") {
+      opts.sshDryRun = true;
     } else if (a === "--from") {
       opts.from = argv[++i];
       if (!opts.from || opts.from.startsWith("-")) throw new Error("--from needs an agent name");
     } else if (a === "--no-hooks") {
       opts.hooks = false;
+    } else if (a === "--no-memory") {
+      opts.memory = false;
+    } else if (a === "--tools") {
+      opts.tools = argv[++i];
+      if (!["lite", "developer", "full"].includes(opts.tools)) throw new Error("--tools needs lite, developer or full");
+    } else if (a === "--no-qr" && opts.command === "connect") {
+      opts.noQR = true;
+    } else if (a === "--inline-project-key" && opts.command === "connect") {
+      opts.inlineProjectKey = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
+    } else if (opts.command === "share" && ["--project", "--topic", "--all", "--team", "--confirm", "--undo"].includes(a)) {
+      opts.args.push(a);
+      if (a !== "--all") opts.args.push(argv[++i] || "");
     } else if (a === "--project") {
       projectFlag = true;
     } else if (a === "--scope") {
@@ -161,21 +271,24 @@ export function parseArgs(argv) {
     } else if (a === "--key") {
       opts.key = argv[++i];
       if (!opts.key || opts.key.startsWith("-")) throw new Error("--key requires an API key (memro_sk_...)");
-    } else if (a === "--test") {
+    } else if (a === "--test" && opts.command !== "task") {
       opts.test = argv[++i];
       if (!opts.test) throw new Error("--test needs the command that runs your tests, such as \"npm test\"");
     } else if (a === "--done" && opts.command === "land") {
       opts.done = true;
-    } else if (a === "--base") {
+    } else if (a === "--base" && opts.command !== "task") {
       opts.base = argv[++i];
       if (!opts.base || opts.base.startsWith("-")) throw new Error("--base needs the branch this stacked PR is based on");
     } else if (a === "--staging") {
       opts.api = ENVIRONMENTS.staging;
+      opts.apiExplicit = true;
     } else if (a === "--local") {
       opts.api = ENVIRONMENTS.local;
+      opts.apiExplicit = true;
     } else if (a === "--api") {
       opts.api = argv[++i];
       if (!opts.api || opts.api.startsWith("-")) throw new Error("--api needs a URL, e.g. --api https://memro.example.com");
+      opts.apiExplicit = true;
     } else if (a === "--config" && opts.command === "ssh") {
       opts.sshConfig = true;
     } else if (a === "--proxy" && opts.command === "ssh") {
@@ -188,7 +301,11 @@ export function parseArgs(argv) {
       opts.mode = a.slice(2);
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
-    } else if (["send", "rules", "local", "run", "release", "plan", "ssh", "claim", "unclaim", "task"].includes(opts.command)) {
+    } else if (a === "--ids" && opts.command === "recall") {
+      opts.ids = true;
+    } else if (a === "--since" && opts.command === "summary") {
+      opts.since = argv[++i];
+    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -198,7 +315,10 @@ export function parseArgs(argv) {
   if (projectFlag && scopeFlagValue === "user") {
     throw new Error('Conflicting scope arguments: cannot combine "--project" with "--scope user".');
   }
+  if (opts.offline && opts.sshHost) throw new Error("Offline setup cannot use --ssh.");
+  if (opts.sshDryRun && !opts.sshHost) throw new Error("--dry-run needs `connect --ssh <host>`.");
 
+  if (opts.inlineProjectKey && opts.envKey) throw new Error("Choose either --env-key or --inline-project-key.");
   opts.scopeExplicit = projectFlag || Boolean(scopeFlagValue);
   opts.scope = projectFlag ? "project" : (scopeFlagValue || "user");
   opts.api = checkURL((opts.api || process.env.MEMRO_API_URL || ENVIRONMENTS.prod).replace(/\/+$/, ""), "API");
@@ -234,10 +354,11 @@ export function taskListText(result) {
     `  Paths: ${task.paths?.length ? task.paths.join(", ") : "none"}`,
     `  Assignee: ${task.assignee || "unassigned"}`,
     `  Machine: ${task.machine || "unassigned"}`,
+    ...(task.state === "needs_attention" && /^tsk_[a-zA-Z0-9]+$/.test(task.id) ? [`  Needs attention. Inspect with memro task recover ${task.id}`] : []),
   ].join("\n")).join("\n");
 }
 
-export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), fetchImpl = fetch, out = console.log } = {}) {
+export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), session = "", fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
   const [verb, ...args] = argv;
   if (verb !== "new" && verb !== "check") throw new Error(`Unknown task overlap command "${verb || ""}". Use new or check.`);
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
@@ -250,7 +371,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
       options.allow_duplicate = true;
       continue;
     }
-    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine"] : ["--paths", "--repo", "--brief"];
+    const allowed = verb === "new" ? ["--paths", "--repo", "--brief", "--assignee", "--machine", "--pr"] : ["--paths", "--repo", "--brief"];
     if (!allowed.includes(name)) throw new Error(`Unexpected task ${verb} argument: ${name}`);
     const value = args[++i];
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
@@ -259,12 +380,21 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     else if (name === "--brief") options.brief = value;
     else if (name === "--assignee") options.assignee = value;
     else if (name === "--machine") options.machine = value;
+    else if (name === "--pr") options.pr = value;
   }
   options.repo ||= repoIdentity(cwd);
   if (!options.repo) throw new Error("Couldn't determine this checkout's Memro repo; pass --repo <repo>.");
   options.paths = normalizeTaskPaths(options.paths, options.repo);
   if (!options.paths.length) throw new Error(`task ${verb} needs --paths a,b`);
   if (verb === "new" && !options.brief?.trim()) throw new Error("task new needs a non-empty --brief <text>");
+  if (options.pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(options.pr)) throw new Error("--pr needs a GitHub pull request URL");
+  // Tasks whose PR already merged or closed are finished first, so they never count as overlaps (#324).
+  try {
+    const finished = await syncTaskPRs({ api, key, repo: options.repo, fetchImpl, prState });
+    for (const t of finished) out(`${t.state === "completed" ? "Completed" : "Cancelled"} ${t.id}: ${t.title} (its PR ${t.state === "completed" ? "merged" : "closed"})`);
+  } catch {
+    // Best effort: without gh or the network the check still runs.
+  }
   const body = { repo: options.repo, title, ...(options.brief ? { brief: options.brief } : {}), paths: options.paths };
   if (verb === "new" && options.assignee) body.assignee = options.assignee;
   if (verb === "new" && options.machine) body.machine = options.machine;
@@ -272,7 +402,7 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
   const route = verb === "check" ? "/coordination/tasks/overlaps" : "/coordination/tasks";
   const response = await fetchImpl(`${api}${route}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${key}`, ...(session ? { "X-Session-Id": session } : {}), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const raw = await response.text();
@@ -288,6 +418,12 @@ export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), 
     const lines = overlapLines(data?.overlaps || []);
     out(lines.length ? lines.join("\n") : "No overlapping work found.");
   } else {
+    if (options.pr && data?.id) {
+      const linked = await fetchImpl(`${api}/coordination/tasks/${encodeURIComponent(data.id)}`, {
+        method: "PUT", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ pr_url: options.pr }),
+      });
+      if (!linked.ok) out(`Created the task, but couldn't link ${options.pr}; run \`memro task link ${data.id} ${options.pr}\`.`);
+    }
     const lines = [`Created task ${data?.id || "unknown"}: ${data?.title || title}`, ...overlapLines(data?.overlaps || [])];
     out(lines.join("\n"));
   }
@@ -304,19 +440,101 @@ export function checkURL(url, what) {
   throw new Error(`The ${what} URL must use https:// (plain http is only allowed for localhost): ${url}`);
 }
 
-async function request(api, route, { method = "GET", json, key } = {}) {
-  const repoID = route.startsWith("/coordination/") ? repoIdentity(process.cwd()) : "";
+const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent", "/search", "/memory"]);
+const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
+// What the saved file says, whatever key the environment holds.
+const savedOffline = () => readCredentials(CREDENTIALS(), false)?.mode === "local";
+
+const restartOffline = "When agents are idle, run `memro local off`, then `memro local on`, then `memro doctor`.";
+
+/** The local coordinator for an offline machine, started if it isn't running. */
+async function offlineCoordinator({ installed = false } = {}) {
+  const reach = async () => {
+    const { port, token } = readLocal();
+    if (!port || !token) return null;
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
+    if (!res?.ok) return null;
+    const health = await res.json().catch(() => null);
+    return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
+      localEmbeddings: health?.local_embeddings };
+  };
+  let target = await reach();
+  if (!target) {
+    let script = fileURLToPath(new URL("./local.js", import.meta.url));
+    if (installed) {
+      const hooks = path.dirname(HOOK_FILE());
+      script = path.join(hooks, "memro-local.mjs");
+      if (!fs.existsSync(script)) installHookFiles(hooks);
+    }
+    // Windows keeps the child’s working directory locked until it exits.
+    const env = { ...process.env, MEMRO_HOME: memroHome() };
+    // An observer cannot choose the saved account's daemon credentials.
+    if (installed) {
+      for (const key of Object.keys(env)) if (/^MEMRO_API_(KEY|URL)$/i.test(key)) delete env[key];
+    }
+    const child = spawn(process.execPath, [script], {
+      cwd: path.parse(script).root, detached: true, stdio: "ignore",
+      env,
+    });
+    child.on("error", () => {});
+    child.unref();
+    for (let i = 0; i < 20 && !target; i++) {
+      await new Promise((done) => setTimeout(done, 100));
+      target = await reach();
+    }
+  }
+  return target;
+}
+
+/** Offline: coordination routes come from this machine; anything that needs an
+ * account says so instead of reaching the network. Sign-in routes still work,
+ * so `memro connect` can upgrade the machine. */
+async function offlineRequest(route, method, json) {
+  if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
+    return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
+  }
+  const saving = method === "POST" && route === "/memory";
+  if (saving && memoryTooLong(json.content)) {
+    return { ok: false, status: 400, data: { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." } };
+  }
+  const target = await offlineCoordinator();
+  if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Run memro doctor. If another user has the port, set MEMRO_LOCAL_PORT to a free port and retry." } };
+  // Older coordinators silently slice by UTF-16 units. Never send them
+  // a valid Unicode memory they cannot store intact.
+  if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
+    return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory. " + restartOffline } };
+  }
+  const res = await fetch(target.url + route, {
+    method,
+    headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+    body: json ? JSON.stringify(json) : undefined,
+    // A durable save may wait on disk. Give it the same budget as local MCP.
+    signal: AbortSignal.timeout(saving ? 30_000 : 3000),
+  }).catch(() => null);
+  const data = await res?.json().catch(() => null);
+  // The write may have committed before the connection closed. Never retry
+  // or claim success without the coordinator's receipt.
+  if (saving && !res) {
+    return { ok: false, status: 503, data: { message: "Could not confirm the save. Check memro recall before retrying." } };
+  }
+  if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
+  return { ok: res.ok, status: res.status, data };
+}
+
+async function request(api, route, { method = "GET", json, key, headers = {}, checkout = process.cwd() } = {}) {
+  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
+  const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
   }
   if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
-    json = { ...json, repo_id: repoID, repo_name: repoOf(process.cwd()) };
+    json = { ...json, repo_id: repoID, repo_name: repoOf(checkout) };
   }
   let res;
   try {
     res = await fetch(api + route, {
       method,
-      headers: { ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      headers: { ...headers, ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: json ? JSON.stringify(json) : undefined,
     });
   } catch (err) {
@@ -324,15 +542,31 @@ async function request(api, route, { method = "GET", json, key } = {}) {
   }
   const text = await res.text();
   let data;
-  try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
+  // Other agents and teammates write much of what comes back, and it is printed
+  // here: terminal escapes and control characters go (newlines and tabs stay).
+  try { data = text ? JSON.parse(text, (_, v) => (typeof v === "string" ? printable(v) : v)) : null; } catch { data = { message: printable(text) }; }
   return { ok: res.ok, status: res.status, data };
 }
+
+/** The server's approval link, if it's safe to open: https (http only on this computer)
+ * on the API's own site. Otherwise "". */
+export function approvalLink(link, api) {
+  let u, a;
+  try { u = new URL(link); a = new URL(api); } catch { return ""; }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (!(u.protocol === "https:" || (u.protocol === "http:" && local)) || u.username || u.password) return "";
+  const site = (host) => host.split(".").slice(-2).join(".");
+  return site(u.hostname) === site(a.hostname) ? u.href : "";
+}
+
+export const printable = (text) => String(text).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 
 function openBrowser(url) {
   if (process.env.MEMRO_NO_BROWSER) return;
   const [cmd, args] =
     process.platform === "darwin" ? ["open", [url]]
-    : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]]
+    // Not through cmd.exe, where & | ^ in a URL would run as commands.
+    : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
     : ["xdg-open", [url]];
   execFile(cmd, args, () => { /* if it fails the URL is printed anyway */ });
 }
@@ -340,17 +574,27 @@ function openBrowser(url) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** RFC 8628 device login: returns { api_key, agent_id, api_url, mcp_url }. */
-async function deviceLogin(api) {
-  const client_name = `memro connect on ${os.hostname().replace(/\.local$/, "")}`;
+async function deviceLogin(api, { noQR = false } = {}) {
+  const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux";
+  const hostname = os.hostname().replace(/\.local$/, "").slice(0, 38);
+  const client_name = `Memro CLI (${platform}) on ${hostname}`.slice(0, 60);
   const start = await request(api, "/auth/device/code", { method: "POST", json: { client_name } });
   if (!start.ok) throw new Error(`Couldn't start sign-in: ${start.data?.message || start.status}`);
   const { device_code, user_code, verification_uri_complete, expires_in, interval } = start.data;
+  const link = approvalLink(verification_uri_complete, api);
 
   ui.info("Sign in to Memro");
   ui.line(`Your code: ${ui.c.bold(user_code)}`);
-  ui.line(ui.c.dim(`Opening ${verification_uri_complete}`));
-  ui.line(ui.c.dim("Approve it there. If the browser didn't open, visit the link."));
-  openBrowser(verification_uri_complete);
+  if (link) {
+    const qr = await deviceApprovalQR(link, { columns: process.stdout.columns || 0, noQR });
+    if (qr.qr) process.stdout.write(qr.qr.endsWith("\n") ? qr.qr : `${qr.qr}\n`);
+    else if (qr.reason === "narrow") ui.line(ui.c.dim("Terminal too narrow for QR; use the approval link below."));
+    ui.line(ui.c.dim(`Approval link: ${link}`));
+    ui.line(ui.c.dim("Approve it in the browser. The code is still required to confirm."));
+    openBrowser(link);
+  } else {
+    ui.line(ui.c.dim(`The server's approval link isn't on ${new URL(api).host}, so it wasn't opened. Approve the code in your Memro dashboard.`));
+  }
 
   const deadline = Date.now() + (expires_in || 600) * 1000;
   let wait = (interval || 3) * 1000;
@@ -383,12 +627,14 @@ async function deviceLogin(api) {
 function saveCredentials(creds) {
   const file = CREDENTIALS();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(creds, null, 2) + "\n", { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  writeCredentials(file, creds);
 }
 
+/** The saved credentials, with the key read from the keychain when it is there.
+ * Only `memro connect` moves a key into the keychain (#284): other programs
+ * that read credentials.json (the desktop app) must not lose it under them. */
 function loadCredentials() {
-  try { return JSON.parse(fs.readFileSync(CREDENTIALS(), "utf8")); } catch { return null; }
+  return readCredentials(CREDENTIALS());
 }
 
 export async function workspaceSSHSession(opts, { file = SSH_SESSION(), requestFn = request, prompt = promptText, environment = process.env } = {}) {
@@ -533,7 +779,7 @@ function selectClients(ids, scope = "user", cwd = process.cwd()) {
  * otherwise the user picks in a list with detected tools pre-selected.
  * Returns null when the user cancels or nothing can be asked.
  */
-async function chooseTargets(opts, cwd = process.cwd()) {
+async function chooseTargets(opts, cwd = process.cwd(), { back = false } = {}) {
   const scope = opts.scope || "user";
   const supported = CLIENTS.filter((c) => c.supportsScope(scope));
   if (opts.clients) return selectClients(opts.clients, scope, cwd);
@@ -556,9 +802,9 @@ async function chooseTargets(opts, cwd = process.cwd()) {
         option: "instructions",
       },
     ],
-    { title: scope === "project" ? "Which tools should use Memro in this project?" : "Which tools should use Memro?" },
+    { title: scope === "project" ? "Which tools should use Memro in this project?" : "Which tools should use Memro?", back },
   );
-  if (!picked) return null;
+  if (!picked || picked === BACK) return picked;
   opts.instructions = picked.some((p) => p.option === "instructions");
   return picked.filter((p) => p.client).map((p) => p.client);
 }
@@ -604,50 +850,376 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
-async function connect(opts) {
-  ui.intro("Memro connect", host(opts.api));
-  ui.gap();
+function writeAtomic(file, value) {
+  const tmp = file + "." + randomUUID() + ".tmp";
+  try {
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 
-  // Ask where to set up unless a flag already said so.
-  if (!opts.scopeExplicit && interactive() && !opts.yes && !opts.clients) {
-    const here = resolveProjectRoot(process.cwd());
-    const scopeChoice = await pickOne(
-      [
-        { label: "All my projects", hint: "Adds Memro to your tools globally", summary: "All projects (global)", value: "user" },
-        {
-          label: "Only this project",
-          hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it" : tilde(here),
-          summary: `This project · ${tilde(here)}`,
-          value: "project",
-        },
-      ],
-      { title: "Where should Memro be set up?" },
-    );
-    if (!scopeChoice) return ui.cancelled();
-    opts.scope = scopeChoice.value;
-  }
-
-  const scope = opts.scope || "user";
-  const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
-
-  if (scope === "project") {
-    if (isHomeOrRoot(cwd)) {
-      ui.warn(`${tilde(cwd)} is not a project folder.`);
-      ui.line("Run this inside a project, or choose “All my projects”.");
-      return ui.outro("Nothing changed.");
+/** Checkpoint each accepted batch in SQLite or the legacy JSON history.
+ * The backup is written first so a failed checkpoint cannot discard data. */
+export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
+  const transfer = pendingTransfer(file);
+  // A legacy coordinator rewrites its entire cached JSON array. After connect
+  // has switched credentials, stop it and wait for its final save before
+  // reading that array. SQLite checkpoints instead use sequence numbers.
+  const stopFirst = !transfer && fs.existsSync(file) && Number.isSafeInteger(local.pid) && local.pid > 1;
+  if (stopFirst) {
+    if (local.pid === process.pid) throw Error("Cannot import while this process is writing offline memories.");
+    try {
+      kill(local.pid, "SIGTERM");
+      const deadline = Date.now() + 3000;
+      while (kill(local.pid, 0)) {
+        if (Date.now() >= deadline) throw Error("Offline coordinator is still running. Retry connect after it stops.");
+        await sleep(25);
+      }
+    } catch (err) {
+      if (err.code !== "ESRCH") throw err;
     }
-    if (opts.scopeExplicit) ui.answered("Project", tilde(cwd));
+  }
+  const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
+  if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
+  const backup = file.replace(/\.json$/, `.imported-${Date.now()}-${randomUUID()}.json`);
+  let moved = 0;
+  try {
+    for (let i = 0; i < memories.length; i += 500) {
+      const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
+        content: m.content, memory_type: m.memory_type || "semantic",
+        ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
+        ...(m.created_at ? { document_date: m.created_at } : {}),
+        ...(m.session_id && { session_id: m.session_id }),
+        metadata: { source: "offline", ...(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.id) && { offline_id: m.id }), ...(m.saved_by && { agent_session: m.saved_by }) },
+      }));
+      if (!items.length) continue;
+      const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
+      if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
+      if (transfer) transfer.acknowledge(i + 500);
+      else {
+        writeAtomic(backup, memories.slice(0, i + 500));
+        const pending = JSON.parse(fs.readFileSync(file, "utf8"));
+        const batch = memories.slice(i, i + 500);
+        if (JSON.stringify(pending.slice(0, batch.length)) !== JSON.stringify(batch)) {
+          throw Error("Offline history changed during upload. Check your backup before retrying.");
+        }
+        if (pending.length > batch.length) writeAtomic(file, pending.slice(batch.length));
+        else fs.unlinkSync(file);
+      }
+      moved += items.length;
+    }
+  } finally { transfer?.close(); }
+  if (!stopFirst && local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
+  out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
+  return moved;
+}
 
-    // Memory belongs to the account, not to a key: every key the account makes
-    // reads the same memory, so there is no per-project choice to offer here.
+// The tool set a tool already uses, so connecting again keeps a lite or full choice.
+export function toolsIn(file) {
+  try {
+    // Hosted entries predating the profile flag used developer on reconnect.
+    // Only a new entry should receive the current client-specific default.
+    const url = readServer(file)?.url;
+    return url ? new URL(url).searchParams.get("tools") || "developer" : null;
+  } catch { return null; }
+}
+
+// A connect step that asks its own question again.
+const AGAIN = Symbol("again");
+
+// Codex runs new hooks only after the person approves them once (#568).
+const codexHooksNote = (hooked) =>
+  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable coordination."] : [];
+
+/** The local MCP server and optional hooks share one machine coordinator. */
+async function connectOffline(opts, { targets, scope, cwd, quick }) {
+  const existing = loadCredentials();
+  if (existing?.api_key || process.env.MEMRO_API_KEY || opts.key) {
+    ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
+    ui.line("Keep the account, or run `npx memro-cli disconnect` first.");
+    return ui.outro("Nothing changed.");
+  }
+  saveCredentials({ mode: "local" });
+  enableLocalCoordination();
+  const hooked = new Set();
+  const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
+  ui.gap();
+  if (!existing && (ok || !targets.length)) {
+    try { await (await import("./demo.js")).demo(opts); }
+    catch (error) { ui.warn(`Local demo failed. ${error.message} Run \`memro doctor\` for help.`); }
+    ui.gap();
+  }
+  ui.line(ui.c.dim("Offline on this computer. No account required."));
+  if (opts.memory) {
+    ui.line("Try a real project decision");
+    ui.command('npx memro-cli remember "<decision and why>"');
+    ui.command('npx memro-cli recall "<topic>"');
+  }
+  if (hooked.size) ui.line("View agents and file claims with `npx memro-cli agents`.");
+  if (quick) {
+    ui.line("Optional search by meaning · one-time model download");
+    ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
+  }
+  if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
+  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
+    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
+}
+
+function setupBoardCommand(c, scope, cwd, width) {
+  if (!BOARD_COMMAND_TARGETS[c.id]) return;
+  try {
+    const cmd = installBoardCommand({ scope, cwd, tool: c.id });
+    const slash = c.id === "codex" ? "$memro" : "/memro";
+    const what = cmd.status === "kept-own" ? `kept your custom ${slash} command` : `live board command (${slash})`;
+    ui.ok("".padEnd(width), `${formatPath(cmd.file, scope, cwd)}  ${what}`);
+  } catch (err) {
+    ui.warn(`Could not install the board command for ${c.name}. ${err.message}`);
+  }
+}
+
+function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set() }) {
+  const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
+  let ok = 0;
+  const stdio = opts.memory && installLocalMCP();
+  for (const c of targets) {
+    try {
+      const existing = opts.memory || preserveRemote ? readServer(c.file(scope, cwd)) : null;
+      if (preserveRemote && existing && !existing.offline) {
+        ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
+        continue;
+      }
+      const register = opts.hooks && HOOK_TARGETS[c.id];
+      if (register) {
+        installHooks({ scope, cwd, tool: c.id });
+        const health = checkHooks({ scope, cwd, tool: c.id });
+        if (health.configured) hooked.add(c.id);
+        else {
+          ui.warn(`${c.name} · ${health.problem || "hooks are unavailable"}. Automatic coordination is off.`);
+          if (!opts.memory) continue;
+        }
+      }
+      let lite = false;
+      if (opts.memory) {
+        // Never remove manual claims on upgrades or when hooks are unavailable.
+        const hook = HOOK_TARGETS[c.id];
+        const coordinates = Boolean(hook?.plugin) || Object.keys(hook?.events ?? {}).some(e => /^(pretooluse|beforetool)$/i.test(e));
+        const autoLite = !preserveRemote && !existing && hooked.has(c.id) && coordinates;
+        const keepLite = existing?.profile === "lite" && (!register || hooked.has(c.id));
+        lite = opts.tools ? opts.tools === "lite" : keepLite || autoLite;
+        c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
+      }
+      const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);
+      if (file) {
+        const block = offlineBlock(!preserveRemote);
+        installInstructions(file, { scope, block, frontmatter: c.rulesFrontmatter });
+      }
+      ok++;
+      const what = !opts.memory ? "Local coordination" : hooked.has(c.id) ? "Local memory and coordination" : "Local memory";
+      ui.ok(c.name.padEnd(width), what + (lite ? " · Lite" : ""));
+      setupBoardCommand(c, scope, cwd, width);
+    } catch (err) {
+      ui.fail(c.name.padEnd(width), err.message);
+    }
+  }
+  return ok;
+}
+
+async function connect(opts) {
+  if (opts.sshHost) {
+    const { api: savedAPI } = account(opts, { keyOptional: true });
+    const api = opts.apiExplicit ? opts.api : savedAPI;
+    return connectSSH(opts, { api, token: personToken(api), requestFn: request });
+  }
+  // A new machine chooses between this computer and an account (#571).
+  const ask = interactive() && !opts.yes && !opts.clients;
+  const saved = loadCredentials();
+  const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
+  const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
+  const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
+  const offerQuick = askWhere && !saved && !opts.scopeExplicit && opts.memory && opts.hooks
+    && !fs.existsSync(path.join(path.dirname(memoryFile()), "light-search.json"));
+  ui.intro("Memro connect", opts.offline || localServer ? "On this computer" : askWhere ? "" : host(opts.api));
+  ui.gap();
+  // The questions run as steps: ←/Backspace goes back one with its answer kept.
+  // Nothing is written until the last one, so going back is always safe.
+  const askScope = ask && !opts.scopeExplicit;
+  const askWhat = ask && opts.memory && opts.hooks;
+  const answers = {};
+  let scope, cwd, targets;
+  const memoryStep = Object.assign(async (back) => {
+    memoryStep.asks = false;
+    if (answers.quick || !opts.memory || !(opts.offline || localServer)) {
+      delete answers.setup;
+      return true;
+    }
+    const { chooseMemorySetup } = await import("./memory-setup.js");
+    const setup = await chooseMemorySetup({
+      where: "local", previous: answers.setup, backToken: BACK, info: message => ui.info(message),
+      choose: async (items, options) => {
+        memoryStep.asks = true;
+        const result = await pickOne(items, { back, ...options });
+        return result === BACK ? BACK : result?.value;
+      },
+    });
+    if (!setup || setup === BACK) {
+      delete answers.setup;
+      return setup || null;
+    }
+    answers.setup = setup;
+    return true;
+  }, { asks: true });
+  const steps = [
+    askWhere && Object.assign(async (back) => {
+      const where = await pickOne([
+        ...(offerQuick ? [{ label: "Quick start on this computer", value: "quick",
+          hint: "All projects · memory and coordination · keyword search · no download" }] : []),
+        { label: "Only on this computer", hint: "No account. Choose local search or an API provider", summary: "This computer only", value: "local" },
+        { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
+      ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? (offerQuick ? 2 : 1) : 0 });
+      if (where && where !== BACK) {
+        answers.quick = where.value === "quick";
+        opts.offline = where.value !== "cloud";
+        if (answers.quick) {
+          opts.scope = "user";
+          opts.memory = opts.hooks = true;
+        }
+      }
+      return where;
+    }, { asks: true }),
+    Object.assign(async (back) => {
+      if (askScope && !answers.quick) {
+        const here = resolveProjectRoot(process.cwd());
+        const everywhere = machineWideTools(process.cwd()).length > 0;
+        const choice = await pickOne([
+          { label: "All my projects", hint: "Adds Memro to your tools globally", summary: "All projects (global)", value: "user" },
+          {
+            label: "Only this project",
+            hint: isHomeOrRoot(here) ? "Run this inside a project folder to use it"
+              : everywhere ? `Adds a separate setup for ${tilde(here)}; Memro stays on for all projects` : tilde(here),
+            summary: `This project · ${tilde(here)}`,
+            value: "project",
+          },
+        ], { title: "Where should Memro be set up?", back, defaultIndex: opts.scope === "project" ? 1 : 0 });
+        if (!choice || choice === BACK) return choice;
+        opts.scope = choice.value;
+      }
+      scope = opts.scope || "user";
+      cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
+      if (scope === "project" && isHomeOrRoot(cwd)) {
+        ui.warn(`${tilde(cwd)} is not a project folder.`);
+        const instead = askScope && await pickOne([
+          { label: "Set up for all my projects", summary: "All projects (global)", value: "user" },
+          { label: "Cancel", hint: "Run this again inside a project folder", value: "" },
+        ], { title: "Set up Memro for all your projects instead?" });
+        if (!instead?.value) {
+          ui.line("Run this inside a project, or choose “All my projects”.");
+          return null;
+        }
+        opts.scope = scope = "user";
+        cwd = process.cwd();
+      }
+      if (scope === "project" && opts.scopeExplicit) ui.answered("Project", tilde(cwd));
+      // Memory belongs to the account, not to a key: every key the account makes
+      // reads the same memory, so there is no per-project choice to offer here.
+      return true;
+    }, { asks: askScope }),
+    askWhat && Object.assign(async (back) => {
+      if (answers.quick) return true;
+      const what = await pick([
+        { label: "Memory", hint: "agents remember decisions and rules across sessions and tools", summary: "Memory", checked: answers.memory ?? true, value: "memory" },
+        { label: "Coordination and messages", hint: "agents see each other, wait instead of editing the same file, and message each other",
+          summary: "Coordination", checked: answers.coordination ?? true, value: "coordination" },
+      ], { title: "What should Memro do?", back });
+      if (!what || what === BACK) return what;
+      opts.memory = answers.memory = what.some((w) => w.value === "memory");
+      opts.hooks = answers.coordination = what.some((w) => w.value === "coordination");
+      if (opts.memory || opts.hooks) return true;
+      ui.warn("Pick memory, coordination or both.");
+      return AGAIN;
+    }, { asks: true }),
+    ask && memoryStep,
+    // Choose first, so cancelling never creates an API key.
+    Object.assign(async (back) => (targets = await chooseTargets(opts, cwd, { back })), { asks: true }),
+  ].filter(Boolean);
+  // Back returns to the last question actually asked; steps a flag answered rerun silently.
+  const previous = (i) => answers.quick && i > 0 ? 0 : steps.slice(0, i).findLastIndex((step) => step.asks);
+  for (let i = 0; i < steps.length;) {
+    const result = await steps[i](previous(i) >= 0);
+    if (!result) return ui.cancelled();
+    i = result === BACK ? previous(i) : result === AGAIN ? i : i + 1;
+  }
+  if (!opts.memory && !opts.hooks) return ui.cancelled("Nothing selected. Nothing changed.");
+  // Set up anyway, since the config works once the tool is fixed, but say so now.
+  for (const c of targets) {
+    const problem = startProblem(c.id);
+    if (problem) ui.warn(problem);
+  }
+  if (!opts.memory) {
+    // Coordination runs in hooks: a tool without them would get nothing.
+    const skipped = targets.filter((c) => !HOOK_TARGETS[c.id]);
+    if (skipped.length && opts.clients) throw new Error(`${skipped.map((c) => c.name).join(", ")} can't coordinate without memory: ${skipped.length === 1 ? "it has" : "they have"} no hooks.`);
+    if (skipped.length) ui.warn(`Skipping ${skipped.map((c) => c.name).join(", ")}: coordination needs hooks, which ${skipped.length === 1 ? "it doesn't" : "they don't"} have.`);
+    targets.splice(0, targets.length, ...targets.filter((c) => HOOK_TARGETS[c.id]));
+  }
+  // Coordination only with no tool to coordinate: stop before any sign-in or key.
+  if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
+  const localHooks = new Set();
+  if (answers.setup) {
+    ui.info(answers.setup.disclosure);
+    if (answers.setup.storage === "docker") {
+      const { runLocalUp } = await import("./local-stack.js");
+      const { message, installed } = await runLocalUp({
+        targets, scope, cwd, embeddings: answers.setup.embeddings,
+        install: options => installLocalTools(opts, { ...options, hooked: localHooks }), notify: message => ui.warn(message),
+      });
+      ui.line(message);
+      return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
+        ...(installed ? codexHooksNote(localHooks) : []));
+    }
+    const { configureLight } = await import("./light-search.js");
+    const root = path.dirname(memoryFile());
+    const config = answers.setup.config;
+    try {
+      if (config.provider === "local") ui.info("Checking the local model and downloading missing files…");
+      await configureLight(root, config);
+    } catch (error) {
+      if (config.provider !== "local") throw error;
+      await configureLight(root, { provider: "keywords" });
+      ui.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
+    }
+  }
+  // A running stack has local credentials. Shortcuts and coordination-only
+  // setup skip the search picker, but must still stay on this machine.
+  if (localServer) {
+    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, hooked: localHooks });
+    return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
+      ...(installed ? codexHooksNote(localHooks) : []));
+  }
+  if (opts.offline) return connectOffline(opts, { targets, scope, cwd, quick: answers.quick });
+
+  // Project files may already be tracked. Refuse inline credentials before
+  // signing in or moving offline memories, even with --yes.
+  const projectEnv = opts.memory && scope === "project" && !opts.inlineProjectKey;
+  if (opts.memory && (projectEnv || opts.envKey) && targets.some((c) => c.supportsEnvKey)
+      && opts.key && process.env.MEMRO_API_KEY && opts.key !== process.env.MEMRO_API_KEY) {
+    throw new Error("--key differs from MEMRO_API_KEY. Set MEMRO_API_KEY to the intended key before connecting and launching your tools.");
+  }
+  if (projectEnv) {
+    const skipped = targets.filter((c) => !c.supportsEnvKey);
+    if (skipped.length) {
+      const reason = skipped.map((c) => c.name).join(", ") + " would store your API key in project files. Use machine-wide setup or explicitly allow this with --inline-project-key.";
+      targets = targets.filter((c) => c.supportsEnvKey);
+      if (!targets.length) throw new Error(reason);
+      ui.warn("Skipped " + reason);
+    }
   }
 
-  // Choose first, so cancelling never creates an API key.
-  const targets = await chooseTargets(opts, cwd);
-  if (!targets) return ui.cancelled();
-  if (targets.length === 0 && !opts.yes) return ui.cancelled("No tools selected. Nothing changed.");
-
+  ui.info("Join your team first, then choose it on the approval page.");
+  ui.line("A team key uses the shared board and the team’s memory sharing policy.");
   let creds = null;
+  const wasOffline = offline(loadCredentials());
   const providedKey = opts.key || process.env.MEMRO_API_KEY;
   if (providedKey) {
     const who = await request(opts.api, "/auth/whoami", { key: providedKey });
@@ -657,7 +1229,7 @@ async function connect(opts) {
     const agentId = who.data?.agent_id || who.data?.id || "unknown";
     const mcpUrl = opts.api === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${opts.api}/mcp`;
     creds = { api_url: opts.api, mcp_url: mcpUrl, agent_id: agentId, api_key: providedKey };
-    ui.info(`Using the project key ${ui.c.dim(`(agent ${agentId.slice(0, 12)}…)`)}`);
+    ui.info(`Using the supplied key (${keyScope(who.data).label}) ${ui.c.dim(`(agent ${agentId.slice(0, 12)}…)`)}`);
   } else {
     creds = loadCredentials();
     if (creds?.api_url === opts.api) {
@@ -666,17 +1238,44 @@ async function connect(opts) {
       // Anything else (an outage, a rate limit) says nothing about the key;
       // signing in again would mint a second one.
       else if (!who.ok) throw new Error(`Memro API returned ${who.status}. Try again in a moment.`);
-      else ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+      else {
+        ui.info(`Signed in ${ui.c.dim(`(agent ${creds.agent_id.slice(0, 12)}…)`)}`);
+        const scopeInfo = keyScope(who.data);
+        ui.info("Key scope: " + scopeInfo.label);
+        if (scopeInfo.hint && interactive() && !opts.yes) {
+          const choice = await pickOne([
+            { label: "Keep this personal key", value: "keep" },
+            { label: "Choose a team on the approval page", value: "team" },
+          ], { title: "Which board should this machine use?" });
+          if (!choice) return ui.cancelled();
+          if (choice.value === "team") creds = null;
+        } else if (scopeInfo.hint) ui.info(scopeInfo.hint);
+        // A key saved before #284 moves out of the file into the keychain.
+        if (creds && creds.api_key_store !== KEYCHAIN && keychain()) {
+          saveCredentials(creds);
+          if (readCredentials(CREDENTIALS(), false)?.api_key_store === KEYCHAIN) ui.info("Moved your Memro key into the system keychain");
+        }
+      }
     } else {
       creds = null;
     }
     if (!creds) {
-      const res = await deviceLogin(opts.api);
+      const res = await deviceLogin(opts.api, { noQR: opts.noQR });
       creds = { api_url: opts.api, mcp_url: res.mcp_url, agent_id: res.agent_id, api_key: res.api_key };
       saveCredentials(creds);
     }
   }
   enableLocalCoordination();
+  // Offline memories move only with memory on, from a later connect too: the
+  // file stays until it is moved, then it is renamed so nothing is sent twice.
+  const pendingMemories = hasPendingMemories(memoryFile());
+  if (creds?.api_key && opts.memory && (wasOffline || pendingMemories)) await importOffline(creds);
+  else if (creds?.api_key && (wasOffline || pendingMemories)) {
+    // Coordination only: the coordinator restarts to sync with the account.
+    const { pid } = readLocal();
+    if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ } }
+    if (pendingMemories) ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
+  }
   ui.gap();
   ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
@@ -692,37 +1291,46 @@ async function connect(opts) {
   const gitTracked = scope === "project" && isGitTracked(cwd);
   let ok = 0;
   let usedEnvKey = false;
+  const hooked = new Set();
   for (const c of targets) {
     try {
-      const envKey = Boolean(opts.envKey && c.supportsEnvKey);
-      c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id) }, { scope, cwd });
-      ok++;
-      usedEnvKey ||= envKey;
+      const envKey = Boolean((projectEnv || opts.envKey) && c.supportsEnvKey);
+      if (opts.memory) {
+        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd))) }, { scope, cwd });
+        ok++;
+        usedEnvKey ||= envKey;
+      }
       const configFile = c.file(scope, cwd);
       let note = envKey ? `reads $${KEY_ENV}` : "";
-      if (!envKey && gitTracked && ensureGitIgnored(configFile, cwd).added) note = "added to .gitignore (holds your key)";
-      ui.ok(c.name.padEnd(width), `${formatPath(configFile, scope, cwd)}${note ? "  " + note : ""}`);
-      if (c.id === "claude-code") {
+      if (opts.memory && !envKey && gitTracked && ensureGitIgnored(configFile, cwd).added) note = "added to .gitignore (holds your key)";
+      if (opts.memory) ui.ok(c.name.padEnd(width), `${formatPath(configFile, scope, cwd)}${note ? "  " + note : ""}`);
+      if (opts.memory && c.id === "claude-code") {
         try {
           if (allowMemoryTools({ scope, cwd }).length) ui.line(ui.c.dim(`${"".padEnd(width + 3)}remember and recall run without a permission prompt (permissions.allow)`));
         } catch (err) {
           ui.line(ui.c.dim(`${"".padEnd(width + 3)}couldn't pre-approve remember and recall: ${err.message}`));
         }
       }
-      if (c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
+      if (opts.memory && c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
+      setupBoardCommand(c, scope, cwd, width);
       if (HOOK_TARGETS[c.id] && opts.hooks) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
         if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
           ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
         } else {
           const file = installHooks({ scope, cwd, tool: c.id });
+          hooked.add(c.id);
+          if (!opts.memory) {
+            ok++;
+            usedEnvKey ||= envKey;
+          }
           const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
-          ui.ok("".padEnd(width), `${formatPath(file, scope, cwd)}  agent reporting${trust}`);
+          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.memory ? "agent reporting" : "coordination"}${trust}`);
         }
       }
-      if (opts.instructions && c.rules) {
+      if (opts.memory && opts.instructions && c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile) {
           const result = installInstructions(rulesFile, { scope, frontmatter: c.rulesFrontmatter });
@@ -734,17 +1342,17 @@ async function connect(opts) {
       ui.fail(c.name.padEnd(width), err.message);
     }
   }
-  if (ok) ui.line(memoryLine(scope, cwd));
+  if (ok && opts.memory) ui.line(memoryLine(scope, cwd));
   ui.gap();
   if (usedEnvKey) {
     ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);
-    ui.line(ui.c.dim(`(the key is in ${tilde(CREDENTIALS())}, or create one in the dashboard → API keys).`));
+    ui.line(ui.c.dim("Use a key from the dashboard. Keep it out of the repository."));
     ui.gap();
   }
   ui.outro(
     ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "Nothing was configured.",
     "Manage or revoke the key in the dashboard → API keys.",
-    ...(ok ? ["★ Find Memro useful? A star helps others find it: https://github.com/memrohq/memro"] : []),
+    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []),
   );
 }
 
@@ -771,7 +1379,10 @@ function printManual(creds) {
 }
 
 async function status(opts) {
-  const bin = installedMemrod();
+  const creds = loadCredentials();
+  const other = otherServer(opts, creds);
+  // The local daemon reports the connected account, even when targeting another API.
+  const bin = other ? null : installedMemrod();
   if (bin) {
     const result = spawnSync(bin, ["status"], { encoding: "utf8", timeout: 5000 });
     if (result.status === 0) process.stdout.write(result.stdout);
@@ -779,19 +1390,37 @@ async function status(opts) {
   }
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
-  const creds = loadCredentials();
-  const activeKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
+  const activeKey = opts.key || process.env.MEMRO_API_KEY || (other ? "" : creds?.api_key);
+  if (creds && other && !activeKey) throw noKeyFor(opts.api);
   if (!creds && !activeKey) {
     console.log("Not connected. Run `npx memro-cli connect`.");
     return;
   }
-  const apiUrl = creds?.api_url || opts.api;
+  if (offline(creds) && !other && !opts.key) {
+    // Nothing to check with a server, and offline mode promises not to contact one.
+    const tools = CLIENTS.filter(c => c.supportsScope(scope)).filter((c) => {
+      try { return readServer(c.file(scope, cwd))?.offline || (HOOK_TARGETS[c.id] && hasHooks({ scope, cwd, tool: c.id })); } catch { return false; }
+    });
+    console.log("Mode:   offline only (no account, nothing leaves this machine)");
+    console.log(`Config scope: ${scope}`);
+    if (scope === "project") console.log(`Root:   ${cwd}`);
+    console.log(`Tools:  ${tools.map((c) => c.name).join(", ") || "none"}`);
+    return;
+  }
+  const apiUrl = other ? opts.api : creds?.api_url || opts.api;
   const who = await request(apiUrl, "/auth/whoami", { key: activeKey });
   console.log(`API:    ${apiUrl}`);
-  console.log(`MCP:    ${creds?.mcp_url || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
-  console.log(`Agent:  ${who.data?.agent_id || creds?.agent_id || "unknown"}`);
-  console.log(`Key:    ${who.ok ? "valid" : `not valid (${who.status}) — run \`npx memro-cli connect\``}`);
-  console.log(`Scope:  ${scope}`);
+  console.log(`MCP:    ${(!other && creds?.mcp_url) || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
+  console.log(`Agent:  ${who.data?.agent_id || (!other && creds?.agent_id) || "unknown"}`);
+  // Only a refusal says the key is bad; an outage or a rate limit says nothing about it.
+  const refused = who.status === 401 || who.status === 403;
+  console.log(`Key:    ${who.ok ? "valid" : refused ? `not valid (${who.status}) — run \`npx memro-cli connect\`` : `couldn't check (the API returned ${who.status}) — try again in a moment`}`);
+  console.log(`Config scope: ${scope}`);
+  if (who.ok) {
+    const info = keyScope(who.data);
+    console.log("Key scope: " + info.label);
+    if (info.hint) console.log(info.hint);
+  }
   if (scope === "project") {
     console.log(`Root:   ${cwd}`);
   }
@@ -806,11 +1435,24 @@ async function status(opts) {
   console.log(`Tools:  ${configured.map((c) => c.name).join(", ") || "none"}`);
 }
 
-/** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in. */
-function account(opts) {
+/** Whether --api, --local, --staging or $MEMRO_API_URL names a server other than the one this machine is connected to.
+ * The hooks follow the variable too; an offline machine ignores it, as they do. */
+const otherServer = (opts, creds) => (opts.apiExplicit || (process.env.MEMRO_API_URL && !offline(creds))) && !(creds?.api_key && sameAPI(creds.api_url || ENVIRONMENTS.prod, opts.api));
+
+const noKeyFor = (api) => new Error(`No saved key for ${api}. Pass --key <key>, or run \`npx memro-cli connect --api ${api}\`.`);
+
+/** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in.
+ * A saved key is only ever sent to the server it was made for. */
+function account(opts, { keyOptional = false } = {}) {
   const creds = loadCredentials();
+  if (otherServer(opts, creds)) {
+    const key = opts.key || process.env.MEMRO_API_KEY || "";
+    if (!key && !keyOptional) throw noKeyFor(opts.api);
+    return { api: opts.api, key, other: true };
+  }
+  if (offline(creds)) return { api: opts.api, key: "" }; // request() answers from this machine
   const key = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  if (!key) throw new Error("Not connected. Run `npx memro-cli connect`.");
+  if (!key && !keyOptional) throw new Error("Not connected. Run `npx memro-cli connect`.");
   return { api: creds?.api_url || opts.api, key };
 }
 
@@ -920,15 +1562,55 @@ async function unclaimResource(opts) {
   console.log(`Released ${resource}.`);
 }
 
+// Agent tools put their session ID in the shell they run commands in.
+const AGENT_SESSIONS = [["claude-code", "CLAUDE_CODE_SESSION_ID"], ["codex", "CODEX_THREAD_ID"], ["codex", "CODEX_SESSION_ID"]];
+
+/** Who a message is from. An agent that ran `memro send` without --from was once
+ * signed as "user", and the recipient was told to treat it as the person's own prompt. */
+export function senderOf(from, env = process.env) {
+  const agent = AGENT_SESSIONS.find(([, name]) => env[name]);
+  const hosted = /^memro-hosted:[0-9a-f-]{36}$/i.test(env.MEMRO_SESSION_ID || "") ? env.MEMRO_SESSION_ID : "";
+  const own = agent ? `${agent[0]}:${shortSessionId(env[agent[1]], agent[0])}` : hosted;
+  const byAgent = Boolean(own || env.AI_AGENT || env.CLAUDECODE || env.GEMINI_CLI || env.OPENCODE);
+  if (from) {
+    if (byAgent && from.trim().toLowerCase() === "user") throw new Error("An agent can't send as the user. Leave out --from, or pass your own session.");
+    return from;
+  }
+  if (own) return own;
+  if (byAgent) throw new Error('An agent is running this: add --from <your session> (your Memro prompt says "you are …").');
+  return "user";
+}
+
+/** Add a line to this task's working memory (ADR 0056): a decision by default. */
+export async function note(opts, { key, log = console.log } = {}) {
+  let kind = "decision";
+  const words = [];
+  for (let i = 0; i < opts.args.length; i++) {
+    if (opts.args[i] === "--kind") kind = opts.args[++i];
+    else words.push(opts.args[i]);
+  }
+  const text = words.join(" ").trim();
+  if (!text || !["decision", "question", "tried", "goal"].includes(kind)) throw new Error('Usage: npx memro-cli note "<text>" [--kind decision|question|tried]');
+  const session = senderOf(opts.from, opts.env);
+  key ??= await workingKey(session === "user" ? "" : session, process.cwd());
+  if (!key) throw new Error("Couldn't tell which task or branch this is: run it inside a Git checkout on a named branch, or set MEMRO_TASK_ID.");
+  const { api, key: apiKey } = account(opts);
+  const res = await request(api, "/coordination/working-memory", { method: "POST", key: apiKey,
+    json: { key, lines: [{ kind, text }] }, headers: session === "user" ? {} : { "X-Session-Id": session } });
+  if (!res.ok) throw new Error(`Couldn't save the note: ${res.data?.error || res.status}`);
+  log(`Noted for ${key}: ${kind}: ${text}`);
+}
+
 export async function send(opts, { run = execFileSync, has = onPath, log = console.log } = {}) {
   const [to, ...words] = opts.args;
-  const message = words.join(" ").trim();
-  if (!to || !message) throw new Error("Usage: npx memro-cli send <agent> <message>  (names from `npx memro-cli agents`)");
+  // An urgent message stops the agent at its next tool call (#366).
+  const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
+  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/intent", {
     method: "POST",
     key,
-    json: { resource: `inbox/${to}`, intent: message, session_id: opts.from || "user", ttl_seconds: 7200 },
+    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200 },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
   // The intent is already queued even if the optional wake lookup fails.
@@ -942,19 +1624,31 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
 }
 
 async function plan(opts) {
-  const cwd = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
-  const paths = normalizePlanPaths(opts.args, cwd);
-  if (!paths.length) throw new Error("Usage: npx memro-cli plan <directory-or-file> [more paths...]");
-  const branch = execFileSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, encoding: "utf8" }).trim();
-  if (!branch) throw new Error("`memro plan` needs a named branch; create or switch to a branch, then retry.");
+  const roots = planRoots(opts.args);
+  const usage = "Usage: npx memro-cli plan <directory-or-file> [more paths...]";
+  if (!roots.size) throw new Error(usage);
+  // Validate every checkout before publishing the first plan.
+  const plans = Array.from(roots, ([cwd, args]) => {
+    const paths = normalizePlanPaths(args.map((file) => path.relative(cwd, file) || "."), cwd);
+    if (!paths.length) throw new Error(usage);
+    const ref = spawnSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, encoding: "utf8" });
+    if (ref.error) throw ref.error;
+    if (ref.status === 1) throw new Error(`\`memro plan\` needs a named branch in ${cwd}; create or switch to a branch, then retry.`);
+    if (ref.status !== 0) throw new Error(ref.stderr.trim() || `Couldn't read the Git branch in ${cwd}.`);
+    return { cwd, paths, branch: ref.stdout.trim() };
+  });
+  for (const entry of plans) await planIn(opts, entry);
+}
+
+async function planIn(opts, { cwd, paths, branch }) {
   const checkout = `${cwd.replace(/\\/g, "/")}@${os.hostname()}`;
   const repoID = repoIdentity(cwd);
   const planRepo = planRepoKey(repoID, cwd);
   const identity = planLeaseIdentity(planRepo, branch, checkout);
-  const { api, key } = account(opts);
+  const { api, key, other } = account(opts);
   const payload = { resource: identity.resource, repo_id: repoID, session_id: identity.session,
     intent: encodePlan({ paths, branch, checkout }), ttl_seconds: 7200 };
-  const local = readLocal();
+  const local = other ? {} : readLocal(); // it syncs to the connected account, not to another server
   let res;
   if (local.enabled && local.port && local.token) {
     try {
@@ -965,14 +1659,22 @@ async function plan(opts) {
       if (response.ok) res = { ok: true, data: await response.json() };
     } catch { /* fall back to cloud */ }
   }
-  if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload });
+  if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload, checkout: cwd });
   if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);
   console.log(`Plan shared for ${branch}: ${paths.join(", ")}`);
+  // The plan lease belongs to the worktree, while edit hooks use the
+  // caller's runtime session. Neither is a competing agent.
+  let caller = "";
+  try {
+    const from = senderOf(opts.from, opts.env);
+    if (from !== "user") caller = from;
+  } catch { /* an unknown caller still sees all other sessions */ }
+  const activeRoute = "/coordination/active" + (repoID ? "?repo_id=" + encodeURIComponent(repoID) : "");
   let active = null;
-  const coordinator = readLocal();
+  const coordinator = other ? {} : readLocal();
   if (coordinator.enabled && coordinator.port && coordinator.token) {
     try {
-      const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
+      const response = await fetch(`http://127.0.0.1:${coordinator.port}${activeRoute}`, {
         headers: { Authorization: `Bearer ${coordinator.token}`, "X-Session-Id": identity.session },
         signal: AbortSignal.timeout(1500),
       });
@@ -980,14 +1682,19 @@ async function plan(opts) {
     } catch { /* fall back to the cloud's last synchronized view */ }
   }
   if (!active) {
-    const response = await request(api, "/coordination/active", { key });
+    const response = await request(api, activeRoute, { key, checkout: cwd });
     if (response.ok) active = response.data;
   }
-  const overlaps = planOverlaps({ paths, claims: active?.claims || [], session: identity.session, repo: repoOf(cwd), repoID: planRepo });
+  const claims = active?.claims || [];
+  const repo = repoOf(cwd);
+  const overlaps = planOverlaps({ paths, claims, session: identity.session, caller, repo, repoID: planRepo });
+  const order = planFileOrder(overlaps, claims, repo, planRepo);
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
-    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Work on another part first or coordinate via memro send.`);
+    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Coordinate via memro send.`);
   }
+  if (order.length) console.log(order.join("\n"));
+  else if (overlaps.length) console.log("Work on another part first.");
 }
 
 /** List, edit or delete the repo's rules in .memro/rules.md, the ones every
@@ -1000,7 +1707,8 @@ async function rules(opts) {
   const local = readRules(process.cwd());
   const repo = repoOf();
   let cfg = null;
-  try { const { api, key } = account(opts); cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
+  // Offline has no key either: asking the account would send this folder's name out.
+  try { const { api, key } = account(opts); if (key) cfg = { api, apiKey: key }; } catch { /* no account: the file alone */ }
   const older = cfg ? await rulesFor(cfg, repo).catch(() => []) : [];
   const unmoved = older.filter((r) => !local.includes(r.text));
 
@@ -1016,7 +1724,10 @@ async function rules(opts) {
     return;
   }
   if (action === "import") {
-    if (!cfg) account(opts); // throws "Not connected…"
+    if (!cfg) {
+      account(opts); // throws "Not connected…"
+      throw new Error("This machine is offline-only, so there are no account rules to import. Run `npx memro-cli connect` to use an account.");
+    }
     if (!older.length) return console.log("Nothing to import: your Memro account holds no rules for this repo.");
     addRules(process.cwd(), older.map((r) => r.text));
     for (const r of older) {
@@ -1044,7 +1755,7 @@ async function rules(opts) {
  * conflicted). Holding `land/<repo>` means each agent rebases onto what landed
  * before it and sees those commits when it has to resolve a conflict. */
 async function land(opts) {
-  const { api, key } = account(opts);
+  const { api, key, other } = account(opts);
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const top = git("rev-parse", "--show-toplevel");
   const mainDir = git("worktree", "list", "--porcelain").match(/^worktree (.+)$/m)[1];
@@ -1165,7 +1876,7 @@ async function land(opts) {
   if (changedFiles.length) {
     try {
       let active = null;
-      const coordinator = readLocal();
+      const coordinator = other ? {} : readLocal();
       if (coordinator.enabled && coordinator.port && coordinator.token) {
         try {
           const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
@@ -1276,14 +1987,38 @@ function promptHerdr(status, to, run, has) {
 /** The same for an idle agent in a T3 Code thread or an Orca terminal:
  * the app's own CLI hands it the wake as its next prompt. Returns where, or "". */
 const APPS = {
-  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()), args: (id) => ["thread", "send", id, WAKE] },
+  // The thread id comes from a claim: an id, never an option or anything else.
+  t3: { where: "T3 Code thread", bin: (has) => (has("t3") ? "t3" : t3Installed()),
+    args: (id) => { if (!/^\w[\w.:-]{0,127}$/.test(id)) throw Error("Invalid T3 thread id"); return ["thread", "send", id, WAKE]; } },
   orca: { where: "Orca terminal", bin: orcaCli, args: (id) => ["terminal", "send", "--terminal", id, "--text", WAKE, "--enter"] },
 };
 export async function wakeInApp(api, key, to, run = execFileSync, has = onPath) {
   return promptApp(await agentStatus(api, key, to), run, has);
 }
 
+/** An idle Antigravity agent on this machine: the Memro wake extension
+ * (integrations/antigravity-wake) watches ~/.memro/wake/antigravity and sends
+ * the agent a fixed wake line; the hook then delivers the message. Only when
+ * the extension has said it runs here (.ready). Returns where, or "". */
+export function wakeAntigravity(status, { home = memroHome(), now = Date.now() } = {}) {
+  const s = status?.status;
+  if (s?.tool !== "antigravity" || s.machine !== os.hostname() || !status.reason?.startsWith("idle")) return "";
+  const dir = path.join(home, ".memro", "wake", "antigravity");
+  if (!fs.existsSync(path.join(dir, ".ready"))) return "";
+  const checkout = String(s.checkout || "");
+  const folder = checkout.includes("@") ? checkout.slice(0, checkout.lastIndexOf("@")) : s.repo;
+  if (!folder || !path.isAbsolute(folder)) return "";
+  try {
+    fs.writeFileSync(path.join(dir, `${now}-${randomUUID()}.json`), JSON.stringify({ folder, at: now }), { mode: 0o600 });
+    return "Antigravity agent panel";
+  } catch {
+    return ""; // the message still waits in its inbox for the next prompt
+  }
+}
+
 function promptApp(status, run, has) {
+  const antigravity = wakeAntigravity(status);
+  if (antigravity) return antigravity;
   const workspace = status?.status?.workspace;
   if (!workspace || workspace.verified !== true || !["t3", "orca"].includes(workspace.kind) || !workspace.id || !status.reason?.startsWith("idle")) return "";
   if (status.status.machine !== os.hostname() && !(workspace.kind === "orca" && workspace.environment)) return "";
@@ -1300,13 +2035,6 @@ function promptApp(status, run, has) {
     return ""; // the app isn't running or the thread/terminal is gone: the message still waits in its inbox
   }
 }
-const t3Installed = () => {
-  const dir = path.join(memroHome(), ".t3", "runtime", "versions");
-  let versions = [];
-  try { versions = fs.readdirSync(dir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })); } catch { return ""; }
-  const exe = versions.map((v) => path.join(dir, v, process.platform === "win32" ? "t3.exe" : "t3")).find((f) => fs.existsSync(f));
-  return exe || "";
-};
 const sameDir = (a = "", b = "") => {
   const norm = (p) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   return norm(a) === norm(b);
@@ -1321,26 +2049,52 @@ async function doctor(opts) {
   ui.gap();
 
   const creds = loadCredentials();
-  if (creds) {
-    const who = await request(creds.api_url, "/auth/whoami", { key: creds.api_key }).catch((err) => ({ error: err.message }));
-    const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run \`npx memro-cli connect\``);
-    ui.line(`Signed in  ${ui.c.dim(`agent ${creds.agent_id.slice(0, 12)}… · ${host(creds.api_url)} ·`)} ${state}`);
+  const other = otherServer(opts, creds);
+  const boardKey = opts.key || process.env.MEMRO_API_KEY || (other ? "" : creds?.api_key);
+  const localOnly = offline(creds) && !other && !opts.key;
+  const boardAPI = other ? opts.api : creds?.api_url || opts.api;
+  if (localOnly) {
+    const target = await offlineCoordinator();
+    ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
+    (target ? ui.ok : ui.fail)("Local coordinator", target ? target.url : "not running; it starts with the next agent hook");
+    if (target && target.memoryMaxChars == null) {
+      ui.warn("An older coordinator is still running. If it doesn't update automatically, restart it. " + restartOffline);
+    }
+  } else if (boardKey) {
+    const who = await request(boardAPI, "/auth/whoami", { key: boardKey }).catch((err) => ({ error: err.message }));
+    const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run npx memro-cli connect`);
+    ui.line(`Signed in  ${ui.c.dim(`agent ${(who.data?.agent_id || (!other && creds?.agent_id) || "unknown").slice(0, 12)}… · ${host(boardAPI)} ·`)} ${state}`);
+    if (who.ok) {
+      const info = keyScope(who.data);
+      ui.line("Key scope  " + info.label);
+      if (info.hint) ui.warn(info.hint);
+    }
+    if (creds?.api_key === boardKey) ui.line(`Key kept  ${ui.c.dim(keyStorage(CREDENTIALS()) === KEYCHAIN ? "in the system keychain" : "in ~/.memro/credentials.json (no system keychain here)")}`);
   } else {
-    ui.line(`Signed in  ${ui.c.dim("no saved key in ~/.memro/credentials.json")}`);
+    ui.line(ui.c.dim("No saved key in ~/.memro/credentials.json"));
   }
   ui.gap();
 
-  const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  const board = await probeBoard({ api: creds?.api_url || opts.api, key: boardKey,
-    local: boardKey === creds?.api_key ? readLocal() : {} });
+  const board = other && !boardKey ? { skipped: true, message: noKeyFor(opts.api).message } : localOnly ? { skipped: true, message: "not used offline" } : await probeBoard({ api: boardAPI, key: boardKey,
+    local: !other && boardKey === creds?.api_key ? readLocal() : {} });
   const boardFailed = !board.skipped && !board.ok;
   if (board.skipped) ui.warn("Account board  " + board.message);
   else (board.ok ? ui.ok : ui.fail)("Account board", board.message);
   if (boardFailed) process.exitCode = 1;
   ui.gap();
 
+  const health = readHookHealth();
+  if (health.rows.length || health.overBudget || health.failed) {
+    ui.line("Hooks on this machine, last 24 h");
+    for (const r of health.rows) ui.line(ui.c.dim(`  ${r.event.padEnd(18)} ${String(r.count).padStart(5)} runs · p50 ${r.p50} ms · p95 ${r.p95} ms`));
+    const trouble = [health.overBudget && `${health.overBudget} over budget`, health.failed && `${health.failed} failed`].filter(Boolean).join(" · ");
+    if (trouble) ui.warn(`  ${trouble} (see ~/.memro/hooks/log.jsonl)`);
+    ui.gap();
+  }
+
   const clients = opts.clients ? selectClients(opts.clients) : CLIENTS;
-  const rows = await diagnose(clients, { cwd, inProject });
+  const rows = await diagnose(clients, { cwd, inProject,
+    ...(offline(creds) ? { check: async () => ({ ok: false, error: "remote MCP configured while offline" }) } : {}) });
   if (!rows.length) {
     ui.warn("No tools have Memro, and none of the supported tools were found.");
     return ui.outro("Run `npx memro-cli connect` to set one up.");
@@ -1348,11 +2102,14 @@ async function doctor(opts) {
   const width = Math.max(...rows.map((r) => r.client.name.length)) + 2;
   for (const r of rows) {
     const name = r.client.name.padEnd(width);
-    if (r.problem === "not connected") {
-      ui.fail(name, `MCP not configured · npx memro-cli connect --client ${r.client.id}`);
+    if (r.problem === "not connected" && localOnly && r.hooksRegistered) {
+      // Offline setup can install hooks without a memory server (--no-memory).
+      ui.line(`   ${name} coordination only · to add memory, run npx memro-cli connect --offline --client ${r.client.id}`);
+    } else if (r.problem === "not connected") {
+      ui.fail(name, `MCP not configured · npx memro-cli connect${localOnly ? " --offline" : ""} --client ${r.client.id}`);
     } else {
       const where = `${r.scope === "user" ? "global" : r.scope} ${r.scope === "local" ? tilde(r.file) : formatPath(r.file, r.scope === "user" ? "user" : "project", cwd)}`;
-      const detail = [where, `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
+      const detail = [where, r.offline ? "local stdio" : `key ${r.keySource}`, r.tools != null && `${r.tools} tools`, r.problem].filter(Boolean).join(" · ");
       (r.problem ? ui.fail : ui.ok)(name, detail);
       for (const f of r.overridden) ui.line(ui.c.dim(`${"".padEnd(width + 3)}overrides ${tilde(f)}`));
     }
@@ -1370,15 +2127,122 @@ async function doctor(opts) {
   );
 }
 
+function readHookHealth() {
+  const file = path.join(memroHome(), ".memro", "hooks", "log.jsonl");
+  const lines = [];
+  for (const f of [`${file}.1`, file]) {
+    try { lines.push(...fs.readFileSync(f, "utf8").split("\n")); } catch { /* no log yet */ }
+  }
+  return hookHealth(lines);
+}
+
+/** memro timeline <session>: what one agent was told, claimed, warned about and did (#283). */
+async function timeline(opts) {
+  const session = opts.args[0];
+  if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
+  const { api, key } = account(opts);
+  const { ok, status, data } = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
+  const entries = data?.timeline || [];
+  if (!entries.length) console.log(`No timeline entries for ${session}.`);
+  for (const e of entries) {
+    const when = new Date(e.at).toLocaleString();
+    console.log(`${when}  ${e.kind}${e.outcome ? ` · ${e.outcome}` : ""}${e.resource ? ` · ${e.resource}` : ""}${e.detail ? `  ${e.detail}` : ""}`);
+  }
+  for (const m of data?.machines || []) {
+    console.log(ui.c.dim(`machine ${m.machine_id}: last sync ${Math.round(m.age_seconds)} s ago${m.fresh ? "" : " (stale)"}`));
+  }
+}
+
+/** memro remember "<fact>": keep a fact for this project, in the account, or on
+ * this machine when it is offline (#364). */
+async function remember(opts) {
+  const content = opts.args.join(" ").trim();
+  if (!content) throw new Error('Usage: npx memro-cli remember "<a fact worth keeping>"');
+  const { api, key } = account(opts);
+  const project = !key && offline() ? projectOf() : repoIdentity(process.cwd());
+  let by;
+  try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
+  const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
+  const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, memory_type: "semantic", ...(project && { project_id: project }) } });
+  if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
+  if (typeof res.data?.id !== "string" || !res.data.id.trim()) {
+    throw new Error("Could not confirm the save. Check memro recall before retrying.");
+  }
+  console.log(offline() ? "Remembered on this machine." : "Remembered.");
+  const { stored, limit } = res.data || {};
+  if (offline() && stored >= limit * 0.9) {
+    ui.warn(`This machine holds ${stored} memories offline; past ${limit}, saving each one gets slower. Nothing is deleted. ` +
+      "`npx memro-cli connect` moves them to an account.");
+  }
+}
+
+/** memro recall <query>: what Memro remembers about it, this project's and global. */
+async function recall(opts) {
+  const query = opts.args.join(" ").trim();
+  if (!query) throw new Error("Usage: npx memro-cli recall <what you want to know>");
+  const { api, key } = account(opts);
+  // The local coordinator interprets an empty project as every project.
+  // Match local MCP: outside a project, only global memories are visible.
+  const local = !key && offline();
+  const project = local ? projectOf() : repoIdentity(process.cwd());
+  const scope = project || (local ? randomUUID() : "");
+  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }) })}`, { key });
+  if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
+  const rows = res.data?.results || [];
+  const results = local && !project ? rows.filter(m => !m.project_id) : rows;
+  if (!results.length) return console.log("Nothing remembered about that yet.");
+  const display = local ? (await import("./local-search.js")).searchableContent : text => text;
+  for (const m of results) {
+    const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
+    const id = m.id ?? m.memory_id;
+    console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+  }
+}
+
+/** memro summary [--since 12h]: what every agent did in a period (#294). */
+async function summary(opts) {
+  const since = opts.since || "24h";
+  const { api, key } = account(opts);
+  const { ok, status, data } = await request(api, `/coordination/summary?since=${encodeURIComponent(since)}`, { key });
+  if (status === 404) throw new Error("This Memro server doesn't have summaries yet. Update it, then try again.");
+  if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
+  for (const line of summaryLines(data, since)) console.log(/^\S/.test(line) ? ui.c.bold(line) : line);
+}
+
+/** The tools Memro is set up in for this whole machine, not one project. */
+export function machineWideTools(cwd = process.cwd(), clients = CLIENTS) {
+  return clients.filter((c) => c.supportsScope("user") && readServer(c.file("user", cwd)));
+}
+
 async function disconnect(opts) {
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
+  // One command removed Memro from every tool on the machine, and the running
+  // agents went dark without a word (#455): say what goes and ask first.
+  if (scope === "user" && !opts.clients && !opts.yes && interactive()) {
+    const tools = machineWideTools(cwd);
+    if (tools.length) {
+      ui.warn(`This removes Memro from ${tools.map((c) => c.name).join(", ")} on this whole machine, and ${savedOffline() ? "turns off offline mode (memories stay on disk)" : "forgets its key"}.`);
+      ui.line("Agents running now stop reporting and lose Memro's memory tools. To set up only one project, use connect --project.");
+      const choice = await pickOne([{ label: "Remove Memro from this machine", value: true }, { label: "Cancel", value: false }],
+        { title: "Disconnect this machine?", defaultIndex: 1 });
+      if (!choice?.value) return ui.cancelled("Nothing changed.");
+    }
+  }
   const targets = opts.clients ? selectClients(opts.clients, scope, cwd) : CLIENTS.filter((c) => c.supportsScope(scope));
   for (const c of targets) {
     try {
       if (c.remove({ scope, cwd })) console.log(`  ✔ Removed from ${c.name} (${scope})`);
       if (HOOK_TARGETS[c.id] && removeHooks({ scope, cwd, tool: c.id })) console.log(`  ✔ Removed the ${c.name} edit hooks (${scope})`);
       if (c.id === "claude-code" && removeMemoryTools({ scope, cwd })) console.log(`  ✔ Removed Memro's pre-approved tools from ${c.name} (${scope})`);
+      try {
+        if (BOARD_COMMAND_TARGETS[c.id] && removeBoardCommand({ scope, cwd, tool: c.id })) {
+          console.log(`  ✔ Removed the Memro board shortcut from ${c.name} (${scope})`);
+        }
+      } catch (err) {
+        ui.warn(`Could not remove the board shortcut for ${c.name}. ${err.message}`);
+      }
       if (c.rules) {
         const rulesFile = c.rules(scope, cwd);
         if (rulesFile && uninstallInstructions(rulesFile, { frontmatter: c.rulesFrontmatter })) {
@@ -1390,8 +2254,12 @@ async function disconnect(opts) {
     }
   }
   if (scope === "user" && !opts.clients && fs.existsSync(CREDENTIALS())) {
-    fs.rmSync(CREDENTIALS());
-    console.log("  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
+    const wasOffline = savedOffline();
+    removeCredentials(CREDENTIALS());
+    // Offline mode has no key and no dashboard; its memories stay on disk.
+    console.log(wasOffline
+      ? `  ✔ Turned off offline mode. Memories saved on this machine stay in ${tilde(path.dirname(memoryFile()))}.`
+      : "  ✔ Forgot the local key. Revoke it in the dashboard → API keys.");
   }
 }
 
@@ -1408,6 +2276,26 @@ function formatPath(filePath, scope, cwd) {
 /** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
 async function local(opts) {
   const [action = "status"] = opts.args;
+  if (action === "up" || action === "down" || (action === "status" && fs.existsSync(path.join(memroHome(), ".memro", "stack", "settings.json")))) {
+    if (opts.args.length > 1 || opts.key || opts.apiExplicit) throw Error("Usage: memro local up|down|status");
+    const { localStack } = await import("./local-stack.js");
+    let targets = [];
+    if (action === "up" && (opts.clients || opts.yes || interactive())) {
+      if (opts.scope === "project") throw Error("Local server setup uses user scope. Omit --project.");
+      targets = await chooseTargets(opts);
+      if (!targets) return ui.cancelled();
+    }
+    if (action !== "up" && opts.embeddings) throw Error("Use --embeddings with local up.");
+    ui.line(await localStack(action, { choice: opts.embeddings,
+      choose: interactive() && !opts.yes ? async (items, options) => (await pickOne(items, options))?.value : null,
+      notify: message => ui.warn(message) }));
+    if (targets.length) {
+      const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
+      if (installed) ui.line("Restart configured tools to load local Memro.");
+    }
+    if (action === "up" && interactive()) await agents(opts);
+    if (action !== "status") return;
+  }
   const settings = readLocal();
   if (action === "on" || action === "off") {
     fs.mkdirSync(path.dirname(localFile()), { recursive: true });
@@ -1417,10 +2305,10 @@ async function local(opts) {
       const hooks = path.dirname(HOOK_FILE());
       if (!fs.existsSync(path.join(hooks, "memro-local.mjs"))) installHookFiles(hooks);
       ui.line("Local coordination is on. Your agents' hooks start the coordinator on their next edit;");
-      ui.line(ui.c.dim("claims on this machine stay here, and a summary syncs to Memro every few seconds."));
+      ui.line(ui.c.dim(savedOffline() ? "claims stay on this machine." : "claims on this machine stay here, and a summary syncs to Memro every few seconds."));
     } else {
       if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
-      ui.line("Local coordination is off. Hooks claim files through Memro directly again.");
+      ui.line(savedOffline() ? "Local coordination is off." : "Local coordination is off. Hooks claim files through Memro directly again.");
     }
     return;
   }
@@ -1436,7 +2324,30 @@ async function local(opts) {
       : "Only file names and folders leave this machine now; what each agent is doing stays here.");
     return;
   }
-  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off");
+  if (action === "tasks") {
+    const tasks = opts.args[1];
+    if (tasks !== "on" && tasks !== "off") throw new Error("Usage: npx memro-cli local tasks on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, start_tasks: tasks === "on" }, null, 2) + "\n", { mode: 0o600 });
+    ui.line(tasks === "on"
+      ? "An agent here that is idle or finishes its turn starts its next task from your own account. Teammates' tasks only show a notice."
+      : "Agents here only show a notice when a task is assigned to them.");
+    return;
+  }
+  if (action === "remote") {
+    const remote = opts.args[1];
+    if (remote !== "on" && remote !== "off") throw new Error("Usage: npx memro-cli local remote on|off");
+    fs.mkdirSync(path.dirname(localFile()), { recursive: true });
+    fs.writeFileSync(localFile(), JSON.stringify({ ...settings, remote_control: remote === "on" }, null, 2) + "\n", { mode: 0o600 });
+    // As above: the coordinator reads this when it starts.
+    if (settings.pid) try { process.kill(settings.pid); } catch { /* not running */ }
+    ui.line(remote === "on"
+      ? "You can now prompt this machine's agents, and approve or deny Claude Code's permission prompts, from your other devices. Teammates can't."
+      : "This machine no longer accepts prompts or approvals from your other devices.");
+    if (remote === "on" && !settings.enabled) ui.line(ui.c.dim("It needs local coordination: npx memro-cli local on"));
+    return;
+  }
+  if (action !== "status") throw new Error("Usage: npx memro-cli local on|off|status|share on|off|remote on|off|tasks on|off");
   let running = false;
   let syncMode = "batch";
   if (settings.port) {
@@ -1453,23 +2364,115 @@ async function local(opts) {
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
+  ui.line(ui.c.dim(`Start assigned tasks: ${settings.start_tasks === true ? "on" : "off (npx memro-cli local tasks on)"}`));
+  ui.line(ui.c.dim(`Prompts and approvals from your other devices: ${settings.remote_control === true ? "accepted" : "off (npx memro-cli local remote on)"}`));
   if (settings.share_intents === false) ui.line(ui.c.dim("What agents are doing stays on this machine; only file names and folders sync."));
 }
 
+// Quick commands that end with a line about a newer memro-cli; long-running and
+// full-screen ones (board, local, run, gateway, …) never print it.
+const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "timeline", "summary",
+  "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
+
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (opts.command === "embeddings" && opts.args[0] === "use") {
+    const [, provider, flag, name] = opts.args;
+    if (provider !== "local" || flag !== "--model" || !name || opts.args.length !== 4) {
+      throw Error("Usage: memro embeddings use local --model <name> [--yes]");
+    }
+    const { localModel } = await import("./light-model.js");
+    const profile = localModel(name);
+    if (!offline()) throw Error("Choose Light storage in memro connect first.");
+    const { sqliteAvailable } = await import("./light-store.js");
+    if (!sqliteAvailable()) throw Error("Update Node to enable node:sqlite first.");
+    const detail = profile.model + " · " + (profile.bytes / 1e6).toFixed(1) + " MB from Hugging Face and jsDelivr";
+    if (!opts.yes) {
+      if (!interactive()) throw Error(detail + ". Pass --yes to download and use this model.");
+      const answer = await pickOne([{ value: "use", label: "Download and use this model" },
+        { value: "cancel", label: "Cancel" }], { title: detail });
+      if (answer?.value !== "use") return ui.cancelled("Nothing changed.");
+    }
+    const { configureLight } = await import("./light-search.js");
+    // This command returns before the usual CLI hook refresh. A user upgrading
+    // from keyword-only search may run it as their first command.
+    autoUpdateHooks();
+    await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
+    const target = await offlineCoordinator();
+    if (target && !target.localEmbeddings) {
+      return ui.warn("Model saved. The running coordinator cannot confirm local embedding support. " + restartOffline);
+    }
+    return ui.line(target ? "Reindexing in the background. Keyword search stays available."
+      : "Model saved. Reindexing will begin when the local coordinator starts.");
+  }
+  if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
+  if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP(opts.tools);
+  if (opts.command === "demo") return (await import("./demo.js")).demo();
   if (opts.command !== "disconnect") autoUpdateHooks();
+  // Don't contact npm while a new user is still choosing local or hosted.
+  const choosingMode = opts.command === "connect" && interactive() && !opts.yes && !opts.clients && !opts.apiExplicit;
+  const notice = !choosingMode && UPDATE_NOTICE_COMMANDS.has(opts.command)
+    ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() || !!readCredentials(CREDENTIALS(), false)?.local_stack }).catch(() => "") : null;
+  const result = await runCommand(opts);
+  const line = await notice;
+  if (line) console.error(`\n${ui.c.dim(line)}`);
+  return result;
+}
+
+const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
+async function runCommand(opts) {
+  if (["board", "run"].includes(opts.command) && opts.apiExplicit) {
+    // Match memrod.loadConfig: an environment key alone keeps the saved URL.
+    const saved = loadCredentials();
+    const effective = process.env.MEMRO_API_URL || saved?.api_url || ENVIRONMENTS.prod;
+    if (!sameAPI(opts.api, effective) || (!process.env.MEMRO_API_KEY && otherServer(opts, saved))) {
+      throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
+        `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use \`npx memro-cli agents\` with the same flags" : ""}.`);
+    }
+  }
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);
     case "status": return status(opts);
     case "doctor": return doctor(opts);
     case "disconnect": return disconnect(opts);
+    case "events":
+    case "agent": {
+      if ((opts.command === "events") !== (opts.args[0] === "--watch")) throw Error("Use memro events --watch.");
+      const { agentCommand } = await import("./agent-events.js");
+      return agentCommand(opts.args, async () => {
+        if (!readLocal().enabled) throw Error("Enable local coordination with memro local on or memro connect --offline.");
+        return await offlineCoordinator({ installed: true }) && readLocal();
+      });
+    }
     case "machines":
     case "agents": return agents(opts);
+    case "timeline": return timeline(opts);
+    case "summary": return summary(opts);
+    case "remember": return remember(opts);
+    case "recall": return recall(opts);
+    case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
+    case "share": {
+      const { share } = await import("./share.js");
+      const api = opts.apiExplicit ? opts.api : account(opts, { keyOptional: true }).api;
+      return share(opts.args, api, personToken(api), request);
+    }
+    case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
+    case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
+    case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
     case "send": return send(opts);
+    case "note": return note(opts);
     case "plan": return plan(opts);
     case "release": return release(opts);
+    case "allow": {
+      const minutes = opts.args.includes("--minutes") ? Number(opts.args[opts.args.indexOf("--minutes") + 1]) : 10;
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 120) throw new Error("--minutes must be between 1 and 120");
+      const dir = opts.args.find((a, i) => !a.startsWith("--") && opts.args[i - 1] !== "--minutes") || process.cwd();
+      const { root, until } = coordinationAllowWorktree(dir, minutes);
+      console.log(`Other sessions may change ${root} until ${until.toLocaleTimeString()}.`);
+      return;
+    }
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);
@@ -1479,12 +2482,15 @@ export async function main(argv) {
     case "run": return run(opts, { dim: ui.c.dim });
     case "task": {
       const { api, key } = account(opts);
+      let session = "";
+      try { session = senderOf(opts.from, opts.env); } catch { /* an agent without --from: the server uses its key */ }
+      if (session === "user") session = "";
       if (["new", "check"].includes(opts.args[0])) {
-        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), out: (value) => {
+        return taskOverlapCommand(opts.args, { api, key, cwd: process.cwd(), session, out: (value) => {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, out: (value) => {
+      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

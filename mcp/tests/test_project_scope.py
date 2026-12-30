@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Project-scoped memory (ADR 0044): the hooks put project_id on memory tool calls, and the MCP server passes it on."""
 import json
 import os

@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // `memro run <claude|codex> "<task>"` hands off to memrod, Memro's agent
 // runtime in Go (memrod/, ADR 0039): it starts the agent in a worktree and
 // routes its permission prompts to the Memro apps. This file only finds or
@@ -86,4 +89,22 @@ export async function run(opts, { dim = (s) => s } = {}) {
   } finally {
     process.off("SIGINT", ignore);
   }
+}
+
+/** `memro board`: memrod's live terminal board (#367). Where this machine has no
+ * memrod build, show the board once with `fallback` instead. */
+export async function board(opts, { dim = (s) => s, fallback } = {}) {
+  let bin;
+  try {
+    bin = await findMemrod({ log: (m) => console.log(dim(m)) });
+  } catch (err) {
+    console.log(dim(`${err.message} Showing the board once instead.`));
+    return fallback(opts);
+  }
+  const code = await new Promise((resolve, reject) => {
+    const child = spawn(bin, ["board"], { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("exit", (c, signal) => resolve(c ?? (signal ? 1 : 0)));
+  });
+  if (code) process.exitCode = code;
 }

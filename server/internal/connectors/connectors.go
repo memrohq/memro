@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package connectors syncs content from Slack workspaces and GitHub App
 // installations into the memory of the agent that connected them (ADR 0011).
 //

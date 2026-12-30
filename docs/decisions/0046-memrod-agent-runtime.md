@@ -151,3 +151,39 @@ default) records only IDs, adapters, timestamps and transitions.
 - The local coordinator's protocol (ADR 0038) is kept, so hooks and the
   apps don't change when it moves into memrod.
 - Phase 1 alone fixes the overload class of incident.
+
+## Implementation roadmap added 2026-12-28 (proposed)
+
+Memro owns coordination, memory, tasks, identity, policy and reviews. A
+runtime owns its processes. Dock isolates execution. Herdr, tmux and native
+processes remain optional adapters. Use their public interfaces and keep the
+same Memro task, rules and history when a person switches adapters. Leave
+terminal rendering, keyboard and mouse handling to the existing clients.
+
+1. **Observe and wait.** Discover supported agents from hooks and Herdr's
+   session API. Expose `memro agent list`, `agent inspect <id>`,
+   `agent wait <id> --until completed` and `memro events --watch`.
+   A snapshot followed by ordered changes must work offline. Track runtime
+   state separately from task state, assignment, requester and approval.
+   Idle does not complete a task. A dropped connection does not mean success.
+2. **Authorize control.** Give each managed agent a short-lived scoped
+   identity. Check permissions and audit the caller for spawn, prompt,
+   inspect, logs, attach and stop. Use a local authenticated socket, with
+   adapters advertising capabilities. A pane name alone grants no authority.
+   Keep managed sessions alive when the UI disconnects. Provide a skill
+   for agent callers. Use Dock for isolation from hostile same-user processes.
+3. **Mission Control.** Group live agents by machine and highlight requests
+   for assistance. Show assigned work, claims, messages, permitted memory,
+   permissions, activity and a link to the runtime terminal. Support
+   `agent logs <id> --follow` and authorized remote operation across macOS,
+   Windows and Linux. After a reboot reconcile persisted runs and resume by
+   native session ID or ask for help. Never duplicate a run.
+4. **Delegation and recovery.** Route work to capable available agents.
+   Verify handoff, independent review, requested changes, correction,
+   human approval and recovery after failure end to end. Add permissioned
+   plugin extension points once the event contract is stable.
+
+The event vocabulary includes agent.registered, agent.started, agent.blocked,
+agent.idle, agent.completed, agent.disconnected, task.assigned, task.completed,
+file.claimed, file.conflict, rule.violated, review.requested, review.rejected
+and review.approved. Never infer a review or task outcome from runtime state.

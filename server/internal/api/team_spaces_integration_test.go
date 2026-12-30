@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api_test
 
 // Team spaces (ADR 0045): each person keeps their own account and key; a key
@@ -82,7 +85,7 @@ func (e *env) keySave(key, content, project, memType string) {
 	e.must(200, code, b, "save "+content)
 }
 
-type found struct{ Content, Author string }
+type found struct{ Content, Author, Scope string }
 
 func (e *env) keySearch(key, query, project string) []found {
 	e.t.Helper()
@@ -308,19 +311,25 @@ func TestTeamMemoryInTemporalSearchAndTheMemoryList(t *testing.T) {
 	e.keySaveWith(asha.key, map[string]any{"content": decision, "memory_type": "semantic", "project_id": shop})
 	_, benAgent := e.keySaveWith(ben.key, map[string]any{"content": "Ben's own invoices note.", "memory_type": "semantic", "project_id": shop})
 
-	var temporal struct{ Results []struct{ Content string } }
+	var temporal struct{ Results []found }
 	_ = json.Unmarshal(e.keyGet(ben.key, "/search/temporal?query=invoices&project_id="+url.QueryEscape(shop)), &temporal)
 	var tc []string
 	for _, r := range temporal.Results {
+		if r.Content == decision && (r.Author != asha.email || r.Scope != "team") {
+			t.Fatalf("temporal attribution = %+v", r)
+		}
 		tc = append(tc, r.Content)
 	}
 	if !slices.Contains(tc, decision) {
 		t.Fatalf("temporal search finds the teammate's decision, got %q", tc)
 	}
-	var list []struct{ Content string }
+	var list []found
 	_ = json.Unmarshal(e.keyGet(ben.key, "/memory/agent/"+benAgent+"?project_id="+url.QueryEscape(shop)), &list)
 	var lc []string
 	for _, m := range list {
+		if m.Content == decision && (m.Author != asha.email || m.Scope != "team") {
+			t.Fatalf("list attribution = %+v", m)
+		}
 		lc = append(lc, m.Content)
 	}
 	if !slices.Contains(lc, decision) || !slices.Contains(lc, "Ben's own invoices note.") {
@@ -474,4 +483,69 @@ func TestConnectingAToolForATeam(t *testing.T) {
 		t.Fatalf("a personal connection doesn't, got %q", got)
 	}
 	connect(e.person(""), team, 403)
+}
+
+func TestKeyScopeAfterJoiningTeam(t *testing.T) {
+	e := setup(t)
+	team, _ := e.newTeam()
+	person := e.person("")
+	personal := e.personalKey(person)
+	who := func(key string) map[string]any {
+		t.Helper()
+		code, b := e.do(nil, "", "GET", "/auth/whoami", nil, map[string]string{"Authorization": "Bearer " + key})
+		e.must(200, code, b, "key scope")
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := who(personal); got["key_scope"] != "personal" || got["team_available"] == true {
+		t.Fatalf("before joining: %v", got)
+	}
+	if err := e.st.AddMember(context.Background(), team, person.user, store.RoleMember); err != nil {
+		t.Fatal(err)
+	}
+	if got := who(personal); got["key_scope"] != "personal" || got["team_available"] != true || got["team_name"] != nil || got["team_id"] != nil {
+		t.Fatalf("personal key after joining: %v", got)
+	}
+	if got := who(e.teamKey(person, team, 200)); got["key_scope"] != "team" || got["team_name"] != "Shop team" || got["team_id"] != team.String() {
+		t.Fatalf("team key: %v", got)
+	}
+	billing := e.person("")
+	if err := e.st.AddMember(context.Background(), team, billing.user, store.RoleBilling); err != nil {
+		t.Fatal(err)
+	}
+	if got := who(e.personalKey(billing)); got["team_available"] == true {
+		t.Fatal("billing-only account offered a team")
+	}
+}
+
+func TestSessionContextAttributesEveryNeighborIndependently(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	e.setSharing(owner, team, map[string]any{"mode": "all"}, 200)
+	asha := e.person("member", team)
+	session := uuid.NewString()
+	shared, private := "Pineapple checkout decision.", "Different personal reminder."
+	_, agent := e.keySaveWith(asha.key, map[string]any{"content": shared, "memory_type": "semantic", "session_id": session})
+	e.keySaveWith(asha.key, map[string]any{"content": private, "memory_type": "profile", "session_id": session})
+	var response struct{ Contexts []struct{ Items []found } }
+	if err := json.Unmarshal(e.keyGet(asha.key, "/search?query=pineapple&mode=keyword&context_mode=session"), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Contexts) != 1 || len(response.Contexts[0].Items) != 2 {
+		t.Fatalf("expected the hit and its neighbor, got %+v", response)
+	}
+	want := []found{{Content: shared, Author: asha.email, Scope: "team"}, {Content: private, Scope: "personal"}}
+	if !slices.Equal(response.Contexts[0].Items, want) {
+		t.Fatalf("session attribution: %+v", response)
+	}
+	var list []found
+	if err := json.Unmarshal(e.keyGet(asha.key, "/memory/agent/"+agent), &list); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(list, want[1]) {
+		t.Fatalf("personal list attribution: %+v", list)
+	}
 }

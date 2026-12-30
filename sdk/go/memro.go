@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 // Package memro is the official Go SDK for Memro — Verified Memory Infrastructure for AI Agents.
 // See https://memro.co and https://memro.co/docs for documentation and guides.
 //

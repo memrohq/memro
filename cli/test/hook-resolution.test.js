@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
@@ -12,7 +15,7 @@ isolateGit(root);
 const home = path.join(root, "home");
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: false }));
-process.env.HOME = home;
+process.env.MEMRO_HOME = process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 const { flushReports, handle } = await import("../src/hook.js");

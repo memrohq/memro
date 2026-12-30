@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """recall shows each memory's cosine similarity, so an agent can tell a weak match from a real one."""
 import json
 import os

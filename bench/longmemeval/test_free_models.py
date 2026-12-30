@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Offline checks that a local or Claude-plan model costs nothing and never gets the OpenAI key.
 
     pytest -q test_free_models.py

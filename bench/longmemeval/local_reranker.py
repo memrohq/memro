@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """Minimal local CPU cross-encoder endpoint used by retrieval experiments.
 
 Model: Xenova/ms-marco-MiniLM-L-6-v2, quantized ONNX variant. It makes no

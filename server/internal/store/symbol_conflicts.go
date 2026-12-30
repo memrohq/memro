@@ -1,8 +1,13 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package store
 
 import (
 	"cmp"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -18,12 +23,29 @@ type SymbolConflict struct {
 	ChangedBranch string `json:"changed_branch"`
 	UsedBy        string `json:"used_by"`
 	UsedBranch    string `json:"used_branch"`
+	// How the definition's contract changed (signature, removed, renamed, ...)
+	// and the caller's file, for the notice both agents get (#290).
+	Changes []string `json:"changes,omitempty"`
+	UsedIn  string   `json:"used_in,omitempty"`
+}
+
+// Ignore malformed hints without discarding the rest of a status card.
+func contractHint(raw json.RawMessage) string {
+	if len(raw) != 34 || raw[0] != '"' || raw[33] != '"' {
+		return ""
+	}
+	id := string(raw[1:33])
+	if strings.Trim(id, "0123456789abcdef") != "" {
+		return ""
+	}
+	return id
 }
 
 type changedSymbol struct {
-	Name            string `json:"name"`
-	File            string `json:"file"`
-	ContractChanged bool   `json:"contract_changed"`
+	ContractID      json.RawMessage `json:"contract_id,omitempty"`
+	Name            string          `json:"name"`
+	File            string          `json:"file"`
+	ContractChanged bool            `json:"contract_changed"`
 	// Optional parser metadata. A rename affects callers of the old name.
 	Changes      []string `json:"changes"`
 	PreviousName string   `json:"previous_name"`
@@ -40,8 +62,24 @@ type usedSymbol struct {
 	UsedIn    string  `json:"used_in"`
 }
 
+// A snapshot is an optional deduplication hint. Malformed metadata must
+// leave the rest of a valid symbol card available for conflict checks.
+type symbolSnapshot string
+
+func (s *symbolSnapshot) UnmarshalJSON(raw []byte) error {
+	*s = ""
+	var digest string
+	if json.Unmarshal(raw, &digest) == nil && len(digest) == 32 {
+		if _, err := hex.DecodeString(digest); err == nil {
+			*s = symbolSnapshot(digest)
+		}
+	}
+	return nil
+}
+
 type symbolCard struct {
 	taskAgentStatus
+	Snapshot    symbolSnapshot  `json:"symbol_snapshot"`
 	RepoID      string          `json:"repo_id"`
 	Definitions []changedSymbol `json:"changed_symbols"`
 	Uses        []usedSymbol    `json:"used_symbols"`
@@ -54,8 +92,13 @@ type symbolCard struct {
 func SymbolConflicts(scope string, active []Lease, presence []Presence, history []Lease) []SymbolConflict {
 	cards := liveSymbolCards(scope, active, presence, history)
 	type symbolKey struct{ repo, name string }
-	type definition struct{ session, file string }
+	type definition struct {
+		session, file string
+		changes       []string
+	}
 	index := make(map[symbolKey][]definition)
+	type declarationKey struct{ session, file, name string }
+	contracts := make(map[declarationKey]string)
 	for session, card := range cards {
 		for _, d := range card.Definitions {
 			if !d.ContractChanged && !d.Removed && !d.Renamed && d.PreviousName == "" &&
@@ -68,13 +111,32 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				continue
 			}
 			key := symbolKey{card.Repo, name}
-			index[key] = append(index[key], definition{session, file})
+			// A caller may already include this exact API on a different branch.
+			// Ambiguous methods and legacy cards retain the warning.
+			k := declarationKey{session, file, name}
+			if _, duplicate := contracts[k]; !duplicate && file != "" && !isContractName(name) &&
+				d.ContractChanged && d.PreviousName == "" && d.PreviousFile == "" && !d.Removed && !d.Renamed &&
+				!slices.Contains(d.Changes, "removed") && !slices.Contains(d.Changes, "renamed") && !slices.Contains(d.Changes, "moved") {
+				contracts[k] = contractHint(d.ContractID)
+			} else {
+				contracts[k] = ""
+			}
+			changes := d.Changes
+			if len(changes) == 0 {
+				changes = []string{"contract changed"}
+			}
+			index[key] = append(index[key], definition{session, file, changes})
 		}
 	}
 
 	// Multiple references (including unresolved ones) to the same changed
 	// definition produce one warning per pair, at the strongest observed rank.
 	type match struct{ changed, used, name, file string }
+	type matchDetail struct {
+		changes []string
+		usedIn  string
+	}
+	details := make(map[match]matchDetail)
 	const (
 		low = iota + 1
 		medium
@@ -102,12 +164,21 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 			}
 			for _, d := range index[symbolKey{caller.Repo, u.Name}] {
 				source := cards[d.session]
+				// Symbol samples only describe committed work. Review checkouts
+				// of the same HEAD already contain both sides of the change.
 				if source.Branch == caller.Branch ||
+					(source.Snapshot != "" && source.Snapshot == caller.Snapshot) ||
 					(source.RepoID != "" && caller.RepoID != "" && source.RepoID != caller.RepoID) {
+					continue
+				}
+				if id := contracts[declarationKey{d.session, d.file, u.Name}]; id != "" && id == contracts[declarationKey{session, d.file, u.Name}] {
 					continue
 				}
 				rank := high
 				switch {
+				case isContractName(u.Name) && file == "":
+					// Schema, route and env contracts (#291) are matched by their
+					// namespaced name; a caller can't name the migration or table file.
 				case file == "" || d.file == "":
 					rank = low
 				case file != d.file:
@@ -117,6 +188,10 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 				}
 				key := match{d.session, session, u.Name, d.file}
 				ranks[key] = max(ranks[key], rank)
+				// Cards come from a map: keep the same caller file whatever the order.
+				if prev, ok := details[key]; !ok || callerFile < prev.usedIn {
+					details[key] = matchDetail{d.changes, callerFile}
+				}
 			}
 		}
 	}
@@ -127,6 +202,7 @@ func SymbolConflicts(scope string, active []Lease, presence []Presence, history 
 			Severity: severity[rank], Repo: source.Repo,
 			Symbol: k.name, DefinedIn: k.file, ChangedBy: k.changed, ChangedBranch: source.Branch,
 			UsedBy: k.used, UsedBranch: caller.Branch,
+			Changes: details[k].changes, UsedIn: details[k].usedIn,
 		})
 	}
 	slices.SortFunc(out, func(a, b SymbolConflict) int {
@@ -200,7 +276,11 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 			continue
 		}
 		delete(latest, p.Session)
-		if !terminalAgentState(statusOf(l.Status).State) || (l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt)) {
+		// Synced history retains the sender's start time, but release uses
+		// the database clock. The sender start is stable within a run but
+		// can move backwards between runs after a clock adjustment.
+		restarted := l.ReleasedAt != nil && p.Since.After(*l.ReleasedAt) && !p.Since.Equal(l.CreatedAt)
+		if !terminalAgentState(statusOf(l.Status).State) || restarted {
 			add(p.Session, p.RepoID, p.Status)
 		}
 	}
@@ -215,4 +295,39 @@ func liveSymbolCards(scope string, active []Lease, presence []Presence, history 
 		add(l.HolderSession, "", l.Status)
 	}
 	return cards
+}
+
+// Signature identifies one contract change meeting one use: a new change to
+// the same symbol is a new signature, so it is announced again (#290).
+func (c SymbolConflict) Signature() string {
+	changes := slices.Clone(c.Changes)
+	slices.Sort(changes)
+	return "symbol:" + c.Repo + "/" + c.DefinedIn + "#" + c.Symbol + "@" + c.ChangedBranch + ">" + c.UsedBranch + "|" + strings.Join(changes, ",")
+}
+
+// Notice is the one message both agents get about a symbol conflict.
+func (c SymbolConflict) Notice() string {
+	where := c.DefinedIn
+	if where == "" {
+		where = "its definition"
+	}
+	used := c.UsedIn
+	if used == "" {
+		used = "its callers"
+	}
+	return fmt.Sprintf("Memro: %s (%s) changed %s in %s (%s); %s (%s) uses it in %s. "+
+		"Coordinate before either lands: the user of %s should rebase after %s lands, or %s should keep the old signature.",
+		c.ChangedBy, c.ChangedBranch, c.Symbol, where, strings.Join(c.Changes, ", "), c.UsedBy, c.UsedBranch, used,
+		c.Symbol, c.ChangedBranch, c.ChangedBy)
+}
+
+// isContractName reports a schema, route or env contract (#291), published
+// with a namespaced name instead of a code identifier.
+func isContractName(name string) bool {
+	for _, prefix := range []string{"column:", "table:", "route:", "env:"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }

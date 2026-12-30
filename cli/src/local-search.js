@@ -1,0 +1,474 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Ranking for the offline memory (#364): BM25 over words, word forms, parts of
+// code names and, for scripts written without spaces, pairs of characters.
+// Optional semantic scores come from the coordinator. Copied next to the
+// hooks with local.js, so it imports nothing.
+
+const SEMANTIC_FLOOR = 0.47;
+const K1 = 1.2;
+const B = 0.75;
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}ー]+/gu;
+const STOP = new Set(("a an and are as at be been but by can could did do does for from had has have how i if in into is it its me my "
+  + "of on or our should so than that the their them then there these they this those to was we were what when where which who whom "
+  + "whose why will with would you your").split(" "));
+
+/** One form for deploy, deploys, deployed and deploying. English only; other words pass through. */
+export function stem(word) {
+  if (word.length < 4 || !/^[a-z]+$/.test(word)) return word;
+  let w = word;
+  if (w.endsWith("ies") && w.length > 4) w = w.slice(0, -3) + "y";
+  else if (/(?:ss|sh|ch|x|zz)es$/.test(w)) w = w.slice(0, -2);
+  else if (/[^su]s$/.test(w)) w = w.slice(0, -1);
+  const cut = w.replace(/(?:ing|ed)$/, "");
+  if (cut !== w && cut.length >= 3 && /[aeiouy]/.test(cut)) w = cut.replace(/([^aeiouylsz])\1$/, "$1");
+  if (w.length > 4) w = w.replace(/e$/, "");
+  return w.replace(/([^aeiou])y$/, "$1i");
+}
+
+/** The terms of a text: words by their stem, cartTotal also as cart and total, and 決済 in pairs. */
+export function terms(text, { query = false } = {}) {
+  const out = [];
+  const plain = String(text).normalize("NFKC").replace(UNSPACED, (run) => {
+    const chars = [...run];
+    for (let i = 0; i + 1 < chars.length; i++) out.push(chars[i] + chars[i + 1]);
+    if (!query || chars.length === 1) out.push(...chars);
+    return " ";
+  });
+  for (const [word] of plain.matchAll(/[\p{L}\p{N}_][\p{L}\p{M}\p{N}_]*/gu)) {
+    const parts = word.replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2").split(/[\s_]+/);
+    for (const part of parts.length > 1 ? [word, ...parts] : parts) {
+      // Accents are optional when typing: "resume" finds "résumé". Marks of other scripts are letters and stay.
+      const t = part.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC");
+      if ([...t].length > 1) out.push(stem(t));
+    }
+  }
+  return out;
+}
+
+/** Whether two words differ by one letter added, dropped, changed or swapped with its neighbour. */
+function oneTypo(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  const rest = (x, n) => x.slice(i + n);
+  return rest(a, 1) === rest(b, 1) || rest(a, 1) === rest(b, 0) || rest(a, 0) === rest(b, 1)
+    || (a[i] === b[i + 1] && a[i + 1] === b[i] && rest(a, 2) === rest(b, 2));
+}
+
+/** How well a stored word stands in for a query word it isn't equal to: its start, or one typo. */
+function nearness(q, word, allowTypo) {
+  if (q.length < 4 || word.length < 4) return 0;
+  if (word.startsWith(q) || q.startsWith(word)) return 0.6;
+  return allowTypo && oneTypo(q, word) ? 0.5 : 0;
+}
+
+function isoTime(date) {
+  if (typeof date !== "string" || date.length !== 24) return NaN;
+  const time = Date.parse(date);
+  return Number.isFinite(time) && new Date(time).toISOString() === date ? time : NaN;
+}
+
+const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
+
+// A request for a saved file often describes the artifact without spelling
+// out its path. Keep location words out of the subject match in that case.
+const LOCATION = /\b(?:folder|directory|filepath|file path|path to)\b/i;
+const ARTIFACT = /\b(?:saved?|stored?|files?|exports?|outputs?|videos?|renders?|reports?|images?|clips?)\b/i;
+const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s]+/u;
+const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
+// Hooks look up literal resource paths, including paths with spaces.
+const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
+  && !/\.[\p{L}\p{N}_-]+$/u.test(query.trim());
+export function relativeDay(query) {
+  if (!prose(query)) return;
+  // A range boundary or exclusion is not a request for that one day.
+  // Leave these to ordinary ranking until we support range filtering.
+  if (/\bbetween\b.+\band\b/i.test(query) ||
+      /\b(?:before|after|since|until|through|excluding|except|not|prior to|earlier than|other than)\s+(?:(?:for|from|on|as of)\s+)?(?:today|yesterday|yday|yester)\b/i.test(query) ||
+      /\b(?:today|yesterday|yday|yester)\s+(?:to|through|until)\s+/i.test(query)) return;
+  const today = /\btoday\b(?!\.\w)/i.test(query);
+  const yesterday = /\b(?:yesterday|yday|yester)\b(?!\.\w)/i.test(query);
+  if (today !== yesterday) return today ? "today" : "yesterday";
+}
+const DAY_WORDS = new Set(["today", "yesterday", "yday", "yester"].map(stem));
+
+// Quantity and question words can be useful clues, but should not dominate
+// the actual subject. Keep them for coverage and as a fallback.
+function questionHints(query, wanted) {
+  if (wanted.length > 32 || !prose(query) || !/\?|\b(?:who|when|why|where|what|which|how|did|have|could|can|should)\b/i.test(query)) return;
+  const phrases = query.match(/\b(?:how (?:many|much)(?: (?:different|distinct|total))?(?: (?:times|types|kinds|days|weeks|months|years|hours|minutes))?|in total|the (?:total )?(?:number|name) of|have i mentioned|did i mention|how (?:long|often))\b/gi);
+  const soft = new Set(terms((phrases || []).join(" ")));
+  const subject = wanted.filter(t => !soft.has(t));
+  if (!subject.length) return;
+  // Don't turn an open-ended recommendation into a personal history lookup.
+  if (/\b(?:recommend|recommendations?|suggest|suggestions?|advice|ideas|tips)\b/i.test(query)) return;
+  const personal = /\b(?:i|my|me|mine|we|our)\b/i.test(query) && !/\b(?:you|your)\b/i.test(query);
+  return { soft, subject: new Set(subject), personal };
+}
+
+// Prefer nearby topic terms over incidental mentions scattered through a
+// long exchange. In personal questions, distinguish the user's own account
+// from suggestions in a reply. Ordinary notes need no speaker labels.
+function passageBonus(content, { subject, personal }) {
+  const user = personal && /^User:\s*([\s\S]*?)(?:\nAssistant:|$)/i.exec(content);
+  const text = user ? user[1] : content;
+  const tokens = terms(text);
+  const positions = new Map();
+  let best = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const term = tokens[i];
+    if (!subject.has(term)) continue;
+    positions.set(term, i);
+    for (const [key, position] of positions) if (i - position > 16) positions.delete(key);
+    best = Math.max(best, positions.size);
+    if (best === subject.size) break;
+  }
+  const coverage = best / subject.size;
+  return (best >= 2 ? 0.28 * coverage : 0) + (user ? 0.8 * coverage : 0);
+}
+
+function dayRange(day, now) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (day === "yesterday") start.setDate(start.getDate() - 1);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return [start.getTime(), end.getTime()];
+}
+
+// A correction's UUID is provenance, never part of its search text.
+export function searchableContent(content) {
+  return content.replace(CORRECTION, "");
+}
+
+// Only explicit replacement evidence can hide a fact. A correction in a
+// different project or an inactive record must not suppress a visible note.
+function currentItems(items, docs, project, now) {
+  let size = 0, length = 0, temporal = false;
+  const replaced = new Map();
+  // Leave space for ordinary appends between full visibility passes.
+  const capacity = items.length + Math.max(64, Math.ceil(items.length / 16));
+  const visible = new Uint8Array(capacity);
+  const dates = new Float64Array(capacity);
+  const lengths = new Uint32Array(capacity);
+  let iso = true;
+  items.forEach((m, i) => {
+    if (m.valid_from || m.valid_until) temporal = true;
+    if (project && m.project_id && m.project_id !== project) return;
+    if (m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason ||
+        m.fact_status === "planned" || m.fact_status === "cancelled" ||
+        (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return;
+    const target = m.replaces || CORRECTION.exec(m.content)?.[1].toLowerCase();
+    if (target && target !== m.id) {
+      if (!replaced.has(target)) replaced.set(target, new Set());
+      replaced.get(target).add(m.project_id || "");
+    }
+    visible[i] = 1;
+    lengths[i] = docs[i].length;
+    // The coordinator emits fixed-width ISO UTC dates. Imported dates may
+    // use other formats, so keep the old locale comparator for those.
+    if (iso) {
+      const date = m.created_at;
+      const time = date === docs[i].date ? docs[i].time : isoTime(date);
+      if (Number.isFinite(time)) dates[i] = time;
+      else iso = false;
+    }
+  });
+  if (replaced.size) items.forEach((m, i) => {
+    if (replaced.get(m.id)?.has(m.project_id || "")) visible[i] = 0;
+  });
+  for (let i = 0; i < docs.length; i++) {
+    if (!visible[i]) continue;
+    size++;
+    length += docs[i].length;
+  }
+  return { dates: iso ? dates : null, lengths, visible, replaced, size, length, average: length / size || 1, temporal, items, project };
+}
+
+/** Rank items by their content. Each result has `similarity`: the share of the
+ * query's words found, 0 to 1, which the hooks compare with a threshold. */
+export function createSearch({ immutable = false } = {}) {
+  // The local coordinator replaces the array on every write. Mutable
+  // callers instead get a fresh visibility check on every search.
+  let snapshot;
+  const starts = new Map(), ends = new Map();
+  function addWord(index, key, word) {
+    const list = index.get(key);
+    if (list) list.push(word);
+    else index.set(key, [word]);
+  }
+  // For a one-edit query of length >= 5, including adjacent swaps,
+  // either the first two or last two UTF-16 units survive. Both prefix
+  // directions also share the first pair. Always verify with nearness.
+  function* candidates(q, typo) {
+    const start = q.slice(0, 2);
+    yield* starts.get(start) || [];
+    if (typo) for (const word of ends.get(q.slice(-2)) || []) {
+      if (!word.startsWith(start)) yield word;
+    }
+  }
+  // Postings refer to array positions, never memory IDs. The coordinator
+  // appends on save. Edits, reorders and removals invalidate the index.
+  const docs = [], postings = new Map(), repeated = new Set();
+  function clear() {
+    docs.length = 0;
+    postings.clear();
+    repeated.clear();
+    starts.clear();
+    ends.clear();
+    snapshot = undefined;
+  }
+  function append(item) {
+    const i = docs.length;
+    const all = terms(searchableContent(item.content));
+    const counts = new Map();
+    for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
+    for (const [word, count] of counts) {
+      if (count > 1) repeated.add(word);
+      const found = postings.get(word);
+      // Most names and IDs occur once. Store their offset directly.
+      if (found === undefined) {
+        postings.set(word, i);
+        if (word.length >= 4) {
+          addWord(starts, word.slice(0, 2), word);
+          addWord(ends, word.slice(-2), word);
+        }
+      } else if (typeof found === "number") postings.set(word, [found, i]);
+      else found.push(i);
+    }
+    docs.push({ content: item.content, counts, length: all.length, date: item.created_at, time: isoTime(item.created_at) });
+  }
+  return {
+    forget: clear,
+    // Only the coordinator knows the new array is exactly [...previous, item].
+    // A correction can affect older rows. Defer those and all temporal cases
+    // to the normal full visibility pass on the next query.
+    appended(previous, items) {
+      const view = snapshot;
+      const i = previous.length;
+      if (!immutable || view?.items !== previous || view.temporal || items.length !== i + 1 ||
+          docs.length !== i || i >= view.visible.length) return;
+      const item = items[i];
+      if (item.replaces || CORRECTION.test(item.content) || item.valid_from || item.valid_until ||
+          item.is_superseded || item.superseded_by || item.replaced_by || item.inactive_reason || item.fact_status) return;
+      append(item);
+      view.items = items;
+      if ((view.project && item.project_id && item.project_id !== view.project) ||
+          view.replaced.get(item.id)?.has(item.project_id || "")) return;
+      view.visible[i] = 1;
+      view.lengths[i] = docs[i].length;
+      view.length += docs[i].length;
+      view.size++;
+      view.average = view.length / view.size || 1;
+      if (view.dates && Number.isFinite(docs[i].time)) view.dates[i] = docs[i].time;
+      else view.dates = null;
+    },
+    /** Read memories ahead of the first query, a few at a time: the coordinator answers file claims in the same process. */
+    async warm(items, step = 50) {
+      if (docs.length) return;
+      for (let i = 0; i < items.length && docs.length === i; i += step) {
+        items.slice(i, i + step).forEach(append);
+        await new Promise((next) => setImmediate(next));
+      }
+    },
+    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false } = {}) {
+      const unique = [...new Set(terms(query, { query: true }))];
+      const telling = unique.filter((t) => !STOP.has(t));
+      const location = prose(query) && (LOCATION.test(query) || (/\bwhere\b/i.test(query) && ARTIFACT.test(query)));
+      const day = relativeDay(query);
+      const subject = location || day ? telling.filter(t =>
+        !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
+      const wanted = subject.length ? subject : telling.length ? telling : unique;
+      if (!wanted.length || !items.length) return [];
+      const hints = questionHints(query, wanted);
+      if (!immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
+        if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
+        while (docs.length < items.length) append(items[docs.length]);
+        snapshot = currentItems(items, docs, project, now);
+      }
+      const { dates, lengths, visible, size, average } = snapshot;
+      if (!size) return [];
+      const eligible = offsets => typeof offsets === "number" ? (visible[offsets] ? [offsets] : [])
+        : size === docs.length ? offsets : offsets.filter(i => visible[i]);
+      // Rank is synchronous. Reuse the scratch space for the next query.
+      const scores = (snapshot.scores ??= new Float64Array(visible.length)).subarray(0, docs.length);
+      const matched = (snapshot.matched ??= new Float64Array(visible.length)).subarray(0, docs.length);
+      scores.fill(0);
+      matched.fill(0);
+      for (const q of wanted) {
+        let word = q, weight = 1, near;
+        let hits = eligible(postings.get(q) ?? []);
+        if (!hits.length) {
+          if (q.length < 4) continue;
+          const allowTypo = q.length >= 5 && /^\p{L}+$/u.test(q);
+          for (const candidate of candidates(q, allowTypo)) {
+            const w = nearness(q, candidate, allowTypo);
+            if (!w) continue;
+            const matches = eligible(postings.get(candidate));
+            if (!matches.length) continue;
+            if (!near && !hits.length) {
+              word = candidate;
+              weight = w;
+              hits = matches;
+              continue;
+            }
+            // Several spellings can occur in one document.
+            if (!near) {
+              near = new Map([[word, weight]]);
+              hits = new Set(hits);
+            }
+            near.set(candidate, w);
+            for (const i of matches) hits.add(i);
+          }
+          if (near) hits = [...hits];
+          if (!hits.length) continue;
+        }
+        const rarity = Math.log(1 + (size - hits.length + 0.5) / (hits.length + 0.5)) * (hints?.soft.has(q) ? 0.25 : 1);
+        const single = !repeated.has(word);
+        for (let j = 0; j < hits.length; j++) {
+          const i = hits[j];
+          let count = 0;
+          if (!near) count = single ? weight : docs[i].counts.get(word) * weight;
+          else {
+            // Keep the original term order for floating-point ties.
+            weight = 0;
+            for (const [term, n] of docs[i].counts) {
+              const w = near.get(term);
+              if (!w) continue;
+              count += n * w;
+              weight = Math.max(weight, w);
+            }
+          }
+          scores[i] += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * lengths[i] / average));
+          matched[i] += weight;
+        }
+      }
+      // Apply the project boost over the full score range before selecting hits.
+      if (project) {
+        let low = Infinity, high = 0;
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          low = Math.min(low, scores[i]);
+          high = Math.max(high, scores[i]);
+        }
+        for (let i = 0; i < scores.length; i++) {
+          if (scores[i] && items[i].project_id === project) {
+            scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
+          }
+        }
+      }
+      // Fuse partial BM25 matches and cosine on comparable scales. Keep
+      // full lexical coverage first, and never resurrect a hidden note.
+      if (semantic) {
+        let peak = 0;
+        for (const score of scores) if (score > peak) peak = score;
+        for (let i = 0; i < docs.length; i++) {
+          if (!visible[i]) continue;
+          const cosine = semantic[i];
+          const meaning = cosine > SEMANTIC_FLOOR ? Math.min(1, cosine) : 0;
+          if (!scores[i] && !meaning) continue;
+          const exact = matched[i] === wanted.length;
+          // A cosine just above the acceptance threshold should contribute
+          // only a small boost, not a discontinuous half of the BM25 range.
+          const boost = meaning ? (meaning - SEMANTIC_FLOOR) / (1 - SEMANTIC_FLOOR) : 0;
+          scores[i] = (exact ? 3 : 0) + scores[i] / (peak || 1) + boost
+            + (project && items[i].project_id === project ? 0.1 : 0);
+          if (!matched[i]) matched[i] = meaning * wanted.length;
+        }
+      }
+      // Only rerank eligible hits. Keep similarity as lexical coverage for
+      // hooks, and preserve the gap between full and partial hybrid matches.
+      let datedExact;
+      if ((location || day) && subject.length) {
+        const range = day && dayRange(day, now);
+        for (let i = 0; i < scores.length; i++) {
+          if (!scores[i]) continue;
+          let bonus = 0;
+          if (location && (docs[i].hasPath ??= PATH.test(docs[i].content))) bonus += 0.35;
+          if (range) {
+            const time = dates ? dates[i] : Date.parse(items[i].created_at);
+            if (time >= range[0] && time < range[1]) {
+              // For a complete lexical match the requested calendar day is
+              // more specific than term frequency. Keep other days as fallback.
+              if (matched[i] === wanted.length && (!semantic || scores[i] >= 3)) {
+                (datedExact ??= new Set()).add(i);
+              }
+              bonus += 0.45;
+            }
+          }
+          scores[i] += bonus * (semantic ? 1 : scores[i]);
+        }
+      }
+      const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
+        || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
+      const count = hints && limit > 0 ? Math.max(20, limit) : limit;
+      const hits = distinct ? distinctHits(items, scores, count, compare) : bestHits(scores, count, compare);
+      if (hints && hits.length > 1) {
+        const candidates = hits.slice(0, 20);
+        const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints)]));
+        candidates.sort((a, b) => {
+          if (datedExact?.has(a) !== datedExact?.has(b)) return compare(a, b);
+          if (semantic) {
+            if ((scores[a] >= 3) !== (scores[b] >= 3)) return compare(a, b);
+            return (scores[b] + bonus.get(b)) - (scores[a] + bonus.get(a)) || compare(a, b);
+          }
+          return scores[b] * (1 + bonus.get(b)) - scores[a] * (1 + bonus.get(a)) || compare(a, b);
+        });
+        hits.splice(0, candidates.length, ...candidates);
+      }
+      return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
+    },
+  };
+}
+
+// Grow the shortlist only when duplicate copies would hide a distinct hit.
+// Retain the best-ranked copy, with its own ID, in each project.
+function distinctHits(items, scores, limit, compare) {
+  let count = limit;
+  for (;;) {
+    const ranked = bestHits(scores, count, compare);
+    const hits = [], seen = new Set();
+    for (const i of ranked) {
+      const key = JSON.stringify([items[i].project_id || "", searchableContent(items[i].content)]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hits.push(i);
+      if (hits.length >= limit) return hits;
+    }
+    if (ranked.length < count || count >= items.length || !Number.isInteger(count) || count <= 0) return hits;
+    count = Math.min(count * 2, items.length);
+  }
+}
+
+// Keep the worst retained hit at the root, so most candidates cost one
+// comparison. Scan newest insertions first for append-only histories.
+// The comparator includes the original position to preserve stable ties.
+function bestHits(scores, limit, compare) {
+  const hits = [];
+  if (!Number.isInteger(limit) || limit <= 0 || limit >= scores.length) {
+    for (let i = 0; i < scores.length; i++) if (scores[i]) hits.push(i);
+    return hits.sort(compare);
+  }
+  for (let i = scores.length - 1; i >= 0; i--) {
+    if (!scores[i]) continue;
+    if (hits.length < limit) {
+      hits.push(i);
+      // A descending array is already a max heap.
+      if (hits.length === limit) hits.sort((a, b) => compare(b, a));
+      continue;
+    }
+    if (compare(i, hits[0]) >= 0) continue;
+    let parent = 0;
+    while (2 * parent + 1 < limit) {
+      let worse = 2 * parent + 1;
+      if (worse + 1 < limit && compare(hits[worse + 1], hits[worse]) > 0) worse++;
+      if (compare(i, hits[worse]) >= 0) break;
+      hits[parent] = hits[worse];
+      parent = worse;
+    }
+    hits[parent] = i;
+  }
+  return hits.sort(compare);
+}

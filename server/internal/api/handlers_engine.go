@@ -1,7 +1,11 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package api
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -157,12 +161,23 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	resp, err := s.engine.Search(r.Context(), search, a.TenantID)
+	searchCtx, timings := engine.WithTimings(r.Context())
+	searchStart := time.Now()
+	resp, err := s.engine.Search(searchCtx, search, a.TenantID)
+	if busy(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("search", "err", err)
 		httpError(w, http.StatusInternalServerError, "Search operation failed")
 		return
 	}
+	// Per-stage times, so a slow recall shows where it spent the time (#492).
+	stages := timings.Header()
+	if stages != "" {
+		stages += ", "
+	}
+	w.Header().Set("Server-Timing", stages+fmt.Sprintf("search;dur=%.1f", float64(time.Since(searchStart).Microseconds())/1000))
 	metrics.SearchesTotal.Inc()
 	s.audit(r, a, "memory.search", nil)
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)
@@ -313,6 +328,9 @@ func (s *Server) memoryGraph(w http.ResponseWriter, r *http.Request) {
 	a := agentFrom(r)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	g, err := s.engine.MemoryGraph(r.Context(), a.ID, a.TenantID, limit)
+	if busy(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("memory graph", "err", err)
 		httpError(w, http.StatusInternalServerError, "Failed to load memory graph")
@@ -365,9 +383,12 @@ func (s *Server) reason(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, a, "mee.reason", nil)
 	res, err := s.engine.Reason(r.Context(), a.ID, a.TenantID, req.Query, project)
+	if busy(w, err) { // Reason searches too (Codex on #521)
+		return
+	}
 	if err != nil {
 		slog.Error("reason", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	s.recordUsage(r, a, extension.MetricQueries, 1)
@@ -392,7 +413,7 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("resolve", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -404,7 +425,7 @@ func (s *Server) evolve(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.Evolve(r.Context(), a.ID, a.TenantID)
 	if err != nil {
 		slog.Error("evolve", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -424,7 +445,7 @@ func (s *Server) timeline(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("timeline", "err", err)
-		httpError(w, http.StatusInternalServerError, err.Error())
+		serverError(w, err, "Internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, tl)
@@ -437,4 +458,15 @@ func perSession(v string) int {
 		return 0
 	}
 	return min(n, 50)
+}
+
+// busy answers a search that waited its whole turn for a slot (#520): 503 with
+// Retry-After, so clients back off instead of piling on.
+func busy(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, engine.ErrBusy) {
+		return false
+	}
+	w.Header().Set("Retry-After", "1")
+	httpError(w, http.StatusServiceUnavailable, "Search is busy; retry in a second")
+	return true
 }

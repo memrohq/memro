@@ -1,3 +1,6 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package engine
 
 import (
@@ -9,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/metrics"
 )
@@ -54,7 +59,7 @@ func (e *Engine) LinkOnSave(ctx context.Context, m *domain.Memory, cfg LinkerCon
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := e.linkEntities(ctx, m, cfg); err != nil {
+	if err := linkEntities(ctx, e.pool, m, cfg, nil, ""); err != nil {
 		slog.Warn("save-time graph linking failed (best-effort)", "memory_id", m.ID, "err", err)
 	}
 }
@@ -71,7 +76,27 @@ type candidateMemory struct {
 	ProjectID    *string
 }
 
-func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerConfig) error {
+type linkDB interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+// The synchronous path keeps the existing save budget. Upkeep also uses the
+// stored vector, once available, without requesting another embedding.
+func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, collect func(uuid.UUID, uuid.UUID, float32, json.RawMessage), model string) error {
+	// In updates-only mode a paragraph can only produce a possible update.
+	// possibleUpdateScope requires a shared project or matching dated titles.
+	// Without either on this side no candidate can qualify. Full graph mode
+	// still needs the lookup for shared entity associations.
+	if cfg.UpdatesOnly {
+		if !candidateConfirmed(m.FactStatus, "") {
+			return nil
+		}
+		if (m.ProjectID == nil || *m.ProjectID == "") && hasDecisionParagraph(m.Content) && !titleDate.MatchString(m.Content) {
+			return nil
+		}
+	}
+
 	var specificTags []string
 	for _, tag := range m.EntityTags {
 		t := strings.ToLower(strings.TrimSpace(tag))
@@ -87,7 +112,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	}
 	evidence := readDecisionEvidence(m.Content)
 	words := ftsWords(m.Content, evidence.known, evidence.replacements...)
-	if len(specificTags) == 0 && words == "" {
+	if collect == nil && len(specificTags) == 0 && words == "" {
 		return nil
 	}
 
@@ -106,17 +131,31 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 	// supersedes an older one; never their global or profile memories.
 	const whose = `((agent_id = $1 AND tenant_id = $2)
 			   OR ($8::uuid IS NOT NULL AND $7::text IS NOT NULL AND team_id = $8 AND project_id = $7 AND memory_type <> 'profile'))`
-	rows, err := e.pool.Query(ctx, `
+	sql := `
 		SELECT id, content, created_at, document_date, event_date, entity_tags,valid_from,valid_until,COALESCE(fact_status,'') AS fact_status,agent_id,project_id
 		FROM memories
-		WHERE `+whose+` AND id != $3
+		WHERE ` + whose + ` AND id != $3
 		  AND ($7::text IS NULL OR project_id IS NULL OR project_id = $7)
 		  AND (entity_tags && $4::text[] OR to_tsvector('english', content) @@ to_tsquery('english', NULLIF($6, '')))
 		ORDER BY COALESCE(ts_rank(to_tsvector('english', content), to_tsquery('english', NULLIF($6, '')), 32), 0) DESC,
 		         (project_id IS NOT DISTINCT FROM $7::text) DESC,
 		         COALESCE(entity_tags && $4::text[], false) DESC,
 		         created_at DESC, id
-		LIMIT $5`, m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID)
+		LIMIT $5`
+	args := []any{m.AgentID, m.TenantID, m.ID, specificTags, maxCand, words, m.ProjectID, m.TeamID}
+	if collect != nil {
+		// Keep the immediate ADR 0044/0045 behavior above. Automatic upkeep
+		// only considers the same owner, project and sharing boundary.
+		sql = neighbourSQL
+		subject := ""
+		if !hasDecisionParagraph(m.Content) {
+			if slots := factSlots(cleanText(m.Content)); len(slots) > 0 {
+				subject = slots[0].subj
+			}
+		}
+		args = append(args, subject, model)
+	}
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return err
 	}
@@ -151,7 +190,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 		// restates it (not for episodes: a repeated event is a second event).
 		long := hasDecisionParagraph(m.Content) || hasDecisionParagraph(cand.Content)
 		if long && candidateConfirmed(m.FactStatus, cand.FactStatus) {
-			linked, err := e.linkPossibleUpdate(ctx, m, cand, evidence)
+			linked, err := linkPossibleUpdate(ctx, db, m, cand, evidence)
 			if err != nil {
 				return err
 			}
@@ -177,7 +216,11 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 				"confidence":      conf,
 				"shared_entities": shared,
 			})
-			if err := e.insertEdge(ctx, m.TenantID, newerID, olderID, domain.RelUpdates, conf, meta, m.AgentID); err != nil {
+			if collect != nil {
+				collect(newerID, olderID, conf, meta)
+				continue
+			}
+			if err := insertEdge(ctx, db, m.TenantID, newerID, olderID, domain.RelUpdates, conf, meta, m.AgentID); err != nil {
 				return err
 			}
 			metrics.GraphEdgesCreated.WithLabelValues("updates").Inc()
@@ -195,7 +238,7 @@ func (e *Engine) linkEntities(ctx context.Context, m *domain.Memory, cfg LinkerC
 				"basis":           "entity",
 				"shared_entities": shared,
 			})
-			if err := e.insertEdge(ctx, m.TenantID, srcID, tgtID, domain.RelAssociated, edgeConf, meta, m.AgentID); err != nil {
+			if err := insertEdge(ctx, db, m.TenantID, srcID, tgtID, domain.RelAssociated, edgeConf, meta, m.AgentID); err != nil {
 				return err
 			}
 			metrics.GraphEdgesCreated.WithLabelValues("associated").Inc()
@@ -255,7 +298,7 @@ func candidateConfirmed(a, b string) bool {
 	return (a == "" || a == "confirmed") && (b == "" || b == "confirmed")
 }
 
-func (e *Engine) linkPossibleUpdate(ctx context.Context, m *domain.Memory, candidate candidateMemory, evidence decisionEvidence) (bool, error) {
+func linkPossibleUpdate(ctx context.Context, db linkDB, m *domain.Memory, candidate candidateMemory, evidence decisionEvidence) (bool, error) {
 	// Both references must be reviewable by the account that owns the
 	// candidate. Cross-account review is a separate permission decision.
 	if candidate.AgentID != m.AgentID {
@@ -279,7 +322,7 @@ func (e *Engine) linkPossibleUpdate(ctx context.Context, m *domain.Memory, candi
 	// Use the existing association type so a candidate cannot suppress facts
 	// through the updates path. The basis distinguishes it at review time.
 	meta, _ := json.Marshal(map[string]string{"basis": possibleUpdateBasis})
-	tag, err := e.pool.Exec(ctx, `
+	tag, err := db.Exec(ctx, `
 		INSERT INTO memory_relations (id, tenant_id, source_memory_id, target_memory_id, relation_type, confidence, metadata, created_by)
 		VALUES ($1, $2, $3, $4, 'associated', $5, $6, $7)
 		ON CONFLICT (source_memory_id, target_memory_id, relation_type) DO UPDATE
@@ -292,8 +335,8 @@ func (e *Engine) linkPossibleUpdate(ctx context.Context, m *domain.Memory, candi
 	return err == nil, err
 }
 
-func (e *Engine) insertEdge(ctx context.Context, tenantID uuid.UUID, src, tgt uuid.UUID, rel domain.RelationType, conf float32, meta json.RawMessage, createdBy string) error {
-	_, err := e.pool.Exec(ctx, `
+func insertEdge(ctx context.Context, db linkDB, tenantID uuid.UUID, src, tgt uuid.UUID, rel domain.RelationType, conf float32, meta json.RawMessage, createdBy string) error {
+	_, err := db.Exec(ctx, `
 		INSERT INTO memory_relations (id, tenant_id, source_memory_id, target_memory_id, relation_type, confidence, metadata, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (source_memory_id, target_memory_id, relation_type) DO NOTHING`,

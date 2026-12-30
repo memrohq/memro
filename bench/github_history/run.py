@@ -1,3 +1,6 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 """GitHub history benchmark: does Memro's GitHub connector save a coding agent
 tokens when it answers questions about a repo's past, compared with the gh CLI?
 

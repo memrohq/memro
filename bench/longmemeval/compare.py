@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Compare two LongMemEval runs: per-category deltas, retrieval recall deltas,
 and questions flipped wrong->right or right->wrong.
 
