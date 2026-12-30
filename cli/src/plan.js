@@ -18,10 +18,10 @@ function cleanPath(value) {
 /** Resolve plan paths to repo-relative paths, rejecting paths outside the repo. */
 export function normalizePlanPaths(paths, cwd = process.cwd()) {
   const root = path.resolve(cwd);
+  // Only planRoots parses CLI delimiters. Resolved file names can contain commas.
   return [...new Set((Array.isArray(paths) ? paths : [paths])
-    .flatMap((value) => String(value || "").split(","))
     .map((value) => {
-      let file = value.trim();
+      let file = String(value || "").trim();
       if (!file) return "";
       if (path.isAbsolute(file)) {
         const relative = path.relative(root, path.resolve(file));
@@ -53,7 +53,6 @@ export function planRoots(paths, cwd = process.cwd()) {
       input = end < 0 ? "" : input.slice(end + 1).trimStart();
       if (!value) continue;
       const requested = path.resolve(cwd, value);
-      if (workspace && !inside(workspace, requested)) throw new Error(`${value} is outside the current Git workspace.`);
       // Resolve aliases even above Git checkouts. Stop at dangling links so
       // realpath rejects them instead of treating them as ordinary new files.
       let existing = requested;

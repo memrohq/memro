@@ -245,6 +245,12 @@ test("plans above Git group aliases by real checkout and reject dangling links",
   fs.mkdirSync(path.join(b, "src"));
   const kind = process.platform === "win32" ? "junction" : "dir";
   fs.symlinkSync(b, path.join(home, "alias"), kind);
+  assert.deepEqual(planRoots([path.join(home, "alias/new.js")], b), new Map([[b, [path.join(b, "new.js")]]]));
+  const legacy = path.join(b, "src,legacy");
+  fs.mkdirSync(legacy);
+  fs.symlinkSync(legacy, path.join(b, "compat"), kind);
+  const paths = normalizePlanPaths(planRoots(["compat/new.js"], b).get(b), b);
+  assert.deepEqual(decodePlan(encodePlan({ paths })).paths, ["src,legacy/new.js"]);
   fs.symlinkSync(path.join(b, "src"), path.join(a, "link"), kind);
   assert.deepEqual(planRoots(["a/link/y", "alias/x", "b/z"], home),
     new Map([[b, [path.join(b, "src/y"), path.join(b, "x"), path.join(b, "z")]]]));
