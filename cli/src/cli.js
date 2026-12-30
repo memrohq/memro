@@ -1676,10 +1676,10 @@ async function planIn(opts, cwd) {
   const order = planFileOrder(overlaps, claims, repo, planRepo);
   for (const row of overlaps) {
     const details = row.overlaps.map((x) => `${x.planned} overlaps ${x.with_path}`).join(", ");
-    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}.`);
+    console.log(`Memro plan overlap with ${row.session}${row.branch ? ` on ${row.branch}` : ""}: ${details}. Coordinate via memro send.`);
   }
   if (order.length) console.log(order.join("\n"));
-  else if (overlaps.length) console.log("Work on another part first or coordinate via memro send.");
+  else if (overlaps.length) console.log("Work on another part first.");
 }
 
 /** List, edit or delete the repo's rules in .memro/rules.md, the ones every

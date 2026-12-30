@@ -214,11 +214,14 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
     : input.hook_event_name === "SessionEnd" ? SESSION_END_BUDGET_MS
       : ["PreToolUse", "PostToolUse"].includes(input.hook_event_name) ? TOOL_EVENT_BUDGET_MS : EVENT_BUDGET_MS;
   let timer;
-  const late = new Promise((done) => { timer = setTimeout(() => done(LATE), Math.max(1, Math.floor(budgetMs * 0.8))); });
+  const delivery = new AbortController();
+  const late = new Promise((done) => {
+    timer = setTimeout(() => { delivery.abort(); done(LATE); }, Math.max(1, Math.floor(budgetMs * 0.8)));
+  });
   // Start after arming the deadline. Several legacy sync probes can block the
   // event loop briefly; their configured child-process timeouts remain the cap.
   const started = Date.now();
-  const full = Promise.resolve().then(() => handle(input, cfg, tool));
+  const full = Promise.resolve().then(() => handle(input, cfg, tool, undefined, delivery.signal));
   let outcome = input.hook_event_name === "UserPromptSubmit" ? "prompt-over-budget" : `${input.hook_event_name || "hook"}-over-budget`;
   try {
     const out = await Promise.race([full, late]);
@@ -1816,7 +1819,7 @@ async function behindAsync(cwd, session) {
 
 
 /** What to print for one hook event: a hook response, or null to stay silent. */
-export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
+export async function handle(input, cfg, tool = "claude-code", workspaceFor, deliverySignal) {
   if (!TOOLS[tool]) return null;
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
@@ -1868,6 +1871,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
       await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
     if (await releaseFiles(cfg, session, { all: true, ending }) === false || resumedSince(readState(session), ending)) return null;
     fs.rmSync(seenFile(session), { force: true });
+    fs.rmSync(coordination.adviceFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
     fs.rmSync(notesFile(session), { force: true });
     fs.rmSync(fileReceipts(session), { force: true });
@@ -2001,6 +2005,9 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor) {
     canDeliver ? fetchInbox(cfg, session, TIMEOUT_MS) : [],
     canDeliver && event === "PostToolUse" ? waitingTasks(cfg, session, tool, input.cwd).catch(() => "") : "",
   ]);
+  // The client has already received the fallback. Do not acknowledge
+  // messages or conflict advice in a discarded tool response.
+  if (deliverySignal?.aborted) return handled;
   // The local monitor can publish a conflict without posting an inbox message.
   // Never consume advice on a status update or a tool awaiting permission.
   const h = handled?.hookSpecificOutput;

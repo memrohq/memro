@@ -24,7 +24,7 @@ process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, sharesIntents, turnLines, workingNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, testsDecideExit, whereOf } = await import("../src/hook.js");
-const { writeState, setConflicts } = await import("../src/status.js");
+const { readState, writeState, setConflicts } = await import("../src/status.js");
 const { gitWriteTargets, ownedWorktreeWrite } = await import("../src/conflicts.js");
 const { HOOK_FILE, checkHooks, hookSettingsFile, installHooks, nodeCommand, nodeDir, removeHooks } = await import("../src/clients.js");
 
@@ -324,6 +324,36 @@ test("a cached conflict reaches an active Codex once, even without an inbox mess
   assert.equal(first.systemMessage, undefined);
   assert.doesNotMatch(JSON.stringify(await handle(post, cfg, "codex")), /format\.js/);
   assert.doesNotMatch(JSON.stringify(await handle(ev("UserPromptSubmit"), cfg, "codex")), /format\.js/);
+});
+
+test("a timed-out tool cannot consume a late prediction", async () => {
+  const message = { id: "late", session_id: "codex:peer", intent: "Memro predicts a real merge conflict in repo/late.js:3-5. Work elsewhere." };
+  const input = ev("PostToolUse", { tool_name: "Read" });
+  const respond = inbox([message]);
+  let release;
+  const gate = new Promise(done => { release = done; });
+  serve(async route => {
+    if (route === "/coordination/active") await gate;
+    return respond(route);
+  });
+  assert.equal(await run(input, cfg, "claude-code", 20), null);
+  release();
+  await new Promise(done => setImmediate(done));
+  serve(respond);
+  const next = await run(input, cfg, "claude-code", 10000);
+  assert.match(next?.hookSpecificOutput?.additionalContext ?? "", /late\.js:3-5/);
+});
+
+test("a stale status write cannot undo delivery of a cached conflict", async () => {
+  serve(inbox([]));
+  const input = ev("PreToolUse", { tool_name: "Read" });
+  const session = sessionOf(input);
+  await handle(input, cfg);
+  setConflicts(session, [{ with: "codex:peer", files: [{ path: "repo/seen.js", lines: "1-2" }] }]);
+  const stale = readState(session);
+  assert.match((await handle(input, cfg)).hookSpecificOutput.additionalContext, /seen\.js/);
+  writeState(session, stale);
+  assert.doesNotMatch(JSON.stringify(await handle(input, cfg)), /seen\.js/);
 });
 
 test("status events and denied edits leave the prediction for a deliverable hook", async () => {

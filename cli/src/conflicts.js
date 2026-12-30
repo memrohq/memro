@@ -1090,6 +1090,9 @@ async function detectCloudConflicts({ input, cfg, session, claims, publishStatus
 }
 
 const sessionKey = (session) => String(session || "unknown").replace(/[^\w-]/g, "_");
+// Status writers may finish out of order. Keep delivery receipts separate
+// so publishing an older status snapshot cannot undo a delivered warning.
+export const adviceFile = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-seen-${sessionKey(session)}.json`);
 const cloudScanLock = (session) => path.join(memroHome(), ".memro", "hooks", `conflict-scan-${sessionKey(session)}.lock`);
 
 // Older workers also posted a second copy from "memro-conflicts".
@@ -1124,14 +1127,27 @@ export function conflictAdvice(session, notices) {
     const details = files.map((f) => `${f.path}:${f.lines.join(",")}`).join(", ");
     pending.set(peer, { signature: conflictSignature(files), details });
   }
-  const seen = new Map(state.conflict_advice_seen || []);
+  if (!pending.size) return "";
+  const file = adviceFile(session);
+  let seen;
+  try { seen = new Map(JSON.parse(fs.readFileSync(file, "utf8"))); }
+  catch { seen = new Map(state.conflict_advice_seen || []); } // migrate old hooks
   const notes = [];
   for (const [peer, { signature, details, branch }] of pending) {
     if (seen.get(peer) === signature) continue;
     seen.set(peer, signature);
     notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
   }
-  if (notes.length) writeState(session, { ...state, conflict_advice_seen: [...seen].slice(-200) });
+  if (notes.length) {
+    const tmp = file + "." + crypto.randomUUID();
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    }
+  }
   return notes.join("\n");
 }
 
