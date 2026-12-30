@@ -23,6 +23,12 @@ Tell one agent “We decided to use integer cents for all prices to avoid roundi
 
 Other local stdio MCP clients in this terminal can run `node "$HOME/.memro/acode/memory.cjs" shop` with an absolute script path in JSON. The server exposes **remember** and **recall**. No daemon, listening port or npm dependencies are required for the helper.
 
+## Notes for the open file
+
+With a file open, launch **Memro: Project memory**. Check the project name first. Tap **Notes for this file** to find recent matching notes and rules that mention the filename. The search uses the filename alone, so two files with the same name can share results. In cloud mode, **Search Cloud for this filename** sends the filename to Memro.
+
+Select text in the editor before opening the panel to use **Remember selection**. Review the filename and text, remove secrets, then save or cancel. Notes are limited to 4,000 characters. Local saves go to the selected project on this phone, including linked terminal storage when enabled. In cloud mode, **Save to Memro Cloud** sends the reviewed note to the selected cloud project. Opening the panel alone sends neither the filename nor the selection to the cloud.
+
 ## Privacy
 
 Notes are plain text in Acode storage or the linked Alpine environment. Clearing app data or resetting Alpine can erase them. Only use trusted plugins and agents. Your model provider can receive recent notes and tool results. Keep secrets out of memories. Project names separate notes, not access permissions.

@@ -16,6 +16,7 @@ class Element {
   remove() { this.children = []; }
   setAttribute() {}
   showModal() {}
+  focus() {}
   click() { return this.onclick(); }
   all() { return [this, ...this.children.flatMap(n => n.all())]; }
 }
@@ -100,4 +101,117 @@ test('Acode lifecycle, project scope, recall, save, messaging and disconnect', a
   assert.equal(new URL(calls.at(-1).url).searchParams.get('project_id'), 'notes-project');
   unload();
   assert.equal(command, null);
+});
+
+function editorPanel(editorManager) {
+  const body = new Element();
+  const notes = new Map();
+  const calls = [];
+  let command, receipt = {};
+  const acode = {
+    require: () => ({ addCommand(c) { command = c; } }),
+    setPluginInit(_, fn) { fn(); }, setPluginUnmount() {}
+  };
+  const http = { sendRequest(url, options, success) {
+    calls.push({ url, ...options });
+    const data = url.endsWith('/memory') ? receipt : {
+      results: [{ content: 'Use UTC in time.js' }, { content: 'Ignore other.js' },
+        { content: 'runtime.js' }, { content: 'time.js.map' }, { content: 'Read src/time.js.' },
+        { content: 'Different time.js', project_id: 'other' }]
+    };
+    success({ status: 200, data: JSON.stringify(data) });
+  } };
+  vm.runInNewContext(readFileSync(new URL('index.js', import.meta.url), 'utf8'), {
+    acode, editorManager, setTimeout, clearTimeout, crypto, TextEncoder, URLSearchParams,
+    localStorage: { getItem: k => notes.get(k), setItem: (k, v) => notes.set(k, v) },
+    cordova: { plugin: { http } }, document: { body, createElement: () => new Element() }
+  });
+  const find = text => body.all().find(n => n.textContent === text);
+  const field = text => find(text).children[0];
+  command.exec();
+  return { find, field, calls, notes, confirm() { receipt = { id: 'memory-id' }; } };
+}
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+test('local file notes use the CodeMirror selection, respect cancel and stay in the chosen project', async () => {
+  const doc = 'before π cents after';
+  const { find, field, calls, notes } = editorPanel({
+    activeFile: { filename: '/private/shop/prices.js' },
+    editor: { state: { selection: { main: { from: 7, to: 14 } },
+      doc: { sliceString: (from, to) => doc.slice(from, to) } } }
+  });
+  field('Local project').value = 'shop';
+  await find('Open local memory').click();
+  await find('Remember selection').click();
+  const draft = field('Review the note for shop. Remove secrets before saving.');
+  assert.equal(draft.value, 'prices.js\nπ cents');
+  await find('Cancel').click();
+  assert.equal(draft.value, '');
+  const key = 'co.memro.memory.v2.notes.shop';
+  assert.ok(!notes.has(key));
+  await find('Remember selection').click();
+  draft.value += ' <b>only</b>';
+  await find('Save to this project').click();
+  assert.equal(JSON.parse(notes.get(key))[0].content, 'prices.js\nπ cents <b>only</b>');
+  notes.set(key, JSON.stringify([...JSON.parse(notes.get(key)),
+    { content: 'other.js rule', created_at: new Date().toISOString() }]));
+  await find('Notes for this file').click();
+  await tick();
+  assert.ok(find('prices.js\nπ cents <b>only</b>'));
+  assert.ok(!find('other.js rule'));
+  await find('Switch project').click();
+  field('Local project').value = 'other';
+  await find('Open local memory').click();
+  await find('Notes for this file').click();
+  await tick();
+  assert.ok(find('No matching memories.'));
+  assert.equal(calls.length, 0);
+});
+
+test('cloud actions disclose only the requested filename and the reviewed Ace selection', async () => {
+  const { find, field, calls, confirm } = editorPanel({
+    activeFile: { filename: 'C:\\private\\time.js' }, editor: { getSelectedText: () => 'remove me' }
+  });
+  await find('Use Memro Cloud').click();
+  field('Memro API key').value = 'fake-key';
+  field('host/owner/repo or .memro/project ID').value = 'shop';
+  field('Use the literal value from .memro/project').checked = true;
+  await find('Connect to Cloud').click();
+  await tick();
+  await find('Remember selection').click();
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(JSON.stringify(calls), /private|time\.js|remove me/);
+  await find('Search Cloud for this filename').click();
+  await tick();
+  const params = new URL(calls[1].url).searchParams;
+  assert.equal(params.get('query'), 'time.js');
+  assert.equal(params.get('project_id'), 'shop');
+  assert.ok(find('Use UTC in time.js'));
+  assert.ok(!find('Ignore other.js'));
+  assert.ok(find('Read src/time.js.'));
+  assert.ok(!find('runtime.js'));
+  assert.ok(!find('time.js.map'));
+  assert.ok(!find('Different time.js'));
+  const draft = field('Review the note for shop. Remove secrets before saving.');
+  assert.equal(draft.value, 'time.js\nremove me');
+  draft.value = 'time.js uses UTC';
+  await find('Save to Memro Cloud').click();
+  assert.ok(find('Could not confirm the save. Search your notes before retrying.'));
+  assert.equal(draft.value, 'time.js uses UTC');
+  confirm();
+  await find('Save to Memro Cloud').click();
+  assert.equal(calls[3].url, 'https://api.memro.co/memory');
+  assert.deepEqual({ ...calls[3].data }, { content: 'time.js uses UTC', project_id: 'shop', memory_type: 'semantic' });
+  assert.doesNotMatch(JSON.stringify(calls), /private|remove me/);
+  assert.ok(find('Saved to shop.'));
+  assert.equal(draft.value, '');
+});
+
+test('large selections are neither copied nor truncated', async () => {
+  const { find } = editorPanel({ activeFile: { filename: 'large.txt' },
+    editor: { state: { selection: { main: { from: 0, to: 5000 } },
+      doc: { sliceString() { assert.fail('copied entire document'); } } } } });
+  await find('Open local memory').click();
+  assert.ok(find('Notes for this file'));
+  assert.ok(!find('Remember selection'));
 });
