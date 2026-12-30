@@ -8,14 +8,26 @@ import { createHash } from "node:crypto";
 const list = value => Array.isArray(value) ? value : [];
 const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir>]";
 
-function openPRs(repo) {
+// GitHub can report the base as it was at the last PR event. Look up the
+// target ref separately so a rehearsal cannot silently use yesterday's tip.
+function currentTarget(repo, target) {
+  const ref = target.split("/").map(encodeURIComponent).join("/");
+  const res = spawnSync("gh", ["api", "--hostname", "github.com",
+    "repos/" + repo + "/git/ref/heads/" + ref, "--jq", ".object.sha"],
+    { encoding: "utf8", timeout: 30000 });
+  const tip = res.stdout?.trim();
+  if (res.status !== 0 || !/^[a-f0-9]{40}$/.test(tip)) throw new Error("Could not verify the current target branch on GitHub.");
+  return tip;
+}
+
+function openPRs(repo, target) {
   const fields = "number,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,isDraft,createdAt,changedFiles,files";
   const res = spawnSync("gh", ["pr", "list", "--repo", "github.com/" + repo, "--state", "open",
     "--limit", "501", "--json", fields], { encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024 });
   if (res.status !== 0) throw new Error("Could not list pull requests. Check gh auth status and repository access.");
   const rows = JSON.parse(res.stdout);
   if (rows.length > 500) throw new Error("More than 500 open pull requests. Cannot order a partial stack.");
-  return rows;
+  return { prs: rows, targetTip: currentTarget(repo, target) };
 }
 
 export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = openPRs, call }) {
@@ -34,15 +46,17 @@ export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = open
   const repoID = createHash("sha256").update("github.com/" + repo.replace(/\.git$/, "")).digest("hex");
   const taskRepo = flags.get("--task-repo") || repoID;
   const target = flags.get("--target") || "main";
+  if (target.split("/").some(part => !part || part === "." || part === "..") ||
+      spawnSync("git", ["check-ref-format", "refs/heads/" + target]).status !== 0) throw new Error(usage);
   const tasks = await call("?repo=" + encodeURIComponent(taskRepo));
   if (!Array.isArray(tasks?.tasks)) throw new Error("Missing task inventory.");
-  const prs = await readPRs(repo);
+  const { prs, targetTip } = await readPRs(repo, target);
   // The active endpoint may include other repositories in a legacy team.
   // Only use claims with a matching canonical identity.
   const live = await fetchImpl(api + "/coordination/active?repo_id=" + repoID, {
     headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(5000),
   }).then(res => res.ok ? res.json() : null).catch(() => null);
-  const queue = orderPRs({ repo, target, prs, tasks: tasks.tasks.filter(t => t.repo === taskRepo),
+  const queue = orderPRs({ repo, target, targetTip, prs, tasks: tasks.tasks.filter(t => t.repo === taskRepo),
     leases: [...list(live?.leases), ...list(live?.claims)].filter(l => l.repo_id === repoID) });
   queue.liveSignals = live && (Array.isArray(live.leases) || Array.isArray(live.claims))
     ? "visible reports only" : "unavailable";
@@ -86,7 +100,7 @@ function addSignals(nodes, leases, repo) {
 
 // All hard edges come from PR bases or explicit dependencies. Symbols and
 // files affect test order only among ready candidates, so they cannot deadlock.
-export function orderPRs({ repo, target, prs, tasks, leases = [] }) {
+export function orderPRs({ repo, target, targetTip, prs, tasks, leases = [] }) {
   const ordered = [...prs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
   const nodes = new Map(ordered.map(pr => [pr.number, {
     pr, after: new Set(), issues: new Set(), defines: new Set(), uses: new Set(),
@@ -159,5 +173,5 @@ export function orderPRs({ repo, target, prs, tasks, leases = [] }) {
     number: n.pr.number, reasons: n.issues.size ? [...n.issues] : ["Dependency cycle or unresolved predecessor"],
     after: [...n.after].filter(id => !done.has(id)),
   }));
-  return { repo, target, advisory: true, order, review };
+  return { repo, target, ...(targetTip && { targetTip }), advisory: true, order, review };
 }

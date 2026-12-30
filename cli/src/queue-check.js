@@ -15,24 +15,36 @@ const oid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64}
 export function rehearse(cwd, queue, replayDir) {
   const roots = queue.order.filter(row => row.base === queue.target);
   if (!roots.length) return;
-  let tip = roots[0].baseTip;
-  if (!oid(tip) || roots.some(row => row.baseTip !== tip)) {
+  let tip = queue.targetTip || roots[0].baseTip;
+  if (!oid(tip) || (!queue.targetTip && roots.some(row => row.baseTip !== tip))) {
     throw new Error("Target tip changed or is missing. Refresh the queue before checking it.");
   }
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "memro-queue-check-"));
   try {
-    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: scratch,
-      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ATTR_NOSYSTEM: "1",
+    // Git for Windows may reject the Win32 null device as a config file.
+    // Give Git a real, empty config and only the OS paths it needs.
+    const emptyConfig = path.join(scratch, "empty.gitconfig");
+    fs.writeFileSync(emptyConfig, "", { flag: "wx" });
+    const system = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      /^(path|systemroot|windir|comspec|pathext)$/i.test(name)));
+    const env = { ...system, HOME: scratch, USERPROFILE: scratch, TMP: scratch, TEMP: scratch,
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: emptyConfig, GIT_ATTR_NOSYSTEM: "1",
       GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" };
     const git = (dir, ...args) => spawnSync("git", args, { cwd: dir, env, encoding: "utf8", timeout: 20000 });
     const source = git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects");
-    if (source.status !== 0) throw new Error("Run this check in a local clone of the repository.");
+    if (source.status !== 0) {
+      const reason = source.error?.code || source.stderr?.split(/\r?\n/)[0]?.slice(0, 240) || source.status;
+      throw new Error("Cannot locate the local Git object store. " + reason);
+    }
     const objects = source.stdout.replace(/\r?\n$/, "");
     if (!path.isAbsolute(objects) || /[\r\n]/.test(objects)) throw new Error("Invalid Git object directory.");
     const init = git(scratch, "init", "--bare", "--template=", "--object-format=" + (tip.length === 40 ? "sha1" : "sha256"));
     if (init.status !== 0) throw new Error("Could not initialize the temporary Git repository.");
     fs.writeFileSync(path.join(scratch, "objects", "info", "alternates"), objects + "\n");
 
+    if (git(scratch, "cat-file", "-e", tip + "^{commit}").status !== 0) {
+      throw new Error("Missing current target commit. Refresh your local clone.");
+    }
     if (replayDir) {
       return replayQueue(queue, path.resolve(cwd, replayDir), tip, (args, input, extra) =>
         spawnSync("git", args, { cwd: scratch, env: { ...env, ...extra }, encoding: "utf8",

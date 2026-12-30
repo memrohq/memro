@@ -437,6 +437,8 @@ memro task queue --repo acme/shop --target main --replay ../shop-review
 The JSON report orders open PRs by their GitHub bases and linked task
 dependencies. Among eligible PRs it prefers a changed contract before a
 caller, then related files, then older PRs. The target defaults to `main`.
+The queue reads its tip directly from the branch because a PR can still
+report the base from an earlier update.
 For tasks created with a short repository name, add `--task-repo shop`.
 Only exact PR links for the requested GitHub repository contribute tasks.
 Live file and symbol hints depend on what agents share. Missing reports

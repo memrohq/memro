@@ -61,7 +61,7 @@ test("task queue only reads the specified repo, ignores foreign claims and gives
   const id = repoIdentity(cwd);
   assert.ok(id);
   const deps = { api: "https://memro.test", key: "fixture", out: () => {},
-    readPRs: name => { assert.equal(name, repo); return [pr(1), pr(2)]; },
+    readPRs: name => { assert.equal(name, repo); return { prs: [pr(1), pr(2)], targetTip: "1".repeat(40) }; },
     fetchImpl: async (url, opts) => {
       requests.push([url, opts.method || "GET"]);
       if (url.includes("/tasks?")) return Response.json({ tasks: [{ ...task(1, ["t2"]), repo: "foreign" }] });
@@ -75,7 +75,7 @@ test("task queue only reads the specified repo, ignores foreign claims and gives
   assert.deepEqual(numbers(result.order), [1, 2]);
   assert.deepEqual(requests, [["https://memro.test/coordination/tasks?repo=" + id, "GET"],
     ["https://memro.test/coordination/active?repo_id=" + id, "GET"]]);
-  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"], ["--repo", repo, "--check", "--replay", "out"]]) {
+  for (const args of [[], ["--repo", "../other"], ["--repo", repo, "--merge"], ["--repo", repo, "--target"], ["--repo", repo, "--check", "--replay", "out"], ["--repo", repo, "--target", "../main"]]) {
     await assert.rejects(taskCommand(["queue", ...args], deps), /Usage/);
   }
   assert.equal(requests.length, 2);
@@ -112,7 +112,7 @@ test("a five-PR stack touching one file rehearses in order and leaves the dirty 
   fs.writeFileSync(path.join(cwd, "shared.txt"), "uncommitted\n");
   const before = [git("show-ref"), git("count-objects", "-v"), git("status", "--porcelain")];
   const result = await taskCommand(["queue", "--repo", repo, "--check"], {
-    api: "https://memro.test", key: "fake", cwd, readPRs: () => prs, out: () => {},
+    api: "https://memro.test", key: "fake", cwd, readPRs: () => ({ prs, targetTip: git("rev-parse", "main") }), out: () => {},
     fetchImpl: async url => url.includes("/tasks?") ? Response.json({ tasks: [] }) : new Response("", { status: 403 }),
   });
   assert.deepEqual(numbers(result.order), [5, 4, 3, 2, 1]);
@@ -152,11 +152,13 @@ test("replay a five-PR stack on a moved target, once per commit, without updatin
   fs.writeFileSync(path.join(cwd, "target.txt"), "new target\n");
   git("add", "target.txt");
   git("commit", "-qm", "advance main");
-  prs[0].baseRefOid = git("rev-parse", "HEAD");
+  const targetTip = git("rev-parse", "HEAD");
+  assert.notEqual(prs[0].baseRefOid, targetTip); // GitHub still reports the earlier base.
   const before = [git("show-ref"), git("count-objects", "-v")];
   const { args } = parseArgs(["task", "queue", "--repo", repo, "--replay", "preview"]);
-  const queue = await taskCommand(args, { api: "https://memro.test", key: "fake", cwd, readPRs: () => prs,
+  const queue = await taskCommand(args, { api: "https://memro.test", key: "fake", cwd, readPRs: () => ({ prs, targetTip }),
     out: () => {}, fetchImpl: async () => Response.json({ tasks: [], claims: [] }) });
+  assert.equal(queue.order[0].replayedOnto, targetTip);
   assert.deepEqual(queue.order.map(r => r.check), Array(5).fill("replayed"));
   assert.deepEqual(queue.order.map(r => r.commits), [1, 1, 1, 1, 1]);
   assert.deepEqual([git("show-ref"), git("count-objects", "-v")], before);

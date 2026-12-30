@@ -76,19 +76,20 @@ export function replayQueue(queue, dir, target, invoke) {
       typeof id === "string" && id.length === target.length && /^[a-f0-9]+$/.test(id))) throw new Error("Invalid PR identity.");
     // A changed stack base can make an old parent's commits look like the
     // child's own work. Never replay that ambiguous range automatically.
-    const range = row.baseTip + ".." + row.head;
+    const base = row.base === queue.target ? target : row.baseTip;
+    const range = base + ".." + row.head;
     const history = invoke(["rev-list", "--reverse", "--parents", range]);
     if (history.status !== 0) {
       row.check = "missing local commit";
       continue;
     }
-    if (row.base !== queue.target && invoke(["merge-base", "--is-ancestor", row.baseTip, row.head]).status !== 0) {
+    if (invoke(["merge-base", "--is-ancestor", row.baseTip, row.base === queue.target ? target : row.head]).status !== 0) {
       row.check = "review changed stack parent";
       continue;
     }
     const commits = history.stdout.trim().split("\n").filter(Boolean).map(line => line.split(" "));
     if (!commits.length || commits.some(parts => parts.length !== 2) ||
-        invoke(["merge-base", row.baseTip, row.head]).status !== 0) {
+        invoke(["merge-base", base, row.head]).status !== 0) {
       row.check = "review non-linear, empty or unrelated history";
       continue;
     }
