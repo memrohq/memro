@@ -296,3 +296,73 @@ func TestBatchSaveCreatesUpdateEdges(t *testing.T) {
 		t.Fatalf("batch save made %d update edges to the older memory, want 1", edges)
 	}
 }
+
+func TestOfflineRetryAfterLostResponse(t *testing.T) {
+	e := setup(t)
+	a, b := newAgent(t), newAgent(t)
+	e.register(a)
+	e.register(b)
+	first, second := uuid.NewString(), uuid.NewString()
+	var receipts []domain.Memory
+	send := func(other bool, ids ...string) []uuid.UUID {
+		t.Helper()
+		var batch []map[string]any
+		for _, id := range ids {
+			batch = append(batch, map[string]any{"content": "same text", "metadata": map[string]any{"source": "offline", "offline_id": id}})
+		}
+		agent := &a
+		if other {
+			agent = &b
+		}
+		code, data := e.do(agent, "v2", "POST", "/memories/batch", j(batch), nil)
+		e.must(200, code, data, "offline import")
+		var result struct {
+			Memories []domain.Memory `json:"memories"`
+			IDs      []uuid.UUID     `json:"ids"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil || len(result.IDs) != len(ids) {
+			t.Fatalf("invalid receipt %s", data)
+		}
+		receipts = result.Memories
+		return result.IDs
+	}
+	saved := send(false, first)[0]
+	retry := send(false, second, first)
+	if len(receipts) != 2 || receipts[1].Content != "same text" || receipts[1].AgentID != a.id || receipts[1].CreatedAt.IsZero() {
+		t.Errorf("incomplete live receipt: %+v", receipts)
+	}
+	if retry[1] != saved || retry[0] == saved {
+		t.Fatalf("lost response duplicated a memory or collapsed two saves: %v %v", saved, retry)
+	}
+	if send(true, first)[0] == saved {
+		t.Fatal("different accounts shared an import ID")
+	}
+	ident, err := e.st.GetIdentity(t.Context(), a.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.st.ArchiveMemory(t.Context(), saved, a.id, ident.TenantID, "test", "removed"); err != nil {
+		t.Fatal(err)
+	}
+	if send(false, first)[0] != saved || len(receipts) != 1 || receipts[0].Content != "" {
+		t.Fatal("missing archived receipt")
+	}
+	if count, err := e.st.CountMemories(t.Context(), a.id); err != nil || count != 1 {
+		t.Fatalf("archived memory was recreated: %d %v", count, err)
+	}
+	// Simulate a second uploader winning after the preflight receipt check.
+	prior, err := e.st.GetMemory(t.Context(), retry[0], a.id, ident.TenantID)
+	if err != nil || prior == nil {
+		t.Fatalf("missing original import: %v", err)
+	}
+	next := *prior
+	next.ID = uuid.New()
+	prior.CreatedAt = prior.CreatedAt.Add(time.Hour)
+	inserted, err := e.st.InsertImportedMemories(t.Context(), []*domain.Memory{prior, &next})
+	if !prior.CreatedAt.Equal(next.CreatedAt) {
+		t.Errorf("lost race returned a candidate timestamp")
+	}
+	if err != nil || len(inserted) != 1 || inserted[0].ID != next.ID {
+		t.Fatalf("concurrent import: %v %v", inserted, err)
+	}
+}

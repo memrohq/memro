@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localStack, composeSpec } from "../src/local-stack.js";
+import { localStack, composeSpec, localServerOption } from "../src/local-stack.js";
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-stack-"));
@@ -23,6 +23,39 @@ function fixture(t) {
     } };
   return { file, calls, options };
 }
+
+test("fresh setup discovers Docker and pins the released server across restarts", async t => {
+  const { options, file } = fixture(t);
+  options.env = {};
+  assert.equal(localServerOption(options).available, true);
+  assert.equal(fs.existsSync(path.dirname(file)), false);
+  await localStack("up", options);
+  const stack = path.join(path.dirname(file), "stack");
+  const image = () => JSON.parse(fs.readFileSync(path.join(stack, "compose.json"))).services.backend.image;
+  const pinned = image();
+  assert.match(pinned, /^ghcr[.]io[/]memrohq[/]memro:0[.]1[.]15@sha256:[0-9a-f]{64}$/);
+  await localStack("down", options);
+  options.env.MEMRO_LOCAL_IMAGE = "other/server:dev";
+  await localStack("up", options);
+  assert.equal(image(), pinned);
+});
+
+test("a custom image is retained and a damaged saved image never falls back", async t => {
+  const { options, file, calls } = fixture(t);
+  await localStack("up", options);
+  const state = path.join(path.dirname(file), "stack", "settings.json");
+  const saved = JSON.parse(fs.readFileSync(state));
+  assert.equal(saved.image, "test/server:dev");
+  options.env = {};
+  await localStack("up", options);
+  assert.equal(JSON.parse(fs.readFileSync(state)).image, saved.image);
+  delete saved.image;
+  fs.writeFileSync(state, JSON.stringify(saved));
+  calls.length = 0;
+  assert.throws(() => localServerOption(options), /original local server image/);
+  await assert.rejects(localStack("up", options), /original local server image/);
+  assert.equal(calls.length, 0);
+});
 
 test("local up never replaces a cloud or offline connection", async t => {
   const { file, calls, options } = fixture(t);
@@ -165,4 +198,24 @@ test("status distinguishes a stopped model container from a running one", async 
   assert.match(await localStack("status", options), /embedder stopped.*local up/i);
   const docker = (args, opts) => args.includes("ps") ? "backend\ndb\nembedder" : options.docker(args, opts);
   assert.match(await localStack("status", { ...options, docker }), /bge-small-en-v1.5-q8_0/);
+});
+
+test("guided local startup installs selected tools only after server initialization", async t => {
+  const { runLocalUp } = await import("../src/local-stack.js");
+  const { options, file } = fixture(t);
+  const targets = [{ id: "codex" }];
+  const setup = { targets, scope: "project", cwd: options.home, embeddings: "keywords",
+    install({ targets: selected, scope, cwd, preserveRemote }) {
+      assert.equal(selected, targets);
+      assert.equal(scope, "project");
+      assert.equal(cwd, options.home);
+      assert.ok(preserveRemote);
+      assert.equal(JSON.parse(fs.readFileSync(file)).agent_id, "b".repeat(64));
+      return 1;
+    } };
+  await assert.rejects(runLocalUp(setup, { ...options, docker: () => { throw Error("offline"); } }), /offline/);
+  assert.equal(fs.existsSync(file), false);
+  const result = await runLocalUp(setup, options);
+  assert.equal(result.installed, 1);
+  assert.match(result.message, /keyword search/);
 });

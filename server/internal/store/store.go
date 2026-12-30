@@ -672,9 +672,16 @@ func (s *Store) DeleteMemory(ctx context.Context, id uuid.UUID, agentID string, 
 // --- Embeddings ---------------------------------------------------------------
 
 func (s *Store) UpsertEmbedding(ctx context.Context, memoryID uuid.UUID, tenantID uuid.UUID, agentID, model string, vec []float32) error {
+	// Match the identity deletion cascade's lock order before taking the
+	// memory FK. The revision trigger updates this owner after the insert.
+	// KEY SHARE permits revision updates but waits for a concurrent delete,
+	// so a job whose owner disappeared becomes a no-op.
 	_, err := s.Pool.Exec(ctx, `INSERT INTO memory_embeddings (memory_id, tenant_id, agent_id, model, dims, embedding)
-		SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM memories WHERE id = $1)
-		ON CONFLICT (memory_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
+		SELECT m.id, m.tenant_id, m.agent_id, $4, $5, $6
+		FROM memories m JOIN agent_identities a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
+		WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3
+		FOR KEY SHARE OF a
+		ON CONFLICT (memory_id, model) DO UPDATE SET dims = EXCLUDED.dims,
 			embedding = EXCLUDED.embedding, created_at = NOW()`,
 		memoryID, tenantID, agentID, model, len(vec), pgvector.NewVector(vec))
 	return err
@@ -690,9 +697,26 @@ type PendingEmbedding struct {
 // MemoriesNeedingEmbedding returns memories with no embedding for the
 // current model, e.g. after a model change or a failed embedding call.
 func (s *Store) MemoriesNeedingEmbedding(ctx context.Context, model string, limit int) ([]PendingEmbedding, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id, m.agent_id, m.tenant_id, m.content FROM memories m
-		LEFT JOIN memory_embeddings e ON e.memory_id = m.id AND e.model = $1
-		WHERE e.memory_id IS NULL ORDER BY m.created_at DESC LIMIT $2`, model, limit)
+	return s.MemoriesNeedingEmbeddingAfter(ctx, model, nil, limit)
+}
+
+// MemoriesNeedingEmbeddingAfter walks the primary keys in the same order on
+// both sides. Only fetch full memory bodies for the bounded set of missing
+// IDs. A nil cursor includes the first row even if it has the zero UUID.
+func (s *Store) MemoriesNeedingEmbeddingAfter(ctx context.Context, model string, after *uuid.UUID, limit int) ([]PendingEmbedding, error) {
+	rows, err := s.Pool.Query(ctx, `WITH missing AS MATERIALIZED (
+		SELECT m.id FROM (
+			SELECT id FROM memories WHERE id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000')
+			AND id IS DISTINCT FROM $3 ORDER BY id
+		) m LEFT JOIN (
+			SELECT memory_id FROM memory_embeddings WHERE model=$1
+			AND memory_id >= COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY memory_id
+		) e ON e.memory_id=m.id
+		WHERE e.memory_id IS NULL ORDER BY m.id LIMIT $2
+	)
+	SELECT m.id,m.agent_id,m.tenant_id,m.content FROM missing s
+	CROSS JOIN LATERAL (SELECT id,agent_id,tenant_id,content FROM memories WHERE id=s.id LIMIT 1) m
+	ORDER BY m.id`, model, limit, after)
 	if err != nil {
 		return nil, err
 	}
@@ -875,11 +899,12 @@ type AuditRecord struct {
 	After      any
 	Reason     string
 	RequestID  string
+	Trust      string // person, declared, authenticated, isolated (ADR 0055)
 }
 
 const auditInsert = `INSERT INTO audit_log (agent_id, tenant_id, action, resource_id, ip_addr, actor_type, source,
-		before, after, reason, request_id)
-	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''))`
+		before, after, reason, request_id, trust)
+	VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),$8,$9,NULLIF($10,''),NULLIF($11,''),NULLIF($12,''))`
 
 func (r AuditRecord) args() []any {
 	js := func(v any) any {
@@ -890,7 +915,7 @@ func (r AuditRecord) args() []any {
 		return b
 	}
 	return []any{r.AgentID, r.TenantID, r.Action, r.ResourceID, r.IP, r.ActorType, r.Source,
-		js(r.Before), js(r.After), r.Reason, r.RequestID}
+		js(r.Before), js(r.After), r.Reason, r.RequestID, r.Trust}
 }
 
 func (s *Store) Record(ctx context.Context, r AuditRecord) error {
@@ -943,6 +968,9 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		return false, errors.New("replacement needs a new memory id")
 	}
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
+			return err
+		}
 		old, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, reason)
 		if err != nil {
 			return err
@@ -950,7 +978,23 @@ func (s *Store) ReplaceMemory(ctx context.Context, id uuid.UUID, m *domain.Memor
 		if old == nil {
 			return pgx.ErrNoRows
 		}
-		return insertMemory(ctx, tx, m)
+		// The deleted row is authoritative even if an undo raced this
+		// correction after the API loaded the original memory.
+		var assignment struct {
+			Team  *uuid.UUID `json:"team_id"`
+			Batch *uuid.UUID `json:"team_share_batch"`
+		}
+		if err := json.Unmarshal(old, &assignment); err != nil {
+			return err
+		}
+		m.TeamID = assignment.Team
+		if err := insertMemory(ctx, tx, m); err != nil {
+			return err
+		}
+		if assignment.Team != nil && assignment.Batch != nil {
+			_, err = tx.Exec(ctx, "UPDATE memories SET team_share_batch=$2 WHERE id=$1", m.ID, assignment.Batch)
+		}
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -966,6 +1010,9 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err := lockShareOwner(ctx, tx, agentID, tenantID); err != nil {
+		return nil, err
+	}
 	var row json.RawMessage
 	var archivedBy string
 	err = tx.QueryRow(ctx, `SELECT memory, COALESCE(archived_by, '') FROM memory_archive
@@ -1177,4 +1224,66 @@ func nilIfNoRows[T any](v *T, err error) (*T, error) {
 		return nil, err
 	}
 	return v, nil
+}
+
+// ImportedMemories returns prior receipts within this owner, including
+// archived IDs. Never return archived content or resurrect a deletion.
+func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*domain.Memory, error) {
+	live, err := collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+        WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids))
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[uuid.UUID]*domain.Memory)
+	for i := range live {
+		found[live[i].ID] = &live[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = &domain.Memory{ID: id}
+	}
+	return found, rows.Err()
+}
+
+// COPY is atomic. If another machine won the insert after our receipt
+// check, remove exactly those IDs and retry only the still-new subset.
+func (s *Store) InsertImportedMemories(ctx context.Context, pending []*domain.Memory) ([]*domain.Memory, error) {
+	for len(pending) > 0 {
+		err := s.InsertMemories(ctx, pending)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			return pending, err
+		}
+		ids := make([]uuid.UUID, len(pending))
+		for i, m := range pending {
+			ids[i] = m.ID
+		}
+		known, lookupErr := s.ImportedMemories(ctx, pending[0].AgentID, pending[0].TenantID, ids)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(known) == 0 {
+			return nil, err
+		}
+		rest := pending[:0]
+		for _, m := range pending {
+			if prior := known[m.ID]; prior != nil {
+				// The ordered receipt slice references the same candidates,
+				// including duplicate IDs within the request.
+				*m = *prior
+			} else {
+				rest = append(rest, m)
+			}
+		}
+		pending = rest
+	}
+	return nil, nil
 }

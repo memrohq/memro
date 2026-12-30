@@ -223,7 +223,9 @@ async function computeChangedRangesAsync(root, head) {
     cwd: root, encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
   }, (error, stdout, stderr) => {
-    if (error && !failure && args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+    const required = (args[0] === "rev-parse" && args[1] === "--show-toplevel") ||
+      args[0] === "diff" || args[2] === "ls-files";
+    if (error && !failure && required) {
       failure = error.killed ? "git timed out" : String(stderr || error.message).split("\n").find((l) => l.trim())?.trim().slice(0, 200) || "git failed";
     }
     resolve(stdout || "");
@@ -253,6 +255,7 @@ async function computeChangedRangesAsync(root, head) {
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
     git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
   ]);
+  if (failure) return { ...empty, error: failure };
   const remote = remoteRaw.trim();
   // Without a remote, the main checkout's folder, as file claims name it (hook.js locate).
   const common = commonRaw.trim();

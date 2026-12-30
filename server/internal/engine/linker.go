@@ -59,7 +59,7 @@ func (e *Engine) LinkOnSave(ctx context.Context, m *domain.Memory, cfg LinkerCon
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := linkEntities(ctx, e.pool, m, cfg, nil); err != nil {
+	if err := linkEntities(ctx, e.pool, m, cfg, nil, ""); err != nil {
 		slog.Warn("save-time graph linking failed (best-effort)", "memory_id", m.ID, "err", err)
 	}
 }
@@ -83,7 +83,20 @@ type linkDB interface {
 
 // The synchronous path keeps the existing save budget. Upkeep also uses the
 // stored vector, once available, without requesting another embedding.
-func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, collect func(uuid.UUID, uuid.UUID, float32, json.RawMessage)) error {
+func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerConfig, collect func(uuid.UUID, uuid.UUID, float32, json.RawMessage), model string) error {
+	// In updates-only mode a paragraph can only produce a possible update.
+	// possibleUpdateScope requires a shared project or matching dated titles.
+	// Without either on this side no candidate can qualify. Full graph mode
+	// still needs the lookup for shared entity associations.
+	if cfg.UpdatesOnly {
+		if !candidateConfirmed(m.FactStatus, "") {
+			return nil
+		}
+		if (m.ProjectID == nil || *m.ProjectID == "") && hasDecisionParagraph(m.Content) && !titleDate.MatchString(m.Content) {
+			return nil
+		}
+	}
+
 	var specificTags []string
 	for _, tag := range m.EntityTags {
 		t := strings.ToLower(strings.TrimSpace(tag))
@@ -140,7 +153,7 @@ func linkEntities(ctx context.Context, db linkDB, m *domain.Memory, cfg LinkerCo
 				subject = slots[0].subj
 			}
 		}
-		args = append(args, subject)
+		args = append(args, subject, model)
 	}
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {

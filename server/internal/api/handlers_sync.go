@@ -99,6 +99,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range req.Leases {
 		item := &req.Leases[i]
+		item.Status = withoutTrust(item.Status) // a relayed status can't prove a trust level
 		if item.ParentSession == "" {
 			var status struct {
 				ParentSession string `json:"parent_session"`
@@ -127,6 +128,7 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 	historyByScope := map[string][]store.Presence{}
 	for i := range req.History {
 		item := &req.History[i]
+		item.Status = withoutTrust(item.Status)
 		if item.ParentSession == "" {
 			var status struct {
 				ParentSession string `json:"parent_session"`
@@ -270,13 +272,12 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if req.Changed {
-		for _, scope := range allScopes {
-			s.changed(scope)
+	// Sync publishes presence and activity. Inbox intents and commands
+	// use changed separately and must bypass the batch sync interval.
+	for _, scope := range allScopes {
+		if req.Changed || len(eventsByScope[scope]) > 0 {
+			s.publishChange(scope, true)
 		}
-	}
-	for scope := range eventsByScope {
-		s.changed(scope)
 	}
 
 	presence := []store.Presence{}

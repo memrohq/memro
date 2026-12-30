@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -35,15 +36,16 @@ type Indexer interface {
 }
 
 type Engine struct {
-	pool     *pgxpool.Pool
-	embed    *embed.Provider
-	indexer  Indexer
-	cache    *ResultCache
-	now      func() time.Time
-	reranker Reranker
-	slots    chan struct{} // uncached searches using the database (SetSearchLimit)
-	slotWait time.Duration
-	owners   *ownerSlots
+	embeddingQueryTimeout time.Duration
+	pool                  *pgxpool.Pool
+	embed                 *embed.Provider
+	indexer               Indexer
+	cache                 *ResultCache
+	now                   func() time.Time
+	reranker              Reranker
+	slots                 chan struct{} // uncached searches using the database (SetSearchLimit)
+	slotWait              time.Duration
+	owners                *ownerSlots
 }
 
 func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine {
@@ -53,6 +55,17 @@ func New(pool *pgxpool.Pool, provider *embed.Provider, indexer Indexer) *Engine 
 func (e *Engine) Cache() *ResultCache { return e.cache }
 
 func (e *Engine) SetReranker(r Reranker) { e.reranker = r }
+
+// SetEmbeddingQueryTimeout configures a shared deadline for all query vectors
+// in one recall. Configure before serving. Indexing and SQL use separate budgets.
+func (e *Engine) SetEmbeddingQueryTimeout(d time.Duration) { e.embeddingQueryTimeout = d }
+
+func (e *Engine) embeddingContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.embeddingQueryTimeout > 0 {
+		return context.WithTimeout(ctx, e.embeddingQueryTimeout)
+	}
+	return ctx, func() {}
+}
 
 // queryEmbedding returns nil (not an error) when semantic search is
 // unavailable, so callers fall back to keyword search.
@@ -69,8 +82,8 @@ func (e *Engine) queryEmbedding(ctx context.Context, q string) []float32 {
 	return v
 }
 
-func (e *Engine) hybridCandidates(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, depth int) ([]float32, []keywordHit, error) {
-	embedCtx, cancel := context.WithCancel(ctx)
+func (e *Engine) hybridCandidates(ctx, modelCtx context.Context, q domain.SearchQuery, tenantID uuid.UUID, depth int) ([]float32, []keywordHit, error) {
+	embedCtx, cancel := context.WithCancel(modelCtx)
 	defer cancel()
 	ready := make(chan []float32, 1)
 	go func() { ready <- e.queryEmbedding(embedCtx, q.Query) }()
@@ -128,11 +141,13 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	trusted := make(map[uuid.UUID]bool)
 	var vec []float32
 	var hits []keywordHit
+	modelCtx, cancelModel := e.embeddingContext(ctx)
+	defer cancelModel()
 	if mode == "hybrid" && e.embed != nil && e.embed.Enabled() {
-		vec, hits, err = e.hybridCandidates(ctx, q, tenantID, depth)
+		vec, hits, err = e.hybridCandidates(ctx, modelCtx, q, tenantID, depth)
 	} else {
 		if mode != "keyword" {
-			vec = e.queryEmbedding(ctx, q.Query)
+			vec = e.queryEmbedding(modelCtx, q.Query)
 		}
 		if mode != "semantic" || vec == nil {
 			hits, err = e.keywordHits(ctx, q, tenantID, depth)
@@ -142,8 +157,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		return nil, err
 	}
 	var semantic []uuid.UUID
+	var positiveSimilarity bool
 	if vec != nil {
-		semantic, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
+		semantic, positiveSimilarity, err = e.semanticIDs(ctx, q, tenantID, vec, depth, trusted)
 		if err != nil {
 			return nil, err
 		}
@@ -154,16 +170,23 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		trusted[h.id] = h.trusted
 	}
 	if q.QueryDecomposition {
+		modelAvailable := vec != nil
 		for _, part := range decomposeQuery(q.Query) {
 			subQuery := q
 			subQuery.Query = part
-			if mode != "keyword" {
-				partVector := e.queryEmbedding(ctx, part)
+			if modelAvailable {
+				partVector := e.queryEmbedding(modelCtx, part)
+				modelAvailable = partVector != nil
+				// A partial decomposition should be retried after recovery.
+				if !modelAvailable {
+					cacheable = false
+				}
 				if partVector != nil {
-					ids, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
+					ids, positive, searchErr := e.semanticIDs(ctx, subQuery, tenantID, partVector, depth, trusted)
 					if searchErr != nil {
 						return nil, searchErr
 					}
+					positiveSimilarity = positiveSimilarity || positive
 					semantic = append(semantic, ids...)
 				}
 			}
@@ -179,7 +202,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 			}
 		}
 	}
-	order, scores := fuseRRF(semantic, keyword, depth*2)
+	// RRF preserves input order on ties. During backfill the only
+	// indexed facts may be unrelated. Give lexical matches the tie
+	// when no query vector found a positive cosine similarity.
+	first, second := semantic, keyword
+	if !positiveSimilarity {
+		first, second = keyword, semantic
+	}
+	order, scores := fuseRRF(first, second, depth*2)
 	selectionScores := scores
 	reranked := false
 	if e.reranker != nil && len(order) > 0 {
@@ -232,7 +262,7 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if err != nil {
 		return nil, err
 	}
-	if q.MinSimilarity > 0 {
+	if q.MinSimilarity > 0 && vec != nil {
 		filtered := results[:0]
 		for _, result := range results {
 			if result.Similarity != nil && *result.Similarity >= q.MinSimilarity {
@@ -466,26 +496,28 @@ func (e *Engine) buildSessionContexts(ctx context.Context, q domain.SearchQuery,
 	ctxOwner := teamOwner("(m.agent_id = $2 AND m.tenant_id = $3)", q.Team, &ctxArgs)
 	ctxOwner += validityFilter(q.ValidAt, q.FactStatus, &ctxArgs)
 	rows, err := e.pool.Query(ctx, `
-		WITH hits AS (
-			SELECT id, session_id, created_at FROM memories
+		WITH visible AS NOT MATERIALIZED (
+			SELECT m.* FROM memories m
+			WHERE `+ctxOwner+`
+			  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
+			  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		), hits AS (
+			SELECT id, session_id, created_at FROM visible
 			WHERE id = ANY($1) AND session_id IS NOT NULL
 		), context_ids AS (
 			SELECT id FROM hits
 			UNION
 			SELECT neighbor.id FROM hits h
 			CROSS JOIN LATERAL (
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at < h.created_at
 				 ORDER BY m.created_at DESC LIMIT 1)
 				UNION
-				(SELECT m.id FROM memories m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
+				(SELECT m.id FROM visible m WHERE m.session_id = h.session_id AND m.created_at > h.created_at
 				 ORDER BY m.created_at LIMIT 1)
 			) neighbor
 		)
 		SELECT m.id, m.session_id, m.content, m.memory_type, COALESCE(m.author_type,''), m.created_at, m.event_date, m.document_date, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),COALESCE(m.saved_by,'')
-		FROM memories m JOIN context_ids c ON c.id = m.id
-		WHERE `+ctxOwner+`
-		  AND (m.metadata->>'action' IS NULL OR m.metadata->>'action' NOT IN ('claim', 'release', 'intent', 'handoff'))
-		  AND ($4 = '' OR m.project_id IS NULL OR m.project_id = $4)
+		FROM visible m JOIN context_ids c ON c.id = m.id
 		ORDER BY COALESCE(m.event_date, m.document_date, m.created_at), m.created_at`, ctxArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("session context: %w", err)
@@ -843,15 +875,26 @@ const rrfK = 60.0
 // both lists). With unequal weights, or lists cut to limit before fusing, one
 // side's best match can rank below the other side's weakest and never be
 // returned.
-func fuseRRF(semantic, keyword []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UUID]float32) {
+func fuseRRF(first, second []uuid.UUID, limit int) ([]uuid.UUID, map[uuid.UUID]float32) {
 	scores := map[uuid.UUID]float32{}
 	var order []uuid.UUID
-	for _, list := range [][]uuid.UUID{semantic, keyword} {
-		for rank, id := range list {
+	// Preserve list priority for ties, but accumulate by rank. Decomposed
+	// queries can repeat an ID, and float32 addition depends on the order.
+	for _, list := range [][]uuid.UUID{first, second} {
+		for _, id := range list {
 			if _, ok := scores[id]; !ok {
 				order = append(order, id)
+				scores[id] = 0
 			}
-			scores[id] += float32(1 / (rrfK + float64(rank+1)))
+		}
+	}
+	for rank := range max(len(first), len(second)) {
+		weight := float32(1 / (rrfK + float64(rank+1)))
+		if rank < len(first) {
+			scores[first[rank]] += weight
+		}
+		if rank < len(second) {
+			scores[second[rank]] += weight
 		}
 	}
 	best := float32(2 / (rrfK + 1))
@@ -966,7 +1009,7 @@ func (e *Engine) IndexPending(ctx context.Context, q domain.SearchQuery, tenant 
 	return pending, err
 }
 
-func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, error) {
+func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, vec []float32, limit int, trusted map[uuid.UUID]bool) ([]uuid.UUID, bool, error) {
 	defer since(ctx, "vector", time.Now())
 	args := []any{q.AgentID, tenantID, pgvector.NewVector(vec), len(vec), limit, e.embed.Model()}
 	sql := `SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
@@ -974,24 +1017,26 @@ func (e *Engine) semanticIDs(ctx context.Context, q domain.SearchQuery, tenantID
 		ORDER BY e.embedding <=> $3 LIMIT $5`
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("semantic search: %w", err)
+		return nil, false, fmt.Errorf("semantic search: %w", err)
 	}
 	defer rows.Close()
 	var ids []uuid.UUID
+	var positive bool
 	distances := make(map[uuid.UUID]float64, limit)
 	for rows.Next() {
 		var id uuid.UUID
 		var distance float64
 		var ok bool
 		if err := rows.Scan(&id, &ok, &distance); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		positive = positive || distance < 1
 		trusted[id] = ok
 		distances[id] = distance
 		ids = append(ids, id)
 	}
 	preferEvidence(ids, distances, trusted)
-	return ids, rows.Err()
+	return ids, positive, rows.Err()
 }
 
 type keywordHit struct {
@@ -1011,9 +1056,9 @@ const bm25K1, bm25B = 1.2, 0.75
 // any-word match ranked memories sharing common words first (LongMemEval);
 // all-words matching avoided that but found little. Personal searches use
 // transactional document frequencies. Other scopes count the exact visible set.
-// shortcut: scores at most 5,000 matching memories, taken in no particular
-// order; past that a very common word can crowd out the best match. Drop
-// common words from the match first if agents grow that large.
+// When the sum of term frequencies could overflow the shortlist, reserve
+// up to 256 of its 5,000 places for the rarest terms. Fill the remainder
+// with ordinary any-word matches. The same visibility rules apply to both.
 func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID uuid.UUID, limit int) ([]keywordHit, error) {
 	defer since(ctx, "keyword", time.Now())
 	args := []any{q.AgentID, tenantID, q.Query, limit}
@@ -1038,19 +1083,59 @@ func (e *Engine) keywordHits(ctx context.Context, q domain.SearchQuery, tenantID
  AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(w))) AS df
  FROM unnest(tsvector_to_array(to_tsvector('english', $3))) AS w)`, scope)
 	}
+	visible := scope + candidateUpdatesFilter(q, &args, false)
+	match := `SELECT m.id, COALESCE(m.author_type IN ('user','verifier'),false) AS trusted, memro_tsv(m.content) AS tsv
+		FROM memories m WHERE ` + visible + ` AND memro_tsv(m.content) @@ `
+	anyWord := match + `(SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)`
+	shortlist := `cand AS (` + anyWord + ` LIMIT 5000)`
+	// A single alphanumeric word cannot crowd out another term.
+	if strings.IndexFunc(strings.TrimSpace(q.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) >= 0 {
+		// A generic plan can estimate one match for a large owner and
+		// scan every note for the reserved term. Plan with the actual
+		// scope values, still in one round trip.
+		args = append([]any{pgx.QueryExecModeExec}, args...)
+		// Bound the ordinary scan before the anti join. At most len(priority)
+		// rows can overlap, so 5,000 ordinary matches always suffice to fill
+		// the remaining slots. Moving the limit outside regressed cold recall.
+		// Only current-intent searches can hide rows beyond scope. Keep
+		// BM25 weights unchanged, but count eligible matches for the
+		// reservation. The 257th match already exceeds its entire budget.
+		budget := `SELECT w, sum(df) OVER () AS total, sum(df) OVER (ORDER BY df,w) AS budget
+			      FROM frequencies WHERE df>0`
+		if visible != scope {
+			budget = `WITH eligible_counts AS MATERIALIZED (
+				SELECT f.w, (SELECT count(*) FROM (
+				SELECT 1 FROM memories m WHERE ` + visible + `
+				AND memro_tsv(m.content) @@ to_tsquery('simple', quote_literal(f.w))
+				LIMIT 257) eligible) AS df
+				FROM frequencies f WHERE f.df>0 AND (SELECT sum(df) FROM frequencies)>5000)
+				SELECT w, (SELECT sum(df) FROM frequencies) AS total,
+				        sum(df) OVER (ORDER BY df,w) AS budget
+				FROM eligible_counts WHERE df>0`
+		}
+		shortlist = `rare AS MATERIALIZED (
+			SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS terms
+			FROM (` + budget + `) ranked
+			WHERE total>5000 AND budget<=256),
+		priority AS MATERIALIZED (` + match + `(SELECT terms FROM rare)
+			AND (SELECT terms FROM rare) IS NOT NULL LIMIT 256),
+		cand AS (
+			SELECT * FROM priority
+			UNION ALL
+			(SELECT ordinary.* FROM (` + anyWord + ` LIMIT 5000) ordinary
+			 WHERE NOT EXISTS (SELECT 1 FROM priority p WHERE p.id=ordinary.id)
+			 LIMIT (SELECT 5000-count(*) FROM priority)))`
+	}
 	sql := fmt.Sprintf(`WITH `+counts+`,
  weights AS (
  SELECT w, ln(1 + (c.n - t.df + 0.5) / (t.df + 0.5)) AS idf
  FROM frequencies t, corpus c WHERE t.df > 0),
-	cand AS (
-		SELECT m.id, COALESCE(m.author_type IN ('user','verifier'),false) AS trusted, memro_tsv(m.content) AS tsv FROM memories m WHERE %[1]s %[4]s
-		  AND memro_tsv(m.content) @@ (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) FROM weights)
-		LIMIT 5000),
+	%[1]s,
 	dl AS MATERIALIZED (SELECT GREATEST(avg(length(tsv)), 1) AS avg FROM cand)
 	SELECT c.id, SUM(wt.idf * cardinality(u.positions) * (%[2]g + 1)
 		/ (cardinality(u.positions) + %[2]g * (1 - %[3]g + %[3]g * length(c.tsv) / dl.avg)))::REAL AS rank, bool_or(c.trusted) AS trusted
 	FROM cand c CROSS JOIN dl CROSS JOIN LATERAL unnest(c.tsv) AS u JOIN weights wt ON wt.w = u.lexeme
-	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, scope, bm25K1, bm25B, candidateUpdatesFilter(q, &args, false))
+	GROUP BY c.id ORDER BY rank DESC, trusted DESC, c.id LIMIT $4`, shortlist, bm25K1, bm25B)
 	rows, err := e.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("keyword search: %w", err)
@@ -1196,28 +1281,46 @@ func resolveSearchContradictions(results []domain.SearchResult, relations []doma
 		results[oi].SupersededBy = &newer
 	}
 
-	for i := 0; i < len(results); i++ {
-		for j := i + 1; j < len(results); j++ {
-			if hasDecisionParagraph(results[i].Content) || hasDecisionParagraph(results[j].Content) {
-				continue // Do not hide a paragraph based on one suspected change.
+	if len(results) < 2 {
+		return
+	}
+	type candidate struct {
+		comparison
+		at time.Time
+	}
+	var pair [2]candidate
+	facts := pair[:]
+	if len(results) > len(pair) {
+		facts = make([]candidate, len(results))
+	}
+	for i, r := range results {
+		if hasDecisionParagraph(r.Content) {
+			continue
+		}
+		facts[i].at = effectiveTime(r)
+		facts[i].comparison = newComparison(r.Content)
+	}
+	for i := range facts {
+		a := &facts[i]
+		if a.at.IsZero() {
+			continue
+		}
+		for j := i + 1; j < len(facts); j++ {
+			b := &facts[j]
+			if b.at.IsZero() || a.at.Equal(b.at) {
+				continue
 			}
-			conf := DetectContradictionWithIntent(results[i].Content, results[j].Content, agg)
+			conf := a.contradiction(&b.comparison, agg)
 			// A restatement makes the older copy redundant, except when counting
 			// ("how many tanks do I currently have"), where repeats are separate items.
-			if conf >= 0.7 || (!counting && NearDuplicate(results[i].Content, results[j].Content)) {
-				ti := effectiveTime(results[i])
-				tj := effectiveTime(results[j])
-				if !ti.IsZero() && !tj.IsZero() {
-					if ti.Before(tj) {
-						results[i].IsSuperseded = true
-						s := results[j].MemoryID
-						results[i].SupersededBy = &s
-					} else if tj.Before(ti) {
-						results[j].IsSuperseded = true
-						s := results[i].MemoryID
-						results[j].SupersededBy = &s
-					}
+			if conf >= 0.7 || (!counting && nearDuplicateWords(a.contentWords(), b.contentWords())) {
+				older, newer := i, j
+				if a.at.After(b.at) {
+					older, newer = j, i
 				}
+				results[older].IsSuperseded = true
+				id := results[newer].MemoryID
+				results[older].SupersededBy = &id
 			}
 		}
 	}
@@ -1286,7 +1389,9 @@ func (e *Engine) TemporalSearch(ctx context.Context, q TemporalQuery, tenantID u
 
 	where += validityFilter(q.ValidAt, q.FactStatus, &args)
 	var simExpr, join, order string
-	if vec := e.queryEmbedding(ctx, q.Query); vec != nil {
+	modelCtx, cancelModel := e.embeddingContext(ctx)
+	defer cancelModel()
+	if vec := e.queryEmbedding(modelCtx, q.Query); vec != nil {
 		// Memories without an embedding yet (just written, or the embedding
 		// call failed) are still found by keyword.
 		args = append(args, pgvector.NewVector(vec), len(vec), q.Query)
@@ -1477,10 +1582,10 @@ func (e *Engine) ResolveConflict(ctx context.Context, agentID string, tenantID u
 
 // --- Evolution ----------------------------------------------------------------
 
-// Bounds on one Evolve run, so its cost doesn't grow with the agent's history.
+// Bounds on source rows processed and written in one Evolve run.
 const (
-	maxEvolveEpisodes = 50 // episodes folded into one consolidated memory
-	// Consolidation concatenates verbatim. Keep long conversations as
+	maxEvolveEpisodes = 50 // episodes linked across all groups per turn
+	// Chronological summaries concatenate verbatim. Keep long conversations as
 	// independent sources with full confidence instead of duplicating them
 	// or truncating corrections. Even a full group fits one API memory.
 	summaryPrefix   = "Consolidated Summary: "
@@ -1488,8 +1593,8 @@ const (
 	maxEvolveFacts  = 300 // queued changes per manual run
 )
 
-// Evolve consolidates recent episodic memories into one semantic memory per
-// project and links contradicting profile/semantic memories with "updates"
+// Evolve consolidates recent episodes by project and recurring lesson,
+// and links contradicting profile/semantic memories with "updates"
 // relations, never across two projects (ADR 0044).
 func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID) (*domain.EvolutionResult, error) {
 	return e.evolve(ctx, agentID, tenantID, maxEvolveFacts, time.Time{})
@@ -1497,8 +1602,6 @@ func (e *Engine) Evolve(ctx context.Context, agentID string, tenantID uuid.UUID)
 
 func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID, limit int, linkUntil time.Time) (*domain.EvolutionResult, error) {
 	var patterns []string
-	evolved := 0
-	involved := []uuid.UUID{}
 
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
@@ -1527,101 +1630,42 @@ func (e *Engine) evolve(ctx context.Context, agentID string, tenantID uuid.UUID,
 	if len(jobs) == 0 {
 		return &domain.EvolutionResult{PatternsIdentified: []string{"No evolution targets identified"}, Diff: json.RawMessage(`{"involved":[]}`)}, nil
 	}
-	// Only revisit projects with changed episodes. Previously unconsolidated
-	// episodes in those projects still count toward the three-episode threshold.
-	projects := []string{}
+	// The changed IDs select the exact project and lesson pairs to revisit.
+	// Older evidence for those same pairs still counts toward the threshold.
+	var changed []uuid.UUID
 	for _, job := range jobs {
-		if len(projects) == maxEvolveEpisodes {
-			break
-		}
 		if job.memory.MemoryType == domain.Episodic && job.memory.TeamID == nil {
-			project := ""
-			if job.memory.ProjectID != nil {
-				project = *job.memory.ProjectID
+			changed = append(changed, job.memory.ID)
+			if len(changed) == maxEvolveEpisodes {
+				break
 			}
-			projects = append(projects, project)
 		}
 	}
-	// Only episodes no earlier run has consolidated (they'd have a "derives"
-	// edge), so re-running Evolve never re-summarises the same memories; the
-	// oldest first, keeping each project together and skipping undersized groups.
-	rows, err := tx.Query(ctx, `SELECT id, content, COALESCE(project_id, '') FROM (
-			SELECT id, content, created_at, project_id, count(*) OVER (PARTITION BY project_id) AS group_size FROM memories m
-			WHERE agent_id = $1 AND tenant_id = $2 AND memory_type = 'episodic'
-              AND team_id IS NULL AND COALESCE(project_id,'')=ANY($4::text[])
-              AND char_length(content) <= $5
-			  AND (fact_status IS NULL OR fact_status='confirmed')
-                  AND valid_from IS NULL AND valid_until IS NULL
-                  AND COALESCE(event_date, document_date, created_at) <= NOW()
-                  AND created_at > NOW() - INTERVAL '30 days' AND COALESCE(confidence, 1.0) > 0.1
-			  AND NOT EXISTS (SELECT 1 FROM memory_relations r
-			                  WHERE r.source_memory_id = m.id AND r.relation_type = 'derives')
-			 ) recent WHERE group_size >= 3
- ORDER BY project_id,created_at,id LIMIT $3`, agentID, tenantID, maxEvolveEpisodes, projects, maxEpisodeChars)
+	created, involved, moreEpisodes, err := consolidateEpisodes(ctx, tx, agentID, tenantID, changed)
 	if err != nil {
 		return nil, err
 	}
-	// Episodes by project ("" is global), in first-seen order.
-	type episodeGroup struct {
-		project  string
-		ids      []uuid.UUID
-		contents []string
-	}
-	var groups []*episodeGroup
-	byProject := map[string]*episodeGroup{}
-	for rows.Next() {
-		var id uuid.UUID
-		var c, project string
-		if err := rows.Scan(&id, &c, &project); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		g := byProject[project]
-		if g == nil {
-			g = &episodeGroup{project: project}
-			byProject[project] = g
-			groups = append(groups, g)
-		}
-		g.ids = append(g.ids, id)
-		g.contents = append(g.contents, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	type consolidation struct {
-		id      uuid.UUID
-		content string
-	}
-	var created []consolidation
-	for _, g := range groups {
-		if len(g.contents) < 3 {
-			continue
-		}
-		episodeIDs := g.ids
-		id := uuid.New()
-		consolidated := summaryPrefix + strings.Join(g.contents, "; ")
-		if _, err := tx.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
-				created_at, document_date, last_accessed_at, confidence, entity_tags, relationship_types, project_id)
-			VALUES ($1, $2, $3, $4, 'semantic', 'private', NOW(), NOW(), NOW(), 0.9, '{}', '{}', NULLIF($5, ''))`,
-			id, agentID, tenantID, consolidated, g.project); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO memory_relations (id,tenant_id,source_memory_id,target_memory_id,relation_type,confidence,created_by)
- SELECT gen_random_uuid(),$1,src,$2,'derives',0.8,$3 FROM unnest($4::uuid[]) src`, tenantID, id, agentID, episodeIDs); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE memories SET confidence = COALESCE(confidence, 1.0) * 0.5 WHERE id = ANY($1)`, episodeIDs); err != nil {
-			return nil, err
-		}
-		created = append(created, consolidation{id, consolidated})
-		evolved += len(episodeIDs)
-		involved = append(involved, episodeIDs...)
+	evolved := len(involved)
+	for range created {
 		patterns = append(patterns, "Consolidated episodic clusters into semantic core")
 	}
+	if evolved > 0 && len(created) == 0 {
+		patterns = append(patterns, "Linked new evidence to recurring lessons")
+	}
 
-	links, err := linkChanged(ctx, tx, jobs, linkUntil)
+	// The 50-row limit can split a qualifying group. Keep the episode
+	// jobs queued until the next turn so a partial group is not stranded
+	// when the last event for its project was in this batch.
+	if moreEpisodes {
+		other := jobs[:0]
+		for _, job := range jobs {
+			if job.memory.MemoryType != domain.Episodic || job.memory.TeamID != nil {
+				other = append(other, job)
+			}
+		}
+		jobs = other
+	}
+	links, err := e.linkChanged(ctx, tx, jobs, linkUntil)
 	if err != nil {
 		return nil, err
 	}

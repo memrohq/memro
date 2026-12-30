@@ -315,15 +315,30 @@ test("an offline coordinator restarts when the machine connects to an account", 
 });
 
 // #457: test runs left coordinators running after their temporary MEMRO_HOME was deleted.
-test("a coordinator stops once its MEMRO_HOME is deleted", async (t) => {
+test("a coordinator stops once its MEMRO_HOME is deleted", async t => {
+  const { home } = fixture(t, expectedHookVersion());
+  let gone = 0;
+  // A cloud coordinator has no open SQLite file and can lose its entire home.
+  const s = await serve({ cloud: { api: "https://api.test", apiKey: "fixture" }, port: 0,
+    fetchImpl: async () => Response.json({ presence: [], intents: [], claims: [] }),
+    onHomeGone: () => gone++ });
+  try {
+    fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true });
+    await until(() => gone === 1);
+    assert.equal(s.server.listening, false);
+  } finally { s.close(); }
+});
+
+test("a coordinator releases SQLite when its registration is removed", async (t) => {
   const { home } = fixture(t, expectedHookVersion());
   let gone = 0;
   const s = await serve({ cloud: null, port: 0, onHomeGone: () => gone++ });
   try {
     await sleep(1100);
     assert.equal(gone, 0, "still running while its home exists");
-    fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true });
+    fs.rmSync(localFile());
     await until(() => gone === 1);
+    fs.rmSync(path.join(home, ".memro"), { recursive: true, force: true });
     assert.equal(s.server.listening, false);
   } finally { s.close(); }
 });

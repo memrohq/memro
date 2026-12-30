@@ -36,7 +36,7 @@ func TestCurrentReplacementEligibility(t *testing.T) {
 	exec(insert, old, tenant, agent, "fixture", 2, "[1,0]")
 	check := func(want uuid.UUID) {
 		t.Helper()
-		ids, err := e.semanticIDs(ctx, q, tenant, []float32{1, 0}, 10, make(map[uuid.UUID]bool))
+		ids, _, err := e.semanticIDs(ctx, q, tenant, []float32{1, 0}, 10, make(map[uuid.UUID]bool))
 		if err != nil || len(ids) != 1 || ids[0] != want {
 			t.Errorf("semantic IDs %v want %v, error %v", ids, want, err)
 		}

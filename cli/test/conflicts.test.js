@@ -12,6 +12,7 @@ import "../test-support/workspace-env.js";
 
 import { allowWorktree, allowedWorktrees, changedPathsDisjoint, staleBaseNotice, createConflictScheduler, detectConflicts, gitTop, gitWriteTargets, onPrompt, onToolDone, onToolStart, ownedWorktreeWrite, parseDiffRanges, predictLocalPair, probeClosedTerminal, rangeOverlaps, rangesOverlap, shellCommand, startCloudConflictScan, startConflictMonitor, statusAgent } from "../src/conflicts.js";
 import { localFile } from "../src/local.js";
+import { decodePlan, planRepoKey } from "../src/plan.js";
 import { changedRanges, changedRangesAsync, changedSnapshotAsync, readState, setConflicts, writeState } from "../src/status.js";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "memro-conflict-test-"));
@@ -748,8 +749,8 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
   const oldHome = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = fs.mkdtempSync(path.join(TEMP, "inferred-home-"));
   const published = [];
-  const prompt = (text, session) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
-    cfg: { api: "https://api.test", apiKey: "k" }, session, claims: [], scheduleScan() {},
+  const prompt = (text, session, claims = []) => onPrompt({ hook_event_name: "UserPromptSubmit", prompt: text, cwd: worktrees["agent-a"].dir }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session, claims, scheduleScan() {},
     async publishPlan(p) { published.push(p); return true; },
   });
   try {
@@ -757,8 +758,12 @@ test("a prompt that names files publishes them as the agent's inferred plan; one
     assert.deepEqual(published.map((p) => p.paths), [["src/service.go"]]); // paths with a folder or a known extension
     assert.equal(published[0].session, "agent-a");
     assert.match(named.hookSpecificOutput.additionalContext, /Memro noted the paths this task names as your plan/);
+    const held = await prompt("Update src/service.go", "agent-b", [
+      { resource: "repo/src/service.go", session_id: "agent-a", expires_at: new Date(Date.now() + 60000).toISOString() },
+    ]);
+    assert.match(held.hookSpecificOutput.additionalContext, /agent-a holds src\/service\.go and should go first/);
     const vague = await prompt("Make checkout faster", "agent-b");
-    assert.equal(published.length, 1, "nothing named, nothing published");
+    assert.equal(published.length, 2, "nothing named, nothing published");
     assert.doesNotMatch(vague?.hookSpecificOutput?.additionalContext || "", /memro-cli plan/); // #492: no reminder on every prompt
   } finally {
     if (oldHome === undefined) delete process.env.MEMRO_HOME;
@@ -860,4 +865,50 @@ test("a checkout git refuses is reported as an error, not as no changes (#491)",
   assert.deepEqual(snapshot.files, []);
   assert.match(snapshot.error || "", /not a git repository|git/i);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("parent workspace prompts publish scoped plans and check each child repository", async (t) => {
+  const parent = fs.mkdtempSync(path.join(TEMP, "workspace-"));
+  const previous = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = parent;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = previous;
+  });
+  const ids = [];
+  for (const name of ["api", "web"]) {
+    const dir = path.join(parent, name);
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "remote", "add", "origin", `https://example.test/${name}/shop.git`);
+    fs.writeFileSync(path.join(dir, "src", "cart.js"), "");
+    ids.push(planRepoKey("", dir));
+  }
+  fs.writeFileSync(path.join(parent, "private.md"), "");
+  const sent = [], queried = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "POST") {
+      sent.push(JSON.parse(init.body));
+      return Response.json({ granted: true });
+    }
+    const id = new URL(url).searchParams.get("repo_id");
+    queried.push(id);
+    return Response.json({ claims: id === ids[1] ? [
+      { resource: "shop/src/cart.js", session_id: "codex:web", repo_id: id },
+      { resource: "shop/src/cart.js", session_id: "codex:me", repo_id: id },
+    ] : [] });
+  });
+  const out = await onPrompt({ hook_event_name: "UserPromptSubmit", cwd: parent,
+    prompt: "Edit api/src/cart.js and web/src/cart.js and private.md" }, null, {
+    cfg: { api: "https://api.test", apiKey: "k" }, session: "codex:me", claims: [], scheduleScan() {}, staleBaseText: "",
+  });
+  assert.deepEqual(sent.map((p) => p.repo_id).sort(), [...ids].sort());
+  assert.deepEqual(queried.sort(), [...ids].sort());
+  for (const p of sent) {
+    assert.deepEqual(decodePlan(p.intent).paths, ["src/cart.js"]);
+    assert.ok(p.resource.startsWith("plans/" + p.repo_id + "/"));
+  }
+  const note = out.hookSpecificOutput.additionalContext;
+  assert.match(note, /web.*codex:web/s);
+  assert.doesNotMatch(note, /private.md|codex:me/);
 });

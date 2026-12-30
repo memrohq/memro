@@ -16,7 +16,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-remote-control-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 process.env.MEMRO_TASK_RETRY_MS = "300";
 const { createCoordinator, serve, startRemoteRunner } = await import("../src/local.js");
-const { canonicalJson } = await import("../src/remote-runner.js");
+const { canonicalJson, executeRemoteCommand } = await import("../src/remote-runner.js");
 
 const session = "codex:0123abcd4567";
 const owner = { agent_id: "agent-1", owner_id: "user-1" };
@@ -193,4 +193,22 @@ test("a ready task for an agent here starts at the next sync, and again once a b
   await new Promise((r) => setTimeout(r, 350));
   await sync();
   assert.deepEqual(pickups.at(-1), [session], "the waiting task is offered once the agent is idle");
+});
+
+test("remote prompts match the attempt advertised by a supervised worker", async () => {
+  for (const shareIntents of [true, false]) {
+    const c = createCoordinator({ shareIntents });
+    claim(c, "idle", { task_id: "tsk_current", attempt_id: "att_current",
+      workspace: { verified: true, kind: "t3", id: "thread1" } });
+    const card = c.syncPayload("m1", owner).payload.leases[0].status;
+    assert.equal(card.attempt_id, shareIntents ? "att_current" : undefined);
+    const calls = [];
+    const options = { machineId: "m1", runs: c.controllableRuns("m1", owner),
+      has: bin => bin === "t3", run: (bin, args) => calls.push([bin, args]) };
+    const command = { ...card, machine_id: "m1", sender_id: owner.owner_id, action: "prompt", text: "continue" };
+    assert.equal((await executeRemoteCommand({ ...command, attempt_id: "att_old" }, options)).status, "rejected");
+    assert.deepEqual(calls, []);
+    assert.equal((await executeRemoteCommand(command, options)).status, "applied");
+    assert.deepEqual(calls, [["t3", ["thread", "send", "thread1", "continue"]]]);
+  }
 });

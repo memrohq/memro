@@ -9,6 +9,18 @@ import { ensureWeights, modelEnvironment, modelService, selectModel } from "./lo
 import { memroHome } from "./home.js";
 import { readCredentials, writeCredentials } from "./keychain.js";
 
+// Pin the multi-platform release manifest so a fresh stack gets local-init.
+const DEFAULT_IMAGE = "ghcr.io/memrohq/memro:0.1.15@sha256:085c4856e2e0ef1e3ea786cc3d626a090bbce3ecce7a745b95eea4664ab2752d";
+
+function serverImage(saved, env) {
+  const image = saved ? saved.image : env.MEMRO_LOCAL_IMAGE || DEFAULT_IMAGE;
+  if (typeof image !== "string" || !/^[a-zA-Z0-9./:@_-]+$/.test(image)) {
+    if (saved) throw Error("Restore the original local server image before reconnecting.");
+    throw Error("Set MEMRO_LOCAL_IMAGE to a trusted Memro server build with local-init.");
+  }
+  return image;
+}
+
 export function composeSpec({ image, password, port }, selection = { choice: "keywords" }, env = {}) {
   const spec = {
     services: {
@@ -46,7 +58,7 @@ export function composeSpec({ image, password, port }, selection = { choice: "ke
 
 function runDocker(args, options) {
   const result = spawnSync("docker", args, { ...options, encoding: "utf8", stdio: "pipe" });
-  if (result.error?.code === "ENOENT") throw Error("Install Docker with Compose v2 to run the local server.");
+  if (result.error?.code === "ENOENT") throw Object.assign(Error("Install Docker with Compose v2 to run the local server."), { code: "ENOENT" });
   if (result.status !== 0) {
     // Compose diagnostics may include expanded configuration. Never echo them.
     if (/ghcr\.io/i.test(result.stderr) && /denied|forbidden|unauthorized/i.test(result.stderr)) {
@@ -60,6 +72,68 @@ function runDocker(args, options) {
 
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const token = () => randomBytes(32).toString("base64url");
+
+function requireLocalDocker(env, docker, options) {
+  const endpoint = env.DOCKER_HOST && !env.DOCKER_CONTEXT ? env.DOCKER_HOST :
+    docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], options);
+  if (!/^(unix:\/\/\/|npipe:\/\/\/\/\.\/pipe\/)/.test(endpoint)) throw Error("Select a local Docker socket to keep Memro on this computer.");
+}
+
+function readSettings(state) {
+  if (!fs.existsSync(state)) return null;
+  let saved;
+  try { saved = read(state); } catch { /* Keep raw JSON and credentials out of errors. */ }
+  if (!saved || (!/^memro-[0-9a-f]{16}$/.test(saved.project) || !Number.isInteger(saved.port) ||
+      saved.port < 20000 || saved.port >= 49000 || !/^[A-Za-z0-9_-]{43}$/.test(saved.password))) {
+    throw Error("Invalid local server settings. Restore the original local server settings before continuing.");
+  }
+  return saved;
+}
+
+// Discovery is read-only. Check the context before speaking to a daemon.
+export function localServerOption({ env = process.env, home = memroHome(env), docker = runDocker } = {}) {
+  const state = path.join(home, ".memro", "stack", "settings.json");
+  const active = path.join(home, ".memro", "credentials.json");
+  let connection;
+  if (fs.existsSync(active)) {
+    try { connection = read(active); } catch { /* Refuse to overwrite unreadable credentials. */ }
+    if (connection?.mode === "local" && !connection.local_stack) {
+      return { available: false };
+    }
+    if (!connection?.local_stack) throw Error("Keep the existing connection or use a separate MEMRO_HOME.");
+  }
+  let saved;
+  try { saved = readSettings(state); } catch (err) {
+    if (connection) throw err;
+    return { available: false, reason: err.message };
+  }
+  if (connection && connection.local_stack !== saved?.project) {
+    throw Error("Restore the original local server settings before reconnecting.");
+  }
+  try { serverImage(saved, env); } catch (err) {
+    if (connection) throw err;
+    return { available: false, reason: err.message };
+  }
+  try {
+    const options = { cwd: home, env: { ...env, COMPOSE_DISABLE_ENV_FILE: "1" }, timeout: 1500 };
+    requireLocalDocker(env, docker, options);
+    docker(["compose", "version", "--short"], options);
+    docker(["info", "--format", "{{.ServerVersion}}"], options);
+  } catch (err) {
+    if (connection) throw Error("Start Docker to reconnect to your local server.");
+    return { available: false, reason: err.code === "ENOENT" ? "Docker is not installed." : "Docker is unavailable on this computer." };
+  }
+  return { available: true, active: !!connection, saved: saved && (saved.embeddings || "keywords") };
+}
+
+// The caller owns tool selection and the feature flags for each tool.
+// Wait for local-init to succeed before installing hooks or MCP entries.
+export async function runLocalUp({ targets, scope, cwd, embeddings, install, notify }, options = {}) {
+  if (targets.length && typeof install !== "function") throw Error("Missing local tool installer.");
+  const message = await localStack("up", { ...options, choice: embeddings, notify });
+  const installed = targets.length ? install({ targets, scope, cwd, preserveRemote: true }) : 0;
+  return { message, installed };
+}
 
 export async function localStack(action, { home = memroHome(), env = process.env, docker = runDocker, ...modelOptions } = {}) {
   const dir = path.join(home, ".memro", "stack");
@@ -85,26 +159,19 @@ async function manage(action, home, env, docker, optionsModel = {}) {
   if (!["up", "down", "status"].includes(action)) throw Error("Unknown local stack action");
   if (action !== "up" && !fs.existsSync(state)) return "Local server is not configured.";
   if (action === "up" && (env.MEMRO_API_KEY || env.MEMRO_API_URL)) throw Error("Unset MEMRO_API_KEY and MEMRO_API_URL before starting a local server.");
-  const saved = fs.existsSync(state) ? read(state) : null;
-  if (saved && (!/^memro-[0-9a-f]{16}$/.test(saved.project) || !Number.isInteger(saved.port) ||
-      saved.port < 20000 || saved.port >= 49000 || !/^[A-Za-z0-9_-]{43}$/.test(saved.password))) {
-    throw Error("Invalid local server settings. Restore the original stack settings before continuing.");
-  }
+  const saved = readSettings(state);
   const ownsActive = () => {
     try { return !!saved && read(active).local_stack === saved.project; } catch { return false; }
   };
   if (action === "up" && fs.existsSync(active) && !ownsActive()) {
     throw Error("An existing Memro connection was found. Use a separate MEMRO_HOME for local setup.");
   }
-  const image = saved?.image || env.MEMRO_LOCAL_IMAGE;
-  if (!image || !/^[a-zA-Z0-9./:@_-]+$/.test(image)) throw Error("Set MEMRO_LOCAL_IMAGE to a trusted Memro server build with local-init.");
+  const image = serverImage(saved, env);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("COMPOSE_")));
   childEnv.COMPOSE_DISABLE_ENV_FILE = "1";
   const options = { cwd: dir, env: childEnv, timeout: 10000 };
-  const endpoint = env.DOCKER_HOST && !env.DOCKER_CONTEXT ? env.DOCKER_HOST :
-    docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], options);
-  if (!/^(unix:\/\/\/|npipe:\/\/\/\/\.\/pipe\/)/.test(endpoint)) throw Error("Select a local Docker socket to keep Memro on this computer.");
+  requireLocalDocker(env, docker, options);
   const config = saved || { project: "memro-" + randomBytes(8).toString("hex"), port: randomInt(20000, 49000), password: token(), image };
 
   const api = "http://127.0.0.1:" + config.port;
