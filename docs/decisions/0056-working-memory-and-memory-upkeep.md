@@ -81,6 +81,18 @@ their own limited history.
   before the worker runs, after it flags a possible pair, after a failed
   comparison, and after confirmation. Only the last case should rank down
   the earlier fact on the basis of a correction.
+- **Require evidence throughout recall.** Confirmation means an explicit
+  replacement by the owner or a recorded approval by an authorized reviewer.
+  Persist the confirming actor, event and decision alongside the relation
+  using server-controlled fields. Never infer approval from an edge type,
+  confidence threshold, default fact status or caller-supplied metadata.
+  Save-time and background similarity checks can propose associations only.
+  Treat legacy `updates` edges as pending unless a trusted audit event
+  establishes confirmation. Keep their history and allow review. Before
+  rollout, apply the same confirmation predicate to candidate exclusion,
+  graph expansion, resolution and scoring. Invalidate affected caches when
+  confirmation changes. Test old auto-linked pairs and approved replacements
+  in keyword, vector and hybrid recall, including cached reads.
 - **Allow delayed linking.** A save can return once the memory and its pending
   work are durable. It need not wait for the comparison. The worker retries
   outstanding work within the existing batch limits. Until confirmation,
