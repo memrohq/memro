@@ -195,6 +195,9 @@ func TestBulkSharingPreviewConsentAuditAndUndo(t *testing.T) {
 	if err := e.st.Pool.QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND resource_id=$2 AND action IN ('team_memory.promote','team_memory.unshare')`, team, id).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("audit %d %v", count, err)
 	}
+	if err := e.st.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND resource_id=$2 AND action='team_memory.unshare'`, team, secondID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("archived unshare audit: %d %v", count, err)
+	}
 	restored, err := e.st.RestoreMemory(ctx, old.ID, agent, tenant)
 	if err != nil || restored == nil || restored.TeamID != nil {
 		t.Fatalf("restoring a corrected version after undo must keep it personal: %v, %v", restored, err)

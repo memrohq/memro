@@ -148,21 +148,28 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 		}
 		// Undo also revokes the assignment from old versions, even when
 		// every affected memory is archived. Restoring must stay personal.
+		auditIDs := ids
 		if undo {
-			if _, err := tx.Exec(ctx, `UPDATE memory_archive
+			archived, err := tx.Query(ctx, `UPDATE memory_archive
                 SET memory=memory - 'team_id' - 'team_share_batch'
-                WHERE agent_id=$1 AND tenant_id=$2 AND memory->>'team_id'=$3 AND memory->>'team_share_batch'=$4`,
-				agent, tenant, team.String(), req.Undo.String()); err != nil {
+                WHERE agent_id=$1 AND tenant_id=$2 AND memory->>'team_id'=$3 AND memory->>'team_share_batch'=$4
+                RETURNING id`, agent, tenant, team.String(), req.Undo.String())
+			if err != nil {
 				return err
 			}
+			revoked, err := pgx.CollectRows(archived, pgx.RowTo[uuid.UUID])
+			if err != nil {
+				return err
+			}
+			auditIDs = append(auditIDs, revoked...)
 		}
-		if len(ids) == 0 {
+		if len(auditIDs) == 0 {
 			return nil
 		}
 		batch := req.Undo
-		if undo {
+		if undo && len(ids) > 0 {
 			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=NULL,team_share_batch=NULL WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id=$4`, ids, agent, tenant, team)
-		} else {
+		} else if !undo {
 			batch = uuid.New()
 			out.Batch = &batch
 			_, err = tx.Exec(ctx, `UPDATE memories SET team_id=$4,team_share_batch=$5 WHERE id=ANY($1) AND agent_id=$2 AND tenant_id=$3 AND team_id IS NULL`, ids, agent, tenant, team, batch)
@@ -171,7 +178,7 @@ func (s *Store) SharePersonalMemories(ctx context.Context, agent string, tenant,
 			return err
 		}
 		b := &pgx.Batch{}
-		for _, id := range ids {
+		for _, id := range auditIDs {
 			resource := id.String()
 			audit.ResourceID = &resource
 			audit.Before = map[string]any{"team_id": nil}
