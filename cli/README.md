@@ -431,6 +431,7 @@ From a connected Memro account with GitHub CLI access, run
 ```sh
 memro task queue --repo acme/shop --target main
 memro task queue --repo acme/shop --target main --check
+memro task queue --repo acme/shop --target main --replay ../shop-review
 ```
 
 The JSON report orders open PRs by their GitHub bases and linked task
@@ -453,6 +454,26 @@ independent checks exclude that change. Missing commits require a refresh
 of your clone. No checkout, tests, push, branch rewrite or merge is performed
 in your repository. The rehearsal uses Git merge semantics, so a rebase or
 squash can give different results. Recheck after a branch moves.
+
+For a commit-by-commit review, use `--replay` with a new private directory
+outside the checkout. This needs Git with `merge-tree --merge-base`. A
+temporary Git repository replays each linear PR range onto the cumulative
+result, preserving authors and commit messages. Stacked children must still
+contain their base tip. A changed parent or non-linear range needs review.
+
+Read `queue.json` for the original and replayed commit IDs. If any PR
+replayed, `queue.bundle` contains the cumulative commits under
+`refs/heads/memro/queue/<number>` and requires the original target tip.
+Use `git bundle verify ../shop-review/queue.bundle` in the source clone.
+These review artifacts can contain private code. Keep them local.
+
+Only disjoint additions to the literal `HOOK_MODULES` list in
+`cli/src/clients.js` can be combined automatically. Other conflicts
+leave `<number>-queue.diff` and `<number>-incoming.diff` for comparison
+against the same original parent. A stopped PR contributes no commits,
+even if an earlier commit in it replayed cleanly. Run the landing tests
+and obtain approval against the final head and target before publication.
+Replay never runs code from the PRs, publishes or grants approval.
 
 ## Repository rules
 

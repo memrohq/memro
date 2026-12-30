@@ -12,6 +12,7 @@ import { remoteIdentity } from "../src/hook.js";
 import { taskCommand } from "../src/tasks.js";
 import { orderPRs } from "../src/task-queue.js";
 import { rehearse } from "../src/queue-check.js";
+import { combineModules } from "../src/queue-replay.js";
 
 const repo = "acme/shop";
 const pr = (number, base = "main", file = "file-" + number) => ({
@@ -138,4 +139,93 @@ test("a moved stack base and a blocked task stay in review, including descendant
   assert.deepEqual(numbers(result.review), [2, 3, 4]);
   assert.match(result.review[0].reasons[0], /base moved/);
   assert.match(result.review[1].reasons[0], /blocked/);
+});
+
+test("replay a five-PR stack on a moved target, once per commit, without updating the source", async t => {
+  const { cwd, git, branch, root } = fixture(t);
+  const prs = [];
+  for (let n = 1; n <= 5; n++) prs.push(branch(n, n === 1 ? "main" : "b" + (n - 1), "shared.txt", "v" + n + "\n"));
+  git("switch", "-q", "main");
+  fs.writeFileSync(path.join(cwd, "target.txt"), "new target\n");
+  git("add", "target.txt");
+  git("commit", "-qm", "advance main");
+  prs[0].baseRefOid = git("rev-parse", "HEAD");
+  const before = [git("show-ref"), git("count-objects", "-v")];
+  const { args } = parseArgs(["task", "queue", "--repo", repo, "--replay", "preview"]);
+  const queue = await taskCommand(args, { api: "https://memro.test", key: "fake", cwd, readPRs: () => prs,
+    out: () => {}, fetchImpl: async () => Response.json({ tasks: [], claims: [] }) });
+  assert.deepEqual(queue.order.map(r => r.check), Array(5).fill("replayed"));
+  assert.deepEqual(queue.order.map(r => r.commits), [1, 1, 1, 1, 1]);
+  assert.deepEqual([git("show-ref"), git("count-objects", "-v")], before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cwd, "preview/queue.json"))), queue);
+  git("bundle", "verify", "preview/queue.bundle");
+  git("bundle", "unbundle", "preview/queue.bundle");
+  const last = queue.order.at(-1).replayedHead;
+  assert.equal(git("rev-list", "--count", "main.." + last), "5");
+  assert.equal(git("rev-list", "--count", root + ".." + last), "6");
+  assert.equal(git("show", last + ":shared.txt"), "v5");
+  assert.equal(git("show", last + ":target.txt"), "new target");
+  assert.equal(git("show", "-s", "--format=%an %s", last), "Fixture fixture");
+  assert.throws(() => rehearse(cwd, plan(prs), "preview"), /EEXIST/);
+});
+
+const moduleList = (...entries) => 'export const HOOK_MODULES = Object.freeze([\n  ' +
+  entries.map(name => JSON.stringify(name) + ",").join(" ") + "\n]);\n";
+test("only disjoint literal module additions are combined and each side keeps its order", () => {
+  const base = moduleList("a.js", "b.js"), left = moduleList("a.js", "c.js", "b.js");
+  const merged = combineModules(base, left, moduleList("x.js", "a.js", "d.js", "b.js"));
+  assert.deepEqual(merged.match(/[a-z]\.js/g), ["x.js", "a.js", "c.js", "d.js", "b.js"]);
+  for (const bad of [left, moduleList("b.js", "a.js", "d.js"), moduleList("b.js", "d.js"),
+    moduleList("a.js", "b.js", "d.js", "d.js"), left.replace('"c.js"', "run()"), left + "// other edit\n"]) {
+    assert.equal(combineModules(base, left, bad), null);
+  }
+});
+
+test("a real additive list conflict replays but a content conflict writes review diffs and skips dependents", t => {
+  const { cwd, git, branch } = fixture(t);
+  const file = "cli/src/clients.js";
+  fs.mkdirSync(path.join(cwd, "cli/src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, file), moduleList("a.js"));
+  git("add", file);
+  git("commit", "-qm", "module list");
+  const queue = plan([branch(1, "main", file, moduleList("a.js", "b.js")),
+    branch(2, "main", file, moduleList("a.js", "c.js")), branch(3, "main", "shared.txt", "ours\n"),
+    branch(4, "main", "shared.txt", "theirs\n"), branch(5, "b4", "child.txt", "child\n"),
+    branch(6, "main", "independent.txt", "independent\n")]);
+  rehearse(cwd, queue, "out");
+  assert.deepEqual(queue.order.map(r => r.check), ["replayed", "replayed", "replayed", "conflict", "waiting for predecessor", "replayed"]);
+  assert.deepEqual(queue.order[1].resolvedModuleLists, [queue.order[1].head]);
+  assert.match(fs.readFileSync(path.join(cwd, "out/4-queue.diff"), "utf8"), /-base\n\+ours/);
+  assert.match(fs.readFileSync(path.join(cwd, "out/4-incoming.diff"), "utf8"), /-base\n\+theirs/);
+  git("bundle", "unbundle", "out/queue.bundle");
+  const last = queue.order.at(-1).replayedHead;
+  assert.deepEqual(git("show", last + ":" + file).match(/[a-z]\.js/g), ["a.js", "b.js", "c.js"]);
+  assert.equal(git("show", last + ":shared.txt"), "ours");
+});
+
+test("a rewritten stack base requires review instead of replaying an old parent as child work", t => {
+  const { cwd, branch } = fixture(t);
+  branch(1, "main", "old.txt", "old parent\n");
+  const child = branch(2, "b1", "child.txt", "child\n");
+  const replacement = branch(3, "main", "new.txt", "replacement\n");
+  const queue = plan([replacement, { ...child, baseRefName: "b3", baseRefOid: replacement.headRefOid }]);
+  rehearse(cwd, queue, "review");
+  assert.deepEqual(queue.order.map(r => r.check), ["replayed", "review changed stack parent"]);
+});
+
+test("a failed second commit drops the first commit of the same PR from subsequent results", t => {
+  const { cwd, git, branch } = fixture(t);
+  const first = branch(1, "main", "shared.txt", "one\n");
+  const second = branch(2, "main", "must-not-leak.txt", "local\n");
+  fs.writeFileSync(path.join(cwd, "shared.txt"), "two\n");
+  git("add", "shared.txt");
+  git("commit", "-qm", "conflict");
+  second.headRefOid = git("rev-parse", "HEAD");
+  const queue = plan([first, second, branch(3, "main", "third.txt", "three\n")]);
+  rehearse(cwd, queue, "replay");
+  assert.deepEqual(queue.order.map(r => r.check), ["replayed", "conflict", "replayed"]);
+  git("bundle", "unbundle", "replay/queue.bundle");
+  const head = queue.order.at(-1).replayedHead;
+  assert.equal(git("ls-tree", "--name-only", head, "--", "must-not-leak.txt"), "");
+  assert.equal(git("rev-list", "--count", "main.." + head), "2");
 });

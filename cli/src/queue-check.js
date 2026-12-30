@@ -5,13 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "./child.js";
+import { replayQueue } from "./queue-replay.js";
 
 const oid = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 
 // Rehearse the cumulative tree without touching the source index, refs, Git
 // config or object store. Do not load project merge drivers or fetch missing
 // objects. Synthetic commits retain ancestry for stacked branches.
-export function rehearse(cwd, queue) {
+export function rehearse(cwd, queue, replayDir) {
   const roots = queue.order.filter(row => row.base === queue.target);
   if (!roots.length) return;
   let tip = roots[0].baseTip;
@@ -25,13 +26,18 @@ export function rehearse(cwd, queue) {
       GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" };
     const git = (dir, ...args) => spawnSync("git", args, { cwd: dir, env, encoding: "utf8", timeout: 20000 });
     const source = git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects");
-    if (source.status !== 0) throw new Error("Run --check in a local clone of the repository.");
+    if (source.status !== 0) throw new Error("Run this check in a local clone of the repository.");
     const objects = source.stdout.replace(/\r?\n$/, "");
     if (!path.isAbsolute(objects) || /[\r\n]/.test(objects)) throw new Error("Invalid Git object directory.");
     const init = git(scratch, "init", "--bare", "--template=", "--object-format=" + (tip.length === 40 ? "sha1" : "sha256"));
     if (init.status !== 0) throw new Error("Could not initialize the temporary Git repository.");
     fs.writeFileSync(path.join(scratch, "objects", "info", "alternates"), objects + "\n");
 
+    if (replayDir) {
+      return replayQueue(queue, path.resolve(cwd, replayDir), tip, (args, input, extra) =>
+        spawnSync("git", args, { cwd: scratch, env: { ...env, ...extra }, encoding: "utf8",
+          input, timeout: 60000, maxBuffer: 8 * 1024 * 1024 }));
+    }
     const applied = new Set();
     for (const row of queue.order) {
       if (row.after.some(parent => !applied.has(parent))) {
