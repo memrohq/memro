@@ -9,6 +9,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -31,12 +32,13 @@ import (
 )
 
 type options struct {
-	usage       extension.UsageMeter
-	quota       extension.QuotaPolicy
-	routes      map[string]http.Handler
-	onStart     []func(context.Context, *pgxpool.Pool) error
-	codes       extension.SignInCodes
-	taskBundles extension.TaskBundles
+	usage        extension.UsageMeter
+	quota        extension.QuotaPolicy
+	routes       map[string]http.Handler
+	onStart      []func(context.Context, *pgxpool.Pool) error
+	codes        extension.SignInCodes
+	taskBundles  extension.TaskBundles
+	accountGuard extension.AccountGuard
 }
 
 // Option customises the server.
@@ -66,6 +68,12 @@ func WithSignInCodes(c extension.SignInCodes) Option { return func(o *options) {
 // WithTaskBundles supplies authenticated hosted-workspace task exports.
 // When absent, bundle export returns 501 not_available.
 func WithTaskBundles(b extension.TaskBundles) Option { return func(o *options) { o.taskBundles = b } }
+
+// WithAccountGuard lets g refuse account deletions (DELETE /account). A
+// distribution with paid plans or its own per-person data needs one.
+func WithAccountGuard(g extension.AccountGuard) Option {
+	return func(o *options) { o.accountGuard = g }
+}
 
 // OnStart runs fn after migrations, before the server accepts requests.
 // Distributions use it for their own migrations or background workers.
@@ -101,7 +109,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	slog.Info("database connected", "max_conns", cfg.DBMaxConns)
 
 	if cfg.MigrateOnStartup {
-		if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		if err := migrate(ctx, cfg, pool); err != nil {
 			return err
 		}
 		slog.Info("migrations up to date")
@@ -117,6 +125,15 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	slog.Info("embedding provider", "name", provider.Name(), "model", provider.Model(), "enabled", provider.Enabled())
 	ix := indexer.New(st, provider)
 	eng := engine.New(pool, provider, ix)
+	eng.SetOwnerSearchLimit(cfg.SearchOwnerLimit)
+	eng.SetEmbeddingQueryTimeout(cfg.EmbeddingQueryTimeout)
+	// Off unless DB_WRITE_RESERVE is set: on a laptop the 210-agent benchmark
+	// was too noisy to show a gain, so it is measured on CI first (#520).
+	if reserve := cfg.DBWriteReserve; reserve > 0 {
+		slots := max(1, int(cfg.DBMaxConns)-reserve)
+		eng.SetSearchLimit(slots, cfg.SearchQueueWait)
+		slog.Info("search limit", "slots", slots, "write_reserve", reserve)
+	}
 	if cfg.SearchRerankEnabled && cfg.SearchRerankURL != "" {
 		eng.SetReranker(engine.NewHTTPReranker(cfg.SearchRerankURL))
 	} else if cfg.SearchRerankEnabled {
@@ -142,6 +159,9 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	}
 
 	go ix.Run(ctx)
+	if cfg.MemoryUpdateDetection {
+		go eng.RunUpkeep(ctx)
+	}
 	go indexer.RunGraphMaintenance(ctx, st)
 	go store.RunCoordinationPurge(ctx, st)
 	go conns.Run(ctx)
@@ -150,10 +170,12 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		Config: cfg, Store: st, Engine: eng, Embed: provider, Indexer: ix, Files: files,
 		Stuck: api.StuckConfig{Interval: 15 * time.Second},
 		Email: email.New(cfg.EmailHost, cfg.EmailPort, cfg.EmailUser, cfg.EmailPass, cfg.EmailFrom),
-		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes, TaskBundles: o.taskBundles,
+		Usage: usage, Quota: quota, Routes: o.routes, Connectors: conns, SignInCodes: o.codes, TaskBundles: o.taskBundles, AccountGuard: o.accountGuard,
 	})
+	srv.ListenForChanges()
 	go srv.RunHourlyJobs(ctx)
 	go srv.RunStuckMonitor(ctx)
+	go srv.RunOrphanedTasks(ctx)
 	go srv.RunRequestLog(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.Port),
@@ -180,4 +202,18 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return httpServer.Shutdown(shutdownCtx)
+}
+
+// migrate runs the core migrations, as the schema owner when
+// MIGRATE_DATABASE_URL is set and otherwise on the server's own pool.
+func migrate(ctx context.Context, cfg config.Config, pool *pgxpool.Pool) error {
+	if cfg.MigrateDatabaseURL == "" {
+		return db.Migrate(ctx, pool, migrations.FS)
+	}
+	owner, err := db.Open(ctx, cfg.MigrateDatabaseURL, 2, 0)
+	if err != nil {
+		return fmt.Errorf("migration database: %w", err)
+	}
+	defer owner.Close()
+	return db.Migrate(ctx, owner, migrations.FS)
 }

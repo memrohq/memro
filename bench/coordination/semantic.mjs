@@ -16,6 +16,13 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+// The server's conflict matcher runs as a Go test: say so up front instead of
+// failing after the scans.
+try { execFileSync("go", ["version"], { stdio: "ignore" }); } catch {
+  console.error("This benchmark needs Go 1.26 or newer: https://go.dev/dl");
+  process.exit(1);
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 // Each language: a library, a caller in another file, and how to write each change.

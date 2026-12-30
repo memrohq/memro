@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir ./sdk
 # 2. Copy the MCP server source
 COPY mcp/pyproject.toml .
 COPY mcp/README.md .
+COPY mcp/LICENSE .
 COPY mcp/src ./src
 
 # Install the MCP server

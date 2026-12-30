@@ -10,6 +10,18 @@ import { execFile, execFileSync } from "./child.js";
 import { createHash } from "node:crypto";
 import { memroHome } from "./home.js";
 
+// Untracked files can be anything a tool or repository put there: count lines only
+// in regular files (not links, pipes or devices), reading at most 1 MB.
+const MAX_UNTRACKED_BYTES = 1 << 20;
+function untrackedLines(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return 0;
+    if (st.size > MAX_UNTRACKED_BYTES) return 1; // still reported as changed, just not read
+    return fs.readFileSync(file, "utf8").split(/\r?\n/).length;
+  } catch { return 0; }
+}
+
 export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
 // Compare only stamps from the same session and machine. Older clients have
@@ -132,7 +144,8 @@ export function changedRanges(cwd) {
   const mergeBase = picked.length > 1 ? git(...NEWEST, ...picked).trim() || picked[0] : picked[0];
   if (!mergeBase) return [];
   const remote = git("remote", "get-url", "origin").trim();
-  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
+  const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").trim();
+  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(common ? path.dirname(common) : top);
   const diff = git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--");
   const out = [];
   let current = null;
@@ -160,8 +173,8 @@ export function changedRanges(cwd) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
-    let count = 0;
-    try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
+    const count = untrackedLines(path.join(top, rel));
+    if (!count) continue;
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
   return out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) }));
@@ -189,8 +202,9 @@ export async function changedSnapshotAsync(cwd, head = "HEAD", force = false) {
     const running = await changedRangesInFlight.get(root);
     if (running.head === await head) return running;
   }
-  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase }) => {
+  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase, error }) => {
     const revision = await head;
+    if (error) return { files, mergeBase, head: revision, error }; // not cached: the next status retries
     writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files,
       git_cache_base: mergeBase, git_cache_head: revision });
     return { files, mergeBase, head: revision };
@@ -204,15 +218,25 @@ async function computeChangedRangesAsync(root, head) {
   let dir = root;
   while (path.dirname(dir) !== dir && !fs.existsSync(path.join(dir, ".git"))) dir = path.dirname(dir);
   if (!fs.existsSync(path.join(dir, ".git"))) return empty;
+  let failure = "";
   const git = (...args) => new Promise((resolve) => execFile("git", args, {
     cwd: root, encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
-  }, (_error, stdout) => resolve(stdout || "")));
-  const [topRaw, branchRaw, remoteRaw] = await Promise.all([
+  }, (error, stdout, stderr) => {
+    const required = (args[0] === "rev-parse" && args[1] === "--show-toplevel") ||
+      args[0] === "diff" || args[2] === "ls-files";
+    if (error && !failure && required) {
+      failure = error.killed ? "git timed out" : String(stderr || error.message).split("\n").find((l) => l.trim())?.trim().slice(0, 200) || "git failed";
+    }
+    resolve(stdout || "");
+  }));
+  const [topRaw, branchRaw, remoteRaw, commonRaw] = await Promise.all([
     git("rev-parse", "--show-toplevel"), git("branch", "--show-current"), git("remote", "get-url", "origin"),
+    git("rev-parse", "--path-format=absolute", "--git-common-dir"),
   ]);
   const top = topRaw.trim();
-  if (!top) return empty;
+  // A checkout git refuses (e.g. "dubious ownership" under another user) is unknown, not clean (#491).
+  if (!top) return failure ? { ...empty, error: failure } : empty;
   const branch = branchRaw.trim();
   const [configuredRaw, upstreamRaw, originHeadRaw, worktrees] = await Promise.all([
     branch ? git("config", `branch.${branch}.memro.base`) : "",
@@ -231,8 +255,11 @@ async function computeChangedRangesAsync(root, head) {
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
     git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
   ]);
+  if (failure) return { ...empty, error: failure };
   const remote = remoteRaw.trim();
-  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(top);
+  // Without a remote, the main checkout's folder, as file claims name it (hook.js locate).
+  const common = commonRaw.trim();
+  const repo = remote.replace(/\.git$/, "").split(/[/:]/).pop() || path.basename(common ? path.dirname(common) : top);
   const out = [];
   let current = null;
   for (const line of diff.split("\n")) {
@@ -257,8 +284,8 @@ async function computeChangedRangesAsync(root, head) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
-    let count = 0;
-    try { count = fs.readFileSync(path.join(top, rel), "utf8").split(/\r?\n/).length; } catch { continue; }
+    const count = untrackedLines(path.join(top, rel));
+    if (!count) continue;
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
   return { mergeBase, files: out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) })) };

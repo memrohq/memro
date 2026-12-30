@@ -42,3 +42,14 @@ func TestClientIPIgnoresForgedForwardedFor(t *testing.T) {
 		t.Errorf("untrusted proxy headers were used: %q", got)
 	}
 }
+
+func TestClientIPBehindAProxyThatOnlyAppendsForwardedFor(t *testing.T) {
+	s := &Server{cfg: config.Config{TrustProxyHeaders: true, ProxyIPHeader: "x-forwarded-for"}}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "10.0.0.5:1234"
+	r.Header.Set("X-Real-IP", "6.6.6.6") // sent by the client: Render doesn't set it
+	r.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.7")
+	if got := s.clientIP(r); got != "203.0.113.7" {
+		t.Fatalf("clientIP = %q, want the address the proxy appended", got)
+	}
+}

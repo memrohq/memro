@@ -66,6 +66,8 @@ type Server struct {
 	verifyLimiter       *RateLimiter // code guesses per requester IP
 	identityLimiter     *RateLimiter // agents registered per client address
 	pairLimiter         *RateLimiter // QR pairing codes per person and redeems per address (#352)
+	inviteLimiter       *RateLimiter // invitation emails per organisation per day
+	inviteToLimiter     *RateLimiter // invitation emails per address per day
 	meeLimiters         map[string]*RateLimiter
 	promHandler         http.Handler
 
@@ -74,9 +76,10 @@ type Server struct {
 	stream *broker
 	stuck  StuckConfig
 
-	lookupTXT   func(ctx context.Context, name string) ([]string, error)
-	signInCodes extension.SignInCodes
-	taskBundles extension.TaskBundles
+	lookupTXT    func(ctx context.Context, name string) ([]string, error)
+	signInCodes  extension.SignInCodes
+	taskBundles  extension.TaskBundles
+	accountGuard extension.AccountGuard
 
 	suspMu sync.Mutex
 	susp   map[string]suspension // suspended accounts, see suspended()
@@ -104,6 +107,8 @@ type Deps struct {
 	// SignInCodes gives chosen accounts a fixed sign-in code instead of an emailed one.
 	SignInCodes extension.SignInCodes
 	TaskBundles extension.TaskBundles
+	// AccountGuard can refuse an account deletion, e.g. while a subscription is live.
+	AccountGuard extension.AccountGuard
 
 	// Connectors syncs Slack and GitHub into memory. When nil, NewServer
 	// builds one from Config whose background jobs are not started.
@@ -150,7 +155,7 @@ func NewServer(d Deps) *Server {
 		stuck:      d.Stuck,
 		cfg:        d.Config, store: d.Store, engine: d.Engine, embed: d.Embed, indexer: d.Indexer,
 		files: d.Files, email: d.Email, replay: auth.NewReplayCache(),
-		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles,
+		meter: usage, quota: quota, extra: d.Routes, lookupTXT: d.LookupTXT, signInCodes: d.SignInCodes, taskBundles: d.TaskBundles, accountGuard: d.AccountGuard,
 		ipLimiter:           NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		agentLimiter:        NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
 		sessionLimiter:      NewRateLimiter(d.Config.RateLimitMax, d.Config.RateLimitWindow),
@@ -159,6 +164,8 @@ func NewServer(d Deps) *Server {
 		otpLimiter:          NewRateLimiter(otpCodesPerHour, time.Hour),
 		verifyLimiter:       NewRateLimiter(maxOTPAttempts, time.Hour),
 		pairLimiter:         NewRateLimiter(pairsPerHour, time.Hour),
+		inviteLimiter:       NewRateLimiter(invitesPerDay, 24*time.Hour),
+		inviteToLimiter:     NewRateLimiter(invitesPerAddressPerDay, 24*time.Hour),
 		identityLimiter:     NewRateLimiter(identitiesPerHour, time.Hour),
 		// Per-agent limits for the expensive cognitive endpoints.
 		meeLimiters: map[string]*RateLimiter{
@@ -172,15 +179,24 @@ func NewServer(d Deps) *Server {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
 	}
 	if d.Config.MetricsToken == "" {
-		slog.Warn("METRICS_TOKEN is not set; /metrics is open without authentication")
+		slog.Warn("METRICS_TOKEN is not set; /metrics and /stats/cache answer only this machine")
 	}
-	s.stream = &broker{pool: d.Store.Pool}
+	s.stream = &broker{pool: d.Store.Pool, onAuth: s.auth.clearLocal}
+	s.auth.notify = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := d.Store.Pool.Exec(ctx, "SELECT pg_notify($1, '')", authChannel); err != nil {
+			slog.Warn("auth cache notify", "err", err)
+		}
+	}
 	if d.Config.FCMServiceAccountJSON != "" {
 		if f, err := push.NewFCM(d.Config.FCMServiceAccountJSON); err != nil {
 			slog.Error("push notifications off", "err", err)
 		} else {
 			s.push = f
 		}
+	} else if d.Config.FCMProjectID != "" {
+		s.push = push.NewFCMFromMetadata(d.Config.FCMProjectID)
 	}
 	return s
 }
@@ -219,6 +235,7 @@ func (s *Server) Handler() http.Handler {
 	protected("DELETE /identity/{id}/keys/{key}", s.revokeAgentKey)
 	protected("POST /memory", s.createMemory)
 	protected("POST /teams/{team_id}/memories/{id}/promote", s.shareMemoryToTeam)
+	protected("POST /teams/{team_id}/memories/share", s.bulkShareMemories)
 	protected("POST /memories/batch", s.createMemoriesBatch)
 	protected("GET /memory/agent/{agent_id}", s.listMemories)
 	protected("DELETE /memory/{id}", s.deleteMemory)
@@ -293,11 +310,17 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /hooks/{event_type}", s.getHooks)
 	protected("DELETE /hooks", s.deleteHook)
 	protected("GET /auth/whoami", s.whoami)
+	protected("DELETE /account", s.deleteAccount)
 	protected("GET /me/digest", s.meDigest)
 	protected("GET /auth/device", s.deviceInfo)
 	protected("POST /auth/device/approve", s.deviceApprove)
 	protected("POST /auth/pair", s.createPairToken)
 	protected("POST /auth/pair/status", s.pairTokenStatus)
+	protected("GET /auth/pair/devices", s.pairedDevices)
+	protected("DELETE /auth/pair/devices/{id}", s.revokePairedDevice)
+	protected("POST /agent-tokens", s.createAgentToken)
+	protected("GET /agent-tokens", s.listAgentTokens)
+	protected("DELETE /agent-tokens/{id}", s.revokeAgentToken)
 	protected("GET /api-keys", s.listAPIKeys)
 	protected("POST /api-keys", s.createAPIKey)
 	protected("DELETE /api-keys/{id}", s.revokeAPIKey)
@@ -312,6 +335,9 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/heartbeat", s.coordinationHeartbeat)
 	protected("POST /coordination/release", s.coordinationRelease)
 	protected("POST /coordination/handoff", s.coordinationHandoff)
+	protected("GET /coordination/working-memory", s.workingMemoryGet)
+	protected("POST /coordination/working-memory", s.workingMemoryAppend)
+	protected("POST /coordination/working-memory/finish", s.workingMemoryFinish)
 	protected("POST /coordination/check", s.coordinationCheck)
 	protected("GET /coordination/active", s.coordinationActive)
 	protected("GET /coordination/board", s.coordinationBoard)
@@ -356,6 +382,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/tasks/{id}/question", s.coordinationTaskQuestion)
 	protected("POST /coordination/tasks/{id}/answer", s.coordinationTaskAnswer)
 	protected("POST /coordination/tasks/{id}/review", s.coordinationTaskReview)
+	protected("GET /coordination/tasks/{id}/recover", s.coordinationTaskRecoveryPreview)
 	protected("POST /coordination/tasks/{id}/recover", s.coordinationTaskRecover)
 	protected("POST /coordination/tasks/{id}/land", s.coordinationTaskLand)
 	protected("POST /coordination/tasks/{id}/finish", s.coordinationTaskFinish)
@@ -408,6 +435,9 @@ type Agent struct {
 	EndUser string
 	// RunClaims is set only for a short-lived task token signed by Memro Cloud.
 	RunClaims *workspaceRunClaims
+	// AgentToken is set when a launcher's agent token authenticated the
+	// request (ADR 0055): the key is its launcher's, the session is fixed.
+	AgentToken *store.AgentToken
 	// Team is set when a team key's person is still a member (ADR 0045), with
 	// their role there; the key acts as personal otherwise.
 	Team     *domain.TeamScope
@@ -444,6 +474,10 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 				return
 			}
 			httpError(w, status, msg)
+			return
+		}
+		if agent.AgentToken != nil && !agentTokenRoute(r, raw, agent.AgentToken.Session) {
+			httpError(w, http.StatusForbidden, "An agent token can use memory, rules and coordination only")
 			return
 		}
 		if agent.Via == "workspace_run" && !workspaceRunRequestAllowed(r, raw, agent.RunClaims) {
@@ -514,8 +548,13 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 
 // authenticate accepts either a dashboard session (Authorization: Bearer) or
 // an ed25519-signed agent request (X-Agent-Id / X-Signature / X-Timestamp).
+// ListenForChanges starts the Postgres listener now, rather than at the first
+// stream: credential changes on other instances must reach this one's auth cache.
+func (s *Server) ListenForChanges() { s.stream.start() }
+
 func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 	ctx := r.Context()
+	gen := s.auth.generation()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return Agent{}, nil, http.StatusRequestEntityTooLarge, "Request body too large or unreadable"
@@ -545,7 +584,22 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		return Agent{ID: identity.ID, UserID: identity.UserID, TenantID: identity.TenantID, Via: "workspace_run", RunClaims: &claims}, raw, 0, ""
 	}
 
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) {
+	// An agent token authenticates as the key that issued it (ADR 0055).
+	var agentToken *store.AgentToken
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+agentTokenPrefix) {
+		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if v, ok := s.auth.get("t:" + hash); ok {
+			agentToken = v.(*store.AgentToken)
+		} else if agentToken, err = s.store.AgentTokenByHash(ctx, hash); err != nil {
+			return Agent{}, nil, http.StatusInternalServerError, "Database error"
+		} else if agentToken != nil {
+			s.auth.put("t:"+hash, agentToken, gen)
+		}
+		if agentToken == nil || !time.Now().Before(agentToken.ExpiresAt) {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer "+auth.APIKeyPrefix) || agentToken != nil {
 		type apiKeyOwner struct {
 			id              *domain.AgentIdentity
 			keyID, tenantID uuid.UUID
@@ -553,6 +607,9 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			teamRole        string
 		}
 		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
+		if agentToken != nil {
+			hash = agentToken.ParentKeyHash
+		}
 		var id *domain.AgentIdentity
 		var keyID, tenantID uuid.UUID
 		var team *domain.TeamScope
@@ -577,13 +634,16 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				}
 			}
 			if keyID != uuid.Nil {
-				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole})
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole}, gen)
 			}
 		}
 		if keyID == uuid.Nil {
 			return Agent{}, nil, http.StatusUnauthorized, "Invalid or revoked API key"
 		}
 		var ext string
+		if id == nil && agentToken != nil {
+			return Agent{}, nil, http.StatusUnauthorized, "Invalid, expired or revoked agent token"
+		}
 		if id == nil { // tenant-wide key: act as the end user it names (ADR 0025)
 			if ext = r.Header.Get(endUserHeader); !validExternalID(ext) {
 				return Agent{}, nil, http.StatusBadRequest, "Tenant keys must send " + endUserHeader + ": your user's ID (1-128 letters, digits or . _ - : @)"
@@ -600,7 +660,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusNotFound, "End user not found"
 			}
 		}
-		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext}
+		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext, AgentToken: agentToken}
 		if ext == "" { // an end user (ADR 0025) never joins a team
 			a.Team, a.TeamRole = team, teamRole
 		}
@@ -630,7 +690,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusUnauthorized, "No agent associated with this user"
 			}
 			v = sessionOwner{ses.ExpiresAt, id}
-			s.auth.put("s:"+hash, v)
+			s.auth.put("s:"+hash, v, gen)
 		}
 		o := v.(sessionOwner)
 		if time.Now().After(o.expires) {
@@ -698,7 +758,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		if role == "" {
 			return Agent{}, nil, http.StatusUnauthorized, "This key is not an active key of the agent"
 		}
-		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role})
+		s.auth.put("g:"+agentID+"/"+keyHex, signerOwner{identity, role}, gen)
 	}
 
 	switch r.Header.Get("X-Signature-Version") {
@@ -780,7 +840,7 @@ func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ipDeferredKey, true)))
 			return
 		}
-		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.cfg.MetricsToken != "" && s.validMetricsToken(r)
 		if r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && s.ipLimiter != nil && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
@@ -794,7 +854,7 @@ func (s *Server) rateLimitIP(next http.Handler) http.Handler {
 // routes that don't authenticate through requireAgent.
 func (s *Server) chargeIP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.validMetricsToken(r)
+		metricsExempt := (r.URL.Path == "/metrics" || r.URL.Path == "/stats/cache") && s.cfg.MetricsToken != "" && s.validMetricsToken(r)
 		if ipDeferred(r) && r.URL.Path != "/health" && !metricsExempt && !signedWebhooks[r.URL.Path] && !s.ipLimiter.Allow(s.clientIP(r)) {
 			metrics.RateLimitHits.Inc()
 			httpError(w, http.StatusTooManyRequests, "Rate limit exceeded")
@@ -897,8 +957,11 @@ func recoverPanics(next http.Handler) http.Handler {
 // from the client and can be forged.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxyHeaders {
-		if real := strings.TrimSpace(r.Header.Get("X-Real-Ip")); real != "" {
-			return real
+		// Read only the header this proxy is known to set: a client can send the other.
+		if s.cfg.ProxyIPHeader != "x-forwarded-for" {
+			if real := strings.TrimSpace(r.Header.Get("X-Real-Ip")); real != "" {
+				return real
+			}
 		}
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
 			parts := strings.Split(fwd, ",")
@@ -1011,9 +1074,19 @@ func (l *RateLimiter) allow(key string, skipWhenFull bool) bool {
 	return true
 }
 
+// validMetricsToken: the configured token, or with none set only this machine
+// itself (an open /metrics describes every route and the cache to anyone).
 func (s *Server) validMetricsToken(r *http.Request) bool {
 	if s.cfg.MetricsToken == "" {
-		return true
+		// A reverse proxy on the same machine is loopback too: a forwarded request isn't local.
+		for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+			if r.Header.Get(h) != "" {
+				return false
+			}
+		}
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		ip := net.ParseIP(host)
+		return err == nil && ip != nil && ip.IsLoopback()
 	}
 	authHeader := r.Header.Get("Authorization")
 	expected := "Bearer " + s.cfg.MetricsToken
@@ -1042,6 +1115,13 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 // --- Responses ------------------------------------------------------------------
 
 // httpError writes a plain-text error, matching the Rust backend's format.
+// serverError logs what went wrong and tells the client only msg: database and
+// upstream error text can name tables, hosts and other tenants' data.
+func serverError(w http.ResponseWriter, err error, msg string) {
+	slog.Error(msg, "err", err)
+	httpError(w, http.StatusInternalServerError, msg)
+}
+
 func httpError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)

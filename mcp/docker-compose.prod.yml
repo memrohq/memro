@@ -12,6 +12,7 @@ services:
     environment:
       - MCP_TRANSPORT=sse
       - MCP_PORT=8080
-      - MEMRO_API_URL=${MEMRO_API_URL_PROD:-http://api.memro.co}
+      # The variable the MCP server reads; https so keys never travel in clear text.
+      - MEMRO_BASE_URL=${MEMRO_BASE_URL:-https://api.memro.co}
       - PYTHONUNBUFFERED=1
     restart: always

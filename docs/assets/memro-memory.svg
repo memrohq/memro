@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 490" width="960" height="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>How Memro memory works</title>
+  <desc>Claude Code saves 'we deploy on Tuesdays' with remember. Memro labels it, tags its names and dates, and links it to what it replaces, then stores it in Memro Cloud, your own server or this machine. The next day Cursor asks when we deploy; recall finds it by meaning and keywords and answers Tuesdays.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" fill="none" stroke="#FFFFFF" stroke-opacity="0.075"/></pattern>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFFFFF"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#FFC56B"/></marker>
+    <filter id="white"><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/></filter>
+  </defs>
+  <rect width="960" height="490" rx="18" fill="#5746D5"/>
+  <rect width="960" height="490" rx="18" fill="url(#grid)"/>
+  <text x="40" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" letter-spacing="2" fill="#FFFFFF" fill-opacity="0.8">HOW MEMORY WORKS</text>
+  <rect x="40" y="76" width="260" height="88" rx="12" fill="#FFFFFF"/>
+  <circle cx="62" cy="104" r="5" fill="#42C99A"/>
+  <text x="76" y="110" font-size="16" font-weight="650" fill="#11121A">Claude Code · Monday</text>
+  <text x="60" y="136" font-size="12.5" fill="#5746D5" font-style="italic">“Remember: we deploy on Tuesdays”</text>
+  <path d="M300 126 L352 126" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="326" y="116" font-size="10" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">remember</text>
+  <rect x="354" y="76" width="268" height="125" rx="12" fill="#FFFFFF"/>
+  <text x="374" y="110" font-size="16" font-weight="650" fill="#11121A">Memro saves it</text>
+  <text x="374" y="135" font-size="12.5" fill="#585968">• Labels it: fact, decision, how-to…</text>
+  <text x="374" y="156" font-size="12.5" fill="#585968">• Tags the names and dates in it</text>
+  <text x="374" y="177" font-size="12.5" fill="#585968">• Links it to what it replaces</text>
+  <path d="M622 126 L674 126" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <rect x="676" y="76" width="244" height="125" rx="12" fill="#FFFFFF"/>
+  <text x="696" y="110" font-size="16" font-weight="650" fill="#11121A">Memory</text>
+  <text x="696" y="135" font-size="12.5" fill="#585968">Memro Cloud, your own server,</text>
+  <text x="696" y="156" font-size="12.5" fill="#585968">or this machine (--offline)</text>
+  <text x="696" y="177" font-size="12.5" fill="#585968">Shared by every tool you connect</text>
+  <path d="M798 205 L798 332 L624 332" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <rect x="354" y="272" width="268" height="125" rx="12" fill="#FFFFFF"/>
+  <text x="374" y="306" font-size="16" font-weight="650" fill="#11121A">Memro finds it</text>
+  <text x="374" y="331" font-size="12.5" fill="#585968">• By meaning and by keywords</text>
+  <text x="374" y="352" font-size="12.5" fill="#585968">• Dated, with replaced ones marked</text>
+  <text x="374" y="373" font-size="12.5" fill="#585968">• Across sessions and tools</text>
+  <path d="M352 332 L300 332" fill="none" stroke="#FFFFFF" stroke-opacity="1" stroke-width="2" marker-end="url(#w)"/>
+  <text x="326" y="322" font-size="10" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">recall</text>
+  <rect x="40" y="282" width="260" height="112" rx="12" fill="#FFFFFF"/>
+  <circle cx="62" cy="310" r="5" fill="#9AA4FF"/>
+  <text x="76" y="316" font-size="16" font-weight="650" fill="#11121A">Cursor · Tuesday</text>
+  <text x="60" y="342" font-size="12.5" fill="#5746D5" font-style="italic">“When do we deploy?”</text>
+  <text x="60" y="366" font-size="13" font-weight="650" fill="#2F9E6F">→ “On Tuesdays.”</text>
+  <text x="480" y="440" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">Also automatic: rules (“always…”, “never…”) at every prompt, and what Memro</text>
+  <text x="480" y="462" font-size="13" fill="#FFFFFF" fill-opacity="1" text-anchor="middle">knows about a file the first time an agent edits it</text>
+</svg>

@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "memro"
-version = "0.2.3"
+version = "0.2.5"
 description = "Memro — verified memory infrastructure for AI agents"
 readme = "README.md"
 requires-python = ">=3.8"
-license = {text = "LicenseRef-PolyForm-Noncommercial-1.0.0"}
+license = "LicenseRef-PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 authors = [
     {name = "memro Team", email = "subal@memro.co"}
 ]

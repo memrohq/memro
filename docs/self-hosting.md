@@ -47,6 +47,22 @@ cosign verify ghcr.io/memrohq/memro-dashboard:0.1.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
+### Single-user initialization for local launchers
+
+After migrations, a launcher with container access can run
+`docker compose exec -T -e MEMRO_LOCAL_INIT=1 backend memro-api local-init`.
+This requires a server build containing the command. The launcher must first
+persist a fresh random API key in its private credential store, then pipe it
+to stdin (the prefix `memro_sk_` followed by 32 random bytes encoded as
+unpadded base64url). Never put the key in command arguments or Compose files.
+
+The command creates a personal account, identity and hashed API key in one
+transaction and prints the public agent ID. It requires an empty account
+database. Retrying with the same active key returns the same ID. A different
+or revoked key cannot take over an existing installation. Back up the local
+credential along with the database volume. This does not enable web sign-in
+or email delivery, and there is no HTTP bootstrap endpoint.
+
 ## Configuration
 
 All settings are environment variables. The common ones:
@@ -54,6 +70,7 @@ All settings are environment variables. The common ones:
 | Variable | Default | |
 |---|---|---|
 | `DATABASE_URL` | | Postgres with pgvector, required |
+| `MIGRATE_DATABASE_URL` | | Optional. Runs startup migrations as this role (the schema owner), so `DATABASE_URL` can be a role row-level security applies to: not a superuser, no `BYPASSRLS`, not the table owner |
 | `PORT` | `8081` | |
 | `BASE_URL` | `http://localhost:$PORT` | Public URL of the API, used in asset links |
 | `APP_URL` | `http://localhost:5173` | Dashboard URL, used by device login |
@@ -70,12 +87,26 @@ All settings are environment variables. The common ones:
 | `IDENTITY_POW_REQUIRED` | `false` | Reject registrations without a proof; turn on once your clients send one |
 | `UNCLAIMED_MAX_MEMORIES`, `UNCLAIMED_MAX_FILE_BYTES` | `0`, `0` (no cap) | Caps for agents with no owner. A quota policy that implements `extension.UnclaimedCapExemption` can lift them per agent |
 | `UNCLAIMED_CAP_HINT` | | Added to the cap message; `{agent_id}` is replaced |
-| `METRICS_TOKEN` | | Protects `GET /metrics` and `GET /stats/cache` with `Bearer <token>` (min 32 chars; scheme matched case-sensitively as Prometheus sends it); open when unset (logs a warning) |
+| `METRICS_TOKEN` | | Protects `GET /metrics` and `GET /stats/cache` with `Bearer <token>` (min 32 chars; scheme matched case-sensitively as Prometheus sends it); when unset they answer only direct requests from the server's own machine, never ones a reverse proxy forwards, so set it if Prometheus scrapes through a proxy (logs a warning) |
 | `MAX_BODY_BYTES` | `10000000` | |
 | `FILE_STORAGE_PATH` | `./data/files` | Uploaded files; back this up |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_FROM` | | SMTP for dashboard sign-in codes |
 | `DEV_LOG_OTP` | `false` | Also log sign-in codes; development only |
 | `MIGRATE_ON_STARTUP` | `true` | Apply database migrations at start |
 | `CONNECTOR_ENCRYPTION_KEY`, `SLACK_*`, `GITHUB_*` | | Slack and GitHub connectors; see [Connectors](connectors.md#setting-up-the-connectors-self-hosting) |
+
+**Running the server as a limited role.** With `MIGRATE_DATABASE_URL` set to the owner, create the server's role once and grant it what it uses, including tables that later migrations add (run as the owner, here `memro`):
+
+```sql
+CREATE ROLE memro_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '<password>';
+GRANT CONNECT ON DATABASE memro TO memro_app;
+GRANT USAGE ON SCHEMA public TO memro_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO memro_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO memro_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE memro IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO memro_app;
+```
+
+Then set `DATABASE_URL` to `memro_app`. Row-level security does not apply to superusers, `BYPASSRLS` roles or the table owner, so this is what makes it take effect.
 
 The full list with comments is in [.env.example](../.env.example).

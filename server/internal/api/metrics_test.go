@@ -35,16 +35,23 @@ func newTestMetricsServer(t *testing.T, token string, rateLimitMax int) (*Server
 func TestMetricsEndpoint(t *testing.T) {
 	const validToken = "12345678901234567890123456789012" // 32 characters
 
-	t.Run("open when METRICS_TOKEN unset", func(t *testing.T) {
+	t.Run("only this machine when METRICS_TOKEN unset", func(t *testing.T) {
 		_, handler := newTestMetricsServer(t, "", 100)
 
 		for _, path := range []string{"/metrics", "/stats/cache"} {
 			r := httptest.NewRequest("GET", path, nil)
+			r.RemoteAddr = "127.0.0.1:41234"
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
-
 			if w.Code != http.StatusOK {
-				t.Fatalf("expected 200 OK for %s when METRICS_TOKEN is unset, got %d", path, w.Code)
+				t.Fatalf("expected 200 OK for %s from localhost when METRICS_TOKEN is unset, got %d", path, w.Code)
+			}
+
+			r = httptest.NewRequest("GET", path, nil) // from 192.0.2.1
+			w = httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401 for %s from another host when METRICS_TOKEN is unset, got %d", path, w.Code)
 			}
 		}
 	})

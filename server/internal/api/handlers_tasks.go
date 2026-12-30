@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -197,6 +198,77 @@ func (s *Server) taskCanReview(a Agent, t *store.Task) bool {
 	}
 	return s.taskReviewer(a, t)
 }
+
+// taskNotice puts a task change in an agent's inbox (#492), so the agent that
+// created a task hears when it is done and the worker hears its review, without
+// the person relaying it. Only agent sessions have an inbox a hook reads.
+func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text string) {
+	from := taskSession(r, a)
+	if t == nil || to == "" || to == from || !strings.Contains(to, ":") || strings.HasPrefix(to, "key:") || strings.HasPrefix(to, "sig:") || strings.HasPrefix(to, "any:") {
+		return
+	}
+	title := t.Title
+	if len(title) > 120 {
+		title = title[:120] + "…"
+	}
+	if pr := taskPR(t); pr != "" && !strings.Contains(text, pr) {
+		text += " PR: " + pr
+	}
+	// The time keeps each round its own message: the store merges a repeat of
+	// the same text within ten minutes, and the reader skips one it has read.
+	stamp := t.UpdatedAt.UTC().Format("2006-01-02 15:04:05.000000 UTC")
+	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s", t.ID, title, text))
+	suffix := " (" + stamp + ")"
+	if limit := 1000 - len(suffix) - len("…"); len(msg) > limit {
+		msg = strings.ToValidUTF8(msg[:limit], "") + "…"
+	}
+	msg += suffix
+	if _, err := s.store.LogIntent(r.Context(), t.ScopeKey, "inbox/"+to, a.ID, from, msg, 2*time.Hour, false); err != nil {
+		slog.Warn("task notice not delivered", "task", t.ID, "err", err)
+		return
+	}
+	s.changed(t.ScopeKey)
+}
+
+// taskPR is t's saved PR link, or "".
+func taskPR(t *store.Task) string {
+	if t.Result == nil || t.Result.PRURL == nil {
+		return ""
+	}
+	return *t.Result.PRURL
+}
+
+// taskCreator is the agent session that created t, or "".
+func taskCreator(t *store.Task) string {
+	if t == nil || t.CreatedBy.Kind != "agent" || t.CreatedBy.Session == nil {
+		return ""
+	}
+	return *t.CreatedBy.Session
+}
+
+// taskWorkerSession is who works on t: the current attempt's worker, else a named assignee.
+func taskWorkerSession(t *store.Task) string {
+	if t == nil {
+		return ""
+	}
+	if t.Attempt != nil && t.Attempt.Worker.Session != "" {
+		return t.Attempt.Worker.Session
+	}
+	return t.Assignee
+}
+
+// agentReviewer: a task created with review "agent" can be sent back with
+// changes by the agent that created it, never by the agent that did the work
+// (#492). Session labels are chosen by the caller, so this guards against an
+// agent's mistakes, not against another agent of the same person: the most a
+// forged label can do is send work back. Approval stays with a person.
+func agentReviewer(r *http.Request, a Agent, t *store.Task, decision string) bool {
+	if decision != "changes" || a.Via == "session" || t.Review != "agent" || t.CreatedBy.UserID == nil || a.UserID == nil || a.UserID.String() != *t.CreatedBy.UserID {
+		return false
+	}
+	me := taskSession(r, a)
+	return me != "" && me == taskCreator(t) && me != taskWorkerSession(t)
+}
 func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
 	if !ok {
@@ -212,7 +284,15 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 			taskInternalError(w, "Failed to list tasks", err)
 			return
 		}
-		writeRedactedJSON(w, 200, map[string]any{"tasks": tasks})
+		page := map[string]any{"tasks": tasks}
+		q := r.URL.Query()
+		if q.Get("include_running_titles") == "1" && q.Get("state") == "ready" && q.Get("repo") == "" && q.Get("assignee") == "" && q.Get("machine") == "" {
+			// Optional context must not prevent pickup of ready tasks.
+			if titles, err := s.store.RunningTaskTitles(r.Context(), scope); err == nil {
+				page["running_titles"] = titles
+			}
+		}
+		writeRedactedJSON(w, 200, page)
 		return
 	}
 	if !s.taskWriteAllowed(w, a) {
@@ -381,6 +461,19 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(t.ScopeKey)
+	done := "is done"
+	if t.State == "cancelled" {
+		done = "was cancelled"
+	}
+	if pr := taskPR(t); pr != "" {
+		done += ": " + pr
+	} else if req.PRURL != "" {
+		done += ": " + req.PRURL
+	}
+	if note := safeTaskText(req.Note); note != "" {
+		done += ". " + note
+	}
+	s.taskNotice(r, a, t, taskCreator(t), done+".")
 	writeRedactedJSON(w, 200, t)
 }
 
@@ -498,6 +591,23 @@ func (s *Server) coordinationTaskGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		taskInternalError(w, "Failed to read task", err)
+		return
+	}
+	if r.URL.Query().Get("suggest") == "true" {
+		scope, project, ok := s.coordinationProjectScope(w, r, a, t.Repo)
+		if !ok {
+			return
+		}
+		repo, details := store.NormalizeRepoID(t.Repo), true
+		if project != nil {
+			repo, details = project.RepoID, project.ShareIntents
+		}
+		suggestions, err := s.store.TaskSuggestions(r.Context(), coordinationScope(a), scope, repo, t, details)
+		if err != nil {
+			taskInternalError(w, "Failed to suggest task receivers", err)
+			return
+		}
+		writeRedactedJSON(w, 200, map[string]any{"task_id": t.ID, "repo": repo, "suggestions": suggestions})
 		return
 	}
 	writeRedactedJSON(w, 200, t)
@@ -704,6 +814,16 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.changed(scope)
+	switch t.State {
+	case "review_required":
+		notice := "is ready for review. A person must approve."
+		if t.Review == "agent" {
+			notice = "is ready for review. Request changes with `npx memro-cli task changes " + t.ID + " \"<what to fix>\"`, or ask a person to approve."
+		}
+		s.taskNotice(r, a, t, taskCreator(t), notice)
+	case "failed", "completed":
+		s.taskNotice(r, a, t, taskCreator(t), t.State+".")
+	}
 	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request) {
@@ -744,7 +864,30 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.changed(scope)
+	s.taskNotice(r, a, t, taskCreator(t), "has a question: "+req.Text)
 	writeRedactedJSON(w, 200, t)
+}
+
+// taskManaged: in a team, acting on a task (answering it, recovering it) is for its
+// creator or reviewer, or a role that may act on teammates' agents.
+func (s *Server) taskManaged(w http.ResponseWriter, r *http.Request, a Agent, id, perm string) bool {
+	if a.Team == nil || a.teamCan(perm) {
+		return true
+	}
+	t, err := s.store.GetTask(r.Context(), coordinationScope(a), id)
+	if errors.Is(err, store.ErrTaskNotFound) {
+		httpError(w, 404, "Task not found")
+		return false
+	}
+	if err != nil {
+		taskInternalError(w, "Failed to read task", err)
+		return false
+	}
+	if s.taskReviewer(a, t) || (t.Reviewer != nil && a.UserID != nil && *t.Reviewer == a.UserID.String()) {
+		return true
+	}
+	httpError(w, http.StatusForbidden, "Only the task's creator or reviewer, or a role that manages teammates' agents, can do this")
+	return false
 }
 func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.taskAgent(w, r, agentFrom(r))
@@ -765,6 +908,9 @@ func (s *Server) coordinationTaskAnswer(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		Answer    string `json:"answer"`
 		AttemptID string `json:"attempt_id"`
+	}
+	if !s.taskManaged(w, r, a, id, permCoordDecisionDelegated) {
+		return
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil || strings.TrimSpace(req.Answer) == "" || strings.TrimSpace(req.AttemptID) == "" {
 		httpError(w, 400, "answer and attempt_id are required")
@@ -798,9 +944,6 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.humanSession(w, a) {
-		return
-	}
 	if !s.taskWriteAllowed(w, a) {
 		return
 	}
@@ -829,7 +972,11 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 404, "Task not found")
 		return
 	}
-	if !s.taskCanReview(a, t) {
+	byAgent := agentReviewer(r, a, t, req.Decision)
+	if !byAgent && !s.humanSession(w, a) {
+		return
+	}
+	if !byAgent && !s.taskCanReview(a, t) {
 		httpError(w, 403, "Only the configured reviewer, task owner, or team owner/admin may review")
 		return
 	}
@@ -837,7 +984,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if req.Decision == "changes" {
 		to = "changes_requested"
 	}
-	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, ""))
+	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)))
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
@@ -851,6 +998,14 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(scope)
+	verdict := "was approved"
+	if to == "changes_requested" {
+		verdict = "needs changes"
+	}
+	if req.Note != "" {
+		verdict += ": " + req.Note
+	}
+	s.taskNotice(r, a, updated, taskWorkerSession(t), verdict+".")
 	writeRedactedJSON(w, 200, updated)
 }
 func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request) {
@@ -873,6 +1028,9 @@ func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request)
 		Action    string  `json:"action"`
 		AttemptID *string `json:"attempt_id"`
 		Note      string  `json:"note"`
+	}
+	if !s.taskManaged(w, r, a, id, permCoordStopManaged) {
+		return
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil || req.AttemptID == nil || (req.Action != "cancel" && strings.TrimSpace(*req.AttemptID) == "") {
 		httpError(w, 400, "attempt_id is required for recovery")
@@ -966,15 +1124,25 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		After    *[]string               `json:"after"`
-		Requires *store.TaskRequirements `json:"requires"`
-		Paths    *[]string               `json:"paths"`
-		Assignee *string                 `json:"assignee"`
-		Machine  json.RawMessage         `json:"machine"`
-		PRURL    *string                 `json:"pr_url"`
+		After            *[]string               `json:"after"`
+		Requires         *store.TaskRequirements `json:"requires"`
+		Paths            *[]string               `json:"paths"`
+		Assignee         *string                 `json:"assignee"`
+		ExpectedAssignee *string                 `json:"expected_assignee"`
+		ExpectedRevision *int64                  `json:"expected_assignment_revision"`
+		Machine          json.RawMessage         `json:"machine"`
+		PRURL            *string                 `json:"pr_url"`
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, 400, "invalid task update")
+		return
+	}
+	if req.ExpectedRevision != nil && req.ExpectedAssignee == nil {
+		httpError(w, 400, "expected_assignment_revision requires expected_assignee")
+		return
+	}
+	if req.ExpectedAssignee != nil && req.Assignee == nil {
+		httpError(w, 400, "expected_assignee requires an assignee")
 		return
 	}
 	if req.PRURL != nil {
@@ -1031,7 +1199,11 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 			value = safeTaskText(strings.TrimSpace(value))
 			machine = &value
 		}
-		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, machineSet, machine, taskActor(a, taskSession(r, a)))
+		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, req.ExpectedAssignee, req.ExpectedRevision, machineSet, machine, taskActor(a, taskSession(r, a)))
+		if errors.Is(err, store.ErrTaskClaimConflict) {
+			httpError(w, 409, "Task assignment has changed")
+			return
+		}
 		if errors.Is(err, store.ErrTaskNotFound) {
 			httpError(w, 404, "Task not found")
 			return

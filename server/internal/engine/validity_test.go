@@ -57,3 +57,18 @@ func TestExplicitTimeScopeWinsOverIntent(t *testing.T) {
 		t.Fatal("overrode explicit time")
 	}
 }
+
+func TestPastDateIntent(t *testing.T) {
+	now := time.Now()
+	for _, query := range []string{"What was true on 2025-01-31 about quartz?", "Quartz as of 2025-01-31"} {
+		q := atSearchTime(domain.SearchQuery{Query: query}, now)
+		if q.ValidAt == nil || q.ValidAt.UTC().Format(time.RFC3339Nano) != "2025-01-31T23:59:59.999999Z" {
+			t.Fatalf("%s: %v", query, q.ValidAt)
+		}
+	}
+	for _, q := range []domain.SearchQuery{{Query: "build on 2025-01-31"}, {Query: "as of 2025-02-30"}, {Query: "as of 2025-01-31", AllTimes: true}, {Query: "as of 2025-01-31", FactStatus: "planned"}} {
+		if atSearchTime(q, now).ValidAt != nil {
+			t.Fatalf("unexpected filter: %+v", q)
+		}
+	}
+}

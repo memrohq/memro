@@ -144,6 +144,7 @@
       "properties": {
         "memro.mcpUrl": {
           "type": "string",
+          "scope": "machine",
           "default": "https://mcp.memro.co/mcp",
           "description": "Memro MCP server (Streamable HTTP). Self-hosted: http://localhost:8080/mcp. The API key is kept in VS Code's secret storage, not in settings."
         },

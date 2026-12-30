@@ -103,7 +103,11 @@ func (a *Agent) Save(path string) error {
 		return fmt.Errorf("memro: this agent uses an API key and has no private key to save")
 	}
 	data, _ := json.MarshalIndent(a.Identity(), "", "  ")
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	// WriteFile keeps an existing file's permissions; the private key must not stay readable.
+	return os.Chmod(path, 0o600)
 }
 
 // Identity returns the self-owned credentials (empty PrivateKey with an API key).

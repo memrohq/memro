@@ -82,6 +82,11 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		return g, nil
 	}
 	metrics.GraphViewCacheMisses.Inc()
+	release, err := e.acquireSearch(ctx, tenantID, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	rows, err := e.pool.Query(ctx, `SELECT id, content, memory_type, COALESCE(confidence, 1.0)::REAL,
 			COALESCE(entity_tags, '{}'), session_id, COALESCE(event_date, document_date, created_at)
 		FROM memories

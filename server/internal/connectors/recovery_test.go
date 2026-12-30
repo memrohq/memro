@@ -69,6 +69,8 @@ func TestNativeWebhookDelivery(t *testing.T) {
 				signature = "sha256=" + signature
 			case ProviderJira, ProviderNotion:
 				signature = "sha256=" + signature
+			case ProviderSentry:
+				h.Set("Sentry-Hook-Timestamp", strconv.FormatInt(m.now().Unix(), 10))
 			}
 			if r.header != "" {
 				h.Set(r.header, signature)

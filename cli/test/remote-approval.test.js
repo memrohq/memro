@@ -16,13 +16,11 @@ import { canonicalJson, executeRemoteCommand, pendingApproval, waitForApproval }
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-approval-"));
 process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = HOME;
 delete process.env.MEMRO_HOOKS_DIR;
-// Best effort: on Windows a detached child a hook started (a background scan)
-// can keep its working folder open after the test, and a leftover temp folder
-// must not fail the suite.
-test.after(() => {
-  try { fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); }
-  catch (err) { if (err.code !== "EPERM" && err.code !== "EBUSY") throw err; }
-});
+// Remove all hook homes together after every test has closed its listeners.
+// A Windows file lock in one case must never skip another server's teardown.
+test.after(() => fs.promises.rm(HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }));
+
+const extendedApiTimeout = new URL("../test-support/extended-api-timeouts.mjs", import.meta.url).href;
 
 const key = "memro_sk_test";
 const sign = ({ signature: _, ...command }) => ({ ...command, signature: createHmac("sha256", key).update(canonicalJson(command)).digest("hex") });
@@ -95,19 +93,25 @@ test("the hook checks the answer itself and ignores a forged or mismatched one",
   assert.equal(await waitForApproval(pending, { key, session: "s", current: () => false, waitMs: 5000 }), null, "answered at the machine");
 });
 
-/** The real hook process against a fake cloud, with the local coordinator off. */
+/** The real hook process against a fake cloud, with a fake local coordinator. */
 async function hook(t, { local = { enabled: true, remote_control: true }, tool = "claude-code", input = bash("npm test"), env = {} } = {}) {
   const claims = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
-    if (req.url.startsWith("/health")) return res.end("{}");
+    if (req.url.startsWith("/health")) {
+      const nonce = new URL(req.url, "http://x").searchParams.get("nonce") || "";
+      return res.end(JSON.stringify({ ok: true, proof: createHmac("sha256", "t").update(nonce).digest("hex") }));
+    }
     if (req.url.startsWith("/coordination/claim")) claims.push(JSON.parse(raw));
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ granted: true, claims: [], intents: [] }));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
   const { port } = server.address();
   const home = fs.mkdtempSync(path.join(HOME, "hook-"));
   fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
@@ -115,7 +119,10 @@ async function hook(t, { local = { enabled: true, remote_control: true }, tool =
   const session = "11112222-3333-4444-5555-666677778888";
   const start = (event) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../src/hook.js", import.meta.url)), tool], { cwd: home, stdio: ["pipe", "pipe", "ignore"],
-      env: { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_API_KEY: key, MEMRO_API_URL: `http://127.0.0.1:${port}`, ...env } });
+      env: { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_API_KEY: key,
+        MEMRO_API_URL: `http://127.0.0.1:${port}`,
+        // A delayed health response must not start a real detached coordinator.
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${extendedApiTimeout}`].filter(Boolean).join(" "), ...env } });
     let out = "";
     child.stdout.on("data", (data) => { out += data; });
     child.stdin.end(JSON.stringify({ session_id: session, cwd: home, ...event }));
