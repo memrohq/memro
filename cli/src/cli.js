@@ -32,7 +32,7 @@ import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { deviceApprovalQR } from "./qr.js";
-import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, writeCredentials } from "./keychain.js";
+import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, sameAPI, writeCredentials } from "./keychain.js";
 
 const ENVIRONMENTS = {
   prod: "https://api.memro.co",
@@ -850,15 +850,40 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
-/** Moving an offline machine to an account (#364): upload what it remembered,
- * keeping each fact's project and date, then set the file aside so it is never
- * sent twice, and stop the coordinator so the next hook restarts it syncing to
- * the account. Claims and statuses sync on their own once it runs again;
- * messages expire within hours, so they stay behind. */
+function writeAtomic(file, value) {
+  const tmp = file + "." + randomUUID() + ".tmp";
+  try {
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+
+/** Checkpoint each accepted batch in SQLite or the legacy JSON history.
+ * The backup is written first so a failed checkpoint cannot discard data. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
   const transfer = pendingTransfer(file);
+  // A legacy coordinator rewrites its entire cached JSON array. After connect
+  // has switched credentials, stop it and wait for its final save before
+  // reading that array. SQLite checkpoints instead use sequence numbers.
+  const stopFirst = !transfer && fs.existsSync(file) && Number.isSafeInteger(local.pid) && local.pid > 1;
+  if (stopFirst) {
+    if (local.pid === process.pid) throw Error("Cannot import while this process is writing offline memories.");
+    try {
+      kill(local.pid, "SIGTERM");
+      const deadline = Date.now() + 3000;
+      while (kill(local.pid, 0)) {
+        if (Date.now() >= deadline) throw Error("Offline coordinator is still running. Retry connect after it stops.");
+        await sleep(25);
+      }
+    } catch (err) {
+      if (err.code !== "ESRCH") throw err;
+    }
+  }
   const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
   if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
+  const backup = file.replace(/\.json$/, `.imported-${Date.now()}-${randomUUID()}.json`);
   let moved = 0;
   try {
     for (let i = 0; i < memories.length; i += 500) {
@@ -872,12 +897,21 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       if (!items.length) continue;
       const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
       if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
-      transfer?.acknowledge(i + 500);
+      if (transfer) transfer.acknowledge(i + 500);
+      else {
+        writeAtomic(backup, memories.slice(0, i + 500));
+        const pending = JSON.parse(fs.readFileSync(file, "utf8"));
+        const batch = memories.slice(i, i + 500);
+        if (JSON.stringify(pending.slice(0, batch.length)) !== JSON.stringify(batch)) {
+          throw Error("Offline history changed during upload. Check your backup before retrying.");
+        }
+        if (pending.length > batch.length) writeAtomic(file, pending.slice(batch.length));
+        else fs.unlinkSync(file);
+      }
       moved += items.length;
     }
   } finally { transfer?.close(); }
-  if (!transfer && memories.length) fs.renameSync(file, file.replace(/\.json$/, `.imported-${Date.now()}.json`));
-  if (local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
+  if (!stopFirst && local.pid) { try { kill(local.pid, "SIGTERM"); } catch { /* already stopped */ } }
   out(moved ? `Moved ${moved} offline ${moved === 1 ? "memory" : "memories"} into your account.` : "This machine now syncs to your account.");
   return moved;
 }
@@ -1340,12 +1374,14 @@ async function status(opts) {
   const scope = opts.scope || "user";
   const cwd = scope === "project" ? resolveProjectRoot(process.cwd()) : process.cwd();
   const creds = loadCredentials();
-  const activeKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
+  const other = otherServer(opts, creds);
+  const activeKey = opts.key || process.env.MEMRO_API_KEY || (other ? "" : creds?.api_key);
+  if (creds && other && !activeKey) throw noKeyFor(opts.api);
   if (!creds && !activeKey) {
     console.log("Not connected. Run `npx memro-cli connect`.");
     return;
   }
-  if (offline(creds) && !opts.key) {
+  if (offline(creds) && !other && !opts.key) {
     // Nothing to check with a server, and offline mode promises not to contact one.
     const tools = CLIENTS.filter(c => c.supportsScope(scope)).filter((c) => {
       try { return readServer(c.file(scope, cwd))?.offline || (HOOK_TARGETS[c.id] && hasHooks({ scope, cwd, tool: c.id })); } catch { return false; }
@@ -1356,11 +1392,11 @@ async function status(opts) {
     console.log(`Tools:  ${tools.map((c) => c.name).join(", ") || "none"}`);
     return;
   }
-  const apiUrl = creds?.api_url || opts.api;
+  const apiUrl = other ? opts.api : creds?.api_url || opts.api;
   const who = await request(apiUrl, "/auth/whoami", { key: activeKey });
   console.log(`API:    ${apiUrl}`);
-  console.log(`MCP:    ${creds?.mcp_url || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
-  console.log(`Agent:  ${who.data?.agent_id || creds?.agent_id || "unknown"}`);
+  console.log(`MCP:    ${(!other && creds?.mcp_url) || (apiUrl === ENVIRONMENTS.prod ? "https://mcp.memro.co/mcp" : `${apiUrl}/mcp`)}`);
+  console.log(`Agent:  ${who.data?.agent_id || (!other && creds?.agent_id) || "unknown"}`);
   // Only a refusal says the key is bad; an outage or a rate limit says nothing about it.
   const refused = who.status === 401 || who.status === 403;
   console.log(`Key:    ${who.ok ? "valid" : refused ? `not valid (${who.status}) — run \`npx memro-cli connect\`` : `couldn't check (the API returned ${who.status}) — try again in a moment`}`);
@@ -1384,9 +1420,21 @@ async function status(opts) {
   console.log(`Tools:  ${configured.map((c) => c.name).join(", ") || "none"}`);
 }
 
-/** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in. */
+/** Whether --api, --local, --staging or $MEMRO_API_URL names a server other than the one this machine is connected to.
+ * The hooks follow the variable too; an offline machine ignores it, as they do. */
+const otherServer = (opts, creds) => (opts.apiExplicit || (process.env.MEMRO_API_URL && !offline(creds))) && !(creds?.api_key && sameAPI(creds.api_url || ENVIRONMENTS.prod, opts.api));
+
+const noKeyFor = (api) => new Error(`No saved key for ${api}. Pass --key <key>, or run \`npx memro-cli connect --api ${api}\`.`);
+
+/** The key and API for account commands: --key / $MEMRO_API_KEY, else the saved sign-in.
+ * A saved key is only ever sent to the server it was made for. */
 function account(opts, { keyOptional = false } = {}) {
   const creds = loadCredentials();
+  if (otherServer(opts, creds)) {
+    const key = opts.key || process.env.MEMRO_API_KEY || "";
+    if (!key && !keyOptional) throw noKeyFor(opts.api);
+    return { api: opts.api, key, other: true };
+  }
   if (offline(creds)) return { api: opts.api, key: "" }; // request() answers from this machine
   const key = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
   if (!key && !keyOptional) throw new Error("Not connected. Run `npx memro-cli connect`.");
@@ -1582,10 +1630,10 @@ async function planIn(opts, cwd) {
   const repoID = repoIdentity(cwd);
   const planRepo = planRepoKey(repoID, cwd);
   const identity = planLeaseIdentity(planRepo, branch, checkout);
-  const { api, key } = account(opts);
+  const { api, key, other } = account(opts);
   const payload = { resource: identity.resource, repo_id: repoID, session_id: identity.session,
     intent: encodePlan({ paths, branch, checkout }), ttl_seconds: 7200 };
-  const local = readLocal();
+  const local = other ? {} : readLocal(); // it syncs to the connected account, not to another server
   let res;
   if (local.enabled && local.port && local.token) {
     try {
@@ -1608,7 +1656,7 @@ async function planIn(opts, cwd) {
   } catch { /* an unknown caller still sees all other sessions */ }
   const activeRoute = "/coordination/active" + (repoID ? "?repo_id=" + encodeURIComponent(repoID) : "");
   let active = null;
-  const coordinator = readLocal();
+  const coordinator = other ? {} : readLocal();
   if (coordinator.enabled && coordinator.port && coordinator.token) {
     try {
       const response = await fetch(`http://127.0.0.1:${coordinator.port}${activeRoute}`, {
@@ -1687,7 +1735,7 @@ async function rules(opts) {
  * conflicted). Holding `land/<repo>` means each agent rebases onto what landed
  * before it and sees those commits when it has to resolve a conflict. */
 async function land(opts) {
-  const { api, key } = account(opts);
+  const { api, key, other } = account(opts);
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const top = git("rev-parse", "--show-toplevel");
   const mainDir = git("worktree", "list", "--porcelain").match(/^worktree (.+)$/m)[1];
@@ -1808,7 +1856,7 @@ async function land(opts) {
   if (changedFiles.length) {
     try {
       let active = null;
-      const coordinator = readLocal();
+      const coordinator = other ? {} : readLocal();
       if (coordinator.enabled && coordinator.port && coordinator.token) {
         try {
           const response = await fetch(`http://127.0.0.1:${coordinator.port}/coordination/active`, {
@@ -1981,9 +2029,10 @@ async function doctor(opts) {
   ui.gap();
 
   const creds = loadCredentials();
-  const boardKey = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
-  const localOnly = offline(creds) && !opts.key;
-  const boardAPI = creds?.api_url || opts.api;
+  const other = otherServer(opts, creds);
+  const boardKey = opts.key || process.env.MEMRO_API_KEY || (other ? "" : creds?.api_key);
+  const localOnly = offline(creds) && !other && !opts.key;
+  const boardAPI = other ? opts.api : creds?.api_url || opts.api;
   if (localOnly) {
     const target = await offlineCoordinator();
     ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
@@ -1994,7 +2043,7 @@ async function doctor(opts) {
   } else if (boardKey) {
     const who = await request(boardAPI, "/auth/whoami", { key: boardKey }).catch((err) => ({ error: err.message }));
     const state = who.error || (who.ok ? "key valid" : `key not valid (${who.status}): run npx memro-cli connect`);
-    ui.line(`Signed in  ${ui.c.dim(`agent ${(who.data?.agent_id || creds?.agent_id || "unknown").slice(0, 12)}… · ${host(boardAPI)} ·`)} ${state}`);
+    ui.line(`Signed in  ${ui.c.dim(`agent ${(who.data?.agent_id || (!other && creds?.agent_id) || "unknown").slice(0, 12)}… · ${host(boardAPI)} ·`)} ${state}`);
     if (who.ok) {
       const info = keyScope(who.data);
       ui.line("Key scope  " + info.label);
@@ -2006,8 +2055,8 @@ async function doctor(opts) {
   }
   ui.gap();
 
-  const board = localOnly ? { skipped: true, message: "not used offline" } : await probeBoard({ api: boardAPI, key: boardKey,
-    local: boardKey === creds?.api_key ? readLocal() : {} });
+  const board = other && !boardKey ? { skipped: true, message: noKeyFor(opts.api).message } : localOnly ? { skipped: true, message: "not used offline" } : await probeBoard({ api: boardAPI, key: boardKey,
+    local: !other && boardKey === creds?.api_key ? readLocal() : {} });
   const boardFailed = !board.skipped && !board.ok;
   if (board.skipped) ui.warn("Account board  " + board.message);
   else (board.ok ? ui.ok : ui.fail)("Account board", board.message);
@@ -2343,6 +2392,15 @@ export async function main(argv) {
 const cliVersion = () => JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 async function runCommand(opts) {
+  if (["board", "run"].includes(opts.command) && opts.apiExplicit) {
+    // Match memrod.loadConfig: an environment key alone keeps the saved URL.
+    const saved = loadCredentials();
+    const effective = process.env.MEMRO_API_URL || saved?.api_url || ENVIRONMENTS.prod;
+    if (!sameAPI(opts.api, effective) || (!process.env.MEMRO_API_KEY && otherServer(opts, saved))) {
+      throw new Error(`\`${opts.command}\` works with the server this machine is connected to, not ${opts.api}. ` +
+        `Run \`npx memro-cli connect --api ${opts.api}\` first${opts.command === "board" ? ", or use \`npx memro-cli agents\` with the same flags" : ""}.`);
+    }
+  }
   switch (opts.command) {
     case "init": return init(opts);
     case "connect": return connect(opts);

@@ -46,7 +46,7 @@ import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
-import { readCredentials } from "./keychain.js";
+import { accountConfig, readCredentials } from "./keychain.js";
 import { observePR, ownedPRs, prIntent, prNotices, usesPRSnapshots } from "./pr-events.js";
 import { installingHooks, readHookVersion } from "./hook-version.js";
 
@@ -435,9 +435,7 @@ export function loadConfig(env = process.env) {
   const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), env.MEMRO_API_KEY ? false : undefined) || {};
   // `memro connect --offline` (#364): no account, everything stays on this machine.
   if (!env.MEMRO_API_KEY && creds.mode === "local") return { api: "", apiKey: "", localOnly: true };
-  const apiKey = env.MEMRO_API_KEY || creds.api_key;
-  const api = (env.MEMRO_API_URL || creds.api_url || "https://api.memro.co").replace(/\/+$/, "");
-  return apiKey ? { api, apiKey } : null;
+  return accountConfig(creds, env);
 }
 
 // The session also goes in X-Session-Id, so each window has its own rate limit.
@@ -863,6 +861,52 @@ export function isTestCommand(command = "") {
   });
 }
 
+/** Whether the exit code of a shell command is that of its tests. In `npm test | tail`,
+ * `npm test; git status` or `npm test || true` it is another command's. */
+export function testsDecideExit(command = "", failed = false) {
+  // Separators inside quotes are text; a line ending in \ continues; 2>&1 and &> aren't separators.
+  const plain = String(command).replace(/\\\r?\n/g, "  ")
+    .replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n#]/g, " "))
+    .replace(/(^|\s)#[^\n]*/g, "$1").replace(/[<>]&|&>/g, "  ");
+  const parts = plain.split(/(&&|\|\||\|&|[;\n|&])/);
+  if (failed) {
+    // Expansion (including nounset) and redirection can fail before
+    // the runner starts. Only attribute failures to literal invocations.
+    if (/[$`<>]/.test(command)) return false;
+    // Only a test can fail after simple shell option setup with an
+    // optional failure-only exit. Other commands can fail independently.
+    const simple = plain.trim().replace(/;\s*$/, "")
+      .replace(/^(?:set\s+-[eu]+\s*[;\n]\s*)+/, "")
+      .replace(/\s*\|\|\s*exit\s+(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])$/, "");
+    if (/[;&|\n]/.test(simple) || !isTestCommand(simple)) return false;
+  }
+  let pipefail = false, stopsOnError = false;
+  const nothingAfter = (i) => parts.slice(i).every((part, n) => n % 2 || !part.trim());
+  for (let i = 0; i < parts.length; i += 2) {
+    // Only preceding set commands affect this run. A later set cannot
+    // recover a failed test hidden by an earlier pipeline.
+    const option = parts[i].trim().match(/^set\s+([-+])(\w+)(?:\s+(\w+))?/);
+    if (option) {
+      if (["&&", "||", "|", "|&"].includes(parts[i - 1])) return false;
+      if (option[2].includes("e")) stopsOnError = option[1] === "-";
+      if (option[2].includes("o") && option[3] === "pipefail") pipefail = option[1] === "-";
+    }
+    if (!isTestCommand(parts[i])) continue;
+    // A negation inverts the result; an OR list can skip the test entirely.
+    if (/^\s*\(*\s*!\s/.test(parts[i]) || parts[i - 1] === "||") return false;
+    // Either side of a conditional chain can reach a later successful command.
+    const exitsOnFailure = stopsOnError && parts[i + 1] !== "&&" && parts[i - 1] !== "&&";
+    for (let op = i + 1; op < parts.length; op += 2) {
+      const by = parts[op].trim();
+      if (by === "&&" || (by.startsWith("|") && by !== "||" && pipefail)) continue;
+      if (by === "||" && /^\s*exit\s+[1-9]/.test(parts[op + 1])) continue;
+      if (by !== "&" && by !== "||" && !by.startsWith("|") && (nothingAfter(op + 1) || exitsOnFailure)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 function testStatus(input, previous) {
   const raw = commandOf(input);
   const command = raw.replace(/\s+/g, " ").trim();
@@ -876,7 +920,7 @@ function testStatus(input, previous) {
   const failed = input.is_error === true || input.error != null || result.is_error === true
     || result.success === false || (code != null && Number(code) !== 0);
   const pending = result.session_id != null && code == null;
-  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown ? !failed : null;
+  const passed = input.hook_event_name === "PostToolUse" && !pending && !input.result_unknown && testsDecideExit(raw, failed) ? !failed : null;
   return { command: redactTask(command).slice(0, 120), ok: passed, at: new Date().toISOString() };
 }
 
