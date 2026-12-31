@@ -304,6 +304,14 @@ func clampTTL(ttl time.Duration) time.Duration {
 	return ttl
 }
 
+// queueLeaseLocks serializes overlapping paths. Every writer takes the
+// shared ancestor locks from the root down, then the exclusive leaf lock,
+// before locking rows. Keep these as the first two commands in claimLease.
+func queueLeaseLocks(b *pgx.Batch, scopeKey, resource string, folders []string) {
+	b.Queue(`SELECT count(pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || f, 0))) FROM unnest($2::text[]) AS f`, scopeKey, folders)
+	b.Queue(`SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource)
+}
+
 // ClaimLease attempts to atomically acquire or extend a lease.
 func (s *Store) ClaimLease(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, repoIDs ...string) (*ClaimResult, error) {
 	return s.claimLease(ctx, scopeKey, resource, agentID, sessionID, intent, nil, ttl, nil, repoIDs...)
@@ -351,8 +359,7 @@ func (s *Store) claimLease(ctx context.Context, scopeKey, resource, agentID, ses
 	// folder above it shared and its own path exclusively, last, so a waiting
 	// claim never holds an exclusive lock.
 	b := &pgx.Batch{}
-	b.Queue(`SELECT count(pg_advisory_xact_lock_shared(hashtextextended('coordination:' || $1 || ':' || f, 0))) FROM unnest($2::text[]) AS f`, scopeKey, folders)
-	b.Queue(`SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource)
+	queueLeaseLocks(b, scopeKey, resource, folders)
 	// Leases on this resource that ran out are marked released ('expired').
 	b.Queue(`UPDATE coordination_leases
 		SET released_at = NOW(), release_status = 'expired'
@@ -603,26 +610,52 @@ func (s *Store) HeartbeatLease(ctx context.Context, scopeKey, agentID, sessionID
 	sessionID = sessionOrDefault(sessionID)
 	resource = NormalizeResource(resource)
 
-	var newExpires time.Time
+	// Resolve the row without locking it. An ID request need not supply a
+	// path, and a resource request must not renew a replacement lease if
+	// the same session releases and reclaims it while we wait.
+	var id uuid.UUID
 	var err error
 	if leaseID != nil {
-		err = s.Pool.QueryRow(ctx, `UPDATE coordination_leases 
-			SET expires_at = NOW() + $4, heartbeat_at = NOW()
-			WHERE id = $1 AND scope_key = $2 AND holder_agent_id = $3 AND released_at IS NULL AND expires_at > NOW()
-			RETURNING expires_at`, *leaseID, scopeKey, agentID, ttl).Scan(&newExpires)
+		id = *leaseID
+		err = s.Pool.QueryRow(ctx, `SELECT resource FROM coordination_leases
+			WHERE id=$1 AND scope_key=$2 AND holder_agent_id=$3 AND released_at IS NULL`,
+			id, scopeKey, agentID).Scan(&resource)
 	} else if resource != "" {
-		err = s.Pool.QueryRow(ctx, `UPDATE coordination_leases 
-			SET expires_at = NOW() + $4, heartbeat_at = NOW()
-			WHERE resource = $1 AND scope_key = $2 AND holder_agent_id = $3 AND holder_session = $5 AND released_at IS NULL AND expires_at > NOW()
-			RETURNING expires_at`, resource, scopeKey, agentID, ttl, sessionID).Scan(&newExpires)
+		err = s.Pool.QueryRow(ctx, `SELECT id FROM coordination_leases
+			WHERE resource=$1 AND scope_key=$2 AND holder_agent_id=$3 AND holder_session=$4 AND released_at IS NULL`,
+			resource, scopeKey, agentID, sessionID).Scan(&id)
 	} else {
 		return nil, fmt.Errorf("lease_id or resource is required")
 	}
-
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrLeaseNotFound
 	}
-	return &newExpires, err
+	if err != nil {
+		return nil, err
+	}
+
+	// SendBatch runs these statements in one implicit transaction. Lock the
+	// row in its own statement: UPDATE can evaluate its predicate before a
+	// row-lock wait, and NOW() would still report transaction start (#661).
+	b := &pgx.Batch{}
+	queueLeaseLocks(b, scopeKey, resource, containingFolders(resource))
+	b.Queue(`SELECT id FROM coordination_leases WHERE id=$1 FOR UPDATE`, id)
+	var newExpires time.Time
+	b.Queue(`UPDATE coordination_leases
+		SET expires_at = clock_timestamp() + $2, heartbeat_at = clock_timestamp()
+		WHERE id=$1 AND scope_key=$3 AND resource=$4 AND holder_agent_id=$5
+		  AND ($6 OR holder_session=$7) AND released_at IS NULL AND expires_at > clock_timestamp()
+		RETURNING expires_at`, id, ttl, scopeKey, resource, agentID, leaseID != nil, sessionID).QueryRow(func(row pgx.Row) error {
+		return row.Scan(&newExpires)
+	})
+	err = s.Pool.SendBatch(ctx, b).Close()
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrLeaseNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &newExpires, nil
 }
 
 // ReleaseLease releases the active lease held by the caller.
