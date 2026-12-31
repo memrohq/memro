@@ -54,7 +54,7 @@ test("offline connect uses the saved project and requires explicit import", asyn
   const { createServer } = await import("node:http");
   const { fileURLToPath } = await import("node:url");
   const { promisify } = await import("node:util");
-  const { execFile } = await import("node:child_process");
+  const { execFile } = await import("../src/child.js");
   const run = promisify(execFile);
   const { home, root, put } = fixture(t);
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
