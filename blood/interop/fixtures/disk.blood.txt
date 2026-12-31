@@ -1,0 +1,38 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// Only copied into the throwaway build. Consume the marker once so
+// rollback and cleanup can use the real filesystem after a failed write.
+priv fn trip(dir: str, sync: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = std.path.join(dir,"disk-fault")
+    let mode = std.sys.Fs.read_text(file) ?? return
+    if sync && mode != "fsync" { return }
+    if !sync && mode != "full" && mode != "slow" { return }
+    std.sys.Fs.remove(file)?
+    std.sys.Fs.write_atomic(std.path.join(dir,"disk-hit"),mode)?
+    if mode == "slow" {
+        std.time.sleep(std.time.Duration { ns: 150000000 })
+        return
+    }
+    let code = if sync { std.os.EIO } else { std.os.ENOSPC }
+    fail std.sys.io(.Other { code }, file)
+}
+
+priv layer DiskFault(dir: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        trip(dir,false)?
+        std.sys.Fs.write_all(fd,bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        trip(dir,false)?
+        std.sys.Fs.write_at(fd,at,bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        trip(dir,true)?
+        std.sys.Fs.sync(fd,how)?
+    }
+    ..
+}

@@ -36,6 +36,13 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
         patch(dir, "store", commit, "${pause("pause")}$commit\n    ${pause("after-commit")}")?
         let encode = "let buf = std.json.encode(data)"
         patch(dir, "json", encode, "if std.sys.Fs.exists(\"$${file}.fail\") ?? false { return false }\n    $encode")?
+        let _ = std.sys.Fs.copy_file("fixtures/disk.blood.txt",std.path.join(dir,"disk.blood"))?
+        let save = "memory_request(mut mem, dir, id, body, now)"
+        let lease = "coordinate(dir, id, body, now, days)"
+        for site in [save, lease] {
+            let guarded = "if std.sys.Fs.exists(std.path.join(dir, \"disk-fault\")) ?? false { provide { DiskFault(dir) } { $site } } else { $site }"
+            patch(dir,"main",site,guarded)?
+        }
         let build = std.sys.command("blood")
         build.args = ["--frozen","build","-o",output]
         build.cwd = dir.clone()

@@ -1,0 +1,100 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv struct Receipts { note: str, lease: str, extra: str, saved: Snapshot }
+
+priv fn request_fault(home: str, fault: str, memory: bool) -> Option<Receipts> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let child = std.sys.spawn_io(offline(home,true),std.sys.SpawnOptions.piped()) ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    let s = ready(home,child.pid()) ?? return .None
+    let note = field(call(s,"/memory","{\"content\":\"retained\"}"),"id")
+    let lease = field(call(s,"/coordination/claim","{\"resource\":\"demo/held\",\"session_id\":\"A\"}"),"lease_id")
+    if note.is_empty() || lease.is_empty() { return .None }
+    let saved = snapshot(home) ?? return .None
+    let dir = std.path.join(home,".memro")
+    std.sys.Fs.write_atomic(std.path.join(dir,"disk-fault"),fault) ?? return .None
+    let route = if memory { "/memory" } else { "/coordination/claim" }
+    let body = if memory { "{\"content\":\"attempted\"}" } else { "{\"resource\":\"demo/new\",\"session_id\":\"B\"}" }
+    let slow = fault == "slow"
+    let start = std.sys.Clock.now()
+    let reply = call(s,route,body,if slow { 200u16 } else { 503u16 })
+    let elapsed = std.sys.Clock.now() - start
+    // A timeout, disconnect or unrelated 503 must never count as an injected fault.
+    if (std.sys.Fs.read_text(std.path.join(dir,"disk-hit")) ?? "") != fault { return .None }
+    let extra = field(reply,if memory { "id" } else { "lease_id" })
+    if slow {
+        if elapsed < 100000000 || extra.is_empty() || (!memory && !granted(reply,true)) { return .None }
+    } else {
+        let expected = if memory { "Could not confirm memory save" } else { "Could not confirm the local coordination change" }
+        if field(reply,"message") != expected || !extra.is_empty() || granted(reply,true) { return .None }
+    }
+    if memory && !slow {
+        // Ambiguous SQLite failures must also stop subsequent saves.
+        let retry = call(s,"/memory",body,503)
+        if field(retry,"message") != "storage changed or unavailable; restart with Node" { return .None }
+    }
+    .Some(Receipts { note, lease, extra, saved })
+}
+
+priv fn recovered(home: str, memory: bool, receipt: Receipts, uncertain: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let child = std.sys.spawn_io(offline(home),std.sys.SpawnOptions.piped()) ?? return false
+    defer std.sys.IoChild.abort(move child)
+    let s = ready(home,child.pid()) ?? return false
+    if search(s,"retained") != .Some([receipt.note.clone()]) { return false }
+    let hits = search(s,"attempted") ?? return false
+    if memory && !receipt.extra.is_empty() {
+        if hits != [receipt.extra.clone()] { return false }
+    } else if uncertain {
+        if hits.len() != 1 || hits[0] == receipt.note { return false }
+    } else if !hits.is_empty() { return false }
+    let claims = call(s,"/coordination/active").get("claims") ?? return false
+    let more = !memory && !receipt.extra.is_empty()
+    if !claims.is_array() || claims.len() != (if more { 2 } else { 1 }) { return false }
+    let held = false
+    let added = false
+    for i in 0..claims.len() {
+        let row = claims.at(i) ?? return false
+        if field(row,"resource") == "demo/held" && field(row,"lease_id") == receipt.lease && field(row,"session_id") == "A" { held = true }
+        if field(row,"resource") == "demo/new" && field(row,"lease_id") == receipt.extra && field(row,"session_id") == "B" { added = true }
+    }
+    held && added == more && granted(call(s,"/coordination/claim","{\"resource\":\"demo/held\",\"session_id\":\"B\"}"),false)
+}
+
+priv fn disk_case(mode: str, fault: str, memory: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let tmp = std.r#test.TempDir.with_prefix("memro-interop-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let home = tmp.path()
+    let dir = tmp.join(".memro") ?? return false
+    std.sys.Fs.create_dir_mode(dir,448) ?? return false
+    std.sys.Fs.write_atomic(std.path.join(dir,"local.json"),"{\"engine\":\"blood\",\"enabled\":true,\"port\":0}") ?? return false
+    std.sys.Fs.write_atomic(std.path.join(dir,"credentials.json"),"{\"mode\":\"local\"}") ?? return false
+    let _ = oracle(home,"seed",mode,"[[\"a\",\"baseline\",false,\"0000803f0000803f0000803f\"]]") ?? return false
+    let _ = oracle(home,"backup") ?? return false
+    let before = snapshot(home) ?? return failed("before disk fault")
+    let receipt = request_fault(home,fault,memory) ?? return failed("fault response")
+    let after = snapshot(home) ?? return failed("SQLite recovery")
+    if !preserved(before,receipt.saved,1) { return failed("acknowledged snapshot") }
+    // A WAL sync error may leave a complete commit frame. Permit only
+    // that one unconfirmed row, and require search to agree after restart.
+    let uncertain = memory && mode == "WAL" && fault == "fsync" && after.notes.len() > receipt.saved.notes.len()
+    let count = if (memory && fault == "slow") || uncertain { 1u64 } else { 0u64 }
+    if !preserved(receipt.saved,after,count) { return failed("record or vector bytes") }
+    if !recovered(home,memory,receipt,uncertain) { return failed("restart with clean coordinator") }
+    true
+}
+
+@timeout(ms: 180000)
+test "disk faults report failures and retain acknowledged writes" {
+    provide { std.sys.Host } {
+        for mode in ["DELETE","WAL"] {
+            for memory in [false,true] {
+                for fault in ["full","fsync","slow"] {
+                    dbg("$mode memory=$memory fault=$fault")
+                    assert disk_case(mode,fault,memory)
+                }
+            }
+        }
+    }
+}
