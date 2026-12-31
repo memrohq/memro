@@ -61,3 +61,57 @@ test "activity catches competing sessions and revoked grant reuse" {
     assert !inspect_trace("[]").is_empty()
     assert !inspect_trace("bad").is_empty()
 }
+
+priv fn alias_id(mut ids: Map<str,u64>, row: std.json.Value, key: str) -> Option<u64> {
+    let value = (row.get(key) ?? return .None).as_str() ?? return .None
+    if value.is_empty() { return .None }
+    if !ids.contains(value) { ids.insert(value.clone(),ids.len()+1) }
+    .Some(ids.get(value) ?? return .None)
+}
+
+priv fn snapshot_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = std.path.join(dir,file)
+    if (std.sys.Fs.stat(path) ?? return .None).kind != .File { return .None }
+    .Some(std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .None) ?? return .None)
+}
+
+// Emit only changing numeric frames. An explicit duration bounds each run.
+priv fn capture_activity(duration: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let seconds = std.num.parse_u64(duration) ?? return 2
+    if seconds < 1 || seconds > 3600 { return 2 }
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+    let dir = std.path.join(home,".memro")
+    let ids: Map<str,u64> = Map.new()
+    let last = ""
+    let size = 0u64
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < seconds*1000000000 {
+        let creds = snapshot_json(dir,"credentials.json") ?? return 1
+        let cfg = snapshot_json(dir,"local.json") ?? return 1
+        if (creds.get("mode") ?? .Null).as_str() != .Some("local") ||
+            creds.get_view("api_key") is .Some(_) || creds.get_view("local_stack") is .Some(_) ||
+            (cfg.get("enabled") ?? .Null) != .Bool(true) { return 1 }
+        let state = snapshot_json(dir,"local-state.json") ?? return 1
+        let grants = state.get("leases") ?? return 1
+        if !grants.is_array() { return 1 }
+        let now = (std.time.wall_ns()/1000000).to_u64()
+        let frame: Vec<Observed> = []
+        for i in 0..grants.len() {
+            let row = grants.at(i) ?? return 1
+            if ((row.get("expires") ?? return 1).as_u64() ?? return 1) <= now { continue }
+            let path = alias_id(mut ids,row,"resource") ?? return 1
+            let owner = alias_id(mut ids,row,"session") ?? return 1
+            let grant = alias_id(mut ids,row,"id") ?? return 1
+            frame.push(Observed { path, owner, grant })
+        }
+        let line = std.json.encode(frame)
+        if line != last {
+            size += line.len()+1
+            if size > 8388608 { return 1 }
+            std.sys.Stdio.write_out("$line\n")?
+            last = line.clone()
+        }
+        std.time.sleep(std.time.Duration { ns:250000000 })
+    }
+    0
+}

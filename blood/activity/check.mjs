@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { inspect } from "./replay.mjs";
 import { capture, recorder } from "./record.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -62,6 +63,15 @@ for (const engine of ["node","blood"]) test("observe and replay changes on "+eng
   const lines=raw.trim().split("\n");
   assert.deepEqual(lines.map(s=>JSON.parse(s).length),[1,0,1]);
   const replay=input=>execFileSync(process.env.REPLAY_BINARY,["--activity"],{input,encoding:"utf8",cwd:home});
+  assert.equal(inspect(raw),"");
+  assert.match(inspect(raw+lines[0]),/revived/);
+  const options={encoding:"utf8",cwd:home,env:{HOME:home,MEMRO_HOME:home,USERPROFILE:home,PATH:home,SystemRoot:process.env.SystemRoot}};
+  const native=(...args)=>execFileSync(process.env.REPLAY_BINARY,args,options);
+  assert.throws(()=>native("--record","1"),e=>e.status===2);
+  const snapshot=native("--record","--consent","1");
+  assert.deepEqual(JSON.parse(snapshot),[{path:1,owner:2,grant:3}]);
+  assert.equal(inspect(snapshot),"");
+  assert.match(replay(snapshot),/checks passed/);
   assert.match(replay(raw),/checks passed/);
   assert.throws(()=>replay(raw+"\n"+lines[0]),e=>e.status===1 && e.stdout.includes("invalid frame"));
   assert.throws(()=>replay(raw+lines[0]),e=>e.status===1 && e.stdout.includes("revived"));
