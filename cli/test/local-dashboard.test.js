@@ -8,23 +8,29 @@ import path from "node:path";
 import http from "node:http";
 import { execFile, spawn, spawnSync } from "../src/child.js";
 import { setTimeout as sleep } from "node:timers/promises";
-import { coordinatorHome, trackCoordinator } from "../test-support/coordinator.js";
+import { coordinatorHome, stopCoordinator } from "../test-support/coordinator.js";
 import { serve, readLocal } from "../src/local.js";
 
 async function start(t, binary) {
+  // node:test after hooks run in registration order. Windows cannot
+  // remove the temporary directory while SQLite holds the database open.
+  let node, child;
+  t.after(async () => {
+    node?.close();
+    await stopCoordinator(child);
+  });
   const home = coordinatorHome(t, "local-board-");
   const dir = path.join(home, ".memro");
   if (!binary) {
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
-    const node = await serve({ port: 0, cloud: null });
-    t.after(() => node.close());
+    node = await serve({ port: 0, cloud: null });
     return node;
   }
   const env = { PATH: "", SystemRoot: process.env.SystemRoot,
     HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0" };
   assert.equal(spawnSync(binary, ["--init"], { cwd: home, env, timeout: 10000 }).status, 0);
-  const child = trackCoordinator(t, spawn(binary, ["--offline"], { cwd: home, env, stdio: "ignore" }));
+  child = spawn(binary, ["--offline"], { cwd: home, env, stdio: "ignore" });
   for (let i = 0; i < 200; i++) {
     const cfg = readLocal();
     if (cfg.pid === child.pid && cfg.port) return cfg;
