@@ -17,6 +17,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         b.add(.Get, "/search", 8)?
         b.add(.Post, "/search", 11)?
         b.add(.Post, "/coordination/intent", 13)?
+        b.add(.Get, "/coordination/status", 14)?
         b.add(.Post, "/coordination/events", 9)?
         b.add(.Post, "/coordination/heartbeat", 10)?
         b.add(.Post, "/coordination/migration", 12)?
@@ -45,6 +46,15 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         }
         let header = req.header("authorization") ?? ""
         if !std.crypto.ct_eq(header, "Bearer $token") { return error_reply(401, "unauthorized") }
+        if id == 14 {
+            // The local-only listener has never attempted a cloud sync.
+            let status: Map<str,std.json.Value> = Map.new()
+            status.insert("machine_id",string(machine))
+            status.insert("mode",string("batch"))
+            status.insert("last_peer_at",.Null)
+            status.insert("last_sync",std.json.Value.parse("{\"status\":null,\"reason\":\"no cloud sync attempted yet\"}") ?? .Null)
+            return http.Response.json(200,status)
+        }
         let body = if id == 5 || id == 8 {
             query_params(req) ?? return error_reply(400, "bad query")
         } else {

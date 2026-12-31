@@ -53,6 +53,14 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
   }
   const {port, token} = settings;
   assert.ok(port > 0 && port !== 47817);
+  const url="http://127.0.0.1:"+port+"/coordination/status";
+  assert.equal((await fetch(url,{redirect:"error"})).status,401);
+  const status=await fetch(url,{redirect:"error",headers:{Authorization:"Bearer "+token}});
+  assert.equal(status.status,200);
+  assert.deepEqual(await status.json(),{
+    mode:"batch",machine_id:settings.machine_id,last_peer_at:null,
+    last_sync:{status:null,reason:"no cloud sync attempted yet"},
+  });
   const run = (cmd,args) => JSON.parse(execFileSync(cmd,args,options));
   const times = {};
   for (const [name, ...tail] of [["status"],["claims"],["recall","orbit 水"],["recall","--project","shop&tea","orbit 水"]]) {
