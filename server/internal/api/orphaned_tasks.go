@@ -43,13 +43,13 @@ func (s *Server) reportOrphanedTasks(ctx context.Context, grace time.Duration) i
 			if len(title) > 120 {
 				title = title[:120] + "…"
 			}
-			msg := safeTaskText(fmt.Sprintf("Task %s (%s) is assigned to %s, which has had no live status for %s. Hand it to another agent: npx memro-cli task assign %s <agent>, or any:<tool> for the next free one.",
+			msg := safeTaskText(fmt.Sprintf("Task %s (%s) is assigned to %s, which has had no live status or recorded activity for %s. Check the agent and run npx memro-cli task show %s before reassigning.",
 				t.ID, title, t.Assignee, grace.Round(time.Minute), t.ID))
 			if _, err := s.store.LogIntent(ctx, t.ScopeKey, "inbox/"+t.Creator, "memro", "memro", msg, 2*time.Hour, false); err != nil {
 				slog.Warn("orphaned task notice", "task", t.ID, "err", err)
 				continue // not marked: the next pass tries again
 			}
-			if err := s.store.MarkOrphanReported(ctx, t, t.Assignee+" has had no live status for "+grace.String()); err != nil {
+			if err := s.store.MarkOrphanReported(ctx, t, t.Assignee+" has had no live status or recorded activity for "+grace.String()); err != nil {
 				slog.Warn("mark orphaned task", "task", t.ID, "err", err)
 			}
 			s.changed(t.ScopeKey)
