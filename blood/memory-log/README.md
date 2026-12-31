@@ -24,6 +24,10 @@ minute until stopped or a mismatch occurs. Only checkpointed records are
 covered. Changes before a checkpoint can go unnoticed. Each pass reads
 the full history. No changes are made to notes or their write path.
 
+An intentional deletion raises the same warning as tampering. After
+confirming the deletion, stop the watcher, archive the old log and its
+trusted head, then run `initialize` on a trusted snapshot and pin the new head.
+
 The default scheduler runs in Node. For the optional Blood scheduler, build
 with `blood --frozen build --release -o /trusted/path/memory-log` in this
 directory and set `MEMRO_LOG_WATCH_BINARY` to that trusted absolute path.
