@@ -1,0 +1,133 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// Two different sessions in the Go store. A holds an exclusive path.
+// B's path/mode is fixed per exploration. Times are remaining lease units.
+// Only A's heartbeat is split: the UPDATE may wait on a row lock after
+// PostgreSQL has fixed NOW(), while other transactions see the prior row.
+@derive(Copy, Eq, Show)
+priv enum Pair { Exact, Parent, Child, Sibling, OtherScope, Shared, Advisory }
+@derive(Copy, Eq, Hash)
+priv struct CloudState {
+    a: u8 = 0, b: u8 = 0, heartbeat: u8 = 0,
+    wrong_grant: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum CloudAction {
+    ClaimA, ClaimB, StartBeat, CommitBeat, ReleaseA, ReleaseB,
+    Tick
+}
+@derive(Copy)
+priv struct Cloud { pair: Pair, serialize: bool }
+
+// Contract: an exclusive lease excludes other sessions on the same path,
+// ancestors and descendants. Shared holds conflict on the exact key only.
+priv fn incompatible(pair: Pair) -> bool {
+    match pair {
+        .Exact | .Parent | .Child | .Shared => true,
+        _ => false,
+    }
+}
+
+// claimLease's exact lookup, containingFolders, descendant range, and
+// exact shared intent lookup. HoldResource uses just the exact live row.
+priv fn refuses(pair: Pair, other: u8) -> bool {
+    if other == 0 || pair == .OtherScope { return false }
+    // Normalized path IDs: root=1, file=2, sibling=3. Shared and advisory
+    // modes address the same key as A. Separate scope was filtered above.
+    let a: u8 = if pair == .Child { 1 } else { 2 }
+    let b: u8 = match pair {
+        .Parent => 1,
+        .Sibling => 3,
+        _ => 2,
+    }
+    if pair == .Shared { return a == b }
+    if pair == .Advisory { return false }
+    return a == b || a == 1 || b == 1
+}
+
+impl verify.Model<CloudState, CloudAction> for Cloud {
+    fn init(_m: Self, mut out: Vec<CloudState>) { out.push(.{}) }
+    fn actions(m: Self, s: CloudState, mut out: Vec<CloudAction>) {
+        if s.heartbeat == 0 {
+            out.push(.ClaimA)
+            out.push(.ReleaseA)
+            out.push(.StartBeat)
+        } else { out.push(.CommitBeat) }
+        // Exact reclaim writes the expired row, so it waits for the writer.
+        // The control also serializes overlapping reads with the heartbeat.
+        if s.heartbeat == 0 || (m.pair != .Exact && !(m.serialize && incompatible(m.pair))) {
+            out.push(.ClaimB)
+        }
+        out.push(.ReleaseB)
+        out.push(.Tick)
+    }
+    fn step(m: Self, s: CloudState, action: CloudAction) -> Option<CloudState> {
+        let n = s
+        match action {
+            .ClaimA => {
+                let grant = s.a > 0 || !refuses(m.pair, s.b)
+                if grant != (!incompatible(m.pair) || s.b == 0) { n.wrong_grant = true }
+                if grant { n.a = 2 }
+            },
+            .ClaimB => {
+                let grant = !refuses(m.pair, s.a)
+                if grant != (!incompatible(m.pair) || s.a == 0) { n.wrong_grant = true }
+                if grant { n.b = 2 }
+            },
+            .StartBeat => {
+                // HeartbeatLease uses expires_at > NOW() and NOW() + ttl.
+                if s.a > 0 { n.heartbeat = 2 }
+            },
+            .CommitBeat => {
+                // Control rechecks liveness after waiting, under path locks.
+                if !m.serialize { n.a = s.heartbeat }
+                else if s.a > 0 { n.a = 2 }
+                n.heartbeat = 0
+            },
+            .ReleaseA => { n.a = 0 },
+            .ReleaseB => { n.b = 0 },
+            .Tick => {
+                n.a = decay(s.a)
+                n.b = decay(s.b)
+                n.heartbeat = decay(s.heartbeat)
+            },
+        }
+        return .Some(n)
+    }
+    fn check(m: Self, s: CloudState, mut broken: Vec<verify.FailureId>) {
+        if incompatible(m.pair) && s.a > 0 && s.b > 0 {
+            broken.push(verify.FailureId.invariant("cloud", .Custom("overlapping owners")))
+        }
+        if s.wrong_grant {
+            broken.push(verify.FailureId.invariant("cloud", .Custom("invalid response")))
+        }
+    }
+}
+
+test "cloud lease interleavings" {
+    let pairs: Vec<Pair> = [.Exact, .Parent, .Child, .Sibling, .OtherScope, .Shared, .Advisory]
+    for pair in pairs {
+        for serialize in [false, true] {
+            let sp = verify.spec<Cloud, CloudState, CloudAction>(Cloud { pair, serialize })
+            let result = sp.try_explore(.{})
+            dbg(pair)
+            dbg(serialize)
+            dbg(result.space.states_len())
+            // #661 is a pinned negative control until the Go store changes.
+            let race = !serialize && (pair == .Parent || pair == .Child || pair == .Shared)
+            if result.verdict is .Violated { witness, .. } {
+                assert race
+                let .Trace { steps, .. } = witness else { assert false; return }
+                dbg(steps.clone())
+                let expected: Vec<CloudAction> = [.ClaimA, .Tick, .StartBeat, .Tick, .ClaimB, .CommitBeat]
+                assert steps == expected
+            } else {
+                result.verdict.assert_proved()
+                assert !race
+            }
+        }
+    }
+}
