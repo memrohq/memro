@@ -5,20 +5,25 @@
 namespace coordinator
 
 priv fn display_content(text: str) -> str {
+    let .Some(pair) = correction_pair(text) else { return text.clone() }
+    pair.1
+}
+
+priv fn correction_pair(text: str) -> Option<(str,str)> {
     let lower = std.text.ascii_lower_str(text)
     for prefix in ["replaces ","supersedes "] {
         if !lower.starts_with(prefix) { continue }
         let end = prefix.len()+36
-        if text.len() <= end+2 || std.text.byte(text,end) != 58 { return text.clone() }
+        if text.len() <= end+2 || std.text.byte(text,end) != 58 { return .None }
         for i in prefix.len()..end {
-            if std.text.byte(text,i) > 127 { return text.clone() }
+            if std.text.byte(text,i) > 127 { return .None }
         }
-        let _ = std.Uuid.parse(text[prefix.len()..end]) ?? return text.clone()
+        let _ = std.Uuid.parse(text[prefix.len()..end]) ?? return .None
         let rest = text[end+1..text.len()]
         let start = rest.trim_start()
-        if !start.is_empty() && start.len() < rest.len() { return start.clone() }
+        if !start.is_empty() && start.len() < rest.len() { return .Some((lower[prefix.len()..end].clone(),start.clone())) }
     }
-    text.clone()
+    .None
 }
 
 priv fn lite_reply(reply: std.json.Value) -> std.json.Value {

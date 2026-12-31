@@ -120,3 +120,51 @@ test("Blood and Node rank the same SQLite notes without mixing embeddings", {
   assert.deepEqual(ids(fallback.results),["exact"]);
   assert.equal(fs.existsSync(path.join(dir,"models")),false);
 });
+
+test("both coordinators recover prior choices and apply the date before same-project corrections", async t => {
+  const id = "2c09fd0c-e04d-4409-8d1a-a51a1d28aac9";
+  const note = (id, content, day, extra = {}) => ({
+    id, content, created_at: day + "T00:00:00.000Z", project_id: "shop", ...extra,
+  });
+  const rows = [
+    note(id, "invoice rounding down", "2024-02-29", { saved_by: "codex:a", saved_via: "mcp" }),
+    note("other", "Replaces " + id + ": invoice rounding outside", "2024-02-29", { project_id: "other" }),
+    note("new", "Replaces " + id + ": invoice rounding up", "2024-03-01"),
+    note("plan", "invoice rounding maybe", "2024-02-28", { fact_status: "planned" }),
+    note("expired", "tax rate 10", "2024-01-01", { valid_until: "2024-02-01T00:00:00Z" }),
+    note("later", "invoice rounding later", "2024-03-02", { valid_from: "2099-01-01T00:00:00Z" }),
+  ];
+  const queries = [
+    ["invoice rounding as of 2024-02-29", [id]],
+    ["What was true on 2024-02-29?", [id]],
+    ["invoice rounding as of 2024-03-01", ["new"]],
+    ["What did we use before for invoice rounding?", [id]],
+    ["What did we use before for tax?", ["expired"]],
+    ["invoice rounding", ["new"]],
+  ];
+  const ranker = createSearch({ immutable: true });
+  for (const [query, expected] of queries) {
+    assert.deepEqual(ranker.rank(rows, query, { project: "shop" }).map(row => row.id), expected, query);
+  }
+  if (!process.env.MEMRO_BLOOD_TEST_BINARY) return;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-history-"));
+  const dir = path.join(home, ".memro"), stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+  });
+  fs.mkdirSync(dir);
+  const store = openLightStore(path.join(dir, "local-memory.json"));
+  try { for (const row of rows) store.insert(row); } finally { store.close(); }
+  const { port, token } = await startBlood(home, false, stops);
+  assert.ok(port > 0 && port !== 47817);
+  for (const [query, expected] of queries) {
+    const params = new URLSearchParams({ query, project_id: "shop" });
+    const response = await fetch("http://127.0.0.1:" + port + "/search?" + params,
+      { headers: { Authorization: "Bearer " + token } });
+    assert.equal(response.status, 200);
+    const { results } = await response.json();
+    assert.deepEqual(results.map(row => row.id), expected, query);
+    if (expected[0] === id) assert.equal(results[0].saved_by, "codex:a");
+  }
+});

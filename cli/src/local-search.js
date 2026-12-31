@@ -86,7 +86,10 @@ const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
 // in paths, ranges and malformed requests alone. Date.parse normalizes
 // e.g. February 30, so verify the calendar date after parsing.
 function historicalQuery(query) {
-  if (!query.includes("-") || !prose(query)) return;
+  if (!prose(query)) return;
+  const prior = /^what did (?:we|i|you) use before(?: (?:for|in|on) (.+?))?[?.!]*$/i.exec(query.trim());
+  if (prior && !/\d{4}-\d{2}-\d{2}/.test(query)) return { prior: true, topic: prior[1] || "" };
+  if (!query.includes("-")) return;
   const match = /\b(?:what was true on|as of)\s+(\d{4}-\d{2}-\d{2})\b/i.exec(query);
   if (!match) return;
   const at = Date.parse(match[1] + "T23:59:59.999Z");
@@ -169,7 +172,7 @@ const effectiveTime = m => Date.parse(m.valid_from ?? m.event_date ?? m.document
 
 // Only explicit replacement evidence can hide a fact. A correction in a
 // different project or an inactive record must not suppress a visible note.
-function currentItems(items, docs, project, now, historical) {
+function currentItems(items, docs, project, now, historical, prior = false) {
   // Historical visibility must never become the cached present, even
   // when all the notes have only a creation timestamp.
   let size = 0, length = 0, temporal = historical;
@@ -185,15 +188,20 @@ function currentItems(items, docs, project, now, historical) {
     if (project && m.project_id && m.project_id !== project) return;
     // Exclude later corrections before collecting their replacement IDs.
     if (historical && !(effectiveTime(m) <= now)) return;
-    if (m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason ||
-        m.fact_status === "planned" || m.fact_status === "cancelled" ||
-        (m.valid_from && Date.parse(m.valid_from) > now) || (m.valid_until && Date.parse(m.valid_until) <= now)) return;
-    const target = m.replaces || CORRECTION.exec(m.content)?.[1].toLowerCase();
+    if (m.fact_status === "planned" || m.fact_status === "cancelled" ||
+        (m.valid_from && Date.parse(m.valid_from) > now)) return;
+    const past = m.is_superseded || m.superseded_by || m.replaced_by || m.inactive_reason === "expired" ||
+      (m.valid_until && Date.parse(m.valid_until) <= now);
+    // Mark expired rows separately until all in-scope replacement IDs are known.
+    if (past || m.inactive_reason) {
+      if (!prior || !past || m.merged_into || (m.inactive_reason && m.inactive_reason !== "expired")) return;
+    }
+    const target = !past && (m.replaces || CORRECTION.exec(m.content)?.[1].toLowerCase());
     if (target && target !== m.id) {
       if (!replaced.has(target)) replaced.set(target, new Set());
       replaced.get(target).add(m.project_id || "");
     }
-    visible[i] = 1;
+    visible[i] = past ? 2 : 1;
     if (!docs) return;
     lengths[i] = docs[i].length;
     // The coordinator emits fixed-width ISO UTC dates. Imported dates may
@@ -205,8 +213,10 @@ function currentItems(items, docs, project, now, historical) {
       else iso = false;
     }
   });
-  if (replaced.size) items.forEach((m, i) => {
-    if (replaced.get(m.id)?.has(m.project_id || "")) visible[i] = 0;
+  if (prior || replaced.size) items.forEach((m, i) => {
+    if (!visible[i]) return;
+    const previous = visible[i] === 2 || !!replaced.get(m.id)?.has(m.project_id || "");
+    visible[i] = previous === prior ? 1 : 0;
   });
   if (!docs) return { visible };
   for (let i = 0; i < docs.length; i++) {
@@ -350,7 +360,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       if (history || !immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
         while (docs.length < items.length) append(items[docs.length]);
-        snapshot = currentItems(items, docs, project, history?.at ?? now, !!history);
+        snapshot = currentItems(items, docs, project, history?.at ?? now, !!history, !!history?.prior);
       }
       const { dates, lengths, visible, size, average } = snapshot;
       if (!size) return [];

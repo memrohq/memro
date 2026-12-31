@@ -1,0 +1,76 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv struct RecallWindow {
+    topic: str, at: u64, dated: bool = false, prior: bool = false
+}
+
+// A single calendar day in prose means the end of that UTC day, just
+// as in Node. Leave paths, invalid dates and ranges as literal queries.
+priv fn recall_window(query: str, now: u64) -> RecallWindow {
+    let plain = RecallWindow { topic:query.clone(), at:now }
+    if query.contains("/") || query.contains("\\") { return plain }
+    let lower = std.text.ascii_lower_str(query.trim())
+    if !lower.contains("-") && !lower.starts_with("what did ") { return plain }
+    let words = std.text.split_whitespace(lower)
+    let original = std.text.split_whitespace(query)
+    let date = words.len()
+    for i in 0..words.len() {
+        let w = words[i]
+        if w.len() < 10 || w.byte(4) != 45 || w.byte(7) != 45 { continue }
+        let digits = true
+        for j in 0..10 {
+            if j != 4 && j != 7 && (w.byte(j) < 48 || w.byte(j) > 57) { digits = false }
+        }
+        if !digits { continue }
+        if date != words.len() { return plain }
+        date = i
+    }
+    if date < words.len() {
+        let start = date
+        if date >= 2 && words[date-2] == "as" && words[date-1] == "of" { start -= 2 }
+        else if date >= 4 && words[date-4] == "what" && words[date-3] == "was" && words[date-2] == "true" && words[date-1] == "on" { start -= 4 }
+        else { return plain }
+        let w = words[date]
+        if w.len() > 10 && (w.len() != 11 || !(w.byte(10) == 63 || w.byte(10) == 33 || w.byte(10) == 44 || w.byte(10) == 46)) { return plain }
+        let day = w[0..10]
+        let time = std.time.parse_rfc3339("${day}T23:59:59Z") ?? return plain
+        if time.ns < 0 || !std.time.format_rfc3339(time).starts_with(day) { return plain }
+        let rest: Vec<str> = []
+        for i in 0..original.len() { if i < start || i > date { rest.push(original[i].clone()) } }
+        return RecallWindow { topic:std.text.join(rest," "), at:(time.ns/1000000).to_u64()+999, dated:true }
+    }
+    for who in ["we","i","you"] {
+        let prefix = "what did $who use before"
+        if lower == prefix || lower == "$prefix?" { return RecallWindow { topic:"",at:now,prior:true } }
+        for prep in ["for","in","on"] {
+            let lead = "$prefix $prep "
+            if lower.starts_with(lead) {
+                return RecallWindow { topic:lower[lead.len()..lower.len()].clone(),at:now,prior:true }
+            }
+        }
+    }
+    plain
+}
+
+priv fn past_note(row: Map<str,std.json.Value>, at: u64) -> bool {
+    let status = field(row,"fact_status")
+    let why = field(row,"inactive_reason")
+    if status == "planned" || status == "cancelled" || !field(row,"merged_into").is_empty() ||
+       (!why.is_empty() && why != "expired") { return false }
+    if why == "expired" || (row.get("is_superseded") ?? .Null) == .Bool(true) ||
+       !field(row,"superseded_by").is_empty() || !field(row,"replaced_by").is_empty() { return true }
+    let end = std.time.parse_rfc3339(field(row,"valid_until")) ?? return false
+    end.ns / 1000000 <= at.to_i64()
+}
+
+test "history recognizes a single valid UTC day or a previous choice" {
+    assert recall_window("What was true on 2024-02-29?",1).at == 1709251199999
+    assert recall_window("invoice as of 2024-03-01",1).topic == "invoice"
+    assert !recall_window("invoice as of 2023-02-29",1).dated
+    assert !recall_window("invoice as of 2024-01-01 to 2024-03-01",1).dated
+    assert !recall_window("docs/invoice as of 2024-01-01.txt",1).dated
+    assert recall_window("What did we use before for billing?",1).prior
+}
