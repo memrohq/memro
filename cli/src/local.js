@@ -574,14 +574,17 @@ export function restartCoordinator(port) {
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
 export async function serve(options = {}) {
-  const unlock = acquireWriter(path.dirname(localFile()));
+  // A cloud coordinator has no local notes. Keeping a SQLite handle open
+  // there prevents removal of a disconnected profile on Windows.
+  const cloud = options.cloud === undefined ? cloudConfig() : options.cloud;
+  const unlock = cloud ? () => {} : acquireWriter(path.dirname(localFile()));
   try {
     if (readLocal().engine === "blood") {
-      if (!options.fallback || !sqliteAvailable()) throw Error("Fast mode is enabled. Run memro local off first.");
+      if (cloud || !options.fallback || !sqliteAvailable()) throw Error("Fast mode is enabled. Run memro local off first.");
       // No competing coordinator can publish settings while we own the lock.
       writeLocal({ engine: undefined, pid: undefined });
     }
-    return await serveLocked(unlock, options);
+    return await serveLocked(unlock, { ...options, cloud });
   } catch (error) {
     unlock();
     throw error;

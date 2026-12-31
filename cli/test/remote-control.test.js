@@ -78,7 +78,6 @@ test("remote prompts stay off unless this machine's user turned them on", async 
     assert.equal(started, 0);
     assert.equal(seen.whoami, 0);
     assert.ok(seen.syncs.every((sync) => sync.leases.every((lease) => !lease.status?.run_id)));
-    s.close(); // The next case reuses this home and its exclusive writer lock.
   }
 });
 
