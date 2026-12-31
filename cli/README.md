@@ -66,6 +66,13 @@ replace the sample text with the corrected fact. Offline search
 hides the original only within the same project and keeps it on disk.
 Ordinary text similarities never establish a correction.
 
+To see a decision before a correction, try
+`memro recall "invoice rounding as of 2024-02-29"`. Offline recall uses
+the end of that UTC day. A correction saved on March 1 leaves the February
+answer intact. For a snapshot without a topic, ask
+`memro recall "What was true on 2024-02-29?"` to see the latest effective
+facts first. Use one calendar date in YYYY-MM-DD form.
+
 Lite returns up to three distinct results by default. If you see `more: true`,
 increase `limit` to see more matches. Each result retains its full text,
 ID and timestamp. In the developer profile, pass `token_budget` to the local MCP `recall`
