@@ -63,16 +63,20 @@ jobs:
       matrix:
         include:
           - os: macos-15
+            binary: memro-blood-darwin-arm64
             asset: macos-arm64.tar.gz
             sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
           - &linux
             os: ubuntu-24.04
+            binary: memro-blood-linux-x64
             asset: linux-x86_64.tar.gz
             sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           - os: ubuntu-24.04-arm
+            binary: memro-blood-linux-arm64
             asset: linux-arm64.tar.gz
             sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
           - os: windows-2025
+            binary: memro-blood-win32-x64.exe
             asset: windows-x86_64.zip
             sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
     runs-on: ${{ matrix.os }}
@@ -132,6 +136,54 @@ jobs:
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/fault-blood$ext"
           node --test --test-timeout=60000 cli/test/local-durability.test.js cli/test/local-fast.test.js
+
+      # Only stage an explicit, unpinned candidate. The following commit pins
+      # the resulting bundle, and subsequent CI builds cannot replace it.
+      - name: Stage the tested release binary
+        if: github.event_name == 'pull_request' && hashFiles('blood/release/CANDIDATE') != ''
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          mkdir -p candidate
+          cp "$RUNNER_TEMP/memro-blood$ext" "candidate/${{ matrix.binary }}"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' && hashFiles('blood/release/CANDIDATE') != ''
+        with:
+          name: candidate-${{ matrix.binary }}
+          path: candidate/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
+
+  candidate:
+    name: Hash the four tested binaries
+    needs: blood
+    if: github.event_name == 'pull_request' && needs.blood.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: hashFiles('blood/release/CANDIDATE') != ''
+        with:
+          pattern: candidate-memro-blood-*
+          path: bundle
+          merge-multiple: true
+      - name: Record the exact bytes for review
+        if: hashFiles('blood/release/CANDIDATE') != ''
+        working-directory: bundle
+        run: |
+          set -euo pipefail
+          sha256sum memro-blood-{darwin-arm64,linux-arm64,linux-x64,win32-x64.exe} > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('blood/release/CANDIDATE') != ''
+        with:
+          name: memro-blood-bundle
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 90
 
   model:
     name: Coordination model
