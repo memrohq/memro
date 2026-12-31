@@ -286,6 +286,16 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		page := map[string]any{"tasks": tasks}
 		q := r.URL.Query()
+		// Attach optional review reminders only to the creator's own recovery request.
+		// Never infer the creator from a freely chosen assignee filter alone.
+		if q.Get("include_pending_reviews") == "1" && a.Via != "session" && a.UserID != nil &&
+			q.Get("repo") == "" && q.Get("state") == "" && q.Get("machine") == "" {
+			if me := taskSession(r, a); me != "" && me == q.Get("assignee") {
+				if pending, err := s.store.PendingReviews(r.Context(), scope, a.UserID.String(), me); err == nil {
+					page["pending_reviews"] = pending
+				}
+			}
+		}
 		if q.Get("include_running_titles") == "1" && q.Get("state") == "ready" && q.Get("repo") == "" && q.Get("assignee") == "" && q.Get("machine") == "" {
 			// Optional context must not prevent pickup of ready tasks.
 			if titles, err := s.store.RunningTaskTitles(r.Context(), scope); err == nil {

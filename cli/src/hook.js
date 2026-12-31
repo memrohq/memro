@@ -1817,10 +1817,15 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
   const get = (path) => call(cfg, path, undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
   // A claimed pool task is assigned to its worker session. A restarted
   // hook can therefore recover it even without the dispatch environment.
-  const [assigned, active] = await Promise.all([
-    listed ?? get(`/coordination/tasks?assignee=${encodeURIComponent(session)}`).then((r) => r?.tasks ?? []),
+  const [page, active] = await Promise.all([
+    listed ? { tasks: listed } : get(`/coordination/tasks?assignee=${encodeURIComponent(session)}&include_pending_reviews=1`),
     current && !listed ? get(`/coordination/tasks/${current}`) : null,
   ]);
+  const assigned = Array.isArray(page?.tasks) ? page.tasks : [];
+  // Reviews belong to the creator, not to the assignee's working memory.
+  // Older servers omit this field. Never turn a reminder into an approval.
+  const pending = (Array.isArray(page?.pending_reviews) ? page.pending_reviews : [])
+    .filter(t => /^tsk_\w{1,64}$/.test(t?.id) && t.worker && t.worker !== session).slice(0, 3);
   const tasks = active?.id === current ? [active, ...assigned.filter((t) => t.id !== current)] : assigned;
   const unavailable = current && listed === undefined && !active && !assigned.some(t => t.id === current);
   const owned = tasks.filter((t) => priority.includes(t.state) && (t.attempt?.worker?.session || t.assignee) === session);
@@ -1852,7 +1857,7 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
   const ran = test?.command && test.ok !== null && test.ok !== undefined
     ? `Last test run: ${test.command.slice(0, 120)} ${test.ok ? "passed" : "failed"}${test.at ? ` (${String(test.at).slice(0, 16)})` : ""}` : "";
   const earlier = workingNote(wm, { session });
-  if (!task && !files && !mine.length && !ran && !earlier && !unavailable) return null;
+  if (!task && !files && !mine.length && !pending.length && !ran && !earlier && !unavailable) return null;
   const line = (text) => terminalText(text).replace(/\s+/g, " ").slice(0, 200);
   const describe = (t, i) => {
     const parts = [`Memro task ${t.id} (${t.state}): ${line(t.title)}.`];
@@ -1878,6 +1883,11 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     files && `Files you changed and haven't committed: ${files}`,
     ran && line(ran),
     ...mine.map(describe),
+    ...pending.map(t => {
+      const short = value => line(String(value || "")).slice(0, 80);
+      const commit = t.commit ? " @ " + short(t.commit).slice(0, 12) : "";
+      return `Pending review [${short(t.repo)}] ${short(t.title)} from ${short(t.worker)}${commit}. Inspect: \`npx memro-cli task show ${t.id}\`.`;
+    }),
     hasAssignment && task && !mine.some((t) => line(t.title) === line(task)) && `Last local activity: ${line(task)}`,
     earlier && `This task's working memory:\n${earlier}`,
   ].filter(Boolean).join("\n");
