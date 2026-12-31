@@ -38,6 +38,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             answer.insert("machine_id", string(machine))
             answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
             answer.insert("local_intents", .Bool(true))
+            answer.insert("distinct_search", .Bool(true))
             answer.insert("query_vectors", .Bool(true))
             answer.insert("local_embeddings", .Bool(false))
             if !nonce.is_empty() {
@@ -107,10 +108,11 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
     }
     if args.len() > 0 && args[0] == "session" { return session_cli(args)? }
     if args.len() > 0 && (args[0] == "send" || args[0] == "inbox" || args[0] == "intent") { return messages(args)? }
-    if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
+    let lite = args.len() == 2 && args[0] == "--mcp" && args[1] == "--tools=lite"
+    if lite || (args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook")) {
         let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
         if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }
-        if args[0] == "--mcp" { return mcp(root,std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? "")? }
+        if args[0] == "--mcp" { return mcp(root,std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? "",lite)? }
         let input = std.sys.Stdio.read_all_bytes(1048576)?
         let base = std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? ""
         let repo = std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""
