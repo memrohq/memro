@@ -59,6 +59,9 @@ test("only active content reaches MCP, without raw private, shadow or metadata f
 
 test("installed full and lite MCP suppress unapproved notes, including direct cross-project reads", async t => {
   const { coordinatorHome } = await import("../test-support/coordinator.js");
+  // Register before coordinatorHome removes the SQLite directory on Windows.
+  let server;
+  t.after(() => server?.close());
   const home = coordinatorHome(t, "context-test-");
   const fs = await import("node:fs");
   const path = await import("node:path");
@@ -68,8 +71,7 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   const profile = path.join(home,".memro"), hooks = path.join(profile,"hooks");
   installHookFiles(hooks, { localMCP:true });
   fs.writeFileSync(path.join(profile,"credentials.json"),'{"mode":"local"}');
-  const server = await serve({ port:0, cloud:null });
-  t.after(() => server.close());
+  server = await serve({ port:0, cloud:null });
   assert.notEqual(server.port,47817);
   const save = async (content, project_id) => {
     const response = await fetch("http://127.0.0.1:"+server.port+"/memory", {
