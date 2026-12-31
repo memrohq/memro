@@ -64,13 +64,15 @@ func (s *Store) HoldResource(ctx context.Context, scopeKey, resource, agentID, s
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('coordination:' || $1 || ':' || $2, 0))`, scopeKey, resource); err != nil {
+	b := &pgx.Batch{}
+	queueLeaseLocks(b, scopeKey, resource, containingFolders(resource))
+	if err := tx.SendBatch(ctx, b).Close(); err != nil {
 		return nil, err
 	}
 	if mode == "shared" {
 		var h Holder
 		err := tx.QueryRow(ctx, `SELECT holder_agent_id, holder_session, intent FROM coordination_leases
-			WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at > NOW()
+			WHERE scope_key = $1 AND resource = $2 AND released_at IS NULL AND expires_at > clock_timestamp()
 			  AND NOT (holder_agent_id = $3 AND holder_session = $4)`, scopeKey, resource, agentID, sessionID).Scan(&h.AgentID, &h.Session, &h.Intent)
 		if err == nil {
 			h.Mode = "exclusive"
