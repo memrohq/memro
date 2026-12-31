@@ -1,0 +1,35 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace memory_log
+
+// The scheduler never handles memory text or performs cryptography. Use
+// the same trusted Node entry point as the fallback and stop on mismatch.
+priv fn worker_args(args: Vec<str>) -> Vec<str> {
+    let command = [args[1].clone(), "append"]
+    if args.len() == 3 { command.push(args[2].clone()) }
+    command
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 { return 2 }
+        let node = std.sys.Fs.resolve(args[0])?
+        args[1] = std.sys.Fs.resolve(args[1])?
+        loop {
+            let child = std.sys.command(node)
+            child.args = worker_args(args)
+            child.stdout = .Inherit
+            child.stderr = .Inherit
+            let _ = std.sys.Process.run(child)?
+            std.time.sleep(std.time.Duration { ns: 60000000000 })
+        }
+    }
+}
+
+test "watcher forwards an optional pinned receipt and never initializes" {
+    let args = worker_args(["node","script","head"])
+    assert args.len() == 3 && args[1] == "append" && args[2] == "head"
+    assert worker_args(["node","script"]).len() == 2
+}

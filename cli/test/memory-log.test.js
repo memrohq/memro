@@ -20,7 +20,7 @@ function fixture(t) {
 test("new notes need receipts, export flags and vectors leave the audited record intact", { skip: !sqliteAvailable() }, t => {
   const { dir, store, run } = fixture(t);
   assert.throws(() => run(), /initialize/);
-  const first = run({ append: true });
+  const first = run({ initialize: true });
   assert.equal(first.added, 2);
   assert.equal(run().head, first.head);
   store.db.exec("UPDATE notes SET exported=1");
@@ -37,7 +37,17 @@ test("new notes need receipts, export flags and vectors leave the audited record
 for (const sql of ["UPDATE notes SET record='{}' WHERE seq=1", "DELETE FROM notes WHERE seq=2"])
   test("never extends a changed history " + sql, { skip: !sqliteAvailable() }, t => {
     const { store, run } = fixture(t);
-    run({ append: true });
+    run({ initialize: true });
     store.db.exec(sql);
     assert.throws(() => run({ append: true }), /changed|missing/);
   });
+
+test("a pinned receipt detects joint truncation even when the remaining prefix is valid", { skip: !sqliteAvailable() }, async t => {
+  const { dir, store, run } = fixture(t);
+  const { head } = run({ initialize: true });
+  const log = new (await import("node:sqlite")).DatabaseSync(path.join(dir, "memory-log.sqlite"));
+  try { log.exec("DELETE FROM receipts WHERE seq=2"); } finally { log.close(); }
+  store.db.exec("DELETE FROM notes WHERE seq=2");
+  assert.throws(() => run({ anchor: head }), /anchor/);
+  assert.throws(() => run({ initialize: true }), /EEXIST/);
+});

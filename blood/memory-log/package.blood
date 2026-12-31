@@ -1,0 +1,5 @@
+Package {
+    name: "memory_log"
+    version: "0.1.0"
+    entry: "memory_log.main"
+}
