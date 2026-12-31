@@ -20,6 +20,9 @@ delete process.env.MEMRO_SESSION_ID;
 process.env.MEMRO_HOOKS_DIR = path.join(testHome, "hooks");
 fs.mkdirSync(path.join(testHome, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(testHome, ".memro", "local.json"), JSON.stringify({ enabled: false, share_intents: true }));
+// A detached scanner cannot use this file's mocked API and can recreate
+// the fixture after teardown. Scanner behavior has its own tests.
+process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
 const { appOf, handle, sessionOf, whereOf } = await import("../src/hook.js");
 const { send } = await import("../src/cli.js");
 
