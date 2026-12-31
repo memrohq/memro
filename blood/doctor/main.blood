@@ -1,0 +1,64 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace doctor
+
+priv fn runtime() -> str needs { std.sys.Process, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let win = std.sys.Env.var("SystemRoot") ?? ""
+    let cmd = std.sys.command("node")
+    cmd.env = .Some(["PATH=$path","SystemRoot=$win"])
+    cmd.timeout_ns = 3000000000
+    cmd.args = ["-e","const [a,b]=process.versions.node.split('.').map(Number);let s=false;try{const db=new (require('node:sqlite').DatabaseSync)(':memory:');s=db.prepare('select 1 as n').get().n===1;db.close()}catch{}console.log(JSON.stringify({version:process.versions.node,recent:a>22||a===22&&b>=13,sqlite:s}))"]
+    let result = std.sys.Process.run(cmd) ?? return "Node unavailable. Check PATH or install Node 22.13+"
+    let row = std.json.Value.parse(result.stdout.trim()) ?? return "Node probe failed"
+    let version = (row.get("version") ?? return "Node probe failed").as_str() ?? return "Node probe failed"
+    if version.len() > 40 { return "Unexpected Node version" }
+    for i in 0..version.len() {
+        let c = std.text.byte(version,i)
+        if !std.text.is_ascii_alnum(c) && c != 46 && c != 45 { return "Unexpected Node version" }
+    }
+    let recent = (row.get("recent") ?? .Null) == .Bool(true)
+    let sqlite = (row.get("sqlite") ?? .Null) == .Bool(true)
+    let advice = if recent { "" } else { " (upgrade to 22.13+)" }
+    let status = if sqlite { "ok" } else { "unavailable. Install Node with built-in SQLite" }
+    "Node $version$advice | node:sqlite $status"
+}
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    .Some(std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .None) ?? return .None)
+}
+
+priv fn coordinator() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return "Missing profile root"
+    let dir = std.path.join(home,".memro")
+    let creds = read_json(std.path.join(dir,"credentials.json")) ?? return "Missing or invalid credentials.json"
+    if (creds.get("mode") ?? .Null).as_str() != .Some("local") || creds.get_view("api_key") is .Some(_) || creds.get_view("local_stack") is .Some(_) { return "Not a local offline profile" }
+    let cfg = read_json(std.path.join(dir,"local.json")) ?? return "Missing or invalid local.json"
+    if (cfg.get("enabled") ?? .Null) != .Bool(true) { return "Offline coordination disabled or invalid enabled flag" }
+    let port = (cfg.get("port") ?? return "Missing port").as_u64() ?? return "Invalid port"
+    if port == 47817 || port < 1024 || port > 65535 { return "Port outside diagnostic range" }
+    let token = (cfg.get("token") ?? return "Missing token").as_str() ?? return "Invalid token"
+    if token.len() < 32 { return "Invalid token" }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(24) ?? return "Cannot generate health nonce")
+    provide { http.TlsNone, http.LiteralLookup } {
+        let req = http.ClientRequest.get("http://127.0.0.1:$port/health?nonce=$nonce").with_timeout(.{connect_ms:300,headers_ms:1000,total_ms:1200})
+        let stream = http.HttpStream.open(req,.{allow_http:true,allow_private_ips:true}) ?? return "Port $port unreachable or stalled. Check the coordinator"
+        defer http.HttpStream.close(move stream)
+        let bad = "Port $port occupied or stale credentials. Check local status before restarting"
+        if stream.status() != 200 { return bad }
+        let raw = stream.read_all_text() ?? return bad
+        let health = std.json.Value.parse(raw) ?? return bad
+        let proof = (health.get("proof") ?? return bad).as_str() ?? return bad
+        if !std.crypto.ct_eq(proof,std.enc.hex_str(std.crypto.hmac_sha256(token,nonce))) { return bad }
+        "Verified offline coordinator on port $port"
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if std.os.args().len() != 0 { return 2 }
+        std.sys.Stdio.write_out("${runtime()}\n${coordinator()}\n")?
+        0
+    }
+}
