@@ -136,3 +136,62 @@ test("live callers skip symlinks, oversized files and parent traversal", async t
     {top,repo:"demo",files:["link.js","long.js","../outside.js"]});
   assert.deepEqual(cards[0].uses,[]);
 });
+
+test("caller priority, consumed results, probe bounds and partial progress", async t => {
+  const { liveCallers } = await import("../src/symbol-conflicts.js");
+  const { symbolParsers } = await import("../src/symbols.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(),"caller-order-"));
+  const before = process.env.MEMRO_FAST_CONFLICTS;
+  process.env.MEMRO_FAST_CONFLICTS = "1";
+  t.after(() => {
+    if (before === undefined) delete process.env.MEMRO_FAST_CONFLICTS;
+    else process.env.MEMRO_FAST_CONFLICTS = before;
+    fs.rmSync(top,{recursive:true,force:true,maxRetries:5});
+  });
+  const write = (name,content) => fs.writeFileSync(path.join(top,name),content);
+  write("rates.js","");
+  write("rates.py","");
+  const claims = [card("a",["x","y","z","price"].map(name=>({...changed,name,changes:["return_type"]}))),
+    card("b"),{session_id:"a",resource:"demo/rates.js"}];
+  const run = async files => symbolWarnings(claims,"b",await liveCallers(claims,"b",{top,repo:"demo",files}));
+  const js = "import {x,y,z,price} from './rates.js';\n";
+  for (const [expr,want] of [["price(1)\n.then(x => x.id)",1],["price(1)\n?.id",1],["ok &&\nprice(1)",1],
+      ["<p>{price(1)}</p>",1],["if (ok) price(1);",0]]) {
+    write("pay.jsx",js+expr);
+    assert.equal((await run(["pay.jsx"])).length,want,expr);
+  }
+  write("pay.jsx",js+"const total = price(1)");
+  write("held.js",js+"const a=x(), b=y(), c=z();");
+  claims.push({session_id:"b",resource:"demo/held.js"});
+  assert.match((await run(["pay.jsx"]))[0],/price .*pay.jsx/);
+  write("pay.jsx",js+"price(1);");
+  write("held.js",js+"const total = price(1);");
+  assert.match((await run(["pay.jsx"]))[0],/price .*held.js/);
+  assert.match((await run(Array.from({length:9},(_,i)=>i+".md")))[0],/held.js/);
+  claims.pop();
+  const parser = symbolParsers.find(p=>p.matches("pay.jsx"));
+  const uses = parser.uses;
+  parser.uses = opts => { if (opts.file === "pay.jsx") throw Error("symbol budget"); return uses(opts); };
+  try { assert.match((await run(["held.js","pay.jsx"]))[0],/held.js/); }
+  finally { parser.uses = uses; }
+  claims[0].status.changed_symbols = [{...changed,file:"rates.py",changes:["parameters"]}];
+  claims[2].resource = "demo/rates.py";
+  write("pay.py",Array.from({length:25},(_,i)=>"import lib"+i+"\n").join("")+"from rates import price\nprice(1)");
+  assert.match((await run(["pay.py"]))[0],/pay.py/);
+});
+
+test("canonical edit paths follow the checkout alias used for a lease", async t => {
+  const { callerLocation } = await import("../src/hook.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(),"caller-alias-"));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true,maxRetries:5}));
+  const root = path.join(base,"repo"), alias = path.join(base,"alias");
+  execFileSync("git",["init","-q",root]);
+  fs.symlinkSync(root,alias,process.platform==="win32"?"junction":"dir");
+  assert.deepEqual(callerLocation(["pay.js"],alias).files,["pay.js"]);
+});

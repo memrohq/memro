@@ -395,6 +395,14 @@ export function locate(file, cwd = process.cwd()) {
   return { resource, checkout };
 }
 
+export function callerLocation(files, cwd) {
+  const locations = files.map(file => fileLocation(file, cwd));
+  const { top, repo } = locations[0];
+  if (!top || !repo) return null;
+  return { top, repo, files: locations.filter(loc => loc.top === top && loc.repo === repo)
+    .map(loc => loc.resource.slice(repo.length + 1)) };
+}
+
 function fileLocation(file, cwd = process.cwd()) {
   const abs = path.resolve(cwd, file);
   let dir = path.dirname(abs);
@@ -2462,9 +2470,8 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       let live = [];
       try {
         const files = TOOLS[tool].files(input);
-        const { top, repo } = fileLocation(files[0], input.cwd);
-        if (top && repo) live = await liveCallers(claims, session, { top, repo,
-          files: files.map(file => posix(path.relative(top, path.resolve(input.cwd || process.cwd(), file)))) });
+        const location = callerLocation(files, input.cwd);
+        if (location) live = await liveCallers(claims, session, location);
       } catch { /* keep published evidence when the working tree is unavailable */ }
       warnings.push(...symbolWarnings(claims, session, live));
     } catch { /* advisory only, always continue to the lease check */ }
