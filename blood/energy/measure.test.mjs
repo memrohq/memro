@@ -12,3 +12,13 @@ test("validate discharging telemetry and integrate irregular intervals",()=>{
   assert.equal(integrate([{...a,ms:0},{...a,ms:10000},{...a,ms:30000}]).wh,.1);
   for (const bad of [raw.replace("No","Yes"),raw.replace("80","6"),""]) assert.throws(()=>reading(bad));
 });
+
+import { power } from "./ac.mjs";
+
+test("AC power uses counter differences and rejects resets or stale windows",()=>{
+  const a={time:10,count:40,sum:100000,pct:15};
+  const b={time:130,count:156,sum:1492000,pct:16};
+  assert.deepEqual(power(a,b),{seconds:120,samples:116,sum:1392000,watts:12,wh:.4,startPercent:15,endPercent:16});
+  for (const invalid of [a,{...b,count:20},{...b,sum:50000},{...b,time:1000}])
+    assert.throws(()=>power(a,invalid));
+});
