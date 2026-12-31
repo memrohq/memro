@@ -1,0 +1,15 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn save_bytes(path: str, bytes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384)?
+    try { f.write_all(bytes)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}

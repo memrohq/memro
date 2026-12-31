@@ -1,0 +1,101 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, pid: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex(move initial)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Post, "/coordination/claim", 2)?
+        b.add(.Post, "/coordination/release", 3)?
+        b.add(.Post, "/coordination/handoff", 4)?
+        b.add(.Get, "/coordination/active", 5)?
+        b.add(.Post, "/coordination/check", 6)?
+        b.add(.Post, "/memory", 7)?
+        b.add(.Get, "/search", 8)?
+        b.add(.Post, "/coordination/events", 9)?
+        b.add(.Post, "/coordination/heartbeat", 10)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let id = req.route_id
+        if id == 1 {
+            let args = query_params(req) ?? return error_reply(400, "bad query")
+            let nonce = field(args, "nonce")
+            let answer: Map<str, std.json.Value> = Map.new()
+            answer.insert("ok", .Bool(true))
+            answer.insert("engine", string("blood"))
+            answer.insert("pid", std.json.Value.from_u64(pid))
+            answer.insert("search_mode", string("keyword"))
+            answer.insert("machine_id", string(machine))
+            answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
+            answer.insert("local_embeddings", .Bool(false))
+            if !nonce.is_empty() {
+                let mac = std.crypto.hmac_sha256(token, nonce)
+                answer.insert("proof", string(std.enc.hex_str(mac)))
+            }
+            return http.Response.json(200, answer)
+        }
+        let header = req.header("authorization") ?? ""
+        if !std.crypto.ct_eq(header, "Bearer $token") { return error_reply(401, "unauthorized") }
+        let body = if id == 5 || id == 8 {
+            query_params(req) ?? return error_reply(400, "bad query")
+        } else {
+            std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
+        }
+        let now = (std.time.wall_ns() / 1000000).to_u64()
+        if id == 7 || id == 8 {
+            return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
+        }
+        coordinate(dir, id, body, now)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("memro-blood 1")?
+            return 0
+        }
+        if args.len() != 1 || args[0] != "--offline" { return 2 }
+        let root = std.sys.Env.var("MEMRO_HOME") ?? return 2
+        let port = std.num.parse_u64(std.sys.Env.var("MEMRO_LOCAL_PORT") ?? "") ?? return 2
+        if root.is_empty() || (port > 0 && port < 1024) || port > 65535 || port == 47817 { return 2 }
+        let dir = std.path.join(root, ".memro")
+        let local = std.path.join(dir, "local.json")
+        let lock = std.sys.Fs.try_lock_path(local)? ?? return 3
+        defer { std.sys.Fs.Lock.release(move lock) }
+        // Both engines hold an exclusive transaction on the same companion
+        // database for their entire lifetime, independent of the HTTP port.
+        let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3
+        defer bsqlite.Database.close(move writer)
+        let _ = writer.exec("BEGIN EXCLUSIVE") ?? return 3
+        let settings = read<Map<str, std.json.Value>>(local, Map.new()) ?? return 4
+        let creds = read<Map<str, std.json.Value>>(std.path.join(dir, "credentials.json"), Map.new()) ?? return 4
+        if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
+        if field(settings,"engine") != "blood" || !backup_ok(dir) { return 5 }
+        let rows = read_notes(dir) ?? return 4
+        let ix = index_notes(rows)
+        let mem = Memory { rows, ix }
+        let snapshot = read<Snapshot>(std.path.join(dir, "local-state.json"), .{}) ?? return 4
+        if !valid(snapshot) { return 4 }
+        let old = field(settings, "token")
+        let token = if old.len() >= 32 { old.clone() } else { std.enc.hex_str(std.sys.Random.bytes(24)?) }
+        let previous = field(settings, "machine_id")
+        let machine = if previous.is_empty() { std.Uuid.v4()?.text() } else { previous.clone() }
+        let listener = http.listen(port.to_u16())?
+        defer { std.sys.Net.close(move listener) ?? () }
+        settings.insert("enabled", .Bool(true))
+        settings.insert("pid", std.json.Value.from_u64(std.os.current_pid().to_u64()))
+        settings.insert("port", std.json.Value.from_u64(std.sys.Net.local_port(listener)?.to_u64()))
+        settings.insert("token", string(token))
+        settings.insert("machine_id", string(machine))
+        if !commit(local, settings) { return 6 }
+        provide { Local(move dir, move token, move machine, move mem, std.os.current_pid().to_u64()) } {
+            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+        }
+        0
+    }
+}

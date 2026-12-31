@@ -1,0 +1,43 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+priv fn field(row: Map<str, std.json.Value>, key: str) -> str {
+    let .Some(v) = row.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+priv fn number(row: Map<str, std.json.Value>, key: str) -> u64 {
+    let .Some(v) = row.get_view(key) else { return 0 }
+    v.as_u64() ?? 0
+}
+priv fn iso(ms: u64) -> str {
+    let base = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1000000000 })
+    let fraction = (1000 + ms % 1000)
+    let digits = "$fraction"
+    "${base[0..19]}.${digits[1..4]}Z"
+}
+priv fn error_reply(code: u16, message: str) -> http.Response {
+    let row: Map<str, std.json.Value> = Map.new()
+    row.insert("message", string(message))
+    http.Response.json(code, row)
+}
+priv fn commit<T: std.Json>(file: str, data: T) -> bool needs { std.sys.Fs } {
+    let buf = std.json.encode(data)
+    save_bytes(file, buf) ?? return false
+    true
+}
+priv fn read<T: std.Json>(file: str, move fallback: T) -> Option<T> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(file) ?? return .None) { return .Some(fallback) }
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    .Some(std.json.decode<T>(text) ?? return .None)
+}
+priv fn query_params(req: http.Request) -> Option<Map<str, std.json.Value>> {
+    let text = std.text.from_utf8_slice(req.query()) ?? return .None
+    let query: Map<str, std.json.Value> = Map.new()
+    for pair in http.parse_query_pairs(text) ?? return .None {
+        query.insert(pair.0.clone(), string(pair.1))
+    }
+    .Some(query)
+}
