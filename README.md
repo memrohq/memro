@@ -109,6 +109,8 @@ In one folder Memro stops the second edit. Across worktrees, machines and teamma
 
 `npx memro-cli board` is a live view of every agent on every machine: what it's doing, which files it holds, and which one is waiting for you. `npx memro-cli send <agent> "…"` messages an agent and wakes it if it's idle. The desktop and mobile apps show the same board.
 
+The live board rings the terminal bell when an agent starts waiting for you. Set `MEMRO_BOARD_NOTIFY=1` before starting the board to also request a desktop notification. The alert contains no agent names, file paths or prompt text. It uses macOS notifications, `notify-send` on Linux or a Windows PowerShell tray notification. Desktop notification settings can silence it. Agents already waiting when you open the board do not trigger an alert.
+
 Press **7** for open tasks. Use **/** to filter by repo, title, assignee or PR, then use the arrow keys to select a task. Press **o** to open its GitHub PR. Press **d** and then **Enter** to mark an eligible task complete, or **Esc** to cancel. This leaves the PR unchanged. A running task stays with its worker.
 
 In the terminal, use **Tab** or **Shift+Tab** to change tabs and **↑/↓** to pick an agent or scroll. Press **/** to filter the current list, **Enter** to keep the filter, and **Esc** to clear it. In Feed, a repository name matches messages involving agents currently reporting that repository. In Chat, type `@e` and press **Tab** to complete a unique agent name or see the matches.

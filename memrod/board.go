@@ -427,6 +427,7 @@ type boardModel struct {
 	updated     time.Time
 	loaded      bool
 	live        bool             // the coordination stream is connected
+	notify      tea.Cmd          // optional desktop alert, run outside the update loop
 	events      chan streamEvent // changes from the stream; nil in tests
 	lines       []string         // the selected agent's timeline, after t
 	confirm     string           // the session whose holds r will release on the next r
@@ -580,11 +581,9 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		b.width, b.height = msg.Width, msg.Height
 	case boardLoaded:
+		alert := b.waitingAlert(msg)
 		b.err = msg.err
 		if msg.err == nil {
-			if b.loaded && newlyWaiting(b.data.Agents, msg.data.Agents) {
-				fmt.Fprint(os.Stderr, "\a") // a terminal bell when an agent starts waiting for you
-			}
 			b.refresh(msg.data)
 			b.updated, b.loaded = time.Now(), true
 		}
@@ -595,7 +594,7 @@ func (b boardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		tick := tea.Tick(every, func(time.Time) tea.Msg { return boardTick{} })
 		load := b.loadTasks()
-		return b, tea.Batch(tick, load)
+		return b, tea.Batch(tick, load, alert)
 	case tasksLoaded:
 		load := b.acceptTasks(msg)
 		return b, load
@@ -913,7 +912,9 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 	streamCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go streamChanges(streamCtx, m, events)
-	_, err := tea.NewProgram(boardModel{m: m, events: events}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
+	notify, stopNotify := boardNotification(streamCtx, runtime.GOOS, os.Getenv("MEMRO_BOARD_NOTIFY"))
+	defer stopNotify()
+	_, err := tea.NewProgram(boardModel{m: m, events: events, notify: notify}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }
 
