@@ -115,16 +115,21 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if mode == "" {
 		mode = "hybrid"
 	}
+	// With a global reserve, admit the owner before the revision read.
+	// Keep the same slot on misses. Owner-only limits still skip hits.
+	if e.slots != nil {
+		release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	// Read the revision before loading results. An in-flight search can
 	// publish only under its own revision, even if another instance writes.
 	var revision uuid.UUID
 	var cacheable bool
 	if q.Team == nil && q.ValidAt == nil && q.FactStatus == "" && !q.AllTimes {
-		var err error
-		revision, cacheable, err = e.memoryRevision(ctx, q.AgentID, tenantID)
-		if err != nil {
-			return nil, err
-		}
+		revision, cacheable = e.memoryRevision(ctx, q.AgentID, tenantID)
 		if cacheable {
 			if cached, ok := e.cache.Get(q, tenantID, revision); ok {
 				since(ctx, "cache-hit", time.Now())
@@ -134,11 +139,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		}
 	}
 	metrics.SearchCacheMisses.Inc()
-	release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
-	if err != nil {
-		return nil, err
+	if e.slots == nil && e.owners != nil {
+		release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer release()
+	var err error
 
 	// Each list contributes more candidates than the caller asked for, so a
 	// strong match from one side can still beat weak matches from the other.
@@ -1862,19 +1870,11 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 
 // memoryRevision is scoped exactly like owner-only search. On a failed
 // lookup bypass the result cache. Shared searches already bypass it.
-func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool, error) {
-	// A revision probe is still a database read. Count it against the global
-	// reserve even on hits. Release before owner admission to avoid nesting
-	// slots and keep the per-owner allowance specific to expensive misses.
-	release, err := e.acquire(ctx)
-	if err != nil {
-		return uuid.Nil, false, err
-	}
-	defer release()
+func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
 	var rev uuid.UUID
-	err = e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
+	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
 		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
-	return rev, err == nil, nil
+	return rev, err == nil
 }
 
 // ResultCache holds search responses for 5 minutes. Entries for an agent are

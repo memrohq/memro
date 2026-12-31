@@ -56,4 +56,4 @@ The #518 reserve comparison uses a 20-connection pool, 10,000 rows, 512 dimensio
 | [Revision reads bounded](https://github.com/memrohq/memro/actions/runs/53048756086) | 0 | 441.0 | 196.0 | 201.3 |
 | Revision reads bounded | 5 | 403.2 | 164.2 | 163.5 |
 
-The reserve improved the three medians within each run. The new limited build was slower than the previous limited build across runners. There is no cross-build speedup claim. The change enforces the reserve during cache checks, verified by saturating the gate with warm search and graph results. The 50 ms save target remains open. Both features stay opt-in.
+These measurements predate the review change to use one admission across both revision checks and retrieval. The reserve improved the three medians within each run. The new limited build was slower than the previous limited build across runners. There is no cross-build speedup claim. The change enforces the reserve during cache checks, verified by saturating the gate with warm search and graph results. The 50 ms save target remains open. Both features stay opt-in.
