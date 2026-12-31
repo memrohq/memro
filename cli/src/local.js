@@ -399,9 +399,15 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, { released: true, resource }];
   }
 
-  function handoff({ resource, session_id: session = "default", summary = "" }) {
+  function handoff({ resource, session_id: session = "default", lease_id: leaseID, summary = "" }) {
     resource = normalize(resource);
+    if (!resource) return [400, "resource is required"];
     const l = alive(leases.get(resource));
+    // An explicit ID identifies one grant. Only a resource-only handoff
+    // can leave a note without a live lease (intent-only work).
+    if (leaseID !== undefined && (!l || l.id !== leaseID || l.session !== session)) {
+      return [404, "Active lease not found or not owned by caller"];
+    }
     if (l && l.session !== session) return [409, "Resource is held by another agent or session"];
     drop(resource);
     handoffs.set(resource, { summary, from: session });

@@ -41,7 +41,7 @@ async function land(cwd, { granted = true, active = [], args = [] } = {}) {
   globalThis.fetch = async (url, init) => {
     calls.push({ route: new URL(url).pathname, body: JSON.parse(init.body || "{}") });
     const route = new URL(url).pathname;
-    const data = route.endsWith("/claim") ? { granted, holder_session: "land:other", intent: "landing other on main" }
+    const data = route.endsWith("/claim") ? { granted, lease_id: "test-lease", holder_session: "land:other", intent: "landing other on main" }
       : route.endsWith("/active") ? { claims: active } : {};
     return new Response(JSON.stringify(data), { status: 200 });
   };
@@ -70,6 +70,7 @@ test("land fast-forwards main and hands the lease off with a note", async () => 
   assert.equal(git(repo, "log", "-1", "--format=%s"), "a change");
   assert.equal(r.calls[0].route, "/coordination/claim");
   assert.equal(r.calls[0].body.resource, "land/ok"); // the repo folder's name, as there's no origin
+  assert.equal(r.calls.at(-1).body.lease_id, "test-lease");
   assert.match(r.calls.at(-1).body.summary, /land:a landed a: a change/);
 });
 

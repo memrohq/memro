@@ -1,0 +1,58 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// #668. The false case is the pre-fix Node behavior. The true case
+// requires the same explicit lease identity in both coordinators.
+// Key 1 is captured by an earlier operation. Key 2 is a replacement
+// for the same resource and session. A foreign session never matches.
+@derive(Copy, Eq, Hash)
+priv struct Generation { active: u8 = 0, issued: u8 = 0, dropped: bool = false }
+@derive(Copy, Eq, Show)
+priv enum Finish { Acquire, Release, DelayedHandoff }
+@derive(Copy)
+priv struct LeaseGuard { match_id: bool }
+impl verify.Model<Generation, Finish> for LeaseGuard {
+    fn init(_m: Self, mut out: Vec<Generation>) { out.push(.{}) }
+    fn actions(_m: Self, s: Generation, mut out: Vec<Finish>) {
+        if s.active == 0 && s.issued < 2 { out.push(.Acquire) }
+        if s.active != 0 {
+            out.push(.Release)
+            out.push(.DelayedHandoff)
+        }
+    }
+    fn step(m: Self, s: Generation, action: Finish) -> Option<Generation> {
+        let n = s
+        match action {
+            .Acquire => { n.issued += 1; n.active = n.issued },
+            .Release => { n.active = 0 },
+            .DelayedHandoff => {
+                if !m.match_id || s.active == 1 { n.active = 0 }
+                if s.active == 2 && n.active == 0 { n.dropped = true }
+            },
+        }
+        return .Some(n)
+    }
+    fn check(_m: Self, s: Generation, mut broken: Vec<verify.FailureId>) {
+        if s.dropped { broken.push(verify.FailureId.invariant("handoff", .Custom("replacement released"))) }
+    }
+}
+
+test "handoff must not release a replacement lease" {
+    for match_id in [false, true] {
+        let result = verify.spec<LeaseGuard, Generation, Finish>(LeaseGuard { match_id }).try_explore(.{})
+        dbg(match_id)
+        dbg(result.space.states_len())
+        if result.verdict is .Violated { witness, .. } {
+            assert !match_id
+            let .Trace { steps, .. } = witness else { assert false; return }
+            dbg(steps.clone())
+            let expected: Vec<Finish> = [.Acquire, .Release, .Acquire, .DelayedHandoff]
+            assert steps == expected
+        } else {
+            result.verdict.assert_proved()
+            assert match_id
+        }
+    }
+}

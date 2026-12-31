@@ -1959,7 +1959,7 @@ async function land(opts) {
     } catch { /* landing completed; peer notices can retry on their next conflict scan */ }
   }
   const summary = `${session} landed ${branch}: ${git("log", "-1", "--format=%s")}`;
-  await request(api, "/coordination/handoff", { method: "POST", key, json: { resource, session_id: session, summary } });
+  await request(api, "/coordination/handoff", { method: "POST", key, json: { resource, session_id: session, lease_id: r.lease_id, summary } });
   console.log(`Landed ${branch} on ${target}.`);
   if (opts.done) {
     const active = await request(api, "/coordination/active", { key });
