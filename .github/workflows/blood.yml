@@ -190,8 +190,9 @@ jobs:
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export PROFILE_CANDIDATE="$RUNNER_TEMP/profile-candidate$ext"
           mkdir "$RUNNER_TEMP/profile-src"
-          cp blood/coordinator/*.blood blood/coordinator/package.lock "$RUNNER_TEMP/profile-src/"
-          (cd "$RUNNER_TEMP/profile-src" && git apply --no-index -) < blood/profile/candidate.diff
+          # Read repository bytes so Windows checkout cannot rewrite patch context.
+          git -c core.autocrlf=false archive HEAD:blood/coordinator | (cd "$RUNNER_TEMP/profile-src" && tar -xf -)
+          git show HEAD:blood/profile/candidate.diff | (cd "$RUNNER_TEMP/profile-src" && git apply --no-index -)
           (cd "$RUNNER_TEMP/profile-src" && blood pkg fetch && blood --frozen test && blood --frozen build --release -o "$PROFILE_CANDIDATE")
           node blood/profile/run.mjs --smoke
       - name: Generate and run hybrid properties with Blood

@@ -19,8 +19,8 @@ node blood/profile/run.mjs
 df -h /
 test "$(df -k / | tail -1 | awk '{print $4}')" -ge 2621440
 mkdir "$tmp/src"
-cp blood/coordinator/*.blood blood/coordinator/package.lock "$tmp/src/"
-(cd "$tmp/src" && git apply --no-index -) < blood/profile/candidate.diff
+git -c core.autocrlf=false archive HEAD:blood/coordinator | (cd "$tmp/src" && tar -xf -)
+git show HEAD:blood/profile/candidate.diff | (cd "$tmp/src" && git apply --no-index -)
 export PROFILE_CANDIDATE="$tmp/prototype"
 (cd "$tmp/src" && blood pkg fetch && blood --frozen test && blood --frozen build --release -o "$PROFILE_CANDIDATE")
 node blood/profile/run.mjs
