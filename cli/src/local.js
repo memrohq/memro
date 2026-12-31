@@ -16,6 +16,7 @@
 
 import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
+import { verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1160,6 +1161,7 @@ export function cloudConfig(env = process.env) {
 // run a path supplied by a checkout, the working directory or local.json.
 export const fastBinary = () => path.join(memroHome(), ".memro", "bin", process.platform === "win32" ? "memro-blood.exe" : "memro-blood");
 export function startFast(port) {
+  if (!verifiedBinary(fastBinary())) throw Error("Missing verified Blood binary.");
   const child = spawn(fastBinary(), ["--offline"], {
     cwd: path.dirname(localFile()), detached: true, stdio: "ignore",
     env: { HOME: memroHome(), USERPROFILE: memroHome(), MEMRO_HOME: memroHome(),
@@ -1182,19 +1184,23 @@ if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).h
   else if (settings.enabled) {
     // A hook can restart the chosen coordinator after a crash. If the binary
     // has disappeared or fails at startup, Node must win the same lock first.
-    const child = startFast(0);
-    child.ref();
-    const fallback = () => {
-      clearInterval(ready);
-      if (child.exitCode !== 3) startNode(true);
-    };
-    const ready = setInterval(() => {
-      if (child.pid && readLocal().pid === child.pid) {
+    let child;
+    try { child = startFast(0); }
+    catch { startNode(true); }
+    if (child) {
+      child.ref();
+      const fallback = () => {
         clearInterval(ready);
-        child.unref();
-      }
-    }, 25);
-    child.once("error", fallback);
-    child.once("exit", fallback);
+        if (child.exitCode !== 3) startNode(true);
+      };
+      const ready = setInterval(() => {
+        if (child.pid && readLocal().pid === child.pid) {
+          clearInterval(ready);
+          child.unref();
+        }
+      }, 25);
+      child.once("error", fallback);
+      child.once("exit", fallback);
+    }
   }
 }

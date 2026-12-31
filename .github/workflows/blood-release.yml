@@ -1,0 +1,46 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Publish approved Blood artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      approve:
+        description: "Approve publication by typing the exact reviewed memro-blood-vX.Y.Z tag"
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    environment: blood-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Fetch the exact approved bundle without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVE: ${{ inputs.approve }}
+        run: |
+          set -euo pipefail
+          pins=cli/src/blood-release.json
+          tag=$(jq -er '.tag' "$pins")
+          [[ "$tag" =~ ^memro-blood-v[0-9]+\.[0-9]+\.[0-9]+$ && "$APPROVE" == "$tag" ]]
+          run=$(jq -er '.run | tostring' "$pins")
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > run.json
+          jq -e '.path == ".github/workflows/blood.yml" and .conclusion == "success" and
+                 .head_repository.full_name == env.GITHUB_REPOSITORY' run.json
+          gh run download "$run" --name memro-blood-bundle --dir bundle
+          node blood/release/verify.mjs "$pins" bundle
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "$tag" \
+            --notes "Experimental offline Memro coordinator. Install with memro local on --fast. Node remains the default." \
+            bundle/SHA256SUMS bundle/memro-blood-{darwin-arm64,linux-arm64,linux-x64,win32-x64.exe}

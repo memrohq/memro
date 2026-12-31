@@ -20,7 +20,7 @@ Windows uses the same commands with .exe output names. The workflow tests macOS 
 
 ## Experimental CLI switch
 
-Install only the release build as `bin/memro-blood` (Windows `bin/memro-blood.exe`) inside the private Memro profile directory. The compiler alone does not provide this binary. To try the built executable on a disposable profile, set `MEMRO_HOME` to a new directory and use `$MEMRO_HOME/.memro/bin/`. Connect offline first. Keep agents idle while switching.
+Connect offline first and keep agents idle while switching. On first use, `memro local on --fast` downloads the pinned GitHub release asset for this platform into the private profile's `bin` folder. It sends no account credentials. To provision an air-gapped machine, put the exact pinned asset there as `memro-blood` (Windows `memro-blood.exe`) and grant owner execute permission. A missing release, failed verification or incompatible platform leaves Node available. An existing mismatched executable must be moved aside before retrying. See [release verification](release/README.md).
 
 * `memro local on --fast` verifies the binary, stops the authenticated coordinator, takes the writer lock and creates a standalone SQLite backup including committed WAL data. It checks integrity and compares hashes of all note, vector and import rows. The original backup remains in `local-memory.before-blood.sqlite`. The CLI starts Blood and checks its token proof.
 * `memro local on` selects Node again. `memro local off` stops fast mode and disables local coordination. Both leave notes in the same database. No transfer is needed.
