@@ -105,6 +105,9 @@ priv fn run(args: Vec<str>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, st
             let row = std.json.Value.parse_bytes(input.view_of()) ?? return .None
             session = claude_session(field(row,"session_id"))
         } else if args.len() != 2 { return .None }
+        if field(health,"engine") == "blood" && (health.get("local_intents") ?? .Null) != .Bool(true) {
+            session = ""
+        }
         return counts(active,dir,session)
     }
     if args[0] == "status" && args.len() == 2 {

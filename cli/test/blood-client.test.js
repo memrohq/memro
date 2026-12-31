@@ -86,17 +86,29 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
     return response.json();
   };
   await post("claim",{resource:"private/path",session_id:"cli:alice",intent:"sensitive"});
-  if (engine==="node") {
+  {
     const msg=target=>post("intent",{resource:"inbox/"+target,intent:"hidden text",session_id:"sender"});
     const first=await msg("cli:alice");
-    await msg("cli:alice");
+    const nativeEnv={...options.env, PATH:home, MEMRO_SESSION:"sender"};
+    const send=(...args)=>JSON.parse(execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY,args,{...options,env:nativeEnv}));
+    const id=send("send","cli:alice","hidden 🌱");
+    assert.ok(id && id!==first.id);
     await msg("other");
+    nativeEnv.MEMRO_SESSION="cli:alice";
+    const inbox=send("inbox");
+    assert.deepEqual(inbox.map(m=>m.id),[first.id,id]);
+    assert.equal(inbox[1].intent,"hidden 🌱");
+    assert.equal(inbox[1].session_id,"sender");
+    assert.equal(Date.parse(inbox[1].expires_at)-Date.parse(inbox[1].created_at),7200000);
+    const safe=await post("intent",{resource:"inbox/test",intent:"ok",from_person:true,id:"fake"});
+    assert.equal(safe.from_person,undefined);
+    assert.notEqual(safe.id,"fake");
     fs.mkdirSync(path.join(dir,"hooks"),{recursive:true});
     fs.writeFileSync(path.join(dir,"hooks","seen-cli_alice.json"),JSON.stringify([first.id]));
   }
   options.env.MEMRO_SESSION="cli:alice";
   const prompt=["statusline","--prompt"];
-  const expected="Memro | claims 1 | messages "+(engine==="node"?"2 | inbox 1":"0 | inbox 0");
+  const expected="Memro | claims 1 | messages 2 | inbox 1";
   for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
     const results=[];
     for (let i=0;i<(process.env.PROMPT_BENCH?30:2);i++) {
@@ -111,11 +123,11 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
   }
   const id="019ad73e-5b11-7b5e-b712-32cbae639a12";
   const {shortSessionId}=await import("../src/workspace.js");
-  if (engine==="node") await post("intent",{resource:"inbox/claude-code:"+shortSessionId(id,"claude-code"),intent:"private"});
+  await post("intent",{resource:"inbox/claude-code:"+shortSessionId(id,"claude-code"),intent:"private"});
   const input=JSON.stringify({session_id:id});
   for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
     const line=execFileSync(exe,[...args,"--claude"],{...options,input}).trim();
-    assert.equal(line,"Memro | claims 1 | messages "+(engine==="node"?"1 | inbox 1":"0 | inbox 0"));
+    assert.equal(line,"Memro | claims 1 | messages 1 | inbox 1");
   }
   fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
   assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);

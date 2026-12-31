@@ -104,7 +104,7 @@ priv fn valid(s: Snapshot) -> bool {
 
 // The app reactor executes one handler at a time. Each mutation edits a private
 // copy. Even an error after rename is reconciled from the file on the next call.
-priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, days: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, days: u64, intents: std.json.Value = .Null) -> http.Response needs { std.sys.Fs, std.sys.Random } {
     let file = std.path.join(dir, "local-state.json")
     let s = read<Snapshot>(file, .{}) ?? return error_reply(500, "invalid state")
     if !valid(s) { return error_reply(500, "invalid lease or handoff") }
@@ -117,7 +117,7 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, 
         let rows: Vec<Map<str, std.json.Value>> = []
         for row in s.leases { rows.push(visible_lease(row)) }
         out.insert("claims", std.json.Value.parse(std.json.encode(rows)) ?? return error_reply(500, "encoding"))
-        out.insert("intents", std.json.Value.parse("[]") ?? .Null)
+        out.insert("intents", intents.clone())
         return http.Response.json(200, out)
     }
     if op == 9 {

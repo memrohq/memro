@@ -29,7 +29,7 @@ async function local([op, , ...words]) {
     const { claims, intents } = await get("/coordination/active");
     const count = claims.filter(c=>!c.released_at).length;
     const session = env.MEMRO_SESSION;
-    if (!session) return "Memro | claims " + count + " | messages - | inbox -";
+    if (!session || (health.engine==="blood" && !health.local_intents)) return "Memro | claims " + count + " | messages - | inbox -";
     if (session.length>200) throw Error();
     const { readSeen } = await import("../../cli/src/inbox-seen.js");
     const seen = new Set(readSeen(session,join(dir,"..")));
