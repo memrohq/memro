@@ -354,3 +354,18 @@ export function keyScope(who) {
     : "";
   return { label: "Personal", hint };
 }
+
+// Offline hooks keep the same bounded local log with either coordinator.
+// Limit output to coordination fields and never echo raw command payloads.
+export function localTimeline(lines, session) {
+  const entries = [];
+  for (const line of lines) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e?.session !== session || !e.outcome || !Number.isFinite(Date.parse(e.t))) continue;
+    const clean = s => String(s || "").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 500);
+    entries.push({ at: e.t, kind: clean(e.event || e.tool || "hook"), outcome: clean(e.outcome),
+      resource: clean(e.resource), detail: Number.isFinite(e.ms) ? e.ms + " ms" : "" });
+  }
+  return entries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 100);
+}

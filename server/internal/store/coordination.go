@@ -780,11 +780,12 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 
 	if err == nil {
 		// A block by a holder that stopped heartbeating is likely a false block.
+		decision := "block"
 		if time.Since(heartbeatAt) > LeaseHolderQuiet {
-			metrics.CoordinationChecks.WithLabelValues("block_stale").Inc()
-		} else {
-			metrics.CoordinationChecks.WithLabelValues("block").Inc()
+			decision = "block_stale"
 		}
+		metrics.CoordinationChecks.WithLabelValues(decision).Inc()
+		s.RecordHealth(ctx, scopeKey, agentID, sessionID, decision)
 		reason := fmt.Sprintf("Resource '%s' is currently claimed by session '%s'.", resource, holderSession)
 		if heldResource != resource {
 			reason = fmt.Sprintf("Resource '%s' overlaps '%s', currently claimed by session '%s'.", resource, heldResource, holderSession)

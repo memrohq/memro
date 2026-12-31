@@ -3,6 +3,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Empty, Icon, PageHeader, Panel, Skeleton } from "../components/ui";
+import CoordinationHealth from "./CoordinationHealth";
 import { api } from "../lib/api";
 import { csvCell } from "../lib/csv";
 
@@ -125,7 +126,8 @@ export default function TeamMetrics({ apiBase, auth }) {
   return <div className="space-y-6">
     <PageHeader title="Team metrics" description="Throughput, coordination events, waiting time, and reported spend from your team's activity.">
       <div className="flex flex-wrap gap-2">
-        {teams?.length > 1 && <select className="input h-9 w-auto" aria-label="Team" value={teamId} onChange={(event) => { setTeamId(event.target.value); setProject(""); }}>
+        {teams?.length > 0 && <select className="input h-9 w-auto" aria-label="Team" value={teamId} onChange={(event) => { setTeamId(event.target.value); setProject(""); setData(null); setError(""); }}>
+          <option value="">Personal account</option>
           {teams.map((item) => <option key={item.tenant_id} value={item.tenant_id}>{item.name}</option>)}
         </select>}
         <select className="input h-9 w-auto" aria-label="Project" value={project} onChange={(event) => setProject(event.target.value)}>
@@ -137,7 +139,8 @@ export default function TeamMetrics({ apiBase, auth }) {
         <button className="btn-secondary h-9" onClick={exportRows} disabled={loading || !data}><Icon name="download" className="!text-[17px]" />Export CSV</button>
       </div>
     </PageHeader>
-    {!teamId && teams && <Panel title="Choose a team"><Empty icon="corporate_fare" title="No team is available">Join or create an organisation to see shared coordination metrics.</Empty></Panel>}
+    {teams && !project && <CoordinationHealth key={JSON.stringify([apiBase, auth.sessionToken, teamId, days])}
+      apiBase={apiBase} auth={auth} teamId={teamId} days={days} dates={view.daily.map(d => d.day)} />}
     {error && <div role="alert" className="rounded-xl border border-danger/30 bg-danger/5 p-4 text-[13px] text-danger">Couldn't load team metrics: {error}</div>}
     {team && <p className="text-[12px] text-muted">{team.name} · reporting window: the last {days} days · costs shown for today in USD</p>}
     {teamId && <>

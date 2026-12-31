@@ -21,7 +21,7 @@ import { contractCheck, encodePlan, normalizePlanPaths, planFileOrder, planLease
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
-import { codexTrusts, diagnose, hookHealth, keyScope, probeBoard, readServer } from "./doctor.js";
+import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
 import { sshCommand } from "./ssh.js";
@@ -2261,7 +2261,7 @@ async function doctor(opts) {
   if (boardFailed) process.exitCode = 1;
   ui.gap();
 
-  const health = readHookHealth();
+  const health = hookHealth(hookLogLines());
   if (health.rows.length || health.overBudget || health.failed) {
     ui.line("Hooks on this machine, last 24 h");
     for (const r of health.rows) ui.line(ui.c.dim(`  ${r.event.padEnd(18)} ${String(r.count).padStart(5)} runs · p50 ${r.p50} ms · p95 ${r.p95} ms`));
@@ -2305,21 +2305,23 @@ async function doctor(opts) {
   );
 }
 
-function readHookHealth() {
+function hookLogLines() {
   const file = path.join(memroHome(), ".memro", "hooks", "log.jsonl");
   const lines = [];
   for (const f of [`${file}.1`, file]) {
     try { lines.push(...fs.readFileSync(f, "utf8").split("\n")); } catch { /* no log yet */ }
   }
-  return hookHealth(lines);
+  return lines;
 }
 
 /** memro timeline <session>: what one agent was told, claimed, warned about and did (#283). */
 async function timeline(opts) {
   const session = opts.args[0];
   if (!session) throw new Error("Usage: npx memro-cli timeline <session>  (a session from `npx memro-cli agents`)");
-  const { api, key } = account(opts);
-  const { ok, status, data } = await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
+  const { api, key, localMemory } = account(opts);
+  const { ok, status, data } = localMemory && !key
+    ? { ok: true, data: { timeline: localTimeline(hookLogLines(), session) } }
+    : await request(api, `/coordination/timeline?session=${encodeURIComponent(session)}&limit=100`, { key });
   if (!ok) throw new Error(data?.error || data?.message || `The server answered ${status}`);
   const entries = data?.timeline || [];
   if (!entries.length) console.log(`No timeline entries for ${session}.`);

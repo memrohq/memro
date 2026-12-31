@@ -150,3 +150,64 @@ func TestWarningReceiptsAreScopedAndCountedOnce(t *testing.T) {
 		t.Fatal("counted expired warnings")
 	}
 }
+
+func TestCoordinationHealthScopeAndSamples(t *testing.T) {
+	e := setup(t)
+	a, token := e.dashboardSession(fmt.Sprintf("health-%d@example.com", time.Now().UnixNano()))
+	user := mustUserID(t, e, a.id)
+	scope := store.CoordinationScopeKey(uuid.Nil, &user, a.id)
+	ctx := t.Context()
+	e.st.RecordHealth(ctx, "another-scope", a.id, "hidden", "block_stale")
+	for _, outcome := range []string{"block", "block_stale", "overlap-override"} {
+		e.st.RecordHealth(ctx, scope, a.id, "one", outcome)
+	}
+	if err := e.st.AddCoordinationEvents(ctx, scope, a.id, []store.CoordinationEvent{
+		{Session: "one", Outcome: "hook-timing", Tool: "linux/PreToolUse", Detail: "22 ms"},
+		{Session: "one", Outcome: "warning-received", Detail: "90 ms · id"},
+		{Session: "one", Outcome: "warning-received", Detail: uuid.NewString()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, body := e.do(nil, "", "GET", "/coordination/health?days=7", nil, bearer(token))
+	e.must(200, code, body, "health")
+	var got store.CoordinationReport
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Sessions) != 1 || got.Sessions[0] != "one" {
+		t.Fatalf("sessions %+v", got.Sessions)
+	}
+	want := map[string]float64{"hook/linux/PreToolUse": 22, "stale_block_pct": 50, "overlap_override": 1, "warning_ms": 90}
+	for _, s := range got.Series {
+		if v, ok := want[s.Metric]; !ok || v != s.Value || s.Metric == "warning_ms" && s.Samples != 1 {
+			t.Fatalf("sample %+v", s)
+		}
+		delete(want, s.Metric)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing %v: %s", want, body)
+	}
+	code, body = e.do(nil, "", "GET", "/coordination/health?days=900", nil, bearer(token))
+	e.must(400, code, body, "bounded reporting period")
+}
+
+func TestHealthCountsOneLostAndRecoveredAttempt(t *testing.T) {
+	e := setup(t)
+	f := runningRecoveryTask(e)
+	f.expire(e)
+	status, body := f.recover(e, "resume")
+	e.must(200, status, body, "recover once")
+	status, body = taskCall(e, f.owner.key, "codex:inspect", "GET", "/coordination/health", nil)
+	e.must(200, status, body, "read team health")
+	var got store.CoordinationReport
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int64{}
+	for _, sample := range got.Series {
+		seen[sample.Metric] += sample.Samples
+	}
+	if seen["lost_attempt"] != 1 || seen["recovery_ms"] != 1 {
+		t.Fatalf("missing task recovery: %s", body)
+	}
+}

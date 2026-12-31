@@ -407,6 +407,12 @@ func (s *Server) coordinationTasks(w http.ResponseWriter, r *http.Request) {
 	s.changed(scope)
 	if req.AllowDuplicate {
 		t.Overlaps = overlaps
+		for _, o := range overlaps {
+			if o.Kind == "task" {
+				s.store.RecordHealth(r.Context(), scope, a.ID, taskSession(r, a), "overlap-override")
+				break
+			}
+		}
 	}
 	writeRedactedJSON(w, 201, t)
 }

@@ -5,6 +5,7 @@ package api
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,12 +20,19 @@ var eventOutcomes = map[string]bool{
 	"conflict-pair-notified": true, "push-overlap-warned": true, "wip-commit-refused": true, "overlap-resolved": true,
 }
 
+var timingTool = regexp.MustCompile("^(darwin|win32|linux)/(SessionStart|SessionEnd|UserPromptSubmit|PreToolUse|PostToolUse|Stop)$")
+var timingValue = regexp.MustCompile("^[0-9]{1,6} ms$")
+
 const maxEventsPerPost = 50
 
 func knownCoordinationEvents(events []store.CoordinationEvent) ([]store.CoordinationEvent, int) {
 	known := make([]store.CoordinationEvent, 0, len(events))
 	skipped := 0
 	for _, event := range events {
+		if event.Outcome == "hook-timing" && timingTool.MatchString(event.Tool) && timingValue.MatchString(event.Detail) {
+			known = append(known, store.CoordinationEvent{Session: event.Session, RepoID: event.RepoID, Tool: event.Tool, Outcome: event.Outcome, Detail: event.Detail})
+			continue
+		}
 		if !eventOutcomes[event.Outcome] {
 			skipped++
 			continue

@@ -282,3 +282,13 @@ test("hookHealth reports per-event p50/p95 and problems from the last day (#283)
   assert.equal(overBudget, 1);
   assert.equal(failed, 1);
 });
+
+test("offline timelines isolate sessions, ignore corrupt lines and omit commands", async () => {
+  const { localTimeline } = await import("../src/doctor.js");
+  const rows = ["{", ...["one", "other", "one"].map((session, i) => JSON.stringify({
+    session, outcome: "hook-done", event: "PreToolUse", t: new Date(i).toISOString(), ms: i, command: "sensitive",
+  }))];
+  const entries = localTimeline(rows, "one");
+  assert.deepEqual(entries.map(e => e.detail), ["2 ms", "0 ms"]);
+  assert.doesNotMatch(JSON.stringify(entries), /sensitive/);
+});

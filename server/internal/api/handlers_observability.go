@@ -96,3 +96,27 @@ func parseSummaryPeriod(raw string) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+// GET /coordination/health uses the same personal or team scope as timelines.
+func (s *Server) coordinationHealth(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok || !s.taskReadAllowed(w, a) {
+		return
+	}
+	days := 7
+	switch r.URL.Query().Get("days") {
+	case "", "7":
+	case "30":
+		days = 30
+	default:
+		httpError(w, 400, "days must be 7 or 30")
+		return
+	}
+	since := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1-days)
+	report, err := s.store.CoordinationHealth(r.Context(), coordinationScope(a), since)
+	if err != nil {
+		serverError(w, err, "Failed to read coordination health")
+		return
+	}
+	writeRedactedJSON(w, http.StatusOK, report)
+}
