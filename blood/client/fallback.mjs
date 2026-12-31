@@ -50,6 +50,12 @@ async function local([op, , ...words]) {
 
 try {
   const args = process.argv.slice(2);
+  if (args[0] === "statusline" && args[1] === "--prompt" && args[2] === "--claude" && args.length === 3) {
+    const {shortSessionId}=await import("../../cli/src/workspace.js");
+    const {session_id}=JSON.parse(readFileSync(0,"utf8"));
+    process.env.MEMRO_SESSION=session_id ? "claude-code:"+shortSessionId(String(session_id),"claude-code") : "";
+    args.pop();
+  }
   if (args[0] === "statusline" && args[1] === "--prompt" && args.length === 2) console.log(await local(args));
   else if (args[1] !== "--local-json") await (await import("../../cli/src/cli.js")).main(args);
   else console.log(JSON.stringify(await local(args)));

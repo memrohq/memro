@@ -109,6 +109,14 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
       t.diagnostic([engine,exe===binary?"Blood":"Node",results[14],results[28]].join(" "));
     }
   }
+  const id="019ad73e-5b11-7b5e-b712-32cbae639a12";
+  const {shortSessionId}=await import("../src/workspace.js");
+  if (engine==="node") await post("intent",{resource:"inbox/claude-code:"+shortSessionId(id,"claude-code"),intent:"private"});
+  const input=JSON.stringify({session_id:id});
+  for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
+    const line=execFileSync(exe,[...args,"--claude"],{...options,input}).trim();
+    assert.equal(line,"Memro | claims 1 | messages "+(engine==="node"?"1 | inbox 1":"0 | inbox 0"));
+  }
   fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
   assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);
 });
