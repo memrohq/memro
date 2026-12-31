@@ -1,0 +1,38 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace import_rules
+
+priv fn bullets(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let fence: str = ""
+    let generated = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !fence.is_empty() {
+            if line == fence { fence = "" }
+        } else if generated {
+            if line == "<!-- memro:end -->" { generated = false }
+        } else if line == "<!-- memro:start -->" { generated = true }
+        else if line.starts_with("```") { fence = "```" }
+        else if line.starts_with("~~~") { fence = "~~~" }
+        else if raw.starts_with("- ") || raw.starts_with("* ") { out.push(raw[2..].trim().clone()) }
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            if buf.len() > 65536 { return 2 }
+        }
+        std.sys.Stdio.write_out(std.json.encode(bullets(buf.to_str()?)))?
+        0
+    }
+}
+
+test "top-level bullets outside generated and fenced text" {
+    let notes = bullets("* First\r\n~~~\n- example\n~~~\n<!-- memro:start -->\n- skip\n<!-- memro:end -->\n- Last")
+    assert notes.len() == 2 && notes[0] == "First" && notes[1] == "Last"
+}

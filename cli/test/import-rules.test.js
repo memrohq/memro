@@ -49,3 +49,39 @@ test("linked and oversized files are skipped", async t => {
   fs.linkSync(path.join(root, "outside"), path.join(root, "AGENTS.md"));
   assert.equal(await run(), 0);
 });
+
+test("offline connect uses the saved project and requires explicit import", async t => {
+  const { createServer } = await import("node:http");
+  const { fileURLToPath } = await import("node:url");
+  const { promisify } = await import("node:util");
+  const { execFile } = await import("node:child_process");
+  const run = promisify(execFile);
+  const { home, root, put } = fixture(t);
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home,
+    MEMRO_HOME: home, MEMRO_KEYCHAIN: "off", MEMRO_DISABLE_AUTO_UPDATE: "1", XDG_CONFIG_HOME: home, APPDATA: home,
+    MEMRO_IMPORT_RULES_BINARY: process.env.MEMRO_IMPORT_RULES_BINARY || path.join(home, "missing") };
+  const opts = { cwd: root, env };
+  await run("git", ["init", "-q"], opts);
+  put("AGENTS.md", "- Run tests before pushing.");
+  const saved = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const part of req) raw += part;
+    if (req.url === "/memory") saved.push(JSON.parse(raw));
+    res.end(JSON.stringify({ ok: true, id: "confirmed" }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const dir = path.join(home, ".memro");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
+  fs.writeFileSync(path.join(dir, "local.json"), JSON.stringify({ port: server.address().port, token: "fixture" }));
+  const args = [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "connect", "--offline", "--yes",
+    "--client", "codex", "--no-hooks", "--no-instructions"];
+  await run(process.execPath, args, opts);
+  assert.equal(saved.length, 0);
+  for (let i = 0; i < 2; i++) await run(process.execPath, [...args, "--import-rules"], opts);
+  assert.equal(saved.length, 1);
+  assert.ok(saved[0].project_id);
+  assert.equal(saved[0].content, "Run tests before pushing.");
+});

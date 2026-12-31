@@ -201,6 +201,8 @@ Options
                              instead of storing it in their config (safe to commit)
   --inline-project-key       Allow a raw API key in project config files
   --yes, -y                  Don't ask: use every detected tool
+  --import-rules             Save AGENTS.md and CLAUDE.md bullets to project memory
+                             (sent to your account unless offline)
   --no-instructions          Don't add the "use Memro automatically" note to
                              the tools' instructions (CLAUDE.md, AGENTS.md…)
   --no-hooks                 Skip agent reporting and file coordination hooks
@@ -238,6 +240,8 @@ export function parseArgs(argv) {
       opts.clients = (argv[++i] || "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--yes" || a === "-y") {
       opts.yes = true;
+    } else if (a === "--import-rules" && ["connect", "init"].includes(opts.command)) {
+      opts.importRules = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
     } else if (a === "--urgent" && opts.command === "send") {
@@ -975,6 +979,26 @@ function keepAccount(opts) {
   return ui.outro("Account settings kept.");
 }
 
+async function importProjectRules(opts, cwd, creds) {
+  if (!opts.importRules || !opts.memory) return;
+  const root = resolveProjectRoot(cwd);
+  if (isHomeOrRoot(root) || !fs.existsSync(path.join(root, ".git"))) return ui.warn("Rules import needs a Git repository.");
+  const project = creds ? repoIdentity(root) : projectOf(root);
+  if (!project) return ui.warn("No project identity. Skipped importing rules.");
+  const { importRules } = await import("./import-rules.js");
+  const count = await importRules({ root, home: memroHome(), project,
+    destination: creds ? [opts.api, creds.agent_id] : "local",
+    save: async row => {
+      const { saved_by, ...memory } = row;
+      const res = creds
+        ? await request(opts.api, "/memory", { method: "POST", key: creds.api_key, checkout: root,
+          json: { ...memory, visibility: "private", metadata: { import_file: saved_by } } })
+        : await offlineRequest("/memory", "POST", row);
+      return res.ok ? res.data : null;
+    } });
+  ui.line(`Imported ${count} new project rules from AGENTS.md and CLAUDE.md.`);
+}
+
 /** The local MCP server and optional hooks share one machine coordinator. */
 async function connectOffline(opts, { targets, scope, cwd, quick }) {
   const existing = readCredentials(CREDENTIALS(), false);
@@ -983,6 +1007,7 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
   enableLocalCoordination();
   const hooked = new Set();
   const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
+  if (ok || !targets.length) await importProjectRules(opts, cwd);
   ui.gap();
   if (!existing && (ok || !targets.length)) {
     try { await (await import("./demo.js")).demo(opts); }
@@ -1076,6 +1101,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
 }
 
 async function connect(opts) {
+  if (opts.importRules && (!opts.memory || opts.sshHost)) throw Error("--import-rules requires a memory connection in this checkout.");
   if (opts.sshHost) {
     const { api: savedAPI } = account(opts, { keyOptional: true });
     const api = opts.apiExplicit ? opts.api : savedAPI;
@@ -1396,6 +1422,7 @@ async function connect(opts) {
     }
   }
   if (ok && opts.memory) ui.line(memoryLine(scope, cwd));
+  if (ok && creds?.api_key) await importProjectRules(opts, cwd, creds);
   ui.gap();
   if (usedEnvKey) {
     ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);

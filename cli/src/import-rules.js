@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { execFileSync } from "./child.js";
 import { redactTask } from "./hook.js";
 
 function readSource(file) {
@@ -35,22 +36,33 @@ export function bullets(text) {
   return lines;
 }
 
+function parse(text, binary) {
+  if (binary && path.isAbsolute(binary)) {
+    try {
+      const rows = JSON.parse(execFileSync(binary, [], { input: text, encoding: "utf8", timeout: 2000,
+        stdio: ["pipe", "pipe", "ignore"], env: { SystemRoot: process.env.SystemRoot } }));
+      if (Array.isArray(rows) && rows.every(s => typeof s === "string" && text.includes(s))) return rows;
+    } catch { /* The Node implementation is always available. */ }
+  }
+  return bullets(text);
+}
+
 // Keep only digests locally. A partial import can resume after each receipt.
-export async function importRules({ root, home, project, destination, save }) {
+export async function importRules({ root, home, project, destination, save, binary = process.env.MEMRO_IMPORT_RULES_BINARY }) {
   if (!project || !destination) return 0;
   const dir = path.join(home, ".memro", "imported-rules");
   let count = 0;
   for (const name of ["AGENTS.md", "CLAUDE.md"]) {
     const text = readSource(path.join(root, name));
     if (!text || text.includes("\0") || /-----BEGIN [^\n]*PRIVATE KEY-----/.test(text)) continue;
-    for (const content of bullets(text)) {
+    for (const content of parse(text, binary)) {
       if (!content || content.length > 1000 || content !== redactTask(content) || /[\x00-\x1f\x7f]/.test(content)) continue;
       const digest = createHash("sha256").update(JSON.stringify([destination, project, content])).digest("hex");
       const marker = path.join(dir, digest);
       if (fs.existsSync(marker)) continue;
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const receipt = await save({ content, memory_type: "procedural", project_id: project, saved_by: name });
-      if (!receipt?.id && !receipt?.memory_id) throw Error("Could not confirm the rule import.");
+      if (![receipt?.id, receipt?.memory_id].some(id => typeof id === "string" && id.trim())) throw Error("Could not confirm the rule import.");
       fs.writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
       count++;
     }
