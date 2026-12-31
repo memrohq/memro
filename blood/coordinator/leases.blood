@@ -226,7 +226,10 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, 
             if fresh || !v.is_empty() { row.insert(key.clone(), string(v)) }
         }
         if body.get_view("status") is .Some(status) {
-            if status.is_object() { row.insert("status", status.to_owned()) }
+            if status.is_object() {
+                let value = status.to_owned()
+                row.insert("status", if path == "agents/$who" { current_status(move value) } else { value })
+            }
         }
         if fresh || number(body,"process_pid") > 0 { row.insert("pid", std.json.Value.from_u64(number(body,"process_pid"))) }
         row.insert("heartbeat", std.json.Value.from_u64(now))

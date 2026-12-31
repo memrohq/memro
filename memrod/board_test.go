@@ -370,3 +370,13 @@ func TestBoardReportsLocalHandoffCleanup(t *testing.T) {
 		t.Fatalf("missing cleanup notice: %s", view)
 	}
 }
+
+func TestBoardNewActivitySupersedesWaiting(t *testing.T) {
+	data, err := parseBoard([]byte(`{"claims":[
+ {"resource":"agents/a","session_id":"a","status":{"state":"waiting_for_you","state_since":"2026-12-31T01:00:00Z","now_at":"2026-12-31T01:00:01Z"}},
+ {"resource":"agents/b","session_id":"b","status":{"state":"done"}},
+ {"resource":"agents/c","session_id":"c","status":{"state":"finished"}}]}`))
+	if err != nil || len(data.Agents) != 2 || data.Agents[0].State != "working" || data.Agents[1].State != "idle" {
+		t.Fatalf("%+v %v", data, err)
+	}
+}

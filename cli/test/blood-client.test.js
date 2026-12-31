@@ -137,6 +137,17 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
     const line=execFileSync(exe,[...args,"--claude"],{...options,input}).trim();
     assert.equal(line,"Memro | claims 1 | messages 1 | inbox 1");
   }
+  for (const [state,expected] of [["done","idle"],["waiting_for_you","working"]]) {
+    const session_id="codex:turn";
+    await post("claim",{session_id,resource:"agents/"+session_id,intent:state,status:{
+      state,waiting_reason:"approval",state_since:"2026-12-31T01:00:00Z",now_at:"2026-12-31T01:00:01Z",
+    }});
+    const res=await fetch("http://127.0.0.1:"+port+"/coordination/active",{
+      headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(5000)});
+    const {status}= (await res.json()).claims.find(c=>c.session_id===session_id);
+    assert.equal(status.state,expected);
+    assert.ok(!status.waiting_reason);
+  }
   fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
   assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);
 });

@@ -15,7 +15,7 @@ priv fn stale_status(old: std.json.Value, next: std.json.Value) -> bool {
     let n = note_field(next,"machine")
     if !m.is_empty() && !n.is_empty() && m != n { return false }
     let state = note_field(old,"state")
-    b < a || (b == a && note_field(next,"state") == "working" && (state == "idle" || terminal(state)))
+    b < a || (b == a && note_field(next,"state") == "working" && (state == "idle" || state == "done" || terminal(state)))
 }
 
 // Keep Node's snapshot keys. History is never consulted by the lease blocker.
@@ -57,7 +57,7 @@ priv fn session_event(mut s: Snapshot, body: Map<str,std.json.Value>, now: u64, 
     if who.trim().is_empty() || who.contains("/") || who.len() > 200 || who == "." || who == ".." { return error_reply(400,"invalid session") }
     let path = "agents/$who"
     let start = action == "start"
-    let state = if start { "working" } else { action.clone() }
+    let state = if start { "working" } else if action == "done" { "idle" } else { action.clone() }
     if !terminal(state) && state != "working" && state != "idle" && state != "waiting" { return error_reply(400,"invalid state") }
     if blocked_by(s.leases,path,who) is .Some(_) { return error_reply(409,"session conflict") }
     let slot = s.leases.len()
@@ -120,4 +120,24 @@ priv fn session_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     if result.is_null() { return 1 }
     std.sys.Stdio.write_out("${result.encode()}\n")?
     0
+}
+
+// Normalize a completed turn separately from the end of its session.
+priv fn current_status(move status: std.json.Value) -> std.json.Value {
+    let state = note_field(status,"state")
+    let waiting = state == "waiting_for_you" || state == "waiting"
+    if waiting {
+        let since = std.time.parse_rfc3339(note_field(status,"state_since")) ?? return status
+        let step = std.time.parse_rfc3339(note_field(status,"now_at")) ?? return status
+        if step.ns <= since.ns { return status }
+    } else if state != "done" {
+        let reason = note_field(status,"waiting_reason")
+        if (state != "working" && state != "idle") || reason.is_empty() || reason == "conflict" { return status }
+    }
+    let out = std.json.decode<Map<str,std.json.Value>>(std.json.encode(status)) ?? return status
+    if waiting { out.insert("state",string("working")) }
+    if state == "done" { out.insert("state",string("idle")) }
+    for key in ["request_id","action_digest","approval"] { let _ = out.remove(key) }
+    out.insert("waiting_reason",.Null)
+    std.json.Value.parse(std.json.encode(out)) ?? status
 }
