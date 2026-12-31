@@ -1,0 +1,65 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// A row can be ordered once its parents were ordered, but can join the
+// rehearsal tree only if those parents actually joined. Hints may break
+// ties arbitrarily. Each row has three prerequisite bits, including itself.
+@derive(Copy)
+priv struct Queue { graph: u64, check_applied: bool }
+@derive(Copy, Eq, Hash)
+priv struct Progress { ordered: u64 = 0, applied: u64 = 0 }
+@derive(Copy, Eq, Show)
+priv struct Attempt { row: u64, success: bool }
+
+priv fn parents(graph: u64, row: u64) -> u64 { (graph >> (row * 3)) & 7 }
+impl verify.Model<Progress, Attempt> for Queue {
+    fn init(_m: Self, mut out: Vec<Progress>) { out.push(.{}) }
+    fn actions(m: Self, s: Progress, mut out: Vec<Attempt>) {
+        for row in 0..3 {
+            let bit: u64 = 1 << row
+            let deps = parents(m.graph, row)
+            if (s.ordered & bit) == 0 && (deps & s.ordered) == deps {
+                out.push(Attempt { row, success:false })
+                out.push(Attempt { row, success:true })
+            }
+        }
+    }
+    fn step(m: Self, s: Progress, a: Attempt) -> Option<Progress> {
+        let n = s
+        let bit: u64 = 1 << a.row
+        n.ordered = s.ordered | bit
+        let deps = parents(m.graph, a.row)
+        if a.success && (!m.check_applied || (s.applied & deps) == deps) {
+            n.applied = s.applied | bit
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: Progress, mut broken: Vec<verify.FailureId>) {
+        for row in 0..3 {
+            let bit: u64 = 1 << row
+            let deps = parents(m.graph, row)
+            if (s.applied & bit) != 0 && (s.applied & deps) != deps {
+                broken.push(verify.FailureId.invariant("queue", .Custom("missing parent")))
+            }
+        }
+    }
+}
+
+test "queue accepts only dependency-closed rehearsals" {
+    // Negative control: PR 2 depends on PR 1. Ordering alone admits 2 after 1 fails.
+    let control = verify.spec<Queue, Progress, Attempt>(Queue { graph:8, check_applied:false }).try_explore(.{})
+    let .Violated { witness, .. } = control.verdict else { assert false; return }
+    let .Trace { steps, .. } = witness else { assert false; return }
+    let expected: Vec<Attempt> = [Attempt { row:0, success:false }, Attempt { row:1, success:true }]
+    assert steps == expected
+    let states: u64 = 0
+    for graph in 0..512 {
+        let sp = verify.spec<Queue, Progress, Attempt>(Queue { graph, check_applied:true })
+        let result = sp.try_explore(.{})
+        result.verdict.assert_proved()
+        states += result.space.states_len()
+    }
+    let _ = dbg(states)
+}
