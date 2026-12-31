@@ -241,6 +241,8 @@ func (s *Server) Handler() http.Handler {
 	protected("DELETE /memory/{id}", s.deleteMemory)
 	protected("PUT /memory/{id}", s.updateMemory)
 	protected("POST /memory/restore/{id}", s.restoreMemory)
+	protected("GET /memory/duplicates/{id}", s.reviewDuplicates)
+	protected("POST /memory/duplicates/{id}", s.reviewDuplicates)
 	protected("GET /memory/history/{id}", s.memoryHistory)
 	protected("GET /memory/chain/{id}", s.memoryChain)
 	protected("GET /memory/graph", s.memoryGraph)

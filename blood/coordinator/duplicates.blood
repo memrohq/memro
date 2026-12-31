@@ -1,0 +1,90 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn duplicate_key(row: Map<str,std.json.Value>, project: str) -> Option<str> {
+    if field(row,"project_id") != project || field(row,"id").is_empty() || field(row,"memory_type").is_empty() { return .None }
+    for key in row.keys_view() {
+        if key != "id" && key != "project_id" && key != "content" && key != "memory_type" &&
+            key != "saved_by" && key != "saved_via" && key != "created_at" && key != "session_id" { return .None }
+    }
+    let words = words_of(field(row,"content"))
+    if words.is_empty() || words.len() > 128 { return .None }
+    if words.len() >= 5 {
+        for i in 1..words.len() {
+            let word = words[i].clone()
+            let j = i
+            while j > 0 && word < words[j-1] {
+                let prev = words[j-1].clone()
+                words[j] = move prev
+                j -= 1
+            }
+            words[j] = move word
+        }
+    }
+    words.push(field(row,"memory_type"))
+    .Some(std.json.encode(words))
+}
+
+priv fn review_pairs(rows: Vec<Map<str,std.json.Value>>, project: str, older: str, newer: str) -> Option<str> {
+    let ids: Set<str> = Set.new()
+    let latest: Map<str,u64> = Map.new()
+    for i in 0..rows.len() {
+        if !ids.insert(field(rows[i],"id")) { return .None }
+        let .Some(key) = duplicate_key(rows[i],project) else { continue }
+        latest.insert(key,i)
+    }
+    let pairs: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let .Some(key) = duplicate_key(rows[i],project) else { continue }
+        let j = latest.lookup(key) ?? return .None
+        if i == j { continue }
+        if !older.is_empty() {
+            if field(rows[i],"id") == older && field(rows[j],"id") == newer {
+                let result = std.json.object()
+                result.push("older",string(older))
+                result.push("newer",string(newer))
+                return .Some(std.json.ObjectBuilder.finish(move result).encode())
+            }
+            continue
+        }
+        let pair = std.json.object()
+        pair.push("older",std.json.Value.parse(std.json.encode(rows[i])) ?? return .None)
+        pair.push("newer",std.json.Value.parse(std.json.encode(rows[j])) ?? return .None)
+        pairs.push(std.json.ObjectBuilder.finish(move pair))
+    }
+    if !older.is_empty() { return .None }
+    .Some(std.json.encode(pairs))
+}
+
+priv fn merge_pair(dir: str, project: str, older: str, newer: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return .None
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN EXCLUSIVE") ?? return .None
+    let db = bsqlite.Database.open_rw(std.path.join(dir,"local-memory.sqlite")) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; BEGIN IMMEDIATE") ?? return .None
+    let rows = read_store_notes(mut db) ?? return .None
+    let result = review_pairs(rows,project,older,newer) ?? return .None
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_merges(older TEXT PRIMARY KEY,newer TEXT NOT NULL,merged_at TEXT NOT NULL)") ?? return .None
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(older),bsqlite.OwnedVal.text(newer),bsqlite.OwnedVal.text(iso((std.time.wall_ns() / 1000000).to_u64()))]
+    let count = db.exec_params("INSERT INTO memory_merges VALUES(?,?,?)",params.view_of()) ?? return .None
+    if count != 1 { return .None }
+    let _ = db.exec("COMMIT") ?? return .None
+    .Some(move result)
+}
+
+priv fn duplicates(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if args.len() != 2 && args.len() != 5 { return .None }
+    if args[1].is_empty() || std.text.char_count(args[1]) > 200 { return .None }
+    let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return .None
+    let dir = std.path.join(root,".memro")
+    let creds = read<Map<str,std.json.Value>>(std.path.join(dir,"credentials.json"),Map.new()) ?? return .None
+    if field(creds,"mode") != "local" || creds.contains("api_key") || creds.contains("local_stack") ||
+        std.sys.Env.var_non_empty("MEMRO_API_KEY").is_some() { return .None }
+    if !(std.sys.Fs.exists(std.path.join(dir,"local-memory.sqlite")) ?? false) { return .None }
+    if args.len() == 2 { return review_pairs(read_notes(dir) ?? return .None,args[1],"","") }
+    if args[2] != "--confirm" || args[3].is_empty() || args[4].is_empty() || args[3] == args[4] { return .None }
+    merge_pair(dir,args[1],args[3],args[4])
+}

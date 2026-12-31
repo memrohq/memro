@@ -2576,6 +2576,7 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
   "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
 export async function main(argv) {
+  if (argv[0] === "duplicates") return (await import("./duplicates.js")).duplicates(argv.slice(1));
   const opts = parseArgs(argv);
   if (opts.command === "embeddings" && (["status", "rebuild"].includes(opts.args[0]) ||
       (opts.args[0] === "use" && opts.args[1] === "keywords"))) {

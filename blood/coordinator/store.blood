@@ -19,7 +19,15 @@ priv fn backup_ok(dir: str, initial: bool = false) -> bool needs { std.sys.Fs } 
 priv fn read_notes(dir: str) -> Option<Vec<Map<str, std.json.Value>>> needs { std.sys.Fs } {
     let db = bsqlite.Database.open(std.path.join(dir,"local-memory.sqlite")) ?? return .None
     defer bsqlite.Database.close(move db)
-    let result = db.query("SELECT record FROM notes WHERE exported=0 ORDER BY seq") ?? return .None
+    read_store_notes(mut db)
+}
+
+priv fn read_store_notes(mut db: bsqlite.Database) -> Option<Vec<Map<str,std.json.Value>>> needs { std.sys.Fs } {
+    let tables = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_merges'") ?? return .None
+    let sql = if tables.rows.is_empty() { "SELECT record FROM notes WHERE exported=0 ORDER BY seq" } else {
+        "SELECT CASE WHEN m.older IS NULL THEN n.record ELSE json_set(n.record,'$.valid_until',m.merged_at,'$.merged_into',m.newer) END FROM notes n LEFT JOIN memory_merges m ON m.older=json_extract(n.record,'$.id') WHERE n.exported=0 ORDER BY n.seq"
+    }
+    let result = db.query(sql) ?? return .None
     let rows: Vec<Map<str, std.json.Value>> = []
     for item in result.rows {
         let raw = item.vals[0].as_str() ?? return .None
