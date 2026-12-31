@@ -1,0 +1,5 @@
+Package {
+    name: "memory_cleanup"
+    version: "0.1.0"
+    entry: "memory_cleanup.main"
+}

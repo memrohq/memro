@@ -1,0 +1,33 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace memory_cleanup
+
+priv fn stances(lines: Vec<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    for line in lines {
+        if line.starts_with("always use ") { result.push("+") }
+        else if line.starts_with("never use ") { result.push("-") }
+        else { result.push("") }
+    }
+    result
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            if buf.len() > 8192 { return 2 }
+        }
+        let lines = std.json.decode<Vec<str>>(buf.to_str()?) ?? return 2
+        if lines.len() > 64 { return 2 }
+        std.sys.Stdio.write_out(std.json.encode(stances(lines)))?
+        0
+    }
+}
+
+test "only explicit opposite rules are linked" {
+    let result = stances(["always use ", "never use p", "maybe use x", "never used "])
+    assert result.len() == 4 && result[0] == "+" && result[1] == "-"
+    assert result[2] == "" && result[3] == ""
+}
