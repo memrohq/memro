@@ -111,6 +111,20 @@ pub fn main() -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
     fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     provide { CheckoutHistory } {
-        provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } { run()? }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "tour" {
+            provide { LoopbackClient } {
+                let code = practice_start()?
+                if code != 0 { std.sys.Stdio.write_err_bytes("Tour stopped before the handoff could be verified. Try again in a private temporary directory.\n")? }
+                return code
+            }
+        }
+        provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } {
+            let status = run()?
+            if status == 0 && args.len() == 1 && args[0] == "--init" {
+                std.sys.Stdio.write_out("Try a one-minute handoff in a private workspace with memro-blood tour.\n")?
+            }
+            status
+        }
     }
 }

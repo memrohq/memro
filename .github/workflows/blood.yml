@@ -198,6 +198,14 @@ jobs:
           git show HEAD:blood/profile/candidate.diff | (cd "$RUNNER_TEMP/profile-src" && git apply --no-index -)
           (cd "$RUNNER_TEMP/profile-src" && blood pkg fetch && blood --frozen test && blood --frozen build --release -o "$PROFILE_CANDIDATE")
           node blood/profile/run.mjs --smoke
+      - name: Time Node-only and Blood-only onboarding
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          python3 blood/onboarding/check.py node
+          python3 blood/onboarding/check.py blood "$RUNNER_TEMP/memro-blood$ext"
       - name: Generate and run hybrid properties with Blood
         run: |
           set -euo pipefail

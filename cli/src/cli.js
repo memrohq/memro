@@ -58,6 +58,7 @@ Usage
   npx memro-cli connect --ssh <host> [--agent codex|claude|...] [--dry-run]
                              Set up another machine over SSH using your SSH config
   memro offline --yes             Set up local memory for detected tools, no account
+  npx memro-cli tour         Save a rule and hand off a real edit in a private workspace
   npx memro-cli demo         Try memory and file coordination with temporary data
   npx memro-cli connect --offline
                              No account and no network: agents on this machine see
@@ -1054,6 +1055,8 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
     ui.line("Optional search by meaning · one-time model download");
     ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
   }
+  ui.line("Try a one-minute handoff in a private workspace.");
+  ui.command("npx memro-cli tour");
   ui.line("Change setup with `npx memro-cli connect`.");
   if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
@@ -1442,6 +1445,10 @@ async function connect(opts) {
   }
   if (ok && opts.memory) ui.line(memoryLine(scope, cwd));
   if (ok && creds?.api_key) await importProjectRules(opts, cwd, creds);
+  if (ok) {
+    ui.line("Try a one-minute handoff in a private workspace.");
+    ui.command("npx memro-cli tour");
+  }
   ui.gap();
   if (usedEnvKey) {
     ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);
@@ -2685,6 +2692,7 @@ export async function main(argv) {
     return migrationCommand(opts, senderOf(opts.from || process.env.MEMRO_SESSION));
   }
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP(opts.tools);
+  if (opts.command === "tour") return (await import("./tour.js")).tour();
   if (opts.command === "demo") return (await import("./demo.js")).demo();
   if (opts.command !== "disconnect") autoUpdateHooks();
   // Don't contact npm while a new user is still choosing local or hosted.
