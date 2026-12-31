@@ -1,0 +1,151 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "../src/child.js";
+import { filteredRecall, planContext, selectContext } from "../src/memory-context.js";
+
+const decision = (text, tag = "fact", project = "shop") => ({ text, tag, project });
+const cases = [
+  ["switch tasks", "Build the Memro graph", [
+    decision("Render a Memro video"), decision("Memro graph uses violet"), decision("Memro graph uses violet"),
+    decision("Never deploy on Friday", "constraint"), decision("Memro graph elsewhere", "fact","other"),
+  ], ["unrelated","active","duplicate","shadow","scope"]],
+  ["correction", "500 videos folder", [
+    decision("500 videos folder is /old", "superseded"), decision("500 videos folder is /new"),
+    decision("500 videos folder is /maybe", "stale"),
+  ], ["superseded","active","stale"]],
+  ["public audience", "launch post", [
+    decision("Internal launch post"), decision("Launch post for everyone", "public"),
+    decision("Launch post: hidden", "private"), decision("Never post keys", "constraint"),
+  ], ["audience","active","audience","shadow"], "public"],
+  ["unknown metadata", "checkout", [decision("checkout", "other"), decision("checkout", "untrusted")], ["untrusted","untrusted"]],
+  ["no task","", [decision("Checkout")], ["unrelated"]],
+  ["global only","checkout", [decision("Checkout"),decision("Checkout","fact","")], ["scope","active"], "private",""],
+  ["non-English", "東京 API", [decision("東京 API"),decision("API docs")], ["active","unrelated"]],
+  ["negative instruction", "do not render video", [decision("Render video")], ["negated"]],
+  ["don't infer permission", "deploy", [decision("deploy now","constraint")], ["shadow"]],
+  ["unknown audience", "checkout", [decision("checkout","public")], ["audience"], "invalid"],
+];
+for (const [label,query,notes,expected,audience = "private", project = "shop"] of cases) {
+  test("memory use: " + label, () => {
+    const input = { query, project, audience, notes };
+    const result = planContext(input);
+    assert.deepEqual(result,expected);
+    if (process.env.MEMRO_CONTEXT_TEST_BINARY) {
+      const text = execFileSync(process.env.MEMRO_CONTEXT_TEST_BINARY, [], {
+        input: JSON.stringify(input), encoding: "utf8", timeout: 3000, env: { PATH:"", SystemRoot:process.env.SystemRoot },
+      });
+      assert.deepEqual(JSON.parse(text),expected);
+    }
+  });
+}
+
+test("only active content reaches MCP, without raw private, shadow or metadata fields", () => {
+  const rows = [
+    { id:"a", content:"Memro graph is violet", project_id:"shop", metadata:{ reason:"private" } },
+    { id:"b", content:"Memro graph is private", project_id:"shop" },
+    { id:"c", content:"Memro graph must not publish", project_id:"shop" },
+    { id:"d", content:"Memro graph outdated", project_id:"shop", superseded_by:"a" },
+    { id:"e", content:"Memro graph altered", project_id:"other" },
+  ];
+  const policy = { audience:"public", labels:{ a:"public", b:"private", c:"constraint", d:"public", e:"public" } };
+  assert.deepEqual(selectContext(rows,"Memro graph","shop",policy), [{ id:"a",content:"Memro graph is violet" }]);
+  for (const bad of [null, {}, {audience:"invalid"}, {audience:"public",labels:[]}]) {
+    assert.deepEqual(selectContext(rows,"Memro graph","shop",bad), []);
+  }
+});
+
+test("installed full and lite MCP suppress unapproved notes, including direct cross-project reads", async t => {
+  const { coordinatorHome } = await import("../test-support/coordinator.js");
+  const home = coordinatorHome(t, "context-test-");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { execFile } = await import("../src/child.js");
+  const { installHookFiles } = await import("../src/clients.js");
+  const { serve } = await import("../src/local.js");
+  const profile = path.join(home,".memro"), hooks = path.join(profile,"hooks");
+  installHookFiles(hooks, { localMCP:true });
+  fs.writeFileSync(path.join(profile,"credentials.json"),'{"mode":"local"}');
+  const server = await serve({ port:0, cloud:null });
+  t.after(() => server.close());
+  assert.notEqual(server.port,47817);
+  const save = async (content, project_id) => {
+    const response = await fetch("http://127.0.0.1:"+server.port+"/memory", {
+      method:"POST", headers:{ Authorization:"Bearer "+server.token,"Content-Type":"application/json" },
+      body:JSON.stringify({content,project_id}),
+    });
+    return (await response.json()).id;
+  };
+  const visible = await save("Memro graph is violet","shop");
+  const guard = await save("Memro graph hidden rule","shop");
+  const old = await save("Memro video is ready","shop");
+  const other = await save("Memro graph from another project","elsewhere");
+  const read = (lite, project_id) => new Promise((resolve,reject) => {
+    const child = execFile(process.execPath,[path.join(hooks,"memro-mcp.mjs"),...(lite ? ["--tools=lite"] : [])],{
+      cwd:home,timeout:10000,env:{ ...process.env, MEMRO_CONTEXT:"1", MEMRO_LOCAL_PORT:String(server.port) },
+    },(err,out) => {
+      if (err) return reject(err);
+      try { resolve(JSON.parse(JSON.parse(out).result.content[0].text)); } catch (e) { reject(e); }
+    });
+    child.stdin.end(JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{
+      name:"recall",arguments:{query:"Build the Memro graph",project_id},
+    }})+"\n");
+  });
+  const file = path.join(profile,"context-policy.json");
+  assert.deepEqual(await read(false,"shop"),{results:[]});
+  fs.writeFileSync(file,JSON.stringify({project:"shop",audience:"public",labels:{
+    [visible]:"public",[guard]:"constraint",[old]:"public",[other]:"public",
+  }}));
+  for (const lite of [false,true]) {
+    assert.deepEqual(await read(lite,"shop"),{results:[{id:visible,content:"Memro graph is violet"}]});
+    assert.deepEqual(await read(lite,"elsewhere"),{results:[]});
+  }
+  fs.writeFileSync(file,"{");
+  assert.deepEqual(await read(false,"shop"),{results:[]});
+});
+
+test("in-flight revocation, coordinator failure and malformed results return no context", async () => {
+  const args = { query: "checkout" };
+  const policy = { project: "shop", audience: "public", labels: { id: "public" } };
+  const hit = { id: "id", project_id: "shop", content: "checkout status" };
+  for (const search of [
+    () => { throw Error("private text"); },
+    () => ({ results: "private text" }),
+    () => { delete policy.labels.id; return { results: [hit] }; },
+  ]) {
+    assert.deepEqual(await filteredRecall(args, false, () => policy, search), { results: [] });
+  }
+  policy.labels.id = "public";
+  const long = { ...hit, content: "checkout " + "猫".repeat(500) };
+  assert.deepEqual(await filteredRecall(args, false, () => policy, () => ({ results: [long] })),
+    { results: [], budget_exceeded: true });
+});
+
+test("100 paired cases vary task, visibility and scope independently", () => {
+  const tasks = ["checkout price", "session login", "export title", "billing retry", "receipt format",
+    "profile photo", "account deletion", "backup location", "signup email", "release branch"];
+  const variants = [
+    ["public", "shop", "public", "active"], ["public", "", "public", "active"],
+    ["private", "shop", "private", "active"], ["fact", "shop", "private", "active"],
+    ["public", "other", "public", "scope"], ["private", "shop", "public", "audience"],
+    ["constraint", "", "public", "shadow"], ["superseded", "shop", "private", "superseded"],
+    ["stale", "shop", "private", "stale"], ["unknown", "shop", "private", "untrusted"],
+  ];
+  for (const query of tasks) {
+    for (const [tag, scope, audience, expected] of variants) {
+      const input = { query, project: "shop", audience, notes: [
+        decision(query + " changed", tag, scope), decision(query.split(" ")[0] + " documentation", "public"),
+      ] };
+      const result = [expected, "unrelated"];
+      assert.deepEqual(planContext(input), result);
+      if (process.env.MEMRO_CONTEXT_TEST_BINARY) {
+        const out = execFileSync(process.env.MEMRO_CONTEXT_TEST_BINARY, [], {
+          input: JSON.stringify(input), encoding: "utf8", timeout: 3000, env: { SystemRoot: process.env.SystemRoot },
+        });
+        assert.deepEqual(JSON.parse(out), result);
+      }
+    }
+  }
+});

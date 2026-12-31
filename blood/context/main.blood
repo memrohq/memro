@@ -1,0 +1,81 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace memro_context
+
+@derive(std.Json)
+priv struct Note { text: str, tag: str, project: str }
+@derive(std.Json)
+priv struct Request { query: str, project: str, audience: str, notes: Vec<Note> }
+
+priv fn tokens(text: str) -> Set<str> {
+    let items: Set<str> = Set.new()
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word,std.text.lower_char(c)) }
+        else if c == 39 || c == 8217 { continue }
+        else if !word.is_empty() {
+            let _ = items.insert(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { let _ = items.insert(move word) }
+    items
+}
+
+priv fn plan(req: Request) -> Vec<str> {
+    let filler = tokens("a an the and or in on of to by for from with about can we i me my our please do does you how when where what why is are it this that build make create add show tell use")
+    let negative = tokens("never not no dont without skip exclude avoid")
+    let words = tokens(req.query)
+    let negated = false
+    let wanted: Vec<str> = []
+    for word in words.items_view() {
+        if negative.contains(word) { negated = true }
+        else if !filler.contains(word) { wanted.push(word.clone()) }
+    }
+    let seen: Set<str> = Set.new()
+    let reasons: Vec<str> = []
+    for n in req.notes {
+        if !n.project.is_empty() && n.project != req.project { reasons.push("scope") }
+        else if n.tag == "superseded" || n.tag == "stale" { reasons.push(n.tag.clone()) }
+        else if n.tag == "constraint" { reasons.push("shadow") }
+        else if n.tag != "fact" && n.tag != "private" && n.tag != "public" { reasons.push("untrusted") }
+        else if req.audience != "private" && (req.audience != "public" || n.tag != "public") { reasons.push("audience") }
+        else if negated { reasons.push("negated") }
+        else {
+            let terms = tokens(n.text)
+            let matches = 0u64
+            for w in wanted { if terms.contains(w) { matches += 1 } }
+            if matches == 0 || (wanted.len() > 1 && matches < 2) { reasons.push("unrelated") }
+            else if seen.contains(n.text) { reasons.push("duplicate") }
+            else {
+                let _ = seen.insert(n.text.clone())
+                reasons.push("active")
+            }
+        }
+    }
+    reasons
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(1048576)?
+        let req = std.json.decode_bytes<Request>(data.view_of()) ?? return 2
+        if req.notes.len() > 20 { return 2 }
+        std.sys.Stdio.write_out(std.json.encode(plan(req)))?
+        0
+    }
+}
+
+test "never emit disallowed notes to the generator" {
+    let notes: Vec<Note> = [
+        Note { text: "old video", tag: "fact", project: "a" },
+        Note { text: "graph", tag: "constraint", project: "a" },
+        Note { text: "graph", tag: "private", project: "a" },
+        Note { text: "graph", tag: "public", project: "b" },
+        Note { text: "graph", tag: "public", project: "a" },
+    ]
+    let result = plan(Request {query: "graph",project:"a",audience:"public",notes:move notes})
+    assert result[0] == "audience" && result[1] == "shadow" && result[2] == "audience"
+    assert result[3] == "scope" && result[4] == "active"
+}
