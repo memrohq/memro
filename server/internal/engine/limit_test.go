@@ -114,6 +114,22 @@ func TestOwnerSearchCacheAndGraph(t *testing.T) {
 		}
 	}
 	warm()
+	// A cache hit still needs a database revision check. Even that lookup
+	// must wait when doing it would consume the reserved write capacity.
+	e.SetSearchLimit(1, 10*time.Millisecond)
+	unblock, err := e.acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Search(ctx, q, tenant); !errors.Is(err, ErrBusy) {
+		t.Errorf("saturated cached search: %v, want ErrBusy", err)
+	}
+	if _, err := e.MemoryGraph(ctx, agent, tenant, 10); !errors.Is(err, ErrBusy) {
+		t.Errorf("saturated cached graph: %v, want ErrBusy", err)
+	}
+	unblock()
+	warm()
+	e.SetSearchLimit(0, 0)
 	release, err := e.acquireSearch(ctx, tenant, "other")
 	if err != nil {
 		t.Fatal(err)

@@ -39,6 +39,7 @@ type Indexer interface {
 type Engine struct {
 	embeddingQueryTimeout time.Duration
 	hnswMinDocuments      int
+	hnswHalfvec           bool
 	iterative             atomic.Pointer[bool]
 	pool                  *pgxpool.Pool
 	embed                 *embed.Provider
@@ -46,7 +47,7 @@ type Engine struct {
 	cache                 *ResultCache
 	now                   func() time.Time
 	reranker              Reranker
-	slots                 chan struct{} // uncached searches using the database (SetSearchLimit)
+	slots                 chan struct{} // searches using the database (SetSearchLimit)
 	slotWait              time.Duration
 	owners                *ownerSlots
 }
@@ -119,7 +120,11 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	var revision uuid.UUID
 	var cacheable bool
 	if q.Team == nil && q.ValidAt == nil && q.FactStatus == "" && !q.AllTimes {
-		revision, cacheable = e.memoryRevision(ctx, q.AgentID, tenantID)
+		var err error
+		revision, cacheable, err = e.memoryRevision(ctx, q.AgentID, tenantID)
+		if err != nil {
+			return nil, err
+		}
 		if cacheable {
 			if cached, ok := e.cache.Get(q, tenantID, revision); ok {
 				since(ctx, "cache-hit", time.Now())
@@ -1857,11 +1862,19 @@ func (e *Engine) AnalyzeConflicts(ctx context.Context, agentID string, tenantID 
 
 // memoryRevision is scoped exactly like owner-only search. On a failed
 // lookup bypass the result cache. Shared searches already bypass it.
-func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool) {
+func (e *Engine) memoryRevision(ctx context.Context, agent string, tenant uuid.UUID) (uuid.UUID, bool, error) {
+	// A revision probe is still a database read. Count it against the global
+	// reserve even on hits. Release before owner admission to avoid nesting
+	// slots and keep the per-owner allowance specific to expensive misses.
+	release, err := e.acquire(ctx)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	defer release()
 	var rev uuid.UUID
-	err := e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
+	err = e.pool.QueryRow(ctx, `SELECT COALESCE(memory_revision, $3::uuid)
 		FROM agent_identities WHERE id=$1 AND tenant_id=$2`, agent, tenant, uuid.Nil).Scan(&rev)
-	return rev, err == nil
+	return rev, err == nil, nil
 }
 
 // ResultCache holds search responses for 5 minutes. Entries for an agent are

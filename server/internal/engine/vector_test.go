@@ -120,6 +120,33 @@ func TestFilteredVectorSearch(t *testing.T) {
 	if ids, positive, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 || !positive {
 		t.Fatalf("filtered index fallback got %d, positive=%v: %v", len(ids), positive, err)
 	}
+	if _, err = pool.Exec(ctx, `CREATE INDEX memro_test_half_512 ON memory_embeddings USING hnsw
+ ((embedding::halfvec(512)) halfvec_cosine_ops) WHERE dims=512 AND vector_dims(embedding)=512`); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(ctx, "DROP INDEX memro_test_half_512")
+	e.SetHNSWHalfvec(true)
+	if ids, ok, err := e.semanticIDs(ctx, q, small, vec, 20, make(map[uuid.UUID]bool)); err != nil || len(ids) != 15 || !ok {
+		t.Fatalf("halfvec short page, want exactly the 15 eligible rows: %d %v", len(ids), err)
+	}
+	for _, x := range []float32{1, 70000, 1e-10} {
+		vec[0] = x
+		ids, _, err := e.semanticIDs(ctx, q, small, vec, k, make(map[uuid.UUID]bool))
+		if err != nil || len(ids) != k {
+			t.Fatalf("halfvec search %v: %v", x, err)
+		}
+		// All 15 values are nearly identical in half precision. Full precision
+		// reranking must recover the correct order and respect model and scope.
+		for i, id := range ids {
+			var n int
+			err := pool.QueryRow(ctx, `SELECT m.content::int FROM memories m JOIN memory_embeddings e ON e.memory_id=m.id
+ WHERE m.id=$1 AND m.tenant_id=$2 AND m.agent_id=$3 AND m.project_id='wanted' AND e.model='fixture'`, id, small, small.String()).Scan(&n)
+			if err != nil || n != i+1 {
+				t.Fatalf("query %g rank %d got %d: %v", x, i+1, n, err)
+			}
+		}
+	}
+	vec[0] = 1
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -129,8 +156,8 @@ func TestFilteredVectorSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.AgentID = big.String()
-	for _, indexed := range []bool{false, true} {
-		sql, args := vectorQuery(q, big, vec, "fixture", k, indexed)
+	for _, index := range []string{"", "memory_embeddings_cosine_512", "memro_test_half_512"} {
+		sql, args := vectorCandidateQuery(q, big, vec, "fixture", k, index != "", index == "memro_test_half_512")
 		rows, err := tx.Query(ctx, "EXPLAIN (ANALYZE,BUFFERS) "+sql, args...)
 		if err != nil {
 			t.Fatal(err)
@@ -140,11 +167,11 @@ func TestFilteredVectorSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := strings.Join(plan, "\n")
-		t.Logf("indexed=%v\n%s", indexed, text)
-		if !indexed && strings.Contains(text, "memory_embeddings_cosine_512") {
+		t.Logf("index=%s\n%s", index, text)
+		if index == "" && (strings.Contains(text, "memory_embeddings_cosine_512") || strings.Contains(text, "memro_test_half_512")) {
 			t.Error("exact recall must not use the approximate index")
 		}
-		if indexed && !strings.Contains(text, "memory_embeddings_cosine_512") {
+		if index != "" && !strings.Contains(text, index) {
 			t.Error("expected HNSW index scan")
 		}
 	}

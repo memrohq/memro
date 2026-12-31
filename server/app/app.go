@@ -135,6 +135,7 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		slog.Info("search limit", "slots", slots, "write_reserve", reserve)
 	}
 	eng.SetHNSWMinDocuments(cfg.SearchHNSWMinDocuments)
+	eng.SetHNSWHalfvec(cfg.SearchHNSWHalfvec)
 	if cfg.SearchRerankEnabled && cfg.SearchRerankURL != "" {
 		eng.SetReranker(engine.NewHTTPReranker(cfg.SearchRerankURL))
 	} else if cfg.SearchRerankEnabled {

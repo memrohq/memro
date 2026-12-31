@@ -76,7 +76,10 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		limit = GraphViewDefaultLimit
 	}
 	limit = min(limit, GraphViewMaxLimit)
-	revision, cacheable := e.memoryRevision(ctx, agentID, tenantID)
+	revision, cacheable, err := e.memoryRevision(ctx, agentID, tenantID)
+	if err != nil {
+		return nil, err
+	}
 	if g, ok := e.cache.GetGraph(agentID, tenantID, limit, revision); cacheable && ok {
 		metrics.GraphViewCacheHits.Inc()
 		return g, nil
