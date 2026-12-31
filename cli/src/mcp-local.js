@@ -97,7 +97,7 @@ async function request(route, body, budget) {
   const file = path.join(memroHome(), ".memro", "credentials.json");
   const creds = readCredentials(file, false);
   if (creds?.local_stack) {
-    if (process.env.MEMRO_CONTEXT !== undefined && route.startsWith("/search?")) return { results: [] };
+    if (route === "/context") return { results: [] };
     route = boundedSearch(route);
     const stack = settings("stack/settings.json");
     const active = creds.api_key ? creds : readCredentials(file);
@@ -222,9 +222,7 @@ async function call(name, args, session, available) {
   if (name === "recall" && process.env.MEMRO_CONTEXT !== undefined) {
     if (process.env.MEMRO_CONTEXT !== "1") return { results: [] };
     return filteredRecall(args, available === liteTools, () => settings("context-policy.json"),
-      project => request("/search?" + new URLSearchParams({
-        query: args.query, limit: "20", project_id: project || session,
-      })));
+      project => request("/context", { query: args.query, project_id: project }));
   }
   const project_id = args.project_id || projectOf();
   if (name === "remember") {

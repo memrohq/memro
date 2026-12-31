@@ -70,3 +70,23 @@ export async function filteredRecall(args, lite, readPolicy, search) {
     return { results: [] };
   }
 }
+
+// Local policy applies only to the local owner's plain records. Do not
+// interpret imported team, sensitivity or identity fields as permission.
+// Check metadata before reading text or invoking any ranking function.
+const localFields = new Set(["id", "content", "memory_type", "project_id", "saved_by", "saved_via", "session_id", "created_at"]);
+export function rankPermitted(rows, request, policy, rank) {
+  if (typeof request?.query !== "string" || !request.query.trim() || request.query.length > 10000 ||
+      typeof policy?.project !== "string" || policy.project !== request.project_id ||
+      !["public", "private"].includes(policy.audience) || !policy.labels ||
+      typeof policy.labels !== "object" || Array.isArray(policy.labels)) return [];
+  const allowed = rows.filter(row => {
+    if (!row || typeof row.id !== "string" || !row.id ||
+        (row.project_id !== "" && row.project_id !== policy.project) ||
+        !Object.hasOwn(policy.labels, row.id)) return false;
+    const label = policy.labels[row.id];
+    return permitted.has(label) && (policy.audience === "private" || label === "public") &&
+      Object.keys(row).every(key => localFields.has(key)) && typeof row.content === "string";
+  });
+  return rank(allowed, request.query).map(({ id, content, project_id }) => ({ id, content, project_id }));
+}

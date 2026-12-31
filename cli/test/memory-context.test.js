@@ -3,8 +3,8 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "../src/child.js";
-import { filteredRecall, planContext, selectContext } from "../src/memory-context.js";
+import { execFileSync, spawnSync } from "../src/child.js";
+import { filteredRecall, planContext, selectContext, rankPermitted } from "../src/memory-context.js";
 
 const decision = (text, tag = "fact", project = "shop") => ({ text, tag, project });
 const cases = [
@@ -87,7 +87,8 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   const read = (lite, project_id) => new Promise((resolve,reject) => {
     const child = execFile(process.execPath,[path.join(hooks,"memro-mcp.mjs"),...(lite ? ["--tools=lite"] : [])],{
       cwd:home,timeout:10000,env:{ ...process.env, MEMRO_CONTEXT:"1", MEMRO_LOCAL_PORT:String(server.port) },
-    },(err,out) => {
+    },(err,out,stderr) => {
+      if (/private-canary/.test(out + stderr)) return reject(Error("Private text in MCP diagnostics"));
       if (err) return reject(err);
       try { resolve(JSON.parse(JSON.parse(out).result.content[0].text)); } catch (e) { reject(e); }
     });
@@ -95,6 +96,9 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
       name:"recall",arguments:{query:"Build the Memro graph",project_id},
     }})+"\n");
   });
+  // Without pre-ranking admission these newer exact matches crowd out the
+  // approved row. Neither side of the MCP boundary should receive them.
+  for (let i = 0; i < 25; i++) await save("Build the Memro graph private-canary-" + i, "shop");
   const file = path.join(profile,"context-policy.json");
   assert.deepEqual(await read(false,"shop"),{results:[]});
   fs.writeFileSync(file,JSON.stringify({project:"shop",audience:"public",labels:{
@@ -171,12 +175,14 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
   assert.ok(port > 0 && port !== 47817);
   const invoke = (name, args, mode = "1") => {
     const input = { jsonrpc:"2.0",id:1,method:"tools/call",params:{ name,arguments:args } };
-    const out = execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, ["--mcp"], {
+    const proc = spawnSync(process.env.MEMRO_BLOOD_TEST_BINARY, ["--mcp"], {
       input:JSON.stringify(input)+"\n", encoding:"utf8", timeout:10000, cwd:home,
       env:{ PATH:"", HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_CONTEXT:mode,
         MEMRO_PROJECT:"shop", SystemRoot:process.env.SystemRoot },
     });
-    const result = JSON.parse(out).result;
+    assert.equal(proc.status, 0);
+    if (name === "recall") assert.ok(!/private-canary/.test(proc.stdout + proc.stderr));
+    const result = JSON.parse(proc.stdout).result;
     assert.ok(!result.isError);
     return JSON.parse(result.content[0].text);
   };
@@ -184,6 +190,7 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
   const content = "Checkout price includes tax";
   const a = invoke("remember",{ content }).id;
   const b = invoke("remember",{ content:"Internal checkout price" }).id;
+  for (let i = 0; i < 25; i++) invoke("remember",{ content:"Checkout price checkout price private-canary-" + i });
   const file = path.join(profile,"context-policy.json");
   assert.deepEqual(invoke("recall",{ query }), { results:[] });
   fs.writeFileSync(file,JSON.stringify({ project:"shop",audience:"public",labels:{ [a]:"public",[b]:"private" } }));
@@ -193,4 +200,22 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
   assert.deepEqual(invoke("recall",{ query },"0"), { results:[] });
   fs.writeFileSync(file,"{");
   assert.deepEqual(invoke("recall",{ query }), { results:[] });
+});
+
+test("permission precedes content access, indexing and scoring", () => {
+  const allowed = { id:"a", content:"checkout price", project_id:"shop" };
+  const denied = ["private","shadow","unknown","stale","other","team","sensitive","agent","tenant"].map(id => ({
+    id, project_id:id === "other" ? "elsewhere" : "shop",
+    ...({team:{team_id:"external"},sensitive:{sensitivity:"private"},agent:{agent_id:"other"},tenant:{tenant_id:"other"}}[id]),
+    get content() { assert.fail("unauthorized content read"); },
+  }));
+  const policy = { project:"shop",audience:"public",labels:{
+    a:"public",private:"private",shadow:"constraint",stale:"stale",other:"public",
+    team:"public",sensitive:"public",agent:"public",tenant:"public",
+  } };
+  const result = rankPermitted([...denied,allowed], { project_id:"shop",query:"checkout" }, policy, rows => {
+    assert.deepEqual(rows.map(row => row.id), ["a"]);
+    return rows;
+  });
+  assert.deepEqual(result,[allowed]);
 });

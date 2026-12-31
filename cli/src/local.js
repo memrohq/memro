@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import { verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import http from "node:http";
+import { rankPermitted } from "./memory-context.js";
 import { fitSearchBudget } from "./recall-budget.js";
 import os from "node:os";
 import path from "node:path";
@@ -156,6 +157,15 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       items = next;
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
+    },
+    context(request) {
+      if (needsSQLite()) return unavailable();
+      try {
+        const policy = JSON.parse(fs.readFileSync(path.join(path.dirname(file), "context-policy.json"), "utf8"));
+        const results = rankPermitted(items, request, policy, (rows, query) =>
+          createSearch().rank(rows, query, { project: policy.project, limit: 20, now: now() }));
+        return [200, { results }];
+      } catch { return [200, { results: [] }]; }
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget, explain, recent }) {
       if (needsSQLite()) return unavailable();
@@ -780,6 +790,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
   // Offline only: with an account, memory lives in the cloud.
   const memory = cloud ? null : createLocalMemory();
   const offlineRoutes = memory ? {
+    "POST /context": memory.context,
     "POST /memory": memory.remember, "GET /search": memory.search,
     "POST /coordination/migration": body => migrationRequest(path.dirname(localFile()), body),
   } : {};

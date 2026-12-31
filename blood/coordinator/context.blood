@@ -83,6 +83,7 @@ priv struct ContextPolicy { project: str, audience: str, labels: Map<str,std.jso
 
 priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, project: str) -> Option<std.json.Value>
     needs { std.sys.Fs, LocalClient, std.sys.Random } {
+    if session.is_empty() { return .None }
     let file = std.path.join(std.path.join(root,".memro"),"context-policy.json")
     let before = std.sys.Fs.read_text(file) ?? return .None
     let policy = std.json.decode<ContextPolicy>(before) ?? return .None
@@ -90,11 +91,12 @@ priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, p
     if !project.is_empty() && project != policy.project { return .None }
     if args.contains("project_id") && field(args,"project_id") != policy.project { return .None }
     if policy.audience != "public" && policy.audience != "private" { return .None }
-    let scope = if policy.project.is_empty() { session.clone() } else { policy.project.clone() }
     let query = field(args,"query")
     let server = endpoint(root) ?? return .None
-    let route = "/search?query=${percent(query)}&project_id=${percent(scope)}&limit=20"
-    let found = LocalClient.exchange(server,route,"")
+    let request: Map<str,std.json.Value> = Map.new()
+    request.insert("project_id",string(policy.project))
+    request.insert("query",string(query))
+    let found = LocalClient.exchange(server,"/context",std.json.encode(request))
     let hits = found.get("results") ?? return .None
     if hits.len() > 20 || (std.sys.Fs.read_text(file) ?? return .None) != before { return .None }
     let notes: Vec<ContextNote> = []
@@ -127,4 +129,61 @@ priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, p
     }
     let budget = if args.contains("token_budget") { std.num.clamp(number(args,"token_budget"),16,300) } else { 300u64 }
     pack_value(results,budget,"")
+}
+
+// Only plain records in the local owner's profile can be approved by ID.
+// Additional access, lifetime or import metadata needs its own authority.
+// Never copy an excluded row into the ranking index.
+priv fn context_rows(rows: Vec<Map<str,std.json.Value>>, policy: ContextPolicy) -> Vec<Map<str,std.json.Value>> {
+    let permitted: Vec<Map<str,std.json.Value>> = []
+    if policy.audience != "public" && policy.audience != "private" { return permitted }
+    for row in rows {
+        let id = field(row,"id")
+        let project = (row.get("project_id") ?? .Null).as_str() ?? continue
+        if id.is_empty() || (!project.is_empty() && project != policy.project) { continue }
+        let label = field(policy.labels,id)
+        if label != "public" && (policy.audience != "private" || (label != "private" && label != "fact")) { continue }
+        let plain = true
+        for key in row.keys_view() {
+            if key != "id" && key != "content" && key != "memory_type" && key != "project_id" &&
+                key != "saved_by" && key != "saved_via" && key != "session_id" && key != "created_at" { plain = false; break }
+        }
+        if plain && (row.get("content") ?? .Null).as_str().is_some() { permitted.push(row.clone()) }
+    }
+    permitted
+}
+
+priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now: u64) -> http.Response needs { std.sys.Fs } {
+    let empty = error_reply(400,"Context unavailable")
+    let text = std.sys.Fs.read_text(std.path.join(dir,"context-policy.json")) ?? return empty
+    let policy = std.json.decode<ContextPolicy>(text) ?? return empty
+    let query = field(args,"query")
+    if mem.poisoned || query.trim().is_empty() || std.text.char_count(query) > 10000 ||
+        (args.get("project_id") ?? .Null).as_str() != .Some(policy.project.clone()) { return empty }
+    let rows = context_rows(mem.rows,policy)
+    let ix = index_notes(rows)
+    let subset = Memory { rows,ix }
+    let request: Map<str,std.json.Value> = Map.new()
+    request.insert("project_id",string(policy.project))
+    request.insert("query",string(query))
+    request.insert("limit",string("20"))
+    request.insert("mode",string("keyword"))
+    recall(subset,subset.ix,request,dir,false,now)
+}
+
+test "disallowed data does not enter the context index" {
+    let labels: Map<str,std.json.Value> = Map.new()
+    let rows: Vec<Map<str,std.json.Value>> = []
+    for key in ["allowed","private","team_id","tenant_id","agent_id","sensitivity","other"] {
+        let row: Map<str,std.json.Value> = Map.new()
+        row.insert("id",string(key))
+        row.insert("project_id",string(if key == "other" { "other" } else { "shop" }))
+        row.insert("content",string(if key == "allowed" { "visible" } else { "canary" }))
+        if key != "allowed" && key != "private" && key != "other" { row.insert(key.clone(),string("external")) }
+        labels.insert(key.clone(),string(if key == "private" { "private" } else { "public" }))
+        rows.push(move row)
+    }
+    let permitted = context_rows(rows,ContextPolicy { project:"shop",audience:"public",labels })
+    let ix = index_notes(permitted)
+    assert permitted.len() == 1 && ix.heads.contains("visible") && !ix.heads.contains("canary")
 }

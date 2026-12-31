@@ -36,8 +36,11 @@ The selector examines up to 20 scoped search hits, in order. A note must
 match two distinct task terms, or one for a one-term query. Certain English
 negations suppress the batch. Only approved IDs and text fit into the
 approximately 300-token budget (1,200 bytes). This heuristic can miss
-paraphrases and mixed requests. Labels are applied **after** project-scoped
-ranking, so other hits can crowd out eligible notes. This is a filter for one
+paraphrases and mixed requests. The authenticated `/context` route first filters by project, reviewed ID,
+audience and local record shape. It builds a keyword index only over eligible
+rows. Imported ACLs, unknown metadata and unsupported ownership fields cause
+abstention. Older coordinators cannot serve this route and return no context.
+Ordinary search and its index remain independent. This is a filter for one
 MCP process, not an access boundary for other tools or a guarantee about
 what an agent will say.
 
