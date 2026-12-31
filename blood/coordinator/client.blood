@@ -54,8 +54,12 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
     }
     if name == "recall" {
         let text = field(args,"query")
-        if text.trim().is_empty() || scope.trim().is_empty() { return .Null }
-        let route = "/search?query=${percent(text)}&project_id=${percent(scope)}"
+        if text.trim().is_empty() { return .Null }
+        // An empty coordinator filter exposes every project. Match the Node
+        // client by querying a random window scope and checking every result.
+        let global_only = scope.trim().is_empty()
+        let filter = if global_only { session.clone() } else { scope.clone() }
+        let route = "/search?query=${percent(text)}&project_id=${percent(filter)}"
         if !args.contains("limit") {
             let limit = std.num.clamp(number(args,"token_budget") / 30,10,50)
             route.push("&limit=$limit")
@@ -63,7 +67,15 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
         for key in ["limit","token_budget"] {
             if args.contains(key) { route.push("&$key=${number(args,key)}") }
         }
-        return LocalClient.exchange(server,route,"")
+        let reply = LocalClient.exchange(server,route,"")
+        if global_only {
+            let rows = reply.get("results") ?? return .Null
+            for i in 0..rows.len() {
+                let row = rows.at(i) ?? return .Null
+                if !((row.get("project_id") ?? string("")).as_str() ?? return .Null).is_empty() { return .Null }
+            }
+        }
+        return reply
     }
     let resource = field(args,"resource")
     if resource.trim().is_empty() { return .Null }

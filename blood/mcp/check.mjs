@@ -87,4 +87,19 @@ test("opt-in replaces the local MCP only after a compatible probe", {timeout:300
   } finally { db.close(); }
   await native.close();
   await node.close();
+
+  // Direct use with no project or Node on PATH must not expose fixture notes.
+  const calls=[tool("remember",{content:"quartz global"}),tool("recall",{query:"quartz"})];
+  const output=execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY,["--mcp"],{
+    env:{HOME:home,MEMRO_HOME:home,USERPROFILE:home,SystemRoot:process.env.SystemRoot,PATH:home},
+    cwd:home,encoding:"utf8",timeout:5000,
+    input:calls.map((call,id)=>JSON.stringify({jsonrpc:"2.0",id:id+1,...call})+"\n").join(""),
+  });
+  const [saved,found]=output.trim().split("\n").map(line=>{
+    const {result}=JSON.parse(line);
+    assert.ok(result && !result.isError,line);
+    return JSON.parse(result.content[0].text);
+  });
+  assert.ok(saved.id);
+  assert.deepEqual(found.results.map(row=>row.id),[saved.id]);
 });
