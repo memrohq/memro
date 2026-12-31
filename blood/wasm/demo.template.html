@@ -1,0 +1,60 @@
+<!doctype html>
+<!-- Copyright 2026 Memro (https://memro.co), subal@memro.co
+     SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Try local search · Memro</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7f2;color:#183b31;font:16px/1.55 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:36px 24px}header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-size:21px;letter-spacing:-.7px}small,footer,aside{font-size:13px;letter-spacing:0;color:#54695f}header small{border:1px solid #c8d7cb;padding:4px 10px;border-radius:16px}
+h1{font:normal clamp(36px,6vw,56px)/1.1 Georgia,serif;letter-spacing:-1.8px;margin:60px 0 12px}p{margin:0 0 26px;color:#425f54}
+input{width:100%;padding:18px 19px;background:white;color:#183b31;border:1px solid #8aab98;border-radius:12px;box-shadow:0 3px 6px #153c2a0b;font-size:18px}
+input:focus,button:focus-visible{outline:3px solid #7cd7ac;outline-offset:2px}button{font:inherit;border:1px solid #cbd9ce;color:#264f41;background:transparent;border-radius:18px;margin:0 4px 5px 0;padding:4px 11px;cursor:pointer}
+button:hover{background:#e1ecdf}aside{margin:14px 0 33px}section{font-size:14px;margin-bottom:12px}ul{margin:0;padding:0;list-style:none}
+li{border-top:1px solid #d5dfd4;padding:18px 0}li small{display:block;font:12px/1.6 ui-monospace,monospace;margin-bottom:4px;color:#387359}
+footer{margin-top:24px;border-top:1px solid #d5dfd4;padding-top:16px}
+</style>
+<main>
+<header><strong>memro</strong><small>Local search demo</small></header>
+<h1>What did the team decide?</h1>
+<p>Search six sample memories. Everything stays in this tab.</p>
+<input type="search" id="query" aria-label="Search sample memories" value="release" maxlength="200" placeholder="Try a keyword">
+<aside>Try &nbsp; <button>release</button><button>invoice</button><button>checkout test</button><button>timezone</button></aside>
+<section><strong id="count" role="status"></strong><small id="engine"></small></section>
+<ul id="hits" aria-label="Matching memories"></ul>
+<footer>Sample data only. No account or network connection needed.</footer>
+</main>
+<script>
+/* HOST */
+const notes = [
+  ["Engineering · Release policy","Never schedule a production release on Friday. Plan the next window for Monday morning."],
+  ["Billing · Invoice format","Every invoice needs the customer’s purchase order number beside the billing address."],
+  ["Checkout · Tests","Run the checkout test with an expired coupon before each release."],
+  ["Operations · Time","The reporting timezone is UTC. Convert to local time only in the dashboard."],
+  ["Design · Checkout","Keep the checkout button visible when the payment form displays a validation error."],
+  ["Billing · Tests","Use a synthetic invoice for the PDF snapshot test. Never copy a customer record."]
+];
+const moduleBytes = Uint8Array.from(atob("WASM_BASE64"), c => c.charCodeAt(0));
+const input = document.querySelector("#query");
+function show() {
+  const {ids,engine} = MemroLocalSearch.search(moduleBytes,input.value,notes.map(n=>n.join(" ")));
+  const list = document.querySelector("#hits");
+  document.querySelector("#engine").textContent=engine+" · on device";
+  document.querySelector("#count").textContent=!input.value.trim() ? "Enter a keyword" :
+    ids.length ? ids.length+(ids.length===1?" match":" matches") : "No matches. Try a shorter query.";
+  list.replaceChildren();
+  for (const i of ids) {
+    const li=document.createElement("li"), label=document.createElement("small");
+    label.textContent=notes[i][0];
+    li.append(label,notes[i][1]);
+    list.append(li);
+  }
+}
+input.addEventListener("input",show);
+for (const button of document.querySelectorAll("button")) button.onclick=()=>{ input.value=button.textContent; show(); input.focus(); };
+show();
+</script>
+</html>

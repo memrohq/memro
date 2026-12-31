@@ -1,0 +1,62 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace wasmsearch
+
+
+@derive(std.Json)
+priv struct Request { query: str, notes: Vec<str> }
+
+priv fn terms(text: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word,std.text.lower_char(c)) }
+        else if !word.is_empty() {
+            let _ = words.insert(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { let _ = words.insert(move word) }
+    words
+}
+
+// Return positions only. The host controls scope and retains note metadata.
+priv fn rank(request: Request) -> Vec<u64> {
+    let wanted = terms(request.query)
+    let best: Vec<u64> = []
+    let scores: Vec<u64> = []
+    for i in 0..request.notes.len() {
+        let index = terms(request.notes[i])
+        let score = 0u64
+        for word in wanted.items_view() { if index.contains(word) { score += 1 } }
+        scores.push(score)
+        if score == 0 { continue }
+        let pos = best.len()
+        while pos > 0 && scores[best[pos-1]] < score { pos -= 1 }
+        if pos >= 10 { continue }
+        if best.len() < 10 { best.push(i) }
+        let j = best.len()-1
+        while j > pos {
+            best[j] = best[j-1]
+            j -= 1
+        }
+        best[pos] = i
+    }
+    best
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(8388608)?
+        let request = std.json.decode_bytes<Request>(data.view_of()) ?? return 2
+        std.sys.Stdio.write_out(std.json.encode(rank(request)))?
+        0
+    }
+}
+
+test "coverage, case, stable order and unicode" {
+    let r = Request { query: "red BLUE", notes: ["red", "RED blue", "blue", "redder"] }
+    assert rank(r) == [1u64,0u64,2u64]
+    assert rank(Request {query:"東京",notes:["京都","東京"]}) == [1u64]
+}

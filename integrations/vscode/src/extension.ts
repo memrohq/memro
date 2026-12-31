@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import { randomUUID } from 'node:crypto';
-import { hostname } from 'node:os';
+import { hostname, homedir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { Backend, EditorHolds, heldFile, locateFile, localBackend } from './coordination.js';
 import * as vscode from 'vscode';
 import { fileContext, messageHolder } from './file-context.js';
@@ -99,6 +101,42 @@ async function connect(): Promise<Client> {
 export function activate(context: vscode.ExtensionContext) {
   secrets = context.secrets;
   context.subscriptions.push(
+    vscode.commands.registerCommand('memro.localSearch', async () => {
+      if (!vscode.workspace.isTrusted || vscode.env.remoteName) {
+        void vscode.window.showWarningMessage('Open a trusted local window to search local notes.');
+        return;
+      }
+      const project = await vscode.window.showInputBox({ prompt: 'Local project ID (includes global notes)', ignoreFocusOut: true });
+      if (!project?.trim()) return;
+      const query = await vscode.window.showInputBox({ prompt: 'Search local memories by keyword' });
+      if (!query?.trim()) return;
+      const file = join(process.env.MEMRO_HOME || homedir(), '.memro', 'local-memory.sqlite');
+      const worker = new Worker(context.asAbsolutePath('resources/local-search.cjs'), {
+        workerData: { file, project: project.trim(), query }, env: {}, execArgv: [],
+      });
+      try {
+        const result = await new Promise<{engine:string; results:string[]}>((resolve,reject) => {
+          const timer = setTimeout(() => reject(Error('Timeout')), 10000);
+          worker.once('message', reply => {
+            clearTimeout(timer);
+            if (reply.error) reject(Error('Store unavailable'));
+            else resolve(reply);
+          });
+          worker.once('error', error => { clearTimeout(timer); reject(error); });
+          worker.once('exit', () => { clearTimeout(timer); reject(Error('Worker exited')); });
+        });
+        if (!result.results.length) {
+          void vscode.window.showInformationMessage('No matching local notes.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(result.results.map(content => ({
+          label: content.slice(0,120).replace(/\s+/g,' '), content,
+        })), {title: 'Local memories · ' + result.engine});
+        if (picked) await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({language:'plaintext', content:picked.content}));
+      } catch {
+        void vscode.window.showWarningMessage('Local search requires a readable Memro SQLite store and a VS Code runtime with node:sqlite. No query was sent online.');
+      } finally { void worker.terminate(); }
+    }),
     vscode.commands.registerCommand('memro.setApiKey', promptForApiKey),
     vscode.commands.registerCommand('memro.signOut', async () => {
       await secrets.delete(API_KEY_SECRET);
