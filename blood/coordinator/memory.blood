@@ -46,7 +46,7 @@ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -
     ix
 }
 
-priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, poisoned: bool = false }
+priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, receipts: Map<str,Map<str,std.json.Value>>, poisoned: bool = false }
 
 priv fn visible_notes(mem: Memory, project: str, now: u64, dashboard_view: bool = false) -> Vec<bool> {
     let size = mem.rows.len()
@@ -300,11 +300,32 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
             if has_secret(field(row,key)) { return error_reply(400,"Possible secret. Remove credentials before saving.") }
         }
     }
+    if body.contains("save_id") {
+        let key = field(body,"save_id")
+        let uuid = std.Uuid.parse(key) ?? return error_reply(400,"save_id must be a lowercase UUID")
+        if uuid.text() != key { return error_reply(400,"save_id must be a lowercase UUID") }
+        if (body.contains("memory_type") && kind.is_empty()) || std.text.char_count(kind) > 40 ||
+            (body.contains("project_id") && !(body.get("project_id") ?? .Null).is_str()) ||
+            std.text.char_count(field(body,"project_id")) > 200 { return error_reply(400,"Invalid save scope or type") }
+        if mem.receipts.get_view(key) is .Some(prior) {
+            for k in ["content","project_id","memory_type"] {
+                if field(prior,k) != field(row,k) { return error_reply(409,"save_id already used for a different note") }
+            }
+            let receipt: Map<str,std.json.Value> = Map.new()
+            receipt.insert("id",string(field(prior,"id")))
+            receipt.insert("stored",std.json.Value.from_u64(mem.rows.len()))
+            receipt.insert("limit",std.json.Value.from_u64(50000))
+            receipt.insert("replayed",.Bool(true))
+            return http.Response.json(200,receipt)
+        }
+        row.insert("save_id",string(key))
+    }
     if !insert_note(dir, std.json.encode(row)) {
         // On an ambiguous commit, rebuild from SQLite on restart.
         mem.poisoned = true
         return error_reply(503,"Could not confirm memory save")
     }
+    if row.contains("save_id") { mem.receipts.insert(field(row,"save_id"),row.clone()) }
     mem.rows.push(move row)
     mem.ix = index_notes(mem.rows)
     let out: Map<str, std.json.Value> = Map.new()

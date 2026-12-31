@@ -162,7 +162,7 @@ priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now
         (args.get("project_id") ?? .Null).as_str() != .Some(policy.project.clone()) { return empty }
     let rows = context_rows(mem.rows,policy)
     let ix = index_notes(rows)
-    let subset = Memory { rows,ix }
+    let subset = Memory { rows,ix,receipts:Map.new() }
     let request: Map<str,std.json.Value> = Map.new()
     request.insert("project_id",string(policy.project))
     request.insert("query",string(query))

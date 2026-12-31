@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { startBlood } from "../test-support/blood.js";
-import { createCoordinator } from "../src/local.js";
+import { openLightStore, sqliteAvailable } from "../src/light-store.js";
+import { createCoordinator, createLocalMemory } from "../src/local.js";
 
 const resource = "fixture/invoice.js";
 const owner = { resource, session_id: "A", ttl_seconds: 300, hook_probe: true };
@@ -59,6 +60,32 @@ async function startNode({ home, stops }, failSync) {
   return { port, token, crash };
 }
 
+test("Node recovers a keyed SQLite insert whose acknowledgement failed", { skip: !sqliteAvailable() }, async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { home } = fixture(t, false);
+  const file = path.join(home, ".memro", "local-memory.json");
+  const original = DatabaseSync.prototype.prepare;
+  const mock = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    const statement = original.call(this, sql);
+    if (sql === "INSERT INTO notes(record) VALUES(?)") {
+      return { run(...args) { statement.run(...args); throw Error("lost acknowledgement"); } };
+    }
+    return statement;
+  });
+  const note = { content: "Keep exactly once", save_id: "00000000-0000-4000-8000-000000000760" };
+  const first = createLocalMemory({ file });
+  try {
+    assert.equal(first.remember(note)[0], 503);
+    assert.equal(first.remember(note)[0], 503);
+  } finally { await first.close(); mock.mock.restore(); }
+  const next = createLocalMemory({ file });
+  try {
+    const [, replay] = next.remember(note);
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.stored, 1);
+  } finally { await next.close(); }
+});
+
 for (const engine of ["Node", ...(process.env.MEMRO_BLOOD_TEST_BINARY ? ["Blood"] : [])]) {
   const start = async (state, failSync = false) => {
     const { port, token, crash } = engine === "Blood" ? await startBlood(state.home, failSync, state.stops, state.settings) : await startNode(state, failSync);
@@ -80,6 +107,49 @@ for (const engine of ["Node", ...(process.env.MEMRO_BLOOD_TEST_BINARY ? ["Blood"
     };
     return { post, active, crash };
   };
+
+  test(engine + " save_id survives concurrent retries, SIGKILL and engine changes", async t => {
+    const state = fixture(t, false);
+    const note = { content: "Retain the original receipt", project_id: "demo", save_id: "1234abcd-0000-4000-8000-000000000760" };
+    const save = async ({ port, token }, patch = {}, expected = 200) => {
+      assert.ok(port > 0 && port !== 47817);
+      const response = await fetch("http://127.0.0.1:" + port + "/memory", {
+        method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...note, ...patch }), signal: AbortSignal.timeout(10000),
+      });
+      const data = await response.json();
+      assert.equal(response.status, expected, JSON.stringify(data));
+      return data;
+    };
+    const native = () => startBlood(state.home, false, state.stops);
+    const node = () => startNode(state, false);
+    const first = engine === "Blood" ? await native() : await node();
+    const receipts = await Promise.all(Array.from({ length: 5 }, () => save(first)));
+    assert.equal(receipts.filter(r => r.replayed).length, 4);
+    assert.ok(receipts[0].id);
+    for (const r of receipts) assert.equal(r.id, receipts[0].id);
+    await first.crash();
+    const again = engine === "Blood" ? await native() : await node();
+    const replay = await save(again, { saved_by: "new-session" });
+    assert.equal(replay.id, receipts[0].id);
+    assert.equal(replay.stored, 1);
+    for (const changed of [{ content: "changed" }, { memory_type: "profile" }, { project_id: "other" }]) {
+      const conflict = await save(again, changed, 409);
+      assert.ok(!("id" in conflict));
+    }
+    for (const save_id of ["", null, 123, "invalid", note.save_id.toUpperCase()]) await save(again, { save_id }, 400);
+    await again.crash();
+    if (sqliteAvailable()) {
+      const store = openLightStore(path.join(state.home, ".memro", "local-memory.json"));
+      try { store.db.exec("UPDATE notes SET exported=1"); } finally { store.close(); }
+    }
+    if (engine === "Blood") fs.writeFileSync(path.join(state.home, ".memro", "local.json"), '{"enabled":true,"engine":"node"}');
+    const last = engine === "Node" && process.env.MEMRO_BLOOD_TEST_BINARY ? await native() : await node();
+    assert.equal((await save(last)).id, receipts[0].id);
+    const activeCount = sqliteAvailable() ? 0 : 1;
+    assert.equal((await save(last, { save_id: undefined })).stored, activeCount + 1);
+    assert.equal((await save(last, { save_id: undefined })).stored, activeCount + 2);
+  });
 
   test(engine + " a receipt consumes only the offered handoff across crashes", async t => {
     const state = fixture(t, false);

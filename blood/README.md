@@ -2,6 +2,17 @@
 
 Pre-alpha opt-in for [#654](https://github.com/memrohq/memro/issues/654). Node remains the default. Use a private test home. The CLI manages the coordinator and backup. Do not start it by hand against a live profile.
 
+## Safe offline retries
+
+When `/health` advertises `save_ids: true`, local `POST /memory` and MCP `remember`
+accept an optional `save_id`. Generate a lowercase UUID once per logical save.
+If a reply is lost or the write is uncertain, restart the coordinator if needed
+and retry with that UUID, content, project and memory type. A replay returns the
+original note ID and `replayed: true`, preserving the first writer's attribution.
+Changing the note under the same UUID returns HTTP 409. Omitting the UUID keeps
+the existing behavior of saving a new note. The key lives in the same SQLite
+record, so a crash cannot commit the note separately from its retry key.
+
 ## Build and verify
 
 Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Node 24 and the official SQLite CLI. From the repository root, on macOS or Linux, run

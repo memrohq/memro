@@ -5,6 +5,10 @@ namespace interop
 
 priv struct Receipts { note: str, lease: str, extra: str, saved: Snapshot }
 
+priv fn retry_body() -> str {
+    "{\"content\":\"attempted\",\"save_id\":\"1234abcd-0000-4000-8000-000000000760\"}"
+}
+
 priv fn request_fault(home: str, fault: str, memory: bool) -> Option<Receipts> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let child = std.sys.spawn_io(offline(home,true),std.sys.SpawnOptions.piped()) ?? return .None
     defer std.sys.IoChild.abort(move child)
@@ -16,7 +20,7 @@ priv fn request_fault(home: str, fault: str, memory: bool) -> Option<Receipts> n
     let dir = std.path.join(home,".memro")
     std.sys.Fs.write_atomic(std.path.join(dir,"disk-fault"),fault) ?? return .None
     let route = if memory { "/memory" } else { "/coordination/claim" }
-    let body = if memory { "{\"content\":\"attempted\"}" } else { "{\"resource\":\"demo/new\",\"session_id\":\"B\"}" }
+    let body = if memory { retry_body() } else { "{\"resource\":\"demo/new\",\"session_id\":\"B\"}" }
     let slow = fault == "slow"
     let start = std.sys.Clock.now()
     let reply = call(s,route,body,if slow { 200u16 } else { 503u16 })
@@ -49,6 +53,14 @@ priv fn recovered(home: str, memory: bool, receipt: Receipts, uncertain: bool) -
     } else if uncertain {
         if hits.len() != 1 || hits[0] == receipt.note { return false }
     } else if !hits.is_empty() { return false }
+    if memory {
+        // The failed sync may have persisted the commit. Retry either outcome
+        // twice and require exactly one row with the original identity.
+        let id = field(call(s,"/memory",retry_body()),"id")
+        if id.is_empty() || (!hits.is_empty() && id != hits[0]) { return false }
+        if field(call(s,"/memory",retry_body()),"id") != id { return false }
+        if search(s,"attempted") != .Some([id.clone()]) { return false }
+    }
     let claims = call(s,"/coordination/active").get("claims") ?? return false
     let more = !memory && !receipt.extra.is_empty()
     if !claims.is_array() || claims.len() != (if more { 2 } else { 1 }) { return false }

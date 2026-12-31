@@ -81,6 +81,12 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.ok(body(board).claims.some(c => c.resource === resource));
   assert.equal(body(released).released, true);
 
+  const keyed = call("remember", { save_id: "c760a1fe-beef-4321-abcd-0123456789ab", content: "Idempotent", project_id: "retry" });
+  const [, , first] = await run(entry.args, keyed);
+  const [, , replay] = await run([...entry.args, "--tools=lite"], keyed);
+  assert.equal(body(replay).id, body(first).id);
+  assert.equal(body(replay).replayed, true);
+
   const holder_session = "codex:feedbeef";
   const routes = server.coordinator.routes;
   routes["POST /coordination/handoff"]({ resource, session_id: "other", summary: "one" });
