@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID, createHmac, createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { spawn } from "./child.js";
+import { execFileSync, spawn } from "./child.js";
 import { readCredentials } from "./keychain.js";
 import { memroHome } from "./home.js";
 import { searchableContent, embeddingQuery } from "./local-search.js";
@@ -294,4 +294,36 @@ export async function serveMCP(profile) {
   }
 }
 
-if (installed) await serveMCP(process.argv.includes("--tools=lite") ? "lite" : undefined);
+// Replace this process before consuming stdin. A failed probe leaves the entire
+// stream for Node. Never replay a tool call after dispatch to another engine.
+async function nativeSession() {
+  if (process.env.MEMRO_BLOOD_MCP !== "1" || process.env.MEMRO_API_KEY ||
+      process.env.MEMRO_BLOOD_SEMANTIC === "1" || process.platform === "win32" ||
+      typeof process.execve !== "function") return;
+  try {
+    const cfg = settings("local.json");
+    const creds = settings("credentials.json");
+    if (!cfg.enabled || cfg.engine !== "blood" || cfg.port === 47817 || cfg.port < 1024 ||
+        typeof cfg.token !== "string" || cfg.token.length < 32 || creds.mode !== "local" ||
+        "local_stack" in creds || "api_key" in creds) return;
+    const home = memroHome();
+    const bin = path.join(home, ".memro", "bin", "memro-blood");
+    const { verifiedBinary } = await import("./blood-download.js");
+    if (!verifiedBinary(bin) || !(await target())?.blood) return;
+    const { projectOf } = await import("./memro-hook.mjs");
+    const project = projectOf();
+    if (!project) return;
+    const env = { HOME: home, MEMRO_HOME: home, MEMRO_PROJECT: project };
+    const { isDeepStrictEqual } = await import("node:util");
+    const probe = execFileSync(bin, ["--mcp"], { env, timeout: 3000, encoding: "utf8",
+      input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' });
+    if (!isDeepStrictEqual(JSON.parse(probe).result.tools, tools)) return;
+    process.execve(bin, [bin, "--mcp"], env);
+  } catch { /* Keep the normal local server on unsupported installs. */ }
+}
+
+if (installed) {
+  const lite = process.argv.includes("--tools=lite");
+  if (!lite) await nativeSession();
+  await serveMCP(lite ? "lite" : undefined);
+}

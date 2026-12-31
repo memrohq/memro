@@ -179,7 +179,7 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
-          node --test blood/standalone/check.mjs
+          node --test blood/standalone/check.mjs blood/mcp/check.mjs
       - name: Compare the isolated recall prototype and recover acknowledged writes
         if: needs.changes.outputs.profile == 'true'
         timeout-minutes: 6
