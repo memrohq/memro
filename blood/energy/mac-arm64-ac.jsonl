@@ -1,0 +1,4 @@
+{"engine":"node","rounds":123,"agents":3690,"elapsedMs":129309,"seconds":129,"samples":124,"sum":1280167,"watts":10.323927419354838,"wh":0.3699407325268817,"startPercent":16,"endPercent":18}
+{"engine":"blood","rounds":106,"agents":3180,"elapsedMs":161778,"seconds":160,"samples":154,"sum":1594184,"watts":10.351844155844155,"wh":0.4600819624819624,"startPercent":18,"endPercent":19}
+{"engine":"blood","rounds":77,"agents":2310,"elapsedMs":127955,"seconds":129,"samples":125,"sum":1222675,"watts":9.7814,"wh":0.35050016666666667,"startPercent":19,"endPercent":21}
+{"engine":"node","rounds":147,"agents":4410,"elapsedMs":164084,"seconds":165,"samples":159,"sum":1675573,"watts":10.538194968553459,"wh":0.4830006027253669,"startPercent":21,"endPercent":22}
