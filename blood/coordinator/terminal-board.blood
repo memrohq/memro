@@ -1,0 +1,298 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv struct TerminalBoard {
+    tab: u64 = 0, offset: u64 = 0, online: bool = false,
+    mode: str = "", draft: str = "", filter: str = "", notice: str = "",
+    names: Vec<str> = [], agents: Vec<str> = [], chat: Vec<str> = [], feed: Vec<str> = [],
+    previous: Map<str,str> = Map.new(), files: Map<str,str> = Map.new(),
+    pending: str = "", owners: Map<str,str> = Map.new()
+}
+
+priv fn board_recipient(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 { return false }
+    for c in name.chars() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if c != 95 && c != 46 && c != 58 && c != 45 && c != 64 { return false }
+    }
+    true
+}
+
+priv fn board_age(at: str, now: i64) -> str {
+    let parsed = std.time.parse_rfc3339(at) ?? return ""
+    let age = (now - parsed.ns) / 1000000000
+    if age >= 60 { "${age/60}m" } else if age > 0 { "${age}s" } else { "now" }
+}
+
+priv fn observe(mut b: TerminalBoard, reply: std.json.Value, session: str, now: i64) -> bool {
+    let rows = reply.get("claims") ?? return false
+    if !rows.is_array() { return false }
+    let next: Map<str,str> = Map.new()
+    let waiting: Vec<str> = []
+    let others: Vec<str> = []
+    b.names = []
+    b.files = Map.new()
+    b.owners = Map.new()
+    b.chat = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        let name = note_field(row,"session_id")
+        let path = note_field(row,"resource")
+        if name.is_empty() || path.starts_with("plans/") || path.starts_with("agents/doctor:") ||
+           !note_field(row,"released_at").is_empty() { continue }
+        let lease = note_field(row,"lease_id")
+        let age = board_age(note_field(row,"heartbeat_at"),now)
+        if !b.names.contains(name) { b.names.push(name.clone()) }
+        if path.starts_with("agents/") {
+            let status = row.get("status") ?? .Null
+            let state = note_field(status,"state")
+            let task = note_field(status,"task")
+            let line = "$name  $state  ${note_field(status,"tool")}  ${note_field(status,"machine")}  ${note_field(status,"repo")}  ${note_field(status,"branch")}"
+            let card = "$line  $age"
+            let detail = if task.is_empty() { note_field(row,"reason") } else { task }
+            if !detail.is_empty() { card.push("\n  $detail") }
+            let step = note_field(status,"now")
+            if !step.is_empty() { card.push("\n  Last step  $step") }
+            let reason = note_field(status,"waiting_reason")
+            if !reason.is_empty() { card.push("\n  Waiting  $reason") }
+            let warning = note_field(status,"git_error")
+            let results = status.get("results") ?? .Null
+            let last = results.get("last_pr") ?? .Null
+            let pr = "${note_field(last,"action")} ${note_field(last,"url")}"
+            if !warning.is_empty() { card.push("\n  $warning") }
+            if state == "waiting_for_you" { waiting.push("! $card") } else { others.push(card) }
+            next.insert("lease:$lease","$line  $detail  $warning  $pr")
+        } else {
+            let line = "$name holds $path"
+            others.push("$line  $age")
+            if !lease.is_empty() { b.files.insert(path,lease.clone()); b.owners.insert(lease.clone(),name) }
+            next.insert("lease:$lease",line)
+        }
+    }
+    for card in others { waiting.push(card.clone()) }
+    b.agents = move waiting
+    let intents = reply.get("intents") ?? .Null
+    for i in 0..intents.len() {
+        let row = intents.at(i) ?? continue
+        let id = note_field(row,"id")
+        let target = note_field(row,"resource")
+        let sender = note_field(row,"session_id")
+        next.insert("intent:$id","$sender → $target")
+        if !session.is_empty() && target.starts_with("inbox/") && (target == "inbox/$session" || sender == session) {
+            b.chat.push("$sender → $target  ${note_field(row,"intent")}")
+        }
+    }
+    for key in b.previous.keys() {
+        if key.starts_with("lease:") && !next.contains(key) { b.feed.push("Ended · ${b.previous.get(key) ?? ""}") }
+    }
+    for key in next.keys() {
+        let line = next.get(key) ?? continue
+        if (b.previous.get(key) ?? "") != line { b.feed.push(line) }
+    }
+    if b.feed.len() > 200 { b.feed = b.feed.slice(b.feed.len()-200,b.feed.len()) }
+    b.previous = move next
+    true
+}
+
+priv fn board_lines(b: TerminalBoard) -> Vec<str> {
+    let lines: Vec<str> = []
+    let query = std.text.ascii_lower_str(b.filter)
+    let count = if b.tab == 0 { b.agents.len() } else if b.tab == 1 { b.feed.len() } else { b.chat.len() }
+    for i in 0..count {
+        let card = if b.tab == 0 { b.agents[i] } else if b.tab == 1 { b.feed[count-1-i] } else { b.chat[count-1-i] }
+        if !query.is_empty() && !std.text.ascii_lower_str(card).contains(query) { continue }
+        if has_secret(card) { lines.push("[redacted]"); continue }
+        for line in card.split("\n") { lines.push(label(line)) }
+    }
+    if lines.is_empty() {
+        lines.push(if !query.is_empty() { "No matches" } else if b.tab == 0 { "No active agents" } else if b.tab == 1 { "No activity yet" } else { "Type @ to message an agent" })
+    }
+    lines
+}
+
+priv fn board_frame(mut b: TerminalBoard, width: u64, height: u64, color: bool) -> str {
+    let title = if b.tab == 0 { "Memro  [Agents]  Feed  Chat" } else if b.tab == 1 { "Memro  Agents  [Feed]  Chat" } else { "Memro  Agents  Feed  [Chat]" }
+    let heading = clipped(title,width)
+    if height < 5 { return heading }
+    let out = if color { "\x1b[1;35m$heading\x1b[0m" } else { heading }
+    let state = if b.online { "Local" } else { "Disconnected · stale" }
+    if !b.filter.is_empty() { state.push("  /${label(b.filter)}") }
+    let lines = board_lines(b)
+    let room = std.num.max(5u64,height)-4
+    b.offset = std.num.min(b.offset,std.num.max(room,lines.len())-room)
+    out.push("\r\n${clipped(state,width)}")
+    for i in b.offset..std.num.min(lines.len(),b.offset+room) { out.push("\r\n${clipped(lines[i],width)}") }
+    let hint = if b.mode == "confirm" { "Release ${b.draft} from ${b.owners.get(b.pending) ?? "former holder"}? y/N" }
+        else if b.mode == "r" { "Release path: ${b.draft}▏" }
+        else if b.mode == "/" { "/${b.draft}▏" }
+        else if b.mode == "@" { "${b.draft}▏" }
+        else { "Tab switch  ↑↓ scroll  / filter  @ chat  r release  q quit" }
+    out.push("\r\n${clipped(label(b.notice),width)}\r\n${clipped(label(hint),width)}")
+    out
+}
+
+priv fn edit_board(mut b: TerminalBoard, code: u32) -> bool {
+    b.notice = ""
+    if code == terminal.KEY_ESCAPE {
+        if b.mode.is_empty() { b.filter = "" }
+        b.mode = ""
+        b.draft = ""
+        b.offset = 0
+    } else if b.mode == "confirm" {
+        b.mode = ""
+        b.draft = ""
+        return code == 121 && b.online
+    } else if !b.mode.is_empty() {
+        if code == terminal.KEY_BACKSPACE {
+            let prev = ""
+            let last = std.text.Char(0)
+            for c in b.draft.chars() {
+                if last != 0 { std.text.push_char(mut prev,last) }
+                last = c
+            }
+            b.draft = move prev
+        } else if code == terminal.KEY_TAB && b.mode == "@" {
+            let found: Vec<str> = []
+            for name in b.names {
+                if board_recipient(name) && "@$name".starts_with(b.draft) { found.push(name.clone()) }
+            }
+            if found.len() == 1 { b.draft = "@${found[0]} " }
+            else { b.notice = if found.is_empty() { "No active match" } else { std.text.join(found,"  ") } }
+        } else if code == terminal.KEY_ENTER {
+            if b.mode == "@" { return true }
+            if b.mode == "r" {
+                b.pending = b.files.get(b.draft) ?? ""
+                if !b.online || b.pending.is_empty() { b.notice = "Enter an exact held path"; return false }
+                b.mode = "confirm"
+                return false
+            }
+            b.filter = b.draft.clone()
+            b.offset = 0
+            b.draft = ""
+            b.mode = ""
+        } else if code >= 32 && code <= 1114111 && !(code >= 127 && code <= 159) && b.draft.len() < 9000 {
+            if std.text.Char.check(code) is .Some(c) { std.text.push_char(mut b.draft,c) }
+        }
+    } else if code == terminal.KEY_TAB { b.tab = (b.tab+1)%3; b.offset = 0 }
+    else if code == terminal.KEY_UP && b.offset > 0 { b.offset -= 1 }
+    else if code == terminal.KEY_DOWN { b.offset += 1 }
+    else if code == 47 { b.mode = "/" }
+    else if code == 114 && b.tab == 0 { b.mode = "r" }
+    else if code == 64 { b.tab = 2; b.offset = 0; b.mode = "@"; b.draft = "@" }
+    false
+}
+
+priv fn board_action(mut b: TerminalBoard, server: Endpoint, session: str) needs { LocalClient } {
+    let body: Map<str,std.json.Value> = Map.new()
+    if b.mode != "@" {
+        body.insert("lease_id",string(b.pending))
+        body.insert("status",string("abandoned"))
+        let reply = LocalClient.exchange(server,"/coordination/release",std.json.encode(body))
+        b.notice = if (reply.get("released") ?? .Null) is .Bool(true) { "Released" } else { "Could not confirm release" }
+        return
+    }
+    if session.is_empty() { b.notice = "Set MEMRO_SESSION to send"; return }
+    b.notice = "Use @active-agent message"
+    let pair = std.text.split_once(b.draft.trim()," ") ?? return
+    let name = pair.before.strip_prefix("@") ?? return
+    if !b.online || !board_recipient(name) || !b.names.contains(name) { return }
+    let message = pair.after.trim()
+    if message == "--urgent" || message.is_empty() { return }
+    if (try message.strip_prefix("--urgent ")) is .Ok(rest) { message = "URGENT: $rest" }
+    if clipped(message,2000) != message { b.notice = "Enter 1–2000 characters"; return }
+    body.insert("resource",string("inbox/$name"))
+    body.insert("session_id",string(session))
+    body.insert("intent",string(message))
+    let reply = LocalClient.exchange(server,"/coordination/intent",std.json.encode(body))
+    if note_field(reply,"id").is_empty() { b.notice = "Could not confirm. Check the board before retrying."; return }
+    b.notice = "Queued"
+    b.mode = ""
+    b.draft = ""
+    b.offset = 0
+}
+
+priv fn terminal_board() -> u8 needs { LocalClient, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return 2
+    if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
+    let server = endpoint(home) ?? return 1
+    let session = std.sys.Env.var_non_empty("MEMRO_SESSION") ?? ""
+    // Like the CLI, do not attribute an agent's messages to a person.
+    let agent = false
+    for key in ["AI_AGENT","CLAUDECODE","CLAUDE_CODE_SESSION_ID","CODEX_THREAD_ID","CODEX_SESSION_ID","GEMINI_CLI","OPENCODE","MEMRO_SESSION_ID"] {
+        if std.sys.Env.var_non_empty(key) is .Some(_) { agent = true }
+    }
+    if agent && std.text.ascii_lower_str(session.trim()) == "user" { session = "" }
+    if !agent && session.is_empty() { session = "user" }
+    let color = std.sys.Env.var("NO_COLOR") is .None
+    let b = TerminalBoard {}
+    b.online = observe(mut b,LocalClient.exchange(server,"/coordination/active",""),session,std.time.wall_ns())
+    if !b.online { return 1 }
+    let host = terminal.Host.open_options(.{mouse:false,kitty:false,probes:false})
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        for line in board_lines(b) { std.sys.Stdio.write_out("$line\n")? }
+        return 0
+    }
+    let input = terminal.input_stream()
+    let buf = std.bytes.Bytes.new()
+    let bytes: [u8;4096] = [0u8;4096]
+    let refresh = host.now()+900000000
+    while true {
+        if host.now() >= refresh {
+            b.online = observe(mut b,LocalClient.exchange(server,"/coordination/active",""),session,std.time.wall_ns())
+            refresh = host.now()+900000000
+        }
+        let size = host.size()
+        let frame = board_frame(mut b,size.ws_col.to_u64(),size.ws_row.to_u64(),color)
+        if !host.write("\x1b[H\x1b[2J$frame") { return 1 }
+        let n = host.read(input.wait_deadline(refresh),mut bytes)
+        if n < 0 { break }
+        if host.last_read_was_report() { continue }
+        if n > 0 { buf.push_bytes(bytes[0..n.to_u64()]) }
+        while true {
+            let event = terminal.decode(mut input,buf.view_of(),host.now())
+            if event is .None { break }
+            if event is .Key { code, mods, kind, .. } {
+                if kind == terminal.KEY_RELEASE { continue }
+                if (b.mode.is_empty() && code == 113) || (mods & terminal.MOD_CTRL != 0 && code == 99) { return 0 }
+                if edit_board(mut b,code) { board_action(mut b,server,session); refresh = 0 }
+            }
+        }
+        terminal.compact_input(mut input,mut buf)
+    }
+    0
+}
+
+test "terminal board renders all tabs, filters, completes and pins release to the displayed lease" {
+    let b = TerminalBoard {}
+    let claims = std.json.Value.parse("{\"claims\":[{\"session_id\":\"bob\",\"lease_id\":\"first\",\"resource\":\"shop/cart\"}],\"intents\":[{\"id\":\"one\",\"session_id\":\"bob\",\"resource\":\"inbox/alice\",\"intent\":\"hello\"},{\"id\":\"two\",\"session_id\":\"bob\",\"resource\":\"inbox/eve\",\"intent\":\"private\"}]}") ?? .Null
+    b.online = observe(mut b,claims,"alice",0)
+    assert b.online
+    assert board_frame(mut b,80,24,false).starts_with("Memro  [Agents]  Feed  Chat\r\nLocal\r\nbob holds shop/cart")
+    assert !edit_board(mut b,terminal.KEY_TAB)
+    let feed = board_frame(mut b,80,24,false)
+    assert feed.starts_with("Memro  Agents  [Feed]  Chat\r\nLocal\r\n")
+    assert feed.contains("bob holds shop/cart") && !feed.contains("private")
+    assert !edit_board(mut b,terminal.KEY_TAB)
+    let chat = board_frame(mut b,80,24,false)
+    assert chat.starts_with("Memro  Agents  Feed  [Chat]\r\nLocal\r\nbob → inbox/alice  hello")
+    assert !chat.contains("private") && !chat.contains("\x1b")
+    assert !edit_board(mut b,64)
+    assert !edit_board(mut b,terminal.KEY_TAB)
+    assert b.draft == "@bob "
+    assert !edit_board(mut b,terminal.KEY_ESCAPE)
+    assert !edit_board(mut b,terminal.KEY_TAB)
+    assert !edit_board(mut b,47)
+    b.draft = "absent"
+    assert !edit_board(mut b,terminal.KEY_ENTER)
+    assert board_frame(mut b,30,10,false).contains("No matches")
+    assert !edit_board(mut b,terminal.KEY_ESCAPE)
+    assert !edit_board(mut b,114)
+    b.draft = "shop/cart"
+    assert !edit_board(mut b,terminal.KEY_ENTER)
+    assert b.mode == "confirm"
+    b.files.insert("shop/cart","replacement")
+    assert edit_board(mut b,121) && b.pending == "first"
+}

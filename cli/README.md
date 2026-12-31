@@ -55,6 +55,27 @@ exists before relying on it.
 
 ### Inspect local activity
 
+Run `memro board` in a second terminal. Offline, this works with Node alone
+or with `memro-blood board` against the running standalone coordinator.
+Piping either command prints the agent snapshot once. Set `NO_COLOR` to
+turn off highlighting.
+
+- **Agents** shows who is waiting first. Press `r`, type the exact held
+  path, press Enter and confirm with `y` to free a stuck file. A replacement
+  lease is safe even when the same agent takes the path again.
+- **Feed** starts with active holds and statuses, then keeps the last 200
+  changes this terminal observed. Messages show the participants only.
+- **Chat** shows queued messages involving your session. Type `@`, part of a
+  name and Tab to complete it. Send with Enter, for example
+  `@codex:abc --urgent pause the checkout edit`. Set `MEMRO_SESSION` to use
+  an agent identity. Closing the board leaves the inbox unread.
+
+Tab switches views. Use the arrows to scroll, `/` to filter, Esc to cancel
+or clear a filter, and `q` to quit. Node listens for local runtime events.
+Both clients also reconcile the active snapshot about once a second for
+file and inbox changes. Brief changes between snapshots can be missed.
+The account board retains its live stream and task controls.
+
 In offline mode, run `memro board --web` from a project. Open the printed
 private link on the same computer. It shows live agent sessions and file
 claims across the machine, plus up to ten current memories from this project

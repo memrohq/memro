@@ -112,6 +112,9 @@ pub fn main() -> u8
     fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     provide { CheckoutHistory } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "board" {
+            provide { LoopbackClient, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { return terminal_board()? }
+        }
         if args.len() == 1 && args[0] == "tour" {
             provide { LoopbackClient } {
                 let code = practice_start()?
