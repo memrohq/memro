@@ -48,15 +48,29 @@ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -
 
 priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, receipts: Map<str,Map<str,std.json.Value>>, poisoned: bool = false }
 
-priv fn visible_notes(mem: Memory, project: str, now: u64, dashboard_view: bool = false) -> Vec<bool> {
+priv fn visible_notes(mem: Memory, project: str, now: u64, dashboard_view: bool = false, dated: bool = false, prior: bool = false) -> Vec<bool> {
     let size = mem.rows.len()
     let visible: Vec<bool> = Vec.filled(size,true)
     let replaced: Set<str> = Set.new()
     for i in 0..size {
         let p = field(mem.rows[i],"project_id")
-        visible[i] = ((!dashboard_view && project.is_empty()) || p.is_empty() || p == project) && current_note(mem.rows[i],now)
+        visible[i] = (!dashboard_view && project.is_empty()) || p.is_empty() || p == project
         if !visible[i] { continue }
+        if (dated || prior) && effective_date(mem.rows[i]) / 1000000 > now.to_i64() {
+            visible[i] = false
+            continue
+        }
+        if !current_note(mem.rows[i],now) {
+            visible[i] = prior && past_note(mem.rows[i],now)
+            continue
+        }
         let target = field(mem.rows[i],"replaces")
+        if target.is_empty() {
+            let text = field(mem.rows[i],"content")
+            if text.len() > 46 && (text.starts_with("R") || text.starts_with("r") || text.starts_with("S") || text.starts_with("s")) {
+                if correction_pair(text) is .Some(pair) { target = pair.0.clone() }
+            }
+        }
         if !target.is_empty() && target != field(mem.rows[i],"id") {
             let pair: Vec<str> = [p,target]
             let _ = replaced.insert(std.json.encode(pair))
@@ -65,7 +79,8 @@ priv fn visible_notes(mem: Memory, project: str, now: u64, dashboard_view: bool 
     for i in 0..size {
         if !visible[i] { continue }
         let pair: Vec<str> = [field(mem.rows[i],"project_id"),field(mem.rows[i],"id")]
-        if replaced.contains(std.json.encode(pair)) { visible[i] = false }
+        let previous = replaced.contains(std.json.encode(pair)) || (prior && past_note(mem.rows[i],now))
+        visible[i] = previous == prior
     }
     visible
 }
@@ -116,7 +131,8 @@ priv fn rule_links(mem: Memory, visible: Vec<bool>) -> Map<u64,u64> {
 priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64, board: Option<str> = .None) -> http.Response needs { std.sys.Fs } {
     if mem.poisoned { return error_reply(503,"storage unavailable") }
     let dashboard_view = board is .Some(_)
-    let recent = dashboard_view && field(args,"query").is_empty()
+    let window = recall_window(field(args,"query"),now)
+    let recent = (dashboard_view || window.dated || window.prior) && window.topic.is_empty()
     let explain = dashboard_view || field(args,"explain") == "true"
     let budget = field(args,"token_budget")
     let tokens = std.num.parse_u64(budget) ?? 0
@@ -127,7 +143,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
     let size = mem.rows.len()
     let scores: Vec<f64> = Vec.filled(size, 0.0)
     let matched: Vec<u64> = Vec.filled(size, 0)
-    let visible = visible_notes(mem,project,now,dashboard_view)
+    let visible = visible_notes(mem,project,window.at,dashboard_view,window.dated,window.prior)
     let count = 0u64
     let avg = 0.0
     for i in 0..size {
@@ -137,7 +153,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         }
     }
     if count > 0 { avg /= count.to_f64() }
-    for word in words_of(field(args,"query"),hybrid) {
+    for word in words_of(window.topic,hybrid) {
         if !unique.insert(word.clone()) { continue }
         let .Some(slot) = ix.heads.lookup(word) else { continue }
         let df = ix.postings[slot].len().to_f64()
@@ -245,7 +261,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             let found: Vec<str> = []
             let in_note: Set<str> = Set.new()
             for w in words_of(field(hit,"content"),hybrid) { let _ = in_note.insert(w.clone()) }
-            for w in words_of(field(args,"query"),hybrid) {
+            for w in words_of(window.topic,hybrid) {
                 if in_note.remove(w) { found.push(w.clone()) }
             }
             hit.insert("matched",std.json.Value.parse(std.json.encode(found)) ?? return error_reply(500,"encoding"))

@@ -85,7 +85,11 @@ To check where an answer came from, run `memro recall --sources "topic"`.
 Add `--ids` to see memory IDs alongside the available writer and session
 labels. For team results, the server may also return the author. A writer
 label alone does not verify a fact. The CLI shows evidence such as passing
-tests only when the server supplies it. Ordinary recall stays compact.
+tests only when the server supplies it. Local notes are marked unverified.
+When a save identifies an agent session, CLI and MCP use the same conversation
+ID. A manual save without a session leaves that ID unset. If present, the
+effective start is inclusive and the end exclusive. These dates describe when
+the fact applies, independently of when it was saved. Ordinary recall stays compact.
 
 To correct a fact, run `memro recall --ids "topic"` or copy the ID from
 the local MCP result. Run `memro remember "Replaces <id>: corrected fact"`
@@ -100,6 +104,12 @@ the end of that UTC day. A correction saved on March 1 leaves the February
 answer intact. For a snapshot without a topic, ask
 `memro recall "What was true on 2024-02-29?"` to see the latest effective
 facts first. Use one calendar date in YYYY-MM-DD form.
+
+For a previous choice without a date, ask
+`memro recall "What did we use before for invoice rounding?"`.
+The local Node and Blood coordinators look for expired or explicitly
+replaced decisions. A new note about the same subject alone is insufficient.
+Duplicate merges, future plans and cancellations are excluded.
 
 Lite returns up to three distinct results by default. If you see `more: true`,
 increase `limit` to see more matches. Each result retains its full text,

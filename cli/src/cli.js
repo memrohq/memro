@@ -19,6 +19,7 @@ import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
 import { contractCheck, encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planAdvice, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { conversationID } from "./conversation-id.js";
 import { features, setupReview, practiceHandoff } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
@@ -2376,7 +2377,7 @@ async function remember(opts) {
   const project = localMemory ? projectOf() : repoIdentity(process.cwd());
   let by;
   try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
-  const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
+  const origin = by && by !== "user" ? { saved_by: by, session_id: conversationID(by), metadata: { agent_session: by } } : {};
   if (localMemory && !key) {
     origin.saved_by ??= "user";
     origin.saved_via = "cli";
@@ -2413,6 +2414,16 @@ function recallSource(m, local) {
     else if (m.evidence === "tests_passed") fields.push("tests passed");
     else if (m.evidence === "unverified") fields.push("unverified");
   }
+  if (local) fields.push("unverified");
+  // Recording time and effective time are distinct. Omit unknown bounds.
+  for (const [key, prefix] of [["valid_from", "effective from "], ["valid_until", "until "]]) {
+    const stamp = m[key];
+    if (typeof stamp === "string" && /^\d{4}-\d\d-\d\d(?:T[0-9:.+Z-]+)?$/.test(stamp) && Number.isFinite(Date.parse(stamp))) {
+      fields.push(prefix + stamp + (key === "valid_until" ? " (exclusive)" : ""));
+    }
+  }
+  if (["planned", "cancelled"].includes(m.fact_status)) fields.push(m.fact_status);
+  if (m.is_superseded === true) fields.push("superseded");
   return fields.join(" · ") || "source unavailable";
 }
 

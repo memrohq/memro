@@ -267,7 +267,7 @@ test("recall --sources adds bounded public origin fields without changing the se
     urls.push(req.url);
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ results: [
-      { memory_id: "a", content: "one", scope: "team", author: "team@example.test", saved_by: "codex:writer", session_id: "abc", evidence: "tests_passed" },
+      { memory_id: "a", content: "one", scope: "team", author: "team@example.test", saved_by: "codex:writer", session_id: "abc", evidence: "tests_passed", valid_from: "2024-01-01T00:00:00Z", valid_until: "2024-02-01T00:00:00Z" },
       { memory_id: "b", content: "two", scope: "personal", author: "private@example.test", saved_by: "user\n\x1b[31mmemro_sk_secret", evidence: "unverified" },
       { memory_id: "c", content: "three", metadata: { saved_by: "hidden" }, evidence: "forged" },
     ] }));
@@ -283,6 +283,7 @@ test("recall --sources adds bounded public origin fields without changing the se
   assert.equal(withSources.split("\n").filter(line => !line.includes("↳")).join("\n"), plain);
   assert.match(withSources, /team · author "team@example.test" · writer "codex:writer" · session "abc" · tests passed/);
   assert.match(withSources, /personal · writer "user \[redacted\]" · unverified/);
+  assert.match(withSources, /effective from 2024-01-01T00:00:00Z · until 2024-02-01T00:00:00Z \(exclusive\)/);
   assert.match(withSources, /source unavailable/);
   assert.doesNotMatch(withSources, /private@example|memro_sk_|\x1b|hidden|forged|person supplied/);
 });
@@ -351,4 +352,25 @@ test("Light reconnect discloses saved providers without starting them or printin
   const bad = run("offline", "--client", "codex");
   assert.match(bad, /Cannot verify search settings/);
   assert.doesNotMatch(bad, /private-value|keyword search/);
+});
+
+test("CLI and MCP share a conversation ID only for a known session", async t => {
+  const http = await import("node:http");
+  const saves = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    saves.push(JSON.parse(body));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ id: "saved" }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = offlineHome(t);
+  const args = ["remember", "invoice policy", "--api", "http://127.0.0.1:" + server.address().port, "--key", "memro_sk_test"];
+  await runAsync(env, ...args, "--from", "codex:1234abcd");
+  await runAsync(env, ...args);
+  assert.equal(saves[0].saved_by, "codex:1234abcd");
+  assert.equal(saves[0].session_id, "7b2f7911-206b-508b-80fc-8db398593a25");
+  assert.equal(saves[1].session_id, undefined);
 });

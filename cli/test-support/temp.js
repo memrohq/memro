@@ -8,8 +8,12 @@ import { after } from "node:test";
 
 // node:test binds after() to the current test, or the file for shared roots.
 // Capture the directory itself, never an environment variable another test can change.
-export function tempDir(prefix) {
+export function tempDir(prefix, { workerLifetime = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  const remove = () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10 });
+  // A mock HOME shared by all hooks in an isolated test worker must
+  // outlive late status writes. The parent still checks for leaked roots.
+  if (workerLifetime) process.once("exit", remove);
+  else after(remove);
   return dir;
 }

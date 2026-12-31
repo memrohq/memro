@@ -18,6 +18,9 @@ Object.assign(process.env, {
 });
 fs.mkdirSync(path.join(home, ".memro"));
 fs.writeFileSync(path.join(home, ".memro", "local.json"), '{"enabled":false}');
+// A detached scanner cannot use this file's mocked API and can recreate
+// the fixture after teardown. Scanner behavior has its own tests.
+process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
 const { installHooks, checkHooks } = await import("../src/clients.js");
 const { run, handle, sessionOf } = await import("../src/hook.js");
 const choose = (...names) => features(names.map(value => ({ value })));
