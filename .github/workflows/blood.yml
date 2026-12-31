@@ -33,6 +33,7 @@ jobs:
     outputs:
       coordinator: ${{ steps.diff.outputs.coordinator }}
       model: ${{ steps.diff.outputs.model }}
+      offline: ${{ steps.diff.outputs.offline }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +48,9 @@ jobs:
           range="$BASE..$HEAD_SHA"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then range="$BASE...$HEAD_SHA"; fi
           git diff --name-only --no-renames "$range" > "$RUNNER_TEMP/changed"
+          if grep -Eq '^(blood/coordinator/|blood/standalone/offline-effects\.mjs$|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
+            echo offline=true >> "$GITHUB_OUTPUT"
+          fi
           if grep -q '^blood/' "$RUNNER_TEMP/changed"; then echo coordinator=true >> "$GITHUB_OUTPUT"; fi
           if grep -Eq '^(blood/model/|blood/coordinator/leases\.blood$|server/|cli/|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
             echo model=true >> "$GITHUB_OUTPUT"
@@ -222,6 +226,28 @@ jobs:
           path: candidate/${{ matrix.binary }}
           if-no-files-found: error
           retention-days: 7
+
+  offline-effects:
+    name: Offline loopback effects
+    needs: changes
+    if: needs.changes.outputs.offline == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include: [*linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - *install-blood
+      - name: Require the compiler to reject raw network access
+        run: |
+          (cd blood/coordinator && blood pkg fetch)
+          node blood/standalone/offline-effects.mjs
 
   candidate:
     name: Hash the four tested binaries

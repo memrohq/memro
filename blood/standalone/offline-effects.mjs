@@ -4,12 +4,20 @@
 // Compile only. Never run the instrumented program or open a socket.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const source = fileURLToPath(new URL("../coordinator/", import.meta.url));
+// The compiler restricts application code. Review the small exception separately:
+// the only raw socket providers, the entry point and the pinned HTTP implementation.
+const reviewed = {
+  "loopback.blood": "808564fea429ea4ed15c3561b08caba771c19726dc4edfdc0b6a86b1c62774fb",
+  "package.blood": "26aaa12cdb3cfdc52957809ca6a82f40f5d1d6dbd9e04a0bb700f1009f4a250e",
+  "package.lock": "08d6734ffd441516527b108787b4213ca917875fc08295ec45291394ba95faf3",
+};
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "memro-effects-"));
 const probe = `
 priv fn network_probe() needs { std.sys.Net } {
@@ -27,9 +35,20 @@ function check() {
 }
 
 try {
-  for (const name of fs.readdirSync(source)) {
+  for (const [name, expected] of Object.entries(reviewed)) {
+    const contents = fs.readFileSync(path.join(source, name), "utf8").replaceAll("\r\n", "\n");
+    assert.equal(createHash("sha256").update(contents).digest("hex"), expected,
+      name + " changed. Review loopback binding, literal host, redirects and grants before updating the digest.");
+  }
+  for (const name of fs.readdirSync(source, { recursive: true })) {
     if (name.endsWith(".blood") || name === "package.lock") {
-      fs.copyFileSync(path.join(source, name), path.join(scratch, name));
+      const file = path.join(source, name);
+      if (name !== "loopback.blood" && name.endsWith(".blood")) {
+        assert.doesNotMatch(fs.readFileSync(file, "utf8"), /\bstd\s*\.\s*sys\s*\.\s*(Net|Host|Unix|Process)\b/,
+          name + " must use the typed local services");
+      }
+      fs.mkdirSync(path.dirname(path.join(scratch, name)), { recursive: true });
+      fs.copyFileSync(file, path.join(scratch, name));
     }
   }
   // Positive control prevents an unrelated compiler error from passing the test.
@@ -38,6 +57,7 @@ try {
   assert.equal(control.status, 0, control.log);
   const failures = [];
   for (const [file, marker] of [
+    ["main.blood", "let args = std.os.args()"],
     ["main.blood", 'let root = std.sys.Env.var("MEMRO_HOME")'],
     ["main.blood", "let id = req.route_id"],
     ["client.blood", "let session = \"mcp-window:"],
@@ -56,7 +76,7 @@ try {
     }
   }
   assert.deepEqual(failures, [], "unexpected raw network authority");
-  console.log("Offline startup, request handler, MCP and hook reject raw network effects.");
+  console.log("Dispatch, offline startup, request handler, MCP and hook reject raw network effects.");
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

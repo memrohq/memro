@@ -1,0 +1,61 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// Trusted transport boundary. No addresses or sockets cross these services.
+priv service Listener {
+    fn serve(port: u16, move dir: str, move token: str, move machine: str,
+        move mem: Memory, move settings: Map<str, std.json.Value>) -> u8
+        fails { std.sys.IoError, http.RouteConflict, std.os.Errno }
+}
+
+priv struct Endpoint { port: u64, token: str }
+
+priv service LocalClient {
+    fn exchange(s: Endpoint, route: str, body: str) -> std.json.Value
+}
+
+// http.listen in the locked http package binds IPv4 loopback only.
+priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn serve(port: u16, move dir: str, move token: str, move machine: str,
+        move mem: Memory, move settings: Map<str, std.json.Value>) -> u8
+        fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+        let listener = http.listen(port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        settings.insert("enabled", .Bool(true))
+        settings.insert("pid", std.json.Value.from_u64(pid))
+        settings.insert("port", std.json.Value.from_u64(std.sys.Net.local_port(listener)?.to_u64()))
+        settings.insert("token", string(token))
+        settings.insert("machine_id", string(machine))
+        if !commit(std.path.join(dir,"local.json"), settings) { return 6 }
+        let days = retention_days(number(settings, "handoff_retention_days"))
+        provide { Local(move dir, move token, move machine, move mem, days, pid) } {
+            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+        }
+        0
+    }
+}
+
+priv layer LoopbackClient: LocalClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn exchange(s: Endpoint, route: str, body: str) -> std.json.Value {
+        // Require the authority to end before any caller-controlled path.
+        if s.port < 1024 || s.port > 65535 || s.port == 47817 || !route.starts_with("/") { return .Null }
+        provide { http.TlsNone, http.LiteralLookup } {
+            let url = "http://127.0.0.1:${s.port}$route"
+            let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+            if !s.token.is_empty() { req = req.with_bearer(s.token) ?? return .Null }
+            req = req.with_timeout(.{connect_ms: 500, headers_ms: 5000, total_ms: 10000})
+            let stream = http.HttpStream.open(req, .{allow_http: true, allow_private_ips: true}) ?? return .Null
+            defer http.HttpStream.close(move stream)
+            if stream.status() != 200 { return .Null }
+            std.json.Value.parse(stream.read_all_text() ?? return .Null) ?? .Null
+        }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } { run()? }
+}
