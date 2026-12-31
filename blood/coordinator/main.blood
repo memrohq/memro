@@ -46,6 +46,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             let answer: Map<str, std.json.Value> = Map.new()
             answer.insert("ok", .Bool(true))
             answer.insert("engine", string("blood"))
+            answer.insert("offline_only", .Bool(true))
             answer.insert("pid", std.json.Value.from_u64(pid))
             answer.insert("search_mode", string("keyword"))
             answer.insert("machine_id", string(machine))
