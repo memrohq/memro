@@ -117,6 +117,10 @@ export const intro = (title, detail = "") =>
 export const gap = () => out(bar());
 /** A line inside the current section. */
 export const line = (s = "") => out(s ? `${bar()}  ${s}` : bar());
+/** Static reports can wrap. Never crop counts or cost warnings to the TTY width. */
+export function report(text, output = process.stdout) {
+  for (const line of text.split("\n")) output.write((line ? `${bar()}  ${line}` : bar()) + "\n");
+}
 // Commands appear after the picker closes. Let narrow terminals wrap
 // them naturally so a copy never contains a truncated command.
 export const command = (s) => process.stdout.write(`${bar()}    ${c.accent(s)}\n`);

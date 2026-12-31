@@ -36,6 +36,7 @@ try {
   const status = run("local", "status");
   assert.match(status, /Local server running/);
   assert.match(status, localModel ? /bge-small-en-v1.5-q8_0/ : /keyword search/);
+  assert.match(run("embeddings", "status"), localModel ? /No local memories yet/ : /keyword search/);
   const first = credentials();
   const config = fs.readFileSync(path.join(env.CODEX_HOME, "config.toml"), "utf8");
   assert.match(config, /memro-mcp.mjs/);
@@ -100,12 +101,14 @@ try {
   }
   if (localModel) {
     await waitForVectors(2);
+    assert.match(run("embeddings", "status"), /2 of 2 memories indexed .*100% coverage/);
     const [semantic] = window(["recall", { query: "delivery fees", project_id: "shop" }]);
     assert.ok(semantic.results.some(item => item.memory_id === memory.id && item.similarity > 0));
     console.log("Verified two 384-dimensional vectors and a semantic-only match.");
     execFileSync("docker", ["compose", "-p", project, "-f", path.join(dir, "compose.json"), "stop", "embedder"], opts);
     assert.match(run("local", "status"), /embedder stopped/i);
     run("remember", "Zircon recovery protocol");
+    assert.match(run("embeddings", "status"), /2 of 3 memories indexed .*1 remaining/);
     assert.match(run("recall", "Zircon"), /Zircon recovery protocol/);
     assert.equal(await claim("codex:gamma"), false);
     console.log("Verified keyword fallback and claim conflict with the model stopped.");
@@ -176,6 +179,7 @@ try {
   if (localModel) {
     assert.match(run("local", "status"), /bge-small-en-v1.5-q8_0/);
     await waitForVectors(3);
+    assert.match(run("embeddings", "status"), /3 of 3 memories indexed .*100% coverage/);
     const [backfilled] = window(["recall", { query: "disaster restoration" }]);
     assert.ok(backfilled.results.some(item => item.content === "Zircon recovery protocol" && item.similarity > 0));
     console.log("Verified semantic recall of a note written during the outage.");

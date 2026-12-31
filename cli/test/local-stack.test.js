@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { report } from "../src/ui.js";
 import { localStack, composeSpec, localServerOption } from "../src/local-stack.js";
 
 function fixture(t) {
@@ -219,3 +220,113 @@ test("guided local startup installs selected tools only after server initializat
   assert.equal(result.installed, 1);
   assert.match(result.message, /keyword search/);
 });
+
+test("Docker coverage uses only the local identity and selected model, even with the embedder stopped", async t => {
+  const { options, file } = fixture(t);
+  await localStack("up", { ...options, choice: "local", weights: async () => {} });
+  const creds = JSON.parse(fs.readFileSync(file));
+  let output = "2|3|1", query;
+  const docker = (args, opts) => {
+    if (!args.includes("psql")) return options.docker(args, opts);
+    query = { args, opts };
+    if (output instanceof Error) throw output;
+    return output;
+  };
+  const status = () => localStack("status", { ...options, docker });
+  const text = await status();
+  assert.match(text, /36.8 MB weights/);
+  assert.match(text, /embedder stopped/);
+  assert.match(text, /2 of 3 memories indexed · 66% coverage · 1 remaining/);
+  assert.ok(query.args.includes("model=bge-small-en-v1.5-q8_0"));
+  assert.ok(query.args.includes("agent=" + creds.agent_id));
+  assert.ok(query.args.includes("width=384"));
+  assert.match(query.opts.input, /BEGIN READ ONLY/);
+  assert.ok(!JSON.stringify(query).includes(creds.api_key));
+  output = "0|0|0";
+  assert.match(await status(), /No local memories yet/);
+  for (output of ["3|2|1", "1|2|2", "private output", new Error("private details")]) {
+    const report = await status();
+    assert.match(report, /coverage unavailable/);
+    assert.doesNotMatch(report, /private|% coverage/);
+  }
+  query = null;
+  fs.writeFileSync(file, JSON.stringify({ ...creds, local_stack: "other" }));
+  assert.match(await status(), /credentials inactive/);
+  assert.equal(query, null);
+});
+
+test("Docker status discloses remote processing without probing a provider or printing its key", async t => {
+  const { options } = fixture(t);
+  t.mock.method(globalThis, "fetch", () => assert.fail("provider probe"));
+  await localStack("up", { ...options, choice: "openai", env: { OPENAI_API_KEY: "fixture-secret" } });
+  const docker = (args, opts) => args.includes("psql") ? "1|1|1" : options.docker(args, opts);
+  const text = await localStack("status", { ...options, docker });
+  assert.match(text, /text-embedding-3-small/);
+  assert.match(text, /API charges may apply/);
+  assert.match(text, /100% coverage/);
+  assert.doesNotMatch(text, /fixture-secret/);
+  for (const columns of [32, 40]) {
+    let printed = "";
+    report(text, { isTTY: true, columns, write(chunk) { printed += chunk; } });
+    for (const line of text.split("\n")) assert.ok(printed.includes(line), "cropped at " + columns + " columns: " + line);
+    assert.match(printed, /API charges may apply/);
+    assert.match(printed, /0 remaining/);
+  }
+});
+
+test("Ollama status counts only the saved model without probing the service", async t => {
+  const { options } = fixture(t);
+  await localStack("up", { ...options, choice: "ollama",
+    discover: async () => ({ ollamaModel: "nomic-embed-text:latest" }) });
+  t.mock.method(globalThis, "fetch", () => assert.fail("provider probe"));
+  const docker = (args, opts) => {
+    if (!args.includes("psql")) return options.docker(args, opts);
+    assert.ok(args.includes("model=nomic-embed-text:latest"));
+    assert.ok(args.includes("width=0"));
+    return "0|2|0";
+  };
+  assert.match(await localStack("status", { ...options, docker }), /0 of 2 memories indexed · 0% coverage/);
+});
+
+test("embeddings status routes a Docker connection through the local socket guard", async t => {
+  const { options } = fixture(t);
+  await localStack("up", options);
+  const { main } = await import("../src/cli.js");
+  const original = process.env;
+  process.env = { ...original, MEMRO_HOME: options.home, MEMRO_KEYCHAIN: "off",
+    DOCKER_HOST: "ssh://example.invalid", DOCKER_CONTEXT: "" };
+  delete process.env.MEMRO_API_KEY;
+  delete process.env.MEMRO_API_URL;
+  t.after(() => { process.env = original; });
+  await assert.rejects(main(["embeddings", "status", "--staging"]), /Choose Light/);
+  await assert.rejects(main(["embeddings", "status"]), /Select a local Docker socket/);
+});
+
+// Exercise the exact psql arguments and SQL on the hosted pgvector service.
+// Temporary tables shadow the API tables for this connection only.
+if (process.env.MEMRO_TEST_STACK_COVERAGE === "1") {
+  test("pgvector coverage excludes foreign identities, old models and mismatched vectors", async t => {
+    const { execFileSync } = await import("../src/child.js");
+    const { options } = fixture(t);
+    await localStack("up", { ...options, choice: "local", weights: async () => {} });
+    const seed = `
+      CREATE TEMP TABLE memories (id int PRIMARY KEY, agent_id text, tenant_id uuid);
+      CREATE TEMP TABLE memory_embeddings (memory_id int, agent_id text, tenant_id uuid, model text, dims int, embedding vector);
+      INSERT INTO memories SELECT i, repeat(CASE WHEN i=6 THEN 'c' ELSE 'b' END,64),
+        CASE WHEN i=7 THEN gen_random_uuid() ELSE '00000000-0000-0000-0000-000000000000'::uuid END
+        FROM generate_series(1,7) i;
+      INSERT INTO memory_embeddings SELECT id,agent_id,tenant_id,'bge-small-en-v1.5-q8_0',
+        CASE WHEN id=3 THEN 3 ELSE 384 END, array_fill(1::real,ARRAY[CASE WHEN id IN (3,4) THEN 3 ELSE 384 END])::vector
+        FROM memories WHERE id NOT IN (2,5);
+      INSERT INTO memory_embeddings SELECT id,agent_id,tenant_id,'old',384,array_fill(1::real,ARRAY[384])::vector
+        FROM memories WHERE id IN (1,2);
+    `;
+    const docker = (args, opts) => {
+      if (!args.includes("psql")) return options.docker(args, opts);
+      // CI uses memro for both the database and role. The local stack uses postgres.
+      const argv = args.slice(args.indexOf("psql") + 1).map(s => s === "postgres" ? "memro" : s);
+      return execFileSync("psql", argv, { input: seed + opts.input, encoding: "utf8", timeout: opts.timeout }).trim();
+    };
+    assert.match(await localStack("status", { ...options, docker }), /1 of 5 memories indexed · 20% coverage/);
+  });
+}

@@ -129,6 +129,7 @@ Usage
   npx memro-cli local up [--embeddings local|ollama|keywords|openai|voyage]
   npx memro-cli local down|status
                              Manage the single-user Docker server on this computer
+                             Check Docker index coverage with embeddings status
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
@@ -2346,9 +2347,10 @@ async function local(opts) {
       if (!targets) return ui.cancelled();
     }
     if (action !== "up" && opts.embeddings) throw Error("Use --embeddings with local up.");
-    ui.line(await localStack(action, { choice: opts.embeddings,
+    const message = await localStack(action, { choice: opts.embeddings,
       choose: interactive() && !opts.yes ? async (items, options) => (await pickOne(items, options))?.value : null,
-      notify: message => ui.warn(message) }));
+      notify: message => ui.warn(message) });
+    ui.report(message);
     if (targets.length) {
       const installed = installLocalTools(opts, { targets, scope: "user", cwd: process.cwd(), preserveRemote: true });
       if (installed) ui.line("Restart configured tools to load local Memro.");
@@ -2442,6 +2444,11 @@ export async function main(argv) {
     const rebuild = opts.args[0] === "rebuild";
     if (opts.args.length !== (status || rebuild ? 1 : 2)) throw Error("Usage: memro embeddings status | rebuild | use keywords");
     if (!savedOffline() || opts.apiExplicit || opts.key || process.env.MEMRO_API_KEY) {
+      if (status && !opts.apiExplicit && !opts.key && !process.env.MEMRO_API_KEY && !process.env.MEMRO_API_URL &&
+          readCredentials(CREDENTIALS(), false)?.local_stack) {
+        const { localStack } = await import("./local-stack.js");
+        return ui.report(await localStack("status"));
+      }
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
     }
     if (rebuild) {
@@ -2454,10 +2461,7 @@ export async function main(argv) {
       return;
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");
-    if (status) {
-      for (const line of lightSearchStatus(memoryFile()).split("\n")) ui.line(line);
-      return;
-    }
+    if (status) return ui.report(lightSearchStatus(memoryFile()));
     await configureLight(path.dirname(memoryFile()), { provider: "keywords" });
     return ui.line("Saved keywords-only search. Existing notes, models and vectors are unchanged.");
   }
