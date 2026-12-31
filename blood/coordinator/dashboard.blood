@@ -1,0 +1,164 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+// A browser gets only a project-scoped read capability. Never persist a
+// ticket, accept the coordinator bearer for a view, or expose it to HTML.
+priv struct BoardTicket { digest: str, project: str, issued: u64 }
+priv struct BoardTickets { entries: Vec<BoardTicket> = [] }
+
+priv fn live_ticket(t: BoardTicket, now: u64) -> bool {
+    now >= t.issued && now-t.issued < 900000000000
+}
+
+priv fn mint_ticket(mut tickets: BoardTickets, project: str, now: u64) -> http.Response needs { std.sys.Random } {
+    let ticket = std.enc.hex_str(std.sys.Random.bytes(32) ?? return error_reply(503,"random unavailable"))
+    let digest = std.enc.hex_str(std.crypto.sha256(ticket))
+    tickets.entries.retain { t => live_ticket(t,now) }
+    if tickets.entries.len() >= 32 { let _ = tickets.entries.remove(0) ?? return error_reply(503,"tickets unavailable") }
+    tickets.entries.push(BoardTicket { digest, project:project.clone(), issued:now })
+    let reply: Map<str,str> = Map.new()
+    reply.insert("ticket",ticket)
+    http.Response.json(200,reply)
+}
+
+priv fn ticket_scope(tickets: BoardTickets, auth: str, now: u64) -> Option<str> {
+    if !auth.starts_with("Bearer ") || auth.len() != 71 { return .None }
+    let digest = std.enc.hex_str(std.crypto.sha256(auth[7..auth.len()]))
+    for t in tickets.entries {
+        if live_ticket(t,now) && std.crypto.ct_eq(digest,t.digest) { return .Some(t.project.clone()) }
+    }
+    .None
+}
+
+// The HTTP library returns the first matching field. Reject duplicates
+// and invalid UTF-8 before treating any security header as absent.
+priv fn local_page(req: http.Request, bound: u64, mint: bool) -> bool {
+    let host = "127.0.0.1:$bound"
+    if req.head.authority.len != 0 || req.header("host") != .Some(host.clone()) { return false }
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let raw = std.text.from_utf8_slice(req.rx.view_range(start,start+span.len.to_u64())) ?? return false
+    let seen: Set<str> = Set.new()
+    for line in std.text.lines(raw) {
+        if line.is_empty() { continue }
+        let colon = std.text.find(line,":") ?? return false
+        let key = std.text.ascii_lower_str(line[0..colon].trim())
+        if key == "host" || key == "origin" || key == "sec-fetch-site" || key == "authorization" || key == "content-type" {
+            if !seen.insert(key.clone()) { return false }
+        }
+    }
+    if req.header("origin") is .Some(origin) {
+        if mint || origin != "http://$host" { return false }
+    }
+    if req.header("sec-fetch-site") is .Some(site) {
+        if mint || (site != "same-origin" && site != "none") { return false }
+    }
+    true
+}
+
+priv fn board_input(req: http.Request, key: str, limit: u64) -> Option<str> {
+    let ct = std.text.ascii_lower_str(req.header("content-type") ?? return .None)
+    if ct.split(";")[0].trim() != "application/json" || req.body_bytes().len > 4096 { return .None }
+    let row = std.json.decode_bytes<Map<str,str>>(req.body_bytes()) ?? return .None
+    if row.len() != 1 { return .None }
+    let text = row.get(key) ?? return .None
+    if clipped(text,limit) != text { return .None }
+    .Some(text)
+}
+
+priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: str, dir: str,
+    tickets: std.sync.Shared<std.sync.Mutex<BoardTickets>>, memory: std.sync.Shared<std.sync.Mutex<Memory>>) -> http.Response
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !local_page(req,bound,id == 17) { return error_reply(403,"local requests only") }
+    if req.query().len != 0 { return error_reply(400,"unexpected query string") }
+    if id == 16 { return http.Response.text(200,dashboard_page()).with_content_type("text/html; charset=utf-8") }
+    let auth = req.header("authorization") ?? ""
+    let tick = std.sys.Clock.now()
+    if id == 17 {
+        if !std.crypto.ct_eq(auth,"Bearer $token") { return error_reply(401,"unauthorized") }
+        let scope = board_input(req,"project_id",200) ?? return error_reply(400,"expected project_id")
+        return std.sync.Shared.with_mutex(tickets,{ mut bank => mint_ticket(mut bank,scope,tick) })
+    }
+    let project = std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,tick) }) ?? return error_reply(401,"unauthorized")
+    let query = board_input(req,"query",500) ?? return error_reply(400,"expected query")
+    let args: Map<str,std.json.Value> = Map.new()
+    args.insert("query",string(query.trim()))
+    args.insert("project_id",string(project))
+    let now = (std.time.wall_ns()/1000000).to_u64()
+    let result = std.sync.Shared.with_mutex(memory,{ mut mem => recall(mem,mem.ix,args,dir,false,now,.Some(machine.clone())) })
+    let completed = std.sys.Clock.now()
+    if std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,completed) }) is .None {
+        return error_reply(401,"expired ticket")
+    }
+    result
+}
+
+// Read the snapshot directly. The normal active route can commit cleanup.
+// Only these fields are visible, including for imported or older notes.
+priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.json.Value>>) -> http.Response needs { std.sys.Fs } {
+    let state = read<Snapshot>(std.path.join(dir,"local-state.json"),.{}) ?? return error_reply(503,"state unavailable")
+    if !valid(state) { return error_reply(503,"state unavailable") }
+    let claims: Vec<Map<str,str>> = []
+    for lease in state.leases {
+        if number(lease,"expires") <= now { continue }
+        let row: Map<str,str> = Map.new()
+        row.insert("resource",field(lease,"resource"))
+        row.insert("session_id",field(lease,"session"))
+        row.insert("expires_at",iso(number(lease,"expires")))
+        claims.push(move row)
+    }
+    let notes: Vec<Map<str,std.json.Value>> = []
+    for hit in hits {
+        let row: Map<str,std.json.Value> = Map.new()
+        for k in ["id","content","project_id","saved_by","created_at"] { row.insert(k.clone(),string(field(hit,k))) }
+        for k in ["similarity","matched"] { row.insert(k.clone(),hit.get(k) ?? .Null) }
+        notes.push(move row)
+    }
+    let out: Map<str,std.json.Value> = Map.new()
+    out.insert("machine_id",string(machine))
+    out.insert("search_mode",string("keyword"))
+    out.insert("claims",std.json.Value.parse(std.json.encode(claims)) ?? return error_reply(500,"encoding"))
+    out.insert("results",std.json.Value.parse(std.json.encode(notes)) ?? return error_reply(500,"encoding"))
+    http.Response.json(200,out)
+}
+
+priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, LocalClient } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+    if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
+    let server = endpoint(home) ?? return 1
+    let project = std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? ""
+    if args[0] == "recall" { return recall_why(server,project,args)? }
+    if args.len() != 2 { return 2 }
+    if args[1] == "--why" { return board_why(server)? }
+    if args[1] != "--web" { return 2 }
+    let body: Map<str,str> = Map.new()
+    body.insert("project_id",project)
+    let reply = LocalClient.exchange(server,"/dashboard/ticket",std.json.encode(body))
+    let ticket = note_field(reply,"ticket")
+    if ticket.len() != 64 { return 1 }
+    for c in ticket.chars() { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return 1 } }
+    std.sys.Stdio.write_out("http://127.0.0.1:${server.port}/dashboard#$ticket\n")?
+    0
+}
+
+test "board tickets expire at fifteen minutes and cannot outlive a listener" {
+    let token = std.text.repeat("a",64)
+    let t = BoardTicket { digest:std.enc.hex_str(std.crypto.sha256(token)), project:"p", issued:1 }
+    let bank = BoardTickets { entries:[t] }
+    assert ticket_scope(bank,"Bearer $token",900000000000) == .Some("p")
+    assert ticket_scope(bank,"Bearer $token",900000000001) == .None
+    assert ticket_scope(BoardTickets {},"Bearer $token",2) == .None
+}
+
+priv fn effective_date(row: Map<str,std.json.Value>) -> i64 {
+    for key in ["valid_from","event_date","document_date","created_at"] {
+        let stamp = field(row,key)
+        if stamp.is_empty() { continue }
+        if stamp.len() == 10 { stamp.push("T00:00:00Z") }
+        if (try std.time.parse_rfc3339(stamp)) is .Ok(time) { return time.ns }
+    }
+    0
+}

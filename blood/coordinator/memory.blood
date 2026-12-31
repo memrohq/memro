@@ -48,13 +48,13 @@ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -
 
 priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, poisoned: bool = false }
 
-priv fn visible_notes(mem: Memory, project: str, now: u64) -> Vec<bool> {
+priv fn visible_notes(mem: Memory, project: str, now: u64, dashboard_view: bool = false) -> Vec<bool> {
     let size = mem.rows.len()
     let visible: Vec<bool> = Vec.filled(size,true)
     let replaced: Set<str> = Set.new()
     for i in 0..size {
         let p = field(mem.rows[i],"project_id")
-        visible[i] = (project.is_empty() || p.is_empty() || p == project) && current_note(mem.rows[i],now)
+        visible[i] = ((!dashboard_view && project.is_empty()) || p.is_empty() || p == project) && current_note(mem.rows[i],now)
         if !visible[i] { continue }
         let target = field(mem.rows[i],"replaces")
         if !target.is_empty() && target != field(mem.rows[i],"id") {
@@ -113,7 +113,11 @@ priv fn rule_links(mem: Memory, visible: Vec<bool>) -> Map<u64,u64> {
     links
 }
 
-priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64) -> http.Response needs { std.sys.Fs } {
+priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64, board: Option<str> = .None) -> http.Response needs { std.sys.Fs } {
+    if mem.poisoned { return error_reply(503,"storage unavailable") }
+    let dashboard_view = board is .Some(_)
+    let recent = dashboard_view && field(args,"query").is_empty()
+    let explain = dashboard_view || field(args,"explain") == "true"
     let budget = field(args,"token_budget")
     let tokens = std.num.parse_u64(budget) ?? 0
     if args.contains("token_budget") && (tokens < 16 || tokens > 1000000) { return error_reply(400,"invalid token_budget") }
@@ -123,7 +127,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
     let size = mem.rows.len()
     let scores: Vec<f64> = Vec.filled(size, 0.0)
     let matched: Vec<u64> = Vec.filled(size, 0)
-    let visible = visible_notes(mem,project,now)
+    let visible = visible_notes(mem,project,now,dashboard_view)
     let count = 0u64
     let avg = 0.0
     for i in 0..size {
@@ -185,6 +189,9 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             if !project.is_empty() && field(mem.rows[i],"project_id") == project { scores[i] += 0.1 }
         }
     }
+    if recent {
+        for i in 0..size { if visible[i] { scores[i] = 1.0 } }
+    }
     let distinct = field(args,"distinct") == "true"
     let cap = if distinct { limit+1 } else { limit }
     let winners: Map<str,u64> = Map.new()
@@ -211,7 +218,11 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         while pos > 0 {
             let prior = best[pos-1]
             if scores[prior] > scores[i] { break }
-            if scores[prior] == scores[i] && field(mem.rows[prior],"created_at") > field(mem.rows[i],"created_at") { break }
+            if scores[prior] == scores[i] {
+                if recent {
+                    if effective_date(mem.rows[prior]) > effective_date(mem.rows[i]) { break }
+                } else if field(mem.rows[prior],"created_at") > field(mem.rows[i],"created_at") { break }
+            }
             pos -= 1
         }
         if pos >= cap { continue }
@@ -230,7 +241,16 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
     for i in best {
         if results.len() == limit { break }
         let hit = mem.rows[i].clone()
-        let similarity = if matched[i] > 0 { matched[i].to_f64()/unique.len().to_f64() } else { std.num.clamp(meaning[i],0.0,1.0) }
+        if explain {
+            let found: Vec<str> = []
+            let in_note: Set<str> = Set.new()
+            for w in words_of(field(hit,"content"),hybrid) { let _ = in_note.insert(w.clone()) }
+            for w in words_of(field(args,"query"),hybrid) {
+                if in_note.remove(w) { found.push(w.clone()) }
+            }
+            hit.insert("matched",std.json.Value.parse(std.json.encode(found)) ?? return error_reply(500,"encoding"))
+        }
+        let similarity = if recent { 0.0 } else if matched[i] > 0 { matched[i].to_f64()/unique.len().to_f64() } else { std.num.clamp(meaning[i],0.0,1.0) }
         hit.insert("similarity", std.json.Value.from_f64(similarity))
         if links.lookup(i) is .Some(j) {
             let detail = std.json.object()
@@ -240,6 +260,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         }
         results.push(move hit)
     }
+    if board is .Some(machine) { return board_response(dir,machine,now,results) }
     let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
     if tokens > 0 { return pack(results,tokens,if hybrid { mode } else { "" }) }
     let answer: Map<str, std.json.Value> = Map.new()

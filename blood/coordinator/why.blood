@@ -1,0 +1,72 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+// Render untrusted labels and note text without terminal control sequences.
+priv fn label(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) { out.push(" ") }
+        else { std.text.push_char(mut out,c) }
+    }
+    out
+}
+
+priv fn board_why(server: Endpoint) -> u8 needs { LocalClient, std.sys.Stdio } fails { std.sys.IoError } {
+    let status = LocalClient.exchange(server,"/coordination/status","")
+    let machine = label(note_field(status,"machine_id"))
+    if machine.is_empty() { return 1 }
+    let active = LocalClient.exchange(server,"/coordination/active","")
+    let claims = active.get("claims") ?? return 1
+    let any = false
+    for i in 0..claims.len() {
+        let row = claims.at(i) ?? return 1
+        let path = label(note_field(row,"resource"))
+        if path.starts_with("agents/") || path.starts_with("plans/") || !note_field(row,"released_at").is_empty() { continue }
+        let who = label(note_field(row,"session_id"))
+        let until = label(note_field(row,"expires_at"))
+        std.sys.Stdio.write_out("$path  ·  $who  ·  $machine  ·  expires $until\n")?
+        any = true
+    }
+    if !any { std.sys.Stdio.write_out("No active file claims.\n")? }
+    0
+}
+
+priv fn recall_why(server: Endpoint, project: str, args: Vec<str>) -> u8 needs { LocalClient, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if args[1] != "--why" || args.len() < 3 { return 2 }
+    let first = 2u64
+    let budget = 0u64
+    if args[2] == "--token-budget" {
+        if args.len() < 5 { return 2 }
+        budget = std.num.parse_u64(args[3]) ?? return 2
+        if budget < 16 || budget > 1000000 { return 2 }
+        first = 4
+    }
+    let query = std.text.join(args.slice(first,args.len())," ").trim()
+    if query.is_empty() { return 2 }
+    let scope = if project.is_empty() { (std.Uuid.v4() ?? return 1).text() } else { project.clone() }
+    let route = "/search?explain=true&limit=10&project_id=${percent(scope)}&query=${percent(query)}"
+    let reply = LocalClient.exchange(server,route,"")
+    let rows = reply.get("results") ?? return 1
+    let hits = std.json.decode<Vec<Map<str,std.json.Value>>>(rows.encode()) ?? return 1
+    hits.retain { hit => field(hit,"project_id").is_empty() || field(hit,"project_id") == project }
+    if budget > 0 {
+        let n = hits.len()
+        let fitted = pack_value(hits,budget,"") ?? return 1
+        hits = std.json.decode<Vec<Map<str,std.json.Value>>>((fitted.get("results") ?? return 1).encode()) ?? return 1
+        std.sys.Stdio.write_out("Recall budget $budget · ${n-hits.len()} omitted from the shortlist.\n")?
+        if hits.is_empty() && n > 0 { std.sys.Stdio.write_out("No complete memory fits. Increase --token-budget.\n")?; return 0 }
+    }
+    if hits.is_empty() { std.sys.Stdio.write_out("Nothing remembered about that yet.\n")? }
+    for hit in hits {
+        let content = label(display_content(field(hit,"content")))
+        let area = if field(hit,"project_id").is_empty() { "global" } else { "project" }
+        let terms = std.json.decode<Vec<str>>((hit.get("matched") ?? return 1).encode()) ?? return 1
+        let matched = label(std.text.join(terms,", "))
+        let score = (hit.get("similarity") ?? return 1).encode()
+        std.sys.Stdio.write_out("$content\n  ↳ $area · keyword · matched $matched · similarity $score\n")?
+    }
+    0
+}
