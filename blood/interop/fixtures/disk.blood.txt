@@ -3,6 +3,18 @@
 
 namespace coordinator
 
+// The test process kills the instrumented binary after seeing .hit. Bound
+// the wait in case the parent exits without cleaning up its fixture.
+priv fn switch_barrier(path: str, site: str) needs { std.sys.Fs } {
+    let flag = "${path}.${site}"
+    let hit = "${flag}.hit"
+    if !(std.sys.Fs.exists(flag) ?? false) { return }
+    std.sys.Fs.rename(flag,hit) ?? return
+    for _ in 0..1000000 {
+        if !(std.sys.Fs.exists(hit) ?? false) { return }
+    }
+}
+
 // Only copied into the throwaway build. Consume the marker once so
 // rollback and cleanup can use the real filesystem after a failed write.
 priv fn trip(dir: str, sync: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

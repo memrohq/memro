@@ -1,0 +1,96 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv fn profile_command(home: str, target: str, fault: bool = false) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = offline(home,fault)
+    cmd.args = ["local",target.clone()]
+    cmd
+}
+
+priv fn kill_switch(home: str, target: str, marker: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.write_atomic(marker,"") ?? return false
+    let child = std.sys.spawn_io(profile_command(home,target,true),std.sys.SpawnOptions.piped()) ?? return false
+    defer std.sys.IoChild.abort(move child)
+    for _ in 0..500 {
+        if std.sys.Fs.exists("$marker.hit") ?? false {
+            std.sys.Process.kill(child.pid().to_u64(),std.sys.SIGKILL) ?? return false
+            return (child.wait_within(5000000000) ?? return false) == .Some(.Signal(9))
+        }
+        std.time.sleep(std.time.Duration { ns: 10000000 })
+    }
+    false
+}
+
+priv fn switch_case(mode: str, target: str, site: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let tmp = std.r#test.TempDir.with_prefix("memro-interop-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let home = tmp.path()
+    let dir = tmp.join(".memro") ?? return false
+    let cfg = std.path.join(dir,"local.json")
+    let file = std.path.join(dir,"local-memory.sqlite")
+    let backup = std.path.join(dir,"native-backup")
+    std.sys.Fs.create_dir_mode(dir,448) ?? return false
+    std.sys.Fs.write_atomic(cfg,"{\"enabled\":true,\"port\":0}") ?? return false
+    std.sys.Fs.write_atomic(std.path.join(dir,"credentials.json"),"{\"mode\":\"local\"}") ?? return false
+    let _ = oracle(home,"seed",mode,"[[\"a\",\"durable note\",false,\"0000803f0000803f0000803f\"]]") ?? return false
+    let before = snapshot(home) ?? return false
+    let bytes = std.sys.Fs.read(file) ?? return false
+    if target == "node" {
+        let _ = std.sys.Process.run(profile_command(home,"blood")) ?? return false
+    }
+    let prior = std.sys.Fs.read_text(cfg) ?? return false
+    let marker = if site == "config" { "$cfg.config" } else { "$file.$site" }
+    if !kill_switch(home,target,marker) { return failed("kill at switch barrier") }
+    if (std.sys.Fs.read_text(cfg) ?? return false) != prior { return failed("partial engine config") }
+    if (std.sys.Fs.read(file) ?? return false) != bytes { return failed("changed SQLite bytes") }
+    if !preserved(before,snapshot(home) ?? return false,0) { return failed("integrity after kill") }
+    if site != "config" {
+        if std.sys.Fs.exists(backup) ?? true { return failed("premature backup") }
+        let entries = std.sys.Fs.list(dir) ?? return false
+        let checked = false
+        for entry in entries {
+            if !entry.name.starts_with(".native-") { continue }
+            let stage = std.path.join(dir,entry.name)
+            let db = std.path.join(stage,"memory.sqlite")
+            if site == "copy" {
+                let partial = std.sys.Fs.read(db) ?? return false
+                if partial.len() == 0 || partial.len() >= bytes.len() { return failed("expected partial copy") }
+            } else {
+                // The staged copy is complete. Corrupt its receipt before
+                // simulating a non-atomic publication by an external actor.
+                let proof = std.path.join(stage,"receipt.json")
+                let record = std.json.Value.parse(std.sys.Fs.read_text(proof) ?? return false) ?? return false
+                if field(record,"snapshot").is_empty() { return failed("rename before receipt") }
+                std.sys.Fs.write_atomic(proof,"{}") ?? return false
+            }
+            std.sys.Fs.rename(stage,backup) ?? return false
+            let refused = std.sys.Process.run_status(profile_command(home,"blood")) ?? return false
+            if refused.status != .Code(5) || (std.sys.Fs.read_text(cfg) ?? return false) != prior { return failed("invalid receipt accepted") }
+            std.sys.Fs.rename(backup,stage) ?? return false
+            checked = true
+        }
+        if !checked { return failed("missing staged backup") }
+    }
+    let _ = std.sys.Process.run(profile_command(home,target)) ?? return failed("clean retry")
+    let settings = std.json.Value.parse(std.sys.Fs.read_text(cfg) ?? return false) ?? return false
+    if field(settings,"engine") != (if target == "blood" { "blood" } else { "" }) { return failed("wrong engine") }
+    if (settings.get("enabled") ?? .Null) != .Bool(true) { return false }
+    if (std.sys.Fs.read(file) ?? return false) != bytes { return failed("retry changed source") }
+    preserved(before,snapshot(home) ?? return false,0)
+}
+
+@timeout(ms: 180000)
+test "crash during engine switching preserves SQLite, receipts and config" {
+    provide { std.sys.Host } {
+        for mode in ["DELETE","WAL"] {
+            for site in ["copy","rename","config"] {
+                dbg("$mode node to blood $site")
+                assert switch_case(mode,"blood",site)
+            }
+            dbg("$mode blood to node config")
+            assert switch_case(mode,"node","config")
+        }
+    }
+}
