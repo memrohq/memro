@@ -245,18 +245,42 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      # Trusted publishing (OIDC, no NPM_TOKEN) needs npm 11.5.1 or later.
-      - run: npm install -g npm@11.6.2
+      # setup-node's registry-url writes a token-based npmrc. Use only the
+      # GitHub identity trusted by each npm package for this workflow.
       - name: Publish @memro/sdk and memro-cli
         run: |
-          # One package failing (v0.1.1 and v0.1.2: npm refused @memro/sdk) mustn't stop the others.
+          set -euo pipefail
+          unset NODE_AUTH_TOKEN NPM_TOKEN NPM_ID_TOKEN
+          export NPM_CONFIG_USERCONFIG=/dev/null
+          export NPM_CONFIG_REGISTRY=https://registry.npmjs.org/
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::GitHub OIDC unavailable. Check id-token write permission."
+            exit 1
+          fi
+          # Node 24 ships with npm. Reject images older than trusted publishing.
+          node -e 'const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            if (!(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))))) {
+              throw Error("Trusted publishing requires npm 11.5.1 or newer");
+            }' "$(npm --version)"
           failed=""
           for dir in sdk/js cli; do
-            name=$(node -p "require('./$dir/package.json').name"); version=$(node -p "require('./$dir/package.json').version")
-            if npm view "$name@$version" version >/dev/null 2>&1; then
-              echo "$name $version is already on npm; skipping"; continue
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            if ! versions=$(npm view "$name" versions --json) || ! jq -e 'type == "array" and all(.[]; type == "string")' <<<"$versions" >/dev/null; then
+              echo "::error::Cannot verify published versions for $name"
+              failed="$failed $name"
+              continue
             fi
-            (cd "$dir" && { [ ! -f package-lock.json ] || npm ci; } && npm test && npm publish --access public) || { echo "::error::$name $version failed to publish"; failed="$failed $name"; }
+            if jq -e --arg v "$version" 'index($v) != null' <<<"$versions" >/dev/null; then
+              echo "$name $version is already on npm; skipping"
+              continue
+            fi
+            if ! (cd "$dir" && { [ ! -f package-lock.json ] || npm ci; } && npm test); then
+              echo "::error::$name failed validation"
+              failed="$failed $name"
+            elif ! (cd "$dir" && npm publish --access public --provenance); then
+              echo "::error::$name $version failed. For auth errors check the npm trusted publisher for $name (GitHub Actions, $GITHUB_REPOSITORY, release.yml, no environment)."
+              failed="$failed $name"
+            fi
           done
           [ -z "$failed" ] || { echo "Not published:$failed"; exit 1; }
