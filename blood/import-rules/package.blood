@@ -1,0 +1,5 @@
+Package {
+    name: "import_rules"
+    version: "0.1.0"
+    entry: "import_rules.main"
+}
