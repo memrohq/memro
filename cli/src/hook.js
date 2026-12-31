@@ -1030,8 +1030,7 @@ const readProjectFile = (dir) => { try { return fs.readFileSync(path.join(dir, "
 
 // Exclusive creation alone exposes an empty marker before the first write.
 // Publish a complete file without replacing an ID another agent just chose.
-function createProjectMarker(top, id, digest) {
-  const marker = path.join(top, ".memro", "project");
+function createProjectMarker(marker, id, digest) {
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   const tmp = marker + "." + randomUUID();
   const fd = fs.openSync(tmp, "wx");
@@ -1046,6 +1045,46 @@ function createProjectMarker(top, id, digest) {
       fs.writeFileSync(marker, digest + "\n", { flag: "wx" });
     }
   } finally { fs.unlinkSync(tmp); }
+}
+
+// Git resolves aliases in --show-toplevel. Birth time distinguishes a
+// replacement repository created in the same folder.
+function checkoutDigest(top) {
+  let born = "";
+  try { born = fs.statSync(path.join(top, ".git")).birthtimeMs; } catch { /* unusual Git layout */ }
+  return createHash("sha256").update(JSON.stringify([top, born])).digest("hex");
+}
+
+// The primary checkout and linked worktrees can all be used before anyone
+// commits .memro/project. Publish one choice in the user's private state,
+// never write a marker in another checkout or inside Git's own directory.
+function worktreeProject(top, root) {
+  const common = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (!path.isAbsolute(common) || path.basename(common) !== ".git") return "";
+  const primary = path.dirname(common);
+  const key = checkoutDigest(primary);
+  const shared = path.join(root, "worktrees", key);
+  const linked = path.resolve(primary) !== path.resolve(top);
+  if (!fs.existsSync(shared) && !fs.existsSync(path.join(common, "worktrees"))) return "";
+  if (linked) {
+    // Only inspect a regular marker in the primary checkout. Don't follow
+    // links or import arbitrary file contents as the new project's scope.
+    try {
+      const dir = path.join(primary, ".memro"), file = path.join(dir, "project");
+      const stat = fs.lstatSync(dir).isDirectory() && fs.lstatSync(file);
+      if (stat && stat.isFile() && stat.size <= 256) {
+        const id = readProjectFile(primary);
+        if (/^[a-zA-Z0-9_.:-]{1,200}$/.test(id) && !/^memro_sk_/i.test(id)) return id;
+      }
+    } catch { /* no readable primary marker */ }
+  }
+  if (fs.existsSync(path.join(root, key))) return key;
+  if (!fs.existsSync(shared)) {
+    try { createProjectMarker(shared, randomUUID(), key); }
+    catch { /* another worktree won, or private state is read-only */ }
+  }
+  try { return fs.readFileSync(shared, "utf8").trim() || key; }
+  catch { return key; }
 }
 
 /** The project a memory call in `cwd` belongs to (ADR 0044), first match wins:
@@ -1063,20 +1102,19 @@ export function projectOf(cwd = process.cwd(), session = "") {
     if (pinned) return pinned;
     const remote = repoIdentity(cwd);
     if (remote) return remote;
-    // A blocked marker must never turn a project write into a global one.
-    // Remember a fallback locally so a later writable checkout keeps its ID.
-    // Git resolves aliases in --show-toplevel. Include the Git directory's
-    // creation time so a replacement repository at the same path starts fresh.
-    let born = "";
-    try { born = fs.statSync(path.join(top, ".git")).birthtimeMs; } catch { /* unusual Git layout */ }
-    const digest = createHash("sha256").update(JSON.stringify([top, born])).digest("hex");
-    const fallback = path.join(memroHome(), ".memro", "local-projects", digest);
-    try { createProjectMarker(top, fs.existsSync(fallback) ? digest : randomUUID(), digest); }
+    const root = path.join(memroHome(), ".memro", "local-projects");
+    const digest = checkoutDigest(top);
+    const fallback = path.join(root, digest);
+    // Preserve a legacy read-only checkout's identity, even if its siblings
+    // have since picked a shared ID.
+    const shared = fs.existsSync(fallback) ? digest : worktreeProject(top, root);
+    try { createProjectMarker(path.join(top, ".memro", "project"), shared || randomUUID(), shared || digest); }
     catch { /* another hook wrote it first, or a read-only checkout */ }
     const stored = readProjectFile(top);
-    if (stored) return stored;
+    if (stored || shared) return stored || shared;
+    // A blocked marker must never turn a project write into a global one.
     try {
-      fs.mkdirSync(path.dirname(fallback), { recursive: true, mode: 0o700 });
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
       fs.writeFileSync(fallback, "", { flag: "wx", mode: 0o600 });
     } catch { /* already recorded, or the home is read-only too */ }
     return digest;
