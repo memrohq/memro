@@ -61,14 +61,14 @@ async function drain() {
         // A timed-out search has already returned keywords. Do not send a
         // stale query to an external provider or delay the next live request.
         if (deadline && Date.now() >= deadline) {
-          parentPort.postMessage({ id });
+          parentPort.postMessage({ id, fallback: "timeout" });
           continue;
         }
         try {
           if (!stillSelected()) return process.exit(0);
           const scores = await vectors?.scores(await embed(query, true));
           parentPort.postMessage({ id, scores }, scores ? [scores.buffer] : []);
-        } catch { parentPort.postMessage({ id }); }
+        } catch { parentPort.postMessage({ id, fallback: "provider" }); }
         continue;
       }
       if (retry) return;

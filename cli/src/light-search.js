@@ -8,6 +8,9 @@ import { Worker } from "node:worker_threads";
 import { lightCoverage, lightDatabase, sqliteAvailable } from "./light-store.js";
 import { installModel, modelDir, modelFilesStatus, profileFor } from "./light-model.js";
 
+// The worker already drains its FIFO serially. Admit a burst while bounding
+// outstanding messages (including timed-out work until the worker drains it).
+const maxPending = 128;
 const queryTimeout = 1000;
 const settings = root => path.join(root, "light-search.json");
 // Read only the saved choice. Setup should never open the notes database,
@@ -131,7 +134,7 @@ export function lightSearch(file, { db, sequences }, idleMs = 60000) {
       if (current) current.added(seq);
       else wake(); // The initial snapshot already contains this sequence.
     },
-    async scores(query) { return wake()?.scores(query) ?? null; },
+    async scores(query) { return wake()?.scores(query) ?? { fallback: "unavailable" }; },
     close() {
       closed = true;
       fs.unwatchFile(configFile, refresh);
@@ -155,12 +158,12 @@ function startWorker(file, root, configFile, sequences, config, cached, idleMs, 
   function stop() {
     clearTimeout(timer);
     stopped = true;
-    for (const done of pending.values()) done(null);
+    for (const done of pending.values()) done({ fallback: "unavailable" });
     pending.clear();
   }
   worker.on("error", () => { if (!stopped) sleep(false); });
   worker.on("exit", () => { if (!stopped) sleep(false); });
-  worker.on("message", ({ id, scores, ready, count, length }) => {
+  worker.on("message", ({ id, scores, fallback, ready, count, length }) => {
     if (stopped) return;
     if (ready) {
       indexed = count;
@@ -171,7 +174,7 @@ function startWorker(file, root, configFile, sequences, config, cached, idleMs, 
       }
     }
     else {
-      pending.get(id)?.(scores);
+      pending.get(id)?.(scores ? { scores } : { fallback: fallback || "unavailable" });
       pending.delete(id);
     }
   });
@@ -181,13 +184,17 @@ function startWorker(file, root, configFile, sequences, config, cached, idleMs, 
     get indexed() { return indexed; },
     added(seq) { clearTimeout(timer); if (!stopped) worker.postMessage({ seq }); },
     async scores(query) {
-      if (stopped || pending.size >= 4) return null;
+      if (stopped) return { fallback: "unavailable" };
+      if (pending.size >= maxPending) return { fallback: "overload" };
+      // Allow queued on-device inference some headroom. Keep the original
+      // deadline for external providers so stale queries never leave the machine.
+      const timeout = queryTimeout + (generation ? Math.min(3000, pending.size * 25) : 0);
       clearTimeout(timer);
       const id = ++next;
       return new Promise(resolve => {
-        const timer = setTimeout(() => resolve(null), queryTimeout);
-        pending.set(id, scores => { clearTimeout(timer); resolve(scores); });
-        worker.postMessage({ id, query, deadline: Date.now() + queryTimeout });
+        const timer = setTimeout(() => resolve({ fallback: "timeout" }), timeout);
+        pending.set(id, result => { clearTimeout(timer); resolve(result); });
+        worker.postMessage({ id, query, deadline: Date.now() + timeout });
       });
     },
     close() { stop(); return worker.terminate(); },

@@ -2352,6 +2352,9 @@ async function recall(opts) {
   const scope = project || (localMemory ? randomUUID() : "");
   const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }), ...(opts.why && local && { explain: "true" }) })}`, { key });
   if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
+  if (opts.why && local && res.data?.fallback) {
+    console.log("Semantic recall fell back to keywords (" + terminalLabel(res.data.fallback) + ").");
+  }
   const rows = res.data?.results || [];
   let results = localMemory && !project ? rows.filter(m => !m.project_id) : rows;
   if (opts.tokenBudget) {
