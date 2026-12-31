@@ -961,14 +961,23 @@ const AGAIN = Symbol("again");
 const codexHooksNote = (hooked) =>
   hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable coordination."] : [];
 
+// A locked or unavailable keychain still belongs to a configured account.
+// Never replace the reference just because the key itself couldn't be read.
+function hasAccountKey(opts, saved) {
+  return Boolean(saved?.api_key || saved?.api_key_store === KEYCHAIN || process.env.MEMRO_API_KEY || opts.key);
+}
+
+function keepAccount(opts) {
+  ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
+  if (opts.key || process.env.MEMRO_API_KEY) ui.line("Retry without --key or MEMRO_API_KEY to set up offline mode.");
+  else ui.line("Keep the account, or run `npx memro-cli disconnect` first.");
+  return ui.outro("Account settings kept.");
+}
+
 /** The local MCP server and optional hooks share one machine coordinator. */
 async function connectOffline(opts, { targets, scope, cwd, quick }) {
-  const existing = loadCredentials();
-  if (existing?.api_key || process.env.MEMRO_API_KEY || opts.key) {
-    ui.warn("This machine is connected to a Memro account; offline mode would replace it.");
-    ui.line("Keep the account, or run `npx memro-cli disconnect` first.");
-    return ui.outro("Nothing changed.");
-  }
+  const existing = readCredentials(CREDENTIALS(), false);
+  if (hasAccountKey(opts, existing)) return keepAccount(opts);
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
   const hooked = new Set();
@@ -1073,8 +1082,10 @@ async function connect(opts) {
   }
   // A new machine chooses between this computer and an account (#571).
   const ask = interactive() && !opts.yes && !opts.clients;
-  const saved = loadCredentials();
+  const saved = opts.offline ? readCredentials(CREDENTIALS(), false) : loadCredentials();
   const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
+  // Stop before the wizard can discover providers or install a local model.
+  if (opts.offline && !localServer && hasAccountKey(opts, saved)) return keepAccount(opts);
   const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
   const offerQuick = askWhere && !saved && !opts.scopeExplicit && opts.memory && opts.hooks
@@ -1206,6 +1217,8 @@ async function connect(opts) {
   if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
   const localHooks = new Set();
   if (answers.setup) {
+    // Another session may have connected while these prompts were open.
+    if (opts.offline && !localServer && hasAccountKey(opts, readCredentials(CREDENTIALS(), false))) return keepAccount(opts);
     ui.info(answers.setup.disclosure);
     if (answers.setup.storage === "docker") {
       const { runLocalUp } = await import("./local-stack.js");
