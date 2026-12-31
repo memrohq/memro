@@ -14,6 +14,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         b.add(.Get, "/coordination/active", 5)?
         b.add(.Post, "/coordination/check", 6)?
         b.add(.Post, "/memory", 7)?
+        b.add(.Post, "/context", 30)?
         b.add(.Get, "/search", 8)?
         b.add(.Post, "/search", 11)?
         b.add(.Post, "/coordination/intent", 13)?
@@ -62,6 +63,9 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         }
         let now = (std.time.wall_ns() / 1000000).to_u64()
         if id == 12 { return migration(dir,body,now) }
+        if id == 30 {
+            return std.sync.Shared.with_mutex(memory, { mut mem => context_search(mem,dir,body,now) })
+        }
         if id == 7 || id == 8 || id == 11 {
             return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
         }
@@ -86,6 +90,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         return code
     }
     if args.len() > 0 && (args[0] == "send" || args[0] == "inbox") { return messages(args)? }
+    if args.len() == 1 && args[0] == "--context-plan" { return context_plan_cli()? }
     if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
         let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
         if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }

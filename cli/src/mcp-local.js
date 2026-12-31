@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { filteredRecall } from "./memory-context.js";
 import { fitSearchBudget } from "./recall-budget.js";
 export { fitRecallBudget } from "./recall-budget.js";
 import fs from "node:fs";
@@ -97,6 +98,7 @@ async function request(route, body, budget) {
   const file = path.join(memroHome(), ".memro", "credentials.json");
   const creds = readCredentials(file, false);
   if (creds?.local_stack) {
+    if (route === "/context") return { results: [] };
     route = boundedSearch(route);
     const stack = settings("stack/settings.json");
     const active = creds.api_key ? creds : readCredentials(file);
@@ -219,6 +221,11 @@ async function call(name, args, session, available) {
     });
   }
   const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");
+  if (name === "recall" && process.env.MEMRO_CONTEXT !== undefined) {
+    if (process.env.MEMRO_CONTEXT !== "1") return { results: [] };
+    return filteredRecall(args, available === liteTools, () => settings("context-policy.json"),
+      project => request("/context", { query: args.query, project_id: project }));
+  }
   const project_id = args.project_id || projectOf();
   if (name === "remember") {
     const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
@@ -337,6 +344,8 @@ async function nativeSession() {
 
 if (installed) {
   const lite = process.argv.includes("--tools=lite");
-  if (!lite) await nativeSession();
+  // Older launchers can pass the tool probe without supporting the policy.
+  // Keep filtered sessions here. Direct Blood --mcp enforces its own policy.
+  if (!lite && process.env.MEMRO_CONTEXT === undefined) await nativeSession();
   await serveMCP(lite ? "lite" : undefined);
 }
