@@ -15,7 +15,7 @@ import os from "node:os";
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 const engines = process.env.MEMRO_BLOOD_TEST_BINARY ? ["node","blood"] : ["node"];
 function fixture(t) {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"memro-migration-")));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),"memro-migration-")));
   const dir = path.join(home,".memro"), stops = [];
   const env = { HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_KEYCHAIN:"off", MEMRO_LOCAL_PORT:"0",
     TMPDIR:home, TMP:home, TEMP:home, PATH:process.env.PATH, SystemRoot:process.env.SystemRoot };
@@ -120,11 +120,20 @@ for (const engine of engines) {
     const server=await start(engine);
     assert.notEqual(server.port,47817);
     const run=async (cwd,...args)=>{
-      const stdout=await promisify(execFile)(process.execPath,[cli,"migration",...args,"--from",cwd],{
-        cwd:path.join(home,cwd),env,timeout:15000,
+      // In the native matrix, race a Node process with the standalone client.
+      // Its PATH contains neither Node nor git. Both must derive the same key.
+      const native = process.env.MEMRO_BLOOD_TEST_BINARY && cwd === "other";
+      const exe = native ? process.env.MEMRO_BLOOD_TEST_BINARY : process.execPath;
+      const command = [...(native ? [] : [cli]),"migration",...args,"--from",cwd];
+      const stdout=await promisify(execFile)(exe,command,{
+        cwd:path.join(home,cwd),env:native ? {...env,PATH:home} : env,timeout:15000,
       });
       return JSON.parse(stdout);
     };
+    const { migrationStream } = await import("../src/migration-command.js");
+    assert.equal(migrationStream(dir), migrationStream(path.join(home,"other","migrations")));
+    // Windows may spell TEMP with an 8.3 alias while Git writes its long form.
+    assert.equal(migrationStream(dir), migrationStream(path.join(os.tmpdir(),path.basename(home),"repo","migrations")));
     const sessions=["repo","other"];
     const receipts=await Promise.all(sessions.map(s=>run(s,"claim","migrations")));
     assert.deepEqual(receipts.map(r=>r.prefix).sort(),["0102","0103"]);

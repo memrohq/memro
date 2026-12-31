@@ -4,28 +4,38 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { execFileSync } from "./child.js";
-import { repoIdentity } from "./hook.js";
 import { readLocal } from "./local.js";
 
 const usage = "Usage: memro migration claim DIR [NUMBER] | renew|release|merge DIR NUMBER LEASE_ID --from SESSION";
 
+function streamPart(value) {
+  if (process.platform !== "win32") return value;
+  return value.replaceAll("\\", "/").replace(/[A-Z]/g, c => c.toLowerCase())
+    .replace(/^\/\/\?\/unc\//, "//").replace(/^\/\/\?\//, "");
+}
+
 // The same directory in linked worktrees must yield the same stream even
 // when there is no remote. Never send a checkout path or remote URL.
 export function migrationStream(directory) {
-  const dir = fs.realpathSync(directory);
-  const git = flag => execFileSync("git", ["rev-parse", flag], {
-    cwd:dir, timeout:3000, encoding:"utf8", stdio:["ignore","pipe","ignore"],
-  }).trimEnd();
-  let top = dir;
-  while (!fs.existsSync(path.join(top,".git")) && path.dirname(top) !== top) top = path.dirname(top);
+  const dir = fs.realpathSync.native(directory);
   let key = [dir];
-  if (fs.existsSync(path.join(top,".git"))) {
-    const root = fs.realpathSync(git("--show-toplevel"));
-    const repo = repoIdentity(dir) || fs.realpathSync(path.resolve(dir,git("--git-common-dir")));
-    key = [repo, path.relative(root,dir).split(path.sep).join("/")];
+  for (let top = dir; ; top = path.dirname(top)) {
+    const marker = path.join(top, ".git");
+    if (fs.existsSync(marker)) {
+      let git = marker;
+      if (fs.lstatSync(marker).isFile()) {
+        const ptr = fs.readFileSync(marker, "utf8");
+        if (!ptr.startsWith("gitdir: ")) throw Error("Invalid Git worktree pointer.");
+        git = path.resolve(top, ptr.slice(8).trim());
+      }
+      const common = path.join(git, "commondir");
+      if (fs.existsSync(common)) git = path.resolve(git, fs.readFileSync(common, "utf8").trim());
+      key = [fs.realpathSync.native(git), path.relative(top, dir) || "."];
+      break;
+    }
+    if (top === path.dirname(top)) break;
   }
-  return createHash("sha256").update(JSON.stringify(key)).digest("hex");
+  return createHash("sha256").update(JSON.stringify(key.map(streamPart))).digest("hex");
 }
 
 export async function migrationCommand(opts, session) {
