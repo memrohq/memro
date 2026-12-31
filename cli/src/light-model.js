@@ -39,6 +39,34 @@ function check(data, size, hash) {
   }
 }
 
+// Status is read-only. Check the pinned bytes without importing the runtime
+// or loading the entire model into memory just to diagnose a broken install.
+export function modelFilesStatus(dir, assets) {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    for (const [, name, size, hash] of assets) {
+      const file = path.join(dir, name);
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size !== size) return "invalid";
+      const fd = fs.openSync(file, "r");
+      try {
+        const digest = createHash("sha256");
+        let left = size;
+        while (left) {
+          const n = fs.readSync(fd, buffer, 0, Math.min(left, buffer.length), null);
+          if (!n) return "invalid";
+          digest.update(buffer.subarray(0, n));
+          left -= n;
+        }
+        if (digest.digest("hex") !== hash) return "invalid";
+      } finally { fs.closeSync(fd); }
+    }
+    return "verified";
+  } catch (error) {
+    return error.code === "ENOENT" ? "missing" : "unreadable";
+  }
+}
+
 // Called only after the wizard finishes. Corrupt or interrupted downloads
 // never become executable, and a complete cache needs no network.
 export async function installModel(dir, fetchImpl = fetch, model) {
