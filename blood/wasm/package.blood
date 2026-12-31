@@ -1,0 +1,5 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+Package { name: "wasmsearch", version: "0.1.0", entry: "wasmsearch.main" }
