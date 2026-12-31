@@ -133,6 +133,7 @@ Usage
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
+  npx memro-cli local on --fast  Experimental offline Blood coordinator (keyword search only)
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
   npx memro-cli local tasks on|off
@@ -2350,6 +2351,7 @@ function formatPath(filePath, scope, cwd) {
 /** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
 async function local(opts) {
   const [action = "status"] = opts.args;
+  if (opts.args.includes("--fast") && (action !== "on" || opts.args.length !== 2)) throw Error("Usage: memro local on --fast");
   if (action === "up" || action === "down" || (action === "status" && fs.existsSync(path.join(memroHome(), ".memro", "stack", "settings.json")))) {
     if (opts.args.length > 1 || opts.key || opts.apiExplicit) throw Error("Usage: memro local up|down|status");
     const { localStack } = await import("./local-stack.js");
@@ -2372,6 +2374,15 @@ async function local(opts) {
     if (action !== "status") return;
   }
   const settings = readLocal();
+  if ((action === "on" || action === "off") && (opts.args.includes("--fast") || settings.engine === "blood")) {
+    const fast = opts.args.includes("--fast");
+    if (fast && (!savedOffline() || process.env.MEMRO_API_KEY)) throw Error("Fast mode requires memro connect --offline with no account key.");
+    const { switchEngine } = await import("./local-fast.js");
+    await switchEngine({ fast, enabled: action === "on" });
+    ui.line(fast ? "Experimental Blood coordinator started. Keyword search only. Use memro local on for Node semantic search."
+      : action === "on" ? "Node selected. The next edit starts the coordinator." : "Fast mode stopped. Node is the default again.");
+    return;
+  }
   if (action === "on" || action === "off") {
     fs.mkdirSync(path.dirname(localFile()), { recursive: true });
     fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: action === "on" }, null, 2) + "\n", { mode: 0o600 });
@@ -2437,6 +2448,7 @@ async function local(opts) {
     }
   }
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
+  if (settings.engine === "blood") ui.warn("Experimental Blood coordinator. Keyword search only. Run memro local on to restore Node.");
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
   ui.line(ui.c.dim(`Start assigned tasks: ${settings.start_tasks === true ? "on" : "off (npx memro-cli local tasks on)"}`));
