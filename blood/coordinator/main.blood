@@ -58,7 +58,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
 
 // Dispatch only holds the two local services. Coordinator startup cannot
 // send requests, and the standalone client cannot open a listener.
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, Listener, LocalClient } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, Listener, LocalClient } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "migration" {
         let code = migration_cli(args)?
