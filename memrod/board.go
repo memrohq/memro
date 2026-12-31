@@ -912,7 +912,8 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 	streamCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go streamChanges(streamCtx, m, events)
-	notify := boardNotification(streamCtx, runtime.GOOS, os.Getenv("MEMRO_BOARD_NOTIFY"))
+	notify, stopNotify := boardNotification(streamCtx, runtime.GOOS, os.Getenv("MEMRO_BOARD_NOTIFY"))
+	defer stopNotify()
 	_, err := tea.NewProgram(boardModel{m: m, events: events, notify: notify}, tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }

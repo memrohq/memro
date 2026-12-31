@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -45,28 +46,41 @@ try {
 	return nil
 }
 
-func boardNotification(ctx context.Context, platform, enabled string) tea.Cmd {
-	if enabled != "1" {
-		return nil
-	}
+func boardNotification(ctx context.Context, platform, enabled string) (tea.Cmd, func()) {
 	args := notificationArgs(platform)
-	if len(args) == 0 {
-		return nil
+	if enabled != "1" || len(args) == 0 {
+		return nil, func() {}
 	}
-	// Coalesce bursts while the previous alert is still being delivered.
-	busy := make(chan struct{}, 1)
-	return func() tea.Msg {
-		select {
-		case busy <- struct{}{}:
-			defer func() { <-busy }()
-		default:
-			return nil
-		}
-		deadline, cancel := context.WithTimeout(ctx, 6*time.Second)
-		defer cancel()
+	return notificationWorker(ctx, func(deadline context.Context) {
 		// A missing helper or a desktop that refuses notifications must not
 		// interrupt the board. The terminal bell still works independently.
 		_ = exec.CommandContext(deadline, args[0], args[1:]...).Run()
+	})
+}
+
+func notificationWorker(parent context.Context, deliver func(context.Context)) (tea.Cmd, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	var busy sync.Mutex
+	notify := func() tea.Msg {
+		// Coalesce bursts while the previous alert is still being delivered.
+		if !busy.TryLock() {
+			return nil
+		}
+		defer busy.Unlock()
+		if ctx.Err() != nil {
+			return nil
+		}
+		deadline, stop := context.WithTimeout(ctx, 6*time.Second)
+		defer stop()
+		deliver(deadline)
 		return nil
 	}
+	shutdown := func() {
+		// Bubble Tea does not join its commands. Wait for Run to reap the
+		// helper. Commands scheduled later see cancellation under the lock.
+		cancel()
+		busy.Lock()
+		busy.Unlock()
+	}
+	return notify, shutdown
 }

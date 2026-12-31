@@ -8,17 +8,22 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestBoardNotificationOptIn(t *testing.T) {
 	for _, value := range []string{"", "0", "true"} {
-		if boardNotification(t.Context(), "linux", value) != nil {
+		cmd, stop := boardNotification(t.Context(), "linux", value)
+		stop()
+		if cmd != nil {
 			t.Fatalf("unexpected opt-in for %q", value)
 		}
 	}
-	if boardNotification(t.Context(), "unsupported", "1") != nil {
+	cmd, stop := boardNotification(t.Context(), "unsupported", "1")
+	stop()
+	if cmd != nil {
 		t.Fatal("unsupported desktop should keep just the bell")
 	}
 	for system, helper := range map[string]string{"darwin": "/usr/bin/osascript", "linux": "notify-send", "windows": "powershell.exe"} {
@@ -28,7 +33,9 @@ func TestBoardNotificationOptIn(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if cmd := boardNotification(ctx, system, "1"); cmd == nil || cmd() != nil {
+		cmd, shutdown := boardNotification(ctx, system, "1")
+		defer shutdown()
+		if cmd == nil || cmd() != nil {
 			t.Errorf("%s: a cancelled notification must not update the board", system)
 		}
 	}
@@ -59,4 +66,40 @@ func TestBoardAlertsOnNewWaitOnly(t *testing.T) {
 	if b.waitingAlert(waiting) != nil || b.waitingAlert(boardLoaded{}) != nil {
 		t.Fatal("unchanged or cleared waits should be quiet")
 	}
+}
+
+func TestBoardNotificationShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		reaped := make(chan struct{})
+		cancelled := make(chan struct{})
+		notify, shutdown := notificationWorker(t.Context(), func(ctx context.Context) {
+			calls++
+			<-ctx.Done()
+			close(cancelled)
+			<-reaped
+		})
+		go notify()
+		synctest.Wait()
+		notify() // coalesced during delivery
+		done := make(chan struct{})
+		go func() { shutdown(); close(done) }()
+		synctest.Wait()
+		select {
+		case <-cancelled:
+		default:
+			t.Fatal("shutdown did not cancel the helper")
+		}
+		select {
+		case <-done:
+			t.Fatal("shutdown returned before the helper exited")
+		default:
+		}
+		close(reaped)
+		<-done
+		notify() // queued before shutdown but dispatched afterwards
+		if calls != 1 {
+			t.Fatalf("got %d deliveries, want one", calls)
+		}
+	})
 }
