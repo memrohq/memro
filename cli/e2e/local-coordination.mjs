@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { coordinatorReady } from "./coordinator-ready.mjs";
 import { installHookFiles } from "../src/clients.js";
 
 const API = (process.env.MEMRO_E2E_API || "http://localhost:8081").replace(/\/+$/, "");
@@ -59,7 +60,8 @@ function machine(name, port) {
   fs.mkdirSync(repo);
   spawnSync("git", ["init", "-q"], { cwd: repo });
   spawnSync("git", ["remote", "add", "origin", "git@github.com:e2e/shop.git"], { cwd: repo });
-  const env = { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOOK_WAIT_SECONDS: "0" };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_HOOK_WAIT_SECONDS: "0" };
+  for (const key of ["MEMRO_API_KEY", "MEMRO_API_URL", "MEMRO_LOCAL_PORT"]) delete env[key];
   return {
     home, repo, port,
     edit(session, file) {
@@ -105,7 +107,9 @@ try {
   check(synced, "machine A's claim shows on the cloud board");
 
   // Machine B: once B has synced and heard about A, its claim on the same file only warns.
-  B.edit("b1bbbbbb0001", "other.js"); // starts B's coordinator
+  const bStart = B.edit("b1bbbbbb0001", "other.js");
+  check(bStart.decision === undefined, "machine B startup edit allowed");
+  await coordinatorReady("machine B", B.settings);
   const heard = await until("B heard about A", async () => ((await B.local("/coordination/active")).claims || []).some((c) => c.machine && c.resource === "shop/cart.js"));
   check(heard, "machine B's coordinator learns machine A's claim");
   const fastMode = await until("B fast mode", async () => (await fetch(`http://127.0.0.1:${B.port}/coordination/status`, { headers: { Authorization: `Bearer ${B.settings().token}` } }).then((r) => r.json()).catch(() => ({}))).mode === "fast");
@@ -119,6 +123,7 @@ try {
   // mode. Its claim must still reach the board within the 12 s batch bound.
   spawnSync("git", ["remote", "set-url", "origin", "git@github.com:e2e/other.git"], { cwd: C.repo });
   const cStart = C.edit("c1cccccc0001", "start.js");
+  await coordinatorReady("machine C", C.settings);
   await until("C startup claim reaches B", async () => ((await B.local("/coordination/active")).claims || []).some((claim) => claim.machine === C.settings().machine_id && claim.resource === "other/start.js"), 8_000);
   C.edit("c1cccccc0001", "batch-warmup.js");
   const batchStarted = Date.now();
@@ -152,6 +157,7 @@ try {
   check(viaCloud.decision === undefined, "with local coordination off, a claim goes to the cloud");
   fs.writeFileSync(path.join(A.home, ".memro", "local.json"), JSON.stringify({ ...A.settings(), enabled: true }));
   A.edit("a5aaaaaa0005", "unrelated.js"); // starts the coordinator, which adopts cloud claims
+  await coordinatorReady("machine A restart", A.settings);
   const adopted = ((await A.local("/coordination/active")).claims || []).some((c) => !c.machine && c.resource === "shop/checkout.js" && c.session_id === "claude-code:a4aaaaaa");
   check(adopted, "on start, A's coordinator takes over its cloud claim");
   const cloudCopy = ((await cloud("/coordination/active")).claims || []).some((c) => !c.machine && c.resource === "shop/checkout.js");
