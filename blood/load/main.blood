@@ -1,0 +1,74 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace loadtest
+
+priv struct Server { port: u16, token: str }
+
+priv fn field(row: std.json.Value, key: str) -> str {
+    (row.get(key) ?? return "").as_str() ?? ""
+}
+
+priv fn call(s: Server, route: str, body: str = "", status: u16 = 200) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let url = "http://127.0.0.1:${s.port}$route"
+        let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+        let auth = req.with_bearer(s.token) ?? return .Null
+        let stream = http.HttpStream.open(auth, .{allow_http: true, allow_private_ips: true}) ?? return .Null
+        defer http.HttpStream.close(move stream)
+        if stream.status() != status { return .Null }
+        let text = stream.read_all_text() ?? return .Null
+        std.json.Value.parse(text) ?? .Null
+    }
+}
+
+priv fn ok(row: std.json.Value, key: str) -> bool {
+    (row.get(key) ?? return false).as_bool() == .Some(true)
+}
+
+// A different session must receive exactly the pending work and acknowledge it.
+priv fn workload(s: Server, agent: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let key = "sample${agent}end"
+    let path = "test/$key"
+    let t0 = std.sys.Clock.now()
+    let claim = call(s,"/coordination/claim","{\"resource\":\"$path\",\"session_id\":\"a$agent\",\"intent\":\"test\"}")
+    let t1 = std.sys.Clock.now()
+    let lease = field(claim,"lease_id")
+    if !ok(claim,"granted") || lease.is_empty() { return 11 }
+    let note = call(s,"/memory","{\"content\":\"$key\",\"project_id\":\"load\"}")
+    let t2 = std.sys.Clock.now()
+    let id = field(note,"id")
+    if id.is_empty() { return 12 }
+    std.sys.Stdio.write_out("${std.json.encode(id)}\n")?
+    let sent = call(s,"/coordination/handoff","{\"resource\":\"$path\",\"session_id\":\"a$agent\",\"lease_id\":\"$lease\",\"summary\":\"$key\"}")
+    let t3 = std.sys.Clock.now()
+    if !ok(sent,"handed_off") { return 13 }
+    let next = call(s,"/coordination/claim","{\"resource\":\"$path\",\"session_id\":\"b$agent\",\"intent\":\"finish\"}")
+    let t4 = std.sys.Clock.now()
+    let receipt = field(next,"handoff_id")
+    let fresh = field(next,"lease_id")
+    if !ok(next,"granted") || field(next,"handoff_summary") != key || receipt.is_empty() || fresh.is_empty() { return 14 }
+    let found = call(s,"/search?query=$key&project_id=load&limit=1")
+    let t5 = std.sys.Clock.now()
+    let rows = found.get("results") ?? return 15
+    if field(rows.at(0) ?? return 15,"id") != id { return 15 }
+    let done = call(s,"/coordination/release","{\"resource\":\"$path\",\"session_id\":\"b$agent\",\"lease_id\":\"$fresh\",\"handoff_ack\":\"$receipt\",\"status\":\"completed\"}")
+    let t6 = std.sys.Clock.now()
+    if !ok(done,"released") { return 16 }
+    let ns: Vec<u64> = [t1-t0,t2-t1,t3-t2,t4-t3,t5-t4,t6-t5]
+    std.sys.Stdio.write_out("${std.json.encode(ns)}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("ready\n")?
+        let data = std.sys.Stdio.read_all_bytes(4096)?
+        let row = std.json.Value.parse_bytes(data.view_of()) ?? return 2
+        let port = (row.get("port") ?? return 2).as_u64() ?? return 2
+        let agent = (row.get("agent") ?? return 2).as_u64() ?? return 2
+        let token = field(row,"token")
+        if port == 47817 || port < 1024 || port > 65535 || token.len() < 32 { return 2 }
+        workload(Server { port: port.to_u16(), token },agent)?
+    }
+}
