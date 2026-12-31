@@ -1476,10 +1476,10 @@ function account(opts, { keyOptional = false } = {}) {
     if (!key && !keyOptional) throw noKeyFor(opts.api);
     return { api: opts.api, key, other: true };
   }
-  if (offline(creds)) return { api: opts.api, key: "" }; // request() answers from this machine
+  if (offline(creds)) return { api: opts.api, key: "", localMemory: true }; // request() answers from this machine
   const key = opts.key || process.env.MEMRO_API_KEY || creds?.api_key;
   if (!key && !keyOptional) throw new Error("Not connected. Run `npx memro-cli connect`.");
-  return { api: creds?.api_url || opts.api, key };
+  return { api: creds?.api_url || opts.api, key, localMemory: !!creds?.local_stack && key === creds.api_key };
 }
 
 /** Reconcile direct and synced rows without letting history hide a live agent. */
@@ -2187,8 +2187,8 @@ async function timeline(opts) {
 async function remember(opts) {
   const content = opts.args.join(" ").trim();
   if (!content) throw new Error('Usage: npx memro-cli remember "<a fact worth keeping>"');
-  const { api, key } = account(opts);
-  const project = !key && offline() ? projectOf() : repoIdentity(process.cwd());
+  const { api, key, localMemory } = account(opts);
+  const project = localMemory ? projectOf() : repoIdentity(process.cwd());
   let by;
   try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
   const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
@@ -2227,16 +2227,16 @@ function recallSource(m, local) {
 async function recall(opts) {
   const query = opts.args.join(" ").trim();
   if (!query) throw new Error("Usage: npx memro-cli recall <what you want to know>");
-  const { api, key } = account(opts);
+  const { api, key, localMemory } = account(opts);
   // The local coordinator interprets an empty project as every project.
   // Match local MCP: outside a project, only global memories are visible.
-  const local = !key && offline();
-  const project = local ? projectOf() : repoIdentity(process.cwd());
-  const scope = project || (local ? randomUUID() : "");
+  const local = localMemory && !key;
+  const project = localMemory ? projectOf() : repoIdentity(process.cwd());
+  const scope = project || (localMemory ? randomUUID() : "");
   const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }) })}`, { key });
   if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
   const rows = res.data?.results || [];
-  const results = local && !project ? rows.filter(m => !m.project_id) : rows;
+  const results = localMemory && !project ? rows.filter(m => !m.project_id) : rows;
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
   for (const m of results) {
