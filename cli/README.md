@@ -252,8 +252,16 @@ For a local handoff, use the session IDs from `memro agents`. A worker
 can pick up an assignment after a server restart, and the assigning agent
 receives the completion note through its hooks. For tasks dispatched with
 `--review agent`, the assigning agent can request changes. The worker's
-session recovers the latest correction after compaction. The local API key
-cannot grant human approval.
+session recovers feedback for each visible correction after compaction.
+If review history stays unavailable after a retry, the recovery note marks
+the review status unknown. Check the task before continuing. The local API
+key cannot grant human approval.
+
+Recovery labels files by checkout when several worktrees have unfinished
+edits. Without a task ID, Memro checks the live Git branch for working
+memory. From a parent directory it uses a single active child checkout
+and skips the lookup if several are active. Detached HEAD has no branch
+record.
 
 If `memro task done` reports that saving decisions was not confirmed, the
 task has already finished. Run `memro task retry-decisions <id>` from the

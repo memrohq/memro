@@ -3052,3 +3052,102 @@ test("supervised terminal status carries the task and attempt only with intent s
     assert.equal(status.attempt_id, share ? "att_456" : undefined);
   }
 });
+
+test("recovery checks each owned correction, retries transient failures, and reports missing feedback", async t => {
+  const session = "codex:corrections";
+  const task = (id, who = session) => ({ id, title: id, state: "changes_requested", assignee: who,
+    attempt: { attempt_id: "att_" + id, worker: { session: who } } });
+  const tasks = [task("tsk_one"), task("tsk_two"), task("tsk_three"), task("tsk_denied"),
+    task("tsk_other", "codex:other"), { ...task("tsk_ordinary"), state: "running" }];
+  const fetched = new Map();
+  t.mock.method(globalThis, "fetch", async url => {
+    const id = new URL(url).pathname.split("/").at(-2);
+    fetched.set(id, (fetched.get(id) || 0) + 1);
+    if (id === "tsk_denied") return { ok: false, status: 403 };
+    if (id === "tsk_three") return { ok: true, json: async () => ({ events: "unavailable" }) };
+    if (id === "tsk_one" && fetched.get(id) === 1) return { ok: false, status: 503 };
+    const decision = { type: "review_decision", task_id: id, attempt_id: "att_" + id, to: "changes_requested" };
+    return { ok: true, json: async () => ({ events: [
+      { ...decision, note: "Review " + id },
+      { ...decision, attempt_id: "old", note: "stale attempt" },
+      { ...decision, task_id: "different", note: "unrelated task" },
+    ] }) };
+  });
+  const note = (await recoveryNote(cfg, session, { tasks, working: null })).hookSpecificOutput.additionalContext;
+  assert.match(note, /tsk_one .*Reviewer feedback: Review tsk_one/);
+  assert.match(note, /tsk_two .*Reviewer feedback: Review tsk_two/);
+  assert.match(note, /tsk_three .*Review status unknown/);
+  assert.match(note, /tsk_denied .*Review status unknown/);
+  assert.doesNotMatch(note, /stale attempt|unrelated task|tsk_other/);
+  assert.deepEqual(Object.fromEntries(fetched), { tsk_one: 2, tsk_two: 1, tsk_three: 2, tsk_denied: 1 });
+});
+
+test("recovery does not substitute branch notes when the assigned task cannot be verified", async t => {
+  const old = process.env.MEMRO_TASK_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.MEMRO_TASK_ID;
+    else process.env.MEMRO_TASK_ID = old;
+  });
+  process.env.MEMRO_TASK_ID = "tsk_unavailable";
+  const session = "codex:unavailable";
+  writeState(session, { repo: "shop", branch: "unrelated" });
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    paths.push(new URL(url).pathname);
+    return { ok: false, status: 503 };
+  });
+  const note = (await recoveryNote(cfg, session)).hookSpecificOutput.additionalContext;
+  assert.match(note, /Review status unknown.*task show tsk_unavailable/);
+  assert.ok(!paths.includes("/coordination/working-memory"));
+});
+
+test("recovery uses the current Git branch and distinguishes the same uncommitted file across worktrees", async t => {
+  const old = process.env.MEMRO_TASK_ID;
+  delete process.env.MEMRO_TASK_ID;
+  t.after(() => { if (old !== undefined) process.env.MEMRO_TASK_ID = old; });
+  const { workingKey } = await import("../src/hook.js");
+  const parent = fs.mkdtempSync(path.join(TEST_DIR, "recovery-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true, maxRetries: 10 }));
+  const main = path.join(parent, "main-tree"), other = path.join(parent, "review-tree");
+  fs.mkdirSync(main);
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+  git(main, "init", "-q", "-b", "main");
+  git(main, "remote", "add", "origin", "git@github.com:acme/shop.git");
+  git(main, "config", "user.email", "t@t"); git(main, "config", "user.name", "t");
+  git(main, "commit", "-qm", "base", "--allow-empty");
+  git(main, "worktree", "add", "-q", "-b", "review", other);
+  const session = "codex:trees";
+  const state = { repo: "old", branch: "wrong", git_status_cwd: main, active_roots: [main, other] };
+  writeState(session, state);
+  assert.equal(await workingKey(session, main), "shop@main");
+  assert.equal(await workingKey(session, other), "shop@review");
+  assert.equal(await workingKey(session, parent), "", "never guess between children");
+  writeState(session, { ...state, active_roots: [other] });
+  assert.equal(await workingKey(session, parent), "shop@review");
+  git(other, "switch", "-qc", "revised");
+  assert.equal(await workingKey(session, other), "shop@revised");
+  const edits = [main, other].map(dir => {
+    const file = path.join(dir, "invoice.js");
+    fs.writeFileSync(file, "change\n");
+    return locate(file, dir);
+  });
+  fs.writeFileSync(path.join(HOME, ".memro", "hooks", "edits-codex_trees.json"), JSON.stringify(edits));
+  serve(() => ({ lines: [{ kind: "decision", text: "Use integer cents" }] }));
+  const note = (await recoveryNote(cfg, session, { tasks: [], cwd: other })).hookSpecificOutput.additionalContext;
+  assert.equal(calls.find(c => c.route === "/coordination/working-memory").query.get("key"), "shop@revised");
+  assert.match(note, /\[main-tree\] shop\/invoice\.js, \[review-tree\] shop\/invoice\.js/);
+  assert.match(note, /Use integer cents/);
+  git(other, "switch", "--detach", "-q", "HEAD");
+  assert.equal(await workingKey(session, other), "", "no fallback to an old branch on detached HEAD");
+});
+
+test("the recovery file list stays compact and counts omitted paths", async () => {
+  const { recoveryFiles } = await import("../src/hook.js");
+  const file = { checkout: "/one/shop@host", resource: "shop/test.js" };
+  const long = Array.from({ length: 40 }, (_, i) => ({ ...file, resource: "shop/" + "x".repeat(102) + i }));
+  const text = recoveryFiles([file, file, { ...file, checkout: "/two/shop@host" }, ...long]);
+  assert.ok(text.startsWith("[shop] shop/test.js, [shop #2] shop/test.js, "));
+  assert.equal(text.split(", ").length - 1 + Number(text.match(/… (\d+) more$/)[1]), 42);
+  assert.match(text, /… \d+ more$/);
+  assert.ok(text.length <= 920);
+});
