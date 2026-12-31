@@ -88,39 +88,50 @@ priv fn tools_json() -> str {
     "{\"tools\":[{\"name\":\"remember\",\"description\":\"Save a local note.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"maxLength\":10000},\"type\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"}},\"required\":[\"content\"],\"additionalProperties\":false}},{\"name\":\"recall\",\"description\":\"Find local notes by keyword.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"project_id\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":1000000}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"name\":\"get_active_work\",\"description\":\"List local claims.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"name\":\"claim_task\",\"description\":\"Claim a file or task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200}},\"required\":[\"resource\",\"intent\"],\"additionalProperties\":false}},{\"name\":\"release_task\",\"description\":\"Release a lease.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"lease_id\":{\"type\":\"string\"},\"handoff_id\":{\"type\":\"string\"}},\"required\":[\"resource\"],\"additionalProperties\":false}}]}"
 }
 
-priv fn allowed_args(name: str, args: Map<str,std.json.Value>) -> bool {
-    let list = (std.json.Value.parse(tools_json()) ?? return false).get("tools") ?? return false
+priv fn argument_error(name: str, args: Map<str,std.json.Value>) -> str {
+    let list = (std.json.Value.parse(tools_json()) ?? return "Invalid tool or arguments").get("tools") ?? return "Invalid tool or arguments"
     for i in 0..list.len() {
-        let tool = list.at(i) ?? return false
+        let tool = list.at(i) ?? return "Invalid tool or arguments"
         if (tool.get("name") ?? .Null).as_str() != .Some(name.clone()) { continue }
-        let schema = tool.get("inputSchema") ?? return false
-        let props = schema.get("properties") ?? return false
-        let required = schema.get("required") ?? return false
+        let schema = tool.get("inputSchema") ?? return "Invalid tool or arguments"
+        let props = schema.get("properties") ?? return "Invalid tool or arguments"
+        let required = schema.get("required") ?? return "Invalid tool or arguments"
         for j in 0..required.len() {
-            let key = (required.at(j) ?? return false).as_str() ?? return false
-            if !args.contains(key) { return false }
+            let key = (required.at(j) ?? return "Invalid tool or arguments").as_str() ?? return "Invalid tool or arguments"
+            if !args.contains(key) { return "Missing $key" }
         }
         for key in args.keys_view() {
-            let rule = props.get(key) ?? return false
+            let rule = props.get(key) ?? return "Invalid $key"
             if (rule.get("type") ?? .Null).as_str() == .Some("integer") {
-                let n = (args.get(key) ?? .Null).as_u64() ?? return false
-                if n < ((rule.get("minimum") ?? .Null).as_u64() ?? 1) || n > ((rule.get("maximum") ?? .Null).as_u64() ?? 1000000) { return false }
+                let n = (args.get(key) ?? .Null).as_u64() ?? return "Invalid $key"
+                if n < ((rule.get("minimum") ?? .Null).as_u64() ?? 1) || n > ((rule.get("maximum") ?? .Null).as_u64() ?? 1000000) { return "Invalid $key" }
             } else {
                 let text = field(args,key)
                 let limit = if key == "project_id" { 200u64 } else if key == "type" { 40u64 } else { 10000u64 }
-                if text.trim().is_empty() || std.text.char_count(text) > limit { return false }
+                if text.trim().is_empty() || std.text.char_count(text) > limit { return "Invalid $key" }
             }
         }
-        return true
+        if name == "release_task" && args.contains("handoff_id") && !args.contains("lease_id") {
+            return "A handoff receipt requires lease_id"
+        }
+        return ""
     }
-    false
+    "Invalid tool or arguments"
+}
+
+priv fn tool_error(prefix: str, message: str) -> str {
+    "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}]}}"
 }
 
 priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let req = std.json.Value.parse_bytes(bytes) ?? return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    // Invalid envelopes still receive an error. Only a valid request
+    // without an id is a notification.
+    let invalid = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}"
+    if (req.get("jsonrpc") ?? .Null).as_str() != .Some("2.0") { return invalid }
+    let method = (req.get("method") ?? .Null).as_str() ?? return invalid
     let id = (req.get("id") ?? return "").encode()
     let prefix = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
-    let method = (req.get("method") ?? .Null).as_str() ?? ""
     let params = req.get("params") ?? .Null
     if method == "initialize" {
         let requested = (params.get("protocolVersion") ?? .Null).as_str() ?? ""
@@ -133,10 +144,15 @@ priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { s
     if method == "ping" { return "$prefix\"result\":{}}" }
     if method == "tools/list" { return "$prefix\"result\":${tools_json()}}" }
     if method != "tools/call" { return "$prefix\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" }
-    let error = "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Invalid arguments or local coordinator unavailable. Check state before retrying.\"}]}}"
-    let name = (params.get("name") ?? return error).as_str() ?? return error
-    let args = std.json.decode<Map<str,std.json.Value>>((params.get("arguments") ?? std.json.Value.parse("{}") ?? .Null).encode()) ?? return error
-    if !allowed_args(name,args) { return error }
+    let invalid_tool = tool_error(prefix,"Invalid tool or arguments")
+    let name = (params.get("name") ?? .Null).as_str() ?? return invalid_tool
+    let raw = params.get("arguments") ?? .Null
+    let args: Map<str,std.json.Value> = if raw.is_null() { Map.new() } else {
+        std.json.decode<Map<str,std.json.Value>>(raw.encode()) ?? return invalid_tool
+    }
+    let problem = argument_error(name,args)
+    if !problem.is_empty() { return tool_error(prefix,problem) }
+    let error = tool_error(prefix,"Invalid arguments or local coordinator unavailable. Check state before retrying.")
     let server = endpoint(root) ?? return error
     let result = dispatch(server,name,args,session,project)
     if result.is_null() || (name == "remember" && ((result.get("id") ?? .Null).as_str() ?? "").is_empty()) { return error }
@@ -148,11 +164,20 @@ priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.
     let session = "mcp-window:${std.Uuid.v4()?.text()}"
     let data = std.bytes.Bytes.new()
     let line: Vec<u8> = []
+    let cr = false
     loop {
         data.clear()
-        if std.sys.Stdio.read_in(mut data)? == 0 { return 0 }
+        if std.sys.Stdio.read_in(mut data)? == 0 {
+            if !line.is_empty() {
+                let reply = rpc(root,line.view_of(),session,project)
+                if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+            }
+            return 0
+        }
         for b in data.view_of() {
-            if b == 10 {
+            if cr && b == 10 { cr = false; continue }
+            cr = b == 13
+            if cr || b == 10 {
                 let reply = rpc(root,line.view_of(),session,project)
                 if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
                 line = []

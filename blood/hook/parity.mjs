@@ -69,6 +69,32 @@ test("real hook grants and denies the same edits, including after worker loss", 
   }
   if (worker) for (let i=0;timings.length<3 && i<100;i++) await new Promise(r=>setTimeout(r,10));
   if (worker) assert.ok(timings.length>=3,"expected the native transport to reach the worker");
+  // Malformed events compare the standard hook with its accelerated entry point.
+  // The separate, Node-free --hook contract must deny unconfirmed edits.
+  const invoke = (exe, args, input, settings=env) => execFileSync(exe, args, {
+    input, env:settings, cwd:home, encoding:"utf8", timeout:10000,
+  }).trim();
+  const node = input => invoke(process.execPath, [here("../../cli/src/hook.js"), "claude-code"], input);
+  const event = {hook_event_name:"PreToolUse", cwd:home, session_id:a, tool_name:"Edit"};
+  const decision = reply => reply ? deny(reply) : "allow";
+  const standalone = {...env, MEMRO_WORKSPACE:home, PATH:home};
+  const standaloneDecision = input => decision(invoke(process.env.MEMRO_BLOOD_TEST_BINARY, ["--hook"], input, standalone));
+  for (const input of ["{", "null", "[]", "{}", ...[undefined, null, {}, {file_path:""}].map(
+    tool_input => JSON.stringify({...event, tool_input}))]) {
+    assert.equal(invoke(binary, [], input), node(input), input);
+    assert.equal(standaloneDecision(input), "deny", input);
+  }
+  for (const tool_name of ["Edit", "Write", "MultiEdit"]) {
+    for (const session_id of [a,b]) {
+      for (const file_path of ["demo.txt", path.join(home, "demo.txt")]) {
+        const input = JSON.stringify({...event, session_id, tool_name, tool_input:{file_path}});
+        const reference = decision(node(input));
+        assert.equal(reference, session_id === a ? "allow" : "deny");
+        assert.equal(decision(invoke(binary, [], input, nativeWorker ? {...env,PATH:home} : env)), reference, input);
+        assert.equal(standaloneDecision(input), reference, input);
+      }
+    }
+  }
   await stop();
   stops.pop();
   warm = false;

@@ -104,7 +104,8 @@ test("Node and Blood agree on JSON-RPC framing and validation", {timeout:30000},
     tool("recall", {query:"demo", limit:0}), tool("recall", {query:"demo", token_budget:15}),
     tool("claim_task", {resource:"demo", intent:"test", ttl:7201}),
     tool("release_task", {resource:"demo", handoff_id:"test"}),
-    tool("get_active_work", {extra:true}),
+    tool("get_active_work", {extra:true}), tool("remember", null),
+    tool("recall", {query:false}), tool("get_active_work", {'field"名':true}),
   ];
   const ids = [undefined, null, 0, 37, "request-水"];
   for (const id of ids) {
@@ -120,7 +121,12 @@ test("Node and Blood agree on JSON-RPC framing and validation", {timeout:30000},
   }
   // A healthy stream must also answer a final request without a trailing LF.
   lines.push(JSON.stringify(request("last", "ping")));
-  const input = lines.join("\r\n");
+  // Reproducible stream fuzzing. Vary separators and insignificant whitespace
+  // independently of the request fields, keeping the final probe at EOF.
+  let seed = 695;
+  const pick = values => values[(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % values.length];
+  const input = lines.map((line, i) => pick(["", " ", "\t"]) + line +
+    (i === lines.length - 1 ? "" : pick(["\n", "\r", "\r\n"]))).join("");
   const run = (bin, args) => execFileSync(bin, args, {cwd:home, env, input, timeout:10000,
     encoding:"utf8"}).trimEnd().split("\n").map(line => JSON.parse(line));
   const node = run(process.execPath, ["--input-type=module", "-e",
