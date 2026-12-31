@@ -116,21 +116,31 @@ jobs:
           for pkg in model coordinator; do
             (cd "blood/$pkg" && blood pkg fetch && blood --frozen check && blood --frozen test --show-output)
           done
-      - name: Build coordinator and verify SQLite interop and crash recovery
+      - name: Build the release coordinator
         run: |
           set -euo pipefail
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
-          node blood/fault-build.mjs "$RUNNER_TEMP/fault-blood$ext"
-          node blood/interop.mjs "$RUNNER_TEMP/memro-blood$ext" "$RUNNER_TEMP/fault-blood$ext"
+      - name: Generate and run hybrid properties with Blood
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
+          export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/property-fault$ext"
+          cd blood/interop
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen run -- "$MEMRO_BLOOD_FAULT_BINARY"
+          blood --frozen test --engine native --show-output
       - name: Verify both engines under the CLI durability tests
         timeout-minutes: 4
         run: |
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
-          export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/fault-blood$ext"
+          export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/property-fault$ext"
           node --test --test-timeout=60000 cli/test/local-durability.test.js cli/test/local-fast.test.js
 
   model:

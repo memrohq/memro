@@ -1,0 +1,93 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv fn failed(stage: str) -> bool {
+    let _ = dbg("failed at $stage")
+    false
+}
+
+priv fn written(home: str, steps: Vec<u64>, before: Snapshot) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+    let child = std.sys.spawn_io(offline(home),std.sys.SpawnOptions.piped()) ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    let s = ready(home,child.pid()) ?? return { let _ = failed("Blood startup"); .None }
+    if oracle(home,"lock") != .Some("busy") || !claims(s,steps) { return .None }
+    if search(s,"launch") != .Some(["a"]) { return .None }
+    let id = field(call(s,"/memory","{\"content\":\"it's a café 水\",\"project_id\":\"demo\"}"),"id")
+    if id.is_empty() || !preserved(before,snapshot(home) ?? return .None,1) { return .None }
+    if !preserved(before,snapshot(home,true) ?? return .None,0) { return .None }
+    .Some(id)
+}
+
+priv fn scenario(mode: str, notes: str, move ids: Vec<str>, steps: Vec<u64>, site: str) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+    let _ = dbg("$mode $site")
+    let tmp = std.r#test.TempDir.with_prefix("memro-interop-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let home = tmp.path()
+    let dir = tmp.join(".memro") ?? return false
+    let config = std.path.join(dir,"local.json")
+    let fast = "{\"engine\":\"blood\",\"enabled\":true,\"port\":0}"
+    std.sys.Fs.create_dir_mode(dir,448) ?? return false
+    std.sys.Fs.write_atomic(config,fast) ?? return false
+    std.sys.Fs.write_atomic(std.path.join(dir,"credentials.json"),"{\"mode\":\"local\"}") ?? return false
+    let _ = oracle(home,"seed",mode,notes) ?? return false
+    let before = snapshot(home) ?? return failed("initial snapshot")
+    if oracle(home,"lock") != .Some("acquired") { return false }
+    let missing = std.sys.Process.run_status(offline(home)) ?? return false
+    if missing.status != .Code(5) { return false }
+    let _ = oracle(home,"backup") ?? return false
+    if !preserved(before,snapshot(home,true) ?? return false,0) { return false }
+    std.sys.Fs.write_atomic(config,"{\"enabled\":true,\"port\":0}") ?? return false
+    if !node_owns(home) { return failed("Node writer exclusion") }
+    // Killing the Node server can leave a live WAL index on Windows.
+    // Let native SQLite recover and close it before handing off to bsqlite.
+    if !preserved(before,snapshot(home) ?? return failed("SQLite after Node exit"),0) { return failed("Node changed rows") }
+    std.sys.Fs.write_atomic(config,fast) ?? return false
+    let id = written(home,steps,before) ?? return failed("Blood launch, claims or write")
+    let after = snapshot(home) ?? return failed("post-write snapshot")
+    if restart(home,"caf%C3%A9") != .Some([id.clone()]) { return failed("search after restart") }
+    ids.push(id)
+    if oracle(home,"ids") != .Some(std.json.encode(ids)) { return false }
+    if !preserved(after,snapshot(home) ?? return failed("snapshot after restart"),0) { return failed("bytes after restart") }
+    if !crash(home,site) { return failed("SIGKILL at transaction boundary") }
+    let added = if site == "after-commit" { 1u64 } else { 0u64 }
+    if !preserved(after,snapshot(home) ?? return failed("reopen after SIGKILL"),added) { return failed("unexpected committed bytes") }
+    let found = restart(home,"uncommitted") ?? return failed("restart after SIGKILL")
+    if found.len() != added { return failed("recovered search result count") }
+    if added == 1 { ids.push(found[0].clone()) }
+    oracle(home,"ids") == .Some(std.json.encode(ids))
+}
+
+@timeout(ms: 180000)
+test "Node Blood SQLite round trip and recovery" {
+    verify.property(seed: 659, trials: 2, shrink_replays: 0) { mut t =>
+        let notes: Vec<str> = ["[\"a\",\"launch 水\",false,\"0000803f0080ff0000000000\"]",
+                     "[\"b\",\"archived launch\",true,\"0000803f0080ff0000000000\"]"]
+        let ids: Vec<str> = ["a"]
+        let n = t.uint_span(1,8)
+        for i in 0..n {
+            let archived = t.pick(2) == 1
+            let id = "id-$i"
+            let salt = t.pick(1000000)
+            let bits = std.enc.hex_str([t.pick(256).to_u8(),t.pick(256).to_u8()])
+            notes.push("[\"$id\",\"quote ' 水 entry $salt\",$archived,\"${bits}803f0080ff0000000000\"]")
+            if !archived { ids.push(id) }
+        }
+        let steps: Vec<u64> = []
+        let count = t.uint_span(8,24)
+        for _ in 0..count { steps.push(t.pick(9)) }
+        // Randomize order while exercising all crash boundaries in both modes.
+        let sites = ["before-insert","pause","after-commit"]
+        let first = t.pick(3)
+        let payload = "[${std.text.join(notes,",")}]"
+        provide { std.sys.Host } {
+            for mode in ["DELETE","WAL"] {
+                for i in 0..3 {
+                    if !scenario(mode,payload,ids.clone(),steps,sites[(first+i)%3]) { return false }
+                }
+            }
+            true
+        }
+    }
+}

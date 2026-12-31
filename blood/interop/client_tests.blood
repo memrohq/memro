@@ -1,0 +1,65 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv fn command(home: str, program: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 60000000000
+    cmd.env = .Some(["HOME=$home","USERPROFILE=$home","MEMRO_HOME=$home","MEMRO_KEYCHAIN=off",
+        "MEMRO_LOCAL_PORT=0","TMPDIR=$home","TMP=$home","TEMP=$home","PATH=$path","SystemRoot=$root"])
+    cmd
+}
+
+priv struct Server { port: u16, token: str }
+
+priv fn field(row: std.json.Value, key: str) -> str {
+    (row.get(key) ?? return "").as_str() ?? ""
+}
+
+priv fn call(s: Server, route: str, body: str = "", status: u16 = 200) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let url = "http://127.0.0.1:${s.port}$route"
+        let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+        let auth = req.with_bearer(s.token) ?? return .Null
+        let stream = http.HttpStream.open(auth, .{allow_http: true, allow_private_ips: true}) ?? return .Null
+        defer http.HttpStream.close(move stream)
+        if stream.status() != status { return .Null }
+        let text = stream.read_all_text() ?? return .Null
+        std.json.Value.parse(text) ?? .Null
+    }
+}
+
+priv fn ready(home: str, pid: u32, blood: bool = true) -> Option<Server> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let config = std.path.join(home, ".memro/local.json")
+    for _ in 0..500 {
+        std.time.sleep(std.time.Duration { ns: 20000000 })
+        let raw = std.sys.Fs.read_text(config) ?? continue
+        let row = std.json.Value.parse(raw) ?? continue
+        if (row.get("pid") ?? continue).as_u64() != .Some(pid.to_u64()) { continue }
+        let port = (row.get("port") ?? return .None).as_u64() ?? return .None
+        if port == 47817 || port < 1024 || port > 65535 { return .None }
+        let token = field(row, "token")
+        if token.len() < 32 { return .None }
+        let s = Server { port: port.to_u16(), token }
+        let health = call(s, "/health?nonce=abc")
+        if field(health,"proof") != std.enc.hex_str(std.crypto.hmac_sha256(s.token, "abc")) { return .None }
+        if blood && (field(health,"engine") != "blood" || field(health,"search_mode") != "keyword") { return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn oracle(home: str, op: str, arg: str = "", extra: str = "") -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let output = std.sys.Process.run(command(home,"node",["oracle.mjs",op.clone(),arg.clone(),extra.clone()])) ?? return .None
+    .Some(std.text.trim(output.stdout))
+}
+
+priv fn offline(home: str, fault: bool = false) -> std.sys.Command needs { std.sys.Env } {
+    let key = if fault { "MEMRO_BLOOD_FAULT_BINARY" } else { "MEMRO_BLOOD_TEST_BINARY" }
+    command(home, std.sys.Env.var(key) ?? "", ["--offline"])
+}

@@ -1,0 +1,54 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv fn granted(reply: std.json.Value, want: bool) -> bool {
+    (reply.get("granted") ?? return false).as_bool() == .Some(want)
+}
+
+priv fn claims(s: Server, steps: Vec<u64>) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let claim = "/coordination/claim"
+    let handoff = "/coordination/handoff"
+    let release = "/coordination/release"
+    // #668: an explicit stale lease must not consume a replacement or its handoff.
+    let a = "{\"resource\":\"demo/total.js\",\"session_id\":\"A\"}"
+    let b = "{\"resource\":\"demo/total.js\",\"session_id\":\"B\"}"
+    let old = field(call(s,claim,a),"lease_id")
+    if old.is_empty() { return false }
+    let stale = "{\"resource\":\"demo/total.js\",\"session_id\":\"A\",\"lease_id\":\"$old\",\"summary\":\"obsolete\"}"
+    if call(s,release,stale).is_null() || call(s,handoff,stale,404).is_null() { return false }
+    let live = field(call(s,claim,a),"lease_id")
+    if live.is_empty() || live == old || call(s,handoff,stale,404).is_null() { return false }
+    if !granted(call(s,claim,b),false) || field(call(s,claim,a),"lease_id") != live { return false }
+    let current = "{\"resource\":\"demo/total.js\",\"session_id\":\"A\",\"lease_id\":\"$live\",\"summary\":\"current\"}"
+    if call(s,handoff,current).is_null() || call(s,handoff,stale,404).is_null() { return false }
+    if field(call(s,claim,b),"handoff_summary") != "current" { return false }
+    let expiring = "{\"resource\":\"demo/brief.txt\",\"session_id\":\"A\",\"ttl_seconds\":1}"
+    let id = field(call(s,claim,expiring),"lease_id")
+    if id.is_empty() { return false }
+    std.time.sleep(std.time.Duration { ns: 1100000000 })
+    if call(s,handoff,"{\"resource\":\"demo/brief.txt\",\"session_id\":\"A\",\"lease_id\":\"$id\",\"summary\":\"old\"}",404).is_null() { return false }
+    if call(s,handoff,"{\"resource\":\"demo/brief.txt\",\"session_id\":\"A\",\"summary\":\"intent only\"}").is_null() { return false }
+    if field(call(s,claim,"{\"resource\":\"demo/brief.txt\",\"session_id\":\"B\"}"),"handoff_summary") != "intent only" { return false }
+
+    // Compare a generated sequence with a one-resource ownership model.
+    let owner = 3u64
+    for step in steps {
+        let who = step % 3
+        let body = "{\"session_id\":\"s$who\",\"resource\":\"generated/file\"}"
+        if step < 3 {
+            let ok = owner == 3 || owner == who
+            if !granted(call(s,claim,body),ok) { return false }
+            if ok { owner = who }
+        } else if step < 6 {
+            let status = if owner == who { 200u16 } else { 404u16 }
+            if call(s,release,body,status).is_null() { return false }
+            if owner == who { owner = 3 }
+        } else {
+            let expected = if owner == 3 || owner == who { "allow" } else { "block" }
+            if field(call(s,"/coordination/check",body),"decision") != expected { return false }
+        }
+    }
+    true
+}
