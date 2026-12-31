@@ -338,7 +338,10 @@ function syntaxRoles(source, file, deadline) {
 }
 const uses = lang => ({ source, file, patch, deadline }) => {
   const syntax = tokens(source,lang === "py",deadline,lang === "js");
-  if (lang === "js" && process.env.MEMRO_FAST_CONFLICTS === "1") syntax.roles = syntaxRoles(source,file,deadline);
+  if (lang === "js" && process.env.MEMRO_FAST_CONFLICTS === "1") {
+    const roles = syntaxRoles(source,file,deadline);
+    if (roles.size || patch !== null) syntax.roles = roles;
+  }
   return references(syntax,lang,file,patch,deadline);
 };
 export const symbolParsers = [

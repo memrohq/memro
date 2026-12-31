@@ -47,7 +47,8 @@ export function nodeConflicts(cards) {
       const key = JSON.stringify([name,file]);
       if (seen.has(key) || id && same.has(JSON.stringify([name,file,id]))) continue;
       let rank = 0;
-      for (const [use,definition,kind] of caller.uses) {
+      for (const [use,definition,kind,callerFile] of caller.uses) {
+        if (callerFile && callerFile === definition) continue;
         if (name !== use) continue;
         if (part !== "schema") {
           if (!file || file !== definition || !kind) continue;
@@ -78,6 +79,8 @@ export function matchLocal(cards, file = path.join(memroHome(), ".memro", "bin",
       const raw = execFileSync(file, [], { input:JSON.stringify(cards), encoding:"utf8", timeout:150,
         maxBuffer:1048576, env:{SystemRoot:process.env.SystemRoot}, stdio:["pipe","pipe","ignore"] });
       const rows = JSON.parse(raw);
+      // Older binaries ignore the fourth (open caller) column.
+      if (Array.isArray(rows) && !rows.length && cards[0].uses.some(u => u.length === 4)) return nodeConflicts(cards);
       if (Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.length===5 &&
         row.every(part=>typeof part==="string") && ["high","low"].includes(row[4]))) return rows;
     }
@@ -87,9 +90,99 @@ export function matchLocal(cards, file = path.join(memroHome(), ".memro", "bin",
 
 // Agent-supplied text is bounded and kept on one line. This advisory must
 // never replace a lease refusal or cause the caller to skip a normal claim.
-export function symbolWarnings(active, session) {
+export function symbolWarnings(active, session, live = []) {
   const clean = value => String(value).replace(/[^a-zA-Z0-9_:.@/+~-]/g,"?").slice(0,120);
-  return matchLocal(evidence(active,session)).slice(0,3).map(([author,caller,name,file,rank]) =>
-    "Memro possible contract conflict (" + rank + "): " + clean(author) + " changed " +
-    clean(name) + (file ? " in " + clean(file) : "") + " used by " + clean(caller) + ". Verify the caller before landing.");
+  // Uses follow edit order, then held-file order. Attribute results only
+  // to calls that consume them, using the same rule as the matcher.
+  const hits = matchLocal(live).map(row => {
+    const [author, , name, file] = row;
+    const part = live.find(c=>c.who===author)?.changes.find(d=>d[0]===name && d[1]===file)?.[3];
+    const index = live[0].uses.findIndex(([n,f,kind,caller]) =>
+      n===name && f===file && caller!==f && (part!=="result" || kind==="call"));
+    return { row, index, target: live[0].uses[index]?.[3] };
+  });
+  hits.sort((a,b) => a.index - b.index);
+  const rows = hits.map(h=>h.row);
+  const seen = new Set(rows.map(row => JSON.stringify(row.slice(0,4))));
+  if (rows.length < 3) {
+    for (const row of matchLocal(evidence(active,session))) {
+      if (!seen.has(JSON.stringify(row.slice(0,4)))) rows.push(row);
+      if (rows.length >= 3) break;
+    }
+  }
+  return rows.slice(0,3).map(([author,caller,name,file,rank],i) => {
+    const target = hits[i]?.target;
+    return "Memro possible contract conflict (" + rank + "): " + clean(author) + " changed " +
+      clean(name) + (file ? " in " + clean(file) : "") + " used by " + clean(caller) +
+      (target ? " in " + clean(target) : "") + ". Verify the caller before landing.";
+  });
+}
+
+// Supplement committed evidence only for a currently claimed definition.
+// Read the caller in this checkout. Never open a path supplied by a peer,
+// execute repository code, or publish the source in an agent heartbeat.
+export async function liveCallers(active, session, {top, repo, files}) {
+  const cards = evidence(active, session);
+  if (cards.length < 2 || cards[0].repo !== repo || !path.isAbsolute(top)) return [];
+  const held = new Map(), now = Date.now();
+  for (const c of active) {
+    if (!c.session_id || !c.resource?.startsWith(repo + "/") ||
+        (c.expires_at && !(Date.parse(c.expires_at) > now))) continue;
+    if (!held.has(c.session_id)) held.set(c.session_id,new Set());
+    held.get(c.session_id).add(c.resource.slice(repo.length + 1));
+  }
+  const [self,...others] = cards;
+  self.uses = [];
+  for (const peer of others) {
+    peer.uses = [];
+    peer.changes = peer.changes.filter(([,file,,part]) =>
+      ["arguments","result"].includes(part) && held.get(peer.who)?.has(file));
+  }
+  if (!others.some(c => c.changes.length)) return [];
+  const { symbolParsers } = await import("./symbols.js");
+  const { usedInTree } = await import("./symbol-uses.js");
+  const deadline = Date.now() + 60;
+  const root = fs.realpathSync(top);
+  const known = new Map();
+  function safe(file) {
+    if (known.has(file)) return known.get(file);
+    if (known.size >= 80 || Date.now() >= deadline || !file || file.length > 1024 || /[:\\\x00-\x1f]/.test(file) ||
+        file.split("/").some(p => !p || p === ".." || p === "." || p.startsWith("."))) return false;
+    let full = root;
+    try {
+      for (const part of file.split("/")) {
+        full = path.join(full,part);
+        if (fs.lstatSync(full).isSymbolicLink()) return false;
+      }
+      if (!fs.statSync(full).isFile()) full = false;
+    } catch { full = false; }
+    known.set(file,full);
+    return full;
+  }
+  let scanned = 0;
+  const targets = new Set([...files,...(held.get(session) || [])]);
+  for (const file of targets) {
+    if (scanned >= 8 || self.uses.length >= 200 || Date.now() >= deadline) break;
+    if (!/\.(?:[cm]?[jt]sx?|pyi?)$/i.test(file) || !safe(file)) continue;
+    let fd, source;
+    try {
+      fd = fs.openSync(safe(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 65536) continue;
+      const data = Buffer.alloc(stat.size);
+      if (fs.readSync(fd,data,0,stat.size,0) === stat.size) source = data.toString("utf8");
+    } catch { /* a caller may move during an edit */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+    if (!source || source.includes("\0")) continue;
+    scanned++;
+    try {
+      const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)},
+        read:async()=>new Map([[file,source]]), parsers:symbolParsers, deadline });
+      for (const r of rows) {
+        if (r.defined_in) self.uses.push([r.name,r.defined_in,r.kind,r.file]);
+        if (self.uses.length >= 200) break;
+      }
+    } catch { /* retain earlier callers if this file exhausted the deadline */ }
+  }
+  return cards;
 }

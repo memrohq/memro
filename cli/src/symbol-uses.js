@@ -167,7 +167,12 @@ function locals(t, lang, skip, bindings, deadline) {
 
 export function references(t, lang, file, patch, deadline) {
   const { v, line, end } = t;
-  const changed = addedLines(patch);
+  // A local edit check needs calls even on lines outside the diff.
+  const changed = patch === null ? new Set(line) : addedLines(patch);
+  const conditionalEnds = new Set();
+  if (patch === null && lang === "js") {
+    for (let i = 0; i < v.length; i++) if (v[i] === "if" && v[i+1] === "(") conditionalEnds.add(end[i+1]);
+  }
   if (!changed.size) return [];
   const rows = new Map();
   function emit(at, name, kind, spec = "", owner = "") {
@@ -226,7 +231,13 @@ export function references(t, lang, file, patch, deadline) {
     const discarded = close != null && (start === 0 || [";", "{", "}"].includes(v[start-1]) ||
       line[start-1] < line[start] && !["=", "(", ",", "return", "=>"].includes(v[start-1])) &&
       (close+1 === v.length || [";", "}"].includes(v[close+1]) || line[close+1] > line[close]);
-    const kind = call ? (discarded && process.env.MEMRO_FAST_CONFLICTS === "1" ? "statement" : "call") : type ? "type" : member ? "field" : "reference";
+    const liveJS = patch === null && lang === "js";
+    const chained = close != null && (v[close+1] === "." || v[close+1] === "?" && v[close+2] === ".");
+    const consumed = liveJS && (chained || ["&","|","+","-","*","/","%","?","^","<",">"].includes(v[start-1]) ||
+      v[start-1] === "{" && v[start-2] === ">" && /[jt]sx$/i.test(file));
+    const conditional = conditionalEnds.has(start-1) && close != null &&
+      (close+1 === v.length || [";", "}"].includes(v[close+1]) || line[close+1] > line[close]);
+    const kind = call ? ((discarded || conditional) && !consumed && process.env.MEMRO_FAST_CONFLICTS === "1" ? "statement" : "call") : type ? "type" : member ? "field" : "reference";
     const owner = member && binding && !binding.namespace ? binding.name : "";
     emit(i, !member && binding ? binding.name : name, kind, binding?.spec, owner);
   }
@@ -292,6 +303,7 @@ export async function usedInTree({ files, tree, read, parsers, deadline }) {
     const parser = parsers.find(p => p.matches(file));
     if (!parser?.uses) continue; // go.mod may itself be in the diff
     for (const ref of parser.uses({ source, file, patch, deadline })) {
+      if (patch === null && ref.kind !== "call" && ref.kind !== "statement") continue;
       if (ref.lang === "go") {
         ref.dir = packageDir(tree, sources, file, ref.spec);
         if (ref.dir) dirs.add(ref.dir);

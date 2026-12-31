@@ -395,6 +395,14 @@ export function locate(file, cwd = process.cwd()) {
   return { resource, checkout };
 }
 
+export function callerLocation(files, cwd) {
+  const locations = files.map(file => fileLocation(file, cwd));
+  const { top, repo } = locations[0];
+  if (!top || !repo) return null;
+  return { top, repo, files: locations.filter(loc => loc.top === top && loc.repo === repo)
+    .map(loc => loc.resource.slice(repo.length + 1)) };
+}
+
 function fileLocation(file, cwd = process.cwd()) {
   const abs = path.resolve(cwd, file);
   let dir = path.dirname(abs);
@@ -2456,9 +2464,16 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const warnings = ruleWarnings(input, tool, session);
   if (cfg.localOnly && process.env.MEMRO_FAST_CONFLICTS === "1" && !command && TOOLS[tool].files(input).length) {
     try {
-      const { symbolWarnings } = await import("./symbol-conflicts.js");
+      const { symbolWarnings, liveCallers } = await import("./symbol-conflicts.js");
       const active = await call(cfg, "/coordination/active", undefined, session, 300);
-      warnings.push(...symbolWarnings(active.claims || [], session));
+      const claims = active.claims || [];
+      let live = [];
+      try {
+        const files = TOOLS[tool].files(input);
+        const location = callerLocation(files, input.cwd);
+        if (location) live = await liveCallers(claims, session, location);
+      } catch { /* keep published evidence when the working tree is unavailable */ }
+      warnings.push(...symbolWarnings(claims, session, live));
     } catch { /* advisory only, always continue to the lease check */ }
   }
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
