@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,7 +12,7 @@ import { importOffline } from "../src/cli.js";
 const creds = { api_url: "https://api.test", api_key: "memro_sk_test" };
 
 test("upgrading an offline machine moves its memories once, keeping project and date", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
+  const dir = tempDir("memro-upgrade-");
   const file = path.join(dir, "local-memory.json");
   const memories = Array.from({ length: 501 }, (_, i) => ({ id: `m${i}`, content: `fact ${i}`, memory_type: "semantic",
     project_id: i === 0 ? "" : "shop", created_at: "2026-12-25T10:00:00.000Z" }));
@@ -36,7 +37,7 @@ test("upgrading an offline machine moves its memories once, keeping project and 
 });
 
 test("a retry after a failed batch sends only what is left, and everything is backed up", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
+  const dir = tempDir("memro-upgrade-");
   const file = path.join(dir, "local-memory.json");
   fs.writeFileSync(file, JSON.stringify(Array.from({ length: 1200 }, (_, i) => ({ id: `m${i}`, content: `fact ${i}` }))));
   const accepted = [];
@@ -57,7 +58,7 @@ test("a retry after a failed batch sends only what is left, and everything is ba
 });
 
 test("the legacy JSON writer stops before the snapshot and cannot restore accepted rows", async () => {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-stop-")), "local-memory.json");
+  const file = path.join(tempDir("memro-stop-"), "local-memory.json");
   const first = { content: "first" };
   fs.writeFileSync(file, JSON.stringify([first]));
   const accepted = [];
@@ -75,7 +76,7 @@ test("the legacy JSON writer stops before the snapshot and cannot restore accept
 });
 
 test("a failed upload keeps the local file for another try", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-upgrade-"));
+  const dir = tempDir("memro-upgrade-");
   const file = path.join(dir, "local-memory.json");
   fs.writeFileSync(file, JSON.stringify([{ content: "deploys on Tuesdays" }]));
   await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn: async () => ({ ok: false, status: 500, data: { message: "down" } }) }),
@@ -94,7 +95,7 @@ test("with nothing remembered offline it only reports the switch", async () => {
 });
 
 test("offline retries send the same per-memory ID after a lost response (#482)", async () => {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "memro-receipt-")), "local-memory.json");
+  const file = path.join(tempDir("memro-receipt-"), "local-memory.json");
   const id = "c321c1db-1b30-484a-9154-a6bb73055d12";
   fs.writeFileSync(file, JSON.stringify([{ id, content: "Keep this" }]));
   const ids = [];

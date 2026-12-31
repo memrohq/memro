@@ -1,13 +1,13 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-person-"));
+const home = tempDir("memro-person-");
 process.env.MEMRO_HOME = home;
 delete process.env.MEMRO_HUMAN_SESSION_TOKEN;
 const { answer, login, personToken } = await import("../src/person.js");

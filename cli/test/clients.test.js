@@ -1,15 +1,15 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
 // Point every client at a throwaway home before loading the module.
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-cli-"));
+const HOME = tempDir("memro-cli-");
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.env.APPDATA = path.join(HOME, "AppData");

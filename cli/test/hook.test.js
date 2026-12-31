@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
@@ -13,7 +14,7 @@ import { isolateGit } from "../test-support/git-env.js";
 import "../test-support/workspace-env.js";
 
 // Isolate HOME so tests never touch real configs.
-const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-hook-test-"));
+const TEST_DIR = tempDir("memro-hook-test-");
 isolateGit(TEST_DIR);
 const HOME = path.join(TEST_DIR, "home");
 fs.mkdirSync(path.join(HOME, ".memro"), { recursive: true });
@@ -2506,7 +2507,7 @@ test("project: a repo without a remote keeps its project in .memro/project; outs
   assert.equal(fs.readFileSync(path.join(local, ".memro", "project"), "utf8").trim(), first);
   fs.mkdirSync(path.join(local, "sub"));
   assert.equal(projectOf(path.join(local, "sub")), first, "the same project from any folder in the repo");
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "memro-no-repo-"));
+  const outside = tempDir("memro-no-repo-");
   assert.equal(projectOf(outside), "");
   serve(() => ({ granted: true }));
   assert.equal(await handle({ hook_event_name: "PreToolUse", session_id: "proj123456", cwd: outside,
@@ -2828,7 +2829,7 @@ test("task text keeps no secrets: named variables, flags and keys", async () => 
 
 test("after compaction the agent is told its task, uncommitted files and assigned tasks (#492)", async (t) => {
   const oldHome = process.env.MEMRO_HOME;
-  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-"));
+  process.env.MEMRO_HOME = tempDir("memro-recovery-");
   try {
     const session = "claude-code:abc";
     const hooks = path.join(process.env.MEMRO_HOME, ".memro", "hooks");
@@ -2837,7 +2838,7 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     fs.writeFileSync(path.join(hooks, "task-claude-code_abc.txt"), "Fix the inbox");
     writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
-    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "memro-recovery-repo-"));
+    const repo = tempDir("memro-recovery-repo-");
     t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
     const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
     g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
@@ -2893,7 +2894,7 @@ test("only the program a command runs makes it a test run (#491)", () => {
 
 test("in a shared checkout each session is credited only with the files it edited (#491)", () => {
   const oldHome = process.env.MEMRO_HOME;
-  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-own-changes-"));
+  process.env.MEMRO_HOME = tempDir("memro-own-changes-");
   try {
     const hooks = path.join(process.env.MEMRO_HOME, ".memro", "hooks");
     fs.mkdirSync(hooks, { recursive: true });
@@ -2915,7 +2916,7 @@ test("in a shared checkout each session is credited only with the files it edite
 
 test("working memory: a turn adds its goal, a changed test and its last words; the note stays short (ADR 0056)", () => {
   const oldHome = process.env.MEMRO_HOME;
-  process.env.MEMRO_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wm-"));
+  process.env.MEMRO_HOME = tempDir("memro-wm-");
   try {
     const session = "claude-code:wm";
     writeState(session, { wm_pending: [{ kind: "goal", text: "Round totals down" }], test: { command: "npm test", ok: true, at: "t1" }, wm_test_at: "t0" });

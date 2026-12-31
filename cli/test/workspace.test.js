@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import "../test-support/workspace-env.js";
 import { detectWorkspace } from "../src/workspace.js";
 
-const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "memro-workspace-matrix-"));
+const testHome = tempDir("memro-workspace-matrix-");
 process.env.HOME = testHome;
 process.env.USERPROFILE = testHome;
 process.env.MEMRO_HOME = testHome;

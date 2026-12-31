@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -8,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "memro-wake-test-"));
+process.env.HOME = tempDir("memro-wake-test-");
 process.env.USERPROFILE = process.env.HOME;
 const { send, wakeInHerdr, wakeInHerdrResult, wakeInApp } = await import("../src/cli.js");
 const { discoverHerdr } = await import("../src/workspace.js");

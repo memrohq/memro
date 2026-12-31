@@ -1,15 +1,15 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 // Isolate HOME so tests never touch real configs.
-const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-proj-test-"));
+const TEST_DIR = tempDir("memro-proj-test-");
 const HOME = path.join(TEST_DIR, "home");
 const PROJECT_DIR = path.join(TEST_DIR, "my project space"); // Test paths with spaces!
 

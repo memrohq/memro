@@ -1,14 +1,14 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memro-rules-test-")));
+const TEST_DIR = fs.realpathSync(tempDir("memro-rules-test-"));
 process.env.HOME = path.join(TEST_DIR, "home");
 process.env.USERPROFILE = path.join(TEST_DIR, "home");
 const { main } = await import("../src/cli.js");
