@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "../src/child.js";
 import { setTimeout as wait } from "node:timers/promises";
 import { stopCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
