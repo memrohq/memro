@@ -15,7 +15,7 @@ priv fn eligible(raw: std.json.Value) -> bool {
         (tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool == "NotebookEdit")
 }
 
-priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
     if input.len() > 1048576 { return .None }
     let raw = std.json.Value.parse_bytes(input) ?? return .None
     if !eligible(raw) { return .None }
@@ -25,26 +25,29 @@ priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.
     let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return .None
     let desc = std.sys.Fs.read_text(std.path.join(root,".memro/fast-hook.json")) ?? return .None
     let cfg = std.json.Value.parse(desc) ?? return .None
-    let port = (cfg.get("port") ?? return .None).as_u64() ?? return .None
-    if port < 1024 || port == 47817 || port > 65535 { return .None }
-    if field(cfg,"cwd") != field(raw,"cwd") { return .None }
-    let key = std.enc.hex_decode_vec(field(cfg,"key")) ?? return .None
-    if key.len() != 32 { return .None }
-    let nonce = std.sys.Random.bytes(12) ?? return .None
-    let id = std.enc.hex_str(nonce)
-    let aad = "$id/$started/$parent"
-    let sealed = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_seal(key.view_of(),nonce,aad,input,mut sealed) ?? return .None
-    let url = "http://127.0.0.1:$port/edit/$aad"
-    provide { http.TlsNone, http.LiteralLookup } {
-        let req = http.ClientRequest.post(url).with_text_body(std.enc.hex_str(sealed.view_of())).with_timeout(.{connect_ms: 300, headers_ms: 95000, total_ms: 96000})
-        let reply = http.get_text(req,.{allow_http: true, allow_private_ips: true}) ?? return .None
-        let message = std.json.Value.parse(reply) ?? return .None
-        let text = field(message,"output")
-        let mac = std.enc.hex_str(std.crypto.hmac_sha256(key.view_of(),"reply/$id/$text"))
-        if !std.crypto.ct_eq(mac,field(message,"mac")) { return .None }
-        .Some(text)
+    let path = field(cfg,"socket")
+    let pid = (cfg.get("pid") ?? return .None).as_i64() ?? return .None
+    let uid = (cfg.get("uid") ?? return .None).as_u64() ?? return .None
+    if field(cfg,"cwd") != field(raw,"cwd") || !path.starts_with("/tmp/memro-hook-") { return .None }
+    let fd = std.sys.Unix.connect(path) ?? return .None
+    defer { std.sys.Net.close(move fd) ?? () }
+    let peer = std.sys.Unix.peer(fd) ?? return .None
+    if (peer.pid() ?? return .None).to_i64() != pid || peer.uid().to_u64() != uid { return .None }
+    let queue = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut queue) ?? () }
+    std.sys.Poll.register_fd(mut queue,fd.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) ?? return .None
+    std.sys.Net.send(fd,"$started/$parent\n") ?? return .None
+    std.sys.Net.send(fd,input) ?? return .None
+    std.sys.Net.shutdown_write(fd) ?? return .None
+    let response = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if (std.sys.Poll.wait(mut queue,mut events,.Some(96000000000)) ?? return .None) == 0 { return .None }
+        if (std.sys.Net.recv_upto(fd,mut response,65536) ?? return .None) == 0 { break }
+        if response.view_of().len() > 1048576 { return .None }
     }
+    let reply = std.json.Value.parse_bytes(response.view_of()) ?? return .None
+    .Some((reply.get("output") ?? return .None).as_str() ?? return .None)
 }
 
 priv fn script(exe: str) -> Option<str> {

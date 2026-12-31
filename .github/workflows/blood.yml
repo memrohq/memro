@@ -158,7 +158,7 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
-          (cd blood/hook && blood pkg fetch && blood --frozen test && blood --frozen build --release -o "fast-hook$ext")
+          (cd blood/hook && blood --frozen test && blood --frozen build --release -o "fast-hook$ext")
           node --test --test-timeout=90000 blood/hook/parity.mjs
       - name: Verify both engines under the CLI durability tests
         timeout-minutes: 4

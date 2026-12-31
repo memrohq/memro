@@ -26,18 +26,20 @@ test("real hook grants and denies the same edits, including after worker loss", 
   const env = {HOME:home,USERPROFILE:home,MEMRO_HOME:home,MEMRO_LOCAL_PORT:String(port),MEMRO_KEYCHAIN:"off",
     MEMRO_HOOK_WAIT_SECONDS:"0",PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,TMP:home,TEMP:home};
   const here = name => fileURLToPath(new URL(name,import.meta.url));
-  const worker = spawn(process.execPath,[here("worker.mjs")],{cwd:home,env,stdio:["ignore","pipe","inherit","ipc"]});
+  const nativeWorker = process.platform !== "win32";
+  const worker = nativeWorker && spawn(process.execPath,[here("worker.mjs")],{cwd:home,env,stdio:["ignore","pipe","inherit","ipc"]});
   const timings = [];
-  worker.on("message", m=>timings.push(m.policyMs));
-  const stop = () => stopCoordinator(worker);
+  if (worker) worker.on("message", m=>timings.push(m.policyMs));
+  const stop = () => worker && stopCoordinator(worker);
   stops.push(stop);
-  await Promise.race([once(worker.stdout,"data"),once(worker,"exit").then(()=>{throw Error("worker terminated")})]);
+  if (worker) await Promise.race([once(worker.stdout,"data"),once(worker,"exit").then(()=>{throw Error("worker terminated")})]);
   const binary = here(process.platform==="win32"?"fast-hook.exe":"fast-hook");
+  let warm = nativeWorker;
   const run = (native, session, name="demo.txt") => {
     const input = JSON.stringify({session_id:session,hook_event_name:"PreToolUse",tool_name:"Edit",
       cwd:home,tool_input:{file_path:path.join(home,name),old_string:"synthetic",new_string:"sample"}});
     return execFileSync(native?binary:process.execPath,native?[]:[here("../../cli/src/hook.js"),"claude-code"],
-      {input,env,cwd:home,encoding:"utf8",timeout:10000});
+      {input,env:native && warm ? {...env,PATH:home} : env,cwd:home,encoding:"utf8",timeout:10000});
   };
   const a = "11111111-1111-4111-8111-111111111111";
   const b = "22222222-2222-4222-8222-222222222222";
@@ -65,10 +67,11 @@ test("real hook grants and denies the same edits, including after worker loss", 
       console.log({native, median:times[14],p95:times[28]});
     }
   }
-  for (let i=0;timings.length<3 && i<100;i++) await new Promise(r=>setTimeout(r,10));
-  assert.ok(timings.length>=3,"expected the native transport to reach the worker");
+  if (worker) for (let i=0;timings.length<3 && i<100;i++) await new Promise(r=>setTimeout(r,10));
+  if (worker) assert.ok(timings.length>=3,"expected the native transport to reach the worker");
   await stop();
   stops.pop();
+  warm = false;
   assert.equal(deny(run(true,b)),"deny");
   assert.equal(run(true,b,"independent.txt"),"");
   assert.ok((await active()).some(c=>c.resource.endsWith("independent.txt")));
