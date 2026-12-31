@@ -325,6 +325,8 @@ async function nativeSession() {
 
 if (installed) {
   const lite = process.argv.includes("--tools=lite");
-  if (!lite) await nativeSession();
+  // Older launchers can pass the tool probe without supporting the policy.
+  // Keep filtered sessions here. Direct Blood --mcp enforces its own policy.
+  if (!lite && process.env.MEMRO_CONTEXT === undefined) await nativeSession();
   await serveMCP(lite ? "lite" : undefined);
 }

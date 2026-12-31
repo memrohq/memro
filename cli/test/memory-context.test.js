@@ -70,6 +70,13 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   const { serve } = await import("../src/local.js");
   const profile = path.join(home,".memro"), hooks = path.join(profile,"hooks");
   installHookFiles(hooks, { localMCP:true });
+  // Simulate a native launcher that cannot forward the policy switch.
+  // Only instrument the installed copy in this temporary profile.
+  const entry = path.join(hooks,"memro-mcp.mjs");
+  const source = fs.readFileSync(entry,"utf8");
+  const marker = "async function nativeSession() {";
+  assert.ok(source.includes(marker));
+  fs.writeFileSync(entry,source.replace(marker,marker+' throw Error("unexpected native dispatch");'));
   fs.writeFileSync(path.join(profile,"credentials.json"),'{"mode":"local"}');
   server = await serve({ port:0, cloud:null });
   assert.notEqual(server.port,47817);
@@ -86,7 +93,7 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   const other = await save("Memro graph from another project","elsewhere");
   const read = (lite, project_id) => new Promise((resolve,reject) => {
     const child = execFile(process.execPath,[path.join(hooks,"memro-mcp.mjs"),...(lite ? ["--tools=lite"] : [])],{
-      cwd:home,timeout:10000,env:{ ...process.env, MEMRO_CONTEXT:"1", MEMRO_LOCAL_PORT:String(server.port) },
+      cwd:home,timeout:10000,env:{ ...process.env, MEMRO_CONTEXT:"1", MEMRO_BLOOD_MCP:"1", MEMRO_LOCAL_PORT:String(server.port) },
     },(err,out,stderr) => {
       if (/private-canary/.test(out + stderr)) return reject(Error("Private text in MCP diagnostics"));
       if (err) return reject(err);
