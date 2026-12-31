@@ -407,3 +407,40 @@ test("task done stays quiet without working memory and a retry never repeats com
   await assert.rejects(taskCommand([...retry, "--cancel"], opts), /Usage/);
   assert.equal(calls.length, 1);
 });
+
+test("only a confirmed ready named assignment nudges a verified idle pane", async () => {
+  const { wakeAssigned } = await import("../src/cli.js");
+  const { sessionOf } = await import("../src/hook.js");
+  const uuid = "01a24732-f3cc-7442-9e6d-699c4e44c5c0";
+  const to = sessionOf({session_id:uuid},"codex");
+  const machine = os.hostname();
+  const task = { id:"tsk_test", state:"ready", assignee:to, title:"private-canary" };
+  const status = { session_id:to, reason:"idle [herdr main w4:p4@"+machine+"]",
+    status:{ state:"idle",machine,workspace:{kind:"herdr",id:"w4:p4",verified:true} } };
+  const prompts = [];
+  let live = "idle";
+  const run = (bin,args) => {
+    if (args.at(-1) === "list") return JSON.stringify({result:{type:"agent_list",agents:[
+      { agent:"codex",agent_session:{value:uuid},pane_id:"w4:p4",agent_status:live },
+    ]}});
+    prompts.push(args);
+  };
+  const notify = value => wakeAssigned(value,{ lookup:async()=>status,run,has:()=>true });
+  const issue = (args,value,callback=notify) => taskCommand(args,{api:"https://example.invalid",key:"test",
+    fetchImpl:async()=>Response.json(value),out:()=>{},warn:()=>{},onAssigned:callback});
+  await issue(["add","private-canary","--repo","demo","--base","main","--brief","secret","--assign",to],task);
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0].at(-1),/assigned task/i);
+  assert.doesNotMatch(prompts[0].at(-1),/private-canary|secret/);
+  const args = ["assign", task.id, to];
+  await issue(args,task);
+  assert.equal(prompts.length,2);
+  for (const patch of [{state:"queued"},{assignee:"any:codex"},{machine:"wrong"},{attempt:{id:"attempt"}}])
+    await issue(args,{...task,...patch});
+  live = "working";
+  await issue(args,task);
+  live = undefined;
+  await issue(args,task);
+  assert.equal(prompts.length,2);
+  assert.deepEqual(await issue(args,task,async()=>{throw Error("offline");}),task);
+});

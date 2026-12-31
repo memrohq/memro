@@ -25,6 +25,7 @@ type boardTask struct {
 }
 
 var (
+	namedAgent  = regexp.MustCompile(`^[a-z][a-z0-9_-]*:[A-Za-z0-9_-]+$`)
 	boardTaskID = regexp.MustCompile(`^tsk_[a-zA-Z0-9_]{4,}$`)
 	boardPR     = regexp.MustCompile(`^https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9][0-9]*$`)
 )
@@ -153,6 +154,10 @@ func (b boardModel) taskRows() (string, int) {
 		}
 		if t.Assignee != "" {
 			detail = clean(t.Assignee) + " · " + detail
+			kind, _, _ := strings.Cut(t.Assignee, ":")
+			if t.State == "ready" && namedAgent.MatchString(t.Assignee) && !slices.Contains([]string{"any", "key", "person", "sig"}, kind) {
+				detail = "assigned but not started · " + detail
+			}
 		}
 		if boardPR.MatchString(t.Result.PR) {
 			detail = t.Result.PR + " · " + detail

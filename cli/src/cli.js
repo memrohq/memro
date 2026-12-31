@@ -2072,7 +2072,21 @@ async function agentStatus(api, key, to) {
   return res.data?.claims?.find((c) => c.resource === `agents/${to}`);
 }
 
-function promptHerdr(status, to, run, has) {
+// The pane only gets a fixed notification. Pickup and its opt-in stay
+// with the receiving agent, which must check the current assignment.
+export async function wakeAssigned(task, { lookup, run = execFileSync, has = onPath }) {
+  const to = task.assignee;
+  const status = await lookup(to);
+  const meta = status?.status;
+  if (status?.session_id !== to || status.released_at ||
+      (status.expires_at && !(Date.parse(status.expires_at) > Date.now())) ||
+      meta?.workspace?.verified !== true || meta.state !== "idle" ||
+      (task.machine && task.machine.toLowerCase() !== meta.machine?.toLowerCase())) return false;
+  return promptHerdr(status, to, run, has,
+    "Memro has an assigned task for you. Check your current assignments. Keep your existing task and automatic pickup settings.").woke;
+}
+
+function promptHerdr(status, to, run, has, prompt = WAKE) {
   const reason = status?.reason || "";
   const tag = herdrOf(reason).match(/^herdr (\S+) (\S+)@(.+)$/);
   const meta = status?.status;
@@ -2092,7 +2106,7 @@ function promptHerdr(status, to, run, has) {
   const lookup = (where) => {
     const agents = listHerdr(run, where, 15000);
     const agent = herdrAgent(agents, to) || (workspace && sameHerdrProcess(agents, to, workspace, run, where));
-    if (!agent || (agent.agent_status && agent.agent_status !== "idle")) return null;
+    if (!agent || ((prompt !== WAKE || agent.agent_status) && agent.agent_status !== "idle")) return null;
     if (legacy && !agent.agent) return null;
     if (tag && agent.pane_id !== tag[2]) return null;
     return agent.pane_id;
@@ -2119,7 +2133,7 @@ function promptHerdr(status, to, run, has) {
     // submission on another machine, even if the SSH response was lost.
     const pane = lookup(where);
     if (!pane) return refused;
-    run("herdr", [...where, "agent", "prompt", pane, WAKE], { stdio: "ignore", windowsHide: true, timeout: 15000 });
+    run("herdr", [...where, "agent", "prompt", pane, prompt], { stdio: "ignore", windowsHide: true, timeout: 15000 });
     return { woke: true, reason: "" };
   } catch {
     return { woke: false, reason: "Herdr could not confirm the session and workspace; the message stays in the inbox" };
@@ -2750,7 +2764,9 @@ async function runCommand(opts) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key, humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
+      return taskCommand(opts.args, { api, key,
+        onAssigned: task => wakeAssigned(task, { lookup: to => agentStatus(api, key, to) }),
+        humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

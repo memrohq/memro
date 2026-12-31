@@ -60,7 +60,7 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
 /** Parse and execute the public task command against /coordination/tasks. */
 // `session` names the agent running the command, so the server can tell it
 // when a task it handed out is done and tell its worker the review (#492).
-export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log, warn = console.error } = {}) {
+export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log, warn = console.error } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -89,6 +89,18 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     const token = humanToken;
     if (!token) throw new Error("This needs you signed in as yourself: run `npx memro-cli login` (or set MEMRO_HUMAN_SESSION_TOKEN). Agent API keys cannot answer, review or recover tasks.");
     return token;
+  };
+
+  // Assignment is durable before a best-effort wake. Never retry a write
+  // because a terminal was unavailable or its prompt result was ambiguous.
+  const assigned = async (task, expected) => {
+    out(task);
+    if (!onAssigned || !expected || expected !== task?.assignee || expected === session ||
+        !/^[a-z][a-z0-9_-]*:[\w-]+$/i.test(expected) || /^(any|key|person|sig):/i.test(expected) ||
+        task.state !== "ready" || task.attempt || !/^tsk_\w+$/.test(task.id)) return task;
+    try { if (await onAssigned(task)) return task; } catch { /* still assigned */ }
+    warn("Assigned but not started. Check the Tasks tab in memro board.");
+    return task;
   };
 
   if (verb === "add") {
@@ -138,8 +150,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
       options.review ||= "human";
     }
     const task = await call("", { method: "POST", json: { title, ...options } });
-    out(task);
-    return task;
+    return assigned(task, options.assignee);
   }
 
   if (verb === "list") {
@@ -170,8 +181,7 @@ export async function taskCommand(argv, { api, key, cwd = process.cwd(), humanTo
     const result = await call(`/${encodeURIComponent(id)}`, {
       method: "PUT", json: { assignee, ...(machine !== undefined ? { machine } : {}) },
     });
-    out(result);
-    return result;
+    return assigned(result, assignee);
   }
 
   if (verb === "graph") {
