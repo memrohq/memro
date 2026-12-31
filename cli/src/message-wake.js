@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { idleSession } from "./status.js";
 import fs from "node:fs";
 import { spawn } from "./child.js";
 import { deliverToWindow } from "./remote-runner.js";
@@ -9,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const MESSAGE_WAKE = "You have a new Memro message available in your inbox. Keep working on your current task; only change direction if the user explicitly asks you to.";
 
 export async function messageWakeOutcomes(intents = [], runs = [], deliver = deliverToWindow, revalidate = async (run) => run) {
-  const idle = new Map(runs.filter((run) => run.state === "idle" && run.workspace?.verified === true)
+  const idle = new Map(runs.filter((run) => idleSession(run.state) && run.workspace?.verified === true)
     .map((run) => [run.session_id, run]));
   const bySession = new Map();
   for (const item of intents) {
@@ -25,7 +26,7 @@ export async function messageWakeOutcomes(intents = [], runs = [], deliver = del
     let current = null;
     try { current = await revalidate(expected); } catch { /* no prompt was sent */ }
     if (current && current.session_id === expected.session_id && current.run_id === expected.run_id
-        && current.generation === expected.generation && current.state === "idle" && current.workspace?.verified === true) {
+        && current.generation === expected.generation && idleSession(current.state) && current.workspace?.verified === true) {
       try { status = deliver(current, MESSAGE_WAKE)?.status || status; } catch { status = "unknown"; }
     }
     for (const id of ids) outcomes.push({ id, status });

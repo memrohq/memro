@@ -34,7 +34,7 @@ import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook
 import { startConflictMonitor } from "./conflicts.js";
 import { readSeen } from "./inbox-seen.js";
 import { createMessageWakeWorker } from "./message-wake.js";
-import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
+import { currentStatus, idleSession, readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
@@ -257,7 +257,7 @@ const agentsFingerprint = (presence = []) => JSON.stringify(presence
   .map((p) => [p.session, p.status?.state, p.status?.changed_files]));
 
 export function messageWakeTargets(intents = [], runs = [], seenBySession = new Map()) {
-  const idle = new Map(runs.filter((run) => run.state === "idle" && run.workspace?.verified === true)
+  const idle = new Map(runs.filter((run) => idleSession(run.state) && run.workspace?.verified === true)
     .map((run) => [run.session_id, run]));
   const targets = new Set();
   for (const item of intents) {
@@ -422,6 +422,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     let l = alive(leases.get(resource));
     const fresh = !l;
     // A delayed tool must not renew a lease, replace its label or revive history.
+    if (resource === "agents/" + session) status = currentStatus(status);
     if (staleAgent(resource, session, status, l)) return [200, { granted: true, ignored: true }];
     if (l) Object.assign(l, { expires, heartbeat: t, intent: intent || l.intent, status: status || l.status || null, pid: Number(pid) || l.pid || 0, repo_id: repoID || l.repo_id || "", parent_session: parentSession || l.parent_session || "" });
     else add((l = { id: crypto.randomUUID(), resource, session, intent, status, pid: Number(pid) || 0, repo_id: repoID, parent_session: parentSession, created: t, heartbeat: t, expires }));
@@ -919,7 +920,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
   let taskWakeAt = 0;
   const wakeAgents = async () => {
     if (!cloud || closing || wakeBusy || !startsTasks()) return;
-    const runs = c.controllableRuns(machine, {}).filter((run) => run.state === "idle" && run.workspace?.verified === true);
+    const runs = c.controllableRuns(machine, {}).filter((run) => idleSession(run.state) && run.workspace?.verified === true);
     if (!runs.length) return;
     wakeBusy = true;
     await startRunner({ api: cloud.api, key: cloud.apiKey, local: { url: `http://127.0.0.1:${boundPort}`, token }, runs }, "./task-pickup.js");

@@ -24,13 +24,30 @@ function untrackedLines(file) {
 
 export const stateFile = (session) => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), `state-${String(session).replace(/[^\w-]/g, "_")}.json`);
 
+// A terminal can finish a turn while its Memro session is still live.
+// A finished session, in contrast, remains terminal and must never be woken.
+export const idleTurn = state => ["idle", "done", "finished"].includes(state);
+export const idleSession = state => state === "idle" || state === "done";
+
+export function currentStatus(status) {
+  if (!status || typeof status !== "object") return status;
+  let state = status.state;
+  if (state === "done") state = "idle";
+  if (["waiting_for_you", "waiting"].includes(state) &&
+      Date.parse(status.now_at) > Date.parse(status.state_since)) state = "working";
+  if (state === status.state && !(["working","idle"].includes(state) &&
+      status.waiting_reason && status.waiting_reason !== "conflict")) return status;
+  const { request_id, action_digest, approval, ...rest } = status;
+  return { ...rest, state, waiting_reason: state === "working" && status.waiting_reason === "conflict" ? "conflict" : null };
+}
+
 // Compare only stamps from the same session and machine. Older clients have
 // no stamp and keep their existing arrival-order semantics.
 export function staleStatus(current, incoming) {
   if (!Number.isSafeInteger(current?.event_at_ms) || !Number.isSafeInteger(incoming?.event_at_ms)
       || current.machine && incoming.machine && current.machine !== incoming.machine) return false;
   if (incoming.event_at_ms !== current.event_at_ms) return incoming.event_at_ms < current.event_at_ms;
-  return incoming.state === "working" && ["idle", "finished", "stopped", "crashed"].includes(current.state);
+  return incoming.state === "working" && ["idle", "done", "finished", "stopped", "crashed"].includes(current.state);
 }
 
 export function readState(session) {

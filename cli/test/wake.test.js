@@ -319,3 +319,15 @@ test("an idle agent in an Orca terminal on this machine is prompted through Orca
   board("claude-code:ccc5f032", `working · shop — x [/w@${os.hostname()}] [orca term_7@${os.hostname()}]`);
   assert.equal(await wakeInApp("http://api", "k", "claude-code:ccc5f032", run, () => true), "");
 });
+
+test("done and finished Herdr turns are idle only while the session is live",async()=>{
+  const to="claude-code:aaa5f032";
+  const reason = state => state+" [herdr main w1:p2@"+os.hostname()+"]";
+  for (const state of ["idle","done","finished","working","blocked","unknown"]) {
+    board(to,reason("idle"));
+    const h=herdr({agents:{main:[{pane_id:"w1:p2",agent_session:{value:"aaa5f032-9c1e-4b7a"},agent_status:state}]}});
+    assert.equal(await wakeInHerdr("http://api","k",to,h.run,()=>true),["idle","done","finished"].includes(state));
+    board(to,reason("finished"));
+    assert.equal(await wakeInHerdr("http://api","k",to,h.run,()=>true),false);
+  }
+});

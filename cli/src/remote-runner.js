@@ -10,6 +10,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { memroHome } from "./home.js";
 import { execFileSync } from "./child.js";
+import { idleTurn } from "./status.js";
 import { herdrAgent, listHerdr, onPath, orcaCli, runOrca, sameHerdrProcess, t3Installed } from "./workspace.js";
 
 export const REMOTE_RUNNER_ROUTES = Object.freeze({
@@ -94,7 +95,7 @@ const ADAPTERS = {
     if (agent ? agent.pane_id !== id : agents.some((row) => row.pane_id === id && row.agent_session)) {
       return rejected("herdr target identity changed");
     }
-    if (!agent || !["idle", "done"].includes(agent.agent_status)) return null;
+    if (!agent || !idleTurn(agent.agent_status)) return null;
     return submit("herdr", () => run("herdr", [...where, "agent", "prompt", id, text],
       { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", windowsHide: true, timeout: 15_000 }));
   },

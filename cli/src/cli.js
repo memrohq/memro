@@ -12,7 +12,7 @@ import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
 import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, BOARD_COMMAND_TARGETS, installBoardCommand, removeBoardCommand, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
-import { readState } from "./status.js";
+import { readState, idleTurn, idleSession, currentStatus } from "./status.js";
 import { hasPendingMemories, pendingTransfer } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
@@ -1577,11 +1577,26 @@ export function agentRows(claims, local = readState, now = Date.now()) {
     }
     const stamp = Date.parse(c.heartbeat_at || c.created_at) || 0;
     if (item.status && stamp < item.stamp) continue;
-    item.status = { ...c, reason: c.reason || c.intent || c.status?.state || "unknown" };
+    item.status = { ...c, status: currentStatus(c.status), reason: c.reason || c.intent || c.status?.state || "unknown" };
     item.stamp = stamp;
   }
   for (const [session, item] of bySession) {
-    if (item.status || !/^[\w-]+:[\w-]+$/.test(session)) continue;
+    if (!/^[\w-]+:[\w-]+$/.test(session)) continue;
+    const remote = item.status?.status;
+    if (item.status) {
+      // The latest hook can be ahead of a waiting lease during a sync delay.
+      // Use only local lifecycle evidence, never the private tool or task text.
+      if (remote?.state === "waiting_for_you" && remote.machine === os.hostname()) {
+        const { at, status } = local(session);
+        if (status?.machine === remote.machine && status.state === "working" &&
+            Number.isSafeInteger(status.event_at_ms) && Number.isSafeInteger(remote.event_at_ms) &&
+            status.event_at_ms > remote.event_at_ms && Number.isFinite(at) && at <= now && now - at <= 60_000) {
+          item.status.status = currentStatus({ ...remote, state:"working" });
+          item.status.heartbeat_at = new Date(at).toISOString();
+        }
+      }
+      continue;
+    }
     // This is local evidence, never a claim of successful cloud delivery.
     // Only display lifecycle data, even when the cached task is visible.
     if (item.holdHost && item.holdHost.toLowerCase() !== os.hostname().toLowerCase()) continue;
@@ -2080,7 +2095,7 @@ export async function wakeAssigned(task, { lookup, run = execFileSync, has = onP
   const meta = status?.status;
   if (status?.session_id !== to || status.released_at ||
       (status.expires_at && !(Date.parse(status.expires_at) > Date.now())) ||
-      meta?.workspace?.verified !== true || meta.state !== "idle" ||
+      meta?.workspace?.verified !== true || !idleSession(meta.state) ||
       (task.machine && task.machine.toLowerCase() !== meta.machine?.toLowerCase())) return false;
   return promptHerdr(status, to, run, has,
     "Memro has an assigned task for you. Check your current assignments. Keep your existing task and automatic pickup settings.").woke;
@@ -2096,7 +2111,7 @@ function promptHerdr(status, to, run, has, prompt = WAKE) {
   const legacy = !meta?.v && !workspace && !appOf(reason) && /^[\w-]+:[a-f0-9]{12}$/.test(to);
   const host = tag?.[3] || (legacy && whereOf(reason).match(/@([^@]+)$/)?.[1]);
   if (!host) return { woke: false, reason: "this agent has no Herdr workspace" };
-  if (!/^idle\b/.test(reason) || (meta?.state && meta.state !== "idle")) return { woke: false, reason: "the agent is not idle" };
+  if (status?.released_at || !/^(idle|done)\b/.test(reason) || (meta?.state && !idleSession(meta.state))) return { woke: false, reason: "the agent is not idle" };
   if ((meta?.machine && meta.machine !== host) || (status.session_id && status.session_id !== to)
       || (!legacy && (workspace?.kind !== "herdr" || workspace.verified !== true || !workspace.id || workspace.id !== tag[2]))) {
     return { woke: false, reason: "the recorded Herdr workspace is missing, unverified, or does not match the legacy pane tag" };
@@ -2106,7 +2121,7 @@ function promptHerdr(status, to, run, has, prompt = WAKE) {
   const lookup = (where) => {
     const agents = listHerdr(run, where, 15000);
     const agent = herdrAgent(agents, to) || (workspace && sameHerdrProcess(agents, to, workspace, run, where));
-    if (!agent || ((prompt !== WAKE || agent.agent_status) && agent.agent_status !== "idle")) return null;
+    if (!agent || ((prompt !== WAKE || agent.agent_status) && !idleTurn(agent.agent_status))) return null;
     if (legacy && !agent.agent) return null;
     if (tag && agent.pane_id !== tag[2]) return null;
     return agent.pane_id;

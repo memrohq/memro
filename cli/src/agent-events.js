@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { currentStatus } from "./status.js";
 import { createHmac, randomUUID } from "node:crypto";
 
 const states = new Map([
@@ -15,7 +16,7 @@ export function runtimeRows(claims) {
   const rows = new Map();
   for (const c of claims) {
     if (c.machine || !c.session_id || c.resource !== "agents/" + c.session_id) continue;
-    const s = c.status || {};
+    const s = currentStatus(c.status) || {};
     const current = rows.get(c.session_id);
     if (current && (c.released_at || Date.parse(current.updated_at) > Date.parse(c.heartbeat_at))) continue;
     rows.set(c.session_id, {

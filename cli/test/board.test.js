@@ -289,3 +289,26 @@ test("the board names a verified identity and stays quiet about a declared one (
     assert.doesNotMatch(renderAgents(agentRows([lease("codex:s", { trust })]), now), /identity/);
   }
 });
+
+test("a newer tool step clears a wait, but an old step cannot clear a new request", () => {
+  const since = new Date(now-1000).toISOString();
+  const waiting = {state:"waiting_for_you",waiting_reason:"approval",state_since:since,now:"Running tests"};
+  const view = ms => renderAgents(agentRows([lease("codex:agent",{...waiting,now_at:new Date(ms).toISOString()})]),now);
+  assert.match(view(now),/working/);
+  assert.doesNotMatch(view(now),/Waiting  approval|waiting for you/);
+  assert.match(view(now-2000),/Waiting  approval/);
+  assert.match(view(now-1000),/Waiting  approval/);
+  assert.match(renderAgents(agentRows([lease("codex:agent",{state:"done"})]),now),/idle/);
+});
+
+test("a fresh local tool event supersedes an older waiting lease on the same machine",()=>{
+  const machine=os.hostname();
+  const row=lease("codex:wait",{state:"waiting_for_you",machine,waiting_reason:"approval",event_at_ms:now-5000});
+  const view=(host,at)=>renderAgents(agentRows([row],()=>({at,status:{
+    state:"working",machine:host,event_at_ms:at,task:"private-canary",
+  }}),now),now);
+  assert.match(view(machine,now),/working/);
+  assert.doesNotMatch(view(machine,now),/approval|private-canary/);
+  assert.match(view(machine,now-6000),/Waiting  approval/);
+  assert.match(view("a-different-host",now),/Waiting  approval/);
+});

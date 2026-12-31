@@ -42,7 +42,7 @@ function staleWorking(a, now) {
   return a.state === "working" && a.at > 0 && now - a.at > 10 * 60_000;
 }
 
-const legacyStates = /^(working|idle|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
+const legacyStates = /^(working|idle|done|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
 // Use only host metadata. A hold says nothing about the agent's state.
 export function claimMachine(claim) {
   const reason = text(claim.reason || claim.intent);
@@ -67,7 +67,8 @@ function describe(session, { status: claim, files, holdHost }) {
   const local = !claim?.resource && reason.endsWith(" (local hook)");
   const label = untagged(reason);
   const host = (claim && claimMachine(claim)) || holdHost || (local ? os.hostname() : "");
-  const state = (text(status.state) || label.match(legacyStates)?.[1] || "unknown").toLowerCase().replaceAll(" ", "_");
+  const reportedState = (text(status.state) || label.match(legacyStates)?.[1] || "unknown").toLowerCase().replaceAll(" ", "_");
+  const state = reportedState === "done" ? "idle" : reportedState;
   const osName = text(status.platform).toLowerCase();
   const platform = Object.hasOwn(platforms, osName) ? platforms[osName] : "";
   const tags = reason.slice(label.length);

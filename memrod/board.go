@@ -158,6 +158,16 @@ func parseBoard(raw []byte) (boardData, error) {
 		get := func(k string) string { v, _ := fields[k].(string); return v }
 		a := boardAgent{Session: c.Session, Machine: cmp(get("machine"), c.Machine, "this account"), State: cmp(get("state"), "working"),
 			Task: get("task"), Repo: get("repo"), Branch: get("branch"), Now: get("now"), Since: c.Heartbeat}
+		if a.State == "done" {
+			a.State = "idle"
+		}
+		if a.State == "waiting_for_you" || a.State == "waiting" {
+			since, e1 := time.Parse(time.RFC3339Nano, get("state_since"))
+			step, e2 := time.Parse(time.RFC3339Nano, get("now_at"))
+			if e1 == nil && e2 == nil && step.After(since) {
+				a.State = "working"
+			}
+		}
 		var extra struct {
 			Quota   *boardQuota `json:"quota"`
 			Results struct {
