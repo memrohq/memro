@@ -3,7 +3,7 @@
 
 namespace coordinator
 
-priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, pid: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, days: u64, pid: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex(move initial)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
@@ -48,7 +48,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         if id == 7 || id == 8 {
             return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
         }
-        coordinate(dir, id, body, now)
+        coordinate(dir, id, body, now, days)
     }
 }
 
@@ -93,7 +93,8 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } 
         settings.insert("token", string(token))
         settings.insert("machine_id", string(machine))
         if !commit(local, settings) { return 6 }
-        provide { Local(move dir, move token, move machine, move mem, std.os.current_pid().to_u64()) } {
+        let days = retention_days(number(settings, "handoff_retention_days"))
+        provide { Local(move dir, move token, move machine, move mem, days, std.os.current_pid().to_u64()) } {
             http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
         }
         0

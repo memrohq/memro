@@ -36,14 +36,14 @@ function setup(name) {
 }
 
 /** Run `land` in a folder against a fake Memro API; returns what it printed and the API calls. */
-async function land(cwd, { granted = true, active = [], args = [] } = {}) {
+async function land(cwd, { granted = true, active = [], args = [], handoffStatus = 200 } = {}) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
     calls.push({ route: new URL(url).pathname, body: JSON.parse(init.body || "{}") });
     const route = new URL(url).pathname;
-    const data = route.endsWith("/claim") ? { granted, lease_id: "test-lease", holder_session: "land:other", intent: "landing other on main" }
+    const data = route.endsWith("/claim") ? { granted, lease_id: "test-lease", handoff_id: "prior-note", holder_session: "land:other", intent: "landing other on main" }
       : route.endsWith("/active") ? { claims: active } : {};
-    return new Response(JSON.stringify(data), { status: 200 });
+    return new Response(JSON.stringify(data), { status: route.endsWith("/handoff") ? handoffStatus : 200 });
   };
   const out = [];
   const log = console.log;
@@ -71,7 +71,16 @@ test("land fast-forwards main and hands the lease off with a note", async () => 
   assert.equal(r.calls[0].route, "/coordination/claim");
   assert.equal(r.calls[0].body.resource, "land/ok"); // the repo folder's name, as there's no origin
   assert.equal(r.calls.at(-1).body.lease_id, "test-lease");
+  assert.equal(r.calls.at(-1).body.handoff_ack, "prior-note");
   assert.match(r.calls.at(-1).body.summary, /land:a landed a: a change/);
+});
+
+test("a full queue reports the unconfirmed note after the branch landed", async () => {
+  const repo = setup("full-queue");
+  const r = await land(`${repo}-a`, { handoffStatus: 409 });
+  assert.match(r.out, /Landed a on main/);
+  assert.match(r.out, /Could not confirm the landing note .*409/);
+  assert.equal(r.code, 1);
 });
 
 test("a conflict stops the rebase, keeps the lease and shows what landed", async () => {

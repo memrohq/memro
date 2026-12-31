@@ -1547,11 +1547,17 @@ export function agentRows(claims, local = readState, now = Date.now()) {
   return bySession;
 }
 
+function showHandoffCleanup(event) {
+  if (!event?.count || !Number.isFinite(event.at)) return;
+  ui.line(`Offline handoff cleanup removed ${event.count} expired notes on ${new Date(event.at).toISOString().slice(0, 10)} (${event.total} total).`);
+}
+
 /** Use one account snapshot and the same session reconciliation for the board views. */
 async function agents(opts) {
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/active", { key });
   if (!res.ok) throw new Error(`Memro API returned ${res.status}`);
+  if (opts.command === "board") showHandoffCleanup(res.data?.handoff_cleanup);
   const machines = opts.command === "machines";
   const conflicts = opts.command === "conflicts";
   const now = Date.now();
@@ -1959,8 +1965,10 @@ async function land(opts) {
     } catch { /* landing completed; peer notices can retry on their next conflict scan */ }
   }
   const summary = `${session} landed ${branch}: ${git("log", "-1", "--format=%s")}`;
-  await request(api, "/coordination/handoff", { method: "POST", key, json: { resource, session_id: session, lease_id: r.lease_id, summary } });
+  const handoff = await request(api, "/coordination/handoff", { method: "POST", key,
+    json: { resource, session_id: session, lease_id: r.lease_id, handoff_ack: r.handoff_id, summary } });
   console.log(`Landed ${branch} on ${target}.`);
+  if (!handoff.ok) throw new Error(`Could not confirm the landing note (HTTP ${handoff.status}). Check the board before cleanup.`);
   if (opts.done) {
     const active = await request(api, "/coordination/active", { key });
     if (!active.ok) throw new Error(`Couldn't check the live agent board before cleanup (${active.status}); keeping the worktree.`);
@@ -2448,6 +2456,10 @@ async function local(opts) {
     }
   }
   ui.line(`Local coordination: ${settings.enabled ? "on" : "off"}${settings.enabled ? (running ? `, running on 127.0.0.1:${settings.port}` : ", not running (the next edit starts it)") : ""}`);
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(path.dirname(localFile()), "local-state.json"), "utf8"));
+    showHandoffCleanup(state.handoff_cleanup);
+  } catch { /* no local snapshot yet */ }
   if (settings.engine === "blood") ui.warn("Experimental Blood coordinator. Keyword search only. Run memro local on to restore Node.");
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));

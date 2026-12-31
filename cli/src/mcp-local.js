@@ -33,7 +33,7 @@ const tools = [
   tool("claim_task", "Claim a file or task on this machine.", {
     resource: string, intent: string, holder_session, ttl: { type: "integer", minimum: 1, maximum: 7200 },
   }, ["resource", "intent"]),
-  tool("release_task", "Release a claim held by this session.", { resource: string, holder_session }, ["resource"]),
+  tool("release_task", "Release a claim. To confirm a handoff, include lease_id and handoff_id from claim_task.", { resource: string, holder_session, lease_id: string, handoff_id: string }, ["resource"]),
 ];
 
 // Keep injected fields in the schema so clients can validate hook edits.
@@ -206,8 +206,10 @@ async function call(name, args, session, available) {
   validate(name, args, available);
   if (name === "get_active_work") return request("/coordination/active");
   if (name === "claim_task" || name === "release_task") {
+    if (args.handoff_id && !args.lease_id) throw Error("A handoff receipt requires lease_id");
     return request(name === "claim_task" ? "/coordination/claim" : "/coordination/release", {
-      resource: args.resource, session_id: args.holder_session || session, intent: args.intent, ttl_seconds: args.ttl,
+      resource: args.resource, session_id: args.holder_session || session, intent: args.intent, ttl_seconds: args.ttl, lease_id: args.lease_id,
+      ...(args.handoff_id && { handoff_ack: args.handoff_id, status: "completed" }),
     });
   }
   const { projectOf } = await import(installed ? "./memro-hook.mjs" : "./hook.js");

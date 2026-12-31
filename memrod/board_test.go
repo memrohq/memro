@@ -359,3 +359,14 @@ func TestBoardRowsKeepColoursAndQuotaAndStripControlCharacters(t *testing.T) {
 		t.Fatalf("47h and 1s should round up to 48h, shown as 2d, like the CLI: %q", got)
 	}
 }
+
+func TestBoardReportsLocalHandoffCleanup(t *testing.T) {
+	data, err := parseBoard([]byte(`{"handoff_cleanup":{"at":86400000,"count":2,"total":8}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := (boardModel{data: data}).View()
+	if !strings.Contains(view, "Expired handoffs 2 on 1970-01-02 (8 total)") {
+		t.Fatalf("missing cleanup notice: %s", view)
+	}
+}

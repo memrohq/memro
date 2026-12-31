@@ -81,6 +81,16 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   assert.ok(body(board).claims.some(c => c.resource === resource));
   assert.equal(body(released).released, true);
 
+  const holder_session = "codex:feedbeef";
+  const routes = server.coordinator.routes;
+  routes["POST /coordination/handoff"]({ resource, session_id: "other", summary: "one" });
+  const [, , offered] = await run(entry.args, call("claim_task", { resource, intent: "follow up", holder_session }));
+  const { lease_id, handoff_id } = body(offered);
+  assert.ok(lease_id && handoff_id);
+  const [, , confirmed] = await run(entry.args, call("release_task", { resource, holder_session, lease_id, handoff_id }));
+  assert.equal(body(confirmed).released, true);
+  assert.equal(server.coordinator.snapshot().handoffs.length, 0);
+
   const liteLookup = limit => call("recall", { project_id: "duplicates", query: "zirconium", limit });
   const batch = await run([...entry.args, "--tools=lite"], liteLookup(), liteLookup(50));
   const short = body(batch.at(-2)), page = body(batch.at(-1));

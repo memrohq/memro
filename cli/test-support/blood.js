@@ -9,7 +9,7 @@ import { spawn } from "../src/child.js";
 import { ensureBackup } from "../src/local-fast.js";
 import { lightDatabase, openLightStore } from "../src/light-store.js";
 
-export async function startBlood(home, failSave, stops) {
+export async function startBlood(home, failSave, stops, settings = {}) {
   const dir = path.join(home, ".memro");
   const file = path.join(dir, "local-memory.json");
   const cfg = path.join(dir, "local.json");
@@ -17,7 +17,7 @@ export async function startBlood(home, failSave, stops) {
   if (!fs.existsSync(lightDatabase(file))) openLightStore(file).close();
   await ensureBackup(lightDatabase(file));
   fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
-  fs.writeFileSync(cfg, '{"enabled":true,"engine":"blood"}');
+  fs.writeFileSync(cfg, JSON.stringify({ ...settings, enabled: true, engine: "blood" }));
   if (failSave) fs.writeFileSync(fault, "");
   else fs.rmSync(fault, { force: true });
   const bin = process.env[failSave ? "MEMRO_BLOOD_FAULT_BINARY" : "MEMRO_BLOOD_TEST_BINARY"];

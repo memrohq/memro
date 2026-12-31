@@ -1863,14 +1863,30 @@ async function releaseFiles(cfg, session, { all = false, note = "", ending } = {
   const held = claims.filter((c) => c.session_id === session && (all || !/^(agents|plans)\//.test(c.resource))).map((c) => c.resource);
   // Files this turn edited whose short holds already ran out still get the note
   // (the server records a handoff without an active lease).
-  const resources = [...new Set([...held, ...(note ? readTouched(session) : [])])];
+  const touched = readTouched(session);
+  const resources = [...new Set([...held, ...(note ? touched.map(touchedResource) : [])])];
+  const offers = new Map(touched.filter(item => item?.handoff_ack).map(item => [item.resource, item]));
   writeTouched(session, []);
-  await Promise.all(resources.map((resource) =>
-    // A file handed off with a note shows the note to the next agent that claims it.
-    (note && !resource.startsWith("agents/")
-      ? call(cfg, "/coordination/handoff", { resource, session_id: session, summary: note })
-      : Promise.reject()).catch(() =>
-      call(cfg, "/coordination/release", { resource, session_id: session, status: "completed" })).catch(() => {})));
+  let conflicts = 0;
+  await Promise.all(resources.map(async resource => {
+    const offer = offers.get(resource);
+    // A delayed Stop must never downgrade a receipt to a resource-only
+    // handoff against a replacement lease, even in the same session.
+    const target = { resource, session_id: session, ...(offer && { lease_id: offer.lease_id }) };
+    const receipt = offer && !ending ? { handoff_ack: offer.handoff_ack } : {};
+    if (note && !resource.startsWith("agents/")) {
+      try {
+        await call(cfg, "/coordination/handoff", { ...target, ...receipt, summary: note });
+        return;
+      } catch (err) {
+        // A full queue must not silently discard a new note. Leave the
+        // previous offer unconsumed if publishing the next one failed.
+        if (err?.status === 409) conflicts++;
+      }
+    }
+    await call(cfg, "/coordination/release", { ...target, ...(!note && receipt), status: "completed" }).catch(() => {});
+  }));
+  if (conflicts) return `Memro: ${conflicts} ${conflicts === 1 ? "handoff note was" : "handoff notes were"} declined. Check the file holders and pending handoffs.`;
 }
 
 /** End only a locally published session whose verified adapter positively says
@@ -1950,6 +1966,8 @@ export function ownChanges(files, session, checkout, mergeBase = "") {
 }
 
 const touchedFile = (session) => path.join(memroHome(), ".memro", "hooks", `touched-${session.replace(/[^\w-]/g, "_")}.json`);
+// Old hooks wrote only resource strings. Keep receipts just for this turn.
+const touchedResource = item => typeof item === "string" ? item : item.resource;
 const readTouched = (session) => { try { return JSON.parse(fs.readFileSync(touchedFile(session), "utf8")); } catch { return []; } };
 function writeTouched(session, list) {
   try {
@@ -2202,9 +2220,10 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
         return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
           reason: startTask(next, session, note) };
       }
-      await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
+      const declined = await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
       const waiting = taskNotice(tasks.filter(t => !stale.has(t.id)), session);
-      return waiting ? { systemMessage: waiting } : null;
+      const notice = [declined, waiting].filter(Boolean).join("\n");
+      return notice ? { systemMessage: notice } : null;
     }
     const earlier = [...new Set([...(event === "UserPromptSubmit" ? readRules(input.cwd) : []), ...(older || []).map((r) => r.text)])]
       .filter((r) => !stated.some((s) => r === s.replace(/\s+/g, " ").trim()));
@@ -3049,7 +3068,13 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   if (ours(r)) {
     if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
-    if (!touched.includes(resource)) writeTouched(session, [...touched, resource]);
+    const previous = touched.find(item => touchedResource(item) === resource);
+    if (r.handoff_id && r.lease_id) {
+      const offer = { resource, lease_id: r.lease_id, handoff_ack: r.handoff_id };
+      writeTouched(session, [...touched.filter(item => touchedResource(item) !== resource), offer]);
+    } else if (previous?.lease_id && r.lease_id && previous.lease_id !== r.lease_id) {
+      writeTouched(session, [...touched.filter(item => touchedResource(item) !== resource), resource]);
+    } else if (!previous) writeTouched(session, [...touched, resource]);
     const edits = readEdits(session);
     const edit = edits.find(e => e.resource === resource && e.checkout === checkout) || { resource, checkout };
     // The tool may write and commit before PostToolUse. Its starting
@@ -3058,7 +3083,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     if (!edits.includes(edit)) edits.push(edit);
     writeEdits(session, edits);
     const note = r.handoff_summary;
-    if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${note}`)) {
+    if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${r.handoff_id || note}`)) {
       return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
     }
     return null;

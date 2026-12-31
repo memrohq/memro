@@ -30,3 +30,16 @@ test "index retains term frequencies" {
 test "disk timestamps retain milliseconds" {
     assert iso(1760000000007) == "2025-10-09T08:53:20.007Z"
 }
+
+test "handoff order skips own notes and other resources" {
+    let s: Snapshot = .{}
+    s.handoffs.push([string("a"), new_note("B","own","0",100)])
+    s.handoffs.push([string("b"), new_note("A","other","1",100)])
+    s.handoffs.push([string("a"), new_note("A","first","2",100)])
+    s.handoffs.push([string("a"), new_note("A","second","3",100)])
+    let offer = offered_note(s,"a","B") ?? .Null
+    assert note_field(offer, "id") == "2"
+    assert note_field(offer, "summary") == "first"
+    assert retention_days(0) == 30
+    assert retention_days(2) == 2
+}

@@ -186,6 +186,25 @@ selecting OpenAI or Voyage sends existing notes, new notes and queries to that
 provider and may incur charges. The coordinator needs the corresponding
 environment variable. Light does not write the key to its search settings.
 
+### Offline file handoffs
+
+When several agents leave notes on one file, the next fresh claim gets
+the oldest pending note from a different session. Notes survive a restart.
+The edit hook confirms receipt at the end of the turn. With the local MCP
+tools, pass the returned `lease_id` and `handoff_id` to `release_task` with
+the same resource to acknowledge the note. An interruption can cause
+a note to appear again.
+
+Each resource holds up to 64 pending notes. A full queue rejects a new
+handoff unless the same operation acknowledges a note to make room.
+Old notes expire after 30 days by default. To change this, set
+`handoff_retention_days` to an integer from 1 to 36500 in
+`~/.memro/local.json` and restart the coordinator when agents are idle.
+The next coordination activity removes expired notes. `memro local status`
+and `memro board` show the most recent cleanup date, the number removed
+and the running total. Older notes without a timestamp start their
+retention period at upgrade.
+
 ### Preview the single-user Docker server
 
 Use this for the Go API, local PostgreSQL and a persistent task board.

@@ -249,12 +249,12 @@ function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, pl
     ...(parent_session ? { parent_session } : {}) };
 }
 
-export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, onChange = () => {}, onMessages = () => {}, isProcessAlive = (pid) => {
+export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, handoffRetentionDays, onChange = () => {}, onMessages = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
   const leases = new Map(); // resource → lease
   const below = new Map(); // folder → resources held inside it, so overlap checks cost one lookup per level
-  const handoffs = new Map(); // resource → { summary, from }
+  const handoffs = new Map(); // normalized resource → ordered, unacknowledged notes
   let history = Array.isArray(initial.history) ? initial.history.filter((item) => now() - Date.parse(item.released_at || 0) < 7 * 24 * 60 * 60 * 1000).slice(-500) : [];
   let events = Array.isArray(initial.events) ? initial.events.slice(-MAX_EVENTS) : [];
   let remote = { presence: [], intents: [], project_repo_ids: [] };
@@ -293,7 +293,53 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   };
   const alive = (l) => (l && l.expires > now() ? l : (l && drop(l.resource), null));
   for (const l of initial.leases || []) if (l.expires > now()) add({ ...l });
-  for (const [r, h] of initial.handoffs || []) handoffs.set(r, h);
+  const days = Number.isInteger(handoffRetentionDays) && handoffRetentionDays > 0 && handoffRetentionDays <= 36500 ? handoffRetentionDays : 30;
+  const retention = days * 86400000;
+  let cleanup = initial.handoff_cleanup, nextExpiry = Infinity;
+  let pendingCleanup = false;
+  function appendNote(resource, note) {
+    if (!handoffs.has(resource)) handoffs.set(resource, []);
+    handoffs.get(resource).push(note);
+    nextExpiry = Math.min(nextExpiry, note.created + retention);
+  }
+  // The old snapshot already used [resource, note] pairs. Keep that shape,
+  // allowing repeated resources, and give undated notes a full retention period.
+  for (const [resource, h] of initial.handoffs || []) {
+    appendNote(resource, { ...h, id: h.id || crypto.randomUUID(), created: h.created ?? now() });
+    if (!h.id || h.created == null) pendingCleanup = true;
+  }
+  function expireNotes() {
+    const at = now();
+    if (at < nextExpiry) return;
+    let count = 0;
+    nextExpiry = Infinity;
+    for (const [key, queue] of handoffs) {
+      const kept = queue.filter(h => h.created + retention > at);
+      count += queue.length - kept.length;
+      if (kept.length) handoffs.set(key, kept);
+      else handoffs.delete(key);
+      for (const h of kept) nextExpiry = Math.min(nextExpiry, h.created + retention);
+    }
+    if (count) {
+      cleanup = { at, count, total: (cleanup?.total || 0) + count, days };
+      pendingCleanup = true;
+      changed(null);
+    }
+  }
+  // Validate before touching either the lease or the queue. A release by
+  // ID alone (administrative cleanup) is never a receipt.
+  function finishNotes(resource, lease, leaseID, ack, note) {
+    expireNotes();
+    const queue = handoffs.get(resource) || [];
+    const index = ack == null ? -1 : queue.findIndex(h => h.id === ack);
+    if (ack != null && (!leaseID || lease?.id !== leaseID || lease.handoff_id !== ack || index < 0)) {
+      return [409, "Handoff receipt does not match the live offer"];
+    }
+    if (note && queue.length - Number(index >= 0) >= 64) return [409, "Handoff queue is full"];
+    if (index >= 0) queue.splice(index, 1);
+    if (!queue.length) handoffs.delete(resource);
+    if (note) appendNote(resource, note);
+  }
   const live = () => {
     for (const l of [...leases.values()]) {
       if (l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid)) {
@@ -367,8 +413,12 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     }
     if (fresh || intent || status) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
-    const h = handoffs.get(resource);
-    if (fresh && h && h.from !== session) Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from });
+    expireNotes();
+    const h = fresh && handoffs.get(resource)?.find(note => note.from !== session);
+    if (h) {
+      l.handoff_id = h.id;
+      Object.assign(out, { handoff_summary: h.summary, handoff_from: h.from, handoff_id: h.id });
+    }
     // Other machines are advisory: their checkouts only meet at merge time.
     const elsewhere = remote.presence.filter((p) =>
       p.session !== session && (!l.repo_id || p.repo_id === l.repo_id) && overlaps(p.resource, resource));
@@ -376,7 +426,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, out];
   }
 
-  function release({ resource, session_id: session = "default", lease_id: leaseID }) {
+  function release({ resource, session_id: session = "default", lease_id: leaseID, handoff_ack: ack, status }) {
     // `memro release` frees a stuck file by the lease ID that /active listed, as the cloud does.
     const byID = leaseID && !resource && live().find((l) => l.id === leaseID);
     if (byID) ({ resource, session } = byID);
@@ -386,6 +436,11 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     // a replacement lease, even if the same session reclaimed the resource.
     if (!l || l.session !== session || (leaseID != null && l.id !== leaseID)) {
       return [404, "Active lease not found or not owned by caller"];
+    }
+    if (status === "completed" && ack != null) {
+      if (byID) return [409, "Handoff receipt requires a resource"];
+      const error = finishNotes(resource, l, leaseID, ack);
+      if (error) return error;
     }
     if (resource.startsWith("agents/") && l.status && ["finished", "stopped", "crashed"].includes(l.status.state)) {
       history = [...history.filter((item) => item.resource !== resource), {
@@ -399,7 +454,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, { released: true, resource }];
   }
 
-  function handoff({ resource, session_id: session = "default", lease_id: leaseID, summary = "" }) {
+  function handoff({ resource, session_id: session = "default", lease_id: leaseID, handoff_ack: ack, summary = "" }) {
     resource = normalize(resource);
     if (!resource) return [400, "resource is required"];
     const l = alive(leases.get(resource));
@@ -409,13 +464,15 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       return [404, "Active lease not found or not owned by caller"];
     }
     if (l && l.session !== session) return [409, "Resource is held by another agent or session"];
+    const error = finishNotes(resource, l, leaseID, ack, { summary, from: session, id: crypto.randomUUID(), created: now() });
+    if (error) return error;
     drop(resource);
-    handoffs.set(resource, { summary, from: session });
     changed(session);
     return [200, { handed_off: true, resource }];
   }
 
   function active() {
+    expireNotes();
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
     const finished = history.filter(h => !h.resumed).map((h) => ({ lease_id: h.lease_id, agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
@@ -427,7 +484,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       ...(p.status ? { status: p.status } : {}),
     }));
     localIntents = localIntents.filter((m) => Date.parse(m.expires_at) > now());
-    return [200, { claims: [...local, ...finished, ...others], intents: [...remote.intents, ...localIntents] }];
+    return [200, { ...(cleanup && { handoff_cleanup: cleanup }), claims: [...local, ...finished, ...others], intents: [...remote.intents, ...localIntents] }];
   }
 
   function addEvents({ events: list = [] }) {
@@ -541,14 +598,19 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     }
   }
 
-  const snapshot = () => { trimHistory(); return { leases: live(), history, handoffs: [...handoffs], events: events.slice() }; };
+  const snapshot = () => {
+    trimHistory();
+    const notes = [...handoffs].flatMap(([r, queue]) => queue.map(h => [r, h]));
+    return { leases: live(), history, handoffs: notes, ...(cleanup && { handoff_cleanup: cleanup }), events: events.slice() };
+  };
   const setSyncMode = (mode) => {
     if (mode !== "fast" && mode !== "batch") return;
     if (mode === syncMode) return;
     syncMode = mode;
     changed(null);
   };
-  return { routes, syncPayload, controllableRuns, adopt, endSession, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
+  return { routes, pendingCleanup: () => pendingCleanup, saved: () => { pendingCleanup = false; },
+    syncPayload, controllableRuns, adopt, endSession, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
     projectRepoIDs: () => remote.project_repo_ids || [] };
 }
 
@@ -625,6 +687,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
         const dir = fs.openSync(path.dirname(file), "r");
         try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
       }
+      c.saved();
       return true;
     } catch {
       try { fs.unlinkSync(tmp); } catch { /* not created, or already renamed */ }
@@ -638,6 +701,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
   const c = createCoordinator({
     shareIntents: settings.share_intents !== false,
     initial: saved,
+    handoffRetentionDays: settings.handoff_retention_days,
     onChange: (session) => {
       saveTimer ||= setTimeout(save, 200);
       if (session !== null) {
@@ -753,7 +817,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       // A renewal can change the expiry without firing onChange. Check
       // the actual reply, not the debounce timer. Denied and stale probes
       // made no promise and should stay off the synchronous write path.
-      if (code === 200 && (out?.released || out?.handed_off || (out?.granted && out.lease_id)) && !save()) {
+      if (code === 200 && (c.pendingCleanup() || out?.released || out?.handed_off || (out?.granted && out.lease_id)) && !save()) {
         return send(503, { message: "Could not confirm local coordination state. Check disk space and active holds before retrying." });
       }
       send(code, out);
