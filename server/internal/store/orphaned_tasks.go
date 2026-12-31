@@ -20,17 +20,30 @@ const liveIn = `(%[1]s.scope_key = t.scope_key OR (t.scope_key LIKE 'team:%%' AN
 
 // OrphanedTasks lists open tasks named to an agent session (not a person or
 // any:<tool>) that an agent created, unchanged for grace, whose assignee has
-// neither a live status lease nor fresh synced presence in the task's scopes,
+// no live claim, recent hook activity, synced presence or task work in scope,
+// including results from a session whose status lease has already ended,
 // and that were not reported since they last changed.
 func (s *Store) OrphanedTasks(ctx context.Context, grace time.Duration, limit int) ([]OrphanedTask, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT t.id, t.scope_key, t.title, t.assignee, t.created_by->>'session'
 		FROM coordination_tasks t
-		WHERE t.state IN ('ready', 'queued', 'blocked') AND t.assignee ~ '^[a-z][a-z0-9_-]*:[^:]' 
+		WHERE t.state IN ('ready', 'queued', 'blocked') AND t.assignee ~ '^[a-z][a-z0-9_-]*:[^:]'
 		  AND t.assignee NOT LIKE 'any:%' AND t.assignee NOT LIKE 'person:%' AND t.assignee NOT LIKE 'key:%'
 		  AND t.created_by->>'kind' = 'agent' AND COALESCE(t.created_by->>'session', '') LIKE '%:%'
 		  AND t.updated_at < NOW() - make_interval(secs => $1)
-		  AND NOT EXISTS (SELECT 1 FROM coordination_leases l WHERE l.resource = 'agents/' || t.assignee
-		      AND l.released_at IS NULL AND l.expires_at > NOW() - make_interval(secs => $1) AND `+sprintfLive("l")+`)
+		  AND NOT EXISTS (SELECT 1 FROM coordination_leases l WHERE `+sprintfLive("l")+`
+		      AND ((l.resource = 'agents/' || t.assignee AND l.released_at IS NULL
+		            AND l.expires_at > NOW() - make_interval(secs => $1))
+		        OR (l.holder_session = t.assignee AND
+		           ((l.released_at IS NULL AND l.expires_at > NOW())
+		             OR l.heartbeat_at > NOW() - make_interval(secs => $1)))))
+		  AND NOT EXISTS (SELECT 1 FROM coordination_activity a WHERE a.session = t.assignee
+		      AND a.created_at > NOW() - make_interval(secs => $1) AND `+sprintfLive("a")+`)
+		  AND NOT EXISTS (SELECT 1 FROM coordination_events h WHERE h.session = t.assignee
+		      AND h.tool <> '' AND h.tool <> 'server' AND h.outcome NOT IN ('conflict-pair-notified','symbol-conflict-notified','person-conflict-notified')
+		      AND h.created_at > NOW() - make_interval(secs => $1) AND `+sprintfLive("h")+`)
+		  AND NOT EXISTS (SELECT 1 FROM coordination_task_events w WHERE w.actor->>'session' = t.assignee
+		      AND w.actor->>'kind' = 'agent' AND w.occurred_at > NOW() - make_interval(secs => $1)
+		      AND `+sprintfLive("w")+`)
 		  AND NOT EXISTS (SELECT 1 FROM coordination_presence p WHERE p.session = t.assignee
 		      AND p.updated_at > NOW() - make_interval(secs => $1) AND `+sprintfLive("p")+`)
 		  AND NOT EXISTS (SELECT 1 FROM coordination_task_events e WHERE e.task_id = t.id AND e.event_type = 'assignee_gone'

@@ -65,3 +65,51 @@ func TestOrphanedTasksTellTheCreator(t *testing.T) {
 		t.Fatalf("reported again: %d", reported(gone))
 	}
 }
+
+func TestOrphanedTasksRespectRecentWork(t *testing.T) {
+	e := setup(t)
+	key := e.personalKey(e.person(""))
+	const lead = "claude-code:dispatcher"
+	ids := map[string]string{}
+	for _, name := range []string{"tool", "commit", "file", "released", "hook", "quiet"} {
+		code, b := taskCall(e, key, lead, "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": "Review " + name, "brief": "b", "assignee": "codex:" + name, "allow_duplicate": true})
+		e.must(201, code, b, "create")
+		var task struct{ ID string }
+		if err := json.Unmarshal(b, &task); err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = task.ID
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := e.st.Pool.Exec(t.Context(), sql, ids["quiet"]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range ids {
+		if _, err := e.st.Pool.Exec(t.Context(), `UPDATE coordination_tasks SET updated_at=NOW()-interval '2 hours' WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO coordination_activity(scope_key,session,kind,text,created_at)
+  SELECT scope_key,'codex:tool','step','editing',NOW() FROM coordination_tasks WHERE id=$1
+  UNION ALL SELECT scope_key,'codex:quiet','step','old',NOW()-interval '31 minutes' FROM coordination_tasks WHERE id=$1
+  UNION ALL SELECT 'other:'||scope_key,'codex:quiet','step','other account',NOW() FROM coordination_tasks WHERE id=$1`)
+	exec(`INSERT INTO coordination_events(scope_key,agent_id,session,tool,outcome,holder)
+  SELECT scope_key,'agent','codex:hook','codex','claim-blocked','codex:quiet' FROM coordination_tasks WHERE id=$1`)
+	exec(`INSERT INTO coordination_task_events(id,task_id,scope_key,who,event_type,actor,note)
+  SELECT 'evt_'||id,id,scope_key,'codex:commit','main_updated','{"kind":"agent","session":"codex:commit"}','1a2b3c4' FROM coordination_tasks WHERE id=$1`)
+	exec(`INSERT INTO coordination_leases(id,scope_key,resource,holder_agent_id,holder_session,expires_at,released_at)
+  SELECT gen_random_uuid(), scope_key, 'memro/'||n, 'agent', 'codex:'||n, NOW()+interval '10 minutes',
+    CASE WHEN n='released' THEN NOW() END FROM coordination_tasks CROSS JOIN (VALUES ('file'),('released')) names(n) WHERE id=$1`)
+	api.ReportOrphanedTasks(e.api, t.Context(), 30*time.Minute)
+	for name, id := range ids {
+		var reported bool
+		if err := e.st.Pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM coordination_task_events WHERE task_id=$1 AND event_type='assignee_gone')`, id).Scan(&reported); err != nil {
+			t.Fatal(err)
+		}
+		if reported != (name == "quiet") {
+			t.Errorf("%s reported=%v", name, reported)
+		}
+	}
+}
