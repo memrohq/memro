@@ -1670,6 +1670,39 @@ test("a turn hands its files off with a note: who, the task and what it said", a
   assert.equal(handoffNote("s", "", ""), "");
 });
 
+test("Stop reports a declined handoff and never acknowledges it on fallback release", async () => {
+  const resource = P("/x/full.js");
+  const session_id = "abcdef123456";
+  serve(() => ({ granted: true, lease_id: "lease", handoff_id: "first", handoff_summary: "B fixed tax" }));
+  await handle(edit("/x/full.js"), cfg);
+  serve(route => {
+    if (route === "/coordination/active") return { claims: [{ resource, session_id: "claude-code:abcdef12", lease_id: "lease" }], intents: [] };
+    if (route === "/coordination/handoff") throw Object.assign(new Error("full"), { status: 409 });
+    return { released: true };
+  });
+  const stop = await handle(ev("Stop", { session_id, last_assistant_message: "Done." }), cfg);
+  assert.match(stop.systemMessage, /declined/);
+  const fallback = calls.find(c => c.route === "/coordination/release" && c.body.resource === resource);
+  assert.equal(fallback.body.handoff_ack, undefined);
+  assert.equal(fallback.body.lease_id, "lease");
+});
+
+test("Stop confirms only the handoff offered on this turn's live lease", async () => {
+  const resource = P("/x/offered.js");
+  const session_id = "abcdef123456";
+  serve(() => ({ granted: true, lease_id: "lease", handoff_id: "first", handoff_summary: "B fixed tax" }));
+  await handle(edit("/x/offered.js"), cfg);
+  serve(() => ({ granted: true, lease_id: "lease" }));
+  await handle(edit("/x/offered.js"), cfg);
+  serve(route => route === "/coordination/active"
+    ? { claims: [{ resource, session_id: "claude-code:abcdef12", lease_id: "lease" }], intents: [] }
+    : { handed_off: true });
+  await handle(ev("Stop", { session_id, last_assistant_message: "Done." }), cfg);
+  const sent = calls.find(c => c.route === "/coordination/handoff" && c.body.resource === resource);
+  assert.equal(sent.body.handoff_ack, "first");
+  assert.equal(sent.body.lease_id, "lease");
+});
+
 test("the next agent to claim a handed-off file sees the note once; its own notes are skipped", async () => {
   const note = "codex:11112222 (task: Add coupons): Added applyCoupon()";
   serve(() => ({ granted: true, handoff_summary: note }));

@@ -91,7 +91,21 @@ type boardMessage struct {
 	FromPerson bool
 }
 
+type handoffCleanup struct {
+	At    int64  `json:"at"`
+	Count uint64 `json:"count"`
+	Total uint64 `json:"total"`
+}
+
+func (c handoffCleanup) notice() string {
+	if c.Count == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Expired handoffs %d on %s (%d total)", c.Count, time.UnixMilli(c.At).UTC().Format("2006-01-02"), c.Total)
+}
+
 type boardData struct {
+	Cleanup  handoffCleanup
 	Agents   []boardAgent
 	Messages []boardMessage
 	Inbox    []boardInboxItem // what's waiting on you (#293); empty on servers without it
@@ -110,7 +124,8 @@ type boardInboxItem struct {
 // holds count toward their holder, and inbox intents become the feed.
 func parseBoard(raw []byte) (boardData, error) {
 	var active struct {
-		Claims []struct {
+		Cleanup handoffCleanup `json:"handoff_cleanup"`
+		Claims  []struct {
 			Resource  string          `json:"resource"`
 			LeaseID   string          `json:"lease_id"`
 			Session   string          `json:"session_id"`
@@ -168,7 +183,7 @@ func parseBoard(raw []byte) (boardData, error) {
 			agents[c.Session] = &a
 		}
 	}
-	var out boardData
+	out := boardData{Cleanup: active.Cleanup}
 	for session, a := range agents {
 		a.Held, a.holds = files[session], holds[session]
 		sort.Strings(a.Held)
@@ -885,6 +900,9 @@ func (b boardModel) View() string {
 		mode = "live"
 	}
 	status := styleDim.Render(mode + " · updated " + b.updated.Format("15:04:05"))
+	if note := b.data.Cleanup.notice(); note != "" {
+		status = styleWaiting.Render(note) + " · " + status
+	}
 	if b.err != nil {
 		status = styleWaiting.Render("can't reach Memro: " + boardClip(b.err.Error(), 60))
 	}
@@ -904,6 +922,11 @@ func runBoard(ctx context.Context, m *memro, out io.Writer) error {
 		d, err := parseBoard(raw)
 		if err != nil {
 			return err
+		}
+		if note := d.Cleanup.notice(); note != "" {
+			if _, err = fmt.Fprintln(out, note); err != nil {
+				return err
+			}
 		}
 		_, err = fmt.Fprint(out, renderAgents(d.Agents, 120, -1))
 		return err

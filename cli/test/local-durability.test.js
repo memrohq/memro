@@ -61,17 +61,70 @@ async function startNode({ home, stops }, failSync) {
 
 for (const engine of ["Node", ...(process.env.MEMRO_BLOOD_TEST_BINARY ? ["Blood"] : [])]) {
   const start = async (state, failSync = false) => {
-    const { port, token, crash } = engine === "Blood" ? await startBlood(state.home, failSync, state.stops) : await startNode(state, failSync);
+    const { port, token, crash } = engine === "Blood" ? await startBlood(state.home, failSync, state.stops, state.settings) : await startNode(state, failSync);
     const post = async (action, body, expected = 200) => {
       const res = await fetch("http://127.0.0.1:" + port + "/coordination/" + action, {
         method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
         body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
       });
       assert.equal(res.status, expected);
+      if (res.headers.get("content-type")?.startsWith("text/plain")) return { message: await res.text() };
       return res.json();
     };
-    return { post, crash };
+    const active = async () => {
+      const res = await fetch("http://127.0.0.1:" + port + "/coordination/active", {
+        headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    return { post, active, crash };
   };
+
+  test(engine + " a receipt consumes only the offered handoff across crashes", async t => {
+    const state = fixture(t, false);
+    const a = await start(state);
+    await a.post("handoff", { ...owner, summary: "one" });
+    await a.post("handoff", { ...owner, summary: "two" });
+    await a.crash();
+    const b = await start(state);
+    const offer = await b.post("claim", peer);
+    assert.equal(offer.handoff_summary, "one");
+    assert.ok(offer.handoff_id);
+    const receipt = { ...peer, lease_id: offer.lease_id, handoff_ack: offer.handoff_id, status: "completed" };
+    await b.post("release", { ...receipt, status: "abandoned" });
+    const next = await b.post("claim", peer);
+    assert.equal(next.handoff_id, offer.handoff_id);
+    await b.post("release", receipt, 404);
+    await b.post("handoff", { ...receipt, lease_id: next.lease_id, handoff_ack: "wrong" }, 409);
+    assert.equal((await b.post("claim", owner)).granted, false);
+    await b.crash();
+    const c = await start(state);
+    await c.post("release", { ...receipt, lease_id: next.lease_id });
+    await c.crash();
+    const d = await start(state);
+    assert.equal((await d.post("claim", peer)).handoff_summary, "two");
+  });
+
+  test(engine + " configured cleanup is recorded locally and survives a crash", async t => {
+    const state = fixture(t, false);
+    const file = name => path.join(state.home, ".memro", name);
+    state.settings = { handoff_retention_days: 2 };
+    fs.writeFileSync(file("local.json"), JSON.stringify(state.settings));
+    fs.writeFileSync(file("local-state.json"), JSON.stringify({ handoffs: [
+      ["other", { from: "A", summary: "old", id: "expired", created: Date.now() - 3 * 86400000 }],
+      [resource, { from: "A", summary: "legacy" }],
+    ] }));
+    const a = await start(state);
+    const event = (await a.active()).handoff_cleanup;
+    assert.equal(event.count, 1);
+    assert.equal(event.days, 2);
+    await a.crash();
+    const b = await start(state);
+    assert.deepEqual((await b.active()).handoff_cleanup, event);
+    assert.equal((await b.post("claim", peer)).handoff_summary, "legacy");
+    assert.equal((await b.post("claim", { ...peer, resource: "other" })).handoff_summary, undefined);
+  });
 
   for (const action of ["claim", "release", "handoff"]) {
     test(engine + " offline " + action + " survives SIGKILL immediately after its acknowledgment", async t => {

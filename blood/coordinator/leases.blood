@@ -8,6 +8,7 @@ priv struct Snapshot {
     leases: Vec<Map<str, std.json.Value>> = [],
     history: Vec<Map<str, std.json.Value>> = [],
     handoffs: Vec<Vec<std.json.Value>> = [],
+    handoff_cleanup: std.json.Value = .Null,
     events: Vec<std.json.Value> = []
 }
 
@@ -103,13 +104,16 @@ priv fn valid(s: Snapshot) -> bool {
 
 // The app reactor executes one handler at a time. Each mutation edits a private
 // copy. Even an error after rename is reconciled from the file on the next call.
-priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, days: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
     let file = std.path.join(dir, "local-state.json")
     let s = read<Snapshot>(file, .{}) ?? return error_reply(500, "invalid state")
     if !valid(s) { return error_reply(500, "invalid lease or handoff") }
     s.leases.retain { row => number(row, "expires") > now }
     let out: Map<str, std.json.Value> = Map.new()
+    let changed = prepare_notes(mut s, now, days) ?? return error_reply(500, "handoff upgrade failed")
     if op == 5 {
+        if changed && !commit(file, s) { return error_reply(503, "handoff cleanup save failed") }
+        if s.handoff_cleanup.is_object() { out.insert("handoff_cleanup", s.handoff_cleanup.clone()) }
         let rows: Vec<Map<str, std.json.Value>> = []
         for row in s.leases { rows.push(visible_lease(row)) }
         out.insert("claims", std.json.Value.parse(std.json.encode(rows)) ?? return error_reply(500, "encoding"))
@@ -149,13 +153,23 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64) 
         // Only an ID-less handoff may publish without a live lease.
         if (op == 3 || body.contains("lease_id")) && !matches { return error_reply(404,"lease absent or replaced") }
         if op == 4 && !fresh && !matches { return error_reply(409,"different owner or lease") }
+        if body.contains("handoff_ack") && (op == 4 || field(body,"status") == "completed") {
+            let ack = field(body,"handoff_ack")
+            if !matches || lease_id.is_empty() || ack.is_empty() || normalize(field(body,"resource")).is_empty() ||
+                field(s.leases[slot],"handoff_id") != ack { return error_reply(409, "receipt does not match offer") }
+            let before = s.handoffs.len()
+            s.handoffs.retain { pair => (pair[0].as_str() ?? "") != path || note_field(pair[1],"id") != ack }
+            if before == s.handoffs.len() { return error_reply(409, "offer expired") }
+        }
         if !fresh { let _ = s.leases.remove(slot) ?? Map.new() }
         if op == 4 {
-            s.handoffs.retain { pair => (pair[0].as_str() ?? "") != path }
-            let h = std.json.object()
-            h.push("from", string(who))
-            h.push("summary", string(field(body,"summary")))
-            s.handoffs.push([string(path), std.json.ObjectBuilder.finish(move h)])
+            let count: u64 = 0
+            for pair in s.handoffs {
+                if (pair[0].as_str() ?? "") == path { count += 1 }
+            }
+            if count >= 64 { return error_reply(409, "handoff queue is full") }
+            let uuid = std.Uuid.v4() ?? return error_reply(500,"random failed")
+            s.handoffs.push([string(path), new_note(who, field(body,"summary"), uuid.text(), now)])
             out.insert("handed_off", .Bool(true))
         } else { out.insert("released", .Bool(true)) }
         out.insert("resource", string(path))
@@ -177,14 +191,11 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64) 
             row.insert("resource", string(path))
             row.insert("session", string(who))
             row.insert("status", .Null)
-            for pair in s.handoffs {
-                if pair[0].as_str() == .Some(path.clone()) {
-                    let sender = (pair[1].get("from") ?? .Null).as_str() ?? ""
-                    if sender != who {
-                        out.insert("handoff_from", string(sender))
-                        out.insert("handoff_summary", pair[1].get("summary") ?? .Null)
-                    }
-                }
+            if offered_note(s, path, who) is .Some(note) {
+                row.insert("handoff_id", note.get("id") ?? .Null)
+                out.insert("handoff_id", note.get("id") ?? .Null)
+                out.insert("handoff_from", note.get("from") ?? .Null)
+                out.insert("handoff_summary", note.get("summary") ?? .Null)
             }
         }
         for key in ["intent", "repo_id", "parent_session"] {

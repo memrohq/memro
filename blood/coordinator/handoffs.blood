@@ -1,0 +1,68 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn retention_days(raw: u64) -> u64 {
+    if raw > 0 && raw <= 36500 { raw } else { 30 }
+}
+
+priv fn note_field(note: std.json.Value, key: str) -> str {
+    (note.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn note_time(note: std.json.Value) -> u64 {
+    (note.get("created") ?? .Null).as_u64() ?? std.u64.MAX
+}
+
+priv fn new_note(sender: str, summary: str, id: str, now: u64) -> std.json.Value {
+    let h = std.json.object()
+    h.push("from", string(sender))
+    h.push("summary", string(summary))
+    h.push("id", string(id))
+    h.push("created", std.json.Value.from_u64(now))
+    std.json.ObjectBuilder.finish(move h)
+}
+
+// Repeated path/note pairs preserve order in both engines. Give old, undated
+// notes a full retention period on upgrade. The cleanup receipt stays local.
+priv fn prepare_notes(mut s: Snapshot, now: u64, days: u64) -> Option<bool> needs { std.sys.Random } {
+    let changed = false
+    for i in 0..s.handoffs.len() {
+        let note = s.handoffs[i][1]
+        let id = note_field(note, "id")
+        let created = note_time(note)
+        if id.is_empty() || created == std.u64.MAX {
+            let key = s.handoffs[i][0].clone()
+            let uuid = std.Uuid.v4() ?? return .None
+            let updated = new_note(note_field(note,"from"), note_field(note,"summary"),
+                if id.is_empty() { uuid.text() } else { id.clone() }, if created == std.u64.MAX { now } else { created })
+            s.handoffs[i] = [key, updated]
+            changed = true
+        }
+    }
+    let before = s.handoffs.len()
+    let age = days * 86400000
+    if now >= age { s.handoffs.retain { pair => note_time(pair[1]) > now - age } }
+    let count = before - s.handoffs.len()
+    if count > 0 {
+        let total = (s.handoff_cleanup.get("total") ?? .Null).as_u64() ?? 0
+        let event = std.json.object()
+        event.push("at", std.json.Value.from_u64(now))
+        event.push("days", std.json.Value.from_u64(days))
+        event.push("count", std.json.Value.from_u64(count))
+        event.push("total", std.json.Value.from_u64(total + count))
+        s.handoff_cleanup = std.json.ObjectBuilder.finish(move event)
+        changed = true
+    }
+    .Some(changed)
+}
+
+priv fn offered_note(s: Snapshot, path: str, who: str) -> Option<std.json.Value> {
+    for pair in s.handoffs {
+        if (pair[0].as_str() ?? "") == path && note_field(pair[1], "from") != who {
+            return .Some(pair[1].clone())
+        }
+    }
+    .None
+}

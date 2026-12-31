@@ -1,0 +1,98 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// One offline path. A publishes distinct notes 1 and 2. B claims it.
+// An unheld path can receive a note after an intent-only task. A renewal
+// is not a fresh claim. A restart restores only the durable image.
+@derive(Copy, Eq, Hash)
+priv struct Mailbox {
+    holder: u8 = 0, first: u8 = 0, second: u8 = 0, acked: u8 = 0
+}
+@derive(Copy, Eq, Hash)
+priv struct Delivery {
+    live: Mailbox = .{}, saved: Mailbox = .{},
+    published: u8 = 0, offered: u8 = 0, wrong: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum Transfer { Publish, ClaimA, ClaimB, Release, Restart, Ack(u8) }
+@derive(Copy)
+priv struct Notes { queue: bool, require_order: bool }
+
+impl verify.Model<Delivery, Transfer> for Notes {
+    fn init(_m: Self, mut out: Vec<Delivery>) { out.push(.{}) }
+    fn actions(m: Self, s: Delivery, mut out: Vec<Transfer>) {
+        if s.published < 2 { out.push(.Publish) }
+        out.push(.ClaimA)
+        out.push(.ClaimB)
+        out.push(.Release)
+        out.push(.Restart)
+        if m.queue {
+            out.push(.Ack(1))
+            out.push(.Ack(2))
+        }
+    }
+    fn step(m: Self, s: Delivery, action: Transfer) -> Option<Delivery> {
+        let n = s
+        match action {
+            .Publish => {
+                if s.live.holder == 2 { return .None }
+                n.live.holder = 0
+                n.published += 1
+                if m.queue && s.live.first != 0 { n.live.second = n.published }
+                else { n.live.first = n.published }
+            },
+            .ClaimA => {
+                if s.live.holder != 0 { return .None }
+                n.live.holder = 1
+            },
+            .ClaimB => {
+                if s.live.holder != 0 { return .None }
+                n.live.holder = 2
+                n.offered = s.live.first
+                let expected = if m.require_order {
+                    if s.live.acked < s.published { s.live.acked + 1 } else { 0 }
+                } else { s.published }
+                if n.offered != expected { n.wrong = true }
+            },
+            .Release => { n.live.holder = 0; n.offered = 0 },
+            .Restart => { n.live = s.saved },
+            .Ack(id) => {
+                if s.live.holder != 2 || s.offered != id || s.live.first != id { return .None }
+                n.live.holder = 0
+                n.live.acked = id
+                n.live.first = s.live.second
+                n.live.second = 0
+                n.offered = 0
+            },
+        }
+        n.saved = n.live
+        return .Some(n)
+    }
+    fn check(_m: Self, s: Delivery, mut broken: Vec<verify.FailureId>) {
+        if s.wrong || s.live.acked > s.published {
+            broken.push(verify.FailureId.invariant("handoff", .Custom("unexpected next note")))
+        }
+    }
+}
+
+test "handoff latest versus ordered delivery" {
+    for notes in [Notes { queue:false, require_order:false }, Notes { queue:false, require_order:true }, Notes { queue:true, require_order:true }] {
+        let result = verify.spec<Notes, Delivery, Transfer>(notes).try_explore(.{})
+        let mismatch = !notes.queue && notes.require_order
+        dbg(notes.queue)
+        dbg(notes.require_order)
+        dbg(result.space.states_len())
+        if result.verdict is .Violated { witness, .. } {
+            assert mismatch
+            let .Trace { steps, .. } = witness else { assert false; return }
+            dbg(steps.clone())
+            let expected: Vec<Transfer> = [.Publish, .Publish, .ClaimB]
+            assert steps == expected
+        } else {
+            result.verdict.assert_proved()
+            assert !mismatch
+        }
+    }
+}
