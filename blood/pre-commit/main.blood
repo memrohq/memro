@@ -1,0 +1,39 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace pre_commit
+
+@derive(std.Json)
+priv struct Input { files: Vec<str>, held: Vec<str> }
+
+priv fn covered(input: Input) -> Vec<bool> {
+    let result: Vec<bool> = []
+    for file in input.files {
+        let found = false
+        for key in input.held {
+            if file == key || file.starts_with("$key/") {
+                found = true
+                break
+            }
+        }
+        result.push(found)
+    }
+    result
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            if buf.len() > 4194304 { return 2 }
+        }
+        let input = std.json.decode<Input>(buf.to_str()?) ?? return 2
+        std.sys.Stdio.write_out(std.json.encode(covered(input)))?
+        0
+    }
+}
+
+test "component boundaries for exact and directory claims" {
+    let result = covered(Input { files:["r/a","r/a/b","r/ab"], held:["r/a"] })
+    assert result[0] && result[1] && !result[2]
+}
