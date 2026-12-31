@@ -4,8 +4,13 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
+
+	"github.com/memrohq/memro/server/internal/store"
 )
 
 // The summary reports what agents did in a period: PRs once each, the agent
@@ -76,5 +81,82 @@ func TestCoordinationSummary(t *testing.T) {
 	for _, bad := range []string{"0s", "40d", "soon", "-1h"} {
 		status, b = humanTaskCall(e, f.owner.session, f.team, "GET", "/coordination/summary?since="+bad, nil)
 		e.must(400, status, b, "bad since "+bad)
+	}
+}
+
+// Exercise the intent route used by cli/src/pr-events.js, including an
+// expired notice, a mirrored revision, and another update to the same PR.
+func TestCoordinationSummaryPRIntents(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	scope := "team:" + team.String()
+	ctx := context.Background()
+	const url = "https://github.com/o/r/pull/7"
+	resource := func(id int) string { return fmt.Sprintf("inbox/memro-pr/%024x", id) }
+	post := func(id int, intent string) {
+		t.Helper()
+		code, body := taskCall(e, owner.key, "codex:mac", "POST", "/coordination/intent", map[string]any{
+			"resource": resource(id), "intent": intent, "session_id": "codex:mac", "ttl_seconds": 7200,
+		})
+		e.must(200, code, body, "post PR intent")
+	}
+	post(1, "opened "+url)
+	post(2, "updated "+url)
+	post(3, "updated "+url)
+	post(4, "closed "+url)
+	post(5, "merged "+url+" trailing text")
+	post(6, "merged https://github.com/o/r/issues/7")
+	post(7, "opened https://github.com/o/r/pull/99")
+	if _, err := e.st.Pool.Exec(ctx, `UPDATE coordination_intents SET expires_at=NOW()-INTERVAL '1 hour',
+		created_at=CASE WHEN resource=$2 THEN NOW()-INTERVAL '3 hours' ELSE NOW()-INTERVAL '13 hours' END
+		WHERE scope_key=$1 AND resource IN ($2,$3)`, scope, resource(1), resource(7)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.ReplacePresence(ctx, scope, "windows", []store.Presence{
+		{Session: "codex:mac", Resource: resource(2), Intent: "updated " + url},
+		{Session: "codex:win", Resource: resource(8), Intent: "merged " + url},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.LogIntent(ctx, "personal:another-user", resource(9), "other", "other", "opened https://github.com/o/r/pull/8", time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	read := func() store.CoordinationSummary {
+		t.Helper()
+		code, body := humanTaskCall(e, owner.session, team, "GET", "/coordination/summary?since=12h", nil)
+		e.must(200, code, body, "read PR summary")
+		var got store.CoordinationSummary
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := read()
+	if got.PRCount != 4 || len(got.PRs) != 4 {
+		t.Fatalf("want open, two revisions and merge, got %d %+v", got.PRCount, got.PRs)
+	}
+	for i, action := range []string{"opened", "updated", "updated", "merged"} {
+		p := got.PRs[i]
+		if p.Action != action || p.URL != url || (i < 3 && p.Session != "codex:mac") || (i == 3 && p.Session != "codex:win") {
+			t.Fatalf("unexpected entry %d: %+v", i, p)
+		}
+	}
+
+	// A busy period reports the full count and keeps the latest changes.
+	var batch []store.Presence
+	for i := 10; i < 110; i++ {
+		batch = append(batch, store.Presence{Session: "codex:linux", Resource: resource(i), Intent: fmt.Sprintf("opened https://github.com/o/r/pull/%d", i)})
+	}
+	if err := e.st.ReplacePresence(ctx, scope, "linux", batch); err != nil {
+		t.Fatal(err)
+	}
+	got = read()
+	if got.PRCount != 104 || len(got.PRs) != 100 {
+		t.Fatalf("got %d of %d changes, want 100 of 104", len(got.PRs), got.PRCount)
+	}
+	for _, p := range got.PRs {
+		if p.Session != "codex:linux" {
+			t.Fatalf("older change displaced a recent one: %+v", p)
+		}
 	}
 }

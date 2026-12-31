@@ -11,7 +11,9 @@ const tests = (t) => !t ? "" : t.ok === false ? `  tests failed${t.command ? `: 
 export function summaryLines(data, since) {
   const lines = [`Summary for the last ${since}`];
   const prs = data?.prs || [];
-  lines.push("", `PRs: ${prs.length ? plural(prs.length, "change") : "none"}`);
+  const total = data?.pr_count ?? prs.length;
+  const page = total > prs.length ? ` (latest ${prs.length} shown)` : "";
+  lines.push("", `PRs: ${total ? plural(total, "change") : "none"}${page}`);
   for (const p of prs) lines.push(`  ${p.action.padEnd(7)} ${p.url}  (${p.session})`);
 
   const tasks = data?.tasks || {};
@@ -27,8 +29,12 @@ export function summaryLines(data, since) {
 
   const agents = data?.agents || [];
   lines.push("", `Agents: ${agents.length || "none active"}`);
-  for (const a of agents) lines.push(`  ${a.session}  ${a.state || "unknown"}${a.task ? `  ${a.task}` : ""}${tests(a.tests)}`);
-  if (agents.length) lines.push("  Details: npx memro-cli timeline <session>");
+  for (const a of agents) {
+    const machine = a.machine ? `  on ${a.machine}` : "";
+    lines.push(`  ${a.session}  ${a.state || "unknown"}${a.task ? `  ${a.task}` : ""}${tests(a.tests)}${machine}`);
+    // Only offer a copyable command for a single, shell-safe argument.
+    if (/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(a.session || "")) lines.push(`    npx memro-cli timeline ${a.session}`);
+  }
 
   const spend = data?.spend || {};
   lines.push("", `Cost: $${(spend.total_usd || 0).toFixed(2)}`);
