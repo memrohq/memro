@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "./child.js";
 import { readCredentials } from "./keychain.js";
 import { memroHome } from "./home.js";
-import { searchableContent } from "./local-search.js";
+import { searchableContent, embeddingQuery } from "./local-search.js";
 
 const installed = import.meta.url.endsWith("/memro-mcp.mjs");
 const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".memro", name), "utf8"));
@@ -61,7 +61,7 @@ async function target() {
     const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const health = res.ok && await res.json();
     if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) {
-      return { url, token, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search };
+      return { url, token, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
     }
   } catch { /* starting up or not yet listening */ }
 }
@@ -75,6 +75,20 @@ function boundedSearch(route) {
   params.delete("distinct");
   params.set("limit", "50");
   return "/search?" + params;
+}
+
+let queryWorker;
+async function queryVector(query) {
+  try {
+    const config = settings("light-search.json");
+    if (config.provider !== "local") return null;
+    const { localModel, localProfile } = await import("./light-model.js");
+    const profile = localModel(config.model);
+    if (profile.model !== localProfile.model || profile.version !== localProfile.version || profile.dims !== localProfile.dims) return null;
+    const { queryHelper } = await import("./blood-query.js");
+    queryWorker ??= queryHelper(path.join(memroHome(), ".memro"));
+    return await queryWorker.embed(embeddingQuery(query));
+  } catch { return null; }
 }
 
 async function request(route, body, budget) {
@@ -117,7 +131,17 @@ async function request(route, body, budget) {
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
   if (!local.distinct) route = boundedSearch(route);
-  if (budget) route += "&token_budget=" + budget;
+  const semantic = local.blood && route.startsWith("/search?") && process.env.MEMRO_BLOOD_SEMANTIC === "1";
+  if (semantic && local.vectors) {
+    const params = Object.fromEntries(new URLSearchParams(route.slice(8)));
+    const vector = await queryVector(params.query);
+    if (vector) {
+      route = "/search";
+      body = { ...params, ...vector };
+    }
+  }
+  // Pack once after filtering and including the search mode in the byte count.
+  if (budget && !semantic) route += "&token_budget=" + budget;
   if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
     throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
   }
@@ -133,6 +157,14 @@ async function request(route, body, budget) {
     }
   }
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
+  if (semantic) {
+    const data = await res.json();
+    if (data.search_mode !== "hybrid") {
+      data.search_mode = "keyword";
+      data.notice ??= "Local query model or compatible vectors unavailable. Using keyword search.";
+    }
+    return { ...data, _semantic: true };
+  }
   return responseData(route, res);
 }
 
@@ -199,8 +231,16 @@ async function call(name, args, session, available) {
     query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
   }), undefined, lite ? undefined : args.token_budget);
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  if (lite) return liteResults(found, limit);
+  const semantic = found._semantic;
+  delete found._semantic;
+  if (lite) return { ...liteResults(found, limit), ...(semantic && { search_mode: found.search_mode }),
+    ...(found.notice && { notice: found.notice }) };
   if (!args.token_budget) return found;
+  if (semantic) {
+    const mode = { search_mode: found.search_mode };
+    const extra = Buffer.byteLength(JSON.stringify(mode)) - 1;
+    return { ...fitRecallBudget(found.results, args.token_budget - extra / 4, found.budget_exceeded === true), ...mode };
+  }
   // Older coordinators and the local stack return an unpacked shortlist.
   // Re-check after project filtering, retaining any upstream omission warning.
   return fitRecallBudget(found.results, args.token_budget, found.budget_exceeded === true);

@@ -1,0 +1,96 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+
+priv fn cosine(bytes: [u8], query: Vec<f64>) -> Option<f64> {
+    if bytes.len() != 1536 { return .None }
+    let norm = 0.0
+    let dot = 0.0
+    for j in 0..384 {
+        let i = j*4
+        let bits = bytes[i].to_u32() | (bytes[i+1].to_u32() << 8) | (bytes[i+2].to_u32() << 16) | (bytes[i+3].to_u32() << 24)
+        let x = std.f32.from_bits(bits).to_f64()
+        norm += x*x
+        dot += query[j]*x
+    }
+    if !(norm >= 0.999 && norm <= 1.001) { return .None }
+    .Some(dot.to_f32().to_f64())
+}
+
+// Match the local on-device profile exactly. Never read through the network,
+// create a vector, or change a row. Only current, visible notes participate.
+priv fn similarities(dir: str, args: Map<str,std.json.Value>, visible: Vec<bool>) -> Option<Vec<f64>> needs { std.sys.Fs } {
+    let model = field(args,"model")
+    let version = field(args,"version")
+    if model != "Xenova/bge-small-en-v1.5" || version != "ea104dacec62c0de699686887e3f920caeb4f3e3-q8-cls-v1" || number(args,"dims") != 384 { return .None }
+    let query = std.json.decode<Vec<f64>>(std.json.encode(args.get("vector") ?? .Null)) ?? return .None
+    if query.len() != 384 { return .None }
+    let norm = 0.0
+    for x in query { norm += x*x }
+    if !(norm >= 0.999 && norm <= 1.001) { return .None }
+    let db = bsqlite.Database.open(std.path.join(dir,"local-memory.sqlite")) ?? return .None
+    defer bsqlite.Database.close(move db)
+    // read_notes uses the same order under the coordinator's writer lock.
+    let sql = "SELECT v.embedding FROM notes n LEFT JOIN vectors v ON v.seq=n.seq AND v.model=? AND v.version=? AND v.dims=384 AND v.status='ready' AND length(v.embedding)=1536 WHERE n.exported=0 ORDER BY n.seq"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(model), bsqlite.OwnedVal.text(version)]
+    let result = db.query_params(sql,params.view_of()) ?? return .None
+    if result.rows.len() != visible.len() { return .None }
+    let values: Vec<f64> = Vec.filled(visible.len(),0.0)
+    let found = false
+    for i in 0..visible.len() {
+        if !visible[i] { continue }
+        let .Some(bytes) = result.rows[i].vals[0].as_blob() else { continue }
+        let .Some(value) = cosine(bytes, query) else { continue }
+        values[i] = value
+        found = true
+    }
+    if found { .Some(move values) } else { .None }
+}
+
+// The English stemming rules in cli/src/local-search.js. Slices below
+// are byte offsets only after proving the token is lowercase ASCII.
+priv fn stem(raw: str) -> str {
+    if raw.len() < 4 { return raw.clone() }
+    let bytes: [u8] = raw
+    for b in bytes { if b < 97 || b > 122 { return raw.clone() } }
+    let w = raw.clone()
+    if w.ends_with("ies") && w.len() > 4 {
+        w = w[0..w.len()-3].clone()
+        w.push("y")
+    } else if w.ends_with("sses") || w.ends_with("shes") || w.ends_with("ches") || w.ends_with("xes") || w.ends_with("zzes") {
+        w = w[0..w.len()-2].clone()
+    } else if w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") {
+        w = w[0..w.len()-1].clone()
+    }
+    let n = if w.ends_with("ing") { 3u64 } else if w.ends_with("ed") { 2u64 } else { 0u64 }
+    if n > 0 && w.len() >= n+3 {
+        let cut = w[0..w.len()-n]
+        if cut.contains("a") || cut.contains("e") || cut.contains("i") || cut.contains("o") || cut.contains("u") || cut.contains("y") {
+            let m = cut.len()
+            let last = cut[m-1..m]
+            w = if last == cut[m-2..m-1] && !"aeiouylsz".contains(last) { cut[0..m-1].clone() } else { cut.clone() }
+        }
+    }
+    if w.len() > 4 && w.ends_with("e") { w = w[0..w.len()-1].clone() }
+    if w.len() > 1 && w.ends_with("y") && !"aeiou".contains(w[w.len()-2..w.len()-1]) {
+        w = w[0..w.len()-1].clone()
+        w.push("i")
+    }
+    w
+}
+
+priv fn current_note(row: Map<str,std.json.Value>, now: u64) -> bool {
+    if (row.get("is_superseded") ?? .Null) == .Bool(true) { return false }
+    for k in ["superseded_by","replaced_by","inactive_reason"] { if !field(row,k).is_empty() { return false } }
+    let status = field(row,"fact_status")
+    if status == "planned" || status == "cancelled" { return false }
+    for k in ["valid_from","valid_until"] {
+        let date = field(row,k)
+        if date.is_empty() { continue }
+        let time = std.time.parse_rfc3339(date) ?? return false
+        if (time.ns / 1000000 <= now.to_i64()) != (k == "valid_from") { return false }
+    }
+    true
+}

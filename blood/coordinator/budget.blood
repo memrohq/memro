@@ -15,7 +15,7 @@ priv fn recall_key(row: Map<str,std.json.Value>) -> str {
     std.json.encode(parts)
 }
 
-priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64) -> http.Response {
+priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> http.Response {
     let seen: Set<str> = Set.new()
     let values: Vec<std.json.Value> = []
     let costs: Vec<u64> = []
@@ -30,10 +30,15 @@ priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64) -> http.Response {
         values.push(std.json.Value.parse(text) ?? return error_reply(500,"encoding"))
     }
     let answer = std.json.object()
-    if bytes <= tokens * 4 {
+    let extra = 0u64
+    if !mode.is_empty() {
+        answer.push("search_mode",string(mode))
+        extra = 17 + mode.len()
+    }
+    if bytes + extra <= tokens * 4 {
         answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return error_reply(500,"encoding"))
     } else {
-        let left = tokens * 4 - "{\"results\":[],\"budget_exceeded\":true}".len()
+        let left = tokens * 4 - extra - "{\"results\":[],\"budget_exceeded\":true}".len()
         let kept: Vec<std.json.Value> = []
         for i in 0..values.len() {
             let cost = costs[i] + if kept.is_empty() { 0u64 } else { 1u64 }
