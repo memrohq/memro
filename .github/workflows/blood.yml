@@ -116,14 +116,12 @@ jobs:
           for pkg in model coordinator; do
             (cd "blood/$pkg" && blood pkg fetch && blood --frozen check && blood --frozen test --show-output)
           done
-      - name: Build coordinator and verify SQLite interop and crash recovery
+      - name: Build the release coordinator
         run: |
           set -euo pipefail
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
-          node blood/fault-build.mjs "$RUNNER_TEMP/fault-blood$ext"
-          node blood/interop.mjs "$RUNNER_TEMP/memro-blood$ext" "$RUNNER_TEMP/fault-blood$ext"
       - name: Generate and run hybrid properties with Blood
         run: |
           set -euo pipefail

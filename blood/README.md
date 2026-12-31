@@ -12,11 +12,17 @@ for pkg in model coordinator; do
 done
 out=$(mktemp -d)
 (cd blood/coordinator && blood --frozen build --release -o "$out/memro-blood")
-node blood/fault-build.mjs "$out/fault-blood"
-node blood/interop.mjs "$out/memro-blood" "$out/fault-blood"
+export MEMRO_BLOOD_TEST_BINARY="$out/memro-blood"
+export MEMRO_BLOOD_FAULT_BINARY="$out/fault-blood"
+(cd blood/interop && blood pkg fetch && blood --frozen check &&
+  blood --frozen run -- "$MEMRO_BLOOD_FAULT_BINARY" &&
+  blood --frozen test --engine native --show-output)
+node --test cli/test/local-durability.test.js cli/test/local-fast.test.js
 ```
 
 Windows uses the same commands with .exe output names. The workflow tests macOS arm64, Linux x86_64 and arm64, and Windows x86_64. Its results are advisory while Blood is pre-alpha. The fault build instruments a temporary copy for tests. Never install it.
+
+The native tests in `blood/interop` generate note sets, vector bytes, claim sequences and crash order from seed 659. Each trial visits every crash boundary (before INSERT, before COMMIT and after COMMIT before acknowledgement) in both DELETE and WAL modes. The test starts real Node and Blood coordinators on ephemeral loopback ports, checks both lock directions, and reopens each store after SIGKILL. The Node adapter is limited to invoking the production JS APIs and reading rows through `node:sqlite`. Blood compares those rows with the official SQLite CLI and opens the notes read-only through bsqlite. To repeat a failure, put the printed token in the `replay` option of `verify.property` and rerun the native test.
 
 ## Experimental CLI switch
 
