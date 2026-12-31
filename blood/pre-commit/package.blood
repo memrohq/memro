@@ -1,0 +1,5 @@
+Package {
+    name: "pre_commit"
+    version: "0.1.0"
+    entry: "pre_commit.main"
+}
