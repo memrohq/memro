@@ -458,6 +458,12 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"expires_at":  it.ExpiresAt,
 			"from_person": it.FromPerson,
 		}
+		if it.WarningPending && it.Intent != "" {
+			intentList[i]["warning_pending"] = true
+			if project != nil {
+				intentList[i]["warning_repo_id"] = project.RepoID
+			}
+		}
 		if it.Mode != "" { // a shared or advisory hold (ADR 0047)
 			intentList[i]["mode"] = it.Mode
 		}
@@ -598,6 +604,35 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, it)
+}
+
+// POST /coordination/warning-receipts records hook delivery, not human reads.
+// Return the same response for missing, expired and already received IDs.
+func (s *Server) coordinationWarningReceipts(w http.ResponseWriter, r *http.Request) {
+	agent := agentFrom(r)
+	if !s.coordWriteAllowed(w, agent) {
+		return
+	}
+	var req struct {
+		IDs    []uuid.UUID `json:"ids"`
+		RepoID string      `json:"repo_id"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil || len(req.IDs) == 0 || len(req.IDs) > 50 {
+		httpError(w, http.StatusBadRequest, "ids must contain 1 to 50 warning UUIDs")
+		return
+	}
+	scope, project, ok := s.coordinationProjectScope(w, r, agent, req.RepoID)
+	if !ok {
+		return
+	}
+	if project == nil || project.ShareIntents {
+		session := coordinationSession(r, agent, "")
+		if err := s.store.ReceiveWarnings(r.Context(), scope, agent.ID, session, req.IDs); err != nil {
+			serverError(w, err, "Failed to record warning receipts")
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /coordination/conflict-notice sends one cross-worktree inbox notice per

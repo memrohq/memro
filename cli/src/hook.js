@@ -520,7 +520,9 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     scopedRoute += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
   }
-  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id) {
+  // A receipt carries the warning's original scope, even when the hook is
+  // now running inside a different project.
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id && route !== "/coordination/warning-receipts") {
     scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
     if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
   }
@@ -1455,18 +1457,19 @@ const stuckNotice = (m) => !fromPerson(m) && m.session_id === "memro-stuck";
 function predictionNotices(messages, session) {
   const predictions = messages.filter(coordination.isPrediction);
   if (!predictions.length) return [];
-  return unread(predictions, session, false)
+  return unread(predictions, session, null)
     .map((m) => ({ ...m, intent: terminalText(m.intent), session_id: terminalText(m.session_id) }));
 }
 
-function unread(intents, session, mark = true, deferred = []) {
+// A null config peeks at predictions until their guidance is ready.
+function unread(intents, session, cfg, deferred = []) {
   const mine = intents.filter((m) => m.resource === `inbox/${session}`);
   if (!mine.length) return [];
   const file = seenFile(session);
-  return withReceiptLock(file, () => {
+  const result = withReceiptLock(file, () => {
     const seen = readSeen(session);
     const fresh = mine.filter((m) => !seen.includes(m.id));
-    if (mark && fresh.length) {
+    if (cfg && fresh.length) {
       // Keep readers outside the hook from seeing a partially written list.
       const tmp = file + "." + randomUUID();
       try {
@@ -1481,15 +1484,36 @@ function unread(intents, session, mark = true, deferred = []) {
     }
     return fresh;
   }, deferred);
+  if (cfg && !cfg.localOnly && result?.length) reportWarnings(cfg, session, result);
+  return result;
+}
+
+// Receipt failures must never block delivery or undo a local read. Only the
+// server marks warnings. Text resembling a warning is still ordinary mail.
+function reportWarnings(cfg, session, messages) {
+  const scopes = new Map();
+  for (const m of messages) {
+    if (m.warning_pending !== true || !m.id || !m.intent || fromPerson(m)) continue;
+    const repo = m.warning_repo_id || "";
+    if (!scopes.has(repo)) scopes.set(repo, new Set());
+    scopes.get(repo).add(m.id);
+  }
+  for (const [repo_id, ids] of scopes) {
+    const batch = [...ids];
+    for (let i = 0; i < batch.length; i += 50) {
+      const body = { ids: batch.slice(i, i + 50), repo_id };
+      reports.push(call(cfg, "/coordination/warning-receipts", body, session, INBOX_TIMEOUT_MS).catch(() => {}));
+    }
+  }
 }
 
 // Stop may be the last chance to deliver a message in a plain terminal.
 // Retry a stale or busy writer briefly, without delaying an empty inbox.
-async function stopInbox(messages, session, signal) {
+async function stopInbox(messages, session, cfg, signal) {
   for (const delay of [0, 5, 15, 30]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     if (signal?.aborted) break;
-    const inbox = unread(messages, session, true, null);
+    const inbox = unread(messages, session, cfg, null);
     if (inbox !== null) return inbox;
   }
   return [];
@@ -1523,7 +1547,7 @@ async function urgentMessages(cfg, session, now = Date.now()) {
   writeState(session, { ...state, urgent_checked_at: now });
   const active = await call(cfg, "/coordination/active", undefined, session).catch(() => null);
   const urgent = (active?.intents || []).filter((m) => URGENT.test(String(m.intent || "")));
-  return unread(urgent, session); // marks them read, so each stops one call only
+  return unread(urgent, session, cfg); // marks them read, so each stops one call only
 }
 
 const deny = (reason) => ({
@@ -2012,7 +2036,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       if (event !== "UserPromptSubmit" || tool !== "antigravity") return null;
       const active = await call(cfg, "/coordination/active", undefined, session);
       await reapClosedTerminals(cfg, active?.claims || [], session);
-      const inbox = unread(active?.intents || [], session);
+      const inbox = unread(active?.intents || [], session, cfg);
       const text = [inbox.length && formatMessages(inbox, session), prNotices(active?.intents || [], session, firstSighting)].filter(Boolean).join("\n");
       return text ? { inbox: text } : null;
     }
@@ -2035,7 +2059,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       (event === "UserPromptSubmit" || !stuckNotice(m)));
     const sharePrompts = inbox => shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
     if (event === "Stop") {
-      const inbox = await stopInbox(ordinary, session, deliverySignal);
+      const inbox = await stopInbox(ordinary, session, cfg, deliverySignal);
       if (deliverySignal?.aborted) return null;
       sharePrompts(inbox);
       pruneEdits(session);
@@ -2061,12 +2085,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     if (deliverySignal?.aborted) return null;
     const notices = event === "UserPromptSubmit" ? predictionNotices(messages, session) : [];
     const guidance = await coordination.onPrompt(input, null, { cfg, session, tool, claims: active.claims || [], notices, staleBaseText, deliverySignal,
-      acknowledge: () => unread(notices, session),
+      acknowledge: () => unread(notices, session, cfg),
       showHint: hint => firstSighting(session, "plan " + fingerprint(hint)) });
     // Plan publication may outlive the prompt. Only consume the ordinary
     // inbox once all asynchronous work is done and the client is waiting.
     if (deliverySignal?.aborted) return null;
-    const inbox = unread(ordinary, session);
+    const inbox = unread(ordinary, session, cfg);
     sharePrompts(inbox);
     const inboxText = inbox.length && formatMessages(inbox, session);
     const notes = [
@@ -2102,12 +2126,12 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
   if (canDeliver && (!h?.permissionDecision || h.permissionDecision === "allow")) {
     try {
       const notices = predictionNotices(batch, session);
-      advice = coordination.conflictAdvice(session, notices, () => unread(notices, session));
+      advice = coordination.conflictAdvice(session, notices, () => unread(notices, session, cfg));
     } catch { /* advisory state must never replace a tool response */ }
   }
   let inbox = [];
   if (batch.length) {
-    try { inbox = unread(batch.filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session); }
+    try { inbox = unread(batch.filter((m) => !coordination.isPrediction(m) && !stuckNotice(m)), session, cfg); }
     catch { /* a read-only inbox must not override a tool denial */ }
   }
   if (!waiting && !advice && !inbox.length) return handled;

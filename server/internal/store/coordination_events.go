@@ -73,6 +73,41 @@ func (s *Store) AddCoordinationEvents(ctx context.Context, scopeKey, agentID str
 	return nil
 }
 
+// ReceiveWarnings consumes only the first receipt per live inbox warning.
+// A single statement fences concurrent retries and records the timeline entry
+// atomically. Neither timestamps nor warning text come from the client.
+func (s *Store) ReceiveWarnings(ctx context.Context, scope, agent, session string, ids []uuid.UUID) error {
+	rows, err := s.Pool.Query(ctx, `WITH received AS (
+		UPDATE coordination_intents SET warning_pending = FALSE
+		WHERE scope_key = $1 AND resource = $2 AND id = ANY($3::uuid[])
+			AND warning_pending AND expires_at > NOW()
+		RETURNING id, GREATEST(0, EXTRACT(EPOCH FROM NOW() - created_at))::float8 AS seconds
+	), logged AS (
+		INSERT INTO coordination_events (scope_key, agent_id, session, outcome, detail)
+		SELECT $1, $4, $5, 'warning-received', id::text FROM received
+	)
+	SELECT seconds FROM received`, scope, "inbox/"+session, ids, agent, session)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var delays []float64
+	for rows.Next() {
+		var seconds float64
+		if err := rows.Scan(&seconds); err != nil {
+			return err
+		}
+		delays = append(delays, seconds)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, seconds := range delays {
+		metrics.CoordinationWarningDelivery.Observe(seconds)
+	}
+	return nil
+}
+
 // NotifyConflictPair atomically rate limits a cross-worktree notice, sends both
 // editors an inbox message, and records the event. The key is per unordered
 // session pair and file, so both sides racing to notify still produce one inbox
@@ -98,14 +133,14 @@ func (s *Store) NotifyConflictPair(ctx context.Context, scopeKey, agentID, sessi
 		return false, nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, warning_pending)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE, TRUE)`,
 		uuid.New(), scopeKey, "inbox/"+otherSession, agentID, session, message); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, warning_pending)
+		VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE, TRUE)`,
 		uuid.New(), scopeKey, "inbox/"+session, agentID, otherSession, message); err != nil {
 		return false, err
 	}
@@ -159,8 +194,8 @@ func (s *Store) NotifySymbolConflict(ctx context.Context, scopeKey, agentID stri
 	message := c.Notice()
 	for _, to := range [][2]string{{c.ChangedBy, c.UsedBy}, {c.UsedBy, c.ChangedBy}} {
 		if _, err := tx.Exec(ctx, `INSERT INTO coordination_intents
-			(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
-			VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+			(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, warning_pending)
+			VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE, TRUE)`,
 			uuid.New(), scopeKey, "inbox/"+to[0], agentID, to[1], message); err != nil {
 			return false, err
 		}

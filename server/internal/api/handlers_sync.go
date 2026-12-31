@@ -318,7 +318,11 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 		if scope == teamScope {
 			for _, it := range scopeIntents {
 				if strings.HasPrefix(it.Resource, "inbox/") {
-					intents = append(intents, map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson})
+					msg := map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson}
+					if it.WarningPending {
+						msg["warning_pending"] = true
+					}
+					intents = append(intents, msg)
 				}
 			}
 		}
