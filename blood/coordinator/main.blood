@@ -3,7 +3,7 @@
 
 namespace coordinator
 
-priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, pid: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex(move initial)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
@@ -26,6 +26,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             let answer: Map<str, std.json.Value> = Map.new()
             answer.insert("ok", .Bool(true))
             answer.insert("engine", string("blood"))
+            answer.insert("pid", std.json.Value.from_u64(pid))
             answer.insert("search_mode", string("keyword"))
             answer.insert("machine_id", string(machine))
             answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
@@ -92,7 +93,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } 
         settings.insert("token", string(token))
         settings.insert("machine_id", string(machine))
         if !commit(local, settings) { return 6 }
-        provide { Local(move dir, move token, move machine, move mem) } {
+        provide { Local(move dir, move token, move machine, move mem, std.os.current_pid().to_u64()) } {
             http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
         }
         0
