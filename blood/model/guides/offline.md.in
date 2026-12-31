@@ -1,0 +1,15 @@
+models: main.blood
+# Durable offline coordination
+
+A single file has two potential writers. A clock tick consumes one unit of
+lease time. Each run checks the promises made to the sessions across a
+restart. The crash runs also allow the coordinator to lose unsaved state.
+
+| Rule | States without crashes | States with crashes |
+| --- | ---: | ---: |
+| Only one session holds a live grant | {{offline.Law.Exclusive.false}} | {{offline.Law.Exclusive.true}} |
+| An expired grant cannot block a new owner | {{offline.Law.Expiry.false}} | {{offline.Law.Expiry.true}} |
+| An acknowledged handoff survives restart | {{offline.Law.Delivery.false}} | {{offline.Law.Delivery.true}} |
+| A released grant stays released | {{offline.Law.Release.false}} | {{offline.Law.Release.true}} |
+
+Run `blood --frozen test -k "save before acknowledge" --show-output` in this directory after fetching dependencies. The counts cover this bounded model.

@@ -44,9 +44,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 }
 
 test "sequence properties cover both sessions and conflicting claims" {
+    let cases: u64 = 0
     let denied = false
     let released = false
     for seed in 1..2049 {
+        cases += 1
         let row = sequence(seed)
         assert row.len() == 16 && row[0] < 2 && row[1] == 1
         for i in 0..8 {
@@ -55,4 +57,5 @@ test "sequence properties cover both sessions and conflicting claims" {
         }
     }
     assert denied && released
+    let _ = dbg("rule sequences $cases")
 }

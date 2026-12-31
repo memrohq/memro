@@ -141,7 +141,7 @@ test "local sync explores equal-base edits and deletion" {
     for delete in [false, true] {
         let m = Replication { delete, ordered:true, atomic:true }
         let result = verify.spec<Replication, Replicas, ReplicaOp>(m).try_explore(.{})
-        dbg(result.space.states_len())
+        dbg("rule sync.notes.$delete ${result.space.states_len()}")
         result.verdict.assert_proved()
     }
 }

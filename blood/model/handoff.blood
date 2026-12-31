@@ -81,9 +81,7 @@ test "handoff latest versus ordered delivery" {
     for notes in [Notes { queue:false, require_order:false }, Notes { queue:false, require_order:true }, Notes { queue:true, require_order:true }] {
         let result = verify.spec<Notes, Delivery, Transfer>(notes).try_explore(.{})
         let mismatch = !notes.queue && notes.require_order
-        dbg(notes.queue)
-        dbg(notes.require_order)
-        dbg(result.space.states_len())
+        dbg("rule handoff.${notes.queue}.${notes.require_order} ${result.space.states_len()}")
         if result.verdict is .Violated { witness, .. } {
             assert mismatch
             let .Trace { steps, .. } = witness else { assert false; return }

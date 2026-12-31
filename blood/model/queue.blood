@@ -54,12 +54,15 @@ test "queue accepts only dependency-closed rehearsals" {
     let .Trace { steps, .. } = witness else { assert false; return }
     let expected: Vec<Attempt> = [Attempt { row:0, success:false }, Attempt { row:1, success:true }]
     assert steps == expected
+    let graphs: u64 = 0
     let states: u64 = 0
     for graph in 0..512 {
         let sp = verify.spec<Queue, Progress, Attempt>(Queue { graph, check_applied:true })
         let result = sp.try_explore(.{})
         result.verdict.assert_proved()
+        graphs += 1
         states += result.space.states_len()
     }
-    let _ = dbg(states)
+    let _ = dbg("rule queue.graphs $graphs")
+    let _ = dbg("rule queue.states $states")
 }
