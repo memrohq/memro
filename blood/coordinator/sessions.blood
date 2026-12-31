@@ -1,0 +1,123 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+priv fn terminal(state: str) -> bool {
+    state == "finished" || state == "stopped" || state == "crashed"
+}
+
+priv fn stale_status(old: std.json.Value, next: std.json.Value) -> bool {
+    let a = (old.get("event_at_ms") ?? return false).as_u64() ?? return false
+    let b = (next.get("event_at_ms") ?? return false).as_u64() ?? return false
+    let m = note_field(old,"machine")
+    let n = note_field(next,"machine")
+    if !m.is_empty() && !n.is_empty() && m != n { return false }
+    let state = note_field(old,"state")
+    b < a || (b == a && note_field(next,"state") == "working" && (state == "idle" || terminal(state)))
+}
+
+// Keep Node's snapshot keys. History is never consulted by the lease blocker.
+priv fn archive_session(mut s: Snapshot, row: Map<str,std.json.Value>, now: u64) {
+    let path = field(row,"resource")
+    let status = row.get("status") ?? return
+    if !path.starts_with("agents/") || !terminal(note_field(status,"state")) { return }
+    let entry: Map<str,std.json.Value> = Map.new()
+    for k in ["resource","session","repo_id","intent"] { entry.insert(k.clone(),string(field(row,k))) }
+    entry.insert("lease_id",string(field(row,"id")))
+    entry.insert("since",string(iso(number(row,"created"))))
+    entry.insert("released_at",string(iso(now)))
+    entry.insert("sync_mode",string("batch"))
+    entry.insert("status",visible_lease(row).get("status") ?? .Null)
+    s.history.retain { h => field(h,"resource") != path }
+    s.history.push(move entry)
+    if s.history.len() > 500 { s.history = s.history.slice(s.history.len()-500,s.history.len()) }
+}
+
+priv fn recent_session(h: Map<str,std.json.Value>, now: u64) -> bool {
+    let at = std.time.parse_rfc3339(field(h,"released_at")) ?? return false
+    at.ns / 1000000 > now.to_i64() - 604800000
+}
+
+priv fn history_card(h: Map<str,std.json.Value>) -> Map<str,std.json.Value> {
+    let card = visible_lease(h)
+    let _ = card.remove("expires_at")
+    for k in ["lease_id","released_at"] { card.insert(k.clone(),string(field(h,k))) }
+    card.insert("created_at",string(field(h,"since")))
+    card.insert("heartbeat_at",string(field(h,"released_at")))
+    card
+}
+
+// Require a generation on every change after start. A late stop from a
+// previous window must never release the new window's leases.
+priv fn session_event(mut s: Snapshot, body: Map<str,std.json.Value>, now: u64, file: str) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    let who = field(body,"session_id")
+    let action = field(body,"state")
+    if who.trim().is_empty() || who.contains("/") || who.len() > 200 || who == "." || who == ".." { return error_reply(400,"invalid session") }
+    let path = "agents/$who"
+    let start = action == "start"
+    let state = if start { "working" } else { action.clone() }
+    if !terminal(state) && state != "working" && state != "idle" && state != "waiting" { return error_reply(400,"invalid state") }
+    if blocked_by(s.leases,path,who) is .Some(_) { return error_reply(409,"session conflict") }
+    let slot = s.leases.len()
+    for i in 0..s.leases.len() {
+        if field(s.leases[i],"resource") == path { slot = i; break }
+    }
+    let row: Map<str,std.json.Value> = Map.new()
+    if start {
+        if slot != s.leases.len() || body.contains("lease_id") { return error_reply(409,"session already started") }
+        let id = std.Uuid.v4() ?? return error_reply(500,"random failed")
+        row.insert("id",string(id.text()))
+        row.insert("created",std.json.Value.from_u64(now))
+        row.insert("resource",string(path))
+        row.insert("session",string(who))
+        row.insert("repo_id",string(field(body,"repo_id")))
+        row.insert("parent_session",string(field(body,"parent_session")))
+    } else {
+        if slot == s.leases.len() || field(s.leases[slot],"id") != field(body,"lease_id") { return error_reply(409,"missing or replaced session") }
+        row = s.leases.remove(slot) ?? return error_reply(409,"session absent")
+    }
+    let prior = row.get("status") ?? .Null
+    let status: Map<str,std.json.Value> = Map.new()
+    status.insert("v",std.json.Value.from_u64(1))
+    status.insert("state",string(state))
+    status.insert("state_since",if note_field(prior,"state") == state { prior.get("state_since") ?? string(iso(now)) } else { string(iso(now)) })
+    status.insert("event_at_ms",std.json.Value.from_u64(now))
+    status.insert("tool",string("memro-blood"))
+    let value = std.json.Value.parse(std.json.encode(status)) ?? return error_reply(500,"encoding")
+    if stale_status(prior,value) { return error_reply(409,"stale event") }
+    row.insert("status",move value)
+    row.insert("intent",string(state))
+    row.insert("heartbeat",std.json.Value.from_u64(now))
+    row.insert("expires",std.json.Value.from_u64(now+7200000))
+    let reply = visible_lease(row)
+    if terminal(state) {
+        archive_session(mut s,row,now)
+        s.leases.retain { l => field(l,"session") != who || field(l,"resource").starts_with("agents/") }
+        let _ = reply.remove("expires_at")
+        reply.insert("released_at",string(iso(now)))
+    } else {
+        s.history.retain { h => field(h,"resource") != path }
+        s.leases.push(move row)
+    }
+    if !commit(file,s) { return error_reply(503,"session save failed") }
+    http.Response.json(200,reply)
+}
+
+priv fn session_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, LocalClient, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args.len() > 3 { return 2 }
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+    if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
+    let server = endpoint(home) ?? return 1
+    let body: Map<str,std.json.Value> = Map.new()
+    body.insert("session_id",string(std.sys.Env.var_non_empty("MEMRO_SESSION") ?? return 2))
+    body.insert("state",string(args[1]))
+    if args.len() == 3 { body.insert("lease_id",string(args[2])) }
+    body.insert("repo_id",string(std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""))
+    body.insert("parent_session",string(std.sys.Env.var_non_empty("MEMRO_PARENT_SESSION") ?? ""))
+    let result = LocalClient.exchange(server,"/coordination/session",std.json.encode(body))
+    if result.is_null() { return 1 }
+    std.sys.Stdio.write_out("${result.encode()}\n")?
+    0
+}

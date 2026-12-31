@@ -19,6 +19,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         b.add(.Post, "/search", 11)?
         b.add(.Post, "/coordination/intent", 13)?
         b.add(.Get, "/coordination/status", 14)?
+        b.add(.Post, "/coordination/session", 15)?
         b.add(.Post, "/coordination/events", 9)?
         b.add(.Post, "/coordination/heartbeat", 10)?
         b.add(.Post, "/coordination/migration", 12)?
@@ -89,8 +90,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         if code == 1 { std.sys.Stdio.write_err_bytes("Cannot confirm the migration. Check the coordinator and current lease ID.\n")? }
         return code
     }
-    if args.len() > 0 && (args[0] == "send" || args[0] == "inbox") { return messages(args)? }
     if args.len() == 1 && args[0] == "--context-plan" { return context_plan_cli()? }
+    if args.len() > 0 && args[0] == "session" { return session_cli(args)? }
+    if args.len() > 0 && (args[0] == "send" || args[0] == "inbox" || args[0] == "intent") { return messages(args)? }
     if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
         let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
         if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }
