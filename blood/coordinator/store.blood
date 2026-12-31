@@ -5,8 +5,8 @@ namespace coordinator
 
 // Node prepares and verifies a snapshot with SQLite before enabling this engine.
 // Refuse to create, upgrade or repair a store here.
-priv fn backup_ok(dir: str) -> bool needs { std.sys.Fs } {
-    let backup = std.path.join(dir, "local-memory.before-blood.sqlite")
+priv fn backup_ok(dir: str, initial: bool = false) -> bool needs { std.sys.Fs } {
+    let backup = std.path.join(dir, if initial { "local-memory.initial.sqlite" } else { "local-memory.before-blood.sqlite" })
     let db = bsqlite.Database.open(backup) ?? return false
     defer bsqlite.Database.close(move db)
     let check = db.query("PRAGMA integrity_check") ?? return false

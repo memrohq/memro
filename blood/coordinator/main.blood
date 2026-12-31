@@ -57,6 +57,22 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
+            let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+            if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }
+            if args[0] == "--mcp" { return mcp(root,std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? "")? }
+            let input = std.sys.Stdio.read_all_bytes(1048576)?
+            let base = std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? ""
+            let repo = std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""
+            if !edit(root,input.view_of(),base,repo) {
+                std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Memro could not confirm this file claim. Check the local coordinator and workspace or use the standard Node hook.\"}}\n")?
+            }
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--init" {
+            let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+            return if initialize(root) { 0 } else { 5 }
+        }
         if args.len() == 1 && args[0] == "--version" {
             std.sys.Stdio.write_out("memro-blood 1")?
             return 0
@@ -77,7 +93,9 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } 
         let settings = read<Map<str, std.json.Value>>(local, Map.new()) ?? return 4
         let creds = read<Map<str, std.json.Value>>(std.path.join(dir, "credentials.json"), Map.new()) ?? return 4
         if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
-        if field(settings,"engine") != "blood" || !backup_ok(dir) { return 5 }
+        let initial = (settings.get("standalone") ?? .Null) == .Bool(true) &&
+            !(std.sys.Fs.exists(std.path.join(dir,"local-memory.before-blood.sqlite")) ?? true)
+        if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
         let rows = read_notes(dir) ?? return 4
         let ix = index_notes(rows)
         let mem = Memory { rows, ix }

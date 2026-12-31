@@ -1,0 +1,192 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+
+priv struct Endpoint { port: u64, token: str }
+
+priv fn exchange(s: Endpoint, route: str, body: str = "") -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let url = "http://127.0.0.1:${s.port}$route"
+        let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+        if !s.token.is_empty() { req = req.with_bearer(s.token) ?? return .Null }
+        req = req.with_timeout(.{connect_ms: 500, headers_ms: 5000, total_ms: 10000})
+        let stream = http.HttpStream.open(req, .{allow_http: true, allow_private_ips: true}) ?? return .Null
+        defer http.HttpStream.close(move stream)
+        if stream.status() != 200 { return .Null }
+        std.json.Value.parse(stream.read_all_text() ?? return .Null) ?? .Null
+    }
+}
+
+priv fn endpoint(root: str) -> Option<Endpoint> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let dir = std.path.join(root,".memro")
+    let creds = read<Map<str,std.json.Value>>(std.path.join(dir,"credentials.json"),Map.new()) ?? return .None
+    if field(creds,"mode") != "local" || creds.contains("api_key") || creds.contains("local_stack") { return .None }
+    let cfg = read<Map<str,std.json.Value>>(std.path.join(dir,"local.json"),Map.new()) ?? return .None
+    let port = number(cfg,"port")
+    let token = field(cfg,"token")
+    if port < 1024 || port > 65535 || port == 47817 || token.len() < 32 || (cfg.get("enabled") ?? .Null) != .Bool(true) { return .None }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(24) ?? return .None)
+    let health = exchange(Endpoint { port, token:"" },"/health?nonce=$nonce")
+    let proof = (health.get("proof") ?? return .None).as_str() ?? return .None
+    if !std.crypto.ct_eq(proof,std.enc.hex_str(std.crypto.hmac_sha256(token,nonce))) { return .None }
+    .Some(Endpoint { port,token })
+}
+
+priv fn percent(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out,s,.Component)
+    out
+}
+
+priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, session: str, project: str) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let body: Map<str,std.json.Value> = Map.new()
+    let who = if args.contains("holder_session") { field(args,"holder_session") } else { session.clone() }
+    if who.trim().is_empty() { return .Null }
+    body.insert("session_id",string(who))
+    let scope = if args.contains("project_id") { field(args,"project_id") } else { project.clone() }
+    if name == "get_active_work" { return exchange(server,"/coordination/active") }
+    if name == "remember" {
+        body.insert("content",string(field(args,"content")))
+        body.insert("saved_by",string(who))
+        body.insert("memory_type",string(field(args,"type")))
+        body.insert("project_id",string(scope))
+        return exchange(server,"/memory",std.json.encode(body))
+    }
+    if name == "recall" {
+        let text = field(args,"query")
+        if text.trim().is_empty() || scope.trim().is_empty() { return .Null }
+        let route = "/search?query=${percent(text)}&project_id=${percent(scope)}"
+        for key in ["limit","token_budget"] {
+            if args.contains(key) { route.push("&$key=${number(args,key)}") }
+        }
+        return exchange(server,route)
+    }
+    let resource = field(args,"resource")
+    if resource.trim().is_empty() { return .Null }
+    body.insert("resource",string(resource))
+    if name == "claim_task" {
+        if field(args,"intent").trim().is_empty() { return .Null }
+        body.insert("intent",string(field(args,"intent")))
+        if args.contains("ttl") { body.insert("ttl_seconds",std.json.Value.from_u64(number(args,"ttl"))) }
+        return exchange(server,"/coordination/claim",std.json.encode(body))
+    }
+    if name == "release_task" {
+        if args.contains("lease_id") { body.insert("lease_id",string(field(args,"lease_id"))) }
+        if args.contains("handoff_id") {
+            if field(args,"lease_id").is_empty() { return .Null }
+            body.insert("handoff_ack",string(field(args,"handoff_id")))
+            body.insert("status",string("completed"))
+        }
+        return exchange(server,"/coordination/release",std.json.encode(body))
+    }
+    .Null
+}
+
+priv fn tools_json() -> str {
+    "{\"tools\":[{\"name\":\"remember\",\"description\":\"Save a local note.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"maxLength\":10000},\"type\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"}},\"required\":[\"content\"],\"additionalProperties\":false}},{\"name\":\"recall\",\"description\":\"Find local notes by keyword.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"project_id\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":1000000}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"name\":\"get_active_work\",\"description\":\"List local claims.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"name\":\"claim_task\",\"description\":\"Claim a file or task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200}},\"required\":[\"resource\",\"intent\"],\"additionalProperties\":false}},{\"name\":\"release_task\",\"description\":\"Release a lease.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"lease_id\":{\"type\":\"string\"},\"handoff_id\":{\"type\":\"string\"}},\"required\":[\"resource\"],\"additionalProperties\":false}}]}"
+}
+
+priv fn allowed_args(name: str, args: Map<str,std.json.Value>) -> bool {
+    let list = (std.json.Value.parse(tools_json()) ?? return false).get("tools") ?? return false
+    for i in 0..list.len() {
+        let tool = list.at(i) ?? return false
+        if (tool.get("name") ?? .Null).as_str() != .Some(name.clone()) { continue }
+        let schema = tool.get("inputSchema") ?? return false
+        let props = schema.get("properties") ?? return false
+        let required = schema.get("required") ?? return false
+        for j in 0..required.len() {
+            let key = (required.at(j) ?? return false).as_str() ?? return false
+            if !args.contains(key) { return false }
+        }
+        for key in args.keys_view() {
+            let rule = props.get(key) ?? return false
+            if (rule.get("type") ?? .Null).as_str() == .Some("integer") {
+                let n = (args.get(key) ?? .Null).as_u64() ?? return false
+                if n < ((rule.get("minimum") ?? .Null).as_u64() ?? 1) || n > ((rule.get("maximum") ?? .Null).as_u64() ?? 1000000) { return false }
+            } else {
+                let text = field(args,key)
+                let limit = if key == "project_id" { 200u64 } else if key == "type" { 40u64 } else { 10000u64 }
+                if text.trim().is_empty() || std.text.char_count(text) > limit { return false }
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let req = std.json.Value.parse_bytes(bytes) ?? return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    let id = (req.get("id") ?? return "").encode()
+    let prefix = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
+    let method = (req.get("method") ?? .Null).as_str() ?? ""
+    let params = req.get("params") ?? .Null
+    if method == "initialize" {
+        let requested = (params.get("protocolVersion") ?? .Null).as_str() ?? ""
+        let protocol = "2025-11-25"
+        for candidate in ["2024-11-05","2025-03-26","2025-06-18"] {
+            if requested == candidate { protocol = candidate.clone() }
+        }
+        return "$prefix\"result\":{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"memro-local\",\"version\":\"1.0.0\"}}}"
+    }
+    if method == "ping" { return "$prefix\"result\":{}}" }
+    if method == "tools/list" { return "$prefix\"result\":${tools_json()}}" }
+    if method != "tools/call" { return "$prefix\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" }
+    let error = "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Invalid arguments or local coordinator unavailable. Check state before retrying.\"}]}}"
+    let name = (params.get("name") ?? return error).as_str() ?? return error
+    let args = std.json.decode<Map<str,std.json.Value>>((params.get("arguments") ?? std.json.Value.parse("{}") ?? .Null).encode()) ?? return error
+    if !allowed_args(name,args) { return error }
+    let server = endpoint(root) ?? return error
+    let result = dispatch(server,name,args,session,project)
+    if result.is_null() || (name == "remember" && ((result.get("id") ?? .Null).as_str() ?? "").is_empty()) { return error }
+    let text = std.json.encode(result.encode())
+    "$prefix\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}]}}"
+}
+
+priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let session = "mcp-window:${std.Uuid.v4()?.text()}"
+    let data = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    loop {
+        data.clear()
+        if std.sys.Stdio.read_in(mut data)? == 0 { return 0 }
+        for b in data.view_of() {
+            if b == 10 {
+                let reply = rpc(root,line.view_of(),session,project)
+                if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+                line = []
+            } else {
+                if line.len() >= 1048576 { return 2 }
+                line.push(b)
+            }
+        }
+    }
+}
+
+// Only explicit file edits in a dedicated workspace. Reject paths we
+// cannot map to the same resource as the standard hook.
+priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let row = std.json.decode_bytes<Map<str,std.json.Value>>(input) ?? return false
+    let tool = field(row,"tool_name")
+    if field(row,"hook_event_name") != "PreToolUse" || (tool != "Write" && tool != "Edit" && tool != "MultiEdit") { return false }
+    let args = std.json.decode<Map<str,std.json.Value>>((row.get("tool_input") ?? .Null).encode()) ?? return false
+    let base = std.text.replace(workspace,"\\","/")
+    if base.is_empty() || std.text.replace(field(row,"cwd"),"\\","/") != base { return false }
+    let path = std.text.replace(field(args,"file_path"),"\\","/")
+    if path.is_empty() || path.contains("../") || path.ends_with("/..") || path == ".." { return false }
+    let full = if path.starts_with("/") || path.contains(":/") { path.clone() } else { "$base/$path" }
+    if !full.starts_with("$base/") || full != normalize(full) { return false }
+    let resource = if repo.is_empty() { full.clone() } else { "$repo${full[base.len()..full.len()]}" }
+    let id = field(row,"session_id")
+    if id.len() < 8 { return false }
+    let bytes: [u8] = id
+    for b in bytes { if b >= 128 { return false } }
+    let short = if id.len() == 36 && id[14..15] == "7" { std.enc.hex_str(std.crypto.sha256(id))[0..12].clone() } else { id[0..8].clone() }
+    let body: Map<str,std.json.Value> = Map.new()
+    body.insert("intent",string("Edit file"))
+    body.insert("resource",string(resource))
+    let server = endpoint(root) ?? return false
+    let result = dispatch(server,"claim_task",body,"claude-code:$short","")
+    (result.get("granted") ?? .Null) == .Bool(true)
+}

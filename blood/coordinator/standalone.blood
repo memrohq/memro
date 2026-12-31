@@ -1,0 +1,34 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+
+// Bootstrap a new private profile only. An existing profile, even a partially
+// initialized one, belongs to its owner and must go through Node's migration.
+priv fn create_store(file: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(file) ?? return false
+    defer bsqlite.Database.close(move db)
+    let schema = "PRAGMA synchronous=FULL; BEGIN IMMEDIATE; CREATE TABLE imports(digest TEXT PRIMARY KEY); CREATE TABLE notes(seq INTEGER PRIMARY KEY, record TEXT NOT NULL, exported INTEGER NOT NULL DEFAULT 0); CREATE TABLE vectors(seq INTEGER NOT NULL REFERENCES notes(seq) ON DELETE CASCADE, model TEXT NOT NULL, version TEXT NOT NULL, dims INTEGER NOT NULL, status TEXT NOT NULL, embedding BLOB, PRIMARY KEY(model, version, seq)); COMMIT"
+    let _ = db.exec(schema) ?? return false
+    true
+}
+
+priv fn initialize(root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return false }
+    let dir = std.path.join(root,".memro")
+    if std.sys.Fs.exists(dir) ?? true { return false }
+    std.sys.Fs.create_dir_mode(dir,448) ?? return false
+    let file = std.path.join(dir,"local-memory.sqlite")
+    if !create_store(file) { return false }
+    let data = std.sys.Fs.read(file) ?? return false
+    std.sys.Fs.write(std.path.join(dir,"local-memory.initial.sqlite"),data) ?? return false
+    if !backup_ok(dir,true) { return false }
+    let creds: Map<str,std.json.Value> = Map.new()
+    creds.insert("mode",string("local"))
+    let settings: Map<str,std.json.Value> = Map.new()
+    settings.insert("engine",string("blood"))
+    settings.insert("standalone",.Bool(true))
+    settings.insert("enabled",.Bool(true))
+    commit(std.path.join(dir,"credentials.json"),creds) && commit(std.path.join(dir,"local.json"),settings)
+}
