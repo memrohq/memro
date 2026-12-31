@@ -95,6 +95,20 @@ type Memory struct {
 	Deduplicated bool `json:"deduplicated,omitempty"`
 }
 
+// SkillSource marks a memory that holds an agent skill (#371): its content is
+// the skill's name and description, metadata.skill its SKILL.md.
+const SkillSource = "memro-skill"
+
+func (m *Memory) IsSkill() bool {
+	// Use the same case-sensitive key as PostgreSQL's metadata->>'source'.
+	if len(m.Metadata) == 0 {
+		return false
+	}
+	var meta map[string]json.RawMessage
+	var source string
+	return json.Unmarshal(m.Metadata, &meta) == nil && json.Unmarshal(meta["source"], &source) == nil && source == SkillSource
+}
+
 type AgentIdentity struct {
 	ID        string     `json:"id"`
 	UserID    *uuid.UUID `json:"user_id"`

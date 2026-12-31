@@ -12,6 +12,7 @@ optional_env:
   - MEMRO_PERSON_SESSION
 provides_hooks:
   - pre_tool_call
+  - post_tool_call
   - subagent_start
   - subagent_stop
   - on_session_end

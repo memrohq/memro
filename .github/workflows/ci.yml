@@ -141,14 +141,14 @@ jobs:
       - name: Go SDK
         working-directory: sdk/go
         run: go test -race ./...
-      - name: Task handoff through Claude Code and Codex hooks
+      - name: Task handoff and Hermes skill sync through the CLI
         env:
           MEMRO_TEST_DATABASE_URL: postgres://memro:memro@localhost:5432/memro
           MEMRO_REQUIRE_DB_TESTS: "1"
         run: |
           npm ci --prefix cli --ignore-scripts
           cd server
-          go test -tags handoff_e2e -count=1 -run '^TestHandoffThroughCLIAndHooks$' ./internal/api
+          go test -v -tags handoff_e2e -count=1 -run '^(TestHandoffThroughCLIAndHooks|TestHermesSkillSync)$' ./internal/api
       - name: Local-first coordination (two machines, the installed hook)
         run: MEMRO_E2E_API=http://localhost:8081 node cli/e2e/local-coordination.mjs
       - name: API log on failure

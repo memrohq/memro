@@ -51,7 +51,7 @@ export async function login(opts, { api, ask = askLine, fetchImpl = fetch, out =
   return token;
 }
 
-async function askLine(question) {
+export async function askLine(question) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try { return await rl.question(question); } finally { rl.close(); }
 }

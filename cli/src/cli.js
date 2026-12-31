@@ -29,8 +29,9 @@ import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
 import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
-import { answer, login, personToken } from "./person.js";
+import { answer, askLine, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
+import { skillsCommand } from "./skills.js";
 import { deviceApprovalQR } from "./qr.js";
 import { KEYCHAIN, keyStorage, keychain, readCredentials, removeCredentials, sameAPI, writeCredentials } from "./keychain.js";
 
@@ -145,6 +146,11 @@ Usage
   npx memro-cli rules delete <n>
                              Delete rule <n>, so agents stop seeing it
   npx memro-cli rules import Move rules saved in your Memro account into .memro/rules.md
+  npx memro-cli skills       List your agent skills; \`skills sync\` installs them in
+                             Claude Code, Codex and Hermes (--team: your team's too)
+  npx memro-cli skills add <name|folder> [--topic <name>]
+                             Save a skill's SKILL.md so your other tools get it
+  npx memro-cli skills share <name> --reason "<why>" | remove <name>
   npx memro-cli task done <id> [--pr <url>] [--commit <sha>] [--cancel]
                              Finish a board task by hand (or cancel it); task link
                              <id> <pr-url> finishes it automatically when the PR
@@ -260,6 +266,8 @@ export function parseArgs(argv) {
       opts.inlineProjectKey = true;
     } else if (a === "--env-key") {
       opts.envKey = true;
+    } else if (a.startsWith("--") && opts.command === "skills" && ["--team", "--project", "--reason", "--topic"].includes(a)) {
+      opts.args.push(a);
     } else if (opts.command === "share" && ["--project", "--topic", "--all", "--team", "--confirm", "--undo"].includes(a)) {
       opts.args.push(a);
       if (a !== "--all") opts.args.push(argv[++i] || "");
@@ -312,7 +320,7 @@ export function parseArgs(argv) {
       opts.ids = true;
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall", "skills"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -2531,6 +2539,12 @@ async function runCommand(opts) {
     case "claim": return claimResource(opts);
     case "unclaim": return unclaimResource(opts);
     case "rules": return rules(opts);
+    case "skills": {
+      const { api, key } = account(opts);
+      if (!key) throw new Error("Skill sync needs a connected Memro server. Local file mode has no skills API.");
+      return skillsCommand(opts.args, { request: (route, options) => request(api, route, options), key, person: personToken(api),
+        project: projectOf(process.cwd()), ask: interactive() ? askLine : null });
+    }
     case "land": return land(opts);
     case "local": return local(opts);
     case "ssh": return sshCommand(opts, { api: opts.api, token: await workspaceSSHSession(opts) });

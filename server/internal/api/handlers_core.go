@@ -443,6 +443,10 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if m.IsSkill() {
+		httpError(w, http.StatusBadRequest, "Save a skill through PUT /skills/{name}")
+		return
+	}
 	m.TeamID = a.teamFor(m)
 	if req.TestTaskID != "" {
 		ta, ok := s.taskAgent(w, r, a)
@@ -601,6 +605,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
 			return
 		}
+		if m.IsSkill() {
+			httpError(w, http.StatusBadRequest, "Save a skill through PUT /skills/{name}")
+			return
+		}
 		m.TeamID = a.teamFor(m)
 
 		if id, ok := offlineImportID(a, req); ok {
@@ -734,7 +742,11 @@ func batchReceipt(w http.ResponseWriter, memories []*domain.Memory) {
 // prepareMemory applies the same quota and provenance rules to creates
 // and corrections before either transaction starts.
 func (s *Server) prepareMemory(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory) bool {
-	if !s.allowWrite(w, r, a, 1) {
+	return s.prepareMemoryGrowth(w, r, a, m, 1)
+}
+
+func (s *Server) prepareMemoryGrowth(w http.ResponseWriter, r *http.Request, a Agent, m *domain.Memory, growth int) bool {
+	if !s.allowWrite(w, r, a, growth) {
 		return false
 	}
 	if !s.gate(w, r, a, extension.MetricStoredTokens, extension.EstimateTokens(m.Content)) {
