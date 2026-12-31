@@ -25,7 +25,7 @@ export function plan(platform,home,node,script,install) {
   };
   if (platform==="linux") return {
     file:path.join(home,".config/systemd/user",name+".service"),
-    data:"[Unit]\nDescription=Memro offline Blood coordinator\n[Service]\nExecStart="+args.map(unit).join(" ")+
+    data:"[Unit]\nDescription=Memro offline coordinator\n[Service]\nExecStart="+args.map(unit).join(" ")+
       "\n[Install]\nWantedBy=default.target\n",
     command:["systemctl",["--user",install?"enable":"disable",name+".service"]],
   };
@@ -62,12 +62,14 @@ export function apply({file,data,command},install,invoke=execFileSync) {
   if (file && !install) fs.unlinkSync(file);
 }
 
-function selected(home) {
+export function selected(home) {
   const dir=path.join(home,".memro");
   const read=name=>JSON.parse(fs.readFileSync(path.join(dir,name),"utf8"));
   const cfg=read("local.json"), creds=read("credentials.json");
-  if (cfg.enabled!==true || cfg.engine!=="blood" || creds.mode!=="local" ||
+  if (cfg.enabled!==true || creds.mode!=="local" ||
       creds.local_stack || creds.api_key) return;
+  if (cfg.engine===undefined || cfg.engine==="node") return "node";
+  if (cfg.engine!=="blood") return;
   const bin=path.join(dir,"bin",process.platform==="win32"?"memro-blood.exe":"memro-blood");
   if (verifiedBinary(bin)) return bin;
 }
@@ -77,7 +79,17 @@ if (path.resolve(process.argv[1])===here) {
   const home=os.homedir();
   if (action==="run" && profile===home && !extra.length) {
     const bin=selected(home);
-    if (bin) {
+    if (bin==="node") {
+      process.env.MEMRO_HOME=home;
+      process.env.MEMRO_OFFLINE="1";
+      process.chdir(home);
+      const {serve}=await import("../../cli/src/local.js");
+      const service=await serve({port:0,cloud:null,loadCloud:()=>null,onHomeGone:()=>process.exit(0)});
+      for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,()=>{
+        service.close();
+        process.exit(0);
+      });
+    } else if (bin) {
       const result=spawnSync(bin,["--offline"],{stdio:"ignore",windowsHide:true,cwd:home,
         env:{MEMRO_HOME:home,HOME:home,USERPROFILE:home,MEMRO_LOCAL_PORT:"0",SystemRoot:process.env.SystemRoot}});
       process.exitCode=result.status===3 ? 0 : result.status??1;
@@ -85,7 +97,7 @@ if (path.resolve(process.argv[1])===here) {
   } else {
     if (profile!==undefined || !["install","uninstall"].includes(action)) throw Error("Specify install or uninstall");
     const install=action==="install";
-    if (install && !selected(home)) throw Error("Enable verified offline fast mode first");
+    if (install && !selected(home)) throw Error("Enable offline mode first and verify any selected Blood binary");
     apply(plan(process.platform,home,process.execPath,here,install),install);
   }
 }
