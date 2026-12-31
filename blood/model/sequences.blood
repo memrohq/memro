@@ -35,6 +35,9 @@ priv fn sequence(seed: u64) -> Vec<u64> {
 // The harness consumes JSON lines. No access to a database or credentials.
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--activity" { return replay()? }
+        if !args.is_empty() { return 2 }
         for seed in 1..2049 {
             let line = std.json.encode(sequence(seed))
             std.sys.Stdio.write_out("$line\n")?

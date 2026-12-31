@@ -1,0 +1,63 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// Each line is a complete observed set of live grants, with per-run aliases.
+@derive(std.Json, Copy)
+priv struct Observed { path: u64, owner: u64, grant: u64 }
+
+priv fn inspect_trace(raw: str) -> str {
+    let seen: Map<u64,Observed> = Map.new()
+    let last: Map<u64,u64> = Map.new()
+    let frame = 0u64
+    for line in raw.trim().split("\n") {
+        frame += 1
+        let rows = std.json.decode<Vec<Observed>>(line) ?? return "invalid frame $frame"
+        let paths: Map<u64,u64> = Map.new()
+        for row in rows {
+            if row.path == 0 || row.owner == 0 || row.grant == 0 { return "invalid frame $frame" }
+            // Project each resource onto the offline model's two sessions.
+            // A second observed holder must have been eligible for a grant.
+            if paths.contains(row.path) {
+                let prior = paths.get(row.path) ?? return "invalid frame $frame"
+                let other = if prior == row.owner { 1u8 } else { 2u8 }
+                let state: State = .{}
+                renew(mut state,1)
+                if blocked(state.ram,other) { return "exclusive frame $frame path ${row.path}" }
+                return "duplicate grant frame $frame"
+            }
+            paths.insert(row.path,row.owner)
+            if seen.contains(row.grant) {
+                let first = seen.get(row.grant) ?? return "invalid frame $frame"
+                if first.path != row.path || first.owner != row.owner { return "changed identity frame $frame" }
+                let previous = last.get(row.grant) ?? return "invalid frame $frame"
+                if previous+1 != frame { return "revived frame $frame grant ${row.grant}" }
+            }
+            seen.insert(row.grant,row)
+            last.insert(row.grant,frame)
+        }
+    }
+    if seen.is_empty() { return "no grants observed" }
+    ""
+}
+
+priv fn replay() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(8388608)?
+    let raw = std.text.from_utf8_slice(data.view_of()) ?? return 2
+    let problem = inspect_trace(raw)
+    if !problem.is_empty() { std.sys.Stdio.write_out("$problem\n")?; return 1 }
+    std.sys.Stdio.write_out("Observed lease checks passed\n")?
+    0
+}
+
+test "activity catches competing sessions and revoked grant reuse" {
+    let a = "{\"path\":1,\"owner\":2,\"grant\":3}"
+    let b = "{\"path\":1,\"owner\":4,\"grant\":5}"
+    assert inspect_trace("[$a]\n[]\n[$b]").is_empty()
+    assert inspect_trace("[$a,$b]").starts_with("exclusive")
+    assert inspect_trace("[$a]\n[]\n[$a]").starts_with("revived")
+    assert inspect_trace("[$a]\n[{\"path\":1,\"owner\":4,\"grant\":3}]").starts_with("changed")
+    assert !inspect_trace("[]").is_empty()
+    assert !inspect_trace("bad").is_empty()
+}
