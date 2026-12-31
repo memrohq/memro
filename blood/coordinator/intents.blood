@@ -53,10 +53,10 @@ priv fn messages(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
     let session = std.sys.Env.var_non_empty("MEMRO_SESSION") ?? return 2
     let server = endpoint(home) ?? return 1
-    if args[0] == "send" {
+    if args[0] == "send" || args[0] == "intent" {
         if args.len() != 3 || args[1].trim().is_empty() || args[2].trim().is_empty() { return 2 }
         let body: Map<str,std.json.Value> = Map.new()
-        body.insert("resource",string("inbox/${args[1]}"))
+        body.insert("resource",if args[0] == "send" { string("inbox/${args[1]}") } else { string(args[1]) })
         body.insert("session_id",string(session))
         body.insert("intent",string(args[2]))
         let sent = LocalClient.exchange(server,"/coordination/intent",std.json.encode(body))
@@ -64,7 +64,8 @@ priv fn messages(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         std.sys.Stdio.write_out("${std.json.encode(id)}\n")?
         return 0
     }
-    if args.len() != 1 { return 2 }
+    let mark = args.len() == 2 && args[1] == "--read"
+    if args.len() != 1 && !mark { return 2 }
     let active = LocalClient.exchange(server,"/coordination/active","")
     let rows = active.get("intents") ?? return 1
     if !rows.is_array() { return 1 }
@@ -73,6 +74,7 @@ priv fn messages(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         let row = rows.at(i) ?? return 1
         if (row.get("resource") ?? .Null).as_str() == .Some("inbox/$session") { mine.push(row.clone()) }
     }
+    if mark { return read_inbox(home,session,mine)? }
     std.sys.Stdio.write_out("${std.json.encode(mine)}\n")?
     0
 }
@@ -86,4 +88,37 @@ test "message expiry is exclusive and clipping preserves Unicode" {
     assert live_intents(mut queue,200).len() == 0
     assert clipped("a🌱b",2) == "a"
     assert clipped("a🌱b",3) == "a🌱"
+}
+
+// Use the same exclusive lock and receipt format as the Node hook.
+// Print before committing receipts so a failed pipe never consumes mail.
+priv fn read_inbox(home: str, session: str, mine: Vec<std.json.Value>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if session.len() > 200 { return 2 }
+    let slug = ""
+    for i in 0..session.len() {
+        let c = std.text.byte(session,i)
+        if c > 127 { return 2 }
+        if std.text.is_ascii_alnum(c) || c == 95 || c == 45 { slug.push(session[i..i+1]) }
+        else { slug.push("_") }
+    }
+    let dir = std.path.join(home,".memro/hooks")
+    if !(std.sys.Fs.exists(dir) ?? return 1) { std.sys.Fs.create_dir_mode(dir,448) ?? return 1 }
+    let file = std.path.join(dir,"seen-$slug.json")
+    let lock = "$file.lock"
+    let fd = std.sys.Fs.open(lock,.CreateNew) ?? return 1
+    std.sys.Fs.close_quiet(move fd)
+    defer { std.sys.Fs.remove(lock) ?? () }
+    let ids = read<Vec<str>>(file,[]) ?? return 1
+    let unread: Vec<std.json.Value> = []
+    for row in mine {
+        let id = note_field(row,"id")
+        if id.is_empty() { return 1 }
+        let known = false
+        for seen in ids { if seen == id { known = true; break } }
+        if !known { unread.push(row.clone()); ids.push(id.clone()) }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(unread)}\n")?
+    if ids.len() > 1000 { ids = ids.slice(ids.len()-1000,ids.len()) }
+    if !unread.is_empty() && !commit(file,ids) { return 1 }
+    0
 }
