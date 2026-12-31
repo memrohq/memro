@@ -121,37 +121,43 @@ export async function takeTask({ api, session, tasks, userId, memory, onStale, d
         if (lease?.granted !== true) continue;
         const current = await api(route);
         if (current?.state !== "ready" || current.assignee !== task.assignee) {
+          onStale?.(task.id);
           await abandon();
           continue;
         }
-        assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_assignment_revision: task.assignment_revision }, "PUT");
+        assigned = await api(route, { assignee: session, expected_assignee: task.assignee,
+          expected_assignment_revision: task.assignment_revision, require_ready: true }, "PUT");
       } else {
         // Named tasks have no conditional PUT. Re-read after memory I/O so
         // neither Stop nor an idle wake can act on the old assignment (#665).
         assigned = await api(route);
-        if (assigned?.id !== task.id || assigned.assignee !== session || assigned.created_by?.user_id !== userId ||
-            assigned.state !== "ready" || !onThisMachine(assigned) || assignmentVersion(assigned) !== assignmentVersion(task)) {
-          onStale?.(task.id);
-          continue;
-        }
       }
-    } catch {
-      if (!open) onStale?.(task.id);
+    } catch (err) {
+      if (!open || err?.status === 404 || err?.status === 409) onStale?.(task.id);
+      await abandon();
+      continue;
+    }
+    // Older servers can ignore require_ready. Check the actual write result
+    // and return only the revision we just acquired if it was ineligible.
+    const ours = assigned?.id === task.id && assigned.assignee === session;
+    if (!ours || assigned.created_by?.user_id !== userId || assigned.state !== "ready" ||
+        !onThisMachine(assigned) || (open ? !assigned.machine : assignmentVersion(assigned) !== assignmentVersion(task))) {
+      onStale?.(task.id);
+      if (open && ours && assigned.assignment_revision != null) await returnTask(api, session, assigned, task.assignee);
       await abandon();
       continue;
     }
     // Recheck after the last network call on both the Stop and wake paths.
-    const selected = open ? task : assigned;
-    if (!ready() || await deliver(selected, note) === false) {
+    if (!ready() || await deliver(assigned, note) === false) {
       if (open) {
-        await returnTask(api, session, assigned || task, task.assignee);
+        await returnTask(api, session, assigned, task.assignee);
         await abandon();
       }
       return null;
     }
     firstSighting(session, "task-start " + task.id);
     writeState(session, { ...readState(session), auto_task: true });
-    return { task: selected, note };
+    return { task: assigned, note };
   }
   return null;
 }

@@ -1022,3 +1022,48 @@ func TestStaleTaskReturnCannotUndoPickupBySameSession(t *testing.T) {
 		t.Fatalf("stale return changed the assignment: %s", body)
 	}
 }
+
+func TestPoolPickupRequiresReadyUnderAssignmentLock(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	type poolTask struct {
+		taskView
+		Revision *int64 `json:"assignment_revision"`
+	}
+	create := func(title string) poolTask {
+		t.Helper()
+		status, body := taskCall(e, owner.key, "codex:creator", "POST", "/coordination/tasks", map[string]any{
+			"repo": "memro", "title": title, "brief": "pool pickup", "assignee": "any:codex",
+		})
+		e.must(201, status, body, "create ready task")
+		var task poolTask
+		if err := json.Unmarshal(body, &task); err != nil || task.State != "ready" || task.Revision == nil {
+			t.Fatalf("expected ready task: %s", body)
+		}
+		return task
+	}
+	prerequisite, task := create("prerequisite"), create("review")
+	route := "/coordination/tasks/" + task.ID
+	status, body := taskCall(e, owner.key, "codex:creator", "PUT", route, map[string]any{"after": []string{prerequisite.ID}})
+	e.must(200, status, body, "add unfinished prerequisite after pool read")
+	pickup := map[string]any{"assignee": "codex:runner", "expected_assignee": task.Assignee, "expected_assignment_revision": *task.Revision, "require_ready": true}
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", route, pickup)
+	e.must(409, status, body, "automatic pickup must wait")
+	status, body = taskCall(e, owner.key, "codex:creator", "GET", route, nil)
+	e.must(200, status, body, "read unchanged queued task")
+	var queued taskView
+	if err := json.Unmarshal(body, &queued); err != nil || queued.State != "queued" || queued.Assignee != task.Assignee {
+		t.Fatalf("pool assignment changed: %s", body)
+	}
+	delete(pickup, "require_ready")
+	status, body = taskCall(e, owner.key, "codex:creator", "PUT", route, pickup)
+	e.must(200, status, body, "manual assignment still allowed with the original revision")
+
+	readyRoute := "/coordination/tasks/" + prerequisite.ID
+	pickup["require_ready"] = true
+	pickup["expected_assignment_revision"] = *prerequisite.Revision
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", readyRoute, pickup)
+	e.must(200, status, body, "ready pool task can still be picked up")
+	status, body = taskCall(e, owner.key, "codex:runner", "PUT", readyRoute, map[string]any{"assignee": "codex:other", "require_ready": true})
+	e.must(400, status, body, "ready condition requires an expected owner")
+}
