@@ -194,6 +194,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Acode project memory and terminal bridge
+        working-directory: integrations/acode-memory
+        run: node --test --test-concurrency=1 offline.test.mjs plugin.test.mjs
       - run: npm ci
         working-directory: cli
       - name: Compile and test the VS Code extension against the CLI coordinator

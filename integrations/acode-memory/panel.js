@@ -3,7 +3,8 @@
 (() => {
   const id = 'co.memro.memory';
   const commands = acode.require('commands');
-  let session, dialog, pending, timer;
+  let session, dialog, timer;
+  const pending = new Set();
   /* shared */
   const tools = memoryTools();
   const server = '__SERVER__';
@@ -68,8 +69,42 @@
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
 
+  // Use the active editor, never a DOM selection (which might be in our dialog).
+  // Current Acode uses CodeMirror. Older releases expose Ace's getSelectedText.
+  function editorContext() {
+    const manager = globalThis.editorManager;
+    const name = manager?.activeFile?.filename;
+    if (typeof name !== 'string') return;
+    const filename = name.split(/[\\/]/).pop();
+    if (!filename?.trim() || filename.length > 500 || /[\x00-\x1f\x7f]/.test(filename)) return;
+    const view = manager.editor;
+    const range = view?.state?.selection?.main;
+    let selection = '';
+    if (range && range.to > range.from) {
+      // Do not copy a whole selected document into a note or silently truncate it.
+      if (range.to - range.from > 4000) return { filename, tooLong: true };
+      selection = view.state.doc.sliceString(range.from, range.to);
+    } else if (!range && typeof view?.getSelectedText === 'function') {
+      selection = view.getSelectedText();
+    }
+    return { filename, selection, tooLong: selection?.length > 4000 };
+  }
+
+  function mentionsFile(text, filename) {
+    const value = tools.normalize(text);
+    const name = tools.normalize(filename);
+    const part = /[\p{L}\p{M}\p{N}_.-]/u;
+    for (let at = value.indexOf(name); at !== -1; at = value.indexOf(name, at + 1)) {
+      const end = at + name.length;
+      if (at && part.test(value[at - 1])) continue;
+      if (value[end] === '.' && !part.test(value[end + 1] || '')) return true;
+      if (!part.test(value[end] || '')) return true;
+    }
+    return false;
+  }
+
   function request(path, body) {
-    const owner = dialog;
+    const token = {};
     const http = globalThis.cordova?.plugin?.http;
     if (!http?.sendRequest) throw Error('Native HTTP unavailable. Update Acode and retry.');
     const options = {
@@ -80,19 +115,21 @@
     return new Promise((resolve, reject) => {
       const failed = ({ status }) => reject(Error(status === 401 ? 'Check your Memro key.' :
         status > 0 ? 'Memro returned HTTP ' + status : 'Could not reach Memro. Check your connection.'));
-      const token = pending = { owner };
+      pending.add(token);
       token.id = http.sendRequest('https://api.memro.co' + path, options, response => {
         if (response.status < 200 || response.status >= 300) return failed(response);
-        try { resolve(body ? null : JSON.parse(response.data)); }
+        try { resolve(path === '/coordination/intent' ? null : JSON.parse(response.data)); }
         catch { reject(Error('Invalid Memro response.')); }
       }, failed);
-    }).finally(() => { if (pending?.owner === owner) pending = null; });
+    }).finally(() => { pending.delete(token); });
   }
 
   function close() {
     clearTimeout(timer);
-    if (pending?.id != null) globalThis.cordova.plugin.http.abort?.(pending.id, () => {}, () => {});
-    pending = null;
+    for (const token of pending) {
+      if (token.id != null) globalThis.cordova.plugin.http.abort?.(token.id, () => {}, () => {});
+    }
+    pending.clear();
     dialog?.remove();
     dialog = null;
   }
@@ -205,12 +242,53 @@
     button(local ? 'Switch project' : 'Disconnect / switch project', () => { session = null; open(); });
     const query = field(local ? 'Search notes or leave blank for recent' : 'Search project and global memories');
     const results = document.createElement('section');
-    async function recall(version) {
+    const file = editorContext();
+    if (file) {
+      const { filename, selection, tooLong } = file;
+      element('strong', filename);
+      button(local ? 'Notes for this file' : 'Search Cloud for this filename', () => {
+        query.value = filename;
+        refresh(0, filename);
+      });
+      if (tooLong || (selection?.length && filename.length + 1 + selection.length > 4000)) {
+        element('p', 'Select a shorter passage to remember it. Notes can have up to 4,000 characters including the filename.');
+      } else if (selection?.trim()) {
+        const review = element('section', '');
+        review.hidden = true;
+        const draft = field('Review the note for ' + name + '. Remove secrets before saving.', 'textarea', review);
+        draft.rows = 5;
+        button(local ? 'Save to this project' : 'Save to Memro Cloud', async () => {
+          const { content } = tools.note(draft.value);
+          ++revision;
+          clearTimeout(timer);
+          const result = local ? await localRequest(project, 'remember', { content }) :
+            await request('/memory', { content, project_id: project, memory_type: 'semantic' });
+          if (dialog !== panel) return null;
+          const confirmed = local ? result?.saved || result?.duplicate : typeof result?.id === 'string' && result.id.trim();
+          if (!confirmed) {
+            throw Error('Could not confirm the save. Search your notes before retrying.');
+          }
+          if (draft.value.trim() === content) {
+            draft.value = '';
+            review.hidden = true;
+          }
+          return result.duplicate ? 'Already in this project.' : 'Saved to ' + name + '.';
+        }, review);
+        button('Cancel', () => { review.hidden = true; draft.value = ''; }, review);
+        button('Remember selection', () => {
+          if (review.hidden) draft.value = filename + '\n' + selection;
+          review.hidden = false;
+          draft.focus();
+        });
+      }
+    }
+    async function recall(version, filename) {
       results.replaceChildren();
       const params = new URLSearchParams({ query: query.value.trim() || 'project decisions rules and fixes', project_id: project, limit: '6' });
       const data = local ? await localRequest(project, 'recall', { query: query.value.trim() }) : await request('/search?' + params);
       if (version !== revision || dialog !== panel) return;
-      const matches = (data.results || []).filter(m => (!m.project_id || m.project_id === project) && m.content);
+      const matches = (data.results || []).filter(m => (!m.project_id || m.project_id === project) && m.content &&
+        (!filename || mentionsFile(m.content, filename)));
       for (const m of matches) {
         element('p', m.content, results);
         button('Copy for chat', async () => {
@@ -221,14 +299,14 @@
       return matches.length ? '' : 'No matching memories.';
     }
     let revision = 0;
-    function refresh(delay = 0) {
+    function refresh(delay = 0, filename) {
       const version = ++revision;
       clearTimeout(timer);
       timer = setTimeout(async () => {
         if (dialog !== panel || version !== revision) return;
         status.textContent = 'Looking up notes...';
         try {
-          const message = await recall(version);
+          const message = await recall(version, filename);
           if (version === revision) status.textContent = message;
         } catch (err) {
           if (version === revision) status.textContent = err.message;
