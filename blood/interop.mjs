@@ -7,7 +7,6 @@ import { spawn, execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -22,7 +21,9 @@ const sql = [
   "SELECT hex(digest) FROM imports ORDER BY digest",
 ];
 function verify(file) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  // Let native SQLite close its WAL index on the last connection. A read-only
+  // last connection can leave a live -shm which Windows bsqlite refuses.
+  const db = new DatabaseSync(file);
   try {
     const results = ["PRAGMA integrity_check", ...sql].map(q => {
       const rows = db.prepare(q).all().map(row => Object.values(row).join("|"));
@@ -34,17 +35,6 @@ function verify(file) {
     return results.slice(1);
   } finally { db.close(); }
 }
-async function port() {
-  const listener = net.createServer();
-  listener.listen(0, "127.0.0.1");
-  await once(listener, "listening");
-  const value = listener.address().port;
-  listener.close();
-  await once(listener, "close");
-  assert.notEqual(value, 47817);
-  return value;
-}
-
 for (const mode of ["DELETE", "WAL"]) test("Node → Blood → SQLite and Node, " + mode, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-blood-"));
   const dir = path.join(home, ".memro");
@@ -52,8 +42,8 @@ for (const mode of ["DELETE", "WAL"]) test("Node → Blood → SQLite and Node, 
   const backup = path.join(dir, "local-memory.before-blood.sqlite");
   const lock = path.join(dir, "local-writer.sqlite");
   const config = path.join(dir, "local.json");
-  const p = await port();
-  const env = { HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: String(p),
+  let p = 0;
+  const env = { HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0",
     PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TMP: home, TEMP: home };
   let child, token;
   const stop = async () => {
@@ -85,6 +75,8 @@ for (const mode of ["DELETE", "WAL"]) test("Node → Blood → SQLite and Node, 
       assert.equal(child.exitCode, null, "Blood exited " + child.exitCode);
       const cfg = JSON.parse(fs.readFileSync(config, "utf8"));
       if (cfg.pid === child.pid) {
+        p = cfg.port;
+        assert.ok(p > 0 && p !== 47817);
         token = cfg.token;
         const health = await call("/health?nonce=abc");
         assert.equal(health.proof, createHmac("sha256", token).update("abc").digest("hex"));
@@ -110,7 +102,9 @@ for (const mode of ["DELETE", "WAL"]) test("Node → Blood → SQLite and Node, 
   const guard = new DatabaseSync(lock);
   guard.exec("CREATE TABLE guard (id INTEGER PRIMARY KEY)");
   assert.equal((await once(launch(), "exit"))[0], 5, "missing backup");
-  fs.copyFileSync(file, backup);
+  const original = new DatabaseSync(file);
+  original.prepare("VACUUM INTO ?").run(backup);
+  original.close();
   assert.deepEqual(verify(backup), before);
   guard.exec("BEGIN EXCLUSIVE");
   assert.equal((await once(launch(), "exit"))[0], 3, "Node owns the writer lock");
