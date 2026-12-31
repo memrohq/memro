@@ -1,0 +1,67 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace conflicts
+
+@derive(std.Json)
+priv struct Card {
+    who: str, repo: str, id: str, branch: str, head: str,
+    changes: Vec<Vec<str>>, uses: Vec<Vec<str>>
+}
+
+// Operate on published symbol metadata only. Index each caller once and
+// use the old path and name already resolved by the status projection.
+priv fn compare(source: Card, caller: Card, mut out: Vec<Vec<str>>) {
+    let same: Set<str> = Set.new()
+    let uses: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for d in caller.changes {
+        if d.len() == 4 && !d[2].is_empty() {
+            let id: Vec<str> = [d[0].clone(),d[1].clone(),d[2].clone()]
+            let _ = same.insert(std.json.encode(id))
+        }
+    }
+    for u in caller.uses {
+        if u.len() != 3 { continue }
+        let name = u[0]
+        if name.starts_with("env:") || name.starts_with("route:") || name.starts_with("column:") || name.starts_with("table:") {
+            let _ = uses.insert("schema:$name")
+            continue
+        }
+        if u[1].is_empty() || u[2].is_empty() { continue }
+        let pair: Vec<str> = [name.clone(),u[1].clone()]
+        let key = std.json.encode(pair)
+        let _ = uses.insert("binding:$key")
+        if u[2] == "import" { continue }
+        let _ = uses.insert("shape:$key")
+        if u[2] == "type" || u[2] == "field" { continue }
+        let _ = uses.insert("arguments:$key")
+        if u[2] != "statement" { let _ = uses.insert("result:$key") }
+    }
+    for d in source.changes {
+        if d.len() != 4 { continue }
+        let id: Vec<str> = [d[0].clone(),d[1].clone(),d[2].clone()]
+        if !d[2].is_empty() && same.contains(std.json.encode(id)) { continue }
+        let pair: Vec<str> = [d[0].clone(),d[1].clone()]
+        let key = std.json.encode(pair)
+        let dep = if d[3] == "schema" { d[0].clone() } else { key.clone() }
+        if !uses.contains("${d[3]}:$dep") || !seen.insert(key.clone()) { continue }
+        out.push([source.who.clone(),caller.who.clone(),d[0].clone(),d[1].clone(),"high"])
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(4194304)?
+        let cards = std.json.decode_bytes<Vec<Card>>(data.view_of()) ?? return 2
+        let out: Vec<Vec<str>> = []
+        if cards.len() > 1 {
+            for i in 1..cards.len() {
+                compare(cards[0],cards[i],mut out)
+                compare(cards[i],cards[0],mut out)
+            }
+        }
+        std.sys.Stdio.write_out(std.json.encode(out))?
+        0
+    }
+}

@@ -3,6 +3,7 @@
 
 // Committed symbols for semantic conflict prediction. Parsers are local and
 // synchronous. Only the projected changes below may leave this module.
+import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -300,8 +301,46 @@ function python(source, deadline) {
 
 // A parser takes one blob and returns declaration records. Its transient
 // comparison fields (body, parameters, result, shape, modifiers) stay local.
-const uses = lang => ({ source, file, patch, deadline }) =>
-  references(tokens(source, lang === "py", deadline, lang === "js"), lang, file, patch, deadline);
+// This parser is an optional checkout dependency. Never resolve a parser
+// from the agent's repository or execute any of the files being inspected.
+function syntaxRoles(source, file, deadline) {
+  const roles = new Map();
+  if (!import.meta.url.endsWith("/cli/src/symbols.js")) return roles;
+  const key = node => (node.loc.start.line - 1) + ":" + node.loc.start.column;
+  try {
+    const { parse } = createRequire(import.meta.url)("../../blood/conflicts/node_modules/@babel/parser");
+    const plugins = [];
+    if (/\.[cm]?tsx?$/i.test(file)) plugins.push("typescript");
+    if (/\.[jt]sx?$/.test(file) && !/\.ts$/.test(file)) plugins.push("jsx");
+    const ast = parse(source, {sourceType:"unambiguous", plugins, attachComment:false});
+    const todo = [[ast.program,null]];
+    while (todo.length) {
+      check(deadline);
+      const [node,parent] = todo.pop();
+      if (/^(?:Optional)?CallExpression$/.test(node.type) || node.type === "NewExpression") {
+        const target = node.callee.property ?? node.callee;
+        roles.set(key(target), parent?.type === "ExpressionStatement" ? "statement" : "call");
+      } else if (node.type === "TSTypeReference") {
+        roles.set(key(node.typeName.right ?? node.typeName), "type");
+      } else if (node.type === "Identifier" && !roles.has(key(node))) {
+        if (/^Import/.test(parent?.type)) roles.set(key(node),"import");
+        else if (parent?.type === "MemberExpression" && parent.property === node) roles.set(key(node),"field");
+        else if (!(parent?.key === node && !parent.computed && !parent.shorthand)) roles.set(key(node),"reference");
+      }
+      for (const child of Object.values(node)) {
+        if (Array.isArray(child)) {
+          for (const item of child) if (item?.type) todo.push([item,node]);
+        } else if (child?.type) todo.push([child,node]);
+      }
+    }
+  } catch { roles.clear(); } // unresolved syntax is not evidence
+  return roles;
+}
+const uses = lang => ({ source, file, patch, deadline }) => {
+  const syntax = tokens(source,lang === "py",deadline,lang === "js");
+  if (lang === "js" && process.env.MEMRO_FAST_CONFLICTS === "1") syntax.roles = syntaxRoles(source,file,deadline);
+  return references(syntax,lang,file,patch,deadline);
+};
 export const symbolParsers = [
   { matches: file => /\.[cm]?[jt]sx?$/i.test(file), parse: (s, deadline) => braces(s, false, deadline), uses: uses("js") },
   { matches: file => /\.go$/i.test(file), parse: (s, deadline) => braces(s, true, deadline), uses: uses("go") },
@@ -500,7 +539,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? "v1" : "v8",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? (process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-v1" : "v1") : "v8",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {

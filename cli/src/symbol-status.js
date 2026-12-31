@@ -29,6 +29,9 @@ function relative(file) {
 // Never spread parser records into status. In particular, used.file is the
 // caller and used.defined_in is the only path we can publish for a use.
 export function projectSymbols(changed, used) {
+  const typed = process.env.MEMRO_FAST_CONFLICTS === "1";
+  const parts = new Set(["parameters","return_type","type","modifiers","unexported","removed","renamed","moved"]);
+  const roles = new Set(["call","statement","type","reference","field","import"]);
   const definitions = new Map(), uses = new Map();
   const seen = new Set(), ambiguous = new Set();
   for (const r of changed) {
@@ -57,6 +60,7 @@ export function projectSymbols(changed, used) {
     if (prior && !id) delete prior.contract_id;
     if (!prior || flag === true || prior.contract_changed === null) {
       const changes = contract && Array.isArray(r.changes) ? r.changes.filter(c => typeof c === "string" && c.length <= 80).slice(0, 4)
+        : typed && !contract && Array.isArray(r.changes) ? r.changes.filter(c => parts.has(c)).slice(0,8)
         : oldName ? ["renamed to " + r.name] : [];
       definitions.set(key, { name: r.name, kind: r.kind, file, contract_changed: flag, ...(id && { contract_id: id }), ...(changes.length && { changes }),
         ...(oldName && { previous_name: oldName }), ...(moved && { previous_file: oldFile }) });
@@ -71,7 +75,8 @@ export function projectSymbols(changed, used) {
   for (const r of used) {
     if (!nameOK(r?.name) && !(contractKinds.has(r?.kind) && contractName(r?.name))) continue;
     const file = relative(r.defined_in);
-    uses.set(JSON.stringify([file, r.name]), { name: r.name, ...(file && { file }) });
+    const kind = typed && (roles.has(r.kind) || contractKinds.has(r.kind)) ? r.kind : "";
+    uses.set(JSON.stringify([file, r.name, kind]), { name: r.name, ...(file && { file }), ...(kind && { kind }) });
   }
   return {
     changed_symbols: [...definitions.values()].slice(0, LIMIT),
@@ -81,7 +86,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", "status-v10", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-status-v1" : "status-v10", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {
@@ -90,7 +95,7 @@ function cached(file) {
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!Array.isArray(data.changed_symbols) || !Array.isArray(data.used_symbols)) return;
     const safe = projectSymbols(data.changed_symbols.slice(0, LIMIT),
-      data.used_symbols.slice(0, LIMIT).map(r => ({ name: r?.name, defined_in: r?.file })));
+      data.used_symbols.slice(0, LIMIT).map(r => ({ name: r?.name, defined_in: r?.file, kind: r?.kind })));
     safe.changed_symbols_dropped = count(data.changed_symbols_dropped);
     safe.used_symbols_dropped = count(data.used_symbols_dropped);
     return safe;

@@ -2435,6 +2435,13 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const command = commandOf(input);
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
   const warnings = ruleWarnings(input, tool, session);
+  if (cfg.localOnly && process.env.MEMRO_FAST_CONFLICTS === "1" && !command && TOOLS[tool].files(input).length) {
+    try {
+      const { symbolWarnings } = await import("./symbol-conflicts.js");
+      const active = await call(cfg, "/coordination/active", undefined, session, 300);
+      warnings.push(...symbolWarnings(active.claims || [], session));
+    } catch { /* advisory only, always continue to the lease check */ }
+  }
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
     const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
     const words = originalWords.slice(gitIndex);

@@ -1,0 +1,1 @@
+{"name":"memro-local-contract-parser","private":true,"type":"module","dependencies":{"@babel/parser":"7.28.5"}}
