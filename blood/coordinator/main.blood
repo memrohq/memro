@@ -54,69 +54,61 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
-            let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
-            if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }
-            if args[0] == "--mcp" { return mcp(root,std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? "")? }
-            let input = std.sys.Stdio.read_all_bytes(1048576)?
-            let base = std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? ""
-            let repo = std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""
-            if !edit(root,input.view_of(),base,repo) {
-                std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Memro could not confirm this file claim. Check the local coordinator and workspace or use the standard Node hook.\"}}\n")?
-            }
-            return 0
+// Dispatch only holds the two local services. Coordinator startup cannot
+// send requests, and the standalone client cannot open a listener.
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, Listener, LocalClient } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
+        let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+        if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) { return 2 }
+        if args[0] == "--mcp" { return mcp(root,std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? "")? }
+        let input = std.sys.Stdio.read_all_bytes(1048576)?
+        let base = std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? ""
+        let repo = std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""
+        if !edit(root,input.view_of(),base,repo) {
+            std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Memro could not confirm this file claim. Check the local coordinator and workspace or use the standard Node hook.\"}}\n")?
         }
-        if args.len() == 1 && args[0] == "--init" {
-            let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
-            return if initialize(root) { 0 } else { 5 }
-        }
-        if args.len() == 1 && args[0] == "--version" {
-            std.sys.Stdio.write_out("memro-blood 1")?
-            return 0
-        }
-        if args.len() != 1 || args[0] != "--offline" { return 2 }
-        let root = std.sys.Env.var("MEMRO_HOME") ?? return 2
-        let port = std.num.parse_u64(std.sys.Env.var("MEMRO_LOCAL_PORT") ?? "") ?? return 2
-        if root.is_empty() || (port > 0 && port < 1024) || port > 65535 || port == 47817 { return 2 }
-        let dir = std.path.join(root, ".memro")
-        let local = std.path.join(dir, "local.json")
-        let lock = std.sys.Fs.try_lock_path(local)? ?? return 3
-        defer { std.sys.Fs.Lock.release(move lock) }
-        // Both engines hold an exclusive transaction on the same companion
-        // database for their entire lifetime, independent of the HTTP port.
-        let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3
-        defer bsqlite.Database.close(move writer)
-        let _ = writer.exec("BEGIN EXCLUSIVE") ?? return 3
-        let settings = read<Map<str, std.json.Value>>(local, Map.new()) ?? return 4
-        let creds = read<Map<str, std.json.Value>>(std.path.join(dir, "credentials.json"), Map.new()) ?? return 4
-        if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
-        let initial = (settings.get("standalone") ?? .Null) == .Bool(true) &&
-            !(std.sys.Fs.exists(std.path.join(dir,"local-memory.before-blood.sqlite")) ?? true)
-        if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
-        let rows = read_notes(dir) ?? return 4
-        let ix = index_notes(rows)
-        let mem = Memory { rows, ix }
-        let snapshot = read<Snapshot>(std.path.join(dir, "local-state.json"), .{}) ?? return 4
-        if !valid(snapshot) { return 4 }
-        let old = field(settings, "token")
-        let token = if old.len() >= 32 { old.clone() } else { std.enc.hex_str(std.sys.Random.bytes(24)?) }
-        let previous = field(settings, "machine_id")
-        let machine = if previous.is_empty() { std.Uuid.v4()?.text() } else { previous.clone() }
-        let listener = http.listen(port.to_u16())?
-        defer { std.sys.Net.close(move listener) ?? () }
-        settings.insert("enabled", .Bool(true))
-        settings.insert("pid", std.json.Value.from_u64(std.os.current_pid().to_u64()))
-        settings.insert("port", std.json.Value.from_u64(std.sys.Net.local_port(listener)?.to_u64()))
-        settings.insert("token", string(token))
-        settings.insert("machine_id", string(machine))
-        if !commit(local, settings) { return 6 }
-        let days = retention_days(number(settings, "handoff_retention_days"))
-        provide { Local(move dir, move token, move machine, move mem, days, std.os.current_pid().to_u64()) } {
-            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
-        }
-        0
+        return 0
     }
+    if args.len() == 1 && args[0] == "--init" {
+        let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+        return if initialize(root) { 0 } else { 5 }
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("memro-blood 1")?
+        return 0
+    }
+    if args.len() != 1 || args[0] != "--offline" { return 2 }
+    offline()?
+}
+
+priv fn offline() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, Listener } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    let root = std.sys.Env.var("MEMRO_HOME") ?? return 2
+    let port = std.num.parse_u64(std.sys.Env.var("MEMRO_LOCAL_PORT") ?? "") ?? return 2
+    if root.is_empty() || (port > 0 && port < 1024) || port > 65535 || port == 47817 { return 2 }
+    let dir = std.path.join(root, ".memro")
+    let local = std.path.join(dir, "local.json")
+    let lock = std.sys.Fs.try_lock_path(local)? ?? return 3
+    defer { std.sys.Fs.Lock.release(move lock) }
+    // Both engines hold an exclusive transaction on the same companion
+    // database for their entire lifetime, independent of the HTTP port.
+    let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN EXCLUSIVE") ?? return 3
+    let settings = read<Map<str, std.json.Value>>(local, Map.new()) ?? return 4
+    let creds = read<Map<str, std.json.Value>>(std.path.join(dir, "credentials.json"), Map.new()) ?? return 4
+    if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
+    let initial = (settings.get("standalone") ?? .Null) == .Bool(true) &&
+        !(std.sys.Fs.exists(std.path.join(dir,"local-memory.before-blood.sqlite")) ?? true)
+    if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
+    let rows = read_notes(dir) ?? return 4
+    let ix = index_notes(rows)
+    let mem = Memory { rows, ix }
+    let snapshot = read<Snapshot>(std.path.join(dir, "local-state.json"), .{}) ?? return 4
+    if !valid(snapshot) { return 4 }
+    let old = field(settings, "token")
+    let token = if old.len() >= 32 { old.clone() } else { std.enc.hex_str(std.sys.Random.bytes(24)?) }
+    let previous = field(settings, "machine_id")
+    let machine = if previous.is_empty() { std.Uuid.v4()?.text() } else { previous.clone() }
+    Listener.serve(port.to_u16(), move dir, move token, move machine, move mem, move settings)?
 }

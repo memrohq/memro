@@ -24,6 +24,12 @@ Windows uses the same commands with .exe output names. The workflow tests macOS 
 
 The native tests in `blood/interop` generate note sets, vector bytes, claim sequences and crash order from seed 659. Each trial visits every crash boundary (before INSERT, before COMMIT and after COMMIT before acknowledgement) in both DELETE and WAL modes. The test starts real Node and Blood coordinators on ephemeral loopback ports, checks both lock directions, and reopens each store after SIGKILL. The Node adapter is limited to invoking the production JS APIs and reading rows through `node:sqlite`. Blood compares those rows with the official SQLite CLI and opens the notes read-only through bsqlite. To repeat a failure, put the printed token in the `replay` option of `verify.property` and rerun the native test.
 
+## Offline network boundary
+
+The Blood binary needs local HTTP for the coordinator, MCP and the edit hook. Only [loopback.blood](coordinator/loopback.blood) holds the raw network effect. Startup can ask `Listener` to serve on IPv4 loopback. Standalone requests go through `LocalClient`, which fixes the host to `127.0.0.1` and accepts a numeric port and a slash-prefixed path. The pinned HTTP stream uses literal lookup and rejects responses other than 200 without following redirects. Handlers have neither service.
+
+After fetching the coordinator dependencies, run `node blood/standalone/offline-effects.mjs`. CI compiles a control and five temporary variants that must each fail specifically for missing network authority. It never runs those variants. Any change to the transport, package grants or lockfile requires reviewing the listener, request destination and HTTP behavior before updating the SHA-256 digests in the check. The guarantee covers the Blood application with that reviewed transport and dependencies. It does not cover the Node fallback, package downloads or the host OS.
+
 ## Experimental CLI switch
 
 Connect offline first and keep agents idle while switching. On first use, `memro local on --fast` downloads the pinned GitHub release asset for this platform into the private profile's `bin` folder. It sends no account credentials. To provision an air-gapped machine, put the exact pinned asset there as `memro-blood` (Windows `memro-blood.exe`) and grant owner execute permission. A missing release, failed verification or incompatible platform leaves Node available. An existing mismatched executable must be moved aside before retrying. See [release verification](release/README.md).

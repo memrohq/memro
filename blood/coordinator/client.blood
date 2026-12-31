@@ -3,23 +3,7 @@
 
 namespace coordinator
 
-
-priv struct Endpoint { port: u64, token: str }
-
-priv fn exchange(s: Endpoint, route: str, body: str = "") -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    provide { http.TlsNone, http.LiteralLookup } {
-        let url = "http://127.0.0.1:${s.port}$route"
-        let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-        if !s.token.is_empty() { req = req.with_bearer(s.token) ?? return .Null }
-        req = req.with_timeout(.{connect_ms: 500, headers_ms: 5000, total_ms: 10000})
-        let stream = http.HttpStream.open(req, .{allow_http: true, allow_private_ips: true}) ?? return .Null
-        defer http.HttpStream.close(move stream)
-        if stream.status() != 200 { return .Null }
-        std.json.Value.parse(stream.read_all_text() ?? return .Null) ?? .Null
-    }
-}
-
-priv fn endpoint(root: str) -> Option<Endpoint> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn endpoint(root: str) -> Option<Endpoint> needs { std.sys.Fs, LocalClient, std.sys.Random } {
     let dir = std.path.join(root,".memro")
     let creds = read<Map<str,std.json.Value>>(std.path.join(dir,"credentials.json"),Map.new()) ?? return .None
     if field(creds,"mode") != "local" || creds.contains("api_key") || creds.contains("local_stack") { return .None }
@@ -28,7 +12,7 @@ priv fn endpoint(root: str) -> Option<Endpoint> needs { std.sys.Fs, std.sys.Net,
     let token = field(cfg,"token")
     if port < 1024 || port > 65535 || port == 47817 || token.len() < 32 || (cfg.get("enabled") ?? .Null) != .Bool(true) { return .None }
     let nonce = std.enc.hex_str(std.sys.Random.bytes(24) ?? return .None)
-    let health = exchange(Endpoint { port, token:"" },"/health?nonce=$nonce")
+    let health = LocalClient.exchange(Endpoint { port, token:"" },"/health?nonce=$nonce","")
     let proof = (health.get("proof") ?? return .None).as_str() ?? return .None
     if !std.crypto.ct_eq(proof,std.enc.hex_str(std.crypto.hmac_sha256(token,nonce))) { return .None }
     .Some(Endpoint { port,token })
@@ -40,19 +24,19 @@ priv fn percent(s: str) -> str {
     out
 }
 
-priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, session: str, project: str) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, session: str, project: str) -> std.json.Value needs { LocalClient } {
     let body: Map<str,std.json.Value> = Map.new()
     let who = if args.contains("holder_session") { field(args,"holder_session") } else { session.clone() }
     if who.trim().is_empty() { return .Null }
     body.insert("session_id",string(who))
     let scope = if args.contains("project_id") { field(args,"project_id") } else { project.clone() }
-    if name == "get_active_work" { return exchange(server,"/coordination/active") }
+    if name == "get_active_work" { return LocalClient.exchange(server,"/coordination/active","") }
     if name == "remember" {
         body.insert("content",string(field(args,"content")))
         body.insert("saved_by",string(who))
         body.insert("memory_type",string(field(args,"type")))
         body.insert("project_id",string(scope))
-        return exchange(server,"/memory",std.json.encode(body))
+        return LocalClient.exchange(server,"/memory",std.json.encode(body))
     }
     if name == "recall" {
         let text = field(args,"query")
@@ -61,7 +45,7 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
         for key in ["limit","token_budget"] {
             if args.contains(key) { route.push("&$key=${number(args,key)}") }
         }
-        return exchange(server,route)
+        return LocalClient.exchange(server,route,"")
     }
     let resource = field(args,"resource")
     if resource.trim().is_empty() { return .Null }
@@ -70,7 +54,7 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
         if field(args,"intent").trim().is_empty() { return .Null }
         body.insert("intent",string(field(args,"intent")))
         if args.contains("ttl") { body.insert("ttl_seconds",std.json.Value.from_u64(number(args,"ttl"))) }
-        return exchange(server,"/coordination/claim",std.json.encode(body))
+        return LocalClient.exchange(server,"/coordination/claim",std.json.encode(body))
     }
     if name == "release_task" {
         if args.contains("lease_id") { body.insert("lease_id",string(field(args,"lease_id"))) }
@@ -79,7 +63,7 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
             body.insert("handoff_ack",string(field(args,"handoff_id")))
             body.insert("status",string("completed"))
         }
-        return exchange(server,"/coordination/release",std.json.encode(body))
+        return LocalClient.exchange(server,"/coordination/release",std.json.encode(body))
     }
     .Null
 }
@@ -123,7 +107,7 @@ priv fn tool_error(prefix: str, message: str) -> str {
     "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}]}}"
 }
 
-priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, LocalClient, std.sys.Random } {
     let req = std.json.Value.parse_bytes(bytes) ?? return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
     // Invalid envelopes still receive an error. Only a valid request
     // without an id is a notification.
@@ -160,7 +144,7 @@ priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { s
     "$prefix\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}]}}"
 }
 
-priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, LocalClient, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let session = "mcp-window:${std.Uuid.v4()?.text()}"
     let data = std.bytes.Bytes.new()
     let line: Vec<u8> = []
@@ -191,7 +175,7 @@ priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.
 
 // Only explicit file edits in a dedicated workspace. Reject paths we
 // cannot map to the same resource as the standard hook.
-priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { std.sys.Fs, LocalClient, std.sys.Random } {
     let row = std.json.decode_bytes<Map<str,std.json.Value>>(input) ?? return false
     let tool = field(row,"tool_name")
     if field(row,"hook_event_name") != "PreToolUse" || (tool != "Write" && tool != "Edit" && tool != "MultiEdit") { return false }
