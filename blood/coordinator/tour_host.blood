@@ -1,0 +1,77 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+
+// Trusted tour launcher. Only the current executable can be started, with
+// fixed subcommands and a fresh environment. No caller can supply a program.
+priv service Practice {
+    fn invoke(mcp: bool, input: str) -> Option<str>
+}
+
+priv fn practice_command(exe: str, home: str, workspace: str, system: str, mode: str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.args = [mode.clone()]
+    cmd.cwd = workspace.clone()
+    cmd.timeout_ns = 8000000000
+    cmd.env = .Some(["HOME=$home","USERPROFILE=$home","MEMRO_HOME=$home","MEMRO_WORKSPACE=$workspace",
+        "MEMRO_LOCAL_PORT=0","MEMRO_PROJECT=shop","MEMRO_REPO=shop","PATH=$home","SystemRoot=$system",
+        "TMPDIR=$home","TEMP=$home","TMP=$home"])
+    cmd
+}
+
+priv layer PracticeTools(move exe: str, move home: str, move workspace: str, move system: str): Practice needs { std.sys.Process } {
+    fn invoke(mcp: bool, input: str) -> Option<str> {
+        let cmd = practice_command(exe,home,workspace,system,if mcp { "--mcp" } else { "--hook" })
+        let child = std.sys.spawn_stdin(cmd) ?? return .None
+        try { child.write_all(input)? } catch {
+            _ => {
+                std.sys.PipeChild.abort(move child)
+                return .None
+            },
+        }
+        let out = std.sys.PipeChild.close(move child) ?? return .None
+        if out.status != .Code(0) { return .None }
+        .Some(out.stdout.clone())
+    }
+}
+
+priv fn practice_start() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, LocalClient } fails { std.sys.IoError, std.os.Errno } {
+    let started = std.sys.Clock.now()
+    std.sys.Stdio.write_out("Pass a file between two tools · private practice workspace\n")?
+    std.sys.Stdio.write_out("The MCP planner owns cart.js. A sample editor uses the edit hook to change var total = 2;\n")?
+    std.sys.Stdio.write_out("Choose a rule for cart.js. Press Enter for const, type let for let, or q to quit.\n")?
+    let pending = ""
+    let choice = practice_answer(mut pending)
+    if choice != "" && choice != "const" && choice != "let" { return practice_stop()? }
+    let keyword = if choice == "let" { "let" } else { "const" }
+    let exe = std.sys.Process.self_path()?
+    let system = std.sys.Env.var("SystemRoot") ?? ""
+    let id = std.Uuid.v4()?.text()
+    let home = std.path.join(std.sys.temp_dir(),"memro-tour-$id")
+    if !std.path.is_abs_in(std.path.host_flavor(),home) { return 2 }
+    std.sys.Fs.create_dir_mode(home,448)?
+    defer { std.sys.Fs.remove_tree(home) ?? () }
+    let workspace = std.path.join(home,"shop")
+    std.sys.Fs.create_dir_mode(workspace,448)?
+    if !initialize(home) { return 5 }
+    let cmd = practice_command(exe,home,workspace,system,"--offline")
+    cmd.timeout_ns = 0
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd,options)?
+    defer std.sys.IoChild.abort(move child)
+    let cfg = std.path.join(home,".memro/local.json")
+    for _ in 0..400 {
+        std.time.sleep(std.time.Duration { ns: 15000000 })
+        let settings = read<Map<str,std.json.Value>>(cfg,Map.new()) ?? continue
+        if number(settings,"pid") != child.pid().to_u64() { continue }
+        let server = endpoint(home) ?? return 5
+        provide { PracticeTools(exe.clone(),home.clone(),workspace.clone(),system.clone()) } {
+            return practice_run(server,workspace,keyword,started,mut pending)?
+        }
+    }
+    5
+}

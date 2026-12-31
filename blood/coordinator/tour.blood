@@ -1,0 +1,107 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+
+priv fn practice_answer(mut pending: str) -> str needs { std.sys.Stdio } {
+    while !pending.contains("\n") {
+        let data = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in(mut data) ?? 0) == 0 { return "q" }
+        pending.push(std.text.from_utf8_slice(data.view_of()) ?? return "q")
+        if pending.len() > 1024 { return "q" }
+    }
+    let line = std.text.split_once(pending,"\n") ?? return "q"
+    let answer = std.text.ascii_lower_str(line.before.trim())
+    pending = line.after.clone()
+    answer
+}
+
+priv fn practice_stop() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Tour stopped. Your workspace is unchanged.\n")?
+    0
+}
+
+priv fn practice_mcp(name: str, who: str, lease: str = "", receipt: str = "") -> std.json.Value needs { Practice } {
+    let args: Map<str,std.json.Value> = Map.new()
+    args.insert("resource",string("shop/cart.js"))
+    args.insert("holder_session",string(who))
+    if name == "claim_task" {
+        args.insert("intent",string("Edit cart.js"))
+    } else {
+        args.insert("lease_id",string(lease))
+        args.insert("handoff_id",string(receipt))
+    }
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":${std.json.encode(args)}}}\n"
+    let value = std.json.Value.parse(Practice.invoke(true,request) ?? return .Null) ?? return .Null
+    let result = value.get("result") ?? return .Null
+    let message = (result.get("content") ?? return .Null).at(0) ?? return .Null
+    std.json.Value.parse(note_field(message,"text")) ?? .Null
+}
+
+priv fn practice_held(server: Endpoint, who: str, lease: str) -> bool needs { LocalClient } {
+    let board = LocalClient.exchange(server,"/coordination/active","")
+    let rows = board.get("claims") ?? return false
+    if !rows.is_array() { return false }
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? return false
+        if note_field(row,"resource") == "shop/cart.js" {
+            return !lease.is_empty() && note_field(row,"lease_id") == lease && note_field(row,"session_id") == who
+        }
+    }
+    who.is_empty()
+}
+
+priv fn practice_run(server: Endpoint, workspace: str, keyword: str, started: u64, mut pending: str) -> u8
+    needs { Practice, LocalClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let rule = "Never use `var`, use `$keyword` instead."
+    let planner = "planner:11111111"
+    let editor = "claude-code:22222222"
+    let file = std.path.join(workspace,"cart.js")
+    let initial = "// Cart\n"
+    std.sys.write_text(file,initial)?
+    if !add_rule(workspace,rule) { return 5 }
+    let first = practice_mcp("claim_task",planner)
+    let lease = note_field(first,"lease_id")
+    if (first.get("granted") ?? .Null) != .Bool(true) || !practice_held(server,planner,lease) { return 5 }
+    std.sys.Stdio.write_out("1/4  Planner saved the rule and claimed cart.js. $rule\n")?
+
+    let prefix = "{\"session_id\":\"22222222\",\"cwd\":${std.json.encode(workspace)},\"hook_event_name\":"
+    let prompt = Practice.invoke(false,"${prefix}\"UserPromptSubmit\",\"prompt\":\"Set the cart total to 2.\"}") ?? return 5
+    let output = std.json.Value.parse(prompt) ?? return 5
+    let context = note_field(output.get("hookSpecificOutput") ?? return 5,"additionalContext")
+    if !context.contains(rule) { return 5 }
+    let replacement = if context.contains("use `let` instead.") { "let" } else if context.contains("use `const` instead.") { "const" } else { return 5 }
+    let proposed = "$replacement total = 2;"
+    std.sys.Stdio.write_out("2/4  Editor applied the rule. Proposed edit → $proposed\n")?
+    let updated = "$initial$proposed\n"
+    let edit = "${prefix}\"PreToolUse\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"cart.js\",\"old_string\":${std.json.encode(initial)},\"new_string\":${std.json.encode(updated)}}}"
+    let blocked = std.json.Value.parse(Practice.invoke(false,edit) ?? return 5) ?? return 5
+    if note_field(blocked.get("hookSpecificOutput") ?? return 5,"permissionDecision") != "deny" ||
+        !practice_held(server,planner,lease) || (std.sys.Fs.read_text(file) ?? return 5) != initial { return 5 }
+    std.sys.Stdio.write_out("3/4  Editor is waiting. Planner still holds cart.js. No edit was written.\n")?
+    std.sys.Stdio.write_out("Press Enter to hand off cart.js, or q to quit.\n")?
+    if !practice_answer(mut pending).is_empty() { return practice_stop()? }
+
+    let summary = "Keep the cart total at 2."
+    let sent = LocalClient.exchange(server,"/coordination/handoff","{\"resource\":\"shop/cart.js\",\"session_id\":\"$planner\",\"lease_id\":${std.json.encode(lease)},\"summary\":\"$summary\"}")
+    if (sent.get("handed_off") ?? .Null) != .Bool(true) { return 5 }
+    let next = practice_mcp("claim_task",editor)
+    let id = note_field(next,"lease_id")
+    let receipt = note_field(next,"handoff_id")
+    if (next.get("granted") ?? .Null) != .Bool(true) || id == lease || receipt.is_empty() ||
+        note_field(next,"handoff_from") != planner || note_field(next,"handoff_summary") != summary { return 5 }
+    let retried = Practice.invoke(false,edit) ?? return 5
+    if !retried.trim().is_empty() || !practice_held(server,editor,id) || (std.sys.Fs.read_text(file) ?? return 5) != initial { return 5 }
+    std.sys.write_text(file,updated)?
+    if (std.sys.Fs.read_text(file) ?? return 5) != updated { return 5 }
+    let done = practice_mcp("release_task",editor,id,receipt)
+    if (done.get("released") ?? .Null) != .Bool(true) || !practice_held(server,"","") { return 5 }
+    std.sys.Stdio.write_out("4/4  Editor resumed and saved cart.js → $proposed File released.\n")?
+    let elapsed = (std.sys.Clock.now()-started)/1000000
+    std.sys.Stdio.write_out("Handoff complete in $elapsed ms. Only the practice file changed.\n")?
+    std.sys.Stdio.write_out("Press Enter to remove the practice workspace.\n")?
+    let _ = practice_answer(mut pending)
+    0
+}
