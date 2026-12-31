@@ -2331,11 +2331,12 @@ async function remember(opts) {
 function recallSource(m, local) {
   const fields = [];
   const label = value => JSON.stringify(terminalLabel(value).slice(0, 160));
-  if (local) fields.push(m.saved_via === "cli" ? "local CLI" : m.saved_via === "mcp" ? "local MCP" : "local");
+  if (local) fields.push("local");
   else if (m.scope === "team" || m.scope === "personal") fields.push(m.scope);
   if (!local && m.scope === "team" && terminalLabel(m.author)) fields.push("author " + label(m.author));
   if (terminalLabel(m.saved_by)) fields.push("writer " + label(m.saved_by));
   if (terminalLabel(m.session_id)) fields.push("session " + label(m.session_id));
+  if (local && (m.saved_via === "cli" || m.saved_via === "mcp")) fields.push("via " + m.saved_via.toUpperCase());
   if (!local) {
     if (m.evidence === "person") fields.push("person supplied");
     else if (m.evidence === "tests_passed") fields.push("tests passed");
