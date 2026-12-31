@@ -397,6 +397,12 @@ npx memro-cli connect --project
    in the folder. `git add` and `git commit` are refused when they'd take files
    another live agent changed and hasn't committed; commit your own by path.
    Declare expected modules with `npx memro-cli plan cli/src server/internal`.
+   Plans and `task check` / `task new` can suggest one shared contract check
+   when separate files name the same artifact and complementary operations.
+   For example, agents changing invoice export and download can have one
+   owner verify the filename and contents of the same download. This uses
+   existing plan paths and active task titles. It can miss different wording,
+   never assigns work, and never blocks an edit or task.
    The local coordinator periodically runs Git merge prediction between live
    branches and after edits; clean merges are silent. A real conflict gives
    both agents file and line guidance, sends one inbox notice per pair per hour,

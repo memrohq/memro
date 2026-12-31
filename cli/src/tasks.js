@@ -34,7 +34,7 @@ export function githubPRState(url) {
 }
 
 /** Finish open tasks whose linked PR merged (completed) or closed unmerged (cancelled) (#324). */
-export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25 } = {}) {
+export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState = githubPRState, limit = 25, onTasks } = {}) {
   const query = repo ? `?repo=${encodeURIComponent(repo)}` : "";
   const res = await fetchImpl(`${api}/coordination/tasks${query}`, { headers: { Authorization: `Bearer ${key}` } });
   if (!res.ok) return [];
@@ -52,6 +52,8 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
     });
     if (done.ok) finished.push({ id: task.id, title: task.title, state: body.state, pr: task.result.pr_url });
   }
+  // Reuse the scoped list for advisory checks without another request.
+  onTasks?.(data?.tasks || []);
   return finished;
 }
 
