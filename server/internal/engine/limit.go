@@ -17,9 +17,9 @@ import (
 // ErrBusy is returned when an owner is saturated or the global wait expires.
 var ErrBusy = errors.New("search capacity is busy")
 
-// SetSearchLimit lets at most n uncached searches (and memory graphs) use the
+// SetSearchLimit lets at most n searches (and memory graphs) use the
 // database at once, each waiting up to wait for a slot (#520). With n below
-// the pool size, saves, claims and status updates always find a connection:
+// the pool size, search traffic leaves capacity for saves, claims and status:
 // a burst of searches queues briefly instead of slowing every write. n <= 0
 // removes the limit.
 func (e *Engine) SetSearchLimit(n int, wait time.Duration) {

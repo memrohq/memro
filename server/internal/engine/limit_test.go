@@ -114,6 +114,45 @@ func TestOwnerSearchCacheAndGraph(t *testing.T) {
 		}
 	}
 	warm()
+	// A cache hit still needs a database revision check. Even that lookup
+	// must wait when doing it would consume the reserved write capacity.
+	e.SetSearchLimit(1, 10*time.Millisecond)
+	unblock, err := e.acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Search(ctx, q, tenant); !errors.Is(err, ErrBusy) {
+		t.Errorf("saturated cached search: %v, want ErrBusy", err)
+	}
+	if _, err := e.MemoryGraph(ctx, agent, tenant, 10); !errors.Is(err, ErrBusy) {
+		t.Errorf("saturated cached graph: %v, want ErrBusy", err)
+	}
+	unblock()
+	warm()
+	// With both limits enabled, even a hit must respect the owner's
+	// allowance before using the global slot available to a peer.
+	e.SetSearchLimit(2, time.Second)
+	hold, err := e.acquireSearch(ctx, tenant, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := db.Stat().AcquireCount()
+	if _, err := e.Search(ctx, q, tenant); !errors.Is(err, ErrBusy) {
+		t.Errorf("over-limit cached search: %v, want ErrBusy", err)
+	}
+	if _, err := e.MemoryGraph(ctx, agent, tenant, 10); !errors.Is(err, ErrBusy) {
+		t.Errorf("over-limit cached graph: %v, want ErrBusy", err)
+	}
+	if db.Stat().AcquireCount() != reads {
+		t.Error("over-limit owner reached the database")
+	}
+	peer, err := e.acquireSearch(ctx, uuid.New(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer()
+	hold()
+	e.SetSearchLimit(0, 0)
 	release, err := e.acquireSearch(ctx, tenant, "other")
 	if err != nil {
 		t.Fatal(err)

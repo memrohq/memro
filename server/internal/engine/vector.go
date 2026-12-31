@@ -22,6 +22,10 @@ func indexedDimension(n int) bool { return n == 512 || n == 1024 || n == 1536 }
 // disabled until the deployment has compared recall against exact neighbors.
 func (e *Engine) SetHNSWMinDocuments(n int) { e.hnswMinDocuments = n }
 
+// SetHNSWHalfvec selects the optional half-precision candidate index at
+// startup. It never enables approximate reads on its own.
+func (e *Engine) SetHNSWHalfvec(enabled bool) { e.hnswHalfvec = enabled }
+
 func (e *Engine) useHNSW(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, dims int) bool {
 	if e.hnswMinDocuments <= 0 || q.Team != nil || q.MemoryType != "" || q.FactStatus != "" || q.ValidAt != nil || !indexedDimension(dims) || !e.iterativeScans(ctx) {
 		return false
@@ -37,12 +41,26 @@ func (e *Engine) useHNSW(ctx context.Context, q domain.SearchQuery, tenant uuid.
 }
 
 func vectorQuery(q domain.SearchQuery, tenant uuid.UUID, vec []float32, model string, limit int, indexed bool) (string, []any) {
+	return vectorCandidateQuery(q, tenant, vec, model, limit, indexed, false)
+}
+
+func vectorCandidateQuery(q domain.SearchQuery, tenant uuid.UUID, vec []float32, model string, limit int, indexed, half bool) (string, []any) {
 	args := []any{q.AgentID, tenant, pgvector.NewVector(vec), len(vec), limit, model}
 	where := ownerClause(q, &args) + ` AND e.dims=$4 AND e.model=$6` + searchableFilter + queryFilter(q, &args) + candidateUpdatesFilter(q, &args, true)
 	from := ` FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE ` + where
 	if !indexed {
 		// The uncast expression cannot use the approximate expression index.
 		return "SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false),e.embedding <=> $3 AS distance" + from + " ORDER BY e.embedding <=> $3 LIMIT $5", args
+	}
+	if half {
+		// The vector parameter and stored column remain full precision. Only
+		// rank the shortlist in half precision, then rescore the original vectors.
+		// Keep the dimensions literal so generic plans can use the partial index.
+		return fmt.Sprintf(`WITH nearest AS MATERIALIZED (
+ SELECT m.id,COALESCE(m.author_type IN ('user','verifier'),false) AS trusted,e.embedding %[2]s
+ AND e.dims=%[1]d AND vector_dims(e.embedding)=%[1]d
+ ORDER BY e.embedding::halfvec(%[1]d) <=> $3::vector::halfvec(%[1]d) LIMIT ($5 * 2)
+ ) SELECT id,trusted,embedding <=> $3::vector AS distance FROM nearest ORDER BY distance LIMIT $5`, len(vec), from), args
 	}
 	// Use constants from the supported dimension list even for generic plans.
 	// Relaxed scans may emit candidates out of order. Re-sort the bounded
@@ -71,7 +89,24 @@ func (e *Engine) iterativeScans(ctx context.Context) bool {
 }
 
 func (e *Engine) queryVectors(ctx context.Context, q domain.SearchQuery, tenant uuid.UUID, vec []float32, limit int, indexed bool, trusted map[uuid.UUID]bool) ([]uuid.UUID, bool, error) {
-	sql, args := vectorQuery(q, tenant, vec, e.embed.Model(), limit, indexed)
+	if indexed && e.hnswHalfvec {
+		// A zero query or a component outside the finite half range needs
+		// the original vector path, even when the owner crosses the threshold.
+		usable := false
+		for _, x := range vec {
+			if x > 65504 || x < -65504 {
+				usable = false
+				break
+			}
+			if x >= 0x1p-24 || x <= -0x1p-24 {
+				usable = true
+			}
+		}
+		if !usable {
+			return nil, false, nil
+		} // semanticIDs retries short pages exactly
+	}
+	sql, args := vectorCandidateQuery(q, tenant, vec, e.embed.Model(), limit, indexed, e.hnswHalfvec)
 	if !indexed {
 		rows, err := e.pool.Query(ctx, sql, args...)
 		if err != nil {

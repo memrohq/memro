@@ -39,6 +39,7 @@ type Indexer interface {
 type Engine struct {
 	embeddingQueryTimeout time.Duration
 	hnswMinDocuments      int
+	hnswHalfvec           bool
 	iterative             atomic.Pointer[bool]
 	pool                  *pgxpool.Pool
 	embed                 *embed.Provider
@@ -46,7 +47,7 @@ type Engine struct {
 	cache                 *ResultCache
 	now                   func() time.Time
 	reranker              Reranker
-	slots                 chan struct{} // uncached searches using the database (SetSearchLimit)
+	slots                 chan struct{} // searches using the database (SetSearchLimit)
 	slotWait              time.Duration
 	owners                *ownerSlots
 }
@@ -114,6 +115,15 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 	if mode == "" {
 		mode = "hybrid"
 	}
+	// With a global reserve, admit the owner before the revision read.
+	// Keep the same slot on misses. Owner-only limits still skip hits.
+	if e.slots != nil {
+		release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	// Read the revision before loading results. An in-flight search can
 	// publish only under its own revision, even if another instance writes.
 	var revision uuid.UUID
@@ -129,11 +139,14 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 		}
 	}
 	metrics.SearchCacheMisses.Inc()
-	release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
-	if err != nil {
-		return nil, err
+	if e.slots == nil && e.owners != nil {
+		release, err := e.acquireSearch(ctx, tenantID, q.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer release()
+	var err error
 
 	// Each list contributes more candidates than the caller asked for, so a
 	// strong match from one side can still beat weak matches from the other.

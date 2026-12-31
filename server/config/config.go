@@ -23,7 +23,7 @@ type Config struct {
 	// row-level security applies to (#513).
 	MigrateDatabaseURL string
 	DBMaxConns         int32
-	// DBWriteReserve connections are kept for writes: uncached searches use
+	// DBWriteReserve connections are kept for writes: searches use
 	// at most DBMaxConns - DBWriteReserve at once (#520).
 	DBWriteReserve   int
 	SearchOwnerLimit int
@@ -109,6 +109,7 @@ type Config struct {
 	SearchMinSimilarity float32
 	// Approximate search is opt-in. Zero keeps all vector searches exact.
 	SearchHNSWMinDocuments int
+	SearchHNSWHalfvec      bool
 	// Local ranking/decomposition experiments are opt-in and never call a hosted model.
 	SearchRerankEnabled bool
 	SearchRerankURL     string
@@ -151,6 +152,7 @@ func Load() Config {
 		SearchMMREnabled:          envBool("SEARCH_MMR_ENABLED", true),
 		SearchMinSimilarity:       envFloat32("SEARCH_MIN_SIMILARITY", 0),
 		SearchHNSWMinDocuments:    envInt("SEARCH_HNSW_MIN_DOCUMENTS", 0),
+		SearchHNSWHalfvec:         envBool("SEARCH_HNSW_HALFVEC", false),
 		SearchRerankEnabled:       envBool("SEARCH_RERANK_ENABLED", false),
 		SearchRerankURL:           strings.TrimSpace(os.Getenv("SEARCH_RERANK_URL")),
 		SearchDecompose:           envBool("SEARCH_QUERY_DECOMPOSITION", false),

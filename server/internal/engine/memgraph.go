@@ -76,17 +76,28 @@ func (e *Engine) MemoryGraph(ctx context.Context, agentID string, tenantID uuid.
 		limit = GraphViewDefaultLimit
 	}
 	limit = min(limit, GraphViewMaxLimit)
+	// With a global reserve, admit the owner before the revision read.
+	// Keep the same slot on misses. Owner-only limits still skip hits.
+	if e.slots != nil {
+		release, err := e.acquireSearch(ctx, tenantID, agentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	revision, cacheable := e.memoryRevision(ctx, agentID, tenantID)
 	if g, ok := e.cache.GetGraph(agentID, tenantID, limit, revision); cacheable && ok {
 		metrics.GraphViewCacheHits.Inc()
 		return g, nil
 	}
 	metrics.GraphViewCacheMisses.Inc()
-	release, err := e.acquireSearch(ctx, tenantID, agentID)
-	if err != nil {
-		return nil, err
+	if e.slots == nil && e.owners != nil {
+		release, err := e.acquireSearch(ctx, tenantID, agentID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer release()
 	rows, err := e.pool.Query(ctx, `SELECT id, content, memory_type, COALESCE(confidence, 1.0)::REAL,
 			COALESCE(entity_tags, '{}'), session_id, COALESCE(event_date, document_date, created_at)
 		FROM memories

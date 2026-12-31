@@ -75,12 +75,16 @@ DROP INDEX trial_hnsw;
 CREATE INDEX trial_hnsw ON corpus USING hnsw ((embedding::halfvec(512)) halfvec_cosine_ops);
 SET LOCAL hnsw.ef_search = 40;
 SELECT pg_temp.measure('halfvec',10);
+SELECT pg_temp.measure('halfvec',20);
 SET LOCAL hnsw.ef_search = 100;
 SELECT pg_temp.measure('halfvec',10);
+SELECT pg_temp.measure('halfvec',20);
 SET LOCAL hnsw.ef_search = 200;
 SELECT pg_temp.measure('halfvec',10);
+SELECT pg_temp.measure('halfvec',20);
 SET LOCAL hnsw.ef_search = 400;
 SELECT pg_temp.measure('halfvec',10);
+SELECT pg_temp.measure('halfvec',20);
 SELECT pg_temp.measure('halfvec',40);
 SELECT method,owner_id, count(*) probes, max(bytes) index_bytes, round(avg(hits)/10,4) recall_at_10,
   count(*) FILTER (WHERE fallback) fallbacks,
