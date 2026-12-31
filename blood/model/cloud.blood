@@ -113,9 +113,7 @@ test "cloud lease interleavings" {
         for serialize in [false, true] {
             let sp = verify.spec<Cloud, CloudState, CloudAction>(Cloud { pair, serialize })
             let result = sp.try_explore(.{})
-            dbg(pair)
-            dbg(serialize)
-            dbg(result.space.states_len())
+            dbg("rule cloud.${std.text.show(pair)}.$serialize ${result.space.states_len()}")
             // #661 is a pinned negative control until the Go store changes.
             let race = !serialize && (pair == .Parent || pair == .Child || pair == .Shared)
             if result.verdict is .Violated { witness, .. } {

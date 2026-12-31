@@ -129,9 +129,7 @@ test "save before acknowledge" {
             let sp = verify.spec<Protocol, State, Action>(Protocol { crashes, law })
             let result = sp.try_explore(.{})
             result.verdict.assert_proved()
-            dbg(law)
-            dbg(crashes)
-            dbg(result.space.states_len())
+            dbg("rule offline.${std.text.show(law)}.$crashes ${result.space.states_len()}")
         }
     }
 }

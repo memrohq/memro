@@ -115,8 +115,7 @@ test "local sync rejects a stale device renewal after regrant" {
     for check_generation in [false, true] {
         let m = SingleAuthority { check_generation }
         let result = verify.spec<SingleAuthority, SyncGrant, DeviceOp>(m).try_explore(.{})
-        dbg(check_generation)
-        dbg(result.space.states_len())
+        dbg("rule sync.lease.$check_generation ${result.space.states_len()}")
         if result.verdict is .Violated { witness, .. } {
             assert !check_generation
             let .Trace { steps, .. } = witness else { assert false; return }

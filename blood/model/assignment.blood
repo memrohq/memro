@@ -131,7 +131,7 @@ impl verify.Model<PickupState, PickupAction> for Pickup {
 test "assignment revisions fence retries" {
     let result = verify.spec<Revisions, Assignment, Write>(Revisions {}).try_explore(.{})
     result.verdict.assert_proved()
-    let _ = dbg(result.space.states_len())
+    let _ = dbg("rule assignment ${result.space.states_len()}")
 }
 
 test "assignment delivery requires an eligible final read or write" {
@@ -139,9 +139,7 @@ test "assignment delivery requires an eligible final read or write" {
         for validate in [false, true] {
             let sp = verify.spec<Pickup, PickupState, PickupAction>(Pickup { named, validate })
             let result = sp.try_explore(.{})
-            dbg(named)
-            dbg(validate)
-            dbg(result.space.states_len())
+            dbg("rule pickup.$named.$validate ${result.space.states_len()}")
             if result.verdict is .Violated { witness, .. } {
                 assert !validate
                 let .Trace { steps, .. } = witness else { assert false; return }

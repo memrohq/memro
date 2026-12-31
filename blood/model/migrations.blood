@@ -116,8 +116,7 @@ test "migration competing plans need an atomic availability check" {
     for reserved in [false, true] {
         let m = Numbers { recheck:true, fence:true, reserved }
         let result = verify.spec<Numbers, Catalog, NumberOp>(m).try_explore(.{})
-        dbg(reserved)
-        dbg(result.space.states_len())
+        dbg("rule migration.$reserved ${result.space.states_len()}")
         result.verdict.assert_proved()
     }
 }

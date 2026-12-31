@@ -42,8 +42,7 @@ impl verify.Model<Generation, Finish> for LeaseGuard {
 test "handoff must not release a replacement lease" {
     for match_id in [false, true] {
         let result = verify.spec<LeaseGuard, Generation, Finish>(LeaseGuard { match_id }).try_explore(.{})
-        dbg(match_id)
-        dbg(result.space.states_len())
+        dbg("rule lease.$match_id ${result.space.states_len()}")
         if result.verdict is .Violated { witness, .. } {
             assert !match_id
             let .Trace { steps, .. } = witness else { assert false; return }
