@@ -128,3 +128,24 @@ export function lightCoverage(file, { model, version, dims }) {
       WHERE n.exported=0`).get(dims ?? null, dims ?? null, model, version);
   } finally { db.close(); }
 }
+
+// A separate SQLite transaction serializes both engines without holding the
+// notes database open across requests. OS locks disappear on crash.
+export function acquireWriter(dir) {
+  const file = path.join(dir, "local-writer.sqlite");
+  if (!sqliteAvailable()) {
+    if (fs.existsSync(file)) throw Error("This profile needs node:sqlite for the coordinator lock.");
+    return () => {};
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.closeSync(fs.openSync(file, "a", 0o600));
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("BEGIN EXCLUSIVE");
+    return () => db.close();
+  } catch (cause) {
+    db.close();
+    throw Error("Another coordinator holds the local writer lock. Stop it before switching.", { cause });
+  }
+}
