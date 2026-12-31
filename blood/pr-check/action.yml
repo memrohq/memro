@@ -1,0 +1,52 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Memro PR check
+description: Check the base repository's rules and a fresh claim snapshot without running PR code.
+inputs:
+  snapshot:
+    description: Nonsecret, repository-scoped path and expiry snapshot
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Require a pull request on hosted Linux x64
+      shell: bash
+      env:
+        RUNNER_KIND: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        [[ "$RUNNER_KIND" == github-hosted ]]
+        [[ "$GITHUB_EVENT_NAME" == pull_request && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        path: memro-pr-input
+        fetch-depth: 2
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: '!/*'
+    - name: Build the pinned checker outside the PR checkout
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d)
+        cd "$dir"
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+          https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o compiler.tar.gz
+        echo '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  compiler.tar.gz' | sha256sum -c -
+        tar xzf compiler.tar.gz
+        cd "$GITHUB_ACTION_PATH"
+        "$dir/blood" pkg fetch
+        "$dir/blood" --frozen check
+        "$dir/blood" --frozen test
+        "$dir/blood" --frozen build --release -o "$dir/check"
+        echo "binary=$dir/check" >> "$GITHUB_OUTPUT"
+      id: build
+    - name: Read merge objects and check added text and changed paths
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        CHECKER: ${{ steps.build.outputs.binary }}
+        MEMRO_SNAPSHOT: ${{ inputs.snapshot }}
+      run: python3 -I "$GITHUB_ACTION_PATH/check.py" "$GITHUB_WORKSPACE/memro-pr-input" "$CHECKER"

@@ -1,0 +1,71 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace pr_check
+
+@derive(std.Json)
+priv struct Change { path: str, added: str }
+@derive(std.Json)
+priv struct Hold { path: str, expires: u64 }
+@derive(std.Json)
+priv struct Input { now: u64, changes: Vec<Change>, holds: Vec<Hold>, terms: Vec<str> }
+
+priv fn overlaps(path: str, key: str) -> bool {
+    path == key || path.starts_with("$key/") || key.starts_with("$path/")
+}
+
+priv fn banned(text: str, term: str) -> bool {
+    if term.is_empty() || !text.contains(term) { return false }
+    let parts = text.split(term)
+    for i in 1..parts.len() {
+        let left = i > 1
+        for c in parts[i-1].chars() { left = std.text.is_alphanumeric(c) || c == '_' }
+        let right = i + 1 < parts.len()
+        for c in parts[i].chars() {
+            right = std.text.is_alphanumeric(c) || c == '_'
+            break
+        }
+        if !left && !right { return true }
+    }
+    false
+}
+
+priv fn findings(input: Input) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..input.changes.len() {
+        let file = input.changes[i]
+        for hold in input.holds {
+            if hold.expires > input.now && overlaps(file.path, hold.path) {
+                out.push([i, 0])
+                break
+            }
+        }
+        for j in 0..input.terms.len() {
+            if banned(file.added, input.terms[j]) { out.push([i, j + 1]) }
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(4194304)?
+        let input = std.json.decode_bytes<Input>(data.view_of()) ?? return 2
+        std.sys.Stdio.write_out(std.json.encode(findings(input)))?
+        0
+    }
+}
+
+test "directory boundaries, sibling prefixes and expired claims" {
+    assert overlaps("src/a", "src") && overlaps("src", "src/a")
+    assert overlaps("a", "a") && !overlaps("src-old", "src")
+    let rows = findings(Input { now:5, changes:[Change { path:"x", added:"" }],
+        holds:[Hold { path:"x", expires:5 }], terms:[] })
+    assert rows.is_empty()
+}
+
+test "literal bans respect identifiers and replacement terms" {
+    assert !banned("evaluate(re_eval)", "eval")
+    assert banned("evaluate(); eval(x)", "eval")
+    assert banned("import 'next/router'", "next/router")
+}
