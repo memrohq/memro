@@ -6,7 +6,7 @@ namespace model
 // Two agents in one migration stream. 1 and 2 stand for the next two
 // numbers. Different SQL suffixes must map to the same numeric key.
 @derive(Copy, Eq, Hash)
-priv struct Reservation { owner: u8 = 0, generation: u8 = 0, ttl: u8 = 0, merged: bool = false }
+priv struct Reservation { first_owner: u8 = 0, owner: u8 = 0, generation: u8 = 0, ttl: u8 = 0, merged: bool = false }
 @derive(Copy, Eq, Hash)
 priv struct Planner { candidate: u8 = 0, number: u8 = 0, token: u8 = 0, remaining: u8 = 0 }
 @derive(Copy, Eq, Hash)
@@ -15,7 +15,7 @@ priv struct Catalog {
     a: Planner = .{}, b: Planner = .{}, stale: bool = false
 }
 @derive(Copy, Eq, Show)
-priv enum NumberOp { Inspect(u8), Reserve(u8), Merge(u8), Release(u8), Tick }
+priv enum NumberOp { Inspect(u8), Reserve(u8), Merge(u8), Release(u8), Delayed(u8), Tick }
 @derive(Copy)
 priv struct Numbers { recheck: bool, fence: bool, reserved: bool }
 
@@ -35,6 +35,7 @@ priv fn migration_step(m: Numbers, s: Catalog, op: NumberOp) -> Catalog {
             if p.candidate == 0 { return s }
             let row = if p.candidate == 1 { s.first } else { s.second }
             if row.generation >= 2 || (m.recheck && !available(row)) { return s }
+            if row.generation == 0 { row.first_owner = who }
             row.generation += 1
             row.owner = who
             row.ttl = 2
@@ -45,8 +46,9 @@ priv fn migration_step(m: Numbers, s: Catalog, op: NumberOp) -> Catalog {
             if p.number == 1 { n.first = row } else { n.second = row }
             if who == 1 { n.a = p } else { n.b = p }
         },
-        .Merge(who) => { finish_number(m, mut n, who, true) },
-        .Release(who) => { finish_number(m, mut n, who, false) },
+        .Merge(who) => { finish_number(m, mut n, who, true, false) },
+        .Release(who) => { finish_number(m, mut n, who, false, false) },
+        .Delayed(who) => { finish_number(m, mut n, who, true, true) },
         .Tick => {
             if n.first.ttl > 0 { n.first.ttl -= 1 }
             if n.second.ttl > 0 { n.second.ttl -= 1 }
@@ -57,13 +59,17 @@ priv fn migration_step(m: Numbers, s: Catalog, op: NumberOp) -> Catalog {
     n
 }
 
-priv fn finish_number(m: Numbers, mut n: Catalog, who: u8, merge: bool) {
+priv fn finish_number(m: Numbers, mut n: Catalog, who: u8, merge: bool, delayed: bool) {
     let p = if who == 1 { n.a } else { n.b }
     if p.number == 0 { return }
     let row = if p.number == 1 { n.first } else { n.second }
     if row.merged || row.ttl == 0 { return }
-    if m.fence && (row.owner != who || row.generation != p.token) { return }
-    if p.remaining == 0 { n.stale = true }
+    // An old merge from the first generation can arrive after the same
+    // agent has released the number and successfully claimed it again.
+    if delayed && (row.first_owner != who || p.token != 2) { return }
+    let token: u8 = if delayed { 1 } else { p.token }
+    if m.fence && (row.owner != who || row.generation != token) { return }
+    if p.remaining == 0 || delayed { n.stale = true }
     row.merged = merge
     row.ttl = 0
     p.remaining = 0
@@ -89,6 +95,7 @@ impl verify.Model<Catalog, NumberOp> for Numbers {
             out.push(.Reserve(who.to_u8()))
             out.push(.Merge(who.to_u8()))
             out.push(.Release(who.to_u8()))
+            out.push(.Delayed(who.to_u8()))
         }
         out.push(.Tick)
     }
@@ -122,7 +129,13 @@ test "migration controls reject duplicate reservations and unfenced commits" {
         let .Violated { witness, .. } = result.verdict else { assert false; return }
         let .Trace { steps, .. } = witness else { assert false; return }
         dbg(steps.clone())
-        assert steps.len() >= 4
+        if !recheck {
+            let expected: Vec<NumberOp> = [.Inspect(1), .Inspect(2), .Reserve(1), .Reserve(2)]
+            assert steps == expected
+        } else {
+            let expected: Vec<NumberOp> = [.Inspect(1), .Reserve(1), .Release(1), .Inspect(1), .Reserve(1), .Delayed(1)]
+            assert steps == expected
+        }
     }
 }
 
@@ -139,4 +152,20 @@ test "migration replay retries the losing plan and preserves the merged number" 
     assert migration_step(m, merged, .Release(1)) == merged
     assert migration_step(m, merged, .Inspect(1)).a.candidate == 0
     assert migration_step(m, merged, .Release(2)).first == merged.first
+}
+
+test "migration replay fences late requests after expiry and same-agent reuse" {
+    let m = Numbers { recheck:true, fence:true, reserved:false }
+    let s: Catalog = .{}
+    let ops: Vec<NumberOp> = [.Inspect(1), .Reserve(1), .Tick, .Tick]
+    for op in ops { s = migration_step(m, s, op) }
+    assert migration_step(m, s, .Merge(1)) == s
+    let foreign = migration_step(m, migration_step(m, s, .Inspect(2)), .Reserve(2))
+    assert foreign.b.number == 1 && foreign.b.remaining == 2
+    assert migration_step(m, foreign, .Release(1)) == foreign
+    assert migration_step(m, foreign, .Merge(1)) == foreign
+    let reused = migration_step(m, migration_step(m, s, .Inspect(1)), .Reserve(1))
+    assert reused.a.token == 2 && reused.a.number == 1
+    assert migration_step(m, reused, .Delayed(1)) == reused
+    assert migration_step(m, reused, .Merge(1)).first.merged
 }
