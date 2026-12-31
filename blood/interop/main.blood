@@ -15,7 +15,7 @@ priv fn pause(site: str) -> str {
     "if std.sys.Fs.exists(std.path.join(dir, \"$site\")) ?? false {\n        save_bytes(std.path.join(dir, \"in-transaction\"), \"ready\") ?? return false\n        std.time.sleep(std.time.Duration { ns: 30000000000 })\n    }\n    "
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.os.Errno, std.sys.Nonzero } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 1 { return 2 }
