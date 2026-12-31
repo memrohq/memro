@@ -22,12 +22,13 @@ priv fn initialize(root: str) -> bool needs { std.sys.Fs } {
     let file = std.path.join(dir,"local-memory.sqlite")
     if !create_store(file) { return false }
     let data = std.sys.Fs.read(file) ?? return false
-    std.sys.Fs.write(std.path.join(dir,"local-memory.before-blood.sqlite"),data) ?? return false
-    if !backup_ok(dir) { return false }
+    std.sys.Fs.write(std.path.join(dir,"local-memory.initial.sqlite"),data) ?? return false
+    if !backup_ok(dir,true) { return false }
     let creds: Map<str,std.json.Value> = Map.new()
     creds.insert("mode",string("local"))
     let settings: Map<str,std.json.Value> = Map.new()
     settings.insert("engine",string("blood"))
+    settings.insert("standalone",.Bool(true))
     settings.insert("enabled",.Bool(true))
     commit(std.path.join(dir,"credentials.json"),creds) && commit(std.path.join(dir,"local.json"),settings)
 }

@@ -91,7 +91,9 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } 
         let settings = read<Map<str, std.json.Value>>(local, Map.new()) ?? return 4
         let creds = read<Map<str, std.json.Value>>(std.path.join(dir, "credentials.json"), Map.new()) ?? return 4
         if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
-        if field(settings,"engine") != "blood" || !backup_ok(dir) { return 5 }
+        let initial = (settings.get("standalone") ?? .Null) == .Bool(true) &&
+            !(std.sys.Fs.exists(std.path.join(dir,"local-memory.before-blood.sqlite")) ?? true)
+        if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
         let rows = read_notes(dir) ?? return 4
         let ix = index_notes(rows)
         let mem = Memory { rows, ix }

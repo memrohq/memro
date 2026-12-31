@@ -88,6 +88,34 @@ priv fn tools_json() -> str {
     "{\"tools\":[{\"name\":\"remember\",\"description\":\"Save a local note.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"maxLength\":10000},\"type\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"}},\"required\":[\"content\"],\"additionalProperties\":false}},{\"name\":\"recall\",\"description\":\"Find local notes by keyword.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"project_id\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":1000000}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"name\":\"get_active_work\",\"description\":\"List local claims.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"name\":\"claim_task\",\"description\":\"Claim a file or task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200}},\"required\":[\"resource\",\"intent\"],\"additionalProperties\":false}},{\"name\":\"release_task\",\"description\":\"Release a lease.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"lease_id\":{\"type\":\"string\"},\"handoff_id\":{\"type\":\"string\"}},\"required\":[\"resource\"],\"additionalProperties\":false}}]}"
 }
 
+priv fn allowed_args(name: str, args: Map<str,std.json.Value>) -> bool {
+    let list = (std.json.Value.parse(tools_json()) ?? return false).get("tools") ?? return false
+    for i in 0..list.len() {
+        let tool = list.at(i) ?? return false
+        if (tool.get("name") ?? .Null).as_str() != .Some(name.clone()) { continue }
+        let schema = tool.get("inputSchema") ?? return false
+        let props = schema.get("properties") ?? return false
+        let required = schema.get("required") ?? return false
+        for j in 0..required.len() {
+            let key = (required.at(j) ?? return false).as_str() ?? return false
+            if !args.contains(key) { return false }
+        }
+        for key in args.keys_view() {
+            let rule = props.get(key) ?? return false
+            if (rule.get("type") ?? .Null).as_str() == .Some("integer") {
+                let n = (args.get(key) ?? .Null).as_u64() ?? return false
+                if n < ((rule.get("minimum") ?? .Null).as_u64() ?? 1) || n > ((rule.get("maximum") ?? .Null).as_u64() ?? 1000000) { return false }
+            } else {
+                let text = field(args,key)
+                let limit = if key == "project_id" { 200u64 } else if key == "type" { 40u64 } else { 10000u64 }
+                if text.trim().is_empty() || std.text.char_count(text) > limit { return false }
+            }
+        }
+        return true
+    }
+    false
+}
+
 priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let req = std.json.Value.parse_bytes(bytes) ?? return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
     let id = (req.get("id") ?? return "").encode()
@@ -107,10 +135,11 @@ priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { s
     if method != "tools/call" { return "$prefix\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" }
     let error = "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Invalid arguments or local coordinator unavailable. Check state before retrying.\"}]}}"
     let name = (params.get("name") ?? return error).as_str() ?? return error
-    let args = std.json.decode<Map<str,std.json.Value>>((params.get("arguments") ?? .Null).encode()) ?? return error
+    let args = std.json.decode<Map<str,std.json.Value>>((params.get("arguments") ?? std.json.Value.parse("{}") ?? .Null).encode()) ?? return error
+    if !allowed_args(name,args) { return error }
     let server = endpoint(root) ?? return error
     let result = dispatch(server,name,args,session,project)
-    if result.is_null() { return error }
+    if result.is_null() || (name == "remember" && ((result.get("id") ?? .Null).as_str() ?? "").is_empty()) { return error }
     let text = std.json.encode(result.encode())
     "$prefix\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}]}}"
 }

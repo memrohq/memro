@@ -5,6 +5,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as wait } from "node:timers/promises";
+import { ensureBackup } from "../../cli/src/local-fast.js";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -32,7 +33,7 @@ test("one binary bootstraps, serves MCP and protects file edits with no Node on 
   run("--init");
   assert.throws(()=>run("--init"));
   const file = path.join(dir,"local-memory.sqlite");
-  const backup = path.join(dir,"local-memory.before-blood.sqlite");
+  const backup = path.join(dir,"local-memory.initial.sqlite");
   assert.deepEqual(fs.readFileSync(file),fs.readFileSync(backup));
   server = spawn(bin,["--offline"],{cwd:home,env,stdio:"inherit"});
   const config = ()=>JSON.parse(fs.readFileSync(path.join(dir,"local.json")));
@@ -45,7 +46,9 @@ test("one binary bootstraps, serves MCP and protects file edits with no Node on 
   const lines = [{method:"initialize",params:{protocolVersion:"2025-03-26"}},{method:"tools/list"},
     tool("remember",{content:"Synthetic unicorn"}),tool("recall",{query:"unicorn"}),
     tool("recall",{query:"unicorn",project_id:"q"}),tool("claim_task",{...session,intent:"work"}),
-    tool("get_active_work"),tool("release_task",session),tool("get_active_work")];
+    tool("get_active_work"),tool("release_task",session),tool("get_active_work"),
+    tool("remember",{content:"invalid",extra:"unexpected"}),tool("recall",{query:"test",limit:0}),
+    tool("claim_task",{intent:"no resource"})];
   const out = run("--mcp",lines.map((q,id)=>JSON.stringify({jsonrpc:"2.0",id,...q})).join("\n")+"\n").trim().split("\n").map(x=>JSON.parse(x));
   assert.deepEqual(out.map(x=>x.id),lines.map((_,i)=>i));
   assert.equal(out[0].result.protocolVersion,"2025-03-26");
@@ -58,6 +61,7 @@ test("one binary bootstraps, serves MCP and protects file edits with no Node on 
   assert.equal(data(6).claims[0].session_id,"alice");
   assert.ok(data(7).released);
   assert.deepEqual(data(8).claims,[]);
+  for (const row of out.slice(9)) assert.equal(row.result.isError,true);
   const edit=(session_id,file_path="one.txt")=>run("--hook",JSON.stringify({
     session_id,cwd:home,hook_event_name:"PreToolUse",tool_name:"Edit",tool_input:{file_path}
   }));
@@ -73,4 +77,13 @@ test("one binary bootstraps, serves MCP and protects file edits with no Node on 
     } finally {db.close();}
     assert.equal(execFileSync("sqlite3",[f,"PRAGMA integrity_check"],{encoding:"utf8"}).trim(),"ok");
   }
+  const exit=once(server,"exit");
+  server.kill("SIGKILL");
+  await exit;
+  // Node later creates its own identity-bound snapshot. It must never
+  // misidentify the standalone bootstrap backup as a broken receipt.
+  const snapshot=await ensureBackup(file);
+  assert.notEqual(snapshot,backup);
+  assert.equal(await ensureBackup(file),snapshot);
+  assert.ok(fs.existsSync(backup));
 });
