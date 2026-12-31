@@ -7,6 +7,33 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+## [v0.1.16] - 2027-01-01
+
+This release includes `memro-cli` 0.1.24.
+
+### Offline memory and coordination
+
+- Offline claims, releases and handoffs are saved to disk before confirmation. A crash immediately after a successful reply no longer loses a claim or handoff or brings back a released claim. [#650](https://github.com/memrohq/memro/pull/650)
+- Handoffs stay in delivery order until receipt or recorded expiry. A delayed handoff cannot release a replacement lease. [#671](https://github.com/memrohq/memro/pull/671) [#675](https://github.com/memrohq/memro/pull/675)
+- Repositories without an origin keep separate memories, while linked worktrees share their project's history. Older Node versions report when they cannot open an existing SQLite history. [#629](https://github.com/memrohq/memro/pull/629) [#648](https://github.com/memrohq/memro/pull/648) [#647](https://github.com/memrohq/memro/pull/647)
+- Offline recall uses nearby subject terms and speaker context, fits complete results within the MCP token budget and can show decisions as of a UTC date. The lighter MCP profile reduces session overhead. [#607](https://github.com/memrohq/memro/pull/607) [#614](https://github.com/memrohq/memro/pull/614) [#638](https://github.com/memrohq/memro/pull/638) [#678](https://github.com/memrohq/memro/pull/678)
+- `memro conflicts` shows overlapping work. Edit hooks make fewer Git calls and can suggest a shared check when agents change different parts of the same workflow. [#622](https://github.com/memrohq/memro/pull/622) [#631](https://github.com/memrohq/memro/pull/631) [#655](https://github.com/memrohq/memro/pull/655)
+
+### Experimental Blood tools
+
+- Opt in with `memro local on --fast`. The CLI verifies the coordinator binary and backs up the shared SQLite store before switching. Node remains the default. Run `memro local on` to switch back. [#663](https://github.com/memrohq/memro/pull/663) [#676](https://github.com/memrohq/memro/pull/676) [#709](https://github.com/memrohq/memro/pull/709)
+- Experimental tools include a standalone offline binary, native status and recall commands, a faster edit hook with Node fallback and local vector ranking. The Blood coordinator and standalone client restrict networking to loopback. [#690](https://github.com/memrohq/memro/pull/690) [#680](https://github.com/memrohq/memro/pull/680) [#682](https://github.com/memrohq/memro/pull/682) [#686](https://github.com/memrohq/memro/pull/686) [#715](https://github.com/memrohq/memro/pull/715)
+- Optional checks flag likely credentials before local saves and check staged files against ownership and project rules. The memory receipt tool can verify a complete offline JSON export against a separately saved final receipt before import. [#677](https://github.com/memrohq/memro/pull/677) [#685](https://github.com/memrohq/memro/pull/685) [#687](https://github.com/memrohq/memro/pull/687) [#717](https://github.com/memrohq/memro/pull/717)
+
+### Teams and agents
+
+- Cloud lease renewals now serialize with competing claims and recheck expiry after waiting for a lock. [#664](https://github.com/memrohq/memro/pull/664)
+- Named tasks are checked again after loading working memory. Automatic pool pickup checks readiness under the assignment lock, so a reassigned or newly blocked task is not delivered to the wrong worker. [#672](https://github.com/memrohq/memro/pull/672) [#673](https://github.com/memrohq/memro/pull/673)
+- The terminal board adds a live Tasks tab and confirmed completion. Members can preview memories before sharing them with a team and share skills across Hermes, Claude Code and Codex. [#640](https://github.com/memrohq/memro/pull/640) [#611](https://github.com/memrohq/memro/pull/611) [#421](https://github.com/memrohq/memro/pull/421)
+
+### Security and reliability
+
+- Project keys stay outside the checkout by default. A lost import response can be retried using the original offline memory IDs. [#477](https://github.com/memrohq/memro/pull/477) [#610](https://github.com/memrohq/memro/pull/610)
 - The CLI, hooks, plugin and memrod only send a saved key to its own server. Offline imports skip acknowledged batches on retry, and piped tests with an uncertain exit status show an unknown result ([#454](https://github.com/memrohq/memro/issues/454)).
 
 ## [v0.1.15] - 2026-12-30
