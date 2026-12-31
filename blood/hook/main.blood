@@ -47,10 +47,23 @@ priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.
     }
 }
 
+priv fn script(exe: str) -> Option<str> {
+    // std.path.parent only recognizes slash separators on Blood 0.0.28.
+    let absolute = std.text.replace(exe,"\\","/")
+    let here = std.path.parent(absolute) ?? return .None
+    if here.is_empty() { return .None }
+    .Some(std.path.join(here,"../../cli/src/hook.js"))
+}
+
+test "preserve the Windows drive and executable directory" {
+    let file = script("D:\\a\\memro\\blood\\hook\\fast-hook.exe") ?? ""
+    assert file.starts_with("D:/a/memro/")
+}
+
 priv fn fallback(input: [u8]) -> u8 needs { std.sys.Process } {
-    let here = std.path.parent(std.sys.Process.self_path() ?? return 1) ?? return 1
+    let hook = script(std.sys.Process.self_path() ?? return 1) ?? return 1
     let cmd = std.sys.command("node")
-    cmd.args = [std.path.join(here,"../../cli/src/hook.js"),"claude-code"]
+    cmd.args = [hook,"claude-code"]
     let options = std.sys.SpawnOptions.piped()
     options.stdout = .Inherit
     options.stderr = .Inherit
