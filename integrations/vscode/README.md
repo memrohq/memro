@@ -1,25 +1,32 @@
 # Memro for VS Code
 
-See who holds a file while you edit it. VS Code can use the local coordinator that Memro's CLI hooks use, including in offline mode. Both automatic options start off.
+See who holds a file while you edit it. VS Code can use the local coordinator that Memro's CLI hooks use, including in offline mode. The two automatic coordination settings and file memory hover are off by default.
 
 ## Try it from source
 
 1. In the repository, install the CLI dependencies with `npm ci --prefix cli`. In `integrations/vscode`, run `npm ci` and `npm test`.
 2. Open the extension folder in VS Code and press F5. Open a trusted Git checkout in the development window.
 3. If you already use the local coordinator, keep it running. For an MCP account without a local coordinator, run **Memro: Set API Key** once. VS Code stores this key in its secret storage.
-4. Enable **Memro › Check On Open** in user settings. Have another agent claim a file or its folder and switch to the file. The warning shows the holder and available task details. **Edit anyway** dismisses the warning without taking over the claim.
+4. Enable **Memro › Check On Open** in user settings. Have another agent claim a file or its folder and switch to the file. The warning shows the holder and available task details. **Message the agent** lets you type a message for the current holder. Memro checks the holder again before queuing the message for up to two hours. **Edit anyway** dismisses the warning without taking over the claim.
 5. To make your own edits visible, enable **Memro › Auto Claim On Edit**. Type in an unclaimed file, check the board in a second session, then save and check that the hold disappears.
+
+## Memories about this file
+
+Enable **Memro › File Memories** and hover over the first line of a file in a trusted Git workspace. The hover shows up to six entries, including up to three rules from `.memro/rules.md`. Each entry must name the file by its repo-relative path or that path prefixed with the repo name. VS Code renders entries as text.
+
+Open the repository root or a parent folder. Memro skips metadata above the workspace. It uses the project's `.memro/project` marker or the repository identity derived from its remote. Without either, only local rules appear. When a local coordinator is enabled, recall uses its offline memory. If it cannot serve memory, the hover shows matching local rules and does not retry against the cloud.
 
 ## What gets shared
 
 | User setting | Default | Behavior |
 |---|---|---|
 | `memro.checkOnOpen` | Off | Read the active board and compare the current file with live file and folder claims. |
+| `memro.fileMemories` | Off | On first-line hover, send the repo name, relative path and project ID to the local coordinator or, if disabled, the configured MCP account. File contents and local rules stay on the computer. |
 | `memro.autoClaimOnEdit` | Off | Request a 90-second hold when typing. Further edits renew it after 25 seconds. Save, close or 60 seconds without changes releases it. |
 | `memro.mcpUrl` | `https://mcp.memro.co/mcp` | MCP endpoint for a saved key. Self-hosted servers require HTTPS except on localhost. |
 | `memro.sessionId` | `default` | Session for manual MCP commands. Automatic holds have a separate ID per window. |
 
-Automatic coordination skips untrusted workspaces, files outside Git, hidden paths and dependencies under `node_modules`. A hold includes the repository name, relative path and a window ID containing the machine name. The local coordinator also gets the checkout path and an opaque repository ID when available. Its existing sync settings apply. The extension sends no file contents in a claim.
+Automatic coordination skips untrusted workspaces, files outside Git, hidden paths and dependencies under `node_modules`. A hold includes the repository name, relative path and a window ID containing the machine name. The local coordinator also gets the checkout path and an opaque repository ID when available. Its existing sync settings apply. The extension sends no file contents in a claim. Messaging sends only the text you enter, the recipient and the editor session ID to the same service that reported the hold. A queued message may wait until the agent resumes.
 
 ## Troubleshooting
 

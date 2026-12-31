@@ -40,6 +40,10 @@ function inside(root: string, file: string) {
 }
 
 export async function locateFile(root: string, file: string): Promise<Location | undefined> {
+  return (await locateGitFile(root, file))?.location;
+}
+
+export async function locateGitFile(root: string, file: string) {
   if (!inside(root, file)) return;
   const parts = path.relative(root, file).split(path.sep);
   if (parts.some(p => p.startsWith('.') || p === 'node_modules')) return;
@@ -56,12 +60,16 @@ export async function locateFile(root: string, file: string): Promise<Location |
       path.basename(path.dirname(await git(top, 'rev-parse', '--path-format=absolute', '--git-common-dir')));
     const resource = repo + '/' + posix(path.relative(top, real));
     if (!repo || repo === '.' || repo === '..' || /[\x00-\x1f\x7f]/.test(resource)) return;
-    return { resource, checkout: posix(top) + '@' + hostname(), repo_id: identity(remote) };
+    return { workspace, top, location: { resource, checkout: posix(top) + '@' + hostname(), repo_id: identity(remote) } };
   } catch { return; }
 }
 
 const sessionOf = (row: Claim) => row.session_id || row.holder_session;
 export function holder(claims: Claim[], location: Location, session: string, now = Date.now()) {
+  return heldFile(claims, location, session, now)?.warning;
+}
+
+export function heldFile(claims: Claim[], location: Location, session: string, now = Date.now()) {
   const live = claims.filter(c => c && typeof c.resource === 'string' && !c.released_at &&
     !(Date.parse(c.expires_at || '') <= now) && (!c.repo_id || !location.repo_id || c.repo_id === location.repo_id));
   const row = live.find(c => sessionOf(c) && sessionOf(c) !== session &&
@@ -71,13 +79,19 @@ export function holder(claims: Claim[], location: Location, session: string, now
   const agent = live.find(c => c.resource === 'agents/' + who);
   const machine = agent?.status?.machine || row.machine;
   const task = agent?.status?.task || row.reason || row.intent || '';
-  return ('Held by ' + who + (machine ? ' on ' + machine : '') + (task ? ' — ' + task : ''))
+  const warning = ('Held by ' + who + (machine ? ' on ' + machine : '') + (task ? ' — ' + task : ''))
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
     .replace(/memro_sk_[\w-]+/gi, '[redacted]').slice(0, 250);
+  // A claim is agent-provided. Only address an individual session, never a
+  // broadcast, inbox path, or name with hidden characters.
+  const recipient = typeof who === 'string' && /^[a-zA-Z0-9_-]+:[a-zA-Z0-9_.-]+$/.test(who) && who.length <= 200 ? who : undefined;
+  return { warning, recipient };
 }
 
 export interface Backend {
   active(): Promise<Claim[]>;
+  message(to: string, from: string, text: string): Promise<void>;
+  recall(resource: string, project: string): Promise<unknown>;
   claim(file: Location, session: string): Promise<(() => Promise<void>) | undefined>;
 }
 
@@ -97,21 +111,32 @@ export async function localBackend(home = process.env.MEMRO_HOME || homedir()): 
     const probe = await fetch(base + '/health?nonce=' + nonce, { redirect: 'error', signal: AbortSignal.timeout(400) });
     const proof = createHmac('sha256', token).update(nonce).digest('hex');
     if (!probe.ok || (await probe.json() as { proof?: string }).proof !== proof) throw Error('Unverified coordinator.');
-    const res = await fetch(base + '/coordination/' + route, {
+    const res = await fetch(base + route, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(800),
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body),
     });
     if (!res.ok) throw Error('Coordinator unavailable.');
-    return await res.json() as { claims?: Claim[]; granted?: boolean; lease_id?: string };
+    return await res.json() as { claims?: Claim[]; granted?: boolean; lease_id?: string; results?: unknown; id?: string };
   };
   return {
-    async active() { return (await request('active')).claims || []; },
+    async active() { return (await request('/coordination/active')).claims || []; },
+    async message(to, from, text) {
+      const queued = await request('/coordination/intent', {
+        resource: 'inbox/' + to, session_id: from, intent: text, ttl_seconds: 7200,
+      });
+      if (!queued.id) throw Error('Message not confirmed.');
+    },
+    async recall(resource, project) {
+      if (!project) return [];
+      const params = new URLSearchParams({ query: resource, project_id: project, mode: 'keyword', limit: '10' });
+      return (await request('/search?' + params)).results;
+    },
     async claim(file, session) {
-      const result = await request('claim', { resource: file.resource, repo_id: file.repo_id,
+      const result = await request('/coordination/claim', { resource: file.resource, repo_id: file.repo_id,
         session_id: session, intent: 'Editing in VS Code [' + file.checkout + ']', ttl_seconds: 90 });
       if (!result.granted || !result.lease_id) return;
-      return async () => { await request('release', { lease_id: result.lease_id, status: 'completed' }); };
+      return async () => { await request('/coordination/release', { lease_id: result.lease_id, status: 'completed' }); };
     },
   };
 }

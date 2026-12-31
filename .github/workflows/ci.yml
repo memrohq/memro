@@ -196,6 +196,11 @@ jobs:
           node-version: "24"
       - run: npm ci
         working-directory: cli
+      - name: Compile and test the VS Code extension against the CLI coordinator
+        working-directory: integrations/vscode
+        run: |
+          npm ci --ignore-scripts
+          npm test
       - run: node --test --test-timeout=90000 --test-concurrency=8
         working-directory: cli
         env:
