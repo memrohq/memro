@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 // The server's conflict matcher runs as a Go test: say so up front instead of
 // failing after the scans.
-try { execFileSync("go", ["version"], { stdio: "ignore" }); } catch {
+if (!process.argv.includes("--local-matchers")) try { execFileSync("go", ["version"], { stdio: "ignore" }); } catch {
   console.error("This benchmark needs Go 1.26 or newer: https://go.dev/dl");
   process.exit(1);
 }
@@ -179,6 +179,33 @@ async function main() {
     };
     for (let i = 0; i < list.length; i += 4) {
       agents.push(...await Promise.all(list.slice(i, i + 4).map(async (c, k) => ({ id: c.id, agents: { "agent:a": await scan(i + k, "a"), "agent:b": await scan(i + k, "b") } }))));
+    }
+    if (args.includes("--local-matchers")) {
+      const { evidence, nodeConflicts } = await import("../../cli/src/symbol-conflicts.js");
+      const binary = process.env.MEMRO_CONFLICT_TEST_BINARY;
+      if (!binary) throw Error("MEMRO_CONFLICT_TEST_BINARY is required");
+      const rows = agents.map(({agents: snapshots}, i) => {
+        const active = Object.entries(snapshots).map(([session_id,status]) =>
+          ({ session_id, resource: "agents/" + session_id, status }));
+        const cards = evidence(active,"agent:a");
+        const node = nodeConflicts(cards);
+        // Call the binary directly. Falling back would invalidate the comparison.
+        const blood = JSON.parse(execFileSync(binary, [], { input: JSON.stringify(cards), encoding:"utf8", timeout:5000 }));
+        const c = list[i];
+        const hit = results => results.some(row => row[4] === "high" && (!c.conflict || row[2] === c.symbol));
+        return { id:c.id, expected:c.conflict, node:hit(node), blood:hit(blood) };
+      });
+      for (const engine of ["node","blood"]) {
+        const missed = rows.filter(r=>r.expected && !r[engine]);
+        const extra = rows.filter(r=>!r.expected && r[engine]);
+        const positive = list.filter(c=>c.conflict).length, negative = list.length - positive;
+        const caught = positive - missed.length;
+        console.log(engine, "false negatives", missed.length, "/", positive, "false positives", extra.length, "/", negative,
+          "precision",pct(caught, caught+extra.length), "recall", pct(caught,positive));
+        for (const r of [...missed,...extra]) console.log(engine,r.id);
+        if (args.includes("--check") && (missed.length || extra.length)) process.exitCode = 1;
+      }
+      return;
     }
     const input = path.join(tmp, "in.json"), output = path.join(tmp, "out.json");
     fs.writeFileSync(input, JSON.stringify(agents));

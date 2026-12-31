@@ -171,6 +171,10 @@ export function references(t, lang, file, patch, deadline) {
   if (!changed.size) return [];
   const rows = new Map();
   function emit(at, name, kind, spec = "", owner = "") {
+    if (t.roles && kind !== "import") {
+      kind = t.roles.get(line[at] + ":" + t.col[at]);
+      if (!kind) return;
+    }
     const row = { file, name, kind, line: line[at] + 1, spec, lang, owner };
     rows.set(JSON.stringify([row.line, name, kind, spec, owner]), row);
   }
@@ -214,7 +218,15 @@ export function references(t, lang, file, patch, deadline) {
     if (!member && next === "." && binding?.namespace) continue;
     if (!member && next === ":" && ["{", ","].includes(prev)) continue;
     if (!member && !call && !type && !binding) continue;
-    const kind = call ? "call" : type ? "type" : member ? "field" : "reference";
+    // A call statement consumes its arguments but discards the result.
+    // Walk to the beginning of a qualified callee, never across a binding.
+    let start = i;
+    while (start >= 2 && v[start-1] === "." && id(v[start-2])) start -= 2;
+    const close = next === "(" ? end[i+1] : undefined;
+    const discarded = close != null && (start === 0 || [";", "{", "}"].includes(v[start-1]) ||
+      line[start-1] < line[start] && !["=", "(", ",", "return", "=>"].includes(v[start-1])) &&
+      (close+1 === v.length || [";", "}"].includes(v[close+1]) || line[close+1] > line[close]);
+    const kind = call ? (discarded && process.env.MEMRO_FAST_CONFLICTS === "1" ? "statement" : "call") : type ? "type" : member ? "field" : "reference";
     const owner = member && binding && !binding.namespace ? binding.name : "";
     emit(i, !member && binding ? binding.name : name, kind, binding?.spec, owner);
   }
@@ -320,7 +332,7 @@ export async function usedInTree({ files, tree, read, parsers, deadline }) {
   for (const { file, line, name, kind, lang, spec, dir, owner } of refs) {
     let target;
     if (lang === "go") {
-      const key = owner && kind === "call" ? owner + "." + name : owner || name;
+      const key = owner && (kind === "call" || kind === "statement") ? owner + "." + name : owner || name;
       target = packages.get(dir)?.get(key);
     }
     else if (spec && lang === "js") target = jsFile(tree, file, spec);

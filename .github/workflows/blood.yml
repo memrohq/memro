@@ -121,6 +121,10 @@ jobs:
           export MEMRO_CONFLICT_TEST_BINARY="$RUNNER_TEMP/memro-conflicts$ext"
           (cd blood/conflicts && blood --frozen check && blood --frozen build --release -o "$MEMRO_CONFLICT_TEST_BINARY")
           node --test cli/test/blood-conflicts.test.js
+          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
+            npm ci --prefix blood/conflicts --ignore-scripts --no-audit
+            MEMRO_FAST_CONFLICTS=1 node bench/coordination/semantic.mjs --local-matchers --check
+          fi
       - name: Check and test both packages
         run: |
           set -euo pipefail

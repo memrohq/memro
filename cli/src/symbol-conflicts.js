@@ -8,6 +8,15 @@ import { memroHome } from "./home.js";
 
 // Input is the capped projection published by symbol-status.js. Do not send
 // task text, source code or full claim objects to the optional matcher.
+function dependency(d) {
+  if (/^(column|route|env|table):/.test(d.name)) return "schema";
+  if (d.previous_name || d.previous_file || d.removed || d.renamed ||
+      d.changes?.some(c => ["removed","unexported","renamed","moved"].includes(c))) return "binding";
+  if (d.changes?.includes("parameters")) return "arguments";
+  if (d.changes?.includes("return_type")) return "result";
+  return "shape";
+}
+
 export function evidence(active, session) {
   const cards = [];
   for (const claim of active) {
@@ -18,8 +27,8 @@ export function evidence(active, session) {
     const used = Array.isArray(s.used_symbols) ? s.used_symbols : [];
     const changes = changed.slice(0,200).filter(d => d?.name && (d.contract_changed || d.previous_name || d.removed || d.renamed)).map(d =>
       [d.previous_name || d.name, d.previous_file || d.file || "", !d.previous_name && !d.previous_file &&
-        !d.removed && !d.renamed && /^[a-f0-9]{32}$/.test(d.contract_id || "") ? d.contract_id : ""]);
-    const uses = used.slice(0,200).filter(u => u?.name).map(u => [u.name, u.file || ""]);
+        !d.removed && !d.renamed && /^[a-f0-9]{32}$/.test(d.contract_id || "") ? d.contract_id : "", dependency(d)]);
+    const uses = used.slice(0,200).filter(u => u?.name).map(u => [u.name, u.file || "", u.kind || ""]);
     cards.push({who, repo:s.repo, id:claim.repo_id || s.repo_id || "", branch:s.branch,
       head:s.symbol_snapshot || "", changes, uses});
   }
@@ -32,14 +41,20 @@ export function evidence(active, session) {
 export function nodeConflicts(cards) {
   const out = [];
   function check(source, caller) {
-    const same = new Set(caller.changes.map(row => JSON.stringify(row)));
+    const same = new Set(caller.changes.map(row => JSON.stringify(row.slice(0,3))));
     const seen = new Set();
-    for (const [name,file,id] of source.changes) {
+    for (const [name,file,id,part] of source.changes) {
       const key = JSON.stringify([name,file]);
       if (seen.has(key) || id && same.has(JSON.stringify([name,file,id]))) continue;
       let rank = 0;
-      for (const [use,definition] of caller.uses) {
-        if (name !== use || file && definition && file !== definition) continue;
+      for (const [use,definition,kind] of caller.uses) {
+        if (name !== use) continue;
+        if (part !== "schema") {
+          if (!file || file !== definition || !kind) continue;
+          if (part !== "binding" && kind === "import") continue;
+          if (part === "result" && kind === "statement") continue;
+          if (["result","arguments"].includes(part) && ["type","field"].includes(kind)) continue;
+        }
         rank = Math.max(rank, file && definition || /^(column|table|route|env):/.test(name) ? 2 : 1);
       }
       if (rank) {
