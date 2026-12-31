@@ -1118,8 +1118,10 @@ function worktreeProject(top, root) {
  * 5. outside a repo, the one repo this session's recent edits are in (an agent
  *    started in a folder of several repos);
  * else "", and memory stays global. */
-export function projectOf(cwd = process.cwd(), session = "") {
+export function projectOf(cwd = process.cwd(), session = "", { readOnly = false } = {}) {
   const top = git(cwd, "rev-parse", "--show-toplevel");
+  // Optional history checks must never create a marker in the launch directory.
+  if (readOnly) return top ? readProjectFile(top) || repoIdentity(cwd) : "";
   if (top) {
     const pinned = readProjectFile(top);
     if (pinned) return pinned;

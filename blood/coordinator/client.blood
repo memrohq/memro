@@ -48,6 +48,7 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
         let label = if who.starts_with("mcp:") { session.clone() } else { who.clone() }
         body.insert("saved_by",string(label))
         body.insert("session_id",string(conversation(label)))
+        body.insert("saved_via",string("mcp"))
         body.insert("memory_type",string(field(args,"type")))
         body.insert("project_id",string(scope))
         return LocalClient.exchange(server,"/memory",std.json.encode(body))
@@ -170,6 +171,9 @@ priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { s
     let server = endpoint(root) ?? return error
     let result = dispatch(server,name,args,session,project)
     if result.is_null() || (name == "remember" && ((result.get("id") ?? .Null).as_str() ?? "").is_empty()) { return error }
+    if name == "recall" && (!args.contains("project_id") || field(args,"project_id") == project) {
+        result = LocalClient.mark(result,project,number(args,"token_budget"))
+    }
     let text = std.json.encode(result.encode())
     "$prefix\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}]}}"
 }

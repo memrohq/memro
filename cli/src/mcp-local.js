@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "./child.js";
 import { readCredentials } from "./keychain.js";
+import { markStale } from "./memory-staleness.js";
 import { memroHome } from "./home.js";
 import { searchableContent, embeddingQuery } from "./local-search.js";
 
@@ -131,6 +132,7 @@ async function request(route, body, budget) {
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
   if (!local.distinct) route = boundedSearch(route);
+  if (route === "/memory") body = {...body, saved_via:"mcp"};
   const semantic = local.blood && route.startsWith("/search?") && process.env.MEMRO_BLOOD_SEMANTIC === "1";
   if (semantic && local.vectors) {
     const params = Object.fromEntries(new URLSearchParams(route.slice(8)));
@@ -231,13 +233,25 @@ async function call(name, args, session, available) {
     query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
   }), undefined, lite ? undefined : args.token_budget);
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  if (lite) return { ...liteResults(found, limit), ...(found.search_mode && { search_mode: found.search_mode }),
-    ...(found.fallback && { fallback: found.fallback }),
-    ...(found.notice && { notice: found.notice }) };
-  if (!args.token_budget) return found;
+  const checkout = () => projectOf(process.cwd(), "", {readOnly:true});
+  const mark = value => markStale(value, project_id, args.token_budget, checkout);
+  if (lite) {
+    const page = liteResults(found, limit);
+    const sources = new Map(mark(found).results.filter(m => m.staleness).map(m => [m.id, m]));
+    for (const row of page.results) {
+      const source = sources.get(row.id);
+      if (!source) continue;
+      const {staleness, saved_by, saved_via, project_id} = source;
+      Object.assign(row, {staleness, saved_by, saved_via, project_id});
+    }
+    return { ...page, ...(found.search_mode && { search_mode: found.search_mode }),
+      ...(found.fallback && { fallback: found.fallback }),
+      ...(found.notice && { notice: found.notice }) };
+  }
+  if (!args.token_budget) return mark(found);
   // Older coordinators and the local stack return an unpacked shortlist.
   // Re-check after project filtering, retaining any upstream omission warning.
-  return fitSearchBudget(found.results, args.token_budget, found, found.budget_exceeded === true);
+  return mark(fitSearchBudget(found.results, args.token_budget, found, found.budget_exceeded === true));
 }
 
 export function liteResults(found, limit) {
@@ -308,6 +322,11 @@ async function nativeSession() {
     const project = projectOf();
     if (!project) return;
     const env = { HOME: home, MEMRO_HOME: home, MEMRO_PROJECT: project };
+    // The native history reader needs Git and must respect the same opt-out.
+    // Forward only the presence of a context filter, never its contents.
+    if (process.env.PATH) env.PATH = process.env.PATH;
+    if (process.env.MEMRO_STALE === "0") env.MEMRO_STALE = "0";
+    if (process.env.MEMRO_CONTEXT !== undefined) env.MEMRO_CONTEXT = "1";
     const { isDeepStrictEqual } = await import("node:util");
     const probe = execFileSync(bin, ["--mcp"], { env, timeout: 3000, encoding: "utf8",
       input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' });

@@ -134,12 +134,13 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     get supportsEmbeddings() { return !!semantic; },
     get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
-    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
+    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id }) {
       if (needsSQLite()) return unavailable();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
       if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
       const item = { id: crypto.randomUUID(),
+        ...((saved_via === "cli" || saved_via === "mcp") && { saved_via }),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
         content: text, memory_type: String(type).slice(0, 40),

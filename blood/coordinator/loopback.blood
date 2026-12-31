@@ -13,6 +13,7 @@ priv service Listener {
 priv struct Endpoint { port: u64, token: str }
 
 priv service LocalClient {
+    fn mark(result: std.json.Value, project: str, budget: u64) -> std.json.Value
     fn exchange(s: Endpoint, route: str, body: str) -> std.json.Value
 }
 
@@ -37,7 +38,10 @@ priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Pol
     }
 }
 
-priv layer LoopbackClient: LocalClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv layer LoopbackClient: LocalClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, RecallHistory } {
+    fn mark(result: std.json.Value, project: str, budget: u64) -> std.json.Value {
+        RecallHistory.mark(result,project,budget)
+    }
     fn exchange(s: Endpoint, route: str, body: str) -> std.json.Value {
         // Require the authority to end before any caller-controlled path.
         if s.port < 1024 || s.port > 65535 || s.port == 47817 || !route.starts_with("/") { return .Null }
@@ -54,8 +58,58 @@ priv layer LoopbackClient: LocalClient needs { std.sys.Net, std.sys.Poll, std.sy
     }
 }
 
+// MCP-only service. No command, input path, ref, or diff crosses the
+// interface. The offline HTTP server and hook have no process authority.
+priv service RecallHistory {
+    fn mark(result: std.json.Value, project: str, budget: u64) -> std.json.Value
+}
+
+// Only these two fixed commands can be launched. Neither accepts memory text.
+priv fn checkout_git(head_only: bool) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("git")
+    cmd.args = if head_only {
+        ["--no-pager","--no-lazy-fetch","rev-parse","--verify","HEAD"]
+    } else {
+        ["--no-pager","--no-lazy-fetch","-c","core.fsmonitor=false","-c","core.quotePath=false",
+         "log","-n","64","--no-ext-diff","--no-textconv","--no-renames","--no-color","--no-decorate",
+         "--no-notes","--no-show-signature","--format=@%ct","--diff-filter=MD","--unified=0",
+         "--src-prefix=a/","--dst-prefix=b/","--"]
+    }
+    cmd.timeout_ns = 250000000
+    cmd.stderr = .Null
+    let path = std.sys.Env.var("PATH") ?? ""
+    let root = std.sys.Env.var("SystemRoot") ?? ""
+    cmd.env = .Some(["PATH=$path","SystemRoot=$root","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0","GIT_CONFIG_NOSYSTEM=1"])
+    let output = std.sys.Process.run(cmd) ?? return ""
+    if output.stdout.len() > 4194304 { return "" }
+    output.stdout.clone()
+}
+
+priv layer CheckoutHistory: RecallHistory needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<HistoryIndex>> = std.sync.Shared.new_mutex(HistoryIndex {})
+    fn mark(result: std.json.Value, project: str, budget: u64) -> std.json.Value {
+        if project.is_empty() || std.sys.Env.var("MEMRO_STALE") == .Some("0") || std.sys.Env.var("MEMRO_CONTEXT").is_some() { return result.clone() }
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(cache, { mut index =>
+            if now >= index.until {
+                let head = checkout_git(true)
+                if !head.is_empty() && index.head == head {
+                    index.until = now+2000000000
+                } else {
+                    let log = if head.is_empty() { "" } else { checkout_git(false) }
+                    index = parse_changes(log,now+2000000000)
+                    if !log.is_empty() { index.head = head.clone() }
+                }
+            }
+            annotate(index,result,project,budget)
+        })
+    }
+}
+
 pub fn main() -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
     fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
-    provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } { run()? }
+    provide { CheckoutHistory } {
+        provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } { run()? }
+    }
 }

@@ -249,6 +249,8 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
     row.insert("memory_type", if kind.is_empty() { string("semantic") } else { string(kind) })
     row.insert("project_id",string(field(body,"project_id")))
     row.insert("created_at",string(iso(now)))
+    let via = field(body,"saved_via")
+    if via == "cli" || via == "mcp" { row.insert("saved_via",string(via)) }
     if body.contains("saved_by") { row.insert("saved_by",string(field(body,"saved_by"))) }
     if (try std.Uuid.parse(field(body,"session_id"))) is .Ok { row.insert("session_id",string(field(body,"session_id"))) }
     if std.sys.Fs.exists(std.path.join(dir,"scan-secrets")) ?? true {
