@@ -245,3 +245,45 @@ test("a failed remote removal keeps local copies and never deletes a teammate's 
   assert.deepEqual(deletes, ["/memory/m1?reason=skill%20removed"]);
   for (const tool of tools) assert.equal(fs.readFileSync(path.join(tool.into, mine.name, "SKILL.md"), "utf8"), safeSkill(mine));
 });
+
+test("the signed-in preview matches the files teammates install, including control characters", async () => {
+  const skill = { ...mine, description: "Vérifier \u202ele déploiement",
+    file: FILE.replaceAll("\n", "\r\n") + "2. Check \u001b[31mstatus\u001b[0m.\r\n\tKeep 日本語.\r\n" };
+  const request = server([skill]);
+  let approved;
+  await skillsCommand(["share", skill.name, "--reason", "release checks"], {
+    request, tools, out, person: "user", project: "shop",
+    ask: async () => {
+      approved = said.at(-1);
+      assert.doesNotMatch(approved, /[\r\u001b\u202e]/);
+      assert.match(approved, /Vérifier \[U\+202E\]le déploiement/);
+      assert.match(approved, /Check \[U\+001B\]\[31mstatus/);
+      assert.match(approved, /\n\tKeep 日本語\.\n$/);
+      return "yes";
+    },
+  });
+  assert.equal(request.calls.at(-1).route, "/teams/t1/memories/m1/promote");
+  const teammate = server([{ ...skill, mine: false, team_id: "t1" }]);
+  await skillsCommand(["sync"], { request: teammate, tools, out });
+  for (const tool of tools) assert.equal(fs.existsSync(path.join(tool.into, skill.name)), false);
+  await skillsCommand(["sync", "--team"], { request: teammate, tools, out });
+  for (const tool of tools) assert.equal(fs.readFileSync(path.join(tool.into, skill.name, "SKILL.md"), "utf8"), approved);
+});
+
+test("skill lists and team prompts keep labels on one line without changing the team ID", async () => {
+  const fallback = server([{ ...mine, description: "Review\u001b[0m\nchanges" }]);
+  const request = (route, opts) => route === "/orgs"
+    ? { ok: true, data: [{ tenant_id: "t1", name: "Shop\nEast\u2066" }] }
+    : fallback(route, opts);
+  await skillsCommand(["list"], { request, tools, out });
+  assert.equal(said[0], mine.name + "\n    Review[U+001B][0m changes");
+  await skillsCommand(["share", mine.name, "--reason", "release checks"], {
+    request, tools, out, person: "user", project: "shop",
+    ask: async prompt => {
+      assert.match(prompt, /Shop East\[U\+2066\]/);
+      assert.doesNotMatch(prompt, /[\n\u2066]/);
+      return "yes";
+    },
+  });
+  assert.equal(fallback.calls.at(-1).route, "/teams/t1/memories/m1/promote");
+});

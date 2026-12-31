@@ -40,7 +40,7 @@ Sync writes to `~/.claude/skills`, `~/.agents/skills` for Codex and the `memro` 
 - Skills are yours alone until you share one: `npx memro-cli login`, then `npx memro-cli skills share <name> --reason "<why>"` in the project it is for. An agent's API key can't share. Bulk memory sharing also skips skills. A later change is yours again until you share it again.
 - Teammates connected with a team key see it in `skills` and install it with `skills sync --team`.
 
-For teams that share by topic, use `npx memro-cli skills add ./deploy --topic releases`. Repeat `--topic` for up to ten topics. Saving a skill keeps it private until you approve sharing it. Check the description and instructions in the preview before you approve.
+For teams that share by topic, use `npx memro-cli skills add ./deploy --topic releases`. Repeat `--topic` for up to ten topics. Saving a skill keeps it private until you approve sharing it. Check the description and instructions in the preview before you approve. The preview and the installed file use the same line endings and display terminal controls and bidirectional formatting marks as visible codes such as `[U+202E]`.
 
 Skills that come with Hermes aren't saved. If you turned on Hermes' approval step for skill writes, a skill you approve there is saved the next time Hermes edits it, or with `skills add`.
 

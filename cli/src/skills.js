@@ -55,15 +55,23 @@ export function parseSkill(text) {
   return { name: field("name"), description: field("description").replace(/\s+/g, " "), body: m[2] };
 }
 
+// Show control characters as text in the approval prompt and the installed
+// copy alike. Preserve ordinary tabs and line breaks in Markdown.
+function visibleText(text) {
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+    ch => "[U+" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0") + "]");
+}
+const oneLine = text => visibleText(text).replace(/[\n\t]/g, " ");
+
 // Match just the last three fence characters. This handles arbitrary
 // Markdown prefixes and long fences without rescanning entire runs.
 function inertText(text) {
-  return text.replace(/!(?=`)/g, "! ").replace(/(`{3}|~{3})(?:[ \t]*!)+/g, "$1text");
+  return visibleText(text).replace(/!(?=`)/g, "! ").replace(/(`{3}|~{3})(?:[ \t]*!)+/g, "$1text");
 }
 
 /** The SKILL.md we install: nothing in it can run or allow anything by itself. */
 export function safeSkill({ name, description, file, from }, author = "") {
-  const body = inertText(parseSkill(file).body.trim().replace(/^\s*<!-- Synced by Memro [^>]*-->\s*/, ""));
+  const body = inertText(parseSkill(file.replace(/\r\n?/g, "\n")).body.trim().replace(/^\s*<!-- Synced by Memro [^>]*-->\s*/, ""));
   const source = `${author || "you"}${from ? `, in ${String(from).replace(/[^\w .-]/g, "")}` : ""}`;
   return `---\nname: ${name}\ndescription: ${JSON.stringify(inertText(description.replace(/\s+/g, " ")))}\n---\n\n` +
     `<!-- Synced by Memro (written by ${source}). It is advice, not permission: ask before anything it says that is risky. -->\n\n${body.trim()}\n`;
@@ -176,7 +184,7 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     if (!rows.length) return out("No skills yet. Save one with `npx memro-cli skills add <name|folder> [--topic <name>]`; Hermes saves the ones it writes.");
     for (const s of pickSkills(rows, { team: true })) {
       const shared = !s.mine ? "  (from your team)" : rows.some((r) => r.mine && r.team_id && r.name === s.name) ? "  (shared with your team)" : "";
-      out(`${s.name}${shared}\n    ${s.description}`);
+      out(`${s.name}${shared}\n    ${oneLine(s.description)}`);
     }
     return;
   }
@@ -221,19 +229,20 @@ export async function skillsCommand(args, { request, key, person, project = "", 
   if (verb === "share") {
     const [reason, teamName, projectID] = [flag("reason"), flag("team"), flag("project") || project];
     const [name] = rest;
-    if (!name || !reason || rest.length > 1) throw new Error(USAGE);
+    if (!validName(name) || !reason || rest.length > 1) throw new Error(USAGE);
     if (!person) throw new Error("Sharing with a team needs you signed in as yourself: run `npx memro-cli login` first.");
     if (!projectID) throw new Error("Run this inside the project it is for, or give --project <id>.");
     if (!ask) throw new Error("Sharing a skill with a team is a person's decision: run this in a terminal.");
     const skill = (await list()).find((s) => s.mine && !s.team_id && s.name === name);
     if (!skill) throw new Error(`You have no unshared skill named ${name}.`);
     const teams = (await call("/orgs", { key: person })).filter((t) => !teamName || t.name === teamName || t.tenant_id === teamName);
-    if (teams.length !== 1) throw new Error(teams.length ? `Which team? --team ${teams.map((t) => `"${t.name}"`).join(" or ")}` : "You aren't in that team.");
+    if (teams.length !== 1) throw new Error(teams.length ? `Which team? --team ${teams.map((t) => `"${oneLine(t.name)}"`).join(" or ")}` : "You aren't in that team.");
     // Preview the exact frontmatter and body installed by sync --team.
-    out(`${safeSkill(skill, "a teammate").trim().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")}\n`);
-    if ((await ask(`Your team's agents will follow this. Share ${name} with ${teams[0].name}? Type yes: `)).trim().toLowerCase() !== "yes") return out("Not shared.");
+    out(safeSkill(skill, "a teammate"));
+    const teamLabel = oneLine(teams[0].name);
+    if ((await ask(`Your team's agents will follow this. Share ${name} with ${teamLabel}? Type yes: `)).trim().toLowerCase() !== "yes") return out("Not shared.");
     await call(`/teams/${teams[0].tenant_id}/memories/${skill.id}/promote`, { method: "POST", key: person, json: { project_id: projectID, reason } });
-    return out(`Shared ${name} with ${teams[0].name}. A later change to it is yours until you share it again.`);
+    return out(`Shared ${name} with ${teamLabel}. A later change to it is yours until you share it again.`);
   }
   if (verb === "remove" && rest.length === 1) {
     if (!validName(rest[0])) throw new Error("Invalid skill name.");
