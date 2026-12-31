@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/check_source_headers.sh
+      - run: node --test scripts/test-release-workflows.mjs
 
   server:
     name: Server (Go)

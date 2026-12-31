@@ -33,7 +33,13 @@ jobs:
           set -euo pipefail
           pins=cli/src/blood-release.json
           tag=$(jq -er '.tag' "$pins")
-          [[ "$tag" =~ ^memro-blood-v[0-9]+\.[0-9]+\.[0-9]+$ && "$APPROVE" == "$tag" ]]
+          [[ "$tag" =~ ^memro-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid pinned Blood tag"; exit 1; }
+          # Only trim pasted whitespace and trailing sentence punctuation.
+          approved=$(node -e 'process.stdout.write(process.env.APPROVE.trim().replace(/[.,;:!?]+$/, "").trimEnd())')
+          if [[ "$approved" != "$tag" ]]; then
+            echo "::error::Expected approval value $tag"
+            exit 1
+          fi
           run=$(jq -er '.run | tostring' "$pins")
           [[ "$run" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > run.json
