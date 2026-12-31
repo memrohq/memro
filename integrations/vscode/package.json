@@ -22,6 +22,7 @@
     "onView:memro.memoryExplorer",
     "onCommand:memro.remember",
     "onCommand:memro.recall",
+    "onCommand:memro.localSearch",
     "onCommand:memro.claim",
     "onCommand:memro.logIntent",
     "onCommand:memro.setApiKey"
@@ -29,6 +30,11 @@
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
+      {
+        "command": "memro.localSearch",
+        "title": "Search Local SQLite Notes (Experimental)",
+        "category": "Memro"
+      },
       {
         "command": "memro.setApiKey",
         "title": "Memro: Set API Key",
