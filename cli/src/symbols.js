@@ -305,6 +305,7 @@ function python(source, deadline) {
 // from the agent's repository or execute any of the files being inspected.
 function syntaxRoles(source, file, deadline) {
   const roles = new Map();
+  if (!import.meta.url.endsWith("/cli/src/symbols.js")) return roles;
   const key = node => (node.loc.start.line - 1) + ":" + node.loc.start.column;
   try {
     const { parse } = createRequire(import.meta.url)("../../blood/conflicts/node_modules/@babel/parser");

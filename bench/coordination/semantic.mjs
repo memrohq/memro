@@ -186,7 +186,14 @@ async function main() {
       if (!binary) throw Error("MEMRO_CONFLICT_TEST_BINARY is required");
       const rows = agents.map(({agents: snapshots}, i) => {
         const active = Object.entries(snapshots).map(([session_id,status]) =>
-          ({ session_id, resource: "agents/" + session_id, status }));
+          ({ session_id, resource: "agents/" + session_id, status: {
+            ...status,
+            // The edit hook consumes revalidated cache entries. Repeat that
+            // projection so a dropped use or type cannot pass this benchmark.
+            ...projectSymbols(status.changed_symbols, status.used_symbols.map(r => ({
+              name:r.name, kind:r.kind, defined_in:r.file,
+            }))),
+          } }));
         const cards = evidence(active,"agent:a");
         const node = nodeConflicts(cards);
         // Call the binary directly. Falling back would invalidate the comparison.

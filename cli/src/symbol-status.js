@@ -75,7 +75,7 @@ export function projectSymbols(changed, used) {
   for (const r of used) {
     if (!nameOK(r?.name) && !(contractKinds.has(r?.kind) && contractName(r?.name))) continue;
     const file = relative(r.defined_in);
-    const kind = typed && roles.has(r.kind) ? r.kind : "";
+    const kind = typed && (roles.has(r.kind) || contractKinds.has(r.kind)) ? r.kind : "";
     uses.set(JSON.stringify([file, r.name, kind]), { name: r.name, ...(file && { file }), ...(kind && { kind }) });
   }
   return {
