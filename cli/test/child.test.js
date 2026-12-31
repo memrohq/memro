@@ -67,6 +67,15 @@ test("a failed scan waits for the other Git child to close before removing its i
   const missing = path.join(cwd, "missing");
   let failFirst, reportError, index;
   const writer = new EventEmitter();
+  let writerClosed = false;
+  writer.once("close", () => { writerClosed = true; });
+  // A pending asynchronous removal can leave files visible after rm starts.
+  const cleanupAfterClose = [];
+  const remove = fs.promises.rm;
+  t.mock.method(fs.promises, "rm", (dir, options) => {
+    if (index && dir === path.dirname(index)) cleanupAfterClose.push(writerClosed);
+    return remove(dir, options);
+  });
   let ready;
   const writing = new Promise(resolve => { ready = resolve; });
   t.mock.method(child, "execFile", (cmd, args, options, callback) => {
@@ -108,6 +117,7 @@ test("a failed scan waits for the other Git child to close before removing its i
   writer.emit("close", 1);
   await failed;
   assert.equal(early, false, "the caller must await both snapshots");
+  assert.deepEqual(cleanupAfterClose, [true], "cleanup must start after Git closes");
   assert.equal(held, true, "Git still owns the temporary files before close");
   assert.equal(fs.existsSync(index), false);
   assert.equal(fs.existsSync(index + ".lock"), false);
