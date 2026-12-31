@@ -143,6 +143,30 @@ test("an account key in the environment is never replaced by offline mode", (t) 
   assert.ok(!fs.existsSync(path.join(env.HOME, ".memro", "credentials.json")), "credentials were written");
 });
 
+test("an unavailable keychain cannot turn a saved account into a new offline install", t => {
+  const { env } = offlineHome(t);
+  const root = path.join(env.HOME, ".memro");
+  fs.mkdirSync(root);
+  const saved = JSON.stringify({ api_key_store: "keychain", api_url: "https://example.invalid" });
+  const credentials = path.join(root, "credentials.json");
+  fs.writeFileSync(credentials, saved);
+  const guard = path.join(env.HOME, "guard.cjs");
+  fs.writeFileSync(guard, `
+    for (const stream of [process.stdin, process.stdout]) Object.defineProperty(stream, "isTTY", { value: true });
+    global.fetch = () => process.exit(88);
+  `);
+  for (const args of [["--require", guard, bin, "connect", "--offline"], [bin, "offline", "--client", "codex"]]) {
+    const output = execFileSync(process.execPath, args, { env: { ...env, MEMRO_KEYCHAIN: "off" },
+      cwd: env.HOME, encoding: "utf8", timeout: 15000 });
+    assert.match(output, /connected to a Memro account/);
+    assert.doesNotMatch(output, /Where should Memro|How should Memro search/);
+    assert.equal(fs.readFileSync(credentials, "utf8"), saved);
+    assert.equal(fs.existsSync(path.join(root, "light-search.json")), false);
+    assert.equal(fs.existsSync(path.join(root, "local.json")), false);
+    assert.equal(fs.existsSync(env.CODEX_HOME), false);
+  }
+});
+
 test("running connect twice sets each tool up once", (t) => {
   const { env, run } = offlineHome(t);
   run("connect", "--offline", "--client", "codex");
