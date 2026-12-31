@@ -12,9 +12,9 @@ import { fileURLToPath } from "node:url";
 
 const source = fileURLToPath(new URL("../coordinator/", import.meta.url));
 // The compiler restricts application code. Review the small exception separately:
-// the only raw socket providers, the entry point and the pinned HTTP implementation.
+// the raw socket providers, fixed Git history command, entry point and pinned HTTP implementation.
 const reviewed = {
-  "loopback.blood": "808564fea429ea4ed15c3561b08caba771c19726dc4edfdc0b6a86b1c62774fb",
+  "loopback.blood": "42170b77ab0bdaa518872291f712ab08a901a055ae07efc47e12b43c8fe065f9",
   "package.blood": "26aaa12cdb3cfdc52957809ca6a82f40f5d1d6dbd9e04a0bb700f1009f4a250e",
   "package.lock": "08d6734ffd441516527b108787b4213ca917875fc08295ec45291394ba95faf3",
 };
@@ -38,7 +38,7 @@ try {
   for (const [name, expected] of Object.entries(reviewed)) {
     const contents = fs.readFileSync(path.join(source, name), "utf8").replaceAll("\r\n", "\n");
     assert.equal(createHash("sha256").update(contents).digest("hex"), expected,
-      name + " changed. Review loopback binding, literal host, redirects and grants before updating the digest.");
+      name + " changed. Review loopback binding, literal host, redirects, Git arguments and grants before updating the digest.");
   }
   for (const name of fs.readdirSync(source, { recursive: true })) {
     if (name.endsWith(".blood") || name === "package.lock") {

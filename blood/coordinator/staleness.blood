@@ -1,0 +1,113 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+
+// Only counts and names from diff headers survive parsing. A symbol shared
+// between files is ambiguous. Never combine unrelated changes into a warning.
+priv struct Touch { serial: u64, seconds: u64, lines: u64 }
+priv struct Changes { path: str, edits: Vec<Touch> = [], ambiguous: bool = false }
+priv struct HistoryIndex {
+    head: str = "", until: u64 = 0, slots: Map<str,u64> = Map.new(), changes: Vec<Changes> = []
+}
+
+priv fn record_touch(mut index: HistoryIndex, key: str, path: str, edit: Touch) {
+    let i = index.slots.lookup(key) ?? index.changes.len()
+    if i == index.changes.len() {
+        index.slots.insert(key.clone(),i)
+        index.changes.push(Changes { path: path.clone() })
+    }
+    if index.changes[i].path != path { index.changes[i].ambiguous = true }
+    let n = index.changes[i].edits.len()
+    if n > 0 && index.changes[i].edits[n-1].serial == edit.serial {
+        index.changes[i].edits[n-1].lines += edit.lines
+    } else {
+        index.changes[i].edits.push(Touch { serial: edit.serial, seconds: edit.seconds, lines: edit.lines })
+    }
+}
+
+priv fn range_size(s: str) -> u64 {
+    let parts = std.text.split_once(s,",") ?? return 1
+    std.num.parse_u64(parts.after) ?? 0
+}
+
+priv fn parse_changes(log: str, until: u64) -> HistoryIndex {
+    let index = HistoryIndex { until }
+    let serial = 0u64
+    let seconds = 0u64
+    let path = ""
+    for line in std.text.lines(log) {
+        if line.starts_with("@@ ") && !path.is_empty() && seconds > 0 {
+            let words = std.text.split_whitespace(line)
+            if words.len() < 4 || words[3] != "@@" { continue }
+            let lines = range_size(words[1]) + range_size(words[2])
+            let edit = Touch { serial, seconds, lines }
+            record_touch(mut index,path,path,edit)
+            for j in 4..words.len() {
+                if !words[j].contains("(") { continue }
+                let name = words[j].split("(")[0]
+                if !name.is_empty() { record_touch(mut index,"$name()",path,edit) }
+                break
+            }
+        } else if line.starts_with("@") && !line.starts_with("@@") {
+            serial += 1
+            seconds = std.num.parse_u64(line[1..line.len()]) ?? 0
+            path = ""
+        } else if line.starts_with("diff --git ") {
+            path = ""
+            if !line.starts_with("diff --git a/") { continue }
+            let both = line[13..line.len()].clone()
+            let parts = std.text.split(both," b/")
+            if parts.len() == 2 && parts[0] == parts[1] { path = parts[0].clone() }
+        }
+    }
+    index
+}
+
+priv fn warning(index: HistoryIndex, row: Map<str,std.json.Value>) -> Option<std.json.Value> {
+    let saved = std.time.parse_rfc3339(field(row,"created_at")) ?? return .None
+    for word in std.text.split_whitespace(field(row,"content")) {
+        let term = std.text.trim_matches(word,"`\"'[],.:;!?")
+        let key = if word.starts_with("`") && !term.contains(".") && !term.contains("(") { "$term()" } else { term.clone() }
+        let .Some(slot) = index.slots.lookup(key) else { continue }
+        if index.changes[slot].ambiguous { continue }
+        let commits = 0u64
+        let lines = 0u64
+        for edit in index.changes[slot].edits {
+            if edit.seconds.to_i64() <= saved.ns / 1000000000 { continue }
+            commits += 1
+            lines += edit.lines
+        }
+        if commits >= 3 && lines >= 40 {
+            let note = std.json.object()
+            note.push("label",string("may be stale"))
+            note.push("reference",string(term))
+            note.push("commits",std.json.Value.from_u64(commits))
+            note.push("changed_lines",std.json.Value.from_u64(lines))
+            return .Some(std.json.ObjectBuilder.finish(move note))
+        }
+    }
+    .None
+}
+
+// Annotate only the already-selected rows. An explicit byte budget always
+// keeps the original list in preference to the optional annotation.
+priv fn annotate(index: HistoryIndex, result: std.json.Value, project: str, budget: u64) -> std.json.Value {
+    if index.changes.is_empty() { return result.clone() }
+    let out = std.json.decode<Map<str,std.json.Value>>(result.encode()) ?? return result.clone()
+    let rows = std.json.decode<Vec<Map<str,std.json.Value>>>((out.get("results") ?? .Null).encode()) ?? return result.clone()
+    let changed = false
+    for i in 0..rows.len() {
+        if field(rows[i],"project_id") != project { continue }
+        let .Some(note) = warning(index,rows[i]) else { continue }
+        rows[i].insert("staleness",move note)
+        changed = true
+    }
+    if !changed { return result.clone() }
+    out.insert("results", std.json.Value.parse(std.json.encode(rows)) ?? return result.clone())
+    let encoded = std.json.encode(out)
+    if budget > 0 && encoded.len() > 4*budget { return result.clone() }
+    std.json.Value.parse(encoded) ?? result.clone()
+}

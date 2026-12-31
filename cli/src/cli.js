@@ -2306,6 +2306,10 @@ async function remember(opts) {
   let by;
   try { by = senderOf(opts.from, opts.env); } catch { /* no session was supplied */ }
   const origin = by && by !== "user" ? { saved_by: by, metadata: { agent_session: by } } : {};
+  if (localMemory && !key) {
+    origin.saved_by ??= "user";
+    origin.saved_via = "cli";
+  }
   const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, memory_type: "semantic", ...(project && { project_id: project }) } });
   if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
   if (typeof res.data?.id !== "string" || !res.data.id.trim()) {
@@ -2332,6 +2336,7 @@ function recallSource(m, local) {
   if (!local && m.scope === "team" && terminalLabel(m.author)) fields.push("author " + label(m.author));
   if (terminalLabel(m.saved_by)) fields.push("writer " + label(m.saved_by));
   if (terminalLabel(m.session_id)) fields.push("session " + label(m.session_id));
+  if (local && (m.saved_via === "cli" || m.saved_via === "mcp")) fields.push("via " + m.saved_via.toUpperCase());
   if (!local) {
     if (m.evidence === "person") fields.push("person supplied");
     else if (m.evidence === "tests_passed") fields.push("tests passed");
@@ -2366,7 +2371,8 @@ async function recall(opts) {
   }
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
-  for (const m of results) {
+  const annotated = local ? (await import("./memory-staleness.js")).markStale({results}, project).results : results;
+  for (const m of annotated) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
@@ -2381,6 +2387,12 @@ async function recall(opts) {
         : Number.isFinite(m.score) ? "score " + m.score.toFixed(2) : "";
       const reason = [m.project_id ? "project" : "global", res.data.search_mode, match, score].filter(Boolean);
       console.log(ui.c.dim("  ↳ " + reason.map(terminalLabel).join(" · ")));
+    }
+    if (local && m.staleness?.label === "may be stale") {
+      const { reference, commits, changed_lines } = m.staleness;
+      console.log("  ↳ may be stale · " + terminalLabel(reference) + " · " + commits + " commits · " + changed_lines + " changed lines");
+      const writer = opts.sources ? "" : recallSource(m, true) + " · ";
+      console.log(ui.c.dim("  ↳ " + writer + terminalLabel(m.created_at) + " · project " + terminalLabel(m.project_id)));
     }
   }
 }
