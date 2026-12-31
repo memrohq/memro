@@ -2268,6 +2268,9 @@ async function remember(opts) {
     throw new Error("Could not confirm the save. Check memro recall before retrying.");
   }
   console.log(offline() ? "Remembered on this machine." : "Remembered.");
+  if (localMemory && !key && res.data.possible_contradiction) {
+    ui.warn("Possible contradiction with " + res.data.possible_contradiction + ". Both notes were kept. Compare them with memro recall.");
+  }
   const { stored, limit } = res.data || {};
   if (offline() && stored >= limit * 0.9) {
     ui.warn(`This machine holds ${stored} memories offline; past ${limit}, saving each one gets slower. Nothing is deleted. ` +
@@ -2313,6 +2316,10 @@ async function recall(opts) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+    if (local && m.contradiction) {
+      const { relative, content } = m.contradiction;
+      console.log(ui.c.yellow("  ↳ Possible contradiction (" + relative + " save): ") + display(content));
+    }
     if (opts.sources) console.log(ui.c.dim("  ↳ " + recallSource(m, local)));
   }
 }
