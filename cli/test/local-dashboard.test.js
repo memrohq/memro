@@ -1,0 +1,150 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import http from "node:http";
+import { execFile, spawn, spawnSync } from "../src/child.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { coordinatorHome, stopCoordinator } from "../test-support/coordinator.js";
+import { serve, readLocal } from "../src/local.js";
+
+async function start(t, binary) {
+  // node:test after hooks run in registration order. Windows cannot
+  // remove the temporary directory while SQLite holds the database open.
+  let node, child;
+  t.after(async () => {
+    node?.close();
+    await stopCoordinator(child);
+  });
+  const home = coordinatorHome(t, "local-board-");
+  const dir = path.join(home, ".memro");
+  if (!binary) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
+    node = await serve({ port: 0, cloud: null });
+    return node;
+  }
+  const env = { PATH: "", SystemRoot: process.env.SystemRoot,
+    HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0" };
+  assert.equal(spawnSync(binary, ["--init"], { cwd: home, env, timeout: 10000 }).status, 0);
+  child = spawn(binary, ["--offline"], { cwd: home, env, stdio: "ignore" });
+  for (let i = 0; i < 200; i++) {
+    const cfg = readLocal();
+    if (cfg.pid === child.pid && cfg.port) return cfg;
+    await sleep(50);
+  }
+  assert.fail("Blood coordinator failed to start");
+}
+
+// Use http.request so a test Host header reaches the server unchanged.
+function client(port) {
+  assert.ok(port > 0 && port !== 47817);
+  return (route, token, body, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: route, method: body ? "POST" : "GET",
+      headers: { ...(token && { Authorization: "Bearer " + token }), ...(body && { "Content-Type": "application/json" }), ...headers },
+      signal: AbortSignal.timeout(5000) }, res => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { text += chunk; });
+      res.on("end", () => resolve({ code: res.statusCode, text, headers: res.headers }));
+    });
+    req.on("error", reject);
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+}
+
+const engines = [["Node", null]];
+if (process.env.MEMRO_DASHBOARD_BLOOD_BINARY) engines.push(["Blood", process.env.MEMRO_DASHBOARD_BLOOD_BINARY]);
+for (const [name,binary] of engines) test(name + " offline dashboard is scoped, read-only and same-origin", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const shell = await request("/dashboard");
+  assert.equal(shell.code, 200);
+  assert.match(shell.headers["content-security-policy"], /frame-ancestors 'none'/);
+  assert.ok(!shell.text.includes(token));
+  const view = "/dashboard/view", mint = "/dashboard/ticket";
+  const scope = { project_id: "shop" }, query = { query: "checkout" };
+  const foreign = { Origin: "https://unrelated.example" };
+  for (const headers of [foreign, { Origin: "null" }, { Host: "example.com:" + port }, { "Sec-Fetch-Site": "cross-site" }]) {
+    assert.equal((await request(mint, token, scope, headers)).code, 403);
+  }
+  assert.equal((await request(mint, null, scope)).code, 401);
+  const issued = await request(mint, token, scope);
+  assert.equal(issued.code, 200);
+  const { ticket } = JSON.parse(issued.text);
+  assert.match(ticket, /^[a-f0-9]{64}$/);
+  assert.notEqual(ticket, token);
+  for (const bad of [token, null, ticket+"x"]) assert.equal((await request(view, bad, query)).code, 401);
+  for (const headers of [foreign, { Origin: "null" }, { Host: "localhost:" + port }, { "Sec-Fetch-Site": "cross-site" }]) {
+    const denied = await request(view, ticket, query, headers);
+    assert.equal(denied.code, 403);
+    assert.equal(denied.headers["access-control-allow-origin"], undefined);
+  }
+  assert.equal((await request("/memory", ticket, { content: "write" })).code, 401);
+  assert.equal((await request("/coordination/active", ticket)).code, 401);
+  for (const [project_id,content] of [["shop","Checkout runs nightly."],["other","Checkout belongs elsewhere."],["","Checkout uses UTC."]]) {
+    assert.ok((await request("/memory",token,{ project_id,content })).code < 300);
+  }
+  const held = await request("/coordination/claim",token,{ session_id:"agent-a", resource:"shop/checkout.ts", intent:"private reason" });
+  assert.ok(JSON.parse(held.text).granted);
+  const result = await request(view,ticket,query,{ Origin:"http://127.0.0.1:"+port });
+  assert.equal(result.code, 200);
+  assert.equal(result.headers["cache-control"],"no-store");
+  assert.doesNotMatch(result.text,/elsewhere|private reason|lease_id/);
+  const data = JSON.parse(result.text);
+  assert.ok(data.machine_id);
+  assert.equal(data.claims[0].session_id,"agent-a");
+  assert.equal(data.claims[0].resource,"shop/checkout.ts");
+  assert.ok(Date.parse(data.claims[0].expires_at) > 0);
+  assert.equal(data.results.length,2);
+  assert.deepEqual(data.results[0].matched, ["checkout"]);
+  assert.equal(data.results[0].similarity,1);
+  const recent = await request(view,ticket,{query:""});
+  assert.equal(JSON.parse(recent.text).results.length,2);
+  const outside = JSON.parse((await request(mint,token,{project_id:""})).text).ticket;
+  assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
+});
+
+test("terminal explanations use actual matching terms and don't change ordinary recall", async t => {
+  const { port, token } = await start(t, null);
+  const request = client(port);
+  await request("/memory", token, { content: "Checkout previews are enabled." });
+  const regular = JSON.parse((await request("/search?query=checkout", token)).text).results;
+  const explained = JSON.parse((await request("/search?query=checkout&explain=true", token)).text).results;
+  assert.deepEqual(explained[0].matched, ["checkout"]);
+  assert.deepEqual(explained.map(({ matched, ...row }) => row), regular);
+  const { promisify } = await import("node:util");
+  const { fileURLToPath } = await import("node:url");
+  const run = (...args) => promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../bin/memro.js", import.meta.url)), ...args,
+  ], { cwd: process.env.MEMRO_HOME, env: { ...process.env, MEMRO_LOCAL_PORT: String(port), MEMRO_KEYCHAIN: "off" },
+    timeout: 15000 });
+  assert.match(await run("recall", "--why", "checkout"), /matched checkout/);
+  assert.match(await run("recall", "--why", "--token-budget", "16", "checkout"), /1 omitted/);
+  assert.doesNotMatch(await run("recall", "checkout"), /matched checkout/);
+  const link = await run("board", "--web");
+  assert.ok(link.includes("http://127.0.0.1:" + port + "/dashboard#"));
+  assert.ok(!link.includes(token));
+});
+
+test("ticket expiration and malformed input never expose the underlying coordinator", async t => {
+  const { dashboard } = await import("../src/local-dashboard.js");
+  let now = 100;
+  const handler = dashboard({ token: "test-only", now: () => now });
+  const server = http.createServer((req, res) => handler(req, res, (code, data) => {
+    res.writeHead(code);
+    res.end(JSON.stringify(data));
+  }));
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const request = client(server.address().port);
+  const issue = data => request("/dashboard/ticket","test-only",data);
+  assert.equal((await issue({ project_id: "shop", extra: true })).code,400);
+  const { ticket } = JSON.parse((await issue({ project_id: "shop" })).text);
+  assert.equal((await request("/dashboard/view", ticket, { query: "", project_id: "other" })).code,400);
+  now += 900000;
+  assert.equal((await request("/dashboard/view", ticket, { query: "" })).code,401);
+});
