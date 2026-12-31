@@ -45,3 +45,9 @@ Within the ranked shortlist, skip superseded notes and copies differing only by 
 * Memory uses the existing SQLite schema and bound inserts through [bsqlite](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/bsqlite/README.md#file-access-and-limits). Coordination settings and HTTP still use JSON. There is no separate notes file. A prepared SQLite backup must pass integrity and schema checks. Both engines must hold an exclusive transaction on the companion local-writer.sqlite for their lifetime. Only use a CLI version that supports that lock.
 * Keyword search uses a small in-memory term index. It advertises `search_mode: keyword` and `local_embeddings: false`. Existing vectors are preserved. For semantic recall, keep Node enabled. The index does not implement Node's complete ranking, time filters or typo matching.
 * Interop tests use disposable Node stores, check original raw note and vector bytes, and compare SQLite CLI and node:sqlite after commits and interrupted transactions in DELETE and WAL modes. POSIX supports a live WAL index. Windows requires exclusive writer access and can refuse a live shared index. Never detach a database from its WAL after a crash.
+
+## Experimental local secret scan
+
+To opt in, create an empty file named `scan-secrets` in the local profile directory alongside `local.json`. Delete that marker to turn it off. Both coordinators check the marker on each new local memory save. A likely secret in the content, project, author or memory type returns HTTP 400 before storage or indexing, without echoing the match. Existing notes are unchanged.
+
+The scanner recognizes common key prefixes, bearer tokens, credential assignments and private key headers. It can flag examples and miss unfamiliar or encoded credentials. It covers local memory saves only. It does not scan old notes, imports, cloud requests or handoffs.
