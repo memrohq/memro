@@ -32,6 +32,12 @@ Install only the release build as `bin/memro-blood` (Windows `bin/memro-blood.ex
 * `memro local on` selects Node again. `memro local off` stops fast mode and disables local coordination. Both leave notes in the same database. No transfer is needed.
 * If the executable goes missing, the installed launcher can fall back to Node under the same lock. An explicit unsupported opt-in fails before stopping Node. Stay on Node for semantic search or cloud coordination.
 
+## Budgeted recall
+
+Set `token_budget` on local MCP recall or `GET /search` to an integer from 16 through 1,000,000. Both engines use the existing Memro estimate of four UTF-8 bytes per token, including JSON, attribution, separators and escaping. This is an estimate, so allow headroom for the target model. Omit it for the original response.
+
+Within the ranked shortlist, skip superseded notes and copies differing only by line endings or trailing whitespace on a line. Preserve case, wording, indentation and attribution. If the full set is too large, keep whole notes in rank order, skip oversized rows and include `budget_exceeded: true`. No note is truncated.
+
 ## Scope
 
 * The finite model explores one path, two agents, lease expiry, renewal, release, handoff, restart and crash. Each acknowledged mutation checkpoints first. Four laws run with crashes enabled and disabled. This checks the abstract protocol. It does not prove the server implementation.

@@ -1,0 +1,48 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// Match local MCP's conservative whole-result policy. Only collapse
+// differences in horizontal whitespace. Preserve provenance and negations.
+priv fn recall_key(row: Map<str,std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    for k in ["project_id","memory_type","saved_by"] { parts.push(field(row,k)) }
+    let content = std.text.replace(field(row,"content"),"\r\n","\n")
+    let lines: Vec<str> = []
+    for line in std.text.split(content,"\n") { lines.push(std.text.trim_end(line)) }
+    parts.push(std.text.join(lines,"\n"))
+    std.json.encode(parts)
+}
+
+priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64) -> http.Response {
+    let seen: Set<str> = Set.new()
+    let values: Vec<std.json.Value> = []
+    let costs: Vec<u64> = []
+    let bytes = "{\"results\":[]}".len()
+    for row in rows {
+        if (row.get("is_superseded") ?? .Null) == .Bool(true) || !field(row,"superseded_by").is_empty() { continue }
+        if !seen.insert(recall_key(row)) { continue }
+        let text = std.json.encode(row)
+        if !values.is_empty() { bytes += 1 }
+        bytes += text.len()
+        costs.push(text.len())
+        values.push(std.json.Value.parse(text) ?? return error_reply(500,"encoding"))
+    }
+    let answer = std.json.object()
+    if bytes <= tokens * 4 {
+        answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return error_reply(500,"encoding"))
+    } else {
+        let left = tokens * 4 - "{\"results\":[],\"budget_exceeded\":true}".len()
+        let kept: Vec<std.json.Value> = []
+        for i in 0..values.len() {
+            let cost = costs[i] + if kept.is_empty() { 0u64 } else { 1u64 }
+            if cost > left { continue }
+            left -= cost
+            kept.push(values[i].clone())
+        }
+        answer.push("results",std.json.Value.parse(std.json.encode(kept)) ?? return error_reply(500,"encoding"))
+        answer.push("budget_exceeded",.Bool(true))
+    }
+    http.Response.json(200,std.json.ObjectBuilder.finish(move answer))
+}

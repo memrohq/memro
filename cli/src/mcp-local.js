@@ -1,6 +1,8 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { fitRecallBudget } from "./recall-budget.js";
+export { fitRecallBudget };
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHmac, createHash } from "node:crypto";
@@ -75,7 +77,7 @@ function boundedSearch(route) {
   return "/search?" + params;
 }
 
-async function request(route, body) {
+async function request(route, body, budget) {
   if (process.env.MEMRO_API_KEY) throw Error("Local MCP does not use environment API keys.");
   const file = path.join(memroHome(), ".memro", "credentials.json");
   const creds = readCredentials(file, false);
@@ -115,6 +117,7 @@ async function request(route, body) {
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
   if (!local.distinct) route = boundedSearch(route);
+  if (budget) route += "&token_budget=" + budget;
   if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
     throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
   }
@@ -171,37 +174,6 @@ function conversationID(label) {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
-// Count the complete compact JSON, including attribution, escaping and commas.
-// Never cut a fact in half: a later sentence may qualify or negate it.
-export function fitRecallBudget(rows, budget) {
-  const results = [];
-  const seen = new Set();
-  let remaining = budget * 4 - Buffer.byteLength('{"results":[]}');
-  const costs = [];
-  for (const row of rows) {
-    if (row.is_superseded || row.superseded_by) continue;
-    const key = JSON.stringify([row.project_id, row.memory_type, row.saved_by, row.content]);
-    if (seen.has(key)) continue;
-    const bytes = Buffer.byteLength(JSON.stringify(row));
-    costs.push(bytes);
-    seen.add(key);
-    remaining -= bytes + (results.length ? 1 : 0);
-    results.push(row);
-  }
-  if (remaining >= 0) return { results };
-
-  // Only reserve the warning when something actually has to be omitted.
-  remaining = budget * 4 - Buffer.byteLength('{"results":[],"budget_exceeded":true}');
-  const kept = [];
-  for (let i = 0; i < results.length; i++) {
-    const bytes = costs[i] + (kept.length ? 1 : 0);
-    if (bytes > remaining) continue;
-    remaining -= bytes;
-    kept.push(results[i]);
-  }
-  return { results: kept, budget_exceeded: true };
-}
-
 async function call(name, args, session, available) {
   validate(name, args, available);
   if (name === "get_active_work") return request("/coordination/active");
@@ -225,10 +197,13 @@ async function call(name, args, session, available) {
   const limit = args.limit ?? (lite ? 3 : Math.min(50, Math.max(10, Math.floor((args.token_budget || 0) / 30))));
   const found = await request("/search?" + new URLSearchParams({
     query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
-  }));
+  }), undefined, lite ? undefined : args.token_budget);
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
   if (lite) return liteResults(found, limit);
-  return args.token_budget ? fitRecallBudget(found.results, args.token_budget) : found;
+  if (!args.token_budget) return found;
+  // Older coordinators and the local stack return an unpacked shortlist.
+  // Re-check after project filtering, retaining any upstream omission warning.
+  return fitRecallBudget(found.results, args.token_budget, found.budget_exceeded === true);
 }
 
 export function liteResults(found, limit) {

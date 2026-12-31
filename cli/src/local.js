@@ -18,6 +18,7 @@ import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { fitRecallBudget } from "./recall-budget.js";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
@@ -149,9 +150,12 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
-    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested }) {
+    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget }) {
       if (needsSQLite()) return unavailable();
       // This project's memories and global ones, never another project's (ADR 0044).
+      if (budget !== undefined && (!/^\d+$/.test(budget) || Number(budget) < 16 || Number(budget) > 1000000)) {
+        return [400, { message: "invalid token_budget" }];
+      }
       const distinct = requested === "true";
       const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
       const ranked = scores => {
@@ -160,6 +164,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         });
         const more = results.length > count;
         if (more) results.pop();
+        if (budget !== undefined) return [200, fitRecallBudget(results, Number(budget))];
         return [200, { ...(scores && { search_mode: "hybrid" }), results, ...(distinct && { more }) }];
       };
       if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
@@ -168,14 +173,14 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       // Cache by the full question so two cutoffs never share a result.
       const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
       if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
-          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct) {
+          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct && lastRecall.budget === budget) {
         return Promise.resolve(structuredClone(lastRecall.result));
       }
       const size = items.length;
       return semantic.scores(topic).then(scores => {
         const result = ranked(scores);
         if (generation && scores && generation === semantic.generation && size === items.length) {
-          lastRecall = { generation, query, project, limit, distinct, result: structuredClone(result) };
+          lastRecall = { generation, query, project, limit, distinct, budget, result: structuredClone(result) };
         }
         return result;
       });
