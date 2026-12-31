@@ -1,0 +1,17 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Memro PR check
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  memro:
+    if: vars.MEMRO_PR_CHECK == 'enabled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Replace REVIEWED_SHA with a full reviewed commit from memrohq/memro.
+      - uses: memrohq/memro/blood/pr-check@REVIEWED_SHA
+        with:
+          snapshot: ${{ vars.MEMRO_PR_CLAIMS }}
