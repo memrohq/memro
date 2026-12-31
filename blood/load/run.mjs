@@ -1,7 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Run only compiled, local test binaries. No credentials or model providers.
+// Use only isolated test profiles. No credentials or model providers.
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -13,9 +13,16 @@ import os from "node:os";
 import assert from "node:assert/strict";
 import { startBlood } from "../../cli/test-support/blood.js";
 
+import { nodeAgent } from "./node-agent.mjs";
+
 const agent = process.env.MEMRO_LOAD_AGENT;
 const binary = process.env.MEMRO_BLOOD_TEST_BINARY;
-for (const file of [agent, binary]) assert.ok(file && path.isAbsolute(file) && fs.statSync(file).isFile());
+const filter = process.env.LOAD_ENGINE || (binary ? undefined : "node");
+assert.ok(!filter || ["node","blood"].includes(filter),"Invalid LOAD_ENGINE");
+assert.ok(!process.env.LOAD_COUNT || ["10","30","100"].includes(process.env.LOAD_COUNT),"Invalid LOAD_COUNT");
+if (filter!=="node") assert.ok(binary && path.isAbsolute(binary) && fs.statSync(binary).isFile(),"Specify a Blood coordinator");
+if (agent) assert.ok(path.isAbsolute(agent) && fs.statSync(agent).isFile());
+const driver = agent ? "blood-process" : "node-inline";
 const operations = ["claim", "save", "handoff", "take", "recall", "release"];
 function percentiles(values) {
   values.sort((a,b) => a-b);
@@ -60,11 +67,12 @@ async function trial(engine, count) {
     const {pid,port,token} = config;
     assert.ok(pid && port>=1024 && port<=65535 && port!==47817 && token);
     const clients = Array.from({length:count},() => {
+      if (!agent) return null;
       const {child,exit} = launch(agent,[]);
       const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
       return {child,exit,lines};
     });
-    await Promise.all(clients.map(async c => assert.equal((await c.lines.next()).value,"ready")));
+    if (agent) await Promise.all(clients.map(async c => assert.equal((await c.lines.next()).value,"ready")));
     let peakKiB = 0;
     function sample() {
       const rss = Number(execFileSync("ps",["-o","rss=","-p",String(pid)],{encoding:"utf8"}));
@@ -74,7 +82,9 @@ async function trial(engine, count) {
     sample();
     timer = setInterval(sample,50);
     const start = performance.now();
-    const all = await Promise.all(clients.map(async ({child,exit,lines},agent) => {
+    const all = await Promise.all(clients.map(async (client,agent) => {
+      if (!client) return nodeAgent({port,token,agent});
+      const {child,exit,lines} = client;
       child.stdin.end(JSON.stringify({port,token,agent}));
       const replies = [];
       for await (const line of lines) replies.push(JSON.parse(line));
@@ -96,7 +106,7 @@ async function trial(engine, count) {
     const acknowledged = all.filter(r=>r.id);
     const lost = acknowledged.filter(r=>!rows.some(n=>n.id===r.id && n.content==="sample"+r.agent+"end"));
     const ok = all.filter(r=>!failed.includes(r));
-    console.log(JSON.stringify({engine,count,wallMs,peakKiB,acknowledged:acknowledged.length,
+    console.log(JSON.stringify({engine,driver,count,wallMs,peakKiB,acknowledged:acknowledged.length,
       persisted:rows.length,lost:lost.length,failed:failed.map(r=>r.code??r.signal),
       leases:state.leases.length,pending:state.handoffs.length,ms:ok.length ?
         Object.fromEntries(operations.map((name,i)=>[name,percentiles(ok.map(r=>r.ns[i]))])) : null}));
@@ -113,6 +123,6 @@ async function trial(engine, count) {
 for (const count of [10,30,100]) {
   if (process.env.LOAD_COUNT && +process.env.LOAD_COUNT!==count) continue;
   for (const engine of ["node","blood"]) {
-    if (!process.env.LOAD_ENGINE || process.env.LOAD_ENGINE===engine) await trial(engine,count);
+    if (!filter || filter===engine) await trial(engine,count);
   }
 }

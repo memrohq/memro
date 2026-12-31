@@ -1,6 +1,8 @@
 # Offline coordinator load test
 
-From the repo root on macOS or Linux with Node 24 and Blood 0.0.28, use a scratch directory and absolute binary paths.
+With just Node 24 on macOS or Linux, run `node blood/load/run.mjs` with both binary variables unset. This uses concurrent clients in one Node process and the Node coordinator. The output labels the driver as `node-inline`. Only compare times with the same driver. The historical measurements below used a separate Blood process per agent (`blood-process`). The test controller and post-run SQLite audit still use Node.
+
+For the original comparison, from the repo root on macOS or Linux with Node 24 and Blood 0.0.28, use a scratch directory and absolute binary paths.
 
 ```sh
 scratch=$(mktemp -d)
