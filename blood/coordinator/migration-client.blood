@@ -1,0 +1,109 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn stream_part(path: str) -> str {
+    if std.os.target() is .Windows {
+        let s = std.text.ascii_lower_str(std.text.replace(path,"\\","/"))
+        if s.starts_with("//?/unc/") { return "//${s[8..s.len()]}" }
+        if s.starts_with("//?/") { return s[4..s.len()].clone() }
+        return s
+    }
+    path.clone()
+}
+
+// Match migrationStream in the Node CLI. Resolve worktree pointers locally,
+// without spawning Git or sending a checkout name to the coordinator.
+priv fn migration_stream(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let top = dir.clone()
+    let key: Vec<str> = [stream_part(dir)]
+    loop {
+        let marker = std.path.join_in(flavor,top,".git")
+        if std.sys.Fs.exists(marker) ?? return .None {
+            let git = marker.clone()
+            if (std.sys.Fs.stat(marker) ?? return .None).kind == .File {
+                let ptr = std.sys.Fs.read_text(marker) ?? return .None
+                if !ptr.starts_with("gitdir: ") { return .None }
+                git = std.path.join_in(flavor,top,ptr[8..ptr.len()].trim())
+            }
+            let common = std.path.join_in(flavor,git,"commondir")
+            if std.sys.Fs.exists(common) ?? return .None {
+                git = std.path.join_in(flavor,git,(std.sys.Fs.read_text(common) ?? return .None).trim())
+            }
+            let root = std.sys.Fs.resolve(git) ?? return .None
+            let relative = std.path.relative_in(flavor,top,dir)
+            key = [stream_part(root),stream_part(relative)]
+            break
+        }
+        let parent = std.path.parent_in(flavor,top) ?? break
+        if parent == top { break }
+        top = parent.clone()
+    }
+    .Some(std.enc.hex_str(std.crypto.sha256(std.json.encode(key))))
+}
+
+priv fn migration_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, LocalClient, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return 2
+    if args.len() < 3 || std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) ||
+        std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
+    let op = args[1].clone()
+    let dir = std.sys.Fs.resolve(args[2]) ?? return 2
+    let stream = migration_stream(dir) ?? return 2
+    let who = std.sys.Env.var("MEMRO_SESSION") ?? ""
+    let minutes = 15u64
+    let rest: Vec<str> = []
+    let i = 3u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--from" || arg == "--minutes" {
+            if i >= args.len() { return 2 }
+            if arg == "--from" { who = args[i].clone() }
+            else { minutes = std.num.parse_u64(args[i]) ?? return 2 }
+            i += 1
+        } else { rest.push(arg.clone()) }
+    }
+    if who.trim().is_empty() || who == "user" || minutes < 1 || minutes > 120 { return 2 }
+    let body: Map<str,std.json.Value> = Map.new()
+    let n = if rest.is_empty() { 0u64 } else { std.num.parse_u64(rest[0]) ?? return 2 }
+    if op == "claim" {
+        if rest.len() > 1 { return 2 }
+        let highest = 0u64
+        for file in std.sys.Fs.list(dir) ?? return 2 {
+            let size = 0u64
+            let bytes: [u8] = file.name
+            for c in bytes {
+                if c < 48 || c > 57 { break }
+                size += 1
+            }
+            if size > 0 {
+                let prefix = std.num.parse_u64(file.name[0..size]) ?? return 2
+                highest = std.num.max(highest,prefix)
+            }
+        }
+        if highest >= 999999999999 { return 2 }
+        if rest.is_empty() { n = highest+1 }
+        if n <= highest { return 2 }
+    } else {
+        if rest.len() != 2 || (op != "renew" && op != "release" && op != "merge") { return 2 }
+        body.insert("lease_id",string(rest[1]))
+    }
+    let action = if op == "claim" && !rest.is_empty() { "reserve" } else { op.clone() }
+    body.insert("action",string(action))
+    body.insert("number",.from_u64(n))
+    body.insert("stream",string(stream))
+    body.insert("session_id",string(who))
+    body.insert("ttl_seconds",.from_u64(minutes*60))
+    let server = endpoint(home) ?? return 1
+    let result = LocalClient.exchange(server,"/coordination/migration",std.json.encode(body))
+    let row = std.json.decode<Map<str,std.json.Value>>(result.encode()) ?? return 1
+    let value = number(row,"number")
+    if value == 0 { return 1 }
+    let prefix = "$value"
+    while prefix.len() < 4 { prefix = "0$prefix" }
+    row.insert("prefix",string(prefix))
+    std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+    if (row.get("granted") ?? .Null) == .Bool(false) { 2 } else { 0 }
+}

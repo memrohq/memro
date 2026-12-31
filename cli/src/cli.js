@@ -107,6 +107,10 @@ Usage
                              deploy/staging: exclusive (default) waits for nobody
                              else to hold it; shared allows many but no exclusive
                              holder; advisory only lets others know
+  npx memro-cli migration claim DIR [NUMBER] --from SESSION [--minutes N]
+                             Reserve the next offline migration prefix or an exact number
+  npx memro-cli migration renew|release|merge DIR NUMBER LEASE_ID --from SESSION
+                             Renew, free or permanently consume a reservation
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
   npx memro-cli send <agent> <message> [--urgent]
@@ -320,6 +324,9 @@ export function parseArgs(argv) {
       opts.command = a;
     } else if ((a === "--shared" || a === "--advisory" || a === "--exclusive") && opts.command === "claim") {
       opts.mode = a.slice(2);
+    } else if (a === "--minutes" && opts.command === "migration") {
+      opts.minutes = argv[++i];
+      if (!opts.minutes) throw Error("--minutes needs a value");
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
     } else if (a === "--sources" && opts.command === "recall") {
@@ -328,7 +335,7 @@ export function parseArgs(argv) {
       opts.ids = true;
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
-    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "task", "allow", "timeline", "approve", "deny", "remember", "recall", "skills"].includes(opts.command)) {
+    } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "migration", "task", "allow", "timeline", "approve", "deny", "remember", "recall", "skills"].includes(opts.command)) {
       opts.args.push(a);
     } else {
       throw new Error(`Unexpected argument: ${a}`);
@@ -2559,6 +2566,14 @@ export async function main(argv) {
       : "Model saved. Reindexing will begin when the local coordinator starts.");
   }
   if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
+  if (opts.command === "migration") {
+    const creds = readCredentials(CREDENTIALS(), false);
+    if (!offline(creds) || creds?.local_stack || creds?.api_key || opts.apiExplicit || opts.key || process.env.MEMRO_API_URL) {
+      throw Error("Migration claims require offline mode on this machine.");
+    }
+    const { migrationCommand } = await import("./migration-command.js");
+    return migrationCommand(opts, senderOf(opts.from || process.env.MEMRO_SESSION));
+  }
   if (opts.command === "mcp") return (await import("./mcp-local.js")).serveMCP(opts.tools);
   if (opts.command === "demo") return (await import("./demo.js")).demo();
   if (opts.command !== "disconnect") autoUpdateHooks();

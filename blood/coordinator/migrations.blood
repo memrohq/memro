@@ -1,0 +1,86 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// A separate ledger survives file-lease snapshots, coordinator restarts and
+// changes of engine. The offline reactor serializes read, decision and commit.
+@derive(std.Json)
+priv struct Migration {
+    stream: str, number: u64, session_id: str, lease_id: str, expires: u64, merged: bool
+}
+
+priv fn migration(dir: str, body: Map<str,std.json.Value>, now: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    let file = std.path.join(dir,"local-migrations.json")
+    let action = field(body,"action")
+    let stream = field(body,"stream")
+    let who = field(body,"session_id")
+    let n = number(body,"number")
+    let max = 999999999999u64
+    let ttl = if body.contains("ttl_seconds") { number(body,"ttl_seconds") } else { 900u64 }
+    let claim = action == "claim" || action == "reserve"
+    if stream.trim().is_empty() || stream.len() > 200 || who.trim().is_empty() || who.len() > 200 ||
+        n == 0 || n > max || ttl == 0 || ttl > 7200 ||
+        (!claim && action != "release" && action != "merge" && action != "renew") {
+        return error_reply(400,"invalid migration request")
+    }
+    let rows = read<Vec<Migration>>(file,[]) ?? return error_reply(503,"invalid migration ledger")
+    for r in rows {
+        if r.stream.trim().is_empty() || r.number == 0 || r.number > max ||
+            (!r.merged && (r.lease_id.is_empty() || r.session_id.trim().is_empty())) {
+            return error_reply(503,"invalid migration ledger")
+        }
+    }
+    rows.retain { r => r.merged || r.expires > now }
+    let own = 0u64
+    let slots: Map<u64,u64> = Map.new()
+    for i in 0..rows.len() {
+        if rows[i].stream == stream {
+            if slots.contains(rows[i].number) { return error_reply(503,"duplicate migration number") }
+            slots.insert(rows[i].number,i)
+            if !rows[i].merged && rows[i].session_id == who { own = rows[i].number }
+        }
+    }
+    let out: Map<str,std.json.Value> = Map.new()
+    if action == "claim" {
+        if own != 0 { n = own }
+        while own == 0 && slots.contains(n) {
+            if n == max { return error_reply(409,"migration numbers exhausted") }
+            n += 1
+        }
+    }
+    let slot = slots.get(n) ?? rows.len()
+    out.insert("number",.from_u64(n))
+    if claim {
+        if slot == rows.len() {
+            let uuid = std.Uuid.v4() ?? return error_reply(503,"random failed")
+            rows.push(Migration { stream:stream.clone(), number:n, session_id:who.clone(),
+                lease_id:uuid.text(), expires:now+ttl*1000, merged:false })
+        } else if rows[slot].merged || rows[slot].session_id != who {
+            out.insert("granted",.Bool(false))
+            out.insert("merged",.Bool(rows[slot].merged))
+            return http.Response.json(200,out)
+        }
+    } else {
+        if slot == rows.len() || rows[slot].merged || rows[slot].session_id != who ||
+            rows[slot].lease_id != field(body,"lease_id") { return error_reply(409,"stale migration lease") }
+        if action == "renew" { rows[slot].expires = now+ttl*1000 }
+        else if action == "merge" {
+            rows[slot].merged = true
+            rows[slot].expires = 0
+            rows[slot].session_id = ""
+            rows[slot].lease_id = ""
+            out.insert("merged",.Bool(true))
+        } else {
+            let _ = rows.remove(slot) ?? return error_reply(503,"missing migration")
+            out.insert("released",.Bool(true))
+        }
+    }
+    if claim || action == "renew" {
+        out.insert("granted",.Bool(true))
+        out.insert("lease_id",string(rows[slot].lease_id))
+        out.insert("expires_at",string(iso(rows[slot].expires)))
+    }
+    if !commit(file,rows) { return error_reply(503,"migration save failed") }
+    http.Response.json(200,out)
+}

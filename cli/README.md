@@ -294,6 +294,31 @@ To test from the repository root with `MEMRO_LOCAL_IMAGE` set, run
 Compose project and keyword search. It simulates worker transitions and
 checks the installed hooks and MCP tools without calling a model.
 
+## Reserve an offline migration number
+
+With an updated offline coordinator running, use a distinct session ID per agent. From the repository root run
+
+```sh
+memro migration claim server/migrations --from alice --minutes 30
+```
+
+For a standalone Blood installation, run `memro-blood migration claim server/migrations --from alice --minutes 30`. Use the same binary for renew, release and merge. The native client reads Git worktree metadata directly and needs neither Git nor Node on PATH.
+
+The JSON receipt includes the numeric `number`, padded `prefix`, `lease_id` and `expires_at`. Use the returned prefix in your filename. The coordinator starts above the largest leading decimal number in that directory and skips live or permanently consumed numbers. To reserve a specific pending number, use `memro migration claim server/migrations 0102 --from alice`. A competing exact claim returns `granted: false` and exits 2. A retry of automatic allocation recovers your outstanding grant. Check the receipt before writing a file.
+
+Use the number and lease ID from the receipt. Renew before expiry. Release abandoned work only after removing or renumbering the unmerged migration. After the migration lands, mark its number permanently consumed.
+
+```sh
+memro migration renew server/migrations 0102 LEASE_ID --from alice
+memro migration release server/migrations 0102 LEASE_ID --from alice
+# Or, instead of releasing, record a migration that already landed
+memro migration merge server/migrations 0102 LEASE_ID --from alice
+```
+
+The merge command only records the number. It never runs Git or applies SQL. Grants default to 15 minutes and last up to 120 minutes. A stale or foreign lease ID cannot finish a replacement. Both commands accept `MEMRO_SESSION`. The Node CLI also detects supported agent sessions.
+
+Reservations are scoped to the offline profile, repository and directory. Linked worktrees share a stream. Independent clones have separate streams. Both offline engines use `local-migrations.json` under the profile’s state directory. Existing files, manual reservations outside the directory and agents on other machines still need review before landing. Use this command consistently across sessions. Ordinary file claims, generic resource claims and cloud coordination do not allocate migration numbers.
+
 ## Repository rules
 
 ```bash
