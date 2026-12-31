@@ -31,7 +31,7 @@ import { createMessageWakeWorker } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
-import { openLightStore, sqliteAvailable } from "./light-store.js";
+import { lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
 import { createSearch, embeddingQuery, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
@@ -73,8 +73,19 @@ export function memoryTooLong(text) {
 /** Local POST /memory and GET /search. Keyword search stays synchronous
  * for hooks. Optional model inference runs in a separate worker. */
 export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
+  // After a runtime downgrade, never present an empty JSON history in
+  // place of an existing SQLite store. An older running coordinator can
+  // also see a migration after startup. Once seen, require a restart.
+  const sqlite = sqliteAvailable();
+  const database = lightDatabase(file);
+  let migrated = false;
+  const needsSQLite = () => !sqlite && (migrated ||= fs.existsSync(database));
+  const unavailable = () => [503, {
+    code: "sqlite_required",
+    message: "Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run memro local off and memro local on when agents are idle.",
+  }];
   let items = [];
-  if (fs.existsSync(file)) {
+  if (!needsSQLite() && fs.existsSync(file)) {
     const raw = fs.readFileSync(file, "utf8");
     try { items = JSON.parse(raw); } catch { items = null; }
     if (!Array.isArray(items)) {
@@ -85,7 +96,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       items = [];
     }
   }
-  const store = sqliteAvailable() ? openLightStore(file) : null;
+  const store = sqlite ? openLightStore(file) : null;
   if (store) items = store.records();
   const semantic = store && lightSearch(file, store, idleMs);
   // One small, private repeat result per coordinator. Only cache complete
@@ -118,6 +129,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, session_id }) {
+      if (needsSQLite()) return unavailable();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
       if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
@@ -138,6 +150,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested }) {
+      if (needsSQLite()) return unavailable();
       // This project's memories and global ones, never another project's (ADR 0044).
       const distinct = requested === "true";
       const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);

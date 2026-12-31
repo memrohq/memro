@@ -94,3 +94,54 @@ test("cloud upgrade transfers SQLite rows once and retries only failed batches",
   assert.equal(batches[2][0].content, "invoice 500");
   assert.equal(batches[2][0].project_id, "billing");
 });
+
+test("a runtime without SQLite cannot fork migrated notes and can still coordinate", {
+  skip: sqlite.skip || !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite"),
+}, t => {
+  const home = path.dirname(fixture(t));
+  const file = path.join(home, ".memro", "local-memory.json");
+  const store = openLightStore(file);
+  store.insert({ id: "kept", content: "private decision" });
+  store.close();
+  const before = fs.readFileSync(lightDatabase(file));
+  const child = spawnSync(process.execPath, ["--no-experimental-sqlite", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { serve, createLocalMemory, memoryFile } from ${JSON.stringify(new URL("../src/local.js", import.meta.url).href)};
+    const server = await serve({ port: 0, cloud: null });
+    try {
+      const url = "http://127.0.0.1:" + server.port;
+      const headers = { Authorization: "Bearer " + server.token };
+      const active = await fetch(url + "/coordination/active", { headers });
+      assert.equal(active.status, 200);
+      await active.json();
+      for (const [route, options] of [["/search?query=decision", {}],
+        ["/memory", { method: "POST", body: JSON.stringify({ content: "wrong store" }) }]]) {
+        const res = await fetch(url + route, { headers, ...options });
+        assert.equal(res.status, 503);
+        const detail = await res.json();
+        assert.equal(detail.code, "sqlite_required");
+        assert.ok(detail.message.includes("Node 22.13"));
+        assert.doesNotMatch(detail.message, /private decision/);
+      }
+      // Fresh legacy installs retain keyword search. Stop serving the stale
+      // snapshot if a newer Node creates a SQLite database while we run.
+      const file = memoryFile().replace("local-memory.json", "legacy.json");
+      const legacy = createLocalMemory({ file });
+      assert.equal(legacy.remember({ content: "apples" })[0], 200);
+      assert.equal(legacy.search({ query: "apples" })[1].results.length, 1);
+      const before = fs.readFileSync(file);
+      fs.writeFileSync(file.slice(0, -5) + ".sqlite", "");
+      assert.equal(legacy.remember({ content: "pears" })[0], 503);
+      assert.equal(legacy.search({ query: "apples" })[0], 503);
+      assert.deepEqual(fs.readFileSync(file), before);
+      legacy.close();
+    } finally { server.close(); }
+  `], { env: { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off",
+    MEMRO_API_KEY: "", MEMRO_API_URL: "" }, timeout: 15000, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(fs.readFileSync(lightDatabase(file)), before);
+  const reopened = openLightStore(file);
+  try { assert.deepEqual(reopened.records().map(row => row.id), ["kept"]); } finally { reopened.close(); }
+});

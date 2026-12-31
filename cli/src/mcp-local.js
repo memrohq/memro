@@ -123,6 +123,12 @@ async function request(route, body) {
     headers: { Authorization: "Bearer " + local.token, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
   });
+  if (res.status === 503 && (route === "/memory" || route.startsWith("/search?"))) {
+    const detail = await res.json().catch(() => null);
+    if (detail?.code === "sqlite_required") {
+      throw Error("Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run memro local off and memro local on when agents are idle.");
+    }
+  }
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
   return responseData(route, res);
 }
