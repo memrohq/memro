@@ -459,6 +459,17 @@ const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent", "/searc
 const sessionRepoIDs = new Map();
 const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
+// A serialized warm worker must start each edit with fresh checkout and
+// coordinator identity. Never report its own parent as the editing agent.
+let hookParent = process.ppid;
+export function prepareLocalHook(parent) {
+  hookParent = Number.isSafeInteger(parent) && parent > 1 ? parent : 0;
+  repoLocationCache.clear();
+  sessionRepoIDs.clear();
+  sessionRepoNames.clear();
+  forgetLocalCoordinator();
+}
+
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
 
@@ -753,7 +764,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   try {
     const result = await call(cfg, "/coordination/claim", {
       resource: "agents/" + session, session_id: session, parent_session: parentSession, repo_id: repoId,
-      intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: process.ppid } : {}), ttl_seconds: STATUS_TTL,
+      intent: label, status: safeStatus, ...(localEnabled ? { hook_parent_pid: hookParent } : {}), ttl_seconds: STATUS_TTL,
       ...taskContext(),
     });
     if (result?.granted === false) throw new Error("Status lease refused");
