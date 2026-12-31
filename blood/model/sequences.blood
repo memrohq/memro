@@ -32,9 +32,13 @@ priv fn sequence(seed: u64) -> Vec<u64> {
     row
 }
 
-// The harness consumes JSON lines. No access to a database or credentials.
+// The default sequence generator never reads a profile. Recording requires explicit consent.
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--activity" { return replay()? }
+        if args.len() == 3 && args[0] == "--record" && args[1] == "--consent" { return capture_activity(args[2])? }
+        if !args.is_empty() { return 2 }
         for seed in 1..2049 {
             let line = std.json.encode(sequence(seed))
             std.sys.Stdio.write_out("$line\n")?

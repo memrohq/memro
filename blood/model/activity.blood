@@ -1,0 +1,117 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// Each line is a complete observed set of live grants, with per-run aliases.
+@derive(std.Json, Copy)
+priv struct Observed { path: u64, owner: u64, grant: u64 }
+
+priv fn inspect_trace(raw: str) -> str {
+    let seen: Map<u64,Observed> = Map.new()
+    let last: Map<u64,u64> = Map.new()
+    let frame = 0u64
+    for line in raw.trim().split("\n") {
+        frame += 1
+        let rows = std.json.decode<Vec<Observed>>(line) ?? return "invalid frame $frame"
+        let paths: Map<u64,u64> = Map.new()
+        for row in rows {
+            if row.path == 0 || row.owner == 0 || row.grant == 0 { return "invalid frame $frame" }
+            // Project each resource onto the offline model's two sessions.
+            // A second observed holder must have been eligible for a grant.
+            if paths.contains(row.path) {
+                let prior = paths.get(row.path) ?? return "invalid frame $frame"
+                let other = if prior == row.owner { 1u8 } else { 2u8 }
+                let state: State = .{}
+                renew(mut state,1)
+                if blocked(state.ram,other) { return "exclusive frame $frame path ${row.path}" }
+                return "duplicate grant frame $frame"
+            }
+            paths.insert(row.path,row.owner)
+            if seen.contains(row.grant) {
+                let first = seen.get(row.grant) ?? return "invalid frame $frame"
+                if first.path != row.path || first.owner != row.owner { return "changed identity frame $frame" }
+                let previous = last.get(row.grant) ?? return "invalid frame $frame"
+                if previous+1 != frame { return "revived frame $frame grant ${row.grant}" }
+            }
+            seen.insert(row.grant,row)
+            last.insert(row.grant,frame)
+        }
+    }
+    if seen.is_empty() { return "no grants observed" }
+    ""
+}
+
+priv fn replay() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(8388608)?
+    let raw = std.text.from_utf8_slice(data.view_of()) ?? return 2
+    let problem = inspect_trace(raw)
+    if !problem.is_empty() { std.sys.Stdio.write_out("$problem\n")?; return 1 }
+    std.sys.Stdio.write_out("Observed lease checks passed\n")?
+    0
+}
+
+test "activity catches competing sessions and revoked grant reuse" {
+    let a = "{\"path\":1,\"owner\":2,\"grant\":3}"
+    let b = "{\"path\":1,\"owner\":4,\"grant\":5}"
+    assert inspect_trace("[$a]\n[]\n[$b]").is_empty()
+    assert inspect_trace("[$a,$b]").starts_with("exclusive")
+    assert inspect_trace("[$a]\n[]\n[$a]").starts_with("revived")
+    assert inspect_trace("[$a]\n[{\"path\":1,\"owner\":4,\"grant\":3}]").starts_with("changed")
+    assert !inspect_trace("[]").is_empty()
+    assert !inspect_trace("bad").is_empty()
+}
+
+priv fn alias_id(mut ids: Map<str,u64>, row: std.json.Value, key: str) -> Option<u64> {
+    let value = (row.get(key) ?? return .None).as_str() ?? return .None
+    if value.is_empty() { return .None }
+    if !ids.contains(value) { ids.insert(value.clone(),ids.len()+1) }
+    .Some(ids.get(value) ?? return .None)
+}
+
+priv fn snapshot_json(dir: str, file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = std.path.join(dir,file)
+    if (std.sys.Fs.stat(path) ?? return .None).kind != .File { return .None }
+    .Some(std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .None) ?? return .None)
+}
+
+// Emit only changing numeric frames. An explicit duration bounds each run.
+priv fn capture_activity(duration: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let seconds = std.num.parse_u64(duration) ?? return 2
+    if seconds < 1 || seconds > 3600 { return 2 }
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+    let dir = std.path.join(home,".memro")
+    let ids: Map<str,u64> = Map.new()
+    let last = ""
+    let size = 0u64
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < seconds*1000000000 {
+        let creds = snapshot_json(dir,"credentials.json") ?? return 1
+        let cfg = snapshot_json(dir,"local.json") ?? return 1
+        if (creds.get("mode") ?? .Null).as_str() != .Some("local") ||
+            creds.get_view("api_key") is .Some(_) || creds.get_view("local_stack") is .Some(_) ||
+            (cfg.get("enabled") ?? .Null) != .Bool(true) { return 1 }
+        let state = snapshot_json(dir,"local-state.json") ?? return 1
+        let grants = state.get("leases") ?? return 1
+        if !grants.is_array() { return 1 }
+        let now = (std.time.wall_ns()/1000000).to_u64()
+        let frame: Vec<Observed> = []
+        for i in 0..grants.len() {
+            let row = grants.at(i) ?? return 1
+            if ((row.get("expires") ?? return 1).as_u64() ?? return 1) <= now { continue }
+            let path = alias_id(mut ids,row,"resource") ?? return 1
+            let owner = alias_id(mut ids,row,"session") ?? return 1
+            let grant = alias_id(mut ids,row,"id") ?? return 1
+            frame.push(Observed { path, owner, grant })
+        }
+        let line = std.json.encode(frame)
+        if line != last {
+            size += line.len()+1
+            if size > 8388608 { return 1 }
+            std.sys.Stdio.write_out("$line\n")?
+            last = line.clone()
+        }
+        std.time.sleep(std.time.Duration { ns:250000000 })
+    }
+    0
+}

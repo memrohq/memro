@@ -1,4 +1,4 @@
-models: main.blood
+models: main.blood activity.blood
 # Durable offline coordination
 
 A single file has two potential writers. A clock tick consumes one unit of
