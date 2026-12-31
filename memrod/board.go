@@ -31,7 +31,7 @@ import (
 
 type boardAgent struct {
 	Session, Machine, State, Task, Branch, Now, Repo string
-	Files                                            int
+	Files, SinceIdle                                 int
 	Since                                            time.Time
 	Held, PRs                                        []string // held file paths; PRs it opened, pushed or merged, newest first
 	holds                                            []boardHold
@@ -210,10 +210,21 @@ func parseBoard(raw []byte) (boardData, error) {
 		}
 		return a.Session < b.Session
 	})
+	// A newer message is evidence of a queue, not proof of delivery.
+	idle := map[string]*boardAgent{}
+	for i := range out.Agents {
+		a := &out.Agents[i]
+		if a.State == "idle" && !a.Since.IsZero() {
+			idle[a.Session] = a
+		}
+	}
 	for _, m := range active.Intents {
 		to, ok := strings.CutPrefix(m.Resource, "inbox/")
 		if !ok {
 			continue
+		}
+		if a := idle[to]; a != nil && m.Created.After(a.Since) {
+			a.SinceIdle++
 		}
 		out.Messages = append(out.Messages, boardMessage{At: m.Created, From: m.From, To: to, Text: m.Text, FromPerson: m.FromPerson})
 	}
@@ -304,6 +315,13 @@ func agentRows(agents []boardAgent, width, sel int) (string, int) {
 		// Fields are cleaned above (boardClip); the styled row is cut by visible
 		// width, keeping its colour codes intact.
 		b.WriteString(ansi.Truncate(line, width, "…") + "\n")
+		if a.SinceIdle > 0 {
+			word := "message"
+			if a.SinceIdle > 1 {
+				word = "messages"
+			}
+			b.WriteString(ansi.Truncate(fmt.Sprintf("    %d %s since idle · check the feed", a.SinceIdle, word), width, "…") + "\n")
+		}
 		if quota != "" { // its own line, so a long task can't push it off the screen
 			if *a.Quota.UsedPercent >= 90 { // close to the limit: time to move the work
 				quota = styleWaiting.Render(quota)

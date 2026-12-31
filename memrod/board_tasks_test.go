@@ -155,3 +155,19 @@ func TestBoardTasksValidateTargetsAndScroll(t *testing.T) {
 		t.Fatal("invalid task ID accepted")
 	}
 }
+
+func TestIdleQueueVisibility(t *testing.T) {
+	data, err := parseBoard([]byte(`{"claims":[{"resource":"agents/codex:a","session_id":"codex:a","heartbeat_at":"2026-12-31T04:00:00Z","status":{"state":"idle"}}],
+ "intents":[{"resource":"inbox/codex:a","created_at":"2026-12-31T04:01:00Z"},{"resource":"inbox/codex:a","created_at":"2026-12-31T03:59:00Z"},{"resource":"inbox/codex:b","created_at":"2026-12-31T04:01:00Z"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renderAgents(data.Agents, 100, 0); !strings.Contains(got, "1 message since idle") {
+		t.Fatal(got)
+	}
+	var b boardModel
+	b.tasks.rows = []boardTask{{State: "ready", Assignee: "codex:a"}, {State: "running", Assignee: "codex:a"}, {State: "ready", Assignee: "any:codex"}}
+	if got, _ := b.taskRows(); strings.Count(got, "assigned but not started") != 1 {
+		t.Fatal(got)
+	}
+}
