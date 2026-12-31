@@ -1,5 +1,0 @@
-Package {
-    name: "memro_context"
-    version: "0.1.0"
-    entry: "memro_context.main"
-}

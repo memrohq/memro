@@ -137,7 +137,7 @@ priv fn tool_error(prefix: str, message: str) -> str {
     "$prefix\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}]}}"
 }
 
-priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Fs, LocalClient, std.sys.Random } {
+priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { std.sys.Env, std.sys.Fs, LocalClient, std.sys.Random } {
     let req = std.json.Value.parse_bytes(bytes) ?? return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
     // Invalid envelopes still receive an error. Only a valid request
     // without an id is a notification.
@@ -167,14 +167,20 @@ priv fn rpc(root: str, bytes: [u8], session: str, project: str) -> str needs { s
     let problem = argument_error(name,args)
     if !problem.is_empty() { return tool_error(prefix,problem) }
     let error = tool_error(prefix,"Invalid arguments or local coordinator unavailable. Check state before retrying.")
-    let server = endpoint(root) ?? return error
-    let result = dispatch(server,name,args,session,project)
+    let switch = std.sys.Env.var("MEMRO_CONTEXT")
+    let result = if name == "recall" && switch.is_some() {
+        let selected: Option<std.json.Value> = if switch == .Some("1") { context_recall(root,args,session,project) } else { .None }
+        selected ?? (std.json.Value.parse("{\"results\":[]}") ?? return error)
+    } else {
+        let server = endpoint(root) ?? return error
+        dispatch(server,name,args,session,project)
+    }
     if result.is_null() || (name == "remember" && ((result.get("id") ?? .Null).as_str() ?? "").is_empty()) { return error }
     let text = std.json.encode(result.encode())
     "$prefix\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}]}}"
 }
 
-priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Fs, LocalClient, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+priv fn mcp(root: str, project: str) -> u8 needs { std.sys.Env, std.sys.Fs, LocalClient, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let session = "mcp-window:${std.Uuid.v4()?.text()}"
     let data = std.bytes.Bytes.new()
     let line: Vec<u8> = []

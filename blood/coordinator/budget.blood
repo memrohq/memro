@@ -16,6 +16,11 @@ priv fn recall_key(row: Map<str,std.json.Value>) -> str {
 }
 
 priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> http.Response {
+    let value = pack_value(rows,tokens,mode) ?? return error_reply(500,"encoding")
+    http.Response.json(200,value)
+}
+
+priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> Option<std.json.Value> {
     let seen: Set<str> = Set.new()
     let values: Vec<std.json.Value> = []
     let costs: Vec<u64> = []
@@ -27,7 +32,7 @@ priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> http
         if !values.is_empty() { bytes += 1 }
         bytes += text.len()
         costs.push(text.len())
-        values.push(std.json.Value.parse(text) ?? return error_reply(500,"encoding"))
+        values.push(std.json.Value.parse(text) ?? return .None)
     }
     let answer = std.json.object()
     let extra = 0u64
@@ -36,7 +41,7 @@ priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> http
         extra = 17 + mode.len()
     }
     if bytes + extra <= tokens * 4 {
-        answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return error_reply(500,"encoding"))
+        answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return .None)
     } else {
         let left = tokens * 4 - extra - "{\"results\":[],\"budget_exceeded\":true}".len()
         let kept: Vec<std.json.Value> = []
@@ -46,8 +51,8 @@ priv fn pack(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -> http
             left -= cost
             kept.push(values[i].clone())
         }
-        answer.push("results",std.json.Value.parse(std.json.encode(kept)) ?? return error_reply(500,"encoding"))
+        answer.push("results",std.json.Value.parse(std.json.encode(kept)) ?? return .None)
         answer.push("budget_exceeded",.Bool(true))
     }
-    http.Response.json(200,std.json.ObjectBuilder.finish(move answer))
+    .Some(std.json.ObjectBuilder.finish(move answer))
 }

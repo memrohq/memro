@@ -33,8 +33,8 @@ for (const [label,query,notes,expected,audience = "private", project = "shop"] o
     const input = { query, project, audience, notes };
     const result = planContext(input);
     assert.deepEqual(result,expected);
-    if (process.env.MEMRO_CONTEXT_TEST_BINARY) {
-      const text = execFileSync(process.env.MEMRO_CONTEXT_TEST_BINARY, [], {
+    if (process.env.MEMRO_BLOOD_TEST_BINARY) {
+      const text = execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, ["--context-plan"], {
         input: JSON.stringify(input), encoding: "utf8", timeout: 3000, env: { PATH:"", SystemRoot:process.env.SystemRoot },
       });
       assert.deepEqual(JSON.parse(text),expected);
@@ -142,12 +142,55 @@ test("100 paired cases vary task, visibility and scope independently", () => {
       ] };
       const result = [expected, "unrelated"];
       assert.deepEqual(planContext(input), result);
-      if (process.env.MEMRO_CONTEXT_TEST_BINARY) {
-        const out = execFileSync(process.env.MEMRO_CONTEXT_TEST_BINARY, [], {
+      if (process.env.MEMRO_BLOOD_TEST_BINARY) {
+        const out = execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, ["--context-plan"], {
           input: JSON.stringify(input), encoding: "utf8", timeout: 3000, env: { SystemRoot: process.env.SystemRoot },
         });
         assert.deepEqual(JSON.parse(out), result);
       }
     }
   }
+});
+
+test("native MCP and coordinator enforce the policy with no Node on PATH", {
+  skip: !process.env.MEMRO_BLOOD_TEST_BINARY,
+}, async t => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const os = await import("node:os");
+  const { startBlood } = await import("../test-support/blood.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),"context-native-"));
+  const profile = path.join(home,".memro");
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, { recursive:true, force:true, maxRetries:8 });
+  });
+  fs.mkdirSync(profile);
+  const { port } = await startBlood(home, false, stops);
+  assert.ok(port > 0 && port !== 47817);
+  const invoke = (name, args, mode = "1") => {
+    const input = { jsonrpc:"2.0",id:1,method:"tools/call",params:{ name,arguments:args } };
+    const out = execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, ["--mcp"], {
+      input:JSON.stringify(input)+"\n", encoding:"utf8", timeout:10000, cwd:home,
+      env:{ PATH:"", HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_CONTEXT:mode,
+        MEMRO_PROJECT:"shop", SystemRoot:process.env.SystemRoot },
+    });
+    const result = JSON.parse(out).result;
+    assert.ok(!result.isError);
+    return JSON.parse(result.content[0].text);
+  };
+  const query = "checkout price";
+  const content = "Checkout price includes tax";
+  const a = invoke("remember",{ content }).id;
+  const b = invoke("remember",{ content:"Internal checkout price" }).id;
+  const file = path.join(profile,"context-policy.json");
+  assert.deepEqual(invoke("recall",{ query }), { results:[] });
+  fs.writeFileSync(file,JSON.stringify({ project:"shop",audience:"public",labels:{ [a]:"public",[b]:"private" } }));
+  assert.deepEqual(invoke("recall",{ query }), { results:[{ id:a,content }] });
+  assert.deepEqual(invoke("recall",{ query,token_budget:16 }), { results:[],budget_exceeded:true });
+  assert.deepEqual(invoke("recall",{ query,project_id:"other" }), { results:[] });
+  assert.deepEqual(invoke("recall",{ query },"0"), { results:[] });
+  fs.writeFileSync(file,"{");
+  assert.deepEqual(invoke("recall",{ query }), { results:[] });
 });

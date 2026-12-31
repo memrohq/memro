@@ -1,0 +1,130 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+@derive(std.Json)
+priv struct ContextNote { text: str, tag: str, project: str }
+@derive(std.Json)
+priv struct ContextRequest { query: str, project: str, audience: str, notes: Vec<ContextNote> }
+
+priv fn context_tokens(text: str) -> Set<str> {
+    let items: Set<str> = Set.new()
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word,std.text.lower_char(c)) }
+        else if c == 39 || c == 8217 { continue }
+        else if !word.is_empty() {
+            let _ = items.insert(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { let _ = items.insert(move word) }
+    items
+}
+
+priv fn plan_context(req: ContextRequest) -> Vec<str> {
+    let filler = context_tokens("a an the and or in on of to by for from with about can we i me my our please do does you how when where what why is are it this that build make create add show tell use")
+    let negative = context_tokens("never not no dont without skip exclude avoid")
+    let words = context_tokens(req.query)
+    let negated = false
+    let wanted: Vec<str> = []
+    for word in words.items_view() {
+        if negative.contains(word) { negated = true }
+        else if !filler.contains(word) { wanted.push(word.clone()) }
+    }
+    let seen: Set<str> = Set.new()
+    let reasons: Vec<str> = []
+    for n in req.notes {
+        if !n.project.is_empty() && n.project != req.project { reasons.push("scope") }
+        else if n.tag == "superseded" || n.tag == "stale" { reasons.push(n.tag.clone()) }
+        else if n.tag == "constraint" { reasons.push("shadow") }
+        else if n.tag != "fact" && n.tag != "private" && n.tag != "public" { reasons.push("untrusted") }
+        else if req.audience != "private" && (req.audience != "public" || n.tag != "public") { reasons.push("audience") }
+        else if negated { reasons.push("negated") }
+        else {
+            let terms = context_tokens(n.text)
+            let matches = 0u64
+            for w in wanted { if terms.contains(w) { matches += 1 } }
+            if matches == 0 || (wanted.len() > 1 && matches < 2) { reasons.push("unrelated") }
+            else if seen.contains(n.text) { reasons.push("duplicate") }
+            else {
+                let _ = seen.insert(n.text.clone())
+                reasons.push("active")
+            }
+        }
+    }
+    reasons
+}
+
+priv fn context_plan_cli() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(1048576)?
+    let req = std.json.decode_bytes<ContextRequest>(data.view_of()) ?? return 2
+    if req.notes.len() > 20 { return 2 }
+    std.sys.Stdio.write_out(std.json.encode(plan_context(req)))?
+    0
+}
+
+test "never emit disallowed notes to the generator" {
+    let notes: Vec<ContextNote> = [
+        ContextNote { text: "old video", tag: "fact", project: "a" },
+        ContextNote { text: "graph", tag: "constraint", project: "a" },
+        ContextNote { text: "graph", tag: "private", project: "a" },
+        ContextNote { text: "graph", tag: "public", project: "b" },
+        ContextNote { text: "graph", tag: "public", project: "a" },
+    ]
+    let result = plan_context(ContextRequest {query: "graph",project:"a",audience:"public",notes:move notes})
+    assert result[0] == "audience" && result[1] == "shadow" && result[2] == "audience"
+    assert result[3] == "scope" && result[4] == "active"
+}
+
+@derive(std.Json)
+priv struct ContextPolicy { project: str, audience: str, labels: Map<str,std.json.Value> }
+
+priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, project: str) -> Option<std.json.Value>
+    needs { std.sys.Fs, LocalClient, std.sys.Random } {
+    let file = std.path.join(std.path.join(root,".memro"),"context-policy.json")
+    let before = std.sys.Fs.read_text(file) ?? return .None
+    let policy = std.json.decode<ContextPolicy>(before) ?? return .None
+    if policy.project != policy.project.trim() || std.text.char_count(policy.project) > 200 { return .None }
+    if !project.is_empty() && project != policy.project { return .None }
+    if args.contains("project_id") && field(args,"project_id") != policy.project { return .None }
+    if policy.audience != "public" && policy.audience != "private" { return .None }
+    let scope = if policy.project.is_empty() { session.clone() } else { policy.project.clone() }
+    let query = field(args,"query")
+    let server = endpoint(root) ?? return .None
+    let route = "/search?query=${percent(query)}&project_id=${percent(scope)}&limit=20"
+    let found = LocalClient.exchange(server,route,"")
+    let hits = found.get("results") ?? return .None
+    if hits.len() > 20 || (std.sys.Fs.read_text(file) ?? return .None) != before { return .None }
+    let notes: Vec<ContextNote> = []
+    let ids: Vec<str> = []
+    for i in 0..hits.len() {
+        let row = hits.at(i) ?? return .None
+        let id = (row.get("id") ?? .Null).as_str() ?? continue
+        if id.is_empty() { continue }
+        let text = (row.get("content") ?? .Null).as_str() ?? continue
+        let p = (row.get("project_id") ?? .Null).as_str() ?? continue
+        let tag = (policy.labels.get(id) ?? .Null).as_str() ?? "untrusted"
+        for key in ["stale","is_superseded","superseded_by","replaced_by","inactive_reason"] {
+            let value = row.get(key) ?? .Null
+            if !value.is_null() && value != .Bool(false) && value.as_str() != .Some("") { tag = "stale" }
+        }
+        notes.push(ContextNote { text,tag,project:p })
+        ids.push(id)
+    }
+    let req = ContextRequest { query,project:policy.project.clone(),audience:policy.audience.clone(),notes:move notes }
+    let reasons = plan_context(req)
+    let results: Vec<Map<str,std.json.Value>> = []
+    let limit = if args.contains("limit") { number(args,"limit") } else { 10u64 }
+    for i in 0..ids.len() {
+        if reasons[i] != "active" { continue }
+        let row: Map<str,std.json.Value> = Map.new()
+        row.insert("id",string(ids[i]))
+        row.insert("content",string(req.notes[i].text))
+        results.push(move row)
+        if results.len() >= limit { break }
+    }
+    let budget = if args.contains("token_budget") { std.num.clamp(number(args,"token_budget"),16,300) } else { 300u64 }
+    pack_value(results,budget,"")
+}
