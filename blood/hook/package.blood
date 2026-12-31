@@ -1,0 +1,8 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+Package {
+    name: "hook"
+    version: "0.1.0"
+    entry: "hook.main"
+}

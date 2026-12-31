@@ -1,0 +1,98 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace hook
+
+priv fn field(row: std.json.Value, key: str) -> str {
+    (row.get(key) ?? return "").as_str() ?? ""
+}
+
+// Forward only ordinary Claude file edits. Every other input is replayed
+// byte-for-byte to hook.js. No command lines, prompt bodies or temp files.
+priv fn eligible(raw: std.json.Value) -> bool {
+    let tool = field(raw,"tool_name")
+    field(raw,"hook_event_name") == "PreToolUse" && !field(raw,"session_id").is_empty() &&
+        (tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool == "NotebookEdit")
+}
+
+priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    if input.len() > 1048576 { return .None }
+    let raw = std.json.Value.parse_bytes(input) ?? return .None
+    if !eligible(raw) { return .None }
+    for key in ["MEMRO_API_KEY","MEMRO_API_URL","MEMRO_TASK_ID","MEMRO_ATTEMPT_ID","MEMRO_SESSION_ID","GIT_DIR","GIT_WORK_TREE"] {
+        if std.sys.Env.var_non_empty(key) is .Some(_) { return .None }
+    }
+    let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return .None
+    let desc = std.sys.Fs.read_text(std.path.join(root,".memro/fast-hook.json")) ?? return .None
+    let cfg = std.json.Value.parse(desc) ?? return .None
+    let path = field(cfg,"socket")
+    let pid = (cfg.get("pid") ?? return .None).as_i64() ?? return .None
+    let uid = (cfg.get("uid") ?? return .None).as_u64() ?? return .None
+    if field(cfg,"cwd") != field(raw,"cwd") || !path.starts_with("/tmp/memro-hook-") { return .None }
+    let fd = std.sys.Unix.connect(path) ?? return .None
+    defer { std.sys.Net.close(move fd) ?? () }
+    let peer = std.sys.Unix.peer(fd) ?? return .None
+    if (peer.pid() ?? return .None).to_i64() != pid || peer.uid().to_u64() != uid { return .None }
+    let queue = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut queue) ?? () }
+    std.sys.Poll.register_fd(mut queue,fd.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable)) ?? return .None
+    std.sys.Net.send(fd,"$started/$parent\n") ?? return .None
+    std.sys.Net.send(fd,input) ?? return .None
+    std.sys.Net.shutdown_write(fd) ?? return .None
+    let response = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if (std.sys.Poll.wait(mut queue,mut events,.Some(96000000000)) ?? return .None) == 0 { return .None }
+        if (std.sys.Net.recv_upto(fd,mut response,65536) ?? return .None) == 0 { break }
+        if response.view_of().len() > 1048576 { return .None }
+    }
+    let reply = std.json.Value.parse_bytes(response.view_of()) ?? return .None
+    .Some((reply.get("output") ?? return .None).as_str() ?? return .None)
+}
+
+priv fn script(exe: str) -> Option<str> {
+    // std.path.parent only recognizes slash separators on Blood 0.0.28.
+    let absolute = std.text.replace(exe,"\\","/")
+    let here = std.path.parent(absolute) ?? return .None
+    if here.is_empty() { return .None }
+    .Some(std.path.join(here,"../../cli/src/hook.js"))
+}
+
+test "preserve the Windows drive and executable directory" {
+    let file = script("D:\\a\\memro\\blood\\hook\\fast-hook.exe") ?? ""
+    assert file.starts_with("D:/a/memro/")
+}
+
+priv fn fallback(input: [u8]) -> u8 needs { std.sys.Process } {
+    let hook = script(std.sys.Process.self_path() ?? return 1) ?? return 1
+    let cmd = std.sys.command("node")
+    cmd.args = [hook,"claude-code"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options) ?? return 1
+    try { child.write_all(input)? } catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            return 1
+        },
+    }
+    if (std.sys.IoChild.close_exit(move child) ?? return 1) == .Code(0) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let started = std.time.wall_ns() / 1000000
+        let args = std.os.args()
+        let parent = if args.len() == 1 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
+        let input = std.sys.Stdio.read_all_bytes(67108864)?
+        let reply = fast(input.view_of(),started,parent) ?? return fallback(input.view_of())
+        if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+        0
+    }
+}
+
+test "only native PreToolUse edits" {
+    assert !eligible(std.json.Value.parse("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\"}")?)
+}
