@@ -22,7 +22,9 @@ priv fn compare(source: Card, caller: Card, mut out: Vec<Vec<str>>) {
         }
     }
     for u in caller.uses {
-        if u.len() != 3 { continue }
+        if u.len() != 3 && u.len() != 4 { continue }
+        // A fourth member identifies an open caller, local to this check.
+        if u.len() == 4 && !u[3].is_empty() && u[3] == u[1] { continue }
         let name = u[0]
         if name.starts_with("env:") || name.starts_with("route:") || name.starts_with("column:") || name.starts_with("table:") {
             let _ = uses.insert("schema:$name")

@@ -2456,9 +2456,17 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const warnings = ruleWarnings(input, tool, session);
   if (cfg.localOnly && process.env.MEMRO_FAST_CONFLICTS === "1" && !command && TOOLS[tool].files(input).length) {
     try {
-      const { symbolWarnings } = await import("./symbol-conflicts.js");
+      const { symbolWarnings, liveCallers } = await import("./symbol-conflicts.js");
       const active = await call(cfg, "/coordination/active", undefined, session, 300);
-      warnings.push(...symbolWarnings(active.claims || [], session));
+      const claims = active.claims || [];
+      let live = [];
+      try {
+        const files = TOOLS[tool].files(input);
+        const { top, repo } = fileLocation(files[0], input.cwd);
+        if (top && repo) live = await liveCallers(claims, session, { top, repo,
+          files: files.map(file => posix(path.relative(top, path.resolve(input.cwd || process.cwd(), file)))) });
+      } catch { /* keep published evidence when the working tree is unavailable */ }
+      warnings.push(...symbolWarnings(claims, session, live));
     } catch { /* advisory only, always continue to the lease check */ }
   }
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {

@@ -167,7 +167,8 @@ function locals(t, lang, skip, bindings, deadline) {
 
 export function references(t, lang, file, patch, deadline) {
   const { v, line, end } = t;
-  const changed = addedLines(patch);
+  // A local edit check needs calls even on lines outside the diff.
+  const changed = patch === null ? new Set(line) : addedLines(patch);
   if (!changed.size) return [];
   const rows = new Map();
   function emit(at, name, kind, spec = "", owner = "") {

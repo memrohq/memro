@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
 import test from "node:test";
-import { evidence, nodeConflicts, matchLocal } from "../src/symbol-conflicts.js";
+import { evidence, nodeConflicts, matchLocal, symbolWarnings } from "../src/symbol-conflicts.js";
 
 const card = (session_id, changes = [], uses = [], extra = {}) => ({
   session_id, resource: "agents/"+session_id, repo_id:"repo",
@@ -58,4 +58,81 @@ test("one warning per definition at the projection limit",()=>{
       console.log({median:times[24],p95:times[47]});
     }
   }
+});
+
+test("live caller cases compare Node and standalone Blood, including untouched lines", async t => {
+  const { liveCallers } = await import("../src/symbol-conflicts.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "live-callers-"));
+  t.after(() => fs.rmSync(top,{recursive:true,force:true,maxRetries:5}));
+  const before = process.env.MEMRO_FAST_CONFLICTS;
+  process.env.MEMRO_FAST_CONFLICTS = "1";
+  t.after(() => { if (before === undefined) delete process.env.MEMRO_FAST_CONFLICTS; else process.env.MEMRO_FAST_CONFLICTS = before; });
+  for (const file of ["rates.js","rates.py","other.js","index.js"]) fs.writeFileSync(path.join(top,file),"");
+  const caller = card("b");
+  let tp=0,fp=0,fn=0;
+  const js = "import {price as cost} from './rates.js';\n";
+  const cases = [
+    ["alias", js+"const total = cost(2);",true],
+    ["held", js+"cost(3);",true],
+    ["py", "from rates import price as cost\ntotal = cost(2)",true],
+    ["return",js+"const total = cost(2);",true],
+    ["discarded",js+"cost(2);",false],
+    ["other definition", "import {price as cost} from './other.js';\ncost(2);",false],
+    ["comment",js+"// cost(2)",false],
+    ["literal",js+"const x='cost(1)';",false],
+    ["shadow",js+"function f(cost){cost(2)}",false],
+    ["bare", "price(3);",false],
+    ["expired",js+"cost(3);",false],
+    ["body",js+"cost(3);",false],
+    ["wrong repo",js+"cost(3);",false],
+  ];
+  for (const [label,content,want] of cases) {
+    const file = label === "py" ? "rates.py" : "rates.js";
+    const target = label === "py" ? "pay.py" : "pay.js";
+    fs.writeFileSync(path.join(top,target),content+"\n# private_canary".replace("#",label==="py"?"#":"//"));
+    const def = card("a",[{...changed,file,contract_changed:label!=="body",
+      changes:[["return","discarded"].includes(label)?"return_type":"parameters"]}]);
+    const claims = [def,caller,{ session_id:"a", resource:(label==="wrong repo"?"else/":"demo/")+file,
+      expires_at:new Date(Date.now()+(label==="expired"?-60000:60000)).toISOString() }];
+    if (label==="held") claims.push({session_id:"b",resource:"demo/"+target});
+    const cards = await liveCallers(claims,"b",{top,repo:"demo",files:label==="held"?["index.js"]:[target]});
+    const result = nodeConflicts(cards);
+    if (label === "held") {
+      const warnings = symbolWarnings([def,card("b",[],[use])],"b",cards);
+      assert.equal(warnings.length,1);
+      assert.match(warnings[0],/price in rates\.js used by b in pay\.js/);
+    }
+    assert.ok(!JSON.stringify(cards).includes("private_canary"));
+    if (result.length && want) tp++;
+    if (result.length && !want) fp++;
+    if (!result.length && want) fn++;
+    assert.deepEqual(result,want?[["a","b","price",file,"high"]]:[],label);
+    if (binary) assert.deepEqual(JSON.parse(execFileSync(binary,[],{
+      input:JSON.stringify(cards),encoding:"utf8",timeout:5000})),result,label);
+  }
+  assert.deepEqual({tp,fp,fn},{tp:4,fp:0,fn:0});
+  t.diagnostic("Live caller fixtures: 4 true positives, 9 true negatives, 0 false positives, 0 misses");
+});
+
+test("live callers skip symlinks, oversized files and parent traversal", async t => {
+  const { liveCallers } = await import("../src/symbol-conflicts.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(),"caller-safety-"));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true,maxRetries:5}));
+  const top = path.join(base,"repo");
+  fs.mkdirSync(top);
+  const call = "import {price} from './rates.js';price(3);";
+  fs.writeFileSync(path.join(top,"rates.js"),"");
+  fs.writeFileSync(path.join(base,"outside.js"),call);
+  fs.writeFileSync(path.join(top,"long.js"),call+" ".repeat(65536));
+  if (process.platform !== "win32") fs.symlinkSync(path.join(base,"outside.js"),path.join(top,"link.js"));
+  const a = card("a",[{...changed,changes:["parameters"]}]);
+  const cards = await liveCallers([a,card("b"),{session_id:"a",resource:"demo/rates.js"}],"b",
+    {top,repo:"demo",files:["link.js","long.js","../outside.js"]});
+  assert.deepEqual(cards[0].uses,[]);
 });
