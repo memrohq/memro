@@ -742,3 +742,13 @@ bytes and existing receipts stay intact. Current recall shows the newest
 wording. Earlier snapshots can still see the originals. The cutoff applies
 only to updated local readers. It does not consolidate cloud data or rewrite
 existing exports. Node requires its built-in SQLite support.
+
+For cloud data, the authenticated API offers a separate review.
+`GET /memory/duplicates/{newer-id}` returns up to 20 older private candidates
+from the same owner, project, type and topics, using stored vectors from
+the configured model at cosine similarity of at least 0.95. A high score is
+only a suggestion. To keep the newer text, send
+`{"older_id":"<older-id>","confirm":true}` to
+`POST /memory/duplicates/{newer-id}`. The server rechecks the pair before
+archiving the older memory. The ordinary restore endpoint can recover it.
+No new embedding request is made by the review.
