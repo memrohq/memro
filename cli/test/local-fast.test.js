@@ -36,7 +36,7 @@ test("unsupported platforms and absent builds leave Node selected", t => {
 test("verified backup includes WAL commits, survives repeated activation and refuses damage", { skip: !sqliteAvailable() }, async t => {
   const dir = profile(t);
   const store = openLightStore(memoryFile());
-  t.after(() => store.close());
+
   store.db.exec("PRAGMA journal_mode=WAL");
   store.insert({ id: "1", content: "first" });
   const file = lightDatabase(memoryFile());
@@ -50,6 +50,7 @@ test("verified backup includes WAL commits, survives repeated activation and ref
   fs.writeFileSync(backup, "corrupt");
   await assert.rejects(ensureBackup(file));
   assert.equal(store.records().length, 2);
+  store.close();
 });
 
 test("local on --fast and local off use one SQLite store and preserve vectors", { skip: !process.env.MEMRO_BLOOD_TEST_BINARY }, async t => {

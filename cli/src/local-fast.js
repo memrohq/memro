@@ -42,6 +42,10 @@ export async function ensureBackup(file) {
   const { DatabaseSync } = await import("node:sqlite");
   const dir = path.dirname(file);
   const backup = path.join(dir, "local-memory.before-blood.sqlite");
+  // A replacement database must never inherit a different store's backup.
+  const source = fs.statSync(file, { bigint: true });
+  const receipt = backup + ".source";
+  const fingerprint = digest => [source.dev, source.ino, source.birthtimeNs, digest].join(":");
   const inspect = name => {
     const db = new DatabaseSync(name, { readOnly: true });
     try { return verify(db); } finally { db.close(); }
@@ -50,7 +54,10 @@ export async function ensureBackup(file) {
     if (!fs.lstatSync(backup).isFile() || !fs.existsSync(file) || fs.statSync(backup).ino === fs.statSync(file).ino) {
       throw Error("Invalid Blood backup or missing original SQLite store. Check the profile before switching.");
     }
-    inspect(backup);
+    const digest = inspect(backup);
+    if (!fs.existsSync(receipt) || fs.readFileSync(receipt, "utf8") !== fingerprint(digest)) {
+      throw Error("The retained backup does not match this SQLite store. Fast mode refused.");
+    }
     return backup;
   }
   const tmp = tempPath(backup);
@@ -63,6 +70,7 @@ export async function ensureBackup(file) {
     const fd = fs.openSync(tmp, "r+");
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.linkSync(tmp, backup);
+    fs.writeFileSync(receipt, fingerprint(expected), { flag: "wx", mode: 0o600, flush: true });
     if (process.platform !== "win32") {
       const folder = fs.openSync(dir, "r");
       try { fs.fsyncSync(folder); } finally { fs.closeSync(folder); }
