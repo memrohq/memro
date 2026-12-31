@@ -51,3 +51,33 @@ test("a pinned receipt detects joint truncation even when the remaining prefix i
   assert.throws(() => run({ anchor: head }), /anchor/);
   assert.throws(() => run({ initialize: true }), /EEXIST/);
 });
+
+test("a failed initialization can retry without removing an existing log", { skip: !sqliteAvailable() }, t => {
+  const { store, run, dir } = fixture(t);
+  store.db.exec("ALTER TABLE notes RENAME TO unavailable");
+  assert.throws(() => run({ initialize: true }), /no such table/);
+  assert.equal(fs.existsSync(path.join(dir, "memory-log.sqlite")), false);
+  store.db.exec("ALTER TABLE unavailable RENAME TO notes");
+  const first = run({ initialize: true });
+  assert.throws(() => run({ initialize: true }), /EEXIST/);
+  assert.equal(run().head, first.head);
+});
+
+test("a brief writer lock does not stop the watcher's append pass", { skip: !sqliteAvailable() }, async t => {
+  const { dir, run } = fixture(t);
+  const { Worker } = await import("node:worker_threads");
+  const { once } = await import("node:events");
+  const first = run({ initialize: true });
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const db = new (require("node:sqlite").DatabaseSync)(workerData);
+    db.exec("BEGIN EXCLUSIVE");
+    parentPort.postMessage("locked");
+    setTimeout(() => { db.exec("COMMIT"); db.close(); }, 200);
+  `, { eval: true, workerData: path.join(dir, "local-memory.sqlite") });
+  const exit = once(worker, "exit");
+  try {
+    await once(worker, "message");
+    assert.equal(run({ append: true }).head, first.head);
+  } finally { await exit; }
+});

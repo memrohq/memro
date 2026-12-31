@@ -24,9 +24,14 @@ export function audit(dir, { append = false, initialize = false, anchor } = {}) 
   if (initialize && anchor !== undefined) throw Error("Cannot initialize against an existing anchor.");
   if (initialize) append = true;
   const notes = new DatabaseSync(path.join(dir, "local-memory.sqlite"), { readOnly: true });
-  let log;
+  let log, discard = false;
   try {
-    if (initialize) fs.closeSync(fs.openSync(file, "wx", 0o600));
+    notes.exec("PRAGMA busy_timeout=3000");
+    if (initialize) {
+      const fd = fs.openSync(file, "wx", 0o600);
+      discard = true;
+      fs.closeSync(fd);
+    }
     log = new DatabaseSync(file, { readOnly: !append });
     log.exec("PRAGMA busy_timeout=3000");
     log.exec(append ? "PRAGMA synchronous=FULL; BEGIN IMMEDIATE" : "BEGIN");
@@ -50,10 +55,12 @@ export function audit(dir, { append = false, initialize = false, anchor } = {}) 
     if (count !== log.prepare("SELECT count(*) AS n FROM receipts").get().n) throw Error("A logged memory is missing.");
     if (!anchored) throw Error("The trusted anchor is absent from this history.");
     log.exec("COMMIT");
+    discard = false;
     return { count, added, head: count ? head : null };
   } finally {
     log?.close(); // rolls back pending inserts on any mismatch
     notes.close();
+    if (discard) fs.rmSync(file, { force: true });
   }
 }
 
