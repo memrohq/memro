@@ -22,6 +22,24 @@ priv fn read_notes(dir: str) -> Option<Vec<Map<str, std.json.Value>>> needs { st
     read_store_notes(mut db)
 }
 
+// Only the writer needs retry receipts. Reuse the merge-aware reader for
+// active notes and keep exported records out of recall.
+priv fn read_with_receipts(dir: str, mut receipts: Map<str,Map<str,std.json.Value>>) -> Option<Vec<Map<str, std.json.Value>>> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(std.path.join(dir,"local-memory.sqlite")) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let rows = read_store_notes(mut db) ?? return .None
+    for row in rows {
+        if row.contains("save_id") { receipts.insert(field(row,"save_id"),row.clone()) }
+    }
+    let archived = db.query("SELECT record FROM notes WHERE exported=1 AND record LIKE '%\"save_id\"%'") ?? return .None
+    for item in archived.rows {
+        let raw = item.vals[0].as_str() ?? return .None
+        let row = std.json.decode<Map<str, std.json.Value>>(raw) ?? return .None
+        if row.contains("save_id") { receipts.insert(field(row,"save_id"),row.clone()) }
+    }
+    .Some(move rows)
+}
+
 priv fn read_store_notes(mut db: bsqlite.Database) -> Option<Vec<Map<str,std.json.Value>>> needs { std.sys.Fs } {
     let tables = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_merges'") ?? return .None
     let sql = if tables.rows.is_empty() { "SELECT record FROM notes WHERE exported=0 ORDER BY seq" } else {

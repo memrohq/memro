@@ -10,7 +10,7 @@ priv service Listener {
         fails { std.sys.IoError, http.RouteConflict, std.os.Errno }
 }
 
-priv struct Endpoint { port: u64, token: str }
+priv struct Endpoint { port: u64, token: str, save_ids: bool = false }
 
 priv service LocalClient {
     fn mark(result: std.json.Value, project: str, budget: u64) -> std.json.Value

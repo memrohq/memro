@@ -20,13 +20,14 @@ const settings = name => JSON.parse(fs.readFileSync(path.join(memroHome(), ".mem
 const memoryMaxChars = 10_000;
 const string = { type: "string", minLength: 1 };
 const project_id = { ...string, maxLength: 200, description: "Set by hooks. Omit." };
+const save_id = { ...string, maxLength: 36, description: "Lowercase UUID. Reuse for retries of the same local save." };
 const holder_session = { ...string, description: "Set by hooks. Omit." };
 const tool = (name, description, properties, required = []) => ({
   name, description, inputSchema: { type: "object", properties, required, additionalProperties: false },
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
-    content: { ...string, maxLength: memoryMaxChars }, type: { ...string, maxLength: 40 }, project_id, holder_session,
+    content: { ...string, maxLength: memoryMaxChars }, save_id, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
   tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
@@ -45,7 +46,7 @@ const tools = [
 const injected = { type: "string" };
 const liteTools = [
   tool("remember", "Save a fact.", {
-    content: { ...string, maxLength: memoryMaxChars }, project_id: injected, holder_session: injected,
+    content: { ...string, maxLength: memoryMaxChars }, save_id, project_id: injected, holder_session: injected,
   }, ["content"]),
   tool("recall", "Find saved facts.", {
     query: string, project_id: injected, limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -63,7 +64,7 @@ async function target() {
     const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const health = res.ok && await res.json();
     if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) {
-      return { url, token, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
+      return { url, token, saveIds: health.save_ids === true, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
     }
   } catch { /* starting up or not yet listening */ }
 }
@@ -99,6 +100,7 @@ async function request(route, body, budget) {
   const creds = readCredentials(file, false);
   if (creds?.local_stack) {
     if (route === "/context") return { results: [] };
+    if (body?.save_id) throw Error("save_id requires the offline coordinator.");
     route = boundedSearch(route);
     const stack = settings("stack/settings.json");
     const active = creds.api_key ? creds : readCredentials(file);
@@ -133,6 +135,7 @@ async function request(route, body, budget) {
     }
   }
   if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  if (body?.save_id && !local.saveIds) throw Error("Update and restart the offline coordinator to use save_id.");
   if (!local.distinct) route = boundedSearch(route);
   if (route === "/memory") body = {...body, saved_via:"mcp"};
   const semantic = local.blood && route.startsWith("/search?") && process.env.MEMRO_BLOOD_SEMANTIC === "1";
@@ -229,7 +232,7 @@ async function call(name, args, session, available) {
   const project_id = args.project_id || projectOf();
   if (name === "remember") {
     const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
-    return request("/memory", { content: args.content, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
+    return request("/memory", { content: args.content, save_id: args.save_id, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
   }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.

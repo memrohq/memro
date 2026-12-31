@@ -49,6 +49,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             answer.insert("pid", std.json.Value.from_u64(pid))
             answer.insert("search_mode", string("keyword"))
             answer.insert("machine_id", string(machine))
+            answer.insert("save_ids", .Bool(true))
             answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
             answer.insert("local_intents", .Bool(true))
             answer.insert("distinct_search", .Bool(true))
@@ -179,9 +180,10 @@ priv fn offline() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, Listene
         let _ = retained(dir,true) ?? return 5
         let _ = store_digest(std.path.join(dir,"local-memory.sqlite")) ?? return 5
     } else if !backup_ok(dir,initial) { return 5 }
-    let rows = read_notes(dir) ?? return 4
+    let receipts: Map<str,Map<str,std.json.Value>> = Map.new()
+    let rows = read_with_receipts(dir,mut receipts) ?? return 4
     let ix = index_notes(rows)
-    let mem = Memory { rows, ix }
+    let mem = Memory { rows, ix, receipts }
     let snapshot = read<Snapshot>(std.path.join(dir, "local-state.json"), .{}) ?? return 4
     if !valid(snapshot) { return 4 }
     let old = field(settings, "token")

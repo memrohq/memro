@@ -3,8 +3,9 @@
 **A 503 can mean the note was saved.** If SQLite wrote a complete
 write-ahead log (WAL) commit frame but the sync failed, the coordinator
 cannot confirm durability. It reports the failure and refuses further
-saves until restart. After recovery, check whether the note is present
-before retrying. A blind retry can duplicate it.
+saves until restart. After recovery, retry with the original client-supplied
+`save_id`. If the first save omitted that key, check for the note before retrying
+because an unkeyed retry can duplicate it.
 
 Use the [Blood build and verification instructions](../README.md) to set
 `MEMRO_BLOOD_TEST_BINARY` to a clean release and

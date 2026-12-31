@@ -108,7 +108,16 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
   // One small, private repeat result per coordinator. Only cache complete
   // local indexes. Imported validity windows require a fresh clock check.
   const temporal = items.some(m => m.valid_from || m.valid_until);
-  let lastRecall;
+  let lastRecall, uncertainSave = false;
+  // The writer lock covers this index. Keep exported receipts out of recall.
+  const receipts = new Map();
+  for (const row of items) if (row.save_id) receipts.set(row.save_id, row);
+  if (store) {
+    for (const { record } of store.db.prepare(`SELECT record FROM notes WHERE exported=1 AND record LIKE '%"save_id"%'`).iterate()) {
+      const row = JSON.parse(record);
+      if (row.save_id) receipts.set(row.save_id, row);
+    }
+  }
   const checkRules = fs.existsSync(path.join(path.dirname(file), "check-contradictions"));
   const index = createSearch({ immutable: true, checkRules }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
@@ -135,26 +144,49 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     get supportsEmbeddings() { return !!semantic; },
     get workerRunning() { return !!semantic?.running; },
     get indexed() { return semantic?.indexed || 0; },
-    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id }) {
+    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id, save_id }) {
       if (needsSQLite()) return unavailable();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
       if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
-      const item = { id: crypto.randomUUID(),
+      if (save_id !== undefined && (typeof save_id !== "string" ||
+          !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(save_id))) {
+        return [400, { message: "save_id must be a lowercase UUID" }];
+      }
+      if (save_id && (typeof type !== "string" || !type || type.length > 40 ||
+          typeof project !== "string" || project.length > 200)) return [400, { message: "Invalid save scope or type" }];
+      const item = { id: crypto.randomUUID(), ...(save_id && { save_id }),
         ...((saved_via === "cli" || saved_via === "mcp") && { saved_via }),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
         content: text, memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
       if (blocksSecret(file, item)) return [400, { message: "Possible secret. Remove credentials before saving." }];
+      if (save_id) {
+        if (uncertainSave) return [503, { message: "Restart the coordinator before retrying this save." }];
+        const prior = receipts.get(save_id);
+        if (prior) {
+          if (prior.content !== text || prior.project_id !== project || prior.memory_type !== type) {
+            return [409, { message: "save_id already used for a different note" }];
+          }
+          return [200, { id: prior.id, replayed: true, stored: items.length, limit: WARN_AT }];
+        }
+      }
       const previous = items;
       const next = [...previous, item];
       const conflict = checkRules && opposingRule(next, now());
-      if (store) {
-        const seq = store.insert(item);
-        semantic?.added(seq);
-      } else save(next);
+      try {
+        if (store) {
+          const seq = store.insert(item);
+          semantic?.added(seq);
+        } else save(next);
+      } catch (error) {
+        if (!save_id) throw error;
+        uncertainSave = true;
+        return [503, { message: "Could not confirm memory save. Restart and retry with the same save_id." }];
+      }
       lastRecall = undefined;
+      if (save_id) receipts.set(save_id, item);
       items = next;
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
@@ -820,7 +852,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       const nonce = url.searchParams.get("nonce") || "";
       return send(200, {
         ok: true, pid: process.pid, machine_id: machine,
-        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true }),
+        ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true, save_ids: true }),
         ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
       });
     }
