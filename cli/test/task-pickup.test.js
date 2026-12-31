@@ -114,6 +114,44 @@ test("two idle agents racing for one open task: exactly one starts it", async ()
   }
 });
 
+for (const legacy of [false, true]) test(`a dependency added during pool pickup prevents delivery (legacy server: ${legacy})`, async () => {
+  tasks = [any({ assignment_revision: 0 })];
+  const real = globalThis.fetch;
+  const writes = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method !== "PUT") return real(url, init);
+    const body = JSON.parse(init.body);
+    writes.push(body);
+    const item = tasks[0];
+    item.state = "queued"; // Added after the read, without changing the assignment revision.
+    if (!legacy && body.require_ready) return new Response("", { status: 409 });
+    return Response.json(Object.assign(item, { assignee: body.assignee, assignment_revision: item.assignment_revision + 1 }));
+  };
+  assert.equal(await event("Stop"), null);
+  assert.equal(writes[0].require_ready, true);
+  assert.equal(writes.length, legacy ? 2 : 1);
+  if (legacy) {
+    assert.equal(writes[1].expected_assignment_revision, 1);
+    assert.equal(writes[1].expected_assignee, A);
+    assert.equal(writes[1].require_ready, undefined);
+  }
+  assert.equal(tasks[0].assignee, "any:claude");
+  assert.equal(leases.size, 0);
+  tasks[0].state = "ready";
+  globalThis.fetch = real;
+  assert.equal((await event("Stop")).decision, "block", "eligible again when dependencies finish");
+});
+
+test("pool pickup starts with the paths returned by the assignment", async () => {
+  tasks = [any()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "PUT") tasks[0].paths = ["new/path"];
+    return real(url, init);
+  };
+  assert.match((await event("Stop")).reason, /new\/path/);
+});
+
 test("a task a worker took first is not started", async () => {
   tasks = [any()];
   const real = globalThis.fetch;

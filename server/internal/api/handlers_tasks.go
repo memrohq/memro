@@ -1130,11 +1130,16 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 		Assignee         *string                 `json:"assignee"`
 		ExpectedAssignee *string                 `json:"expected_assignee"`
 		ExpectedRevision *int64                  `json:"expected_assignment_revision"`
+		RequireReady     bool                    `json:"require_ready"`
 		Machine          json.RawMessage         `json:"machine"`
 		PRURL            *string                 `json:"pr_url"`
 	}
 	if err = decodeRedactedJSON(body(r), &req); err != nil {
 		httpError(w, 400, "invalid task update")
+		return
+	}
+	if req.RequireReady && req.ExpectedAssignee == nil {
+		httpError(w, 400, "require_ready requires expected_assignee")
 		return
 	}
 	if req.ExpectedRevision != nil && req.ExpectedAssignee == nil {
@@ -1199,7 +1204,12 @@ func (s *Server) coordinationTaskUpdate(w http.ResponseWriter, r *http.Request) 
 			value = safeTaskText(strings.TrimSpace(value))
 			machine = &value
 		}
-		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, req.ExpectedAssignee, req.ExpectedRevision, machineSet, machine, taskActor(a, taskSession(r, a)))
+		cond := store.TaskAssignmentConditions{
+			ExpectedAssignee: req.ExpectedAssignee,
+			ExpectedRevision: req.ExpectedRevision,
+			RequireReady:     req.RequireReady,
+		}
+		t, err := s.store.UpdateTaskAssignment(r.Context(), coordinationScope(a), id, req.Assignee, cond, machineSet, machine, taskActor(a, taskSession(r, a)))
 		if errors.Is(err, store.ErrTaskClaimConflict) {
 			httpError(w, 409, "Task assignment has changed")
 			return
