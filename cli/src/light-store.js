@@ -39,6 +39,18 @@ function migrate(db, file, insert) {
   fs.renameSync(file, fs.existsSync(backup) ? backup + "." + digest : backup);
 }
 
+// Overlay the end of a reviewed duplicate's validity at read time. Neither
+// source records nor the sequence numbers backing vector/receipt rows change.
+export function visibleRecordsSQL(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_merges'").get()) {
+    return "SELECT seq, record FROM notes WHERE exported=0 ORDER BY seq";
+  }
+  return `SELECT n.seq, CASE WHEN m.older IS NULL THEN n.record ELSE
+    json_set(n.record,'$.valid_until',m.merged_at,'$.merged_into',m.newer) END AS record
+    FROM notes n LEFT JOIN memory_merges m ON m.older=json_extract(n.record,'$.id')
+    WHERE n.exported=0 ORDER BY n.seq`;
+}
+
 export function openLightStore(file) {
   const { DatabaseSync } = require("node:sqlite");
   const database = lightDatabase(file);
@@ -67,7 +79,7 @@ export function openLightStore(file) {
     const sequences = [];
     const records = () => {
       sequences.length = 0;
-      return db.prepare("SELECT seq, record FROM notes WHERE exported=0 ORDER BY seq").all().map(row => {
+      return db.prepare(visibleRecordsSQL(db)).all().map(row => {
         sequences.push(row.seq);
         return JSON.parse(row.record);
       });

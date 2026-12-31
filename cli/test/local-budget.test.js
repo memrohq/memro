@@ -129,3 +129,71 @@ for (const engine of ["Node", "Blood"]) test(engine + " links opposite rules onl
   assert.equal(reverse.possible_contradiction, newer.id);
   assert.equal((await save("Always use checkout")).possible_contradiction, undefined);
 });
+
+for (const engine of ["Node", "Blood"]) test(engine + " duplicate preview, explicit confirmation and receipt-safe history", {
+  skip: engine === "Blood" && !process.env.MEMRO_BLOOD_TEST_BINARY,
+}, async t => {
+  const { spawnSync } = await import("../src/child.js");
+  const { fileURLToPath } = await import("node:url");
+  const { openLightStore, acquireWriter } = await import("../src/light-store.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),"duplicates-"));
+  const dir = path.join(home,".memro"), file = path.join(dir,"local-memory.json");
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops.reverse()) await stop();
+    fs.rmSync(home,{recursive:true,force:true,maxRetries:8});
+  });
+  const store = openLightStore(file);
+  fs.writeFileSync(path.join(dir,"credentials.json"),'{"mode":"local"}');
+  const add = (id, content, extra={}) => store.insert({id,content,project_id:"shop",memory_type:"semantic",
+    created_at:"2025-01-01T00:00:00.000Z",...extra});
+  add("one","Checkout runs nightly.");
+  add("two","checkout   runs nightly");
+  add("three","Checkout runs nightly!");
+  add("other","Checkout runs nightly.",{project_id:"other"});
+  add("global","Checkout runs nightly.",{project_id:""});
+  add("team","Checkout runs nightly.",{team_id:"foreign"});
+  add("negative","Checkout never runs nightly.");
+  add("type","Checkout runs nightly.",{memory_type:"profile"});
+  const bytes = db => db.prepare("SELECT record FROM notes ORDER BY seq").all().map(r=>r.record);
+  const original = bytes(store.db);
+  store.close();
+  const invoke = (...args) => {
+    const cmd = engine === "Node" ? process.execPath : process.env.MEMRO_BLOOD_TEST_BINARY;
+    const prefix = engine === "Node" ? [fileURLToPath(new URL("../bin/memro.js",import.meta.url))] : [];
+    return spawnSync(cmd,[...prefix,"duplicates","shop",...args],{cwd:home,timeout:12000,encoding:"utf8",
+      env:{HOME:home,USERPROFILE:home,MEMRO_HOME:home,MEMRO_KEYCHAIN:"off",SystemRoot:process.env.SystemRoot,PATH:""}});
+  };
+  const preview = () => {
+    const out = invoke();
+    assert.equal(out.status,0,out.stderr);
+    return JSON.parse(out.stdout).map(p=>[p.older.id,p.newer.id]);
+  };
+  assert.deepEqual(preview(),[["one","three"],["two","three"]]);
+  for (const pair of [["other","three"],["one","two"],["team","three"],["one","negative"],["three","one"]]) {
+    assert.notEqual(invoke("--confirm",...pair).status,0);
+  }
+  const unlock = acquireWriter(dir);
+  try { assert.notEqual(invoke("--confirm","one","three").status,0); } finally { unlock(); }
+  assert.deepEqual(preview(),[["one","three"],["two","three"]]);
+  for (const id of ["one","two"]) {
+    const result = invoke("--confirm",id,"three");
+    assert.equal(result.status,0,result.stderr);
+    assert.notEqual(invoke("--confirm",id,"three").status,0);
+  }
+  assert.deepEqual(preview(),[]);
+  const verify = openLightStore(file);
+  try { assert.deepEqual(bytes(verify.db), original); } finally { verify.close(); }
+  const db = createLocalMemory({file});
+  try {
+    const [,data] = await db.search({project_id:"shop",query:"checkout"});
+    assert.deepEqual(data.results.filter(r=>["one","two","three"].includes(r.id)).map(r=>r.id),["three"]);
+  } finally { await db.close(); }
+  if (engine === "Blood") {
+    const {port,token} = await startBlood(home,false,stops);
+    assert.ok(port>0 && port!==47817);
+    const res = await fetch("http://127.0.0.1:"+port+"/search?query=checkout&project_id=shop",{
+      headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(5000)});
+    assert.deepEqual((await res.json()).results.filter(r=>["one","two","three"].includes(r.id)).map(r=>r.id),["three"]);
+  }
+});

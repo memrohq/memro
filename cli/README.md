@@ -722,3 +722,23 @@ This first pass recognizes only single-line English `always use` and
 `never use` rules with the same short ASCII subject, project and memory type.
 The subject is case-sensitive. It can miss paraphrases or more complex rules.
 A warning asks you to check the decision. It grants no permission to act.
+
+### Review duplicate offline memories
+
+Run `memro duplicates <project-id>` to preview pairs in one local project.
+The Blood binary accepts the same arguments with its explicit `MEMRO_HOME`.
+Review the full text and IDs. Word overlap alone can confuse two decisions
+with different meanings, especially when punctuation matters.
+
+To keep the most recently saved wording, stop the local coordinator when
+agents are idle and run `memro duplicates <project-id> --confirm <older-id> <newest-id>`.
+Confirm each older note separately. Both engines recheck the pair under the
+writer lock. A stale selection or an active coordinator refuses the write.
+Only current, plain local SQLite notes of the same project and memory type
+qualify. Unknown metadata, team notes and global memories are excluded.
+
+A confirmed merge records a visibility cutoff in SQLite. The original note
+bytes and existing receipts stay intact. Current recall shows the newest
+wording. Earlier snapshots can still see the originals. The cutoff applies
+only to updated local readers. It does not consolidate cloud data or rewrite
+existing exports. Node requires its built-in SQLite support.

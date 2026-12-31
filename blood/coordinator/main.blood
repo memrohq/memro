@@ -77,6 +77,14 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         }
         return 0
     }
+    if !args.is_empty() && args[0] == "duplicates" {
+        let .Some(result) = duplicates(args) else {
+            std.sys.Stdio.write_err_bytes("Check offline profile, writer lock and current pair. Usage: duplicates <project-id> [--confirm <older-id> <newest-id>]\n")?
+            return 2
+        }
+        std.sys.Stdio.write_out("$result\n")?
+        return 0
+    }
     if args.len() == 1 && args[0] == "--init" {
         let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
         return if initialize(root) { 0 } else { 5 }
