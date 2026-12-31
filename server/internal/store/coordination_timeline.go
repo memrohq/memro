@@ -33,6 +33,12 @@ func (s *Store) CoordinationTimeline(ctx context.Context, scope, session string,
 		SELECT 'event_'||id::text AS id, 'hook' AS kind, outcome, resource, detail, created_at AS at
 		FROM coordination_events WHERE scope_key=$1 AND session=$2
 		UNION ALL
+		SELECT 'claim_'||id::text,'claim','',resource,'',created_at
+		FROM coordination_leases WHERE scope_key=$1 AND holder_session=$2 AND resource NOT LIKE 'agents/%'
+		UNION ALL
+		SELECT 'release_'||id::text,'release',coalesce(release_status,''),resource,'',released_at
+		FROM coordination_leases WHERE scope_key=$1 AND holder_session=$2 AND released_at IS NOT NULL AND resource NOT LIKE 'agents/%'
+		UNION ALL
 		SELECT 'activity_'||id::text, kind, '', '', text, created_at
 		FROM coordination_activity WHERE scope_key=$1 AND session=$2
 		UNION ALL
@@ -56,9 +62,13 @@ func (s *Store) CoordinationTimeline(ctx context.Context, scope, session string,
 		return nil, nil, err
 	}
 
+	machines, err := s.machineFreshness(ctx, scope)
+	return entries, machines, err
+}
+func (s *Store) machineFreshness(ctx context.Context, scope string) ([]MachineFreshness, error) {
 	machineRows, err := s.Pool.Query(ctx, `SELECT machine_id,updated_at FROM coordination_machine_syncs WHERE scope_key=$1 ORDER BY machine_id`, scope)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer machineRows.Close()
 	machines := make([]MachineFreshness, 0)
@@ -66,11 +76,11 @@ func (s *Store) CoordinationTimeline(ctx context.Context, scope, session string,
 	for machineRows.Next() {
 		var machine MachineFreshness
 		if err := machineRows.Scan(&machine.Machine, &machine.LastSync); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		machine.AgeSecs = max(0, now.Sub(machine.LastSync).Seconds())
 		machine.Fresh = now.Sub(machine.LastSync) <= PresenceFresh
 		machines = append(machines, machine)
 	}
-	return entries, machines, machineRows.Err()
+	return machines, machineRows.Err()
 }

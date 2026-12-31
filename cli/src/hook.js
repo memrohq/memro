@@ -227,7 +227,17 @@ async function handleInBudget(input, cfg, tool, budgetMs) {
     const out = await Promise.race([full, late]);
     if (out !== LATE) {
       // How long each event took, for `memro doctor` (#283).
-      log({ tool, event: input.hook_event_name || "hook", outcome: "hook-done", ms: Date.now() - started }, true);
+      const session = sessionOf(input, tool);
+      const event = input.hook_event_name || "hook";
+      const ms = Math.max(0, Date.now() - started);
+      log({ tool, session, event, outcome: "hook-done", ms }, true);
+      // Local diagnostics stay local by default. No prompt, command or path
+      // belongs in the optional account timing sample.
+      if (process.env.MEMRO_SHARE_HOOK_TIMING === "1" && cfg?.api && cfg.apiKey && !cfg.localOnly &&
+          sharesIntents() && /^(SessionStart|SessionEnd|UserPromptSubmit|PreToolUse|PostToolUse|Stop)$/.test(event)) {
+        const timing = { session, outcome: "hook-timing", tool: process.platform + "/" + event, detail: ms + " ms" };
+        reports.push(call(cfg, "/coordination/events", { events: [timing] }, session, INBOX_TIMEOUT_MS).catch(() => {}));
+      }
       return out;
     }
   } catch {
