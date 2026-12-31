@@ -177,8 +177,8 @@ function currentItems(items, docs, project, now, historical) {
   // Leave space for ordinary appends between full visibility passes.
   const capacity = items.length + Math.max(64, Math.ceil(items.length / 16));
   const visible = new Uint8Array(capacity);
-  const dates = new Float64Array(capacity);
-  const lengths = new Uint32Array(capacity);
+  const dates = docs && new Float64Array(capacity);
+  const lengths = docs && new Uint32Array(capacity);
   let iso = true;
   items.forEach((m, i) => {
     if (m.valid_from || m.valid_until) temporal = true;
@@ -194,6 +194,7 @@ function currentItems(items, docs, project, now, historical) {
       replaced.get(target).add(m.project_id || "");
     }
     visible[i] = 1;
+    if (!docs) return;
     lengths[i] = docs[i].length;
     // The coordinator emits fixed-width ISO UTC dates. Imported dates may
     // use other formats, so keep the old locale comparator for those.
@@ -207,6 +208,7 @@ function currentItems(items, docs, project, now, historical) {
   if (replaced.size) items.forEach((m, i) => {
     if (replaced.get(m.id)?.has(m.project_id || "")) visible[i] = 0;
   });
+  if (!docs) return { visible };
   for (let i = 0; i < docs.length; i++) {
     if (!visible[i]) continue;
     size++;
@@ -215,9 +217,40 @@ function currentItems(items, docs, project, now, historical) {
   return { dates: iso ? dates : null, lengths, visible, replaced, size, length, average: length / size || 1, temporal, items, project };
 }
 
+// A link is a review hint, never an automatic correction. Derive it from
+// the append order of visible rows so a restart needs no sidecar migration.
+function ruleKey(row) {
+  const m = /^(always|never) use ([A-Za-z0-9_./ -]+?)[!.]?$/i.exec(row.content);
+  if (!m || !row.id || m[2].length > 200 || !/^[A-Za-z0-9_]/.test(m[2]) || m[2].includes(". ")) return;
+  return [JSON.stringify([row.project_id || "", row.memory_type || "", m[2]]), m[1].toLowerCase()];
+}
+
+function ruleLinks(items, visible) {
+  const latest = new Map(), links = new Map();
+  for (let i = 0; i < items.length; i++) {
+    if (!visible[i]) continue;
+    const rule = ruleKey(items[i]);
+    if (!rule) continue;
+    const [key, sign] = rule, last = latest.get(key);
+    if (last && last.sign !== sign) {
+      links.set(last.i, i);
+      links.set(i, last.i);
+    }
+    latest.set(key, { i, sign });
+  }
+  return links;
+}
+
+export function opposingRule(items, now) {
+  const i = items.length - 1;
+  if (!ruleKey(items[i])) return;
+  const { visible } = currentItems(items, null, items[i].project_id, now, false);
+  return items[ruleLinks(items, visible).get(i)]?.id;
+}
+
 /** Rank items by their content. Each result has `similarity`: the share of the
  * query's words found, 0 to 1, which the hooks compare with a threshold. */
-export function createSearch({ immutable = false } = {}) {
+export function createSearch({ immutable = false, checkRules = false } = {}) {
   // The local coordinator replaces the array on every write. Mutable
   // callers instead get a fresh visibility check on every search.
   let snapshot;
@@ -285,6 +318,7 @@ export function createSearch({ immutable = false } = {}) {
       view.items = items;
       if ((view.project && item.project_id && item.project_id !== view.project) ||
           view.replaced.get(item.id)?.has(item.project_id || "")) return;
+      view.links = undefined;
       view.visible[i] = 1;
       view.lengths[i] = docs[i].length;
       view.length += docs[i].length;
@@ -320,13 +354,25 @@ export function createSearch({ immutable = false } = {}) {
       }
       const { dates, lengths, visible, size, average } = snapshot;
       if (!size) return [];
+      const hit = (i, similarity) => {
+        const row = { ...items[i], similarity };
+        if (checkRules) {
+          const links = snapshot.links ??= ruleLinks(items, visible);
+          const j = links.get(i);
+          if (j !== undefined) {
+            const { id, content, created_at } = items[j];
+            row.contradiction = { id, content, created_at, relative: j > i ? "newer" : "older" };
+          }
+        }
+        return row;
+      };
       // A date alone asks for a snapshot. There is no lexical match to
       // report to the hooks, so use zero similarity and newest facts first.
       if (!wanted.length) {
         const compare = (a, b) => effectiveTime(items[b]) - effectiveTime(items[a]) || a - b;
         const mask = visible.subarray(0, items.length);
         const hits = distinct ? distinctHits(items, mask, limit, compare) : bestHits(mask, limit, compare);
-        return hits.map(i => ({ ...items[i], similarity: 0 }));
+        return hits.map(i => hit(i, 0));
       }
       const eligible = offsets => typeof offsets === "number" ? (visible[offsets] ? [offsets] : [])
         : size === docs.length ? offsets : offsets.filter(i => visible[i]);
@@ -456,7 +502,7 @@ export function createSearch({ immutable = false } = {}) {
         });
         hits.splice(0, candidates.length, ...candidates);
       }
-      return hits.slice(0, limit).map(i => ({ ...items[i], similarity: matched[i] / wanted.length }));
+      return hits.slice(0, limit).map(i => hit(i, matched[i] / wanted.length));
     },
   };
 }

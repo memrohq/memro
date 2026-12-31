@@ -256,7 +256,7 @@ export function liteResults(found, limit) {
     seen.add(key);
     const global = row.scope === "global" || row.project_id === "";
     results.push({ id: row.id ?? row.memory_id, content, created_at: row.created_at,
-      ...(global && { scope: "global" }) });
+      ...(row.contradiction && { contradiction: row.contradiction }), ...(global && { scope: "global" }) });
   }
   if (found.more) return { results, more: true };
   if (found.more == null && found.results.length === 50) return { results, truncated: true };

@@ -679,3 +679,21 @@ audit entry. Keep the batch ID to undo that share later.
 ```sh
 memro share --team <team-id> --undo <batch-id>
 ```
+
+
+### Check for opposite offline rules (experimental)
+
+Create an empty file named `check-contradictions` next to `local.json` in the
+local profile and restart the coordinator when idle. Remove the marker and
+restart to disable the check. It is off by default on Node and Blood.
+
+For example, save “Always use checkout.” followed by “Never use checkout.”
+The save reports the earlier ID. Recall shows both notes and which was saved
+later, even if the result limit is one. A token budget can omit the entire
+pair. Both originals stay in history. The links are rebuilt from visible
+notes in save order, so removing the marker leaves the database unchanged.
+
+This first pass recognizes only single-line English `always use` and
+`never use` rules with the same short ASCII subject, project and memory type.
+The subject is case-sensitive. It can miss paraphrases or more complex rules.
+A warning asks you to check the decision. It grants no permission to act.

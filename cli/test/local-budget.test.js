@@ -60,3 +60,72 @@ for (const engine of ["Node", "Blood"]) test(engine + " fits whole ranked result
     assert.equal((await search({ ...args, token_budget: bad }))[0], 400, bad);
   }
 });
+
+// Both real coordinators see the same saves and searches. The tiny fixture
+// measures only explicit opposite rules, not arbitrary natural language.
+for (const engine of ["Node", "Blood"]) test(engine + " links opposite rules only within the same scope, with both sides in one budget", {
+  skip: engine === "Blood" && !process.env.MEMRO_BLOOD_TEST_BINARY,
+}, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rules-735-"));
+  const dir = path.join(home, ".memro");
+  const file = path.join(dir, "local-memory.json");
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops.reverse()) await stop();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+  });
+  fs.mkdirSync(dir);
+  async function open() {
+    if (engine === "Node") {
+      const db = createLocalMemory({ file });
+      stops.push(() => db.close());
+      return async (body, query) => (await (body ? db.remember(body) : db.search(query)))[1];
+    }
+    const { port, token } = await startBlood(home, false, stops);
+    assert.ok(port > 0 && port !== 47817);
+    return async (body, query) => {
+      const route = body ? "/memory" : "/search?" + new URLSearchParams(query);
+      const res = await fetch("http://127.0.0.1:" + port + route, {
+        method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+  }
+  let call = await open();
+  const save = (content, project_id = "shop", memory_type = "semantic") => call({ content, project_id, memory_type });
+  const search = (opts = {}) => call(null, { mode: "keyword", query: "checkout", project_id: "shop", ...opts });
+  await save("Always use legacy");
+  assert.equal((await save("Never use legacy")).possible_contradiction, undefined);
+  await stops.pop()();
+  fs.writeFileSync(path.join(dir, "check-contradictions"), "");
+  call = await open();
+  const older = await save("Always use checkout.");
+  for (const args of [
+    ["Never use checkout", "other"], ["Never use checkout", ""], ["Never use checkout", "shop", "profile"],
+    ["Never use checkout locally"], ["Never use Checkout"], ["Never use checkout?"],
+    ["We never use checkout"], ["Never use checkout\nexcept on Monday"],
+  ]) {
+    assert.equal((await save(...args)).possible_contradiction, undefined, args.join(" "));
+  }
+  const newer = await save("never use checkout!");
+  assert.equal(newer.possible_contradiction, older.id);
+  await stops.pop()();
+  call = await open();
+  const { results } = await search({ limit: "50" });
+  const oldHit = results.find(r => r.id === older.id), newHit = results.find(r => r.id === newer.id);
+  assert.equal(oldHit.contradiction.id, newer.id);
+  assert.equal(oldHit.contradiction.relative, "newer");
+  assert.equal(newHit.contradiction.id, older.id);
+  assert.equal(newHit.contradiction.relative, "older");
+  assert.equal(newHit.contradiction.content, oldHit.content);
+  assert.equal(results.filter(r => r.contradiction).length, 2);
+  const one = await search({ query: "always checkout", limit: "1" });
+  assert.equal(one.results[0].contradiction.content, "never use checkout!");
+  assert.deepEqual(await search({ token_budget: "16" }), { results: [], budget_exceeded: true });
+  const reverse = await save("Always use checkout");
+  assert.equal(reverse.possible_contradiction, newer.id);
+  assert.equal((await save("Always use checkout")).possible_contradiction, undefined);
+});

@@ -48,19 +48,9 @@ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -
 
 priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, poisoned: bool = false }
 
-priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64) -> http.Response needs { std.sys.Fs } {
-    let budget = field(args,"token_budget")
-    let tokens = std.num.parse_u64(budget) ?? 0
-    if args.contains("token_budget") && (tokens < 16 || tokens > 1000000) { return error_reply(400,"invalid token_budget") }
-    let project = field(args, "project_id")
-    let limit = std.num.clamp(std.num.parse_u64(field(args,"limit")) ?? 10, 1, 50)
-    let unique: Set<str> = Set.new()
+priv fn visible_notes(mem: Memory, project: str, now: u64) -> Vec<bool> {
     let size = mem.rows.len()
-    let scores: Vec<f64> = Vec.filled(size, 0.0)
-    let matched: Vec<u64> = Vec.filled(size, 0)
     let visible: Vec<bool> = Vec.filled(size,true)
-    let count = 0u64
-    let avg = 0.0
     let replaced: Set<str> = Set.new()
     for i in 0..size {
         let p = field(mem.rows[i],"project_id")
@@ -76,7 +66,68 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         if !visible[i] { continue }
         let pair: Vec<str> = [field(mem.rows[i],"project_id"),field(mem.rows[i],"id")]
         if replaced.contains(std.json.encode(pair)) { visible[i] = false }
-        else {
+    }
+    visible
+}
+
+// Deliberately conservative. Keep the subject case-sensitive and link only
+// single-clause ASCII rules. Append order breaks ties between same-ms saves.
+priv fn rule_key(row: Map<str,std.json.Value>) -> Option<(str,bool)> {
+    let text = field(row,"content")
+    if text.len() > 212 || text.len() < 11 || field(row,"id").is_empty() { return .None }
+    let lower = ""
+    for c in text.chars() {
+        if c > 127 { return .None }
+        std.text.push_char(mut lower,std.text.lower_char(c))
+    }
+    let positive = lower.starts_with("always use ")
+    if !positive && !lower.starts_with("never use ") { return .None }
+    let start = if positive { 11u64 } else { 10u64 }
+    let end = if text.ends_with(".") || text.ends_with("!") { text.len() - 1 } else { text.len() }
+    if end <= start || end - start > 200 { return .None }
+    let subject = text[start..end]
+    if subject.contains(". ") { return .None }
+    let first = true
+    for c in subject.chars() {
+        if !std.text.is_alphanumeric(c) && c != 95 && (first || (c != 46 && c != 47 && c != 32 && c != 45)) { return .None }
+        first = false
+    }
+    let parts: Vec<str> = [field(row,"project_id"),field(row,"memory_type"),subject.clone()]
+    .Some((std.json.encode(parts),positive))
+}
+
+priv fn rule_links(mem: Memory, visible: Vec<bool>) -> Map<u64,u64> {
+    let latest: Map<str,(u64,bool)> = Map.new()
+    let links: Map<u64,u64> = Map.new()
+    for i in 0..mem.rows.len() {
+        if !visible[i] { continue }
+        let .Some((key,sign)) = rule_key(mem.rows[i]) else { continue }
+        if latest.lookup(key) is .Some(last) {
+            if last.1 != sign {
+                links.insert(last.0,i)
+                links.insert(i,last.0)
+            }
+        }
+        latest.insert(key,(i,sign))
+    }
+    links
+}
+
+priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64) -> http.Response needs { std.sys.Fs } {
+    let budget = field(args,"token_budget")
+    let tokens = std.num.parse_u64(budget) ?? 0
+    if args.contains("token_budget") && (tokens < 16 || tokens > 1000000) { return error_reply(400,"invalid token_budget") }
+    let project = field(args, "project_id")
+    let limit = std.num.clamp(std.num.parse_u64(field(args,"limit")) ?? 10, 1, 50)
+    let unique: Set<str> = Set.new()
+    let size = mem.rows.len()
+    let scores: Vec<f64> = Vec.filled(size, 0.0)
+    let matched: Vec<u64> = Vec.filled(size, 0)
+    let visible = visible_notes(mem,project,now)
+    let count = 0u64
+    let avg = 0.0
+    for i in 0..size {
+        if visible[i] {
             count += 1
             avg += ix.lengths[i]
         }
@@ -154,10 +205,19 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         best[pos] = i
     }
     let results: Vec<Map<str, std.json.Value>> = []
+    let links: Map<u64,u64> = if std.sys.Fs.exists(std.path.join(dir,"check-contradictions")) ?? false {
+        rule_links(mem,visible)
+    } else { Map.new() }
     for i in best {
         let hit = mem.rows[i].clone()
         let similarity = if matched[i] > 0 { matched[i].to_f64()/unique.len().to_f64() } else { std.num.clamp(meaning[i],0.0,1.0) }
         hit.insert("similarity", std.json.Value.from_f64(similarity))
+        if links.lookup(i) is .Some(j) {
+            let detail = std.json.object()
+            for k in ["id","content","created_at"] { detail.push(k,string(field(mem.rows[j],k))) }
+            detail.push("relative",string(if j > i { "newer" } else { "older" }))
+            hit.insert("contradiction",std.json.ObjectBuilder.finish(move detail))
+        }
         results.push(move hit)
     }
     let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
@@ -205,6 +265,12 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
     mem.ix = index_notes(mem.rows)
     let out: Map<str, std.json.Value> = Map.new()
     out.insert("id",string(id.text()))
+    let i = mem.rows.len() - 1
+    if (std.sys.Fs.exists(std.path.join(dir,"check-contradictions")) ?? false) && rule_key(mem.rows[i]).is_some() {
+        let visible = visible_notes(mem,field(mem.rows[i],"project_id"),now)
+        let links = rule_links(mem,visible)
+        if links.lookup(i) is .Some(j) { out.insert("possible_contradiction",string(field(mem.rows[j],"id"))) }
+    }
     out.insert("stored",std.json.Value.from_u64(mem.rows.len()))
     out.insert("limit",std.json.Value.from_u64(50000))
     http.Response.json(200,out)

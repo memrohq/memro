@@ -35,7 +35,7 @@ import { readState, staleStatus, setConflicts as persistConflicts } from "./stat
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
-import { createSearch, embeddingQuery, relativeDay } from "./local-search.js";
+import { createSearch, embeddingQuery, relativeDay, opposingRule } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -106,7 +106,8 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
   // local indexes. Imported validity windows require a fresh clock check.
   const temporal = items.some(m => m.valid_from || m.valid_until);
   let lastRecall;
-  const index = createSearch({ immutable: true }); // remember replaces the array on every save
+  const checkRules = fs.existsSync(path.join(path.dirname(file), "check-contradictions"));
+  const index = createSearch({ immutable: true, checkRules }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
   // A save is acknowledged only once it is on disk: the new file is flushed before
   // it replaces the old one, and the folder after, so a crash keeps one or the other.
@@ -144,6 +145,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       if (blocksSecret(file, item)) return [400, { message: "Possible secret. Remove credentials before saving." }];
       const previous = items;
       const next = [...previous, item];
+      const conflict = checkRules && opposingRule(next, now());
       if (store) {
         const seq = store.insert(item);
         semantic?.added(seq);
@@ -151,7 +153,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       lastRecall = undefined;
       items = next;
       index.appended(previous, items);
-      return [200, { id: item.id, stored: items.length, limit: WARN_AT }];
+      return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget }) {
       if (needsSQLite()) return unavailable();
