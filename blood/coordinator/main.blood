@@ -55,6 +55,10 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--init" {
+            let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+            return if initialize(root) { 0 } else { 5 }
+        }
         if args.len() == 1 && args[0] == "--version" {
             std.sys.Stdio.write_out("memro-blood 1")?
             return 0
