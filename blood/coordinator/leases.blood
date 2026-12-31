@@ -146,7 +146,8 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64) 
     let owned = !fresh && field(s.leases[slot],"session") == who
     let matches = owned && (!body.contains("lease_id") || field(s.leases[slot],"id") == lease_id)
     if op == 3 || op == 4 {
-        if op == 3 && !matches { return error_reply(404,"lease absent or replaced") }
+        // Only an ID-less handoff may publish without a live lease.
+        if (op == 3 || body.contains("lease_id")) && !matches { return error_reply(404,"lease absent or replaced") }
         if op == 4 && !fresh && !matches { return error_reply(409,"different owner or lease") }
         if !fresh { let _ = s.leases.remove(slot) ?? Map.new() }
         if op == 4 {

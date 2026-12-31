@@ -142,6 +142,36 @@ test("release and handoff free the file, and the next claimer gets the note", ()
   assert.equal(next.handoff_from, "s1");
 });
 
+test("a delayed handoff cannot release a replacement or overwrite its summary", () => {
+  const c = createCoordinator();
+  const a = { resource: "r/x.js", session_id: "A" };
+  const b = { ...a, session_id: "B" };
+  const claim = who => call(c, "POST /coordination/claim", who)[1];
+  const old = claim(a).lease_id;
+  assert.equal(call(c, "POST /coordination/release", { ...a, lease_id: old })[0], 200);
+  const current = claim(a).lease_id;
+  assert.notEqual(current, old);
+  const stale = { ...a, lease_id: old, summary: "obsolete" };
+  assert.equal(call(c, "POST /coordination/handoff", stale)[0], 404);
+  assert.equal(claim(b).granted, false);
+  assert.equal(claim(a).lease_id, current);
+  assert.equal(call(c, "POST /coordination/handoff", { ...a, lease_id: current, summary: "current" })[0], 200);
+  assert.equal(call(c, "POST /coordination/handoff", stale)[0], 404);
+  assert.equal(claim(b).handoff_summary, "current");
+});
+
+test("expired handoff IDs fail but intent-only handoffs need no lease", () => {
+  let now = 0;
+  const c = createCoordinator({ now: () => now });
+  const a = { resource: "r/x.js", session_id: "A" };
+  const [, lease] = call(c, "POST /coordination/claim", { ...a, ttl_seconds: 1 });
+  now = 1000;
+  assert.equal(call(c, "POST /coordination/handoff", { ...a, lease_id: lease.lease_id, summary: "expired" })[0], 404);
+  assert.deepEqual(c.snapshot().handoffs, []);
+  assert.equal(call(c, "POST /coordination/handoff", { ...a, summary: "intent only" })[0], 200);
+  assert.equal(call(c, "POST /coordination/claim", { ...a, session_id: "B" })[1].handoff_summary, "intent only");
+});
+
 test("memro release frees a file by the lease ID that active lists", () => {
   const c = createCoordinator();
   call(c, "POST /coordination/claim", { resource: "r/x.js", session_id: "s1" });

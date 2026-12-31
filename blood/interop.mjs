@@ -112,6 +112,28 @@ for (const mode of ["DELETE", "WAL"]) test("Node → Blood → SQLite and Node, 
   await start();
   assert.throws(() => guard.exec("BEGIN EXCLUSIVE"), /locked|busy/i);
   guard.close();
+  // #668. A stale explicit ID cannot consume a replacement or overwrite
+  // the next note. An absent ID still permits an intent-only handoff.
+  const a = { resource: "demo/total.js", session_id: "A" };
+  const b = { ...a, session_id: "B" };
+  const claim = who => call("/coordination/claim", who);
+  const stale = { ...a, lease_id: (await claim(a)).lease_id, summary: "obsolete" };
+  await call("/coordination/release", stale);
+  await call("/coordination/handoff", stale, 404);
+  const current = (await claim(a)).lease_id;
+  assert.notEqual(current, stale.lease_id);
+  await call("/coordination/handoff", stale, 404);
+  assert.equal((await claim(b)).granted, false);
+  assert.equal((await claim(a)).lease_id, current);
+  await call("/coordination/handoff", { ...a, lease_id: current, summary: "current" });
+  await call("/coordination/handoff", stale, 404);
+  assert.equal((await claim(b)).handoff_summary, "current");
+  const expiring = { ...a, resource: "demo/brief.txt", ttl_seconds: 1 };
+  const expired = (await claim(expiring)).lease_id;
+  await wait(1100);
+  await call("/coordination/handoff", { ...expiring, lease_id: expired, summary: "old" }, 404);
+  await call("/coordination/handoff", { ...expiring, summary: "intent only" });
+  assert.equal((await claim({ ...expiring, session_id: "B" })).handoff_summary, "intent only");
   assert.deepEqual((await call("/search?query=launch")).results.map(x => x.id), ["a"]);
   const { id } = await call("/memory", { content: "it's a café 水", project_id: "demo" });
   const after = verify(file);
