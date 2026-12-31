@@ -1,0 +1,43 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { openLightStore, sqliteAvailable } from "../src/light-store.js";
+import { audit } from "../src/memory-log.js";
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-log-"));
+  const store = openLightStore(path.join(dir, "local-memory.json"));
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  for (const content of ["sensitive one", "two"]) store.insert({ content });
+  return { dir, store, run: options => audit(dir, options) };
+}
+
+test("new notes need receipts, export flags and vectors leave the audited record intact", { skip: !sqliteAvailable() }, t => {
+  const { dir, store, run } = fixture(t);
+  assert.throws(() => run(), /initialize/);
+  const first = run({ append: true });
+  assert.equal(first.added, 2);
+  assert.equal(run().head, first.head);
+  store.db.exec("UPDATE notes SET exported=1");
+  assert.equal(run().head, first.head);
+  store.insert({ content: "three" });
+  assert.throws(() => run(), /unlogged/);
+  const next = run({ append: true, anchor: first.head });
+  assert.equal(next.added, 1);
+  assert.notEqual(next.head, first.head);
+  assert.throws(() => run({ anchor: "0".repeat(64) }), /anchor/);
+  assert.ok(!fs.readFileSync(path.join(dir, "memory-log.sqlite")).includes("sensitive one"));
+});
+
+for (const sql of ["UPDATE notes SET record='{}' WHERE seq=1", "DELETE FROM notes WHERE seq=2"])
+  test("never extends a changed history " + sql, { skip: !sqliteAvailable() }, t => {
+    const { store, run } = fixture(t);
+    run({ append: true });
+    store.db.exec(sql);
+    assert.throws(() => run({ append: true }), /changed|missing/);
+  });
