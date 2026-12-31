@@ -256,11 +256,11 @@ export async function run(raw, cfg, tool, budgetMs, guard = gitGuard) {
   const stamp = raw?.memro_event_at_ms;
   const input = mapped && { ...mapped, memro_event_at_ms:
     Number.isSafeInteger(stamp) && stamp > 0 && stamp <= received ? stamp : received };
-  if (input?.hook_event_name === "PermissionRequest") input.memro_approval = cfg ? await offerApproval(input, tool) : null;
+  if (!cfg?.messagesOnly && input?.hook_event_name === "PermissionRequest") input.memro_approval = cfg ? await offerApproval(input, tool) : null;
   const deadline = Date.now() + Math.floor((budgetMs ?? TOOL_EVENT_BUDGET_MS) * 0.8);
   const out = input ? await handleInBudget(input, cfg, tool, budgetMs) : null;
   const reply = adapter?.out ? adapter.out(input?.hook_event_name ?? raw.hookEventName, out) : out;
-  if (!input || !cfg) return reply;
+  if (!input || !cfg || cfg.messagesOnly) return reply;
   const session = sessionOf(input, tool);
   if (input.memro_approval) return remoteAnswer(input, cfg, tool, session);
   return guard(input, reply, { tool, session, deadline, command: commandOf(input), gitDirectory, wipes: GIT_WIPES,
@@ -1540,7 +1540,8 @@ function predictionNotices(messages, session) {
 
 // A null config peeks at predictions until their guidance is ready.
 function unread(intents, session, cfg, deferred = []) {
-  const mine = intents.filter((m) => m.resource === `inbox/${session}`);
+  const mine = intents.filter((m) => m.resource === `inbox/${session}` &&
+    (!cfg?.noInbox || coordination.isPrediction(m)));
   if (!mine.length) return [];
   const file = seenFile(session);
   const result = withReceiptLock(file, () => {
@@ -2096,6 +2097,18 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
   if (!cfg) return coordination.onPrompt(input, rulesOnly(input, tool), { session: sessionOf(input, tool) });
   reportTo = cfg;
   const session = sessionOf(input, tool);
+  if (cfg.messagesOnly) {
+    const cursorStop = tool === "cursor" && input.hook_event_name === "Stop" && !input.stop_hook_active;
+    if (!cursorStop && (tool === "cursor" || input.hook_event_name !== "UserPromptSubmit")) return null;
+    const messages = await fetchInbox(cfg, session);
+    if (deliverySignal?.aborted || !Array.isArray(messages)) return null;
+    const inbox = unread(messages.filter(m => m && !coordination.isPrediction(m)), session, cfg);
+    if (!inbox.length) return null;
+    const text = formatMessages(inbox, session);
+    if (cursorStop) return { decision: "block", reason: text };
+    return { ...terminalNotice(inbox, tool), inbox: text,
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text } };
+  }
   const event = input.hook_event_name;
   const eventAt = input.memro_event_at_ms ?? Date.now();
   if (input.memro_event_at_ms == null) input = { ...input, memro_event_at_ms: eventAt };
@@ -3196,7 +3209,10 @@ export async function main(stdin = process.stdin, stdout = process.stdout) {
       // For native adapters the hook process is our earliest clock. Reading
       // stdin or loading modules may take longer for one event than the next.
       raw.memro_event_at_ms ??= Math.trunc(performance.timeOrigin);
-      const out = await run(raw, loadConfig(), process.argv[2] || "claude-code");
+      const cfg = loadConfig();
+      if (cfg && process.argv[3] === "--messages-only") cfg.messagesOnly = true;
+      if (cfg && process.argv[3] === "--no-inbox") cfg.noInbox = true;
+      const out = await run(raw, cfg, process.argv[2] || "claude-code");
       if (out) stdout.write(JSON.stringify(out) + "\n");
     }
   } catch {
