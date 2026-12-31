@@ -13,7 +13,7 @@ memro-blood --init
 memro-blood --offline
 ```
 
-Keep the server in the foreground. In your client configuration use the same environment values, including the absolute profile directory. Use `memro-blood --mcp` for newline-delimited JSON-RPC. It offers remember, keyword recall, active work, claim and release with handoff receipts. Specify a project ID for recall, either in the environment or in the request. Set the same project ID in all clients sharing a scope. There is no embedding model bundled.
+Keep the server in the foreground. In your client configuration use the same environment values, including the absolute profile directory. Use `memro-blood --mcp` for newline-delimited JSON-RPC. It offers remember, keyword recall, active work, claim and release with handoff receipts. Without a project, recall returns only global notes. Set the same project ID in clients sharing a scope. There is no embedding model bundled.
 
 For a dedicated Claude workspace, install the native hooks below. Use an absolute workspace root with no trailing slash or path aliases. For Git, set `MEMRO_REPO` to the same repository prefix as the standard hook and work from its root. Without it the hook uses absolute paths. Unsupported inputs, paths outside the root, coordinator failures and competing owners deny the edit. Use one hook implementation per client to avoid duplicate claims.
 
@@ -44,3 +44,7 @@ The installer registers SessionStart, UserPromptSubmit, PreToolUse, PostToolUse,
 The Git guard warns about potentially destructive shell operations when peers have active work. It uses coordinator claims without invoking Git or running the command. It cannot inspect the actual index, reflogs, aliases, remote tips or other worktrees. Warnings are advisory. File-claim conflicts still deny edits.
 
 Wake is off by default. Set `MEMRO_WAKE_SECONDS` to 1–5 to let the Stop hook wait for an unread message for its own idle generation. A fixed notification asks Claude to check the inbox once per message batch. The hook never executes message text or drives another terminal. A stopped client outside that window receives no background injection. Use `inbox --read` to retrieve and acknowledge mail.
+
+## Lite MCP
+
+Run `memro-blood --mcp --tools=lite` against the running offline coordinator to expose only `remember` and `recall`. The default remains the five-tool profile. Lite recall returns up to three distinct matches by default. Use `limit` from 1 to 50 to request more. A response with `more: true` has further distinct matches. Each hit includes its ID, content and creation time when present. Global hits also include `scope: "global"`. Set `MEMRO_PROJECT` to include that project alongside global notes. Hooks handle coordination separately.

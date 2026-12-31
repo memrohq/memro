@@ -185,6 +185,25 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             if !project.is_empty() && field(mem.rows[i],"project_id") == project { scores[i] += 0.1 }
         }
     }
+    let distinct = field(args,"distinct") == "true"
+    let cap = if distinct { limit+1 } else { limit }
+    let winners: Map<str,u64> = Map.new()
+    if distinct {
+        for i in 0..size {
+            if scores[i] == 0.0 { continue }
+            let pair: Vec<str> = [field(mem.rows[i],"project_id"),display_content(field(mem.rows[i],"content"))]
+            let key = std.json.encode(pair)
+            let prev = winners.get(key) ?? size
+            if prev < size {
+                if scores[prev] > scores[i] || (scores[prev] == scores[i] && field(mem.rows[prev],"created_at") >= field(mem.rows[i],"created_at")) {
+                    scores[i] = 0.0
+                    continue
+                }
+                scores[prev] = 0.0
+            }
+            winners.insert(key,i)
+        }
+    }
     for offset in 0..size {
         let i = size - 1 - offset
         if scores[i] == 0.0 { continue }
@@ -195,8 +214,8 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             if scores[prior] == scores[i] && field(mem.rows[prior],"created_at") > field(mem.rows[i],"created_at") { break }
             pos -= 1
         }
-        if pos >= limit { continue }
-        if best.len() < limit { best.push(i) }
+        if pos >= cap { continue }
+        if best.len() < cap { best.push(i) }
         let j = best.len()-1
         while j > pos {
             best[j] = best[j-1]
@@ -209,6 +228,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         rule_links(mem,visible)
     } else { Map.new() }
     for i in best {
+        if results.len() == limit { break }
         let hit = mem.rows[i].clone()
         let similarity = if matched[i] > 0 { matched[i].to_f64()/unique.len().to_f64() } else { std.num.clamp(meaning[i],0.0,1.0) }
         hit.insert("similarity", std.json.Value.from_f64(similarity))
@@ -223,6 +243,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
     let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
     if tokens > 0 { return pack(results,tokens,if hybrid { mode } else { "" }) }
     let answer: Map<str, std.json.Value> = Map.new()
+    if distinct { answer.insert("more",.Bool(best.len() > limit)) }
     if hybrid || field(args,"mode") != "keyword" { answer.insert("search_mode",string(mode)) }
     if hybrid && meaning.is_empty() { answer.insert("notice",string("No compatible vectors. Using keyword search.")) }
     answer.insert("results", std.json.Value.parse(std.json.encode(results)) ?? return error_reply(500,"encoding"))

@@ -1,0 +1,55 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+priv fn display_content(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    for prefix in ["replaces ","supersedes "] {
+        if !lower.starts_with(prefix) { continue }
+        let end = prefix.len()+36
+        if text.len() <= end+2 || std.text.byte(text,end) != 58 { return text.clone() }
+        for i in prefix.len()..end {
+            if std.text.byte(text,i) > 127 { return text.clone() }
+        }
+        let _ = std.Uuid.parse(text[prefix.len()..end]) ?? return text.clone()
+        let rest = text[end+1..text.len()]
+        let start = rest.trim_start()
+        if !start.is_empty() && start.len() < rest.len() { return start.clone() }
+    }
+    text.clone()
+}
+
+priv fn lite_reply(reply: std.json.Value) -> std.json.Value {
+    let rows = reply.get("results") ?? return .Null
+    if !rows.is_array() { return .Null }
+    let output: Vec<Map<str,std.json.Value>> = []
+    for i in 0..rows.len() {
+        let r = rows.at(i) ?? return .Null
+        let global = note_field(r,"project_id").is_empty() || note_field(r,"scope") == "global"
+        let hit: Map<str,std.json.Value> = Map.new()
+        hit.insert("id",r.get("id") ?? r.get("memory_id") ?? return .Null)
+        hit.insert("content",string(display_content(note_field(r,"content"))))
+        let at = r.get("created_at") ?? .Null
+        if !at.is_null() { hit.insert("created_at",move at) }
+        if global { hit.insert("scope",string("global")) }
+        let warning = r.get("contradiction") ?? .Null
+        if !warning.is_null() { hit.insert("contradiction",move warning) }
+        if !(r.get("staleness") ?? .Null).is_null() {
+            for key in ["staleness","saved_by","saved_via","project_id"] {
+                let value = r.get(key) ?? .Null
+                if !value.is_null() { hit.insert(key.clone(),move value) }
+            }
+        }
+        output.push(move hit)
+    }
+    let out: Map<str,std.json.Value> = Map.new()
+    out.insert("results",std.json.Value.parse(std.json.encode(output)) ?? return .Null)
+    if (reply.get("more") ?? .Null) == .Bool(true) { out.insert("more",.Bool(true)) }
+    for key in ["notice","search_mode","fallback"] {
+        let value = reply.get(key) ?? .Null
+        if !value.is_null() { out.insert(key.clone(),move value) }
+    }
+    std.json.Value.parse(std.json.encode(out)) ?? .Null
+}
