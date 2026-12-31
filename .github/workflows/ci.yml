@@ -20,22 +20,12 @@ jobs:
   server:
     name: Server (Go)
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: memro
-          POSTGRES_PASSWORD: memro
-          POSTGRES_DB: memro
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U memro"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     defaults:
       run:
         working-directory: server
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-postgres
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
@@ -96,22 +86,12 @@ jobs:
   end-to-end:
     name: SDKs and MCP end to end
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: memro
-          POSTGRES_PASSWORD: memro
-          POSTGRES_DB: memro
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U memro"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       MEMRO_TEST_BASE_URL: http://localhost:8081
       MEMRO_TEST_API_LOG: /tmp/api.log # holds the sign-in codes the Hermes test needs
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-postgres
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
@@ -210,7 +190,8 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm test
-      - run: node --test --test-timeout=90000 --test-concurrency=8
+      - name: Run CLI tests and check temporary fixture cleanup
+        run: node scripts/test-clean.mjs
         working-directory: cli
         env:
           MEMRO_CONFORMANCE_DIR: ${{ runner.temp }}/memro-conformance

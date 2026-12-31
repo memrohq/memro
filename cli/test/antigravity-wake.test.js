@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,7 +11,7 @@ import { createRequire } from "node:module";
 import { wakeAntigravity } from "../src/cli.js";
 
 const require = createRequire(import.meta.url);
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-agy-wake-"));
+const home = tempDir("memro-agy-wake-");
 const dir = path.join(home, ".memro", "wake", "antigravity");
 const status = (over = {}) => ({ reason: "idle · memro", status: { tool: "antigravity", machine: os.hostname(),
   checkout: "/work/shop@" + os.hostname(), repo: "/work/shop", ...over } });
@@ -36,7 +37,7 @@ test("the extension only takes wakes for its own folders, and drops stale ones",
   Module._load = (req, ...rest) => (req === "vscode" ? {} : load(req, ...rest));
   let ext;
   try { ext = require("../../integrations/antigravity-wake/extension.js"); } finally { Module._load = load; }
-  const box = fs.mkdtempSync(path.join(os.tmpdir(), "memro-agy-ext-"));
+  const box = tempDir("memro-agy-ext-");
   const write = (name, body) => fs.writeFileSync(path.join(box, name), JSON.stringify(body));
   const now = Date.now();
   write("a.json", { folder: "/work/shop/sub", at: now });

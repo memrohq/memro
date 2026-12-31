@@ -905,6 +905,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
     fetchImpl,
     endSession: c.endSession,
     setConflicts(session, conflicts) {
+      if (closing) return;
       persistConflicts(session, conflicts);
       const claims = c.routes["GET /coordination/active"]({})[1].claims;
       const current = claims.find((item) => item.session_id === session && item.resource === `agents/${session}`);
@@ -1118,13 +1119,14 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
     clearInterval(updateTimer);
     clearInterval(homeTimer);
     stream?.controller.abort();
-    conflictMonitor.stop();
+    const drained = conflictMonitor.stop();
     startMessageWakeWorker.close?.();
     memory?.close();
     unlock();
     feed.close();
     server.close(after);
     server.closeIdleConnections?.();
+    return drained;
   }
   function checkForUpdate() {
     if (!restart || closing) return;

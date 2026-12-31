@@ -1,0 +1,33 @@
+name: Start test PostgreSQL
+description: Cache the pgvector image across hosted runners and wait for the mapped port
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      id: image
+      with:
+        path: ${{ runner.temp }}/pgvector.tar
+        key: pgvector-linux-x64-${{ hashFiles('.github/actions/test-postgres/action.yml') }}
+    - shell: bash
+      env:
+        CACHE_HIT: ${{ steps.image.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        # pgvector/pgvector:pg16, pinned so a cache miss uses the same image.
+        image=pgvector/pgvector@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+        if [[ "$CACHE_HIT" == true ]]; then
+          docker load -i "$RUNNER_TEMP/pgvector.tar"
+        else
+          docker pull "$image" || { sleep 5 && docker pull "$image"; }
+          docker tag "$image" memro-ci-pgvector:pg16
+          docker save -o "$RUNNER_TEMP/pgvector.tar" memro-ci-pgvector:pg16
+        fi
+        docker run --detach --rm --name memro-ci-postgres -p 127.0.0.1:5432:5432 \
+          -e POSTGRES_USER=memro -e POSTGRES_PASSWORD=memro -e POSTGRES_DB=memro \
+          memro-ci-pgvector:pg16
+        for attempt in {1..60}; do
+          if docker exec memro-ci-postgres pg_isready -h 127.0.0.1 -U memro -d memro; then exit 0; fi
+          sleep 1
+        done
+        docker logs memro-ci-postgres
+        exit 1

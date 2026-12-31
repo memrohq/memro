@@ -1,16 +1,16 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "../src/child.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { isolateGit } from "../test-support/git-env.js";
 import "../test-support/workspace-env.js";
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "memro-resolution-test-"));
+const root = tempDir("memro-resolution-test-");
 isolateGit(root);
 const home = path.join(root, "home");
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });

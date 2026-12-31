@@ -125,6 +125,7 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
+  assert.notEqual(port, 47817);
   const health = "http://127.0.0.1:" + port + "/health";
   try {
     // The CLI starts a detached grandchild. Wait for the CLI's exit, not EOF
@@ -134,9 +135,11 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
     try {
       const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
         { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
-          stdio: ["ignore", fd, "ignore"], timeout: 15000, signal: t.signal });
+          stdio: ["ignore", fd, "pipe"], timeout: 15000, signal: t.signal });
+      let diagnostic = "";
+      child.stderr.on("data", chunk => { diagnostic += chunk; });
       const [code, signal] = await once(child, "exit");
-      assert.equal(code, 0, "agent list exited with " + (signal || code));
+      assert.equal(code, 0, "agent list exited with " + (signal || code) + " " + diagnostic);
     } finally {
       fs.closeSync(fd);
     }
@@ -152,7 +155,10 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   } finally {
     fs.rmSync(path.join(state, "local.json"), { force: true });
     const deadline = Date.now() + 5000;
-    while (await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null)) {
+    for (;;) {
+      const response = await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+      if (!response) break;
+      await response.body?.cancel();
       assert.ok(Date.now() < deadline, "coordinator outlived its registration");
       await new Promise(resolve => setTimeout(resolve, 50));
     }

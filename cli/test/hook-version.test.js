@@ -18,7 +18,7 @@ function isolate(t) {
   process.env = { ...old, MEMRO_HOME: cwd, MEMRO_DISABLE_CONFLICT_SCAN: "1" };
   t.after(() => {
     process.env = old;
-    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10 });
   });
   fs.mkdirSync(path.join(cwd, ".memro"));
   fs.writeFileSync(path.join(cwd, ".memro", "local.json"), '{"enabled":false}');

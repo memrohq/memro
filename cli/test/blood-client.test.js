@@ -3,8 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "../src/child.js";
-import { setTimeout as wait } from "node:timers/promises";
-import { stopCoordinator } from "../test-support/coordinator.js";
+import { stopCoordinator, waitForCoordinator } from "../test-support/coordinator.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,10 +25,11 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
   });
   fs.mkdirSync(dir);
   const store = openLightStore(path.join(dir, "local-memory.json"));
-  for (const project_id of ["", "shop&tea", "private"]) {
-    store.insert({id:project_id || "global", project_id, content: "orbit 水 " + project_id, created_at:"2026-12-31T00:00:00Z"});
-  }
-  store.close();
+  try {
+    for (const project_id of ["", "shop&tea", "private"]) {
+      store.insert({id:project_id || "global", project_id, content: "orbit 水 " + project_id, created_at:"2026-12-31T00:00:00Z"});
+    }
+  } finally { store.close(); }
   const options = { encoding:"utf8", timeout:8000, cwd:home, env:{
     MEMRO_HOME:home,HOME:home,USERPROFILE:home,PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,
   }};
@@ -44,12 +44,7 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
       "import {serve} from " + src + "; await serve({port:0,cloud:null})"],
       {cwd:home,env:{...options.env,MEMRO_LOCAL_PORT:"0",MEMRO_KEYCHAIN:"off"},stdio:"ignore"});
     stops.push(()=>stopCoordinator(child));
-    for (let i=0;i<500;i++) {
-      settings = JSON.parse(fs.readFileSync(cfg,"utf8"));
-      if (settings.pid === child.pid) break;
-      await wait(20);
-    }
-    assert.equal(settings.pid,child.pid);
+    settings = await waitForCoordinator(child, cfg);
   }
   const {port, token} = settings;
   assert.ok(port > 0 && port !== 47817);

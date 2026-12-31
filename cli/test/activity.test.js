@@ -1,14 +1,14 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
-process.env.MEMRO_HOOKS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-activity-test-"));
+process.env.MEMRO_HOOKS_DIR = tempDir("memro-activity-test-");
 const { shareActivity } = await import("../src/hook.js");
 
 test("shareActivity posts prompt, step and reply lines, redacted, and pauses after a 403", async () => {

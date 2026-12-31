@@ -4,7 +4,7 @@
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { setTimeout as wait } from "node:timers/promises";
+import { waitForCoordinator } from "./coordinator.js";
 import { spawn } from "../src/child.js";
 import { ensureBackup } from "../src/local-fast.js";
 import { lightDatabase, openLightStore } from "../src/light-store.js";
@@ -31,11 +31,5 @@ export async function startBlood(home, failSave, stops, settings = {}) {
     await exit;
   };
   stops.push(crash);
-  for (let i = 0; i < 500; i++) {
-    const settings = JSON.parse(fs.readFileSync(cfg, "utf8"));
-    if (settings.pid === child.pid && child.pid) return { ...settings, crash };
-    if (child.exitCode !== null) throw Error("Blood startup failed: " + child.exitCode);
-    await wait(20);
-  }
-  throw Error("Blood startup timed out");
+  return { ...await waitForCoordinator(child, cfg), crash };
 }

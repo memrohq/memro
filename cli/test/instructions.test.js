@@ -1,10 +1,10 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import { BLOCK, PROJECT_BLOCK, START, upsertBlock, removeBlock, installInstructions, uninstallInstructions } from "../src/instructions.js";
@@ -32,7 +32,7 @@ test("the block stays well under Windsurf's 6,000-character limit", () => {
 });
 
 test("install keeps the user's file and permissions; uninstall restores it", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-rules-"));
+  const dir = tempDir("memro-rules-");
   const file = path.join(dir, "CLAUDE.md");
   fs.writeFileSync(file, mine, { mode: 0o644 });
   installInstructions(file);
@@ -48,7 +48,7 @@ test("install keeps the user's file and permissions; uninstall restores it", () 
 });
 
 test("a file Memro created holds only the block and is deleted on uninstall", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-rules-"));
+  const dir = tempDir("memro-rules-");
   const file = path.join(dir, "sub", "AGENTS.md");
   installInstructions(file);
   assert.equal(fs.readFileSync(file, "utf8"), BLOCK + "\n");
@@ -63,7 +63,7 @@ test("a file with the user's own Memro guidance is left in charge", async () => 
   assert.equal(hasOwnMemroGuidance(mine), false);
   assert.equal(hasOwnMemroGuidance(upsertBlock(mine)), false, "our own block does not count");
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-rules-"));
+  const dir = tempDir("memro-rules-");
   const file = path.join(dir, "CLAUDE.md");
   fs.writeFileSync(file, own);
   assert.equal(installInstructions(file), "kept-own");

@@ -3,17 +3,17 @@
 
 // --api, --local and --staging name the server, whatever account is saved, and
 // a saved key only ever goes to the server it was made for.
+import { tempDir } from "../test-support/temp.js";
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-api-flag-"));
+const home = tempDir("memro-api-flag-");
 process.env.MEMRO_HOME = process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");

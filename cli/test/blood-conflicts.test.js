@@ -61,6 +61,10 @@ test("one warning per definition at the projection limit",()=>{
 });
 
 test("live caller cases compare Node and standalone Blood, including untouched lines", async t => {
+  // Fixture parity must not depend on how much of a 60 ms scan a busy
+  // Windows runner can schedule. Keep the expiration cases relative to now.
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const { liveCallers } = await import("../src/symbol-conflicts.js");
   const fs = await import("node:fs");
   const os = await import("node:os");
