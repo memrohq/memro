@@ -58,3 +58,7 @@ const stored = await call(route);
 console.log(JSON.stringify({ observed: initial.assignment_revision, updated: changed.assignment_revision,
   final: stored.assignment_revision, owner: stored.assignee, state: stored.state, delivery, picked: Boolean(picked) }));
 assert.equal(delivery, false, "an ineligible task reached delivery");
+assert.equal(picked, null);
+assert.equal(stored.assignee, named ? "codex:other" : "any:codex");
+assert.equal(stored.state, named ? "ready" : "queued");
+assert.equal(stored.assignment_revision, changed.assignment_revision);

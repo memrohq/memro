@@ -15,8 +15,8 @@ changes leave the assignment version alone.
 
 The model compares the row-lock check against an independent dirty bit
 set on every ownership write since the request read its snapshot. It
-requires rejecting a stale request and accepting a current request. Both
-ready and queued rows are assignable. The search exhausts **422 states**.
+requires rejecting a stale request and accepting a current request. Manual assignments allow both
+ready and queued rows. The search exhausts **422 states**.
 It covers versioned requests. Manual unguarded updates, quota and worker
 attempts are outside this model.
 
@@ -33,14 +33,16 @@ attempts are outside this model.
 A separate model checks the boundary between selecting an eligible task
 and calling the delivery callback in [takeTask](../../cli/src/task-pickup.js).
 The session remains idle, opted in and within quota throughout. Owner
-or machine invalidation collapses to one bit. The control checks eligibility
-again at delivery. This is an idealized check, not a guarantee that two
-separate network requests are atomic.
+or machine invalidation collapses to one bit. The fixed named path checks eligibility in a final GET after the memory
+read (#672). The fixed pool path requires ready state under the assignment
+row lock (#673). Both deliver the resulting task. The model covers changes
+through that final read or write. A later change while a prompt is in
+transit remains outside the model.
 
-| Path | Current CLI | Control |
+| Path | Before fixes | Fixed |
 | --- | --- | --- |
-| Named | 9 states to a witness | 6 exhausted |
-| Pool | 13 states to a witness | 12 exhausted |
+| Named | 9 states to a witness | 7 exhausted |
+| Pool | 13 states to a witness | 11 exhausted |
 
 * [#665](https://github.com/memrohq/memro/issues/665) — list a named
   assignment, reassign it during the memory read, then deliver. The
@@ -48,12 +50,13 @@ separate network requests are atomic.
   owner was codex:other at revision 1 while codex:runner received the task.
 * [#666](https://github.com/memrohq/memro/issues/666) — list an open
   task, read it back, add an unfinished prerequisite, assign and deliver.
-  The dependency edit leaves revision 0 intact. The PUT succeeds at
-  revision 1 with state queued. The CLI still delivers its earlier copy.
+  The dependency edit leaves revision 0 intact. The old PUT succeeded at
+  revision 1 with state queued. The old CLI delivered its earlier copy.
 
-The known traces are pinned as negative controls. They fail the Blood
-test if they change unexpectedly. After a fix, update the modeled production
-path and retain the old behavior as a regression control.
+The original schedules remain negative controls. The replay now also
+checks the final owner, readiness and revision. The named task stays with
+codex:other at revision 1. The queued task stays with any:codex at revision
+0. Neither reaches the delivery callback.
 
 ## Optional Go and Node replay
 

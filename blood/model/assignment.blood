@@ -90,7 +90,7 @@ impl verify.Model<PickupState, PickupAction> for Pickup {
         if s.phase == 1 {
             out.push(.Reassign)
             out.push(.AddDependency)
-            if m.named { out.push(.Deliver) } else { out.push(.ReadBack) }
+            if m.named && !m.validate { out.push(.Deliver) } else { out.push(.ReadBack) }
         }
         if s.phase == 2 {
             out.push(.Reassign)
@@ -107,16 +107,16 @@ impl verify.Model<PickupState, PickupAction> for Pickup {
             .AddDependency => { n.ready = false },
             .ReadBack => {
                 if s.changed || !s.ready { return .None }
-                n.phase = 2
+                n.phase = if m.named { 3 } else { 2 }
             },
             .Put => {
                 // Owner or machine changes invalidate the revision. Adding
                 // a prerequisite only changes the state to queued.
-                if s.changed { return .None }
+                if s.changed || (m.validate && !s.ready) { return .None }
                 n.phase = 3
             },
             .Deliver => {
-                if m.validate && (s.changed || !s.ready) { return .None }
+                // Delivery uses the validated read or write response.
                 n.stale_start = s.changed || !s.ready
                 n.phase = 4
             },
@@ -134,7 +134,7 @@ test "assignment revisions fence retries" {
     let _ = dbg(result.space.states_len())
 }
 
-test "assignment delivery must still be eligible" {
+test "assignment delivery requires an eligible final read or write" {
     for named in [true, false] {
         for validate in [false, true] {
             let sp = verify.spec<Pickup, PickupState, PickupAction>(Pickup { named, validate })
