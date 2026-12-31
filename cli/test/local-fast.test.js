@@ -102,3 +102,22 @@ test("local on --fast and local off use one SQLite store and preserve vectors", 
   assert.equal(reopened.db.prepare("SELECT hex(embedding) AS bytes FROM vectors").get().bytes, "0000803F");
   reopened.close();
 });
+
+test("an installed hook falls back to Node if the fast executable disappears", { skip: !sqliteAvailable() }, async t => {
+  const dir = profile(t);
+  const net = await import("node:net");
+  const socket = net.createServer();
+  await new Promise(resolve => socket.listen(0, "127.0.0.1", resolve));
+  const { port } = socket.address();
+  await new Promise(resolve => socket.close(resolve));
+  assert.notEqual(port, 47817);
+  fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
+  fs.writeFileSync(localFile(), JSON.stringify({ engine: "blood", enabled: true, port }));
+  const child = trackCoordinator(t, spawn(process.execPath, [fileURLToPath(new URL("../src/local.js", import.meta.url))],
+    { cwd: dir, stdio: "inherit", env: { HOME: process.env.HOME, USERPROFILE: process.env.HOME, MEMRO_HOME: process.env.HOME,
+      MEMRO_KEYCHAIN: "off", MEMRO_LOCAL_PORT: String(port), PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } }));
+  for (let i = 0; i < 500 && readLocal().pid !== child.pid; i++) await wait(10);
+  assert.equal(readLocal().pid, child.pid);
+  assert.equal(readLocal().engine, undefined);
+  assert.throws(() => acquireWriter(dir), /writer lock/);
+});
