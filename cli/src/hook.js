@@ -661,7 +661,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     gitFresh ? Number(previous.commit_count || 0) : sameRoot && previous.start_commit
       ? gitAsync(cwd, "rev-list", "--count", `${previous.start_commit}..HEAD`).then(Number) : 0,
     changedStale ? changedSnapshotAsync(cwd, headProbe, details.switched)
-      : { files: previous.checkout_files || previous.changed_files || [], mergeBase: previous.symbol_merge_base },
+      : { files: previous.checkout_files || previous.changed_files || [], committed: previous.checkout_committed, mergeBase: previous.symbol_merge_base },
   ]);
   const branch = String(branchResult).slice(0, 120);
   const head = headResult;
@@ -673,7 +673,9 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   const repoId = shareIntents ? (sameRoot ? previous.repo_id || "" : fastEvent ? "" : repoIdentity(cwd)) : "";
   sessionRepoIDs.set(session, repoId);
   sessionRepoNames.set(session, repoName);
-  const changed = ownChanges(snapshot.files, session, checkout, snapshot.mergeBase);
+  const committed = new Set(snapshot.committed);
+  const changed = ownChanges(snapshot.files, session, checkout, snapshot.mergeBase)
+    .map(file => committed.has(file.path) ? { ...file, committed: true } : file);
   const symbols = symbolStatus({ cwd: statusCwd, mergeBase: snapshot.mergeBase, head, shared: shareIntents,
     start: state === "working" ? undefined : null });
   const changedAt = changedStale ? now : Number(previous.changed_files_at || 0);
@@ -743,10 +745,8 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     machine: status.machine, platform: status.platform, hook: status.hook, ...(quota ? { quota } : {}),
     ...(parentSession ? { parent_session: parentSession } : {}) };
   const files = [];
-  // changedRanges already covers uncommitted and unpushed paths relative to
-  // the selected merge-base, so reuse it for the legacy tag instead of doing
-  // another branch/diff/status walk on every hook event.
-  const legacyFiles = shareIntents ? changed.map((file) => file.path) : [];
+  // Legacy readers treat every tagged path as an active edit.
+  const legacyFiles = shareIntents ? changed.filter(file => !file.committed).map(file => file.path) : [];
   for (const file of legacyFiles.slice(0, 60)) {
     const encoded = encodeURIComponent(file);
     if (files.length >= 40 || files.join(",").length + encoded.length > 1400) break;
@@ -764,7 +764,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
     active_roots: roots, herdr_fallback: herdrFallback,
     start_commit: startCommit, base_commit: baseCommit, head_commit: head, commit_count: commits,
     git_status_cwd: statusCwd, git_status_at: gitFresh ? previous.git_status_at : now, repo_id: repoId,
-    checkout_files: snapshot.files, changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
+    checkout_files: snapshot.files, checkout_committed: snapshot.committed, changed_files: changed, changed_files_at: snapshot.error ? 0 : changedAt, changed_files_cwd: statusCwd, symbol_merge_base: snapshot.mergeBase,
     test: tests, quota, quota_windows: quotaWindows, ...(details.summary ? { summary: String(details.summary).slice(0, 400) } : {}) });
   // A process killed during the request cannot run a catch handler.
   // Only clear the retry flag once this exact status was acknowledged.

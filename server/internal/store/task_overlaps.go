@@ -37,7 +37,8 @@ type taskAgentStatus struct {
 	Branch  string `json:"branch"`
 	Machine string `json:"machine"`
 	Changed []struct {
-		Path string `json:"path"`
+		Path      string `json:"path"`
+		Committed bool   `json:"committed"`
 	} `json:"changed_files"`
 }
 
@@ -324,7 +325,7 @@ func (s *Store) TaskOverlaps(ctx context.Context, scope, repo, title string, pat
 				w.branch = strPtr(status.Branch)
 			}
 			for _, file := range status.Changed {
-				if w.repo == repo {
+				if !file.Committed && w.repo == repo {
 					if p := normalizeTaskPath(repo, file.Path); p != "" {
 						w.paths[p] = struct{}{}
 					}
