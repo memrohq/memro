@@ -134,6 +134,11 @@ jobs:
           blood --frozen check
           blood --frozen run -- "$MEMRO_BLOOD_FAULT_BINARY"
           blood --frozen test --engine native --show-output
+      - name: Check local save filtering on both engines
+        run: |
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext" node --test cli/test/local-secrets.test.js
       - name: Verify both engines under the CLI durability tests
         timeout-minutes: 4
         run: |

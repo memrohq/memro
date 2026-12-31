@@ -22,6 +22,7 @@ import { fitRecallBudget } from "./recall-budget.js";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { blocksSecret } from "./memory-secrets.js";
 import { accountConfig, readCredentials } from "./keychain.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
@@ -139,6 +140,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
         content: text, memory_type: String(type).slice(0, 40),
         project_id: String(project || "").slice(0, 200), created_at: new Date(now()).toISOString() };
+      if (blocksSecret(file, item)) return [400, { message: "Possible secret. Remove credentials before saving." }];
       const previous = items;
       const next = [...previous, item];
       if (store) {

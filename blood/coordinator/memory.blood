@@ -153,6 +153,11 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
     row.insert("created_at",string(iso(now)))
     if body.contains("saved_by") { row.insert("saved_by",string(field(body,"saved_by"))) }
     if (try std.Uuid.parse(field(body,"session_id"))) is .Ok { row.insert("session_id",string(field(body,"session_id"))) }
+    if std.sys.Fs.exists(std.path.join(dir,"scan-secrets")) ?? true {
+        for key in ["content","project_id","saved_by","memory_type"] {
+            if has_secret(field(row,key)) { return error_reply(400,"Possible secret. Remove credentials before saving.") }
+        }
+    }
     if !insert_note(dir, std.json.encode(row)) {
         // On an ambiguous commit, rebuild from SQLite on restart.
         mem.poisoned = true
