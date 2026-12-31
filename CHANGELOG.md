@@ -21,7 +21,7 @@ This release includes `memro-cli` 0.1.24.
 
 ### Experimental Blood tools
 
-- Opt in with `memro local on --fast`. The CLI verifies the coordinator binary and backs up the shared SQLite store before switching. Node remains the default. Run `memro local on` to switch back. [#663](https://github.com/memrohq/memro/pull/663) [#676](https://github.com/memrohq/memro/pull/676) [#709](https://github.com/memrohq/memro/pull/709)
+- Opt in with `memro local on --fast`. The CLI verifies the coordinator binary. On the first switch to fast mode, it backs up the shared SQLite store. Later switches reuse that original snapshot. Node remains the default. Run `memro local on` to switch back. [#663](https://github.com/memrohq/memro/pull/663) [#676](https://github.com/memrohq/memro/pull/676) [#709](https://github.com/memrohq/memro/pull/709)
 - Experimental tools include a standalone offline binary, native status and recall commands, a faster edit hook with Node fallback and local vector ranking. The Blood coordinator and standalone client restrict networking to loopback. [#690](https://github.com/memrohq/memro/pull/690) [#680](https://github.com/memrohq/memro/pull/680) [#682](https://github.com/memrohq/memro/pull/682) [#686](https://github.com/memrohq/memro/pull/686) [#715](https://github.com/memrohq/memro/pull/715)
 - Optional checks flag likely credentials before local saves and check staged files against ownership and project rules. The memory receipt tool can verify a complete offline JSON export against a separately saved final receipt before import. [#677](https://github.com/memrohq/memro/pull/677) [#685](https://github.com/memrohq/memro/pull/685) [#687](https://github.com/memrohq/memro/pull/687) [#717](https://github.com/memrohq/memro/pull/717)
 
