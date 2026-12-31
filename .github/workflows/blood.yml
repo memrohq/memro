@@ -113,6 +113,14 @@ jobs:
             dirname "$(find "$PWD/compiler" -name blood -type f -print -quit)" >> "$GITHUB_PATH"
             command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
           fi
+      - name: Compare native symbol conflicts with Node
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          export MEMRO_CONFLICT_TEST_BINARY="$RUNNER_TEMP/memro-conflicts$ext"
+          (cd blood/conflicts && blood --frozen check && blood --frozen build --release -o "$MEMRO_CONFLICT_TEST_BINARY")
+          node --test cli/test/blood-conflicts.test.js
       - name: Check and test both packages
         run: |
           set -euo pipefail

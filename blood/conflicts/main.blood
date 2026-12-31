@@ -1,0 +1,57 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace conflicts
+
+@derive(std.Json)
+priv struct Card {
+    who: str, repo: str, id: str, branch: str, head: str,
+    changes: Vec<Vec<str>>, uses: Vec<Vec<str>>
+}
+
+// Operate on published symbol metadata only. Index each caller once and
+// use the old path and name already resolved by the status projection.
+priv fn compare(source: Card, caller: Card, mut out: Vec<Vec<str>>) {
+    let same: Set<str> = Set.new()
+    let exact: Set<str> = Set.new()
+    let unknown: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for d in caller.changes {
+        if d.len() == 3 && !d[2].is_empty() { let _ = same.insert(std.json.encode(d)) }
+    }
+    for u in caller.uses {
+        if u.len() != 2 { continue }
+        let _ = names.insert(u[0].clone())
+        if u[1].is_empty() { let _ = unknown.insert(u[0].clone()) }
+        else { let _ = exact.insert(std.json.encode(u)) }
+    }
+    for d in source.changes {
+        if d.len() != 3 || !names.contains(d[0]) || same.contains(std.json.encode(d)) { continue }
+        let pair: Vec<str> = [d[0].clone(),d[1].clone()]
+        let key = std.json.encode(pair)
+        if !seen.insert(key.clone()) { continue }
+        let contract = d[0].starts_with("env:") || d[0].starts_with("route:") || d[0].starts_with("column:") || d[0].starts_with("table:")
+        let weak = unknown.contains(d[0])
+        let strong = exact.contains(key) || (contract && weak)
+        if strong || weak || d[1].is_empty() {
+            out.push([source.who.clone(),caller.who.clone(),d[0].clone(),d[1].clone(),if strong { "high" } else { "low" }])
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(4194304)?
+        let cards = std.json.decode_bytes<Vec<Card>>(data.view_of()) ?? return 2
+        let out: Vec<Vec<str>> = []
+        if cards.len() > 1 {
+            for i in 1..cards.len() {
+                compare(cards[0],cards[i],mut out)
+                compare(cards[i],cards[0],mut out)
+            }
+        }
+        std.sys.Stdio.write_out(std.json.encode(out))?
+        0
+    }
+}

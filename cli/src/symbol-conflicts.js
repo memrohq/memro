@@ -1,6 +1,11 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "./child.js";
+import { memroHome } from "./home.js";
+
 // Input is the capped projection published by symbol-status.js. Do not send
 // task text, source code or full claim objects to the optional matcher.
 export function evidence(active, session) {
@@ -11,12 +16,12 @@ export function evidence(active, session) {
         ["finished","stopped","crashed"].includes(s.state)) continue;
     const changed = Array.isArray(s.changed_symbols) ? s.changed_symbols : [];
     const used = Array.isArray(s.used_symbols) ? s.used_symbols : [];
-    const changes = changed.slice(0,100).filter(d => d?.name && (d.contract_changed || d.previous_name || d.removed || d.renamed)).map(d =>
+    const changes = changed.slice(0,200).filter(d => d?.name && (d.contract_changed || d.previous_name || d.removed || d.renamed)).map(d =>
       [d.previous_name || d.name, d.previous_file || d.file || "", !d.previous_name && !d.previous_file &&
         !d.removed && !d.renamed && /^[a-f0-9]{32}$/.test(d.contract_id || "") ? d.contract_id : ""]);
-    const uses = used.slice(0,100).filter(u => u?.name).map(u => [u.name, u.file || ""]);
+    const uses = used.slice(0,200).filter(u => u?.name).map(u => [u.name, u.file || ""]);
     cards.push({who, repo:s.repo, id:claim.repo_id || s.repo_id || "", branch:s.branch,
-      head:s.symbols_head || "", changes, uses});
+      head:s.symbol_snapshot || "", changes, uses});
   }
   const self = cards.find(c => c.who === session);
   if (!self) return [];
@@ -48,4 +53,28 @@ export function nodeConflicts(cards) {
     check(other, cards[0]);
   }
   return out;
+}
+
+export function matchLocal(cards, file = path.join(memroHome(), ".memro", "bin",
+  process.platform === "win32" ? "memro-conflicts.exe" : "memro-conflicts")) {
+  if (cards.length < 2) return [];
+  try {
+    if (fs.lstatSync(file).isFile()) {
+      const raw = execFileSync(file, [], { input:JSON.stringify(cards), encoding:"utf8", timeout:150,
+        maxBuffer:1048576, env:{SystemRoot:process.env.SystemRoot}, stdio:["pipe","pipe","ignore"] });
+      const rows = JSON.parse(raw);
+      if (Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.length===5 &&
+        row.every(part=>typeof part==="string") && ["high","low"].includes(row[4]))) return rows;
+    }
+  } catch { /* absent binary or unsupported data, fall back to Node */ }
+  return nodeConflicts(cards);
+}
+
+// Agent-supplied text is bounded and kept on one line. This advisory must
+// never replace a lease refusal or cause the caller to skip a normal claim.
+export function symbolWarnings(active, session) {
+  const clean = value => String(value).replace(/[^a-zA-Z0-9_:.@/+~-]/g,"?").slice(0,120);
+  return matchLocal(evidence(active,session)).slice(0,3).map(([author,caller,name,file,rank]) =>
+    "Memro possible contract conflict (" + rank + "): " + clean(author) + " changed " +
+    clean(name) + (file ? " in " + clean(file) : "") + " used by " + clean(caller) + ". Verify the caller before landing.");
 }
