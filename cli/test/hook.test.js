@@ -177,6 +177,17 @@ test("a cold denied edit reads checkout metadata and origin once each", async (t
   assert.deepEqual(commands.sort(), ["remote", "rev-parse"]);
 });
 
+test("a newline in a separate Git directory cannot become a claim prefix", { skip: process.platform === "win32" }, async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "separate-"));
+  const metadata = path.join(TEST_DIR, "git\nmetadata");
+  execFileSync("git", ["init", "-q", "--separate-git-dir", metadata], { cwd });
+  execFileSync("git", ["remote", "add", "origin", "https://example.org/org/Demo.git"], { cwd });
+  serve(() => ({ granted: false, holder_session: "codex", intent: "refactor" }));
+  const out = await handle(edit("file.js", { cwd }), cfg);
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(fileClaims()[0].body.resource, "Demo/file.js");
+});
+
 test("editing a nested repo keeps the claim scoped to the session's origin", async () => {
   const cwd = fs.mkdtempSync(path.join(TEST_DIR, "outer-"));
   const nested = path.join(cwd, "inner");

@@ -312,13 +312,14 @@ export function sessionOf(input, tool = "claude-code") {
   return `${tool}:${shortSessionId(id, tool)}`;
 }
 
-const git = (cwd, ...args) => {
+const gitOutput = (cwd, ...args) => {
   try {
-    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim();
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
   } catch {
     return "";
   }
 };
+const git = (cwd, ...args) => gitOutput(cwd, ...args).trim();
 const gitAsync = (cwd, ...args) => new Promise((resolve) => execFile("git", args, {
   cwd: cwd || process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
   timeout: 1000, killSignal: "SIGTERM", windowsHide: true,
@@ -364,12 +365,14 @@ function repoLocation(dir) {
   let probe = existing;
   while (path.dirname(probe) !== probe && !fs.existsSync(path.join(probe, ".git"))) probe = path.dirname(probe);
   // Ask Git once from the exact directory spelling so short paths and
-  // symlinks get Git's prefix. At the root the final (empty) line is trimmed.
+  // symlinks get Git's prefix. Preserve the empty prefix at the root. An
+  // extra newline in either path must force separate, unambiguous probes.
   const hasGit = fs.existsSync(path.join(probe, ".git"));
-  const fields = hasGit ? git(existing, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--show-prefix").split(/\r?\n/) : [];
+  const fields = hasGit ? gitOutput(existing, "rev-parse", "--path-format=absolute",
+    "--show-toplevel", "--git-common-dir", "--show-prefix").split(/\r?\n/) : [];
   let [top = "", common = "", prefix = ""] = fields;
   // Older Git may echo an unknown option. Fall back for ambiguous lines too.
-  if (hasGit && (fields.length < 2 || fields.length > 3 || !path.isAbsolute(top) || !path.isAbsolute(common))) {
+  if (hasGit && (fields.length !== 4 || fields[3] !== "" || !path.isAbsolute(top) || !path.isAbsolute(common))) {
     top = git(probe, "rev-parse", "--show-toplevel");
     common = top ? git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") : "";
     prefix = top ? git(existing, "rev-parse", "--show-prefix") : "";
