@@ -1,8 +1,8 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { fitRecallBudget } from "./recall-budget.js";
-export { fitRecallBudget };
+import { fitSearchBudget } from "./recall-budget.js";
+export { fitRecallBudget } from "./recall-budget.js";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHmac, createHash } from "node:crypto";
@@ -163,7 +163,7 @@ async function request(route, body, budget) {
       data.search_mode = "keyword";
       data.notice ??= "Local query model or compatible vectors unavailable. Using keyword search.";
     }
-    return { ...data, _semantic: true };
+    return data;
   }
   return responseData(route, res);
 }
@@ -231,19 +231,13 @@ async function call(name, args, session, available) {
     query: args.query, limit: String(limit), project_id: project_id || session, ...(lite && { distinct: "true" }),
   }), undefined, lite ? undefined : args.token_budget);
   if (!project_id) found.results = found.results.filter(item => !item.project_id);
-  const semantic = found._semantic;
-  delete found._semantic;
-  if (lite) return { ...liteResults(found, limit), ...(semantic && { search_mode: found.search_mode }),
+  if (lite) return { ...liteResults(found, limit), ...(found.search_mode && { search_mode: found.search_mode }),
+    ...(found.fallback && { fallback: found.fallback }),
     ...(found.notice && { notice: found.notice }) };
   if (!args.token_budget) return found;
-  if (semantic) {
-    const mode = { search_mode: found.search_mode };
-    const extra = Buffer.byteLength(JSON.stringify(mode)) - 1;
-    return { ...fitRecallBudget(found.results, args.token_budget - extra / 4, found.budget_exceeded === true), ...mode };
-  }
   // Older coordinators and the local stack return an unpacked shortlist.
   // Re-check after project filtering, retaining any upstream omission warning.
-  return fitRecallBudget(found.results, args.token_budget, found.budget_exceeded === true);
+  return fitSearchBudget(found.results, args.token_budget, found, found.budget_exceeded === true);
 }
 
 export function liteResults(found, limit) {

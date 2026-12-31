@@ -21,7 +21,7 @@ import crypto from "node:crypto";
 import { verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import http from "node:http";
-import { fitRecallBudget } from "./recall-budget.js";
+import { fitSearchBudget } from "./recall-budget.js";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
@@ -165,14 +165,15 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       }
       const distinct = requested === "true";
       const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
-      const ranked = scores => {
+      const ranked = (scores, fallback) => {
         const results = index.rank(items, query, {
           project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct, explain: explain === "true", recent: recent === true,
         });
         const more = results.length > count;
         if (more) results.pop();
-        if (budget !== undefined) return [200, fitRecallBudget(results, Number(budget))];
-        return [200, { ...(scores && { search_mode: "hybrid" }), results, ...(distinct && { more }) }];
+        const meta = scores ? { search_mode: "hybrid" } : fallback ? { search_mode: "keyword", fallback } : {};
+        if (budget !== undefined) return [200, fitSearchBudget(results, Number(budget), meta)];
+        return [200, { ...meta, results, ...(distinct && { more }) }];
       };
       if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
       const topic = embeddingQuery(query);
@@ -184,8 +185,8 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         return Promise.resolve(structuredClone(lastRecall.result));
       }
       const size = items.length;
-      return semantic.scores(topic).then(scores => {
-        const result = ranked(scores);
+      return semantic.scores(topic).then(({ scores, fallback }) => {
+        const result = ranked(scores, fallback);
         if (generation && scores && generation === semantic.generation && size === items.length) {
           lastRecall = { generation, query, project, limit, distinct, budget, explain, result: structuredClone(result) };
         }

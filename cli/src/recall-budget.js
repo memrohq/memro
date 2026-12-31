@@ -1,6 +1,16 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+// At the 16-token minimum, keep the reason even if only a warning fits.
+export function fitSearchBudget(rows, budget, { search_mode, fallback }, exceeded = false) {
+  const meta = { ...(search_mode && { search_mode }), ...(fallback && { fallback }) };
+  if (Buffer.byteLength(JSON.stringify({ results: [], budget_exceeded: true, ...meta })) > budget * 4) {
+    delete meta.search_mode;
+  }
+  const extra = Object.keys(meta).length ? Buffer.byteLength(JSON.stringify(meta)) - 1 : 0;
+  return { ...fitRecallBudget(rows, budget - extra / 4, exceeded), ...meta };
+}
+
 // Count the complete compact JSON, including attribution, escaping and commas.
 // Never cut a fact in half: a later sentence may qualify or negate it.
 export function fitRecallBudget(rows, budget, exceeded = false) {
