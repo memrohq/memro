@@ -1,0 +1,46 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+// Instrument a throwaway tree. Fail on drift or ambiguous matches.
+priv fn patch(dir: str, name: str, needle: str, replacement: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "$name.blood")
+    let src = std.sys.Fs.read_text(path)?
+    if std.text.split(src, needle).len() != 2 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.write_atomic(path, std.text.replace(src, needle, replacement))?
+}
+
+priv fn pause(site: str) -> str {
+    "if std.sys.Fs.exists(std.path.join(dir, \"$site\")) ?? false {\n        save_bytes(std.path.join(dir, \"in-transaction\"), \"ready\") ?? return false\n        std.time.sleep(std.time.Duration { ns: 30000000000 })\n    }\n    "
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.os.Errno, std.sys.Nonzero } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let output = std.sys.Fs.resolve(args[0])?
+        let temp = std.r#test.TempDir.with_prefix("memro-faults")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for entry in std.sys.Fs.list("../coordinator")? {
+            if entry.name == "package.lock" || std.text.ends_with(entry.name, ".blood") {
+                let _ = std.sys.Fs.copy_file(std.path.join("../coordinator", entry.name), std.path.join(dir, entry.name))?
+            }
+        }
+        patch(dir, "store", "record: str) -> bool needs { std.sys.Fs }", "record: str) -> bool needs { std.sys.Fs, std.sys.Clock }")?
+        patch(dir, "memory", "needs { std.sys.Fs, std.sys.Random }", "needs { std.sys.Fs, std.sys.Random, std.sys.Clock }")?
+        let insert = "let count = db.exec_params("
+        patch(dir, "store", insert, "${pause("before-insert")}$insert")?
+        let commit = "let _ = db.exec(\"COMMIT\") ?? return false"
+        patch(dir, "store", commit, "${pause("pause")}$commit\n    ${pause("after-commit")}")?
+        let encode = "let buf = std.json.encode(data)"
+        patch(dir, "json", encode, "if std.sys.Fs.exists(\"$${file}.fail\") ?? false { return false }\n    $encode")?
+        let build = std.sys.command("blood")
+        build.args = ["--frozen","build","-o",output]
+        build.cwd = dir.clone()
+        build.stderr = .Inherit
+        let _ = std.sys.Process.run(build)?
+        0
+    }
+}

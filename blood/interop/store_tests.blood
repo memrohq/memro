@@ -1,0 +1,102 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace interop
+
+priv struct Snapshot { notes: Vec<str>, other: Vec<str> }
+
+// Hex encodings compare the exact bytes, including NULs and non-UTF8 vectors.
+priv fn snapshot(home: str, backup: bool = false) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let name = if backup { "local-memory.before-blood.sqlite" } else { "local-memory.sqlite" }
+    let file = std.path.join(home, ".memro/$name")
+    let sql: Vec<str> = ["PRAGMA integrity_check",
+        "SELECT 'n',seq,hex(record),exported FROM notes ORDER BY seq",
+        "SELECT 'v',seq,hex(model),hex(version),dims,hex(status),typeof(embedding),hex(embedding) FROM vectors ORDER BY model,version,seq",
+        "SELECT 'i',hex(digest) FROM imports ORDER BY digest"]
+    // An interrupted transaction can leave a hot journal. SQLite must be
+    // allowed to recover it before handing the file to read-only readers.
+    let cli = command(home,"sqlite3",["-batch","-bail",file.clone(),"PRAGMA query_only=ON; ${std.text.join(sql,";")}"])
+    let output = std.sys.Process.run(cli) ?? return .None
+    let rows = oracle(home,"rows",if backup { "backup" } else { "live" },std.json.encode(sql)) ?? return .None
+    if std.text.replace(std.text.trim(output.stdout),"\r\n","\n") != std.text.replace(rows,"\r\n","\n") { return .None }
+    let lines = std.text.lines(rows)
+    if lines.len() < 2 || lines[0] != "ok" { return .None }
+    let notes: Vec<str> = []
+    let other: Vec<str> = []
+    for i in 1..lines.len() {
+        if std.text.starts_with(lines[i],"n|") { notes.push(lines[i].clone()) } else { other.push(lines[i].clone()) }
+    }
+    let db = bsqlite.Database.open(file) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let result = db.query("SELECT record FROM notes ORDER BY seq") ?? return .None
+    if result.rows.len() != notes.len() { return .None }
+    for i in 0..notes.len() {
+        let data = result.rows[i].vals[0].as_str() ?? return .None
+        if std.text.split(notes[i],"|")[2] != std.enc.hex_str_in(data,.Upper) { return .None }
+    }
+    .Some(Snapshot { notes, other })
+}
+
+priv fn preserved(before: Snapshot, after: Snapshot, added: u64) -> bool {
+    if after.notes.len() != before.notes.len() + added || before.other != after.other { return false }
+    for i in 0..before.notes.len() {
+        if before.notes[i] != after.notes[i] { return false }
+    }
+    true
+}
+
+priv fn node_owns(home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cmd = command(home,"node",["oracle.mjs","serve"])
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped()) ?? return false
+    defer std.sys.IoChild.abort(move child)
+    let _ = ready(home,child.pid(),false) ?? return false
+    let result = std.sys.Process.run_status(offline(home)) ?? return false
+    result.status == .Code(3)
+}
+
+priv fn search(s: Server, term: str) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rows = call(s,"/search?query=$term").get("results") ?? return .None
+    if !rows.is_array() { return .None }
+    let ids: Vec<str> = []
+    for i in 0..rows.len() {
+        let id = field(rows.at(i) ?? return .None,"id")
+        if id.is_empty() { return .None }
+        ids.push(id)
+    }
+    .Some(ids)
+}
+
+priv fn restart(home: str, term: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let child = std.sys.spawn_io(offline(home),std.sys.SpawnOptions.piped()) ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    let s = ready(home,child.pid()) ?? return .None
+    search(s,term)
+}
+
+// Send a complete HTTP request without awaiting its reply. Kill only after
+// the selected instruction has been reached and check that no ACK escaped.
+priv fn crash(home: str, site: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let dir = std.path.join(home,".memro")
+    let marker = std.path.join(dir,"in-transaction")
+    if std.sys.Fs.exists(marker) ?? true { return false }
+    std.sys.Fs.write_atomic(std.path.join(dir,site),"") ?? return false
+    let child = std.sys.spawn_io(offline(home,true),std.sys.SpawnOptions.piped()) ?? return false
+    defer std.sys.IoChild.abort(move child)
+    let s = ready(home,child.pid()) ?? return false
+    let fd = std.sys.Net.connect(.localhost(s.port),.None) ?? return false
+    defer { std.sys.Net.close(move fd) ?? () }
+    let body = "{\"content\":\"uncommitted\"}"
+    let request = "POST /memory HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nContent-Type: application/json\r\nAuthorization: Bearer ${s.token}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(fd,request) ?? return false
+    for _ in 0..1000 {
+        if std.sys.Fs.exists(marker) ?? false {
+            std.sys.Process.kill(child.pid().to_u64(),std.sys.SIGKILL) ?? return false
+            let exit = child.wait_within(5000000000) ?? return false
+            if exit != .Some(.Signal(9)) { return false }
+            let bytes = std.bytes.Bytes.new()
+            return (std.sys.Net.recv_upto(fd,mut bytes,1) ?? 0) == 0
+        }
+        std.time.sleep(std.time.Duration { ns: 10000000 })
+    }
+    false
+}
