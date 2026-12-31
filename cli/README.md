@@ -148,6 +148,13 @@ so they never wait for inference.
 
 Check the saved search setting and index progress with `memro embeddings status`.
 It reads local files without contacting a provider or starting the coordinator.
+Run `memro embeddings rebuild` to regenerate vectors for the installed Light
+model or local Ollama. The command runs in the foreground and shows progress.
+It makes no downloads and refuses cloud providers. It needs temporary space
+for a second set of vectors. The previous index stays usable until the rebuild
+commits. If interrupted, rerun the command. Notes saved during the rebuild
+follow normal background indexing, and exported notes stay out of the rebuild.
+
 Use `memro embeddings use keywords` to stop using embeddings without removing
 notes, vectors or model files. A running Light coordinator watches for this
 change. Requests already in flight may finish.
