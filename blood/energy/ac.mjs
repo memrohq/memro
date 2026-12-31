@@ -4,6 +4,7 @@
 // AC experiment. Measure whole-machine load over complete sensor windows.
 // No elevated permissions, power setting changes, or raw device dumps.
 import assert from "node:assert/strict";
+import { schedule } from "./schedule.mjs";
 import { execFileSync } from "node:child_process";
 import { statfsSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,6 +34,8 @@ export function power(a,b) {
 
 if (resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   assert.ok(process.platform==="darwin" && process.argv[2]==="--measure-ac" && process.argv[3]);
+  const blocks=schedule(process.env.LOAD_ENGINE);
+  const driver=process.env.MEMRO_LOAD_AGENT?"blood-process":"node-inline";
   const runner=resolve(process.argv[3]);
   let current=sample();
   const initial=current.time;
@@ -42,19 +45,19 @@ if (resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
     await wait(1000);
     current=sample();
   }
-  for (const engine of ["node","blood","blood","node"]) {
+  for (const engine of blocks) {
     const start=current, at=performance.now();
     let rounds=0;
     do {
       const result=JSON.parse(execFileSync(process.execPath,[runner],{encoding:"utf8",timeout:55000,
         env:{...process.env,LOAD_ENGINE:engine,LOAD_COUNT:"30"}}));
-      assert.ok(result.engine===engine && result.count===30 && result.persisted===30 &&
+      assert.ok(result.driver===driver && result.engine===engine && result.count===30 && result.persisted===30 &&
         result.failed.length===0 && result.lost===0);
       rounds++;
       current=sample();
       assert.ok(performance.now()-at<220000,"Sensor stopped updating");
     } while (current.time-start.time<110);
-    console.log(JSON.stringify({engine,rounds,agents:rounds*30,elapsedMs:Math.round(performance.now()-at),
+    console.log(JSON.stringify({engine,driver,rounds,agents:rounds*30,elapsedMs:Math.round(performance.now()-at),
       ...power(start,current)}));
   }
 }

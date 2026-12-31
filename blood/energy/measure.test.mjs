@@ -22,3 +22,12 @@ test("AC power uses counter differences and rejects resets or stale windows",()=
   for (const invalid of [a,{...b,count:20},{...b,sum:50000},{...b,time:1000}])
     assert.throws(()=>power(a,invalid));
 });
+
+import { schedule } from "./schedule.mjs";
+
+test("single-engine runs preserve both blocks and reject unknown engines",()=>{
+  assert.deepEqual(schedule(),["node","blood","blood","node"]);
+  assert.deepEqual(schedule("node"),["node","node"]);
+  assert.deepEqual(schedule("blood"),["blood","blood"]);
+  assert.throws(()=>schedule("other"),/LOAD_ENGINE/);
+});

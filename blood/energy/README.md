@@ -1,8 +1,12 @@
 # Laptop energy comparison
 
+## Single-engine measurements
+
+For Node alone, use the updated #720 runner with `LOAD_ENGINE=node` and both binary variables unset. Both measurement commands will run two Node blocks with the inline driver. Use `LOAD_ENGINE=blood` to select only the fast coordinator with the same Node measurement harness and a specified binary. Without a filter the commands keep the four-block comparison. Compare measurements only with the same driver. The historical results used `blood-process`.
+
 ## Unplugged protocol
 
-Requires the item 25 runner (#720), its two compiled test binaries and an unplugged Mac with at least 20% charge. Set the same absolute binary paths as in blood/load. Run `node blood/energy/measure.mjs --measure blood/load/run.mjs 100`. Keep brightness and power mode fixed, close other apps and avoid sleep. Stop if the machine is needed for other work.
+The original comparison requires the item 25 runner (#720), its two compiled test binaries and an unplugged Mac with at least 20% charge. Set the same absolute binary paths as in blood/load. Run `node blood/energy/measure.mjs --measure blood/load/run.mjs 100`. Keep brightness and power mode fixed, close other apps and avoid sleep. Stop if the machine is needed for other work.
 
 Each block runs 100 fresh groups of 30 scripted agents. The order is Node, Blood, Blood, Node. Every group must pass its persistence and receipt audit. Sample battery current and voltage before and after each group, integrate discharge power over monotonic elapsed time with the trapezoid rule, and record start and end battery percentages. Compare watt-hours per equal amount of work. The reading covers the whole laptop, including clients, coordinator startup, background apps and sampling overhead. Sensor updates can lag, so keep all four blocks and repeat on another charge.
 

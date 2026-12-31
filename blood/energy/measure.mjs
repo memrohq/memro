@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { schedule } from "./schedule.mjs";
 import { execFileSync } from "node:child_process";
 import { statfsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -35,20 +36,22 @@ export function integrate(samples) {
 
 if (resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   assert.ok(process.platform==="darwin" && process.argv[2]==="--measure","macOS only, pass --measure");
+  const blocks=schedule(process.env.LOAD_ENGINE);
+  const driver=process.env.MEMRO_LOAD_AGENT?"blood-process":"node-inline";
   const runner=resolve(process.argv[3] || "blood/load/run.mjs");
   const rounds=Number(process.argv[4] || 100);
   assert.ok(Number.isSafeInteger(rounds) && rounds>=1 && rounds<=1000);
   // Equal work. Reverse order in the second pair to reduce time-order bias.
-  for (const engine of ["node","blood","blood","node"]) {
+  for (const engine of blocks) {
     const samples=[sample()];
     for (let i=0;i<rounds;i++) {
       const out=execFileSync(process.execPath,[runner],{encoding:"utf8",timeout:55000,
         env:{...process.env,LOAD_ENGINE:engine,LOAD_COUNT:"30"}});
       const result=JSON.parse(out);
-      assert.ok(result.engine===engine && result.count===30 && result.persisted===30 &&
+      assert.ok(result.driver===driver && result.engine===engine && result.count===30 && result.persisted===30 &&
         result.failed.length===0 && result.lost===0);
       samples.push(sample());
     }
-    console.log(JSON.stringify({engine,rounds,agents:rounds*30,...integrate(samples)}));
+    console.log(JSON.stringify({engine,driver,rounds,agents:rounds*30,...integrate(samples)}));
   }
 }
