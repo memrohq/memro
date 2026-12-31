@@ -10,7 +10,7 @@ priv fn runtime() -> str needs { std.sys.Process, std.sys.Env } {
     cmd.env = .Some(["PATH=$path","SystemRoot=$win"])
     cmd.timeout_ns = 3000000000
     cmd.args = ["-e","const [a,b]=process.versions.node.split('.').map(Number);let s=false;try{const db=new (require('node:sqlite').DatabaseSync)(':memory:');s=db.prepare('select 1 as n').get().n===1;db.close()}catch{}console.log(JSON.stringify({version:process.versions.node,recent:a>22||a===22&&b>=13,sqlite:s}))"]
-    let result = std.sys.Process.run(cmd) ?? return "Node unavailable. Check PATH or install Node 22.13+"
+    let result = std.sys.Process.run(cmd) ?? return "Node unavailable (optional for standalone Blood). Check PATH for Node mode"
     let row = std.json.Value.parse(result.stdout.trim()) ?? return "Node probe failed"
     let version = (row.get("version") ?? return "Node probe failed").as_str() ?? return "Node probe failed"
     if version.len() > 40 { return "Unexpected Node version" }

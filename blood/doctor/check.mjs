@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -22,6 +23,10 @@ test("doctor works without Node and rejects stale listeners without sending cred
     const env={HOME:home,USERPROFILE:home,MEMRO_HOME:home,SystemRoot:process.env.SystemRoot,PATH};
     const {stdout}=await promisify(execFile)(process.env.DOCTOR_BINARY,[],{cwd:home,env,timeout:6000});
     assert.ok(!stdout.includes(token));
+    const js=fileURLToPath(new URL("./diagnose.mjs",import.meta.url));
+    const node=await promisify(execFile)(process.execPath,[js],{cwd:home,env:{...env,PATH:home},timeout:6000});
+    assert.equal(node.stdout.trim().split(/\r?\n/).at(-1),stdout.trim().split(/\r?\n/).at(-1));
+    assert.ok(!node.stdout.includes(token));
     return stdout;
   };
   assert.match(await run(home),/Node unavailable.*\nMissing or invalid credentials/);
