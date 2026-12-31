@@ -64,8 +64,82 @@ export function audit(dir, { append = false, initialize = false, anchor } = {}) 
   }
 }
 
+// Offline import accepts a JSON array. Validate it with the standard parser,
+// then yield the original object bytes: re-encoding would erase changes to
+// spelling, whitespace, or duplicate fields. Only array separators are unbound.
+function* exportRecords(file) {
+  const bytes = fs.readFileSync(file);
+  let text, rows;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    rows = JSON.parse(text);
+  } catch {
+    throw Error("Invalid export JSON or UTF-8.");
+  }
+  if (!Array.isArray(rows) || rows.some(row => typeof row?.content !== "string" || !row.content.trim())) {
+    throw Error("Invalid export. Expected an array of memory records.");
+  }
+  // UTF-8 round trips exactly after strict decoding. Skip quoted braces
+  // and escaped quotes while tracking the outermost object boundaries.
+  let start, depth = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (quoted && text[i] === "\\") i++;
+    else if (text[i] === '"') quoted = !quoted;
+    else if (!quoted && text[i] === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (!quoted && text[i] === "}") {
+      depth--;
+      if (depth === 0) yield text.slice(start, i + 1);
+    }
+  }
+}
+
+// Unlike audit's prefix pin, the independently supplied head must be the
+// final receipt. Otherwise a shorter export and log could appear complete.
+export function verifyExport(file, receiptFile, trustedHead) {
+  if (typeof trustedHead !== "string" || !/^[a-f0-9]{64}$/.test(trustedHead)) {
+    throw Error("A trusted final SHA-256 head is required.");
+  }
+  // Only accept a standalone checkpoint. SQLite can create shared-memory
+  // sidecars even for a read-only connection to a WAL-mode database.
+  const fd = fs.openSync(receiptFile, "r");
+  try {
+    const header = Buffer.alloc(20);
+    if (fs.readSync(fd, header) !== header.length || header[18] !== 1 || header[19] !== 1) {
+      throw Error("Expected a standalone receipt database outside WAL mode.");
+    }
+  } finally { fs.closeSync(fd); }
+  const { DatabaseSync } = require("node:sqlite");
+  const log = new DatabaseSync(receiptFile, { readOnly: true });
+  try {
+    log.exec("PRAGMA trusted_schema=OFF");
+    const records = exportRecords(file);
+    let head = "0".repeat(64), count = 0;
+    for (const receipt of log.prepare("SELECT seq, head FROM receipts ORDER BY seq").iterate()) {
+      if (!Number.isSafeInteger(receipt.seq) || receipt.seq < 1) throw Error("Invalid receipt sequence.");
+      const record = records.next();
+      if (record.done) throw Error("Export is missing a logged memory.");
+      head = receiptHash(head, receipt.seq, record.value);
+      if (head !== receipt.head) throw Error("Export differs from receipt " + (count + 1) + ".");
+      count++;
+    }
+    if (!records.next().done) throw Error("Export has memories without receipts.");
+    if (!count || head !== trustedHead) throw Error("Export does not match the trusted final head.");
+    return { count, head };
+  } finally { log.close(); }
+}
+
 const script = fileURLToPath(import.meta.url);
-async function main([action, anchor, ...extra]) {
+async function main([action, ...args]) {
+  if (action === "verify-export") {
+    if (args.length !== 3) {
+      throw Error("Usage: node memory-log.js verify-export <export.json> <memory-log.sqlite> <trusted-final-head>");
+    }
+    console.log(JSON.stringify(verifyExport(...args)));
+    return;
+  }
+  const [anchor, ...extra] = args;
   if (extra.length || !["initialize", "append", "verify", "watch"].includes(action)) {
     throw Error("Usage: node memory-log.js initialize|append|verify|watch [trusted-head]");
   }
