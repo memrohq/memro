@@ -29,8 +29,69 @@ There is no discovery, automatic enrollment or service installation.
   paths. An unavailable authority cannot grant permission. Do not edit
   without a current confirmed claim. This version is cooperative, with no
   transparent interception of edits or automatic fallback to a local grant.
-  A lost reply means stop and check. Never replay queued operations.
+  A lost reply means stop and pair again. Never replay queued operations.
 * The [bounded team model](../blood/model/team.md) explores conflicting
   grants, revocation, replay, partitions and crash boundaries. Longer-lived
   membership, automatic hook routing, persistent invitation recovery and
   cross-network sync are outside this first version.
+
+## Try it
+
+Use the matching `memro-team-<runner>` artifact from the **Offline team
+claims** workflow on this reviewed commit. Check the included SHA256SUMS
+against the downloaded binary and make it executable on Unix. This is a
+test build. Neither engine starts the helper automatically.
+
+1. On the host, use a dedicated offline profile with this version of Node
+   Memro (`memro connect --offline`, then `memro local on`) or standalone
+   Blood (`memro-blood --init`, then `memro-blood --offline`). Keep that
+   profile offline. The coordinator stores normal claim history locally.
+   Run the helper with the same `MEMRO_HOME` if set. Older builds without
+   the offline health signal are refused.
+2. Pick the host's actual LAN IPv4 address, an unused port above 1023, and
+   an opaque project ID. On the host run
+   `memro-team host --listen 192.168.1.10:54903 --project shop`.
+   Only peers in that interface's private subnet are admitted. Allow the
+   chosen port on your private firewall only. Never forward it on a router.
+3. On another device on that subnet run
+   `memro-team join --address 192.168.1.10:54903 --project shop`.
+   The joining machine only needs the helper. Verify the displayed device
+   fingerprint with the host in person or over an authenticated channel.
+4. In the host terminal enter `invite ada DEVICE_FINGERPRINT`. Give the
+   resulting line privately to Ada to paste into the waiting client. It pins
+   the host certificate and expires after one use, ten minutes or three
+   incorrect codes from that device. Keep invitations out of shell arguments,
+   screenshots and shared terminal logs. Repeat with a different alias for
+   each device, including any host user who wants to join.
+5. Enter `claim src/main.go` on one client, then `claim src` on the other.
+   Expect `granted` then `blocked`. Use `active` to see shared claims,
+   `check src/main.go` to confirm ownership and `release src/main.go` to
+   let the second client retry. Only edit with a confirmed live grant.
+   Reissue the claim before the displayed expiry to renew (up to 60 seconds).
+   Keep clocks synchronized. Check alone never acquires a claim.
+
+Host commands are `revoke ada` and `quit`. Each request uses a fresh mutual
+TLS connection. Revocation denies further requests immediately and attempts
+to release the device's grants. On disconnect, failed release or host exit,
+outstanding claims may still block for up to 60 seconds. Quit closes the LAN
+listener. Start a new host after an interface change or 24 hours. Re-pair
+after ten minutes, a lost reply, or restart. No persistent keys or retries.
+A coordinator outage stops grants. A host restart invalidates all tickets.
+
+Use lowercase ASCII letters, digits, underscores and hyphens for IDs and
+aliases, starting with a letter (32 characters max, projects exclude
+`agents` and `plans`). Choose one spelling for each path. Use forward
+slashes and ASCII letters, numbers, dots, underscores and hyphens within
+components. No absolute paths, traversal or `.git`. One host supports 16
+devices with 32 live claims each. This does not resolve symlinks or case
+aliases. Local hooks on other devices do not participate automatically.
+
+## Development checks
+
+From `team/`, run `go test -race ./...` with `TEAM_NODE` and
+`TEAM_BLOOD_BINARY` set to absolute paths to Node 24 and the built Blood
+coordinator. CI sets both. Each engine runs in a disposable home with an
+empty executable search path and ephemeral loopback listeners. The tests
+exercise the actual TLS transport without opening a LAN port. The production
+address and subnet policies are tested separately. Use
+`go build -trimpath -o memro-team .` for a local development build.

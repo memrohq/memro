@@ -1,0 +1,98 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Offline team claims
+on:
+  pull_request:
+    paths: &sources
+      - 'team/**'
+      - 'go.work'
+      - 'blood/coordinator/**'
+      - 'cli/src/local.js'
+      - '.github/workflows/team.yml'
+  push:
+    branches: [main]
+    paths: *sources
+
+permissions:
+  contents: read
+
+jobs:
+  team:
+    name: Team on ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      GOWORK: 'off'
+      CGO_ENABLED: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset: macos-arm64.tar.gz
+            sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+          - os: ubuntu-24.04
+            asset: linux-x86_64.tar.gz
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: ubuntu-24.04-arm
+            asset: linux-arm64.tar.gz
+            sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - os: windows-2025
+            asset: windows-x86_64.zip
+            sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the verified Blood 0.0.28 release
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXPECTED: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url=https://github.com/anomalyco/blood/releases/download/v0.0.28
+          name="blood-0.0.28-$ASSET"
+          curl -fsSL --retry 3 "$url/SHA256SUMS.txt" -o sums
+          curl -fsSL --retry 3 "$url/$name" -o "$name"
+          grep -Fx "$EXPECTED  $name" sums > selected
+          if command -v sha256sum; then sha256sum -c selected; else shasum -a 256 -c selected; fi
+          mkdir compiler
+          if [[ "$name" == *.zip ]]; then
+            python -m zipfile -e "$name" compiler
+            dir=$(dirname "$(find "$PWD/compiler" -name blood.exe -type f -print -quit)")
+            cygpath -w "$dir" >> "$GITHUB_PATH"
+          else
+            tar -xzf "$name" -C compiler
+            dirname "$(find "$PWD/compiler" -name blood -type f -print -quit)" >> "$GITHUB_PATH"
+          fi
+      - name: Exercise both engines with isolated profiles and loopback listeners
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          export TEAM_NODE="$(node -p process.execPath)"
+          export TEAM_BLOOD_BINARY="$RUNNER_TEMP/memro-blood$ext"
+          (cd blood/coordinator && blood pkg fetch && blood --frozen build --release -o "$TEAM_BLOOD_BINARY")
+          cd team
+          go vet ./...
+          go test -count=1 -v ./...
+          go build -trimpath -o "memro-team$ext" .
+          if command -v sha256sum; then sha256sum "memro-team$ext" > SHA256SUMS; else shasum -a 256 "memro-team$ext" > SHA256SUMS; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memro-team-${{ matrix.os }}
+          path: |
+            team/memro-team*
+            team/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
