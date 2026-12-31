@@ -6,6 +6,7 @@ One memory across tools: what Hermes learns, Claude Code and Codex recall
 through MCP, and the reverse (#370). Skipped unless MEMRO_TEST_BASE_URL is set.
 """
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -91,7 +92,13 @@ def test_facts_cross_between_hermes_and_the_tool(mcp_url, account, client):
     assert saved["The staging database runs on port 6543"].memory_type == "semantic"
     assert saved["Ana prefers short answers"].memory_type == "profile"
     assert {m.metadata["source"] for m in saved.values()} == {"hermes"}
-    assert "6543" in call(mcp_url, key, client, "recall", query="staging database port")
+
+    def staging_memories():
+        # IDs and timestamps can contain the digits of either port.
+        result = call(mcp_url, key, client, "recall", query="staging database port")
+        return {row["content"] for row in json.loads(result)}
+
+    assert "The staging database runs on port 6543" in staging_memories()
     assert "short answers" in call(mcp_url, key, client, "recall", query="Ana prefers answers")
 
     # The tool learns: Hermes has it at its next turn.
@@ -104,6 +111,7 @@ def test_facts_cross_between_hermes_and_the_tool(mcp_url, account, client):
     hermes.on_memory_write("replace", "memory", "The staging database runs on port 7000",
                            {"previous_content": "The staging database runs on port 6543"})
     finish(hermes)
-    now = call(mcp_url, key, client, "recall", query="staging database port")
-    assert "7000" in now and "6543" not in now
+    now = staging_memories()
+    assert "The staging database runs on port 7000" in now
+    assert "The staging database runs on port 6543" not in now
     hermes.shutdown()
