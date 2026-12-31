@@ -1,0 +1,167 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// A desktop (1) and a paired laptop (2) contend for one path. Project B
+// uses the same path but only the desktop is enrolled there.
+@derive(Copy, Eq, Hash)
+priv struct SyncGrant {
+    owner: u8 = 0, ttl: u8 = 0, serial: u8 = 0, epoch: u8 = 1,
+    online: bool = true, paired: bool = true, other: bool = false, recovering: bool = false,
+    cached: u8 = 0, cached_epoch: u8 = 0, stale: bool = false,
+    edited: bool = false, renewed: bool = false, violation: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum DeviceOp { Claim(u8), Other, Edit, Renew, Tick, Link, Revoke, Restore, Reconcile }
+@derive(Copy)
+priv struct SingleAuthority { check_generation: bool }
+
+priv fn device_step(m: SingleAuthority, s: SyncGrant, op: DeviceOp) -> SyncGrant {
+    let n = s
+    n.edited = false
+    n.renewed = false
+    let connected = s.online && s.paired
+    let live = s.owner == 2 && s.ttl > 0
+    let matches = s.cached == s.serial && s.cached_epoch == s.epoch
+    match op {
+        .Claim(who) => {
+            if !s.recovering && s.ttl == 0 && s.serial < 2 && (who == 1 || connected) {
+                n.serial += 1
+                n.ttl = 2
+                n.owner = who
+                // Keep the first grant as a delayed request, even across
+                // a new grant to the very same device.
+                if who == 2 && s.cached == 0 {
+                    n.cached = n.serial
+                    n.cached_epoch = n.epoch
+                    n.stale = false
+                }
+            }
+        },
+        .Other => { n.other = !s.other },
+        .Edit => { n.edited = connected && live && matches },
+        .Renew => {
+            if connected && live && (matches || !m.check_generation) {
+                n.renewed = true
+                n.ttl = 2
+            }
+        },
+        .Tick => {
+            if s.ttl > 0 { n.ttl -= 1 }
+            if n.ttl == 0 {
+                n.owner = 0
+                if s.cached != 0 { n.stale = true }
+            }
+        },
+        .Link => { n.online = !s.online },
+        .Revoke => {
+            n.paired = false
+            if live { n.owner = 0; n.ttl = 0 }
+            n.stale = true
+        },
+        .Reconcile => { n.recovering = false },
+        .Restore => {
+            if s.epoch == 1 {
+                n.epoch = 2
+                n.recovering = true
+                n.owner = 0
+                n.ttl = 0
+                n.serial = 0
+                if s.cached != 0 { n.stale = true }
+            }
+        },
+    }
+    // Check grant transitions independently of the authority's token matcher.
+    if op is .Claim(who) {
+        if s.ttl > 0 && (n.owner != s.owner || n.serial != s.serial || n.ttl != s.ttl) { n.violation = true }
+        if (s.recovering || (who == 2 && !connected)) && n.serial != s.serial { n.violation = true }
+    }
+    if op == .Other {
+        if n.owner != s.owner || n.ttl != s.ttl || n.serial != s.serial { n.violation = true }
+    } else if n.other != s.other { n.violation = true }
+    n
+}
+
+impl verify.Model<SyncGrant, DeviceOp> for SingleAuthority {
+    fn init(_m: Self, mut out: Vec<SyncGrant>) { out.push(.{}) }
+    fn actions(_m: Self, _s: SyncGrant, mut out: Vec<DeviceOp>) {
+        out.push(.Claim(1))
+        out.push(.Claim(2))
+        out.push(.Other)
+        out.push(.Edit)
+        out.push(.Renew)
+        out.push(.Tick)
+        out.push(.Link)
+        out.push(.Revoke)
+        out.push(.Restore)
+        out.push(.Reconcile)
+    }
+    fn step(m: Self, s: SyncGrant, op: DeviceOp) -> Option<SyncGrant> {
+        .Some(device_step(m, s, op))
+    }
+    fn check(_m: Self, s: SyncGrant, mut broken: Vec<verify.FailureId>) {
+        if (s.edited || s.renewed) && (s.stale || !s.online || !s.paired || s.owner != 2) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("invalid device operation")))
+        }
+        if s.violation { broken.push(verify.FailureId.invariant("sync", .Custom("grant or project isolation"))) }
+        if s.owner == 2 && !s.paired {
+            broken.push(verify.FailureId.invariant("sync", .Custom("revoked grant")))
+        }
+    }
+}
+
+test "local sync rejects a stale device renewal after regrant" {
+    for check_generation in [false, true] {
+        let m = SingleAuthority { check_generation }
+        let result = verify.spec<SingleAuthority, SyncGrant, DeviceOp>(m).try_explore(.{})
+        dbg(check_generation)
+        dbg(result.space.states_len())
+        if result.verdict is .Violated { witness, .. } {
+            assert !check_generation
+            let .Trace { steps, .. } = witness else { assert false; return }
+            let expected: Vec<DeviceOp> = [.Claim(2), .Tick, .Tick, .Claim(2), .Renew]
+            assert steps == expected
+        } else {
+            result.verdict.assert_proved()
+            assert check_generation
+        }
+    }
+}
+
+test "local sync replay partitions revocation and expiry" {
+    let m = SingleAuthority { check_generation:true }
+    let s = device_step(m, .{}, .Claim(2))
+    assert device_step(m, s, .Edit).edited
+    let cut = device_step(m, s, .Link)
+    assert !device_step(m, cut, .Edit).edited
+    assert !device_step(m, cut, .Renew).renewed
+    assert device_step(m, cut, .Claim(1)).owner == 2
+    let expired = device_step(m, device_step(m, cut, .Tick), .Tick)
+    assert device_step(m, expired, .Claim(2)).owner == 0
+    let desktop = device_step(m, expired, .Claim(1))
+    let joined = device_step(m, desktop, .Link)
+    assert !device_step(m, joined, .Renew).renewed
+    assert device_step(m, joined, .Claim(2)).owner == 1
+    let revoked = device_step(m, s, .Revoke)
+    assert revoked.owner == 0 && device_step(m, revoked, .Claim(2)).owner == 0
+}
+
+test "local sync replay fences the old serial and the old authority epoch" {
+    let m = SingleAuthority { check_generation:true }
+    let s = device_step(m, .{}, .Claim(2))
+    let aged = device_step(m, s, .Tick)
+    assert device_step(m, aged, .Renew).ttl == 2
+    let next = device_step(m, device_step(m, aged, .Tick), .Claim(2))
+    assert next.serial != s.serial && next.owner == s.owner
+    assert !device_step(m, next, .Renew).renewed
+    let recovering = device_step(m, s, .Restore)
+    assert device_step(m, recovering, .Claim(1)).owner == 0
+    assert device_step(m, recovering, .Claim(2)).owner == 0
+    let restored = device_step(m, device_step(m, recovering, .Reconcile), .Claim(2))
+    assert restored.serial == s.serial && restored.epoch != s.epoch
+    assert !device_step(m, restored, .Renew).renewed
+    let both = device_step(m, s, .Other)
+    assert both.other && device_step(m, both, .Edit).edited
+    assert device_step(m, both, .Revoke).other
+}

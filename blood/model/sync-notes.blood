@@ -1,0 +1,244 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// Two devices each submit operation #1 on the same note at base revision
+// zero. The laptop edits. The desktop either edits or deletes. Device
+// identity distinguishes operation IDs even when the counters collide.
+@derive(Copy, Eq, Hash)
+priv struct Replicas {
+    selected: bool = false, online: bool = true, revoked: bool = false,
+    saved: bool = false, queued: bool = false, acknowledged: bool = false,
+    writing: bool = false, reply: bool = false,
+    laptop: u8 = 0, desktop: u8 = 0, sequence: u8 = 0,
+    left: bool = false, right: bool = false, deleted: bool = false,
+    reading: u8 = 0, cursor: u8 = 0, seen_left: bool = false,
+    seen_right: bool = false, tombstone: bool = false, regressed: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum ReplicaOp {
+    Select, Disconnect, Revoke, Queue, Send, Commit, LoseAck, ReceiveAck,
+    Desktop, Deliver(u8), Apply, AuthorityCrash, LaptopCrash
+}
+@derive(Copy)
+priv struct Replication { delete: bool, ordered: bool, atomic: bool }
+
+priv fn replicate(m: Replication, s: Replicas, op: ReplicaOp) -> Replicas {
+    let n = s
+    let allowed = s.selected && s.online && !s.revoked
+    match op {
+        .Select => { n.selected = true },
+        .Disconnect => { n.online = !s.online },
+        .Revoke => { n.revoked = true; n.writing = false; n.reply = false; n.reading = 0 },
+        .Queue => { if !s.acknowledged { n.saved = true; n.queued = true } },
+        .Send => {
+            if allowed && s.queued {
+                if s.laptop != 0 { n.reply = true }
+                else {
+                    n.writing = true
+                    if !m.atomic { n.reply = true }
+                }
+            }
+        },
+        .Commit => {
+            // Serialize against the current journal, even if the desktop
+            // committed after Send. A tombstone suppresses a base-zero edit.
+            if s.writing {
+                n.sequence += 1
+                n.laptop = n.sequence
+                n.left = !s.deleted
+                n.writing = false
+                n.reply = true
+            }
+        },
+        .Desktop => {
+            if s.desktop == 0 {
+                n.sequence += 1
+                n.desktop = n.sequence
+                if m.delete { n.deleted = true; n.left = false }
+                else { n.right = true }
+            }
+        },
+        .LoseAck => { n.reply = false },
+        .ReceiveAck => {
+            if allowed && s.reply {
+                n.acknowledged = true
+                n.queued = false
+                n.reply = false
+            }
+        },
+        .Deliver(seq) => {
+            if allowed && s.reading == 0 && seq <= s.sequence && (!m.ordered || seq == s.cursor + 1) {
+                n.reading = seq
+            }
+        },
+        .Apply => {
+            if s.reading != 0 {
+                if s.reading == s.laptop { n.seen_left = !s.tombstone }
+                else if m.delete { n.tombstone = true; n.seen_left = false }
+                else { n.seen_right = true }
+                if s.reading != s.cursor + 1 { n.regressed = true }
+                n.cursor = s.reading
+                n.reading = 0
+            }
+        },
+        // Only staged work and in-flight replies are volatile. The journal
+        // and receipt share a commit, as do the replica and its cursor.
+        .AuthorityCrash => { n.writing = false; n.reply = false },
+        .LaptopCrash => { n.reading = 0; n.reply = false },
+    }
+    n
+}
+
+impl verify.Model<Replicas, ReplicaOp> for Replication {
+    fn init(_m: Self, mut out: Vec<Replicas>) { out.push(.{}) }
+    fn actions(_m: Self, _s: Replicas, mut out: Vec<ReplicaOp>) {
+        out.push(.Select)
+        out.push(.Disconnect)
+        out.push(.Revoke)
+        out.push(.Queue)
+        out.push(.Send)
+        out.push(.Commit)
+        out.push(.LoseAck)
+        out.push(.ReceiveAck)
+        out.push(.Desktop)
+        out.push(.Deliver(1))
+        out.push(.Deliver(2))
+        out.push(.Apply)
+        out.push(.AuthorityCrash)
+        out.push(.LaptopCrash)
+    }
+    fn step(m: Self, s: Replicas, op: ReplicaOp) -> Option<Replicas> {
+        .Some(replicate(m, s, op))
+    }
+    fn check(m: Self, s: Replicas, mut broken: Vec<verify.FailureId>) {
+        let a = s.laptop != 0
+        let b = s.desktop != 0
+        let both = a && b
+        let count: u8 = if both { 2 } else if a || b { 1 } else { 0 }
+        if (s.acknowledged && !a) || s.saved != (s.queued || s.acknowledged) ||
+            count != s.sequence || (both && s.desktop == s.laptop) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("receipt or retry lost")))
+        }
+        if !s.selected && (a || s.cursor != 0) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("unselected note")))
+        }
+        if s.deleted != (m.delete && b) || s.left != (a && !s.deleted) || s.right != (b && !m.delete) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("lost sibling or resurrected note")))
+        }
+        // Reconstruct the entire committed prefix independently of Apply.
+        let x = a && s.laptop <= s.cursor
+        let y = b && s.desktop <= s.cursor
+        if s.regressed || s.cursor > s.sequence || s.tombstone != (m.delete && y) ||
+            s.seen_left != (x && !s.tombstone) || s.seen_right != (y && !m.delete) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("replica differs from journal prefix")))
+        }
+    }
+}
+
+test "local sync explores equal-base edits and deletion" {
+    for delete in [false, true] {
+        let m = Replication { delete, ordered:true, atomic:true }
+        let result = verify.spec<Replication, Replicas, ReplicaOp>(m).try_explore(.{})
+        dbg(result.space.states_len())
+        result.verdict.assert_proved()
+    }
+}
+
+test "local sync controls catch early receipts and cursor gaps" {
+    for ordered in [false, true] {
+        let m = Replication { delete:false, ordered, atomic:!ordered }
+        let result = verify.spec<Replication, Replicas, ReplicaOp>(m).try_explore(.{})
+        let .Violated { witness, .. } = result.verdict else { assert false; return }
+        let .Trace { steps, .. } = witness else { assert false; return }
+        let expected: Vec<ReplicaOp> = if ordered {
+            [.Select, .Queue, .Send, .ReceiveAck]
+        } else {
+            [.Select, .Desktop, .Deliver(1), .Apply, .Deliver(1), .Apply]
+        }
+        assert steps == expected
+    }
+}
+
+priv fn replay_sync(m: Replication, start: Replicas, ops: Vec<ReplicaOp>) -> Replicas {
+    let s = start
+    for op in ops { s = replicate(m, s, op) }
+    s
+}
+
+test "local sync replay retries after crashes before and after each commit" {
+    let m = Replication { delete:false, ordered:true, atomic:true }
+    let local = replay_sync(m, .{}, [.Queue, .Send, .Commit, .Desktop, .Deliver(1), .Apply])
+    assert local.queued && local.laptop == 0 && local.cursor == 0
+    let before = replay_sync(m, local, [.Select, .Send, .AuthorityCrash, .ReceiveAck])
+    assert before.queued && before.laptop == 0 && !before.acknowledged
+    let after = replay_sync(m, before, [.Send, .Commit, .AuthorityCrash, .ReceiveAck])
+    assert after.queued && after.laptop == 2 && after.sequence == 2
+    let lost = replay_sync(m, after, [.Send, .LoseAck, .ReceiveAck, .LaptopCrash])
+    assert lost.queued && !lost.acknowledged
+    let retried = replay_sync(m, lost, [.Send, .Commit, .ReceiveAck, .LaptopCrash])
+    assert retried.acknowledged && !retried.queued && retried.sequence == 2
+    let gap = replay_sync(m, retried, [.Deliver(2), .Apply, .Deliver(1), .LaptopCrash, .Apply])
+    assert gap.cursor == 0 && !gap.seen_left && !gap.seen_right
+    let first = replay_sync(m, gap, [.Deliver(1), .Apply, .LaptopCrash])
+    assert first.cursor == 1 && first.seen_right && !first.seen_left
+    assert replay_sync(m, first, [.Deliver(1), .Apply]) == first
+    let caught_up = replay_sync(m, first, [.Deliver(2), .Apply, .LaptopCrash])
+    assert caught_up.cursor == 2 && caught_up.seen_left && caught_up.seen_right
+    assert replay_sync(m, caught_up, [.Deliver(1), .Apply, .Deliver(2), .Apply]) == caught_up
+}
+
+test "local sync replay preserves siblings and makes deletion win in both orders" {
+    for delete in [true, false] {
+        let m = Replication { delete, ordered:true, atomic:true }
+        let start = replay_sync(m, .{}, [.Select, .Disconnect, .Queue, .Send, .Commit])
+        assert start.queued && start.sequence == 0
+        let sent = replay_sync(m, start, [.Disconnect, .Send])
+        let revoked = replay_sync(m, sent, [.Revoke, .Commit, .Send, .Desktop, .Deliver(1), .Apply])
+        assert revoked.laptop == 0 && revoked.cursor == 0
+        for order in [true, false] {
+            let ops: Vec<ReplicaOp> = if order { [.Desktop, .Commit] } else { [.Commit, .Desktop] }
+            let committed = replay_sync(m, sent, ops)
+            let end = replay_sync(m, committed, [.ReceiveAck, .Deliver(1), .Apply, .Deliver(2), .Apply])
+            assert end.sequence == 2 && end.cursor == 2 && end.acknowledged
+            assert end.tombstone == delete && end.deleted == delete
+            assert end.seen_left == !delete && end.seen_right == !delete
+            assert end.left == end.seen_left && end.right == end.seen_right
+        }
+    }
+}
+
+// The same note ID, device IDs and operation counters occur in two
+// projects. The enrollment must match the requested project before any
+// lookup, including a duplicate receipt lookup or cursor update.
+@derive(Copy, Eq, Hash)
+priv struct Projects { a: Replicas = .{}, b: Replicas = .{} }
+
+priv fn scoped(s: Projects, enrollment_b: bool, project_b: bool, op: ReplicaOp) -> Projects {
+    if enrollment_b != project_b { return s }
+    let n = s
+    let m = Replication { delete:project_b, ordered:true, atomic:true }
+    if project_b { n.b = replicate(m, s.b, op) } else { n.a = replicate(m, s.a, op) }
+    n
+}
+
+test "local sync replay isolates identical IDs in two projects" {
+    let pair: Projects = .{}
+    let ops: Vec<ReplicaOp> = [.Select, .Queue, .Send, .Desktop, .Commit, .ReceiveAck,
+        .Deliver(1), .Apply, .Deliver(2), .Apply]
+    for op in ops {
+        assert scoped(pair, true, false, op) == pair
+        assert scoped(pair, false, true, op) == pair
+        let first = scoped(pair, false, false, op)
+        assert first.b == pair.b
+        pair = scoped(first, true, true, op)
+        assert pair.a == first.a
+    }
+    assert pair.a.acknowledged && pair.b.acknowledged
+    assert pair.a.cursor == 2 && pair.b.cursor == 2
+    assert pair.a.seen_left && pair.a.seen_right && !pair.a.tombstone
+    assert pair.b.tombstone && !pair.b.seen_left && !pair.b.seen_right
+    let revoked = scoped(pair, false, false, .Revoke)
+    assert revoked.a.revoked && revoked.b == pair.b
+}
