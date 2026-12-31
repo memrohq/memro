@@ -24,6 +24,18 @@ priv fn percent(s: str) -> str {
     out
 }
 
+// Match the CLI's UUIDv5 URL namespace. Used for attribution, never as a credential.
+priv fn conversation(label: str) -> str {
+    let bytes = std.enc.hex_decode_vec("6ba7b8119dad11d180b400c04fd430c8") ?? return ""
+    let text: [u8] = "memro/session/$label"
+    for b in text { bytes.push(b) }
+    let digest = std.crypto.sha1(bytes.view_of())
+    digest[6] = (digest[6] & 15) | 80
+    digest[8] = (digest[8] & 63) | 128
+    let h = std.enc.hex_str(digest)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
 priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, session: str, project: str) -> std.json.Value needs { LocalClient } {
     let body: Map<str,std.json.Value> = Map.new()
     let who = if args.contains("holder_session") { field(args,"holder_session") } else { session.clone() }
@@ -33,7 +45,9 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
     if name == "get_active_work" { return LocalClient.exchange(server,"/coordination/active","") }
     if name == "remember" {
         body.insert("content",string(field(args,"content")))
-        body.insert("saved_by",string(who))
+        let label = if who.starts_with("mcp:") { session.clone() } else { who.clone() }
+        body.insert("saved_by",string(label))
+        body.insert("session_id",string(conversation(label)))
         body.insert("memory_type",string(field(args,"type")))
         body.insert("project_id",string(scope))
         return LocalClient.exchange(server,"/memory",std.json.encode(body))
@@ -42,6 +56,10 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
         let text = field(args,"query")
         if text.trim().is_empty() || scope.trim().is_empty() { return .Null }
         let route = "/search?query=${percent(text)}&project_id=${percent(scope)}"
+        if !args.contains("limit") {
+            let limit = std.num.clamp(number(args,"token_budget") / 30,10,50)
+            route.push("&limit=$limit")
+        }
         for key in ["limit","token_budget"] {
             if args.contains(key) { route.push("&$key=${number(args,key)}") }
         }
@@ -69,7 +87,7 @@ priv fn dispatch(server: Endpoint, name: str, args: Map<str,std.json.Value>, ses
 }
 
 priv fn tools_json() -> str {
-    "{\"tools\":[{\"name\":\"remember\",\"description\":\"Save a local note.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"maxLength\":10000},\"type\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"}},\"required\":[\"content\"],\"additionalProperties\":false}},{\"name\":\"recall\",\"description\":\"Find local notes by keyword.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"project_id\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":1000000}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"name\":\"get_active_work\",\"description\":\"List local claims.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"name\":\"claim_task\",\"description\":\"Claim a file or task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200}},\"required\":[\"resource\",\"intent\"],\"additionalProperties\":false}},{\"name\":\"release_task\",\"description\":\"Release a lease.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\"},\"holder_session\":{\"type\":\"string\"},\"lease_id\":{\"type\":\"string\"},\"handoff_id\":{\"type\":\"string\"}},\"required\":[\"resource\"],\"additionalProperties\":false}}]}"
+    "{\"tools\":[{\"name\":\"remember\",\"description\":\"Save a fact on this machine for later sessions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":10000},\"type\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":40},\"project_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200,\"description\":\"Set by hooks. Omit.\"},\"holder_session\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Set by hooks. Omit.\"}},\"required\":[\"content\"],\"additionalProperties\":false}},{\"name\":\"recall\",\"description\":\"Find local memories by keyword and, when configured, by meaning.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"project_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200,\"description\":\"Set by hooks. Omit.\"},\"token_budget\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":1000000,\"description\":\"Fit whole results in about N tokens (4 UTF-8 bytes each). Increase if budget_exceeded.\"}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"name\":\"get_active_work\",\"description\":\"List local agents, claims and intents.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"name\":\"claim_task\",\"description\":\"Claim a file or task on this machine.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\",\"minLength\":1},\"intent\":{\"type\":\"string\",\"minLength\":1},\"holder_session\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Set by hooks. Omit.\"},\"ttl\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200}},\"required\":[\"resource\",\"intent\"],\"additionalProperties\":false}},{\"name\":\"release_task\",\"description\":\"Release a claim. To confirm a handoff, include lease_id and handoff_id from claim_task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"resource\":{\"type\":\"string\",\"minLength\":1},\"holder_session\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Set by hooks. Omit.\"},\"lease_id\":{\"type\":\"string\",\"minLength\":1},\"handoff_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"resource\"],\"additionalProperties\":false}}]}"
 }
 
 priv fn argument_error(name: str, args: Map<str,std.json.Value>) -> str {
