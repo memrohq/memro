@@ -1,0 +1,10 @@
+{
+  "tag": "memro-blood-v0.1.0",
+  "run": "52899568773",
+  "sha256": {
+    "memro-blood-darwin-arm64": "fae8337ea285c8836b86034f77a8533dca4443b5d12c99f3f145a383802e6e91",
+    "memro-blood-linux-arm64": "09086b7396c77c496209a07e028c922a2dc7bfab8c8136c9a6210b73bc7862e7",
+    "memro-blood-linux-x64": "b9bb828f94b0e536a0f04b6c19620b5aabfc642c30c4b49c52f0bf76c35be364",
+    "memro-blood-win32-x64.exe": "858ad29feecc1832e021676be1b0148abbf0cc44da53f7256eb09e7d2061c974"
+  }
+}

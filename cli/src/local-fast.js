@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { bloodAsset, installBlood, verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -12,11 +13,10 @@ import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from ".
 import { DEFAULT_PORT, fastBinary, localFile, memoryFile, readLocal, startFast } from "./local.js";
 
 export function requireFast(platform = process.platform, arch = process.arch) {
-  if (!["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"].includes(platform + "-" + arch)) {
-    throw Error("No tested Memro Blood build for " + platform + "/" + arch + ". Use memro local on for Node.");
-  }
+  const asset = bloodAsset(platform, arch);
   if (!sqliteAvailable()) throw Error("Fast mode requires node:sqlite to verify the backup. Update Node first.");
   const exe = fastBinary();
+  if (!verifiedBinary(exe, asset)) throw Error("Blood coordinator missing or incompatible. Use memro local on for Node.");
   try {
     const version = execFileSync(exe, ["--version"], { encoding: "utf8", timeout: 5000, env: { SystemRoot: process.env.SystemRoot } });
     if (version.trim() === "memro-blood 1") return;
@@ -116,8 +116,10 @@ export async function switchEngine({ fast, enabled }) {
   const dir = path.dirname(file);
   const settings = readLocal();
   if (fast) {
-    requireFast();
     if (fs.existsSync(memoryFile())) throw Error("Start Node once to finish the SQLite migration before enabling fast mode.");
+    if (!sqliteAvailable()) throw Error("Fast mode requires node:sqlite to verify the backup. Update Node first.");
+    await installBlood(fastBinary());
+    requireFast();
     if (!installHookFiles(path.join(dir, "hooks"))) throw Error("Could not refresh the installed coordinator. Check the CLI version and retry.");
   }
   await stop(settings);
@@ -137,8 +139,9 @@ export async function switchEngine({ fast, enabled }) {
     writeFileSafely(file, JSON.stringify(next));
   } finally { unlock(); }
   if (!fast) return;
-  const child = startFast(next.port);
+  let child;
   try {
+    child = startFast(next.port);
     for (let n = 0; n < 200 && child.pid && child.exitCode === null && !child.signalCode; n++) {
       await wait(50);
       const cfg = readLocal();
@@ -146,7 +149,7 @@ export async function switchEngine({ fast, enabled }) {
     }
     throw Error("Blood could not start. Check the SQLite store and writer lock. Node remains the default.");
   } catch (error) {
-    if (child.pid && child.exitCode === null && !child.signalCode) {
+    if (child?.pid && child.exitCode === null && !child.signalCode) {
       child.ref();
       const closed = once(child, "exit");
       child.kill();

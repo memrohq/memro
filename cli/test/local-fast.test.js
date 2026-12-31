@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,7 +68,19 @@ test("local on --fast and local off use one SQLite store and preserve vectors", 
   store.insert({ id: "1", content: "launch one" });
   store.db.exec("INSERT INTO vectors VALUES(1,'m','v',1,'ready',X'0000803F')");
   store.close();
-  const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
+  // Exercise this CI build through a private CLI copy. Production never
+  // accepts a path, release URL or digest override from the environment.
+  const copy = path.join(dir, "cli");
+  fs.mkdirSync(copy);
+  for (const part of ["bin", "src", "package.json"]) {
+    fs.cpSync(fileURLToPath(new URL("../" + part, import.meta.url)), path.join(copy,part), { recursive: true });
+  }
+  const pins = path.join(copy, "src", "blood-release.json");
+  const manifest = JSON.parse(fs.readFileSync(pins, "utf8"));
+  const name = "memro-blood-" + process.platform + "-" + process.arch + (process.platform === "win32" ? ".exe" : "");
+  manifest.sha256[name] = createHash("sha256").update(fs.readFileSync(fastBinary())).digest("hex");
+  fs.writeFileSync(pins, JSON.stringify(manifest));
+  const cli = path.join(copy, "bin", "memro.js");
   const invoke = (...args) => new Promise(resolve => execFile(process.execPath, [cli, "local", ...args], {
     cwd: dir, encoding: "utf8", timeout: 20000, env: { HOME: process.env.HOME, USERPROFILE: process.env.HOME,
       MEMRO_HOME: process.env.HOME, MEMRO_KEYCHAIN: "off", PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
