@@ -1,0 +1,206 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+@derive(std.Json)
+priv struct Snapshot {
+    leases: Vec<Map<str, std.json.Value>> = [],
+    history: Vec<Map<str, std.json.Value>> = [],
+    handoffs: Vec<Vec<std.json.Value>> = [],
+    events: Vec<std.json.Value> = []
+}
+
+priv fn normalize(raw: str) -> str {
+    let p = raw.trim()
+    if p.contains("://") || !p.contains("/") { return p }
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if part == ".." { if !parts.is_empty() { let _ = parts.pop() ?? "" } }
+        else if part != "." && !part.is_empty() { parts.push(part.clone()) }
+    }
+    let prefix = if p.starts_with("/") { "/" } else { "" }
+    let joined = std.text.join(parts, "/")
+    "$prefix$joined"
+}
+
+priv fn blocked_by(rows: Vec<Map<str, std.json.Value>>, path: str, session: str) -> Option<u64> {
+    // Exact match, then outermost folder, then first descendant in insertion order.
+    let found = rows.len()
+    let shortest = std.u64.MAX
+    for i in 0..rows.len() {
+        let r = field(rows[i], "resource")
+        if field(rows[i], "session") == session { continue }
+        if path == r { return .Some(i) }
+        if path.contains("://") || r.contains("://") { continue }
+        if path.starts_with("$r/") && r.len() < shortest {
+            found = i
+            shortest = r.len()
+        } else if r.starts_with("$path/") && found == rows.len() { found = i }
+    }
+    if found == rows.len() { .None } else { .Some(found) }
+}
+
+priv fn visible_lease(row: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let answer: Map<str, std.json.Value> = Map.new()
+    answer.insert("lease_id", string(field(row, "id")))
+    answer.insert("agent", string("local"))
+    answer.insert("session_id", string(field(row, "session")))
+    answer.insert("reason", string(field(row, "intent")))
+    answer.insert("sync_mode", string("batch"))
+    answer.insert("created_at", string(iso(number(row, "created"))))
+    answer.insert("heartbeat_at", string(iso(number(row, "heartbeat"))))
+    answer.insert("expires_at", string(iso(number(row, "expires"))))
+    for key in ["resource", "repo_id", "parent_session"] {
+        if key != "parent_session" || !field(row, key).is_empty() { answer.insert(key.clone(), string(field(row, key))) }
+    }
+    if row.get_view("status") is .Some(status) {
+        if status.is_object() {
+            let safe = std.json.decode<Map<str, std.json.Value>>(status.encode()) ?? Map.new()
+            let _ = safe.remove("trust")
+            answer.insert("status", std.json.Value.parse(std.json.encode(safe)) ?? .Null)
+        }
+    }
+    answer
+}
+priv fn denied(row: Map<str, std.json.Value>, path: str, check: bool) -> http.Response {
+    let out: Map<str, std.json.Value> = Map.new()
+    let holder = field(row, "session")
+    let r = field(row, "resource")
+    let expires = string(iso(number(row, "expires")))
+    if check {
+        let details: Map<str, std.json.Value> = Map.new()
+        details.insert("agent", string("local"))
+        details.insert("session", string(holder))
+        details.insert("resource", string(r))
+        details.insert("reason", string(field(row, "intent")))
+        details.insert("expires_at", move expires)
+        out.insert("decision", string("block"))
+        out.insert("reason", string("Resource '$path' held by session '$holder'."))
+        out.insert("details", std.json.Value.parse(std.json.encode(details)) ?? .Null)
+    } else {
+        out.insert("granted", .Bool(false))
+        out.insert("holder", string("local"))
+        out.insert("holder_session", string(holder))
+        out.insert("intent", string(field(row, "intent")))
+        out.insert("expires_at", move expires)
+        if r != path { out.insert("holder_resource", string(r)) }
+    }
+    http.Response.json(200, out)
+}
+priv fn valid(s: Snapshot) -> bool {
+    for row in s.leases {
+        if field(row,"resource").is_empty() || field(row,"id").is_empty() || number(row,"expires") == 0 { return false }
+        for key in ["expires", "heartbeat", "created"] {
+            if number(row,key) > 9223372036854 { return false }
+        }
+    }
+    for pair in s.handoffs {
+        if pair.len() != 2 || !pair[0].is_str() || !pair[1].is_object() { return false }
+    }
+    true
+}
+
+// The app reactor executes one handler at a time. Each mutation edits a private
+// copy. Even an error after rename is reconciled from the file on the next call.
+priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    let file = std.path.join(dir, "local-state.json")
+    let s = read<Snapshot>(file, .{}) ?? return error_reply(500, "invalid state")
+    if !valid(s) { return error_reply(500, "invalid lease or handoff") }
+    s.leases.retain { row => number(row, "expires") > now }
+    let out: Map<str, std.json.Value> = Map.new()
+    if op == 5 {
+        let rows: Vec<Map<str, std.json.Value>> = []
+        for row in s.leases { rows.push(visible_lease(row)) }
+        out.insert("claims", std.json.Value.parse(std.json.encode(rows)) ?? return error_reply(500, "encoding"))
+        out.insert("intents", std.json.Value.parse("[]") ?? .Null)
+        return http.Response.json(200, out)
+    }
+    if op == 9 {
+        let events = body.get("events") ?? return error_reply(400, "missing events")
+        if !events.is_array() || events.len() == 0 { return error_reply(400, "invalid events") }
+        for i in 0..std.num.min(events.len(),50) { s.events.push(events.at(i) ?? .Null) }
+        if s.events.len() > 1000 { s.events = s.events.slice(s.events.len()-1000, s.events.len()) }
+        if !commit(file, s) { return error_reply(500, "events save failed") }
+        return http.Response.bytes(204, [])
+    }
+    let path = normalize(field(body, "resource"))
+    let who = if body.contains("session_id") { field(body,"session_id") } else { "default" }
+    let lease_id = field(body, "lease_id")
+    if path.is_empty() && op == 3 && !lease_id.is_empty() {
+        for row in s.leases {
+            if field(row,"id") == lease_id {
+                path = field(row,"resource")
+                who = field(row,"session")
+                break
+            }
+        }
+    }
+    if path.is_empty() { return error_reply(if op == 3 { 404 } else { 400 }, "resource required") }
+    let slot = s.leases.len()
+    for i in 0..s.leases.len() {
+        if field(s.leases[i],"resource") == path { slot = i
+            break }
+    }
+    let fresh = slot == s.leases.len()
+    let owned = !fresh && field(s.leases[slot],"session") == who
+    let matches = owned && (!body.contains("lease_id") || field(s.leases[slot],"id") == lease_id)
+    if op == 3 || op == 4 {
+        if op == 3 && !matches { return error_reply(404,"lease absent or replaced") }
+        if op == 4 && !fresh && !matches { return error_reply(409,"different owner or lease") }
+        if !fresh { let _ = s.leases.remove(slot) ?? Map.new() }
+        if op == 4 {
+            s.handoffs.retain { pair => (pair[0].as_str() ?? "") != path }
+            let h = std.json.object()
+            h.push("from", string(who))
+            h.push("summary", string(field(body,"summary")))
+            s.handoffs.push([string(path), std.json.ObjectBuilder.finish(move h)])
+            out.insert("handed_off", .Bool(true))
+        } else { out.insert("released", .Bool(true)) }
+        out.insert("resource", string(path))
+    } else {
+        if op == 10 && !matches { return error_reply(404, "lease absent or replaced") }
+        if blocked_by(s.leases, path, who) is .Some(i) { return denied(s.leases[i], path, op == 6) }
+        if op == 6 {
+            out.insert("decision", string("allow"))
+            return http.Response.json(200, out)
+        }
+        let ttl = (body.get("ttl_seconds") ?? .Null).as_i64() ?? 900
+        let seconds = if ttl == 0 { 900 } else { std.num.clamp(ttl,1,7200) }
+        let expires = now + 1000 * seconds.to_u64()
+        let row: Map<str, std.json.Value> = if fresh { Map.new() } else { s.leases[slot].clone() }
+        if fresh {
+            let uuid = std.Uuid.v4() ?? return error_reply(500,"random failed")
+            row.insert("id", string(uuid.text()))
+            row.insert("created", std.json.Value.from_u64(now))
+            row.insert("resource", string(path))
+            row.insert("session", string(who))
+            row.insert("status", .Null)
+            for pair in s.handoffs {
+                if pair[0].as_str() == .Some(path.clone()) {
+                    let sender = (pair[1].get("from") ?? .Null).as_str() ?? ""
+                    if sender != who {
+                        out.insert("handoff_from", string(sender))
+                        out.insert("handoff_summary", pair[1].get("summary") ?? .Null)
+                    }
+                }
+            }
+        }
+        for key in ["intent", "repo_id", "parent_session"] {
+            let v = field(body,key)
+            if fresh || !v.is_empty() { row.insert(key.clone(), string(v)) }
+        }
+        if body.get_view("status") is .Some(status) {
+            if status.is_object() { row.insert("status", status.to_owned()) }
+        }
+        if fresh || number(body,"process_pid") > 0 { row.insert("pid", std.json.Value.from_u64(number(body,"process_pid"))) }
+        row.insert("heartbeat", std.json.Value.from_u64(now))
+        row.insert("expires", std.json.Value.from_u64(expires))
+        out.insert("granted", .Bool(true))
+        out.insert("lease_id", string(field(row,"id")))
+        out.insert("expires_at", string(iso(expires)))
+        if fresh { s.leases.push(move row) } else { s.leases[slot] = move row }
+    }
+    if !commit(file, s) { return error_reply(503,"Could not confirm the local coordination change") }
+    http.Response.json(200, out)
+}

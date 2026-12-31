@@ -1,0 +1,137 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// One normalized offline file, two sessions. Clock ticks are lease units,
+// not timer firings. A flush may interleave between any two requests.
+@derive(Copy, Eq, Hash)
+priv struct Image { owner: u8 = 0, ttl: u8 = 0, note: u8 = 0 }
+
+@derive(Copy, Eq, Hash)
+priv struct State {
+    ram: Image = .{}, disk: Image = .{},
+    // Outstanding promises seen by the clients survive coordinator failure.
+    a: u8 = 0, b: u8 = 0,
+    // Track identity, not just owner, when a session reclaims a path.
+    same_lease: bool = false, disk_released: bool = false,
+    pending: u8 = 0, pending_saved: bool = false,
+    lost: bool = false, revived: bool = false, expired_block: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum Action { Claim(u8), Heartbeat(u8), Release(u8), Handoff(u8), Tick, Flush, Restart, Crash }
+@derive(Copy, Eq, Show)
+priv enum Law { Exclusive, Expiry, Delivery, Release }
+@derive(Copy)
+priv struct Protocol { crashes: bool, law: Law }
+
+priv fn decay(t: u8) -> u8 { if t > 0 { t - 1 } else { 0 } }
+priv fn blocked(i: Image, who: u8) -> bool { i.owner != 0 && i.ttl > 0 && i.owner != who }
+priv fn checkpoint(mut s: State) {
+    s.disk = s.ram
+    s.same_lease = s.ram.ttl > 0
+    s.disk_released = false
+    s.pending_saved = s.pending != 0 && !s.lost
+}
+priv fn restart(mut s: State) {
+    s.ram = s.disk
+    if s.ram.ttl == 0 { s.ram.owner = 0 }
+    s.same_lease = s.ram.ttl > 0
+    if s.disk_released && s.ram.ttl > 0 { s.revived = true }
+    if s.pending != 0 && !s.pending_saved { s.lost = true }
+}
+priv fn renew(mut s: State, who: u8) {
+    if s.ram.ttl == 0 {
+        s.same_lease = false
+        if s.pending != 0 && s.pending != who {
+            if s.ram.note != s.pending { s.lost = true }
+            s.pending = 0
+            s.pending_saved = false
+        }
+    }
+    s.ram.owner = who
+    s.ram.ttl = 2
+    if who == 1 { s.a = 2 } else { s.b = 2 }
+}
+priv fn finish(mut s: State, who: u8) {
+    if s.same_lease { s.disk_released = true }
+    s.same_lease = false
+    s.ram.owner = 0
+    s.ram.ttl = 0
+    if who == 1 { s.a = 0 } else { s.b = 0 }
+}
+impl verify.Model<State, Action> for Protocol {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(.{}) }
+    fn actions(m: Self, s: State, mut out: Vec<Action>) {
+        out.push(.Claim(1))
+        out.push(.Claim(2))
+        if s.ram.ttl > 0 {
+            out.push(.Heartbeat(s.ram.owner))
+            out.push(.Release(s.ram.owner))
+            out.push(.Handoff(s.ram.owner))
+        }
+        out.push(.Tick)
+        out.push(.Flush)
+        out.push(.Restart)
+        if m.crashes { out.push(.Crash) }
+    }
+    fn step(_m: Self, s: State, action: Action) -> Option<State> {
+        let n = s
+        match action {
+            .Claim(who) => {
+                if blocked(s.ram, who) {
+                    if s.ram.ttl == 0 { n.expired_block = true }
+                } else { renew(mut n, who) }
+            },
+            .Heartbeat(who) => { renew(mut n, who) },
+            .Release(who) => { finish(mut n, who) },
+            .Handoff(who) => {
+                finish(mut n, who)
+                n.ram.note = who
+                n.pending = who
+                n.pending_saved = false
+            },
+            .Tick => {
+                n.a = decay(s.a)
+                n.b = decay(s.b)
+                n.ram.ttl = decay(s.ram.ttl)
+                n.disk.ttl = decay(s.disk.ttl)
+            },
+            .Flush => { checkpoint(mut n) },
+            .Restart => {
+                checkpoint(mut n)
+                restart(mut n)
+            },
+            .Crash => { restart(mut n) },
+        }
+        match action {
+            .Claim(_) | .Heartbeat(_) | .Release(_) | .Handoff(_) => { checkpoint(mut n) },
+            _ => {},
+        }
+        return .Some(n)
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let bad = match m.law {
+            .Exclusive => s.a > 0 && s.b > 0,
+            .Expiry => s.expired_block,
+            .Delivery => s.lost,
+            .Release => s.revived,
+        }
+        if bad { broken.push(verify.FailureId.invariant("offline", .Custom(std.text.show(m.law)))) }
+    }
+}
+
+
+test "save before acknowledge" {
+    let laws: Vec<Law> = [.Exclusive, .Expiry, .Delivery, .Release]
+    for law in laws {
+        for crashes in [false, true] {
+            let sp = verify.spec<Protocol, State, Action>(Protocol { crashes, law })
+            let result = sp.try_explore(.{})
+            result.verdict.assert_proved()
+            dbg(law)
+            dbg(crashes)
+            dbg(result.space.states_len())
+        }
+    }
+}

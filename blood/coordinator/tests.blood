@@ -1,0 +1,32 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+test "path boundaries and same-session renewals" {
+    assert normalize(" a/./b//c/../d ") == "a/b/d"
+    assert normalize("/a/../z") == "/z"
+    assert normalize("https://x/a/../b") == "https://x/a/../b"
+    let row: Map<str, std.json.Value> = Map.new()
+    row.insert("resource", string("a/b"))
+    row.insert("session", string("s1"))
+    let rows: Vec<Map<str, std.json.Value>> = [row]
+    assert blocked_by(rows, "a/b", "s1") == .None
+    assert blocked_by(rows, "a/b", "s2") == .Some(0)
+    assert blocked_by(rows, "a", "s2") == .Some(0)
+    assert blocked_by(rows, "a/b/c", "s2") == .Some(0)
+    assert blocked_by(rows, "a/bb", "s2") == .None
+}
+
+test "index retains term frequencies" {
+    let row: Map<str, std.json.Value> = Map.new()
+    row.insert("content", string("Launch, launch 123"))
+    let ix = index_notes([row])
+    assert ix.postings.len() == 2
+    assert ix.postings[0][0] == (0, 2)
+    assert ix.average == 3.0
+}
+
+test "disk timestamps retain milliseconds" {
+    assert iso(1760000000007) == "2025-10-09T08:53:20.007Z"
+}

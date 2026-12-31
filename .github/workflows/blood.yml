@@ -1,0 +1,79 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Experimental Blood
+on:
+  pull_request:
+    paths: ['blood/**']
+  push:
+    branches: [main]
+    paths: ['blood/**']
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset: macos-arm64.tar.gz
+            sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+          - os: ubuntu-24.04
+            asset: linux-x86_64.tar.gz
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: windows-2025
+            asset: windows-x86_64.zip
+            sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the verified Blood 0.0.28 release
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXPECTED: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url=https://github.com/anomalyco/blood/releases/download/v0.0.28
+          name="blood-0.0.28-$ASSET"
+          curl -fsSL --retry 3 "$url/SHA256SUMS.txt" -o sums
+          curl -fsSL --retry 3 "$url/$name" -o "$name"
+          grep -Fx "$EXPECTED  $name" sums > selected
+          if command -v sha256sum; then sha256sum -c selected; else shasum -a 256 -c selected; fi
+          mkdir compiler
+          if [[ "$name" == *.zip ]]; then
+            unzip -q "$name" -d compiler
+            dir=$(dirname "$(find "$PWD/compiler" -name blood.exe -type f -print -quit)")
+            cygpath -w "$dir" >> "$GITHUB_PATH"
+            command -v sqlite3 || choco install sqlite -y --no-progress
+          else
+            tar -xzf "$name" -C compiler
+            dirname "$(find "$PWD/compiler" -name blood -type f -print -quit)" >> "$GITHUB_PATH"
+            command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
+          fi
+      - name: Check and test both packages
+        run: |
+          set -euo pipefail
+          blood --version | grep -F '0.0.28'
+          for pkg in model coordinator; do
+            (cd "blood/$pkg" && blood pkg fetch && blood --frozen check && blood --frozen test --show-output)
+          done
+      - name: Build coordinator and verify SQLite interop and crash recovery
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
+          node blood/fault-build.mjs "$RUNNER_TEMP/fault-blood$ext"
+          node blood/interop.mjs "$RUNNER_TEMP/memro-blood$ext" "$RUNNER_TEMP/fault-blood$ext"
