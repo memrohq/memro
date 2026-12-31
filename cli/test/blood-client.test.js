@@ -77,6 +77,38 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
     }
   }
   if (process.env.MEMRO_CLIENT_BENCH) console.log(JSON.stringify(times));
+  const post = async (op,body) => {
+    const response=await fetch("http://127.0.0.1:"+port+"/coordination/"+op,{
+      method:"POST",redirect:"error",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+      body:JSON.stringify(body)
+    });
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  await post("claim",{resource:"private/path",session_id:"cli:alice",intent:"sensitive"});
+  if (engine==="node") {
+    const msg=target=>post("intent",{resource:"inbox/"+target,intent:"hidden text",session_id:"sender"});
+    const first=await msg("cli:alice");
+    await msg("cli:alice");
+    await msg("other");
+    fs.mkdirSync(path.join(dir,"hooks"),{recursive:true});
+    fs.writeFileSync(path.join(dir,"hooks","seen-cli_alice.json"),JSON.stringify([first.id]));
+  }
+  options.env.MEMRO_SESSION="cli:alice";
+  const prompt=["statusline","--prompt"];
+  const expected="Memro | claims 1 | messages "+(engine==="node"?"2 | inbox 1":"0 | inbox 0");
+  for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
+    const results=[];
+    for (let i=0;i<(process.env.PROMPT_BENCH?30:2);i++) {
+      const start=performance.now();
+      assert.equal(execFileSync(exe,args,options).trim(),expected);
+      results.push(performance.now()-start);
+    }
+    if (process.env.PROMPT_BENCH) {
+      results.sort((a,b)=>a-b);
+      t.diagnostic([engine,exe===binary?"Blood":"Node",results[14],results[28]].join(" "));
+    }
+  }
   fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
   assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);
 });
