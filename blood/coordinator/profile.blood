@@ -114,7 +114,7 @@ priv fn ensure_native(dir: str, required: bool) -> bool needs { std.sys.Fs, std.
 // Recover into a fresh profile only. Keep the original (including any
 // uncheckpointed writes) for inspection and never copy its credentials.
 priv fn recover_profile(dir: str, home: str) -> bool needs { std.sys.Fs, std.sys.Random } {
-    if !std.path.is_abs(home) { return false }
+    if !std.path.is_abs_in(std.path.host_flavor(),home) { return false }
     let snapshot = retained(dir,false) ?? return false
     let dest = std.path.join(home,".memro")
     std.sys.Fs.create_dir_mode(dest,448) ?? return false
@@ -133,7 +133,7 @@ priv fn recover_profile(dir: str, home: str) -> bool needs { std.sys.Fs, std.sys
 priv fn select_profile(home: str, action: str, arg: str) -> u8 needs { std.sys.Fs, std.sys.Random } {
     let dir = std.path.join(home,".memro")
     let cfg = std.path.join(dir,"local.json")
-    if !std.path.is_abs(home) || (std.sys.Fs.lstat(dir) ?? return 4).kind != .Dir { return 4 }
+    if !std.path.is_abs_in(std.path.host_flavor(),home) || (std.sys.Fs.lstat(dir) ?? return 4).kind != .Dir { return 4 }
     let lock = (std.sys.Fs.try_lock_path(cfg) ?? return 3) ?? return 3
     defer { std.sys.Fs.Lock.release(move lock) }
     let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3

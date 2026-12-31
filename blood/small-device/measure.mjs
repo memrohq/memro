@@ -36,7 +36,7 @@ function seed(dir) {
   } finally { store.close(); }
   fs.copyFileSync(path.join(dir, "local-memory.sqlite"), path.join(dir, "local-memory.before-blood.sqlite"));
   fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
-  fs.writeFileSync(path.join(dir, "local.json"), '{"engine":"blood"}');
+  fs.writeFileSync(path.join(dir, "local.json"), '{"engine":"blood","enabled":true}');
 }
 
 function memory(pid) {

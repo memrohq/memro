@@ -15,7 +15,7 @@ priv fn hook_commands(exe: str) -> Map<str,std.json.Value> {
 }
 
 priv fn install_hooks(home: str, exe: str, install: bool) -> bool needs { std.sys.Fs } {
-    if !std.path.is_abs(home) || !std.path.is_abs(exe) { return false }
+    if !std.path.is_abs_in(std.path.host_flavor(),home) || !std.path.is_abs_in(std.path.host_flavor(),exe) { return false }
     for c in exe.chars() {
         if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || c == 32 || c == 45 || c == 46 || c == 47 || c == 58 || c == 92 || c == 95) { return false }
     }
