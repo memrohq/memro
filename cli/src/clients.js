@@ -591,7 +591,8 @@ export function autoUpdateHooks() {
 }
 
 /** Copy the hook to ~/.memro/hooks/ and register it for the tool's coordination events. */
-export function installHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code" } = {}) {
+export function installHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code", mode = "both" } = {}) {
+  const flag = mode === "messages" ? "--messages-only" : mode === "coordination" ? "--no-inbox" : "";
   const t = HOOK_TARGETS[tool];
   installHookFiles(path.dirname(HOOK_FILE()));
   const target = hookSettingsFile(scope, cwd, tool);
@@ -599,14 +600,15 @@ export function installHooks({ scope = "user", cwd = process.cwd(), tool = "clau
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const plugin = fs.readFileSync(new URL("./opencode-plugin.js", import.meta.url), "utf8");
     const exe = path.join(nodeDir(), process.platform === "win32" ? "node.exe" : "node");
-    writeFileSafely(target, plugin.replace('const NODE = "node";', () => `const NODE = ${JSON.stringify(exe)};`));
+    const source = flag ? plugin.replace('[HOOK, "opencode"]', '[HOOK, "opencode", "' + flag + '"]') : plugin;
+    writeFileSafely(target, source.replace('const NODE = "node";', () => `const NODE = ${JSON.stringify(exe)};`));
     writeFileSafely(opencodeV2(target), fs.readFileSync(new URL("./opencode-v2-plugin.js", import.meta.url), "utf8"));
     return target;
   }
   const cfg = readJSON(target);
   if (t.flat || t.versioned) cfg.version ??= 1;
   const events = cfg[t.named ?? "hooks"] ??= {};
-  const command = `${nodeCommand()} ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}`;
+  const command = `${nodeCommand()} ${JSON.stringify(HOOK_FILE().split(path.sep).join("/"))} ${tool}${flag ? " " + flag : ""}`;
   for (const [event, matcher] of Object.entries(t.events)) {
     // A tool-call hook may wait up to 60 s for a held file (hook.js waitMs).
     const seconds = t.timeouts?.[event] || (/tool|shell/i.test(event) ? 90 : 10);

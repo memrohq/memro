@@ -19,6 +19,7 @@ import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
 import { contractCheck, encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planAdvice, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
+import { features, setupReview, practiceHandoff } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
@@ -832,7 +833,7 @@ function selectClients(ids, scope = "user", cwd = process.cwd()) {
  * otherwise the user picks in a list with detected tools pre-selected.
  * Returns null when the user cancels or nothing can be asked.
  */
-async function chooseTargets(opts, cwd = process.cwd(), { back = false } = {}) {
+async function chooseTargets(opts, cwd = process.cwd(), { back = false, previous } = {}) {
   const scope = opts.scope || "user";
   const supported = CLIENTS.filter((c) => c.supportsScope(scope));
   if (opts.clients) return selectClients(opts.clients, scope, cwd);
@@ -846,19 +847,19 @@ async function chooseTargets(opts, cwd = process.cwd(), { back = false } = {}) {
   const ordered = [...supported.filter((c) => detected.has(c)), ...supported.filter((c) => !detected.has(c))];
   const picked = await pick(
     [
-      ...ordered.map((c) => ({ label: c.name, hint: detected.has(c) ? "" : "not installed", checked: detected.has(c), client: c })),
-      {
+      ...ordered.map((c) => ({ label: c.name, hint: detected.has(c) ? "" : "not installed", checked: previous?.includes(c) ?? detected.has(c), client: c })),
+      ...(opts.memory ? [{
         label: "Teach tools to use Memro automatically",
         hint: "notes in CLAUDE.md, AGENTS.md…",
         summary: "+ instructions",
         checked: opts.instructions,
         option: "instructions",
-      },
+      }] : []),
     ],
     { title: scope === "project" ? "Which tools should use Memro in this project?" : "Which tools should use Memro?", back },
   );
   if (!picked || picked === BACK) return picked;
-  opts.instructions = picked.some((p) => p.option === "instructions");
+  if (opts.memory) opts.instructions = picked.some((p) => p.option === "instructions");
   return picked.filter((p) => p.client).map((p) => p.client);
 }
 
@@ -983,8 +984,8 @@ export function toolsIn(file) {
 const AGAIN = Symbol("again");
 
 // Codex runs new hooks only after the person approves them once (#568).
-const codexHooksNote = (hooked) =>
-  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable coordination."] : [];
+const codexHooksNote = (hooked, mode) =>
+  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable " + (mode === "messages" ? "messages." : "coordination.")] : [];
 
 // A locked or unavailable keychain still belongs to a configured account.
 // Never replace the reference just because the key itself couldn't be read.
@@ -1029,7 +1030,7 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
   const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
   if (ok || !targets.length) await importProjectRules(opts, cwd);
   ui.gap();
-  if (!existing && (ok || !targets.length)) {
+  if (!existing && !opts.startTour && opts.hookMode !== "messages" && (ok || !targets.length)) {
     try { await (await import("./demo.js")).demo(opts); }
     catch (error) { ui.warn(`Local demo failed. ${error.message} Run \`memro doctor\` for help.`); }
     ui.gap();
@@ -1050,17 +1051,16 @@ async function connectOffline(opts, { targets, scope, cwd, quick }) {
     ui.command('npx memro-cli recall "<topic>"');
     ui.line("Check indexing with `npx memro-cli embeddings status`.");
   }
-  if (hooked.size) ui.line("View agents and file claims with `npx memro-cli agents`.");
+  if (hooked.size && opts.hookMode !== "messages") ui.line("View agents and file claims with `npx memro-cli agents`.");
   if (quick) {
     ui.line("Optional search by meaning · one-time model download");
     ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
   }
-  ui.line("Try a one-minute handoff in a private workspace.");
-  ui.command("npx memro-cli tour");
+  if (ok || !targets.length) await practiceHandoff(opts.startTour, ui);
   ui.line("Change setup with `npx memro-cli connect`.");
   if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
   return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
-    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []));
+    ...(ok ? [...codexHooksNote(hooked, opts.hookMode), CONNECT_STAR] : []));
 }
 
 function setupBoardCommand(c, scope, cwd, width) {
@@ -1086,9 +1086,9 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
         continue;
       }
-      const register = opts.hooks && HOOK_TARGETS[c.id];
+      const register = opts.hooks && HOOK_TARGETS[c.id] && !(opts.hookMode === "messages" && c.id === "windsurf");
       if (register) {
-        installHooks({ scope, cwd, tool: c.id });
+        installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode });
         const health = checkHooks({ scope, cwd, tool: c.id });
         if (health.configured) hooked.add(c.id);
         else {
@@ -1101,7 +1101,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         // Never remove manual claims on upgrades or when hooks are unavailable.
         const hook = HOOK_TARGETS[c.id];
         const coordinates = Boolean(hook?.plugin) || Object.keys(hook?.events ?? {}).some(e => /^(pretooluse|beforetool)$/i.test(e));
-        const autoLite = !preserveRemote && !existing && hooked.has(c.id) && coordinates;
+        const autoLite = opts.hookMode !== "messages" && !preserveRemote && !existing && hooked.has(c.id) && coordinates;
         const keepLite = existing?.profile === "lite" && (!register || hooked.has(c.id));
         lite = opts.tools ? opts.tools === "lite" : keepLite || autoLite;
         c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
@@ -1112,7 +1112,8 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         installInstructions(file, { scope, block, frontmatter: c.rulesFrontmatter });
       }
       ok++;
-      const what = !opts.memory ? "Local coordination" : hooked.has(c.id) ? "Local memory and coordination" : "Local memory";
+      const kind = opts.hookMode === "messages" ? "messages" : "coordination";
+      const what = !opts.memory ? "Local " + kind : hooked.has(c.id) ? "Local memory and " + kind : "Local memory";
       ui.ok(c.name.padEnd(width), what + (lite ? " · Lite" : ""));
       setupBoardCommand(c, scope, cwd, width);
     } catch (err) {
@@ -1130,6 +1131,7 @@ async function connect(opts) {
     return connectSSH(opts, { api, token: personToken(api), requestFn: request });
   }
   // A new machine chooses between this computer and an account (#571).
+  if (opts.offline && interactive() && !opts.clients) opts.yes = true;
   const ask = interactive() && !opts.yes && !opts.clients;
   const saved = opts.offline ? readCredentials(CREDENTIALS(), false) : loadCredentials();
   const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
@@ -1173,7 +1175,7 @@ async function connect(opts) {
     askWhere && Object.assign(async (back) => {
       const where = await pickOne([
         ...(offerQuick ? [{ label: "Quick start on this computer", value: "quick",
-          hint: "All projects · memory and coordination · keyword search · no download" }] : []),
+          hint: "All projects · memory, coordination and messages · keywords · no download" }] : []),
         { label: "Only on this computer", hint: "No account. Choose local search or an API provider", summary: "This computer only", value: "local" },
         { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
       ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? (offerQuick ? 2 : 1) : 0 });
@@ -1183,6 +1185,7 @@ async function connect(opts) {
         if (answers.quick) {
           opts.scope = "user";
           opts.memory = opts.hooks = true;
+          opts.hookMode = "both";
         }
       }
       return where;
@@ -1228,22 +1231,50 @@ async function connect(opts) {
       if (answers.quick) return true;
       const what = await pick([
         { label: "Memory", hint: "agents remember decisions and rules across sessions and tools", summary: "Memory", checked: answers.memory ?? true, value: "memory" },
-        { label: "Coordination and messages", hint: "agents see each other, wait instead of editing the same file, and message each other",
-          summary: "Coordination", checked: answers.coordination ?? true, value: "coordination" },
+        { label: "Coordination", hint: "agents claim files and warn about overlapping edits",
+          checked: answers.coordination ?? true, value: "coordination" },
+        { label: "Messages", hint: "deliver inbox messages to supported tools",
+          checked: answers.messages ?? true, value: "messages" },
       ], { title: "What should Memro do?", back });
       if (!what || what === BACK) return what;
-      opts.memory = answers.memory = what.some((w) => w.value === "memory");
-      opts.hooks = answers.coordination = what.some((w) => w.value === "coordination");
+      for (const name of ["memory", "coordination", "messages"]) answers[name] = what.some(w => w.value === name);
+      Object.assign(opts, features(what));
       if (opts.memory || opts.hooks) return true;
-      ui.warn("Pick memory, coordination or both.");
+      ui.warn("Choose at least one feature.");
       return AGAIN;
     }, { asks: true }),
     ask && memoryStep,
     // Choose first, so cancelling never creates an API key.
-    Object.assign(async (back) => (targets = await chooseTargets(opts, cwd, { back })), { asks: true }),
+    Object.assign(async (back) => {
+      targets = await chooseTargets(opts, cwd, { back, previous: answers.tools });
+      if (!targets || targets === BACK || !ask || !targets.length) return targets;
+      answers.tools = targets;
+      const supported = targets.filter(c => HOOK_TARGETS[c.id] && (opts.hookMode !== "messages" || c.id !== "windsurf"));
+      if (!opts.memory && !supported.length) {
+        ui.warn("Choose a tool with hooks for the selected features.");
+        return AGAIN;
+      }
+      if (opts.hooks && supported.length !== targets.length) {
+        ui.warn("These tools cannot use the selected hooks: " + targets.filter(c => !supported.includes(c)).map(c => c.name).join(", "));
+      }
+      if (!opts.memory) targets = supported;
+      return targets;
+    }, { asks: true }),
+    ask && Object.assign(async () => {
+      if (!targets.length) return true;
+      for (const line of setupReview({ opts, setup: answers.setup, targets, localServer, scope })) {
+        process.stdout.write(ui.bar() + "  " + line + "\n");
+      }
+      const action = await pickOne([
+        { label: "Set up Memro", value: "setup" },
+        { label: "Set up and try a handoff", hint: "One minute in a temporary workspace", value: "tour" },
+      ], { title: "Review setup", back: true });
+      if (action && action !== BACK) opts.startTour = action.value === "tour";
+      return action;
+    }, { asks: true }),
   ].filter(Boolean);
   // Back returns to the last question actually asked; steps a flag answered rerun silently.
-  const previous = (i) => answers.quick && i > 0 ? 0 : steps.slice(0, i).findLastIndex((step) => step.asks);
+  const previous = (i) => answers.quick && i > 0 && i < steps.length - 1 ? 0 : steps.slice(0, i).findLastIndex((step) => step.asks);
   for (let i = 0; i < steps.length;) {
     const result = await steps[i](previous(i) >= 0);
     if (!result) return ui.cancelled();
@@ -1276,8 +1307,9 @@ async function connect(opts) {
         install: options => installLocalTools(opts, { ...options, hooked: localHooks }), notify: message => ui.warn(message),
       });
       ui.line(message);
+      if (installed) await practiceHandoff(opts.startTour, ui);
       return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-        ...(installed ? codexHooksNote(localHooks) : []));
+        ...(installed ? codexHooksNote(localHooks, opts.hookMode) : []));
     }
     const { configureLight } = await import("./light-search.js");
     const root = path.dirname(memoryFile());
@@ -1295,8 +1327,9 @@ async function connect(opts) {
   // setup skip the search picker, but must still stay on this machine.
   if (localServer) {
     const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, hooked: localHooks });
+    if (installed) await practiceHandoff(opts.startTour, ui);
     return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-      ...(installed ? codexHooksNote(localHooks) : []));
+      ...(installed ? codexHooksNote(localHooks, opts.hookMode) : []));
   }
   if (opts.offline) return connectOffline(opts, { targets, scope, cwd, quick: answers.quick });
 
@@ -1378,7 +1411,7 @@ async function connect(opts) {
     if (pendingMemories) ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
   }
   ui.gap();
-  ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
+  if (opts.hooks && opts.hookMode !== "messages") ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
 
   if (targets.length === 0) {
     ui.warn("No supported tools found for this setup.");
@@ -1416,19 +1449,19 @@ async function connect(opts) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
       setupBoardCommand(c, scope, cwd, width);
-      if (HOOK_TARGETS[c.id] && opts.hooks) {
+      if (HOOK_TARGETS[c.id] && opts.hooks && !(opts.hookMode === "messages" && c.id === "windsurf")) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
         if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
           ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
         } else {
-          const file = installHooks({ scope, cwd, tool: c.id });
+          const file = installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode });
           hooked.add(c.id);
           if (!opts.memory) {
             ok++;
             usedEnvKey ||= envKey;
           }
           const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
-          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.memory ? "agent reporting" : "coordination"}${trust}`);
+          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.hookMode === "messages" ? "messages" : opts.memory ? "agent reporting" : "coordination"}${trust}`);
         }
       }
       if (opts.memory && opts.instructions && c.rules) {
@@ -1446,8 +1479,8 @@ async function connect(opts) {
   if (ok && opts.memory) ui.line(memoryLine(scope, cwd));
   if (ok && creds?.api_key) await importProjectRules(opts, cwd, creds);
   if (ok) {
-    ui.line("Try a one-minute handoff in a private workspace.");
-    ui.command("npx memro-cli tour");
+    await practiceHandoff(opts.startTour, ui);
+    ui.line("Change setup with `npx memro-cli connect`.");
   }
   ui.gap();
   if (usedEnvKey) {
@@ -1458,7 +1491,7 @@ async function connect(opts) {
   ui.outro(
     ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "Nothing was configured.",
     "Manage or revoke the key in the dashboard → API keys.",
-    ...(ok ? [...codexHooksNote(hooked), CONNECT_STAR] : []),
+    ...(ok ? [...codexHooksNote(hooked, opts.hookMode), CONNECT_STAR] : []),
   );
 }
 
