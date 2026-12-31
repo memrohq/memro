@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -60,13 +59,15 @@ func boardNotification(ctx context.Context, platform, enabled string) (tea.Cmd, 
 
 func notificationWorker(parent context.Context, deliver func(context.Context)) (tea.Cmd, func()) {
 	ctx, cancel := context.WithCancel(parent)
-	var busy sync.Mutex
+	busy := make(chan struct{}, 1)
 	notify := func() tea.Msg {
 		// Coalesce bursts while the previous alert is still being delivered.
-		if !busy.TryLock() {
+		select {
+		case busy <- struct{}{}:
+			defer func() { <-busy }()
+		default:
 			return nil
 		}
-		defer busy.Unlock()
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -77,10 +78,10 @@ func notificationWorker(parent context.Context, deliver func(context.Context)) (
 	}
 	shutdown := func() {
 		// Bubble Tea does not join its commands. Wait for Run to reap the
-		// helper. Commands scheduled later see cancellation under the lock.
+		// helper. Late commands check cancellation after taking the slot.
 		cancel()
-		busy.Lock()
-		busy.Unlock()
+		busy <- struct{}{}
+		<-busy
 	}
 	return notify, shutdown
 }
