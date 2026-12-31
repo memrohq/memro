@@ -3,11 +3,12 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { installModel, modelDir, downloadBytes, createEmbedder, localProfile, loadLocalModel } from "../src/light-model.js";
+import { installModel, modelDir, modelFilesStatus, downloadBytes, createEmbedder, localProfile, loadLocalModel } from "../src/light-model.js";
 import { configureLight, lightSearchStatus } from "../src/light-search.js";
 import { openLightStore, sqliteAvailable } from "../src/light-store.js";
 import { createLocalMemory } from "../src/local.js";
@@ -209,6 +210,46 @@ test("the model sleeps between requests and wakes on save or semantic search",
       await waitFor(() => memory.indexed === 2);
     } finally { await memory.close(); }
   });
+
+test("model status checks every pinned file including same-size corruption without executing it", t => {
+  const dir = fixture(t);
+  const data = Buffer.from("throw Error('never import model code');".repeat(2000));
+  const digest = createHash("sha256").update(data).digest("hex");
+  const assets = ["runtime.mjs", "model.onnx"].map(name => ["", name, data.length, digest]);
+  const status = () => modelFilesStatus(dir, assets);
+  fs.writeFileSync(path.join(dir, "runtime.mjs"), data);
+  assert.equal(status(), "missing");
+  const file = path.join(dir, "model.onnx");
+  fs.writeFileSync(file, data);
+  assert.equal(status(), "verified");
+  data[data.length - 1] ^= 1;
+  fs.writeFileSync(file, data);
+  assert.equal(status(), "invalid");
+  fs.truncateSync(file, 1);
+  assert.equal(status(), "invalid");
+  assert.equal(fs.statSync(file).size, 1);
+});
+
+test("complete index coverage does not hide a missing or damaged local model", { skip: !sqliteAvailable() }, async t => {
+  const root = fixture(t), file = path.join(root, "local-memory.json");
+  t.mock.method(globalThis, "fetch", () => assert.fail("network"));
+  await configureLight(root, { provider: "local" }, async () => {});
+  const store = openLightStore(file);
+  try {
+    const seq = store.insert({ content: "private note" });
+    const { model, version, dims } = localProfile;
+    store.db.prepare("INSERT INTO vectors VALUES(?,?,?,?,?,?)").run(seq, model, version, dims, "ready", Buffer.alloc(dims * 4));
+  } finally { store.close(); }
+  const text = lightSearchStatus(file);
+  assert.match(text, /100% coverage/);
+  assert.match(text, /model files missing.*keywords/);
+  assert.ok(text.includes("npx memro-cli embeddings use local --model " + localProfile.model));
+  assert.doesNotMatch(text, /private note/);
+  assert.equal(fs.existsSync(modelDir(root)), false);
+  fs.mkdirSync(modelDir(root), { recursive: true });
+  fs.writeFileSync(path.join(modelDir(root), "ort.wasm.min.mjs"), "bad");
+  assert.match(lightSearchStatus(file), /model files invalid/);
+});
 
 test("Light status counts only intact vectors for the selected model revision", { skip: !sqliteAvailable() }, async t => {
   const root = fixture(t), file = path.join(root, "local-memory.json");

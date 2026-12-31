@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { lightCoverage, lightDatabase, sqliteAvailable } from "./light-store.js";
-import { installModel, modelDir, profileFor } from "./light-model.js";
+import { installModel, modelDir, modelFilesStatus, profileFor } from "./light-model.js";
 
 const queryTimeout = 1000;
 const settings = root => path.join(root, "light-search.json");
@@ -50,8 +50,14 @@ export function lightSearchStatus(file) {
   const label = provider === "ollama" ? "Ollama" : provider + " · " + profile.model;
   const detail = provider === "local" ? (profile.bytes / 1e6).toFixed(1) + " MB download · on device"
     : provider === "ollama" ? "local service" : "sends notes and searches to the provider · API charges may apply";
-  const prefix = "Configured Light search · " + label + " · " + detail + "\n";
+  let prefix = "Configured Light search · " + label + " · " + detail + "\n";
   if (!sqliteAvailable()) return prefix + "Index unavailable in this Node runtime. Use Node with node:sqlite.";
+  if (provider === "local") {
+    const status = modelFilesStatus(modelDir(path.dirname(file), profile.model), profile.assets);
+    prefix += status === "verified" ? "On-device model files verified.\n"
+      : "On-device model files " + status + ". Memro uses keywords if the model cannot load.\n" +
+        "Restore with npx memro-cli embeddings use local --model " + profile.model + "\n";
+  }
   let counts;
   try { counts = lightCoverage(file, profile); }
   catch { return prefix + "Cannot read the local index. Run memro doctor."; }
