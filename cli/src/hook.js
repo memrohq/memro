@@ -363,12 +363,18 @@ function repoLocation(dir) {
   while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
   let probe = existing;
   while (path.dirname(probe) !== probe && !fs.existsSync(path.join(probe, ".git"))) probe = path.dirname(probe);
-  const top = fs.existsSync(path.join(probe, ".git")) ? git(probe, "rev-parse", "--show-toplevel") : "";
+  // Ask Git once from the exact directory spelling so short paths and
+  // symlinks get Git's prefix. At the root the final (empty) line is trimmed.
+  const hasGit = fs.existsSync(path.join(probe, ".git"));
+  const fields = hasGit ? git(existing, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--show-prefix").split(/\r?\n/) : [];
+  let [top = "", common = "", prefix = ""] = fields;
+  // Older Git may echo an unknown option. Fall back for ambiguous lines too.
+  if (hasGit && (fields.length < 2 || fields.length > 3 || !path.isAbsolute(top) || !path.isAbsolute(common))) {
+    top = git(probe, "rev-parse", "--show-toplevel");
+    common = top ? git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") : "";
+    prefix = top ? git(existing, "rev-parse", "--show-prefix") : "";
+  }
   const remote = top ? git(top, "remote", "get-url", "origin") : "";
-  const common = top ? git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") : "";
-  // Ask Git for the prefix using this exact path spelling. Git resolves short
-  // names and symlinks itself; path.relative(top, dir) can cross path aliases.
-  const prefix = top ? git(dir, "rev-parse", "--show-prefix") : "";
   const info = { at: Date.now(), top, remote, repo: (remote ? remote.replace(/\.git$/, "").split(/[/:]/).pop() : "") || path.basename(common ? path.dirname(common) : top),
     prefix, checkout: `${posix(top || existing)}@${os.hostname()}` };
   repoLocationCache.set(key, info);
@@ -395,7 +401,7 @@ function fileLocation(file, cwd = process.cwd()) {
   if (!top) return { resource: posix(abs), checkout };
   // Without a remote, the main checkout's folder: a worktree's own folder is named after its task.
   // Git gives the folder's place in the repo itself, accounting for path aliases.
-  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout, top, remote: info.remote };
+  return { resource: `${repo}/${prefix}${posix(path.relative(dir, abs))}`, checkout, top, repo, remote: info.remote };
 }
 
 /** Lease names use forward slashes on every OS. */
@@ -1008,21 +1014,24 @@ function remoteIdentity(remote) {
 
 /** The final path segment of the origin repo, matching `<repo>/<path>` claims. */
 export function repoName(cwd = process.cwd()) {
-  const remote = git(cwd, "remote", "get-url", "origin");
-  if (!remote) return path.basename(repoOf(cwd)).toLowerCase();
+  return nameFromOrigin(git(cwd, "remote", "get-url", "origin"), () => repoOf(cwd));
+}
+
+function nameFromOrigin(remote, fallback) {
+  if (!remote) return path.basename(fallback()).toLowerCase();
   try {
     let repoPath = "";
     if (/^[^/]+@[^:]+:.+/.test(remote)) {
       repoPath = remote.match(/^[^@]+@[^:]+:(.+)$/)?.[1] || "";
     } else {
       const parsed = new URL(remote);
-      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return path.basename(repoOf(cwd)).toLowerCase();
+      if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return path.basename(fallback()).toLowerCase();
       repoPath = parsed.pathname;
     }
     const name = repoPath.replace(/^\/+|\/+$/g, "").split("/").at(-1)?.replace(/\.git$/i, "").toLowerCase();
-    return name || path.basename(repoOf(cwd)).toLowerCase();
+    return name || path.basename(fallback()).toLowerCase();
   } catch {
-    return path.basename(repoOf(cwd)).toLowerCase();
+    return path.basename(fallback()).toLowerCase();
   }
 }
 
@@ -3003,9 +3012,13 @@ export const flushReports = () => Promise.allSettled(reports.splice(0));
 
 /** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
-  const { resource, checkout } = locate(file, cwd);
-  const repoID = repoIdentity(cwd);
-  const name = repoName(cwd);
+  const { resource, checkout, top, repo, remote } = fileLocation(file, cwd);
+  // The claim's metadata describes the session cwd, even for an edit in a
+  // different repo. Reuse the file's origin only for a matching checkout root.
+  const atRoot = top && path.resolve(cwd || process.cwd()) === path.resolve(top);
+  const origin = atRoot ? remote : git(cwd, "remote", "get-url", "origin");
+  const repoID = remoteIdentity(origin);
+  const name = nameFromOrigin(origin, () => atRoot ? repo : repoOf(cwd));
   sessionRepoIDs.set(session, repoID);
   sessionRepoNames.set(session, name);
   const claim = () => call(cfg, "/coordination/claim", {

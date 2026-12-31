@@ -149,6 +149,51 @@ const edit = (file, extra = {}) => ({
   hook_event_name: "PreToolUse", session_id: "abcdef123456", cwd: TEST_DIR, tool_name: "Edit", tool_input: { file_path: file }, ...extra,
 });
 
+test("a cold denied edit reads checkout metadata and origin once each", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(TEST_DIR, "cold-")));
+  fs.mkdirSync(path.join(cwd, "src", "deep"), { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd });
+  const trace = path.join(cwd, "git-trace.jsonl");
+  const previous = process.env.GIT_TRACE2_EVENT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previous;
+  });
+  serve(() => ({ granted: false, holder_session: "codex", intent: "refactor" }));
+  // Warm session status, fresh hook process metadata cache.
+  writeState("claude-code:abcdef12", { state: "working", status: "working", at: Date.now(), now: "Editing file.js", active_roots: [cwd] });
+  process.env.GIT_TRACE2_EVENT = P(trace);
+  const start = performance.now();
+  const out = await handle(edit("src/deep/file.js", { cwd }), cfg);
+  t.diagnostic("Warm-session PreToolUse denial with Git tracing and a stub API took " + Math.round(performance.now() - start) + " ms");
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  const { resource, repo_name, repo_id } = fileClaims()[0].body;
+  assert.equal(resource, path.basename(cwd) + "/src/deep/file.js");
+  assert.equal(repo_name, path.basename(cwd).toLowerCase());
+  assert.equal(repo_id, "");
+  // Count real Git processes instead of setting a flaky wall-clock threshold.
+  const commands = fs.readFileSync(trace, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line))
+    .filter(event => event.event === "cmd_name").map(event => event.name);
+  assert.deepEqual(commands.sort(), ["remote", "rev-parse"]);
+});
+
+test("editing a nested repo keeps the claim scoped to the session's origin", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "outer-"));
+  const nested = path.join(cwd, "inner");
+  fs.mkdirSync(nested);
+  for (const [dir, name] of [[cwd, "Outer"], [nested, "Inner"]]) {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["remote", "add", "origin", "https://example.org/org/" + name + ".git"], { cwd: dir });
+  }
+  serve(() => ({ granted: false, holder_session: "codex", intent: "refactor" }));
+  await handle(edit("inner/file.js", { cwd }), cfg);
+  const { resource, repo_name, repo_id } = fileClaims()[0].body;
+  assert.equal(resource, "Inner/file.js");
+  assert.equal(repo_name, "outer");
+  assert.equal(repo_id, repoIdentity(cwd));
+  assert.notEqual(repo_id, repoIdentity(nested));
+});
+
 test("an edit claims the file for this window and passes when granted", async () => {
   serve(() => ({ granted: true }));
   assert.equal(await handle(edit("/x/a.js"), cfg), null);
