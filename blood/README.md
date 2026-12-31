@@ -16,7 +16,7 @@ node blood/fault-build.mjs "$out/fault-blood"
 node blood/interop.mjs "$out/memro-blood" "$out/fault-blood"
 ```
 
-Windows uses the same commands with .exe output names. The workflow tests macOS arm64, Linux x86_64 and Windows x86_64. Its results are advisory while Blood is pre-alpha. The fault build instruments a temporary copy for tests. Never install it.
+Windows uses the same commands with .exe output names. The workflow tests macOS arm64, Linux x86_64 and arm64, and Windows x86_64. Its results are advisory while Blood is pre-alpha. The fault build instruments a temporary copy for tests. Never install it.
 
 ## Scope
 

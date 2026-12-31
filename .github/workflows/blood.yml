@@ -27,6 +27,9 @@ jobs:
           - os: ubuntu-24.04
             asset: linux-x86_64.tar.gz
             sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: ubuntu-24.04-arm
+            asset: linux-arm64.tar.gz
+            sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
           - os: windows-2025
             asset: windows-x86_64.zip
             sha: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
