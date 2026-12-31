@@ -3,18 +3,18 @@
 
 namespace coordinator
 
-priv fn words_of(text: str) -> Vec<str> {
+priv fn words_of(text: str, forms: bool = false) -> Vec<str> {
     let terms: Vec<str> = []
     let word = ""
     for c in text.chars() {
         if std.text.is_alphanumeric(c) {
             std.text.push_char(mut word, std.text.lower_char(c))
         } else if !word.is_empty() {
-            terms.push(word.clone())
+            terms.push(if forms { stem(word) } else { word.clone() })
             word = ""
         }
     }
-    if !word.is_empty() { terms.push(move word) }
+    if !word.is_empty() { terms.push(if forms { stem(word) } else { word.clone() }) }
     terms
 }
 
@@ -22,10 +22,10 @@ priv struct Index {
     heads: Map<str, u64>, postings: Vec<Vec<(u64,u64)>>,
     lengths: Vec<f64>, average: f64
 }
-priv fn index_notes(notes: Vec<Map<str, std.json.Value>>) -> Index {
+priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -> Index {
     let ix = Index { heads: Map.new(), postings: [], lengths: [], average: 0.0 }
     for i in 0..notes.len() {
-        let words = words_of(field(notes[i],"content"))
+        let words = words_of(field(notes[i],"content"),forms)
         ix.lengths.push(words.len().to_f64())
         ix.average += words.len().to_f64()
         for word in words {
@@ -48,7 +48,7 @@ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>) -> Index {
 
 priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, poisoned: bool = false }
 
-priv fn recall(mem: Memory, args: Map<str, std.json.Value>) -> http.Response {
+priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64) -> http.Response needs { std.sys.Fs } {
     let budget = field(args,"token_budget")
     let tokens = std.num.parse_u64(budget) ?? 0
     if args.contains("token_budget") && (tokens < 16 || tokens > 1000000) { return error_reply(400,"invalid token_budget") }
@@ -59,33 +59,43 @@ priv fn recall(mem: Memory, args: Map<str, std.json.Value>) -> http.Response {
     let scores: Vec<f64> = Vec.filled(size, 0.0)
     let matched: Vec<u64> = Vec.filled(size, 0)
     let visible: Vec<bool> = Vec.filled(size,true)
-    let count = size
-    let avg = mem.ix.average
-    if !project.is_empty() {
-        let sum = 0.0
-        for i in 0..size {
-            let p = field(mem.rows[i],"project_id")
-            if !p.is_empty() && p != project {
-                visible[i] = false
-                count -= 1
-            } else { sum += mem.ix.lengths[i] }
+    let count = 0u64
+    let avg = 0.0
+    let replaced: Set<str> = Set.new()
+    for i in 0..size {
+        let p = field(mem.rows[i],"project_id")
+        visible[i] = (project.is_empty() || p.is_empty() || p == project) && current_note(mem.rows[i],now)
+        if !visible[i] { continue }
+        let target = field(mem.rows[i],"replaces")
+        if !target.is_empty() && target != field(mem.rows[i],"id") {
+            let pair: Vec<str> = [p,target]
+            let _ = replaced.insert(std.json.encode(pair))
         }
-        if count > 0 { avg = sum / count.to_f64() }
     }
-    for word in words_of(field(args,"query")) {
+    for i in 0..size {
+        if !visible[i] { continue }
+        let pair: Vec<str> = [field(mem.rows[i],"project_id"),field(mem.rows[i],"id")]
+        if replaced.contains(std.json.encode(pair)) { visible[i] = false }
+        else {
+            count += 1
+            avg += ix.lengths[i]
+        }
+    }
+    if count > 0 { avg /= count.to_f64() }
+    for word in words_of(field(args,"query"),hybrid) {
         if !unique.insert(word.clone()) { continue }
-        let .Some(slot) = mem.ix.heads.lookup(word) else { continue }
-        let df = mem.ix.postings[slot].len().to_f64()
-        if !project.is_empty() {
-            for pair in mem.ix.postings[slot] { if !visible[pair.0] { df -= 1.0 } }
+        let .Some(slot) = ix.heads.lookup(word) else { continue }
+        let df = ix.postings[slot].len().to_f64()
+        if count != size {
+            for pair in ix.postings[slot] { if !visible[pair.0] { df -= 1.0 } }
         }
         if df == 0.0 { continue }
         let rarity = std.f64.ln(1.0 + (count.to_f64() - df + 0.5) / (df + 0.5))
-        for pair in mem.ix.postings[slot] {
+        for pair in ix.postings[slot] {
             let i = pair.0
             if !visible[i] { continue }
             let tf = pair.1.to_f64()
-            scores[i] += rarity * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * mem.ix.lengths[i] / avg))
+            scores[i] += rarity * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * ix.lengths[i] / avg))
             matched[i] += 1
         }
     }
@@ -106,6 +116,27 @@ priv fn recall(mem: Memory, args: Map<str, std.json.Value>) -> http.Response {
             if bonus < scores[i] * 0.1 { bonus = scores[i] * 0.1 }
             scores[i] += bonus
         }
+    }
+    let meaning: Vec<f64> = []
+    if hybrid && unique.len() > 0 {
+        meaning = similarities(dir,args,visible) ?? []
+    }
+    if !meaning.is_empty() {
+        let peak = 0.0
+        for score in scores { if score > peak { peak = score } }
+        if peak == 0.0 { peak = 1.0 }
+        for i in 0..size {
+            let value = std.num.clamp(meaning[i],0.0,1.0)
+            if scores[i] == 0.0 && value <= 0.47 { continue }
+            let exact = if matched[i] == unique.len() { 3.0 } else { 0.0 }
+            let boost = if value > 0.47 { (value-0.47)/0.53 } else { 0.0 }
+            scores[i] = exact + scores[i]/peak + boost
+            if !project.is_empty() && field(mem.rows[i],"project_id") == project { scores[i] += 0.1 }
+        }
+    }
+    for offset in 0..size {
+        let i = size - 1 - offset
+        if scores[i] == 0.0 { continue }
         let pos = best.len()
         while pos > 0 {
             let prior = best[pos-1]
@@ -125,12 +156,15 @@ priv fn recall(mem: Memory, args: Map<str, std.json.Value>) -> http.Response {
     let results: Vec<Map<str, std.json.Value>> = []
     for i in best {
         let hit = mem.rows[i].clone()
-        hit.insert("similarity", std.json.Value.from_f64(matched[i].to_f64()/unique.len().to_f64()))
+        let similarity = if matched[i] > 0 { matched[i].to_f64()/unique.len().to_f64() } else { std.num.clamp(meaning[i],0.0,1.0) }
+        hit.insert("similarity", std.json.Value.from_f64(similarity))
         results.push(move hit)
     }
-    if tokens > 0 { return pack(results,tokens) }
+    let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
+    if tokens > 0 { return pack(results,tokens,if hybrid { mode } else { "" }) }
     let answer: Map<str, std.json.Value> = Map.new()
-    if field(args,"mode") != "keyword" { answer.insert("search_mode",string("keyword")) }
+    if hybrid || field(args,"mode") != "keyword" { answer.insert("search_mode",string(mode)) }
+    if hybrid && meaning.is_empty() { answer.insert("notice",string("No compatible vectors. Using keyword search.")) }
     answer.insert("results", std.json.Value.parse(std.json.encode(results)) ?? return error_reply(500,"encoding"))
     http.Response.json(200,answer)
 }
@@ -140,7 +174,11 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
         mem.poisoned = true
         return error_reply(503, "storage changed or unavailable; restart with Node")
     }
-    if op == 8 { return recall(mem,body) }
+    if op == 8 { return recall(mem,mem.ix,body,dir,false,now) }
+    if op == 11 {
+        let forms = index_notes(mem.rows,true)
+        return recall(mem,forms,body,dir,true,now)
+    }
     let text = field(body,"content").trim()
     if text.is_empty() || std.text.char_count(text) > 10000 { return error_reply(400,"expected 1 to 10000 characters") }
     let id = std.Uuid.v4() ?? return error_reply(500,"random failed")

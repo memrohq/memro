@@ -14,6 +14,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         b.add(.Post, "/coordination/check", 6)?
         b.add(.Post, "/memory", 7)?
         b.add(.Get, "/search", 8)?
+        b.add(.Post, "/search", 11)?
         b.add(.Post, "/coordination/events", 9)?
         b.add(.Post, "/coordination/heartbeat", 10)?
     }
@@ -30,6 +31,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             answer.insert("search_mode", string("keyword"))
             answer.insert("machine_id", string(machine))
             answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
+            answer.insert("query_vectors", .Bool(true))
             answer.insert("local_embeddings", .Bool(false))
             if !nonce.is_empty() {
                 let mac = std.crypto.hmac_sha256(token, nonce)
@@ -45,7 +47,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
         }
         let now = (std.time.wall_ns() / 1000000).to_u64()
-        if id == 7 || id == 8 {
+        if id == 7 || id == 8 || id == 11 {
             return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
         }
         coordinate(dir, id, body, now, days)
