@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { updateNotice } from "./update-check.js";
 import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSessionId, t3Installed } from "./workspace.js";
 
@@ -66,8 +66,8 @@ Usage
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
-  npx memro-cli recall [--ids] [--sources] <query>
-                             Show matching memories. Add --sources for origin and evidence.
+  npx memro-cli recall [--ids] [--sources] [--why] [--token-budget N] <query>
+                             Show matching memories. Add --sources for origin, --why for match details.
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
@@ -87,6 +87,8 @@ Usage
                              Allow what an agent is waiting for you to approve
   npx memro-cli deny <agent> [reason]
                              Refuse it; the reason goes to the agent as its instruction
+  npx memro-cli board --web   Private read-only dashboard for offline mode
+  npx memro-cli board --why   List holders, machines and lease expirations
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
   npx memro-cli timeline <session>
@@ -329,6 +331,16 @@ export function parseArgs(argv) {
       if (!opts.minutes) throw Error("--minutes needs a value");
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--token-budget" && opts.command === "recall") {
+      const value = argv[++i];
+      if (!/^\d+$/.test(value) || Number(value) < 16 || Number(value) > 1000000) {
+        throw Error("Expected a token budget from 16 to 1000000.");
+      }
+      opts.tokenBudget = Number(value);
+    } else if (a === "--web" && opts.command === "board") {
+      opts.web = true;
+    } else if (a === "--why" && ["board", "agents", "recall"].includes(opts.command)) {
+      opts.why = true;
     } else if (a === "--sources" && opts.command === "recall") {
       opts.sources = true;
     } else if (a === "--ids" && opts.command === "recall") {
@@ -1586,6 +1598,28 @@ function showHandoffCleanup(event) {
   ui.line(`Offline handoff cleanup removed ${event.count} expired notes on ${new Date(event.at).toISOString().slice(0, 10)} (${event.total} total).`);
 }
 
+async function webBoard() {
+  if (!offline()) throw Error("The local web board requires offline mode.");
+  const target = await offlineCoordinator();
+  if (!target) throw Error("No local coordinator. Run memro doctor.");
+  // Only disclose the coordinator token after verifying the saved listener.
+  const nonce = randomUUID();
+  const health = await fetch(target.url + "/health?nonce=" + nonce, {
+    signal: AbortSignal.timeout(2000), redirect: "error",
+  });
+  const proof = createHmac("sha256", target.token).update(nonce).digest("hex");
+  if (!health.ok || (await health.json()).proof !== proof) throw Error("Could not verify the local coordinator.");
+  const response = await fetch(target.url + "/dashboard/ticket", {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
+    headers: { Authorization: "Bearer " + target.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ project_id: projectOf() || "" }),
+  });
+  const data = response.ok && await response.json();
+  if (!/^[a-f0-9]{64}$/.test(data?.ticket)) throw Error("Dashboard unavailable. " + restartOffline);
+  console.log("Private read-only link for 15 minutes. Do not share it.");
+  console.log(target.url + "/dashboard#" + data.ticket);
+}
+
 /** Use one account snapshot and the same session reconciliation for the board views. */
 async function agents(opts) {
   const { api, key } = account(opts);
@@ -1599,6 +1633,16 @@ async function agents(opts) {
     && !/^(?:plans\/|agents\/doctor:)/.test(c.resource)
     && (!(machines || conflicts) || c.resource.startsWith("agents/"))
     && !(Date.parse(c.expires_at) <= now));
+  if (opts.why) {
+    const files = claims.filter(c => !c.resource.startsWith("agents/") && !c.released_at);
+    if (!files.length) return console.log("No active file claims.");
+    for (const c of files) {
+      const machine = claimMachine(c) || (offline() ? os.hostname() : "unknown machine");
+      const detail = [c.resource, c.session_id || c.agent, machine, "expires " + (c.expires_at || "unknown")];
+      console.log(detail.map(terminalLabel).join("  ·  "));
+    }
+    return;
+  }
   const rows = agentRows(claims, readState, now);
   if (conflicts) return console.log(renderConflicts(rows));
   console.log(machines ? renderMachines(rows, now, await boardVersion()) : renderAgents(rows, now));
@@ -2306,10 +2350,17 @@ async function recall(opts) {
   const local = localMemory && !key;
   const project = localMemory ? projectOf() : repoIdentity(process.cwd());
   const scope = project || (localMemory ? randomUUID() : "");
-  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }) })}`, { key });
+  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }), ...(opts.why && local && { explain: "true" }) })}`, { key });
   if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
   const rows = res.data?.results || [];
-  const results = localMemory && !project ? rows.filter(m => !m.project_id) : rows;
+  let results = localMemory && !project ? rows.filter(m => !m.project_id) : rows;
+  if (opts.tokenBudget) {
+    const { fitRecallBudget } = await import("./recall-budget.js");
+    const packed = fitRecallBudget(results, opts.tokenBudget);
+    if (opts.why) console.log("Recall budget " + opts.tokenBudget + " · " + (results.length - packed.results.length) + " omitted from the shortlist.");
+    if (packed.budget_exceeded && !packed.results.length) return console.log("No complete memory fits. Increase --token-budget.");
+    results = packed.results;
+  }
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
   for (const m of results) {
@@ -2321,6 +2372,13 @@ async function recall(opts) {
       console.log(ui.c.yellow("  ↳ Possible contradiction (" + relative + " save): ") + display(content));
     }
     if (opts.sources) console.log(ui.c.dim("  ↳ " + recallSource(m, local)));
+    if (opts.why) {
+      const match = m.matched?.length ? "matched " + m.matched.join(", ") : "";
+      const score = Number.isFinite(m.similarity) ? "similarity " + m.similarity.toFixed(2)
+        : Number.isFinite(m.score) ? "score " + m.score.toFixed(2) : "";
+      const reason = [m.project_id ? "project" : "global", res.data.search_mode, match, score].filter(Boolean);
+      console.log(ui.c.dim("  ↳ " + reason.map(terminalLabel).join(" · ")));
+    }
   }
 }
 
@@ -2628,7 +2686,11 @@ async function runCommand(opts) {
     case "summary": return summary(opts);
     case "remember": return remember(opts);
     case "recall": return recall(opts);
-    case "board": return board(opts, { dim: ui.c.dim, fallback: agents });
+    case "board":
+      if (opts.web && opts.why) throw Error("Choose either --web or --why.");
+      if (opts.why) return agents(opts);
+      if (opts.web) return webBoard();
+      return board(opts, { dim: ui.c.dim, fallback: agents });
     case "share": {
       const { share } = await import("./share.js");
       const api = opts.apiExplicit ? opts.api : account(opts, { keyOptional: true }).api;

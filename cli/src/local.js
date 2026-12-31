@@ -15,6 +15,7 @@
 // sets "enabled".
 
 import { migrationRequest } from "./migrations.js";
+import { dashboard } from "./local-dashboard.js";
 import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
 import { verifiedBinary } from "./blood-download.js";
@@ -156,7 +157,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
     },
-    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget }) {
+    search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget, explain, recent }) {
       if (needsSQLite()) return unavailable();
       // This project's memories and global ones, never another project's (ADR 0044).
       if (budget !== undefined && (!/^\d+$/.test(budget) || Number(budget) < 16 || Number(budget) > 1000000)) {
@@ -166,7 +167,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
       const ranked = scores => {
         const results = index.rank(items, query, {
-          project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct,
+          project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct, explain: explain === "true", recent: recent === true,
         });
         const more = results.length > count;
         if (more) results.pop();
@@ -179,14 +180,14 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       // Cache by the full question so two cutoffs never share a result.
       const generation = !temporal && query.length <= 1024 && !relativeDay(query) && semantic.generation;
       if (generation && lastRecall?.generation === generation && lastRecall.query === query &&
-          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct && lastRecall.budget === budget) {
+          lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct && lastRecall.budget === budget && lastRecall.explain === explain) {
         return Promise.resolve(structuredClone(lastRecall.result));
       }
       const size = items.length;
       return semantic.scores(topic).then(scores => {
         const result = ranked(scores);
         if (generation && scores && generation === semantic.generation && size === items.length) {
-          lastRecall = { generation, query, project, limit, distinct, budget, result: structuredClone(result) };
+          lastRecall = { generation, query, project, limit, distinct, budget, explain, result: structuredClone(result) };
         }
         return result;
       });
@@ -781,6 +782,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
     "POST /memory": memory.remember, "GET /search": memory.search,
     "POST /coordination/migration": body => migrationRequest(path.dirname(localFile()), body),
   } : {};
+  const board = memory && dashboard({ token, machine, memory, active: c.routes["GET /coordination/active"] });
   const server = http.createServer(async (req, res) => {
     // A watch must not keep the old coordinator alive across an account change.
     const watch = req.method === "GET" && req.url === "/coordination/runtime/stream";
@@ -793,6 +795,10 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       res.writeHead(code, { "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8" });
       res.end(body == null ? "" : typeof body === "string" ? body : JSON.stringify(body));
     };
+    if (board && (req.url === "/dashboard" || req.url.startsWith("/dashboard/"))) {
+      try { return await board(req, res, send); }
+      catch (err) { return send(err instanceof SyntaxError ? 400 : 503, "Dashboard unavailable"); }
+    }
     const url = new URL(req.url, "http://127.0.0.1");
     // The proof shows the hook it reached this coordinator (it holds the token),
     // not something else that took the port after it stopped.

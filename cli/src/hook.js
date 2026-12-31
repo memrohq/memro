@@ -1257,9 +1257,14 @@ commit this file to share the rules.
 `;
 
 /** The rules in the repo's rules file: its "- " lines. */
-export function readRules(cwd) {
+export function readRules(cwd, lines) {
   try {
-    return fs.readFileSync(rulesFile(cwd), "utf8").split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2).trim()).filter(Boolean);
+    return fs.readFileSync(rulesFile(cwd), "utf8").split("\n").flatMap((line, index) => {
+      const rule = line.startsWith("- ") && line.slice(2).trim();
+      if (!rule) return [];
+      if (lines && !lines.has(rule)) lines.set(rule, index + 1);
+      return [rule];
+    });
   } catch {
     return [];
   }
@@ -1325,9 +1330,10 @@ export function brokenRules(rules, text) {
 
 /** Warnings for an edit or command that breaks one of the repo's rules. */
 function ruleWarnings(input, tool, session) {
-  return brokenRules(readRules(input.cwd), addedText(input)).map(({ rule, term }) => {
+  const lines = new Map();
+  return brokenRules(readRules(input.cwd, lines), addedText(input)).map(({ rule, term }) => {
     log({ tool, session, outcome: "rule-warn", term });
-    return `Memro: this ${input.tool_name === "Bash" ? "command" : "edit"} uses \`${term}\`, which a rule the user set for this repo forbids:\n- ${rule}\n` +
+    return `Memro: this ${input.tool_name === "Bash" ? "command" : "edit"} uses \`${term}\`, which a rule the user set for this repo forbids (.memro/rules.md:${lines.get(rule)}):\n- ${rule}\n` +
       "Change it to follow the rule, unless the user asked for this in this session.";
   });
 }

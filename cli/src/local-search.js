@@ -335,7 +335,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
         await new Promise((next) => setImmediate(next));
       }
     },
-    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false } = {}) {
+    rank(items, query, { project = "", limit = Infinity, now = Date.now(), semantic, distinct = false, recent = false, explain = false } = {}) {
       const history = historicalQuery(query);
       if (history) query = history.topic;
       const unique = [...new Set(terms(query, { query: true }))];
@@ -345,7 +345,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       const subject = location || day ? telling.filter(t =>
         !(location && LOCATION_WORDS.has(t)) && !(day && DAY_WORDS.has(t))) : telling;
       const wanted = subject.length ? subject : telling.length ? telling : unique;
-      if ((!history && !wanted.length) || !items.length) return [];
+      if ((!history && !recent && !wanted.length) || !items.length) return [];
       const hints = questionHints(query, wanted);
       if (history || !immutable || snapshot?.items !== items || snapshot.project !== project || snapshot.temporal) {
         if (docs.length > items.length || docs.some((doc, i) => doc.content !== items[i].content)) clear();
@@ -381,6 +381,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       const matched = (snapshot.matched ??= new Float64Array(visible.length)).subarray(0, docs.length);
       scores.fill(0);
       matched.fill(0);
+      const reasons = explain ? [] : null;
       for (const q of wanted) {
         let word = q, weight = 1, near;
         let hits = eligible(postings.get(q) ?? []);
@@ -410,6 +411,8 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
           if (!hits.length) continue;
         }
         const rarity = Math.log(1 + (size - hits.length + 0.5) / (hits.length + 0.5)) * (hints?.soft.has(q) ? 0.25 : 1);
+        // Record the spelling alternatives once, not one list per document.
+        reasons?.push([q, near ? [...near.keys()] : [word]]);
         const single = !repeated.has(word);
         for (let j = 0; j < hits.length; j++) {
           const i = hits[j];
@@ -502,7 +505,8 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
         });
         hits.splice(0, candidates.length, ...candidates);
       }
-      return hits.slice(0, limit).map(i => hit(i, matched[i] / wanted.length));
+      return hits.slice(0, limit).map(i => ({ ...hit(i, matched[i] / wanted.length),
+        ...(explain && { matched: reasons.filter(([, forms]) => forms.some(t => docs[i].counts.has(t))).map(([q]) => q) }) }));
     },
   };
 }

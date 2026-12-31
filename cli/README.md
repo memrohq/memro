@@ -53,6 +53,26 @@ has yesterday’s video exports?”, matching notes with paths and notes saved
 on that local calendar day get a ranking boost. Check that a path still
 exists before relying on it.
 
+### Inspect local activity
+
+In offline mode, run `memro board --web` from a project. Open the printed
+private link on the same computer. It shows live agent sessions and file
+claims across the machine, plus up to ten current memories from this project
+and global notes. Outside a project only global notes appear. Use Refresh to
+update the view. Search shows normalized matching terms and the reported
+similarity. Similarity is a retrieval signal, not a probability of truth.
+
+The read-only link expires in 15 minutes or when the coordinator restarts.
+Keep it private. The page clears the fragment from the address bar and makes
+requests only to the loopback coordinator. Reloading needs a fresh link.
+Older coordinators need an update before they support the board.
+
+Use `memro board --why` for session, machine and expiration details in the
+terminal. Try `memro recall --why --sources --token-budget 300 checkout` for
+scope, source, available match details and the number omitted from the top
+ten. The estimate uses four bytes per token of result JSON. It counts full
+rows, including attribution. Edit warnings cite the project rule line.
+
 In an empty Git repository without an origin, the offline CLI and the
 local server CLI use the ID in `.memro/project`. The first use creates
 it, even before the first commit. Keep this file when moving the project.
