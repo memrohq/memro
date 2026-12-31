@@ -1333,7 +1333,7 @@ function ruleWarnings(input, tool, session) {
   const lines = new Map();
   return brokenRules(readRules(input.cwd, lines), addedText(input)).map(({ rule, term }) => {
     log({ tool, session, outcome: "rule-warn", term });
-    return `Memro: this ${input.tool_name === "Bash" ? "command" : "edit"} uses \`${term}\`, which a rule the user set for this repo forbids (.memro/rules.md:${lines.get(rule)}):\n- ${rule}\n` +
+    return `Memro: this ${input.tool_name === "Bash" ? "command" : "edit"} uses \`${term}\`, which a rule the user set for this repo forbids:\n- ${rule}\nSource: .memro/rules.md:${lines.get(rule)}\n` +
       "Change it to follow the rule, unless the user asked for this in this session.";
   });
 }

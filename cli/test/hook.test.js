@@ -2037,6 +2037,7 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
   const breaks = { ...edit(path.join(dir, "cart.js")), cwd: dir, tool_input: { file_path: path.join(dir, "cart.js"), new_string: "new Intl.NumberFormat()" } };
   const offline = await handle(breaks, null);
   assert.equal(offline.hookSpecificOutput.permissionDecision, undefined, "warn, never block");
+  assert.ok(offline.hookSpecificOutput.additionalContext.includes(".memro/rules.md:3"));
   assert.match(offline.hookSpecificOutput.additionalContext, /uses `Intl`, which a rule .* forbids:\n- Never use `Intl` in cart code/);
   assert.equal(await handle({ ...breaks, tool_input: { ...breaks.tool_input, new_string: "formatMoney(x)" } }, null), null);
 

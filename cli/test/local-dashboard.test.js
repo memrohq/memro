@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "../src/child.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { coordinatorHome, trackCoordinator } from "../test-support/coordinator.js";
 import { serve, readLocal } from "../src/local.js";
@@ -110,13 +110,12 @@ test("terminal explanations use actual matching terms and don't change ordinary 
   const explained = JSON.parse((await request("/search?query=checkout&explain=true", token)).text).results;
   assert.deepEqual(explained[0].matched, ["checkout"]);
   assert.deepEqual(explained.map(({ matched, ...row }) => row), regular);
-  const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const { fileURLToPath } = await import("node:url");
-  const run = async (...args) => (await promisify(execFile)(process.execPath, [
+  const run = (...args) => promisify(execFile)(process.execPath, [
     fileURLToPath(new URL("../bin/memro.js", import.meta.url)), ...args,
   ], { cwd: process.env.MEMRO_HOME, env: { ...process.env, MEMRO_LOCAL_PORT: String(port), MEMRO_KEYCHAIN: "off" },
-    timeout: 15000 })).stdout;
+    timeout: 15000 });
   assert.match(await run("recall", "--why", "checkout"), /matched checkout/);
   assert.match(await run("recall", "--why", "--token-budget", "16", "checkout"), /1 omitted/);
   assert.doesNotMatch(await run("recall", "checkout"), /matched checkout/);
