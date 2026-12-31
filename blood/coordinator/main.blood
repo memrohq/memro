@@ -3,10 +3,14 @@
 
 namespace coordinator
 
-priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, days: u64, pid: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, days: u64, pid: u64, bound: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex(move initial)
     let inbox: std.sync.Shared<std.sync.Mutex<Inbox>> = std.sync.Shared.new_mutex(Inbox {})
+    let tickets: std.sync.Shared<std.sync.Mutex<BoardTickets>> = std.sync.Shared.new_mutex(BoardTickets {})
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/dashboard", 16)?
+        b.add(.Post, "/dashboard/ticket", 17)?
+        b.add(.Post, "/dashboard/view", 18)?
         b.add(.Get, "/health", 1)?
         b.add(.Post, "/coordination/claim", 2)?
         b.add(.Post, "/coordination/release", 3)?
@@ -27,6 +31,15 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
         let id = req.route_id
+        if id == 16 || id == 17 || id == 18 {
+            let result = dashboard(req,id,bound,token,machine,dir,tickets,memory)
+            return result.with_header("Cache-Control","no-store")
+                .with_header("X-Content-Type-Options","nosniff")
+                .with_header("X-Frame-Options","DENY")
+                .with_header("Referrer-Policy","no-referrer")
+                .with_header("Cross-Origin-Resource-Policy","same-origin")
+                .with_header("Content-Security-Policy",dashboard_policy())
+        }
         if id == 1 {
             let args = query_params(req) ?? return error_reply(400, "bad query")
             let nonce = field(args, "nonce")
@@ -63,6 +76,9 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         } else {
             std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
         }
+        if id == 8 && field(body,"explain") == "true" && !local_page(req,bound,false) {
+            return error_reply(403,"local requests only")
+        }
         let now = (std.time.wall_ns() / 1000000).to_u64()
         if id == 12 { return migration(dir,body,now) }
         if id == 30 {
@@ -92,6 +108,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         return code
     }
     if args.len() == 1 && args[0] == "--context-plan" { return context_plan_cli()? }
+    if args.len() >= 2 && (args[0] == "board" || args[0] == "recall") { return board_cli(args)? }
     if args.len() == 3 && args[0] == "rule" && args[1] == "add" {
         return if add_rule(std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? return 2,args[2]) { 0 } else { 5 }
     }

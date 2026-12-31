@@ -182,6 +182,7 @@ jobs:
           node --test blood/standalone/*.test.mjs
           node --test blood/standalone/check.mjs blood/mcp/check.mjs
           node blood/staleness/check.mjs
+          MEMRO_DASHBOARD_BLOOD_BINARY="$MEMRO_BLOOD_TEST_BINARY" node --test cli/test/local-dashboard.test.js
       - name: Compare the isolated recall prototype and recover acknowledged writes
         if: needs.changes.outputs.profile == 'true'
         timeout-minutes: 6

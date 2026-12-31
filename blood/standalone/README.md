@@ -48,3 +48,15 @@ Wake is off by default. Set `MEMRO_WAKE_SECONDS` to 1–5 to let the Stop hook w
 ## Lite MCP
 
 Run `memro-blood --mcp --tools=lite` against the running offline coordinator to expose only `remember` and `recall`. The default remains the five-tool profile. Lite recall returns up to three distinct matches by default. Use `limit` from 1 to 50 to request more. A response with `more: true` has further distinct matches. Each hit includes its ID, content and creation time when present. Global hits also include `scope: "global"`. Set `MEMRO_PROJECT` to include that project alongside global notes. Hooks handle coordination separately.
+
+## Read-only local dashboard and explanations
+
+With the standalone listener running, set `MEMRO_PROJECT` to the project to inspect, or unset it for global memories only. Run `memro-blood board --web` and open the printed private link in a browser on the same machine. Anyone with that link on the machine can see the selected notes, global notes and machine-wide live claims. Keep it private. The link expires after 15 minutes, on restart or when evicted by newer links. The listener keeps at most 32 tickets in memory. The browser removes the fragment from the address bar before fetching data.
+
+The page shows up to ten current memories, newest first for an empty query. Searches show the terms the keyword index actually matched and the fraction of distinct query terms found. It never loads external assets. Browser requests carry only the temporary ticket. The listener checks the exact loopback host and port, origin and fetch-site headers. Tickets cannot mint links or call any write endpoint.
+
+- `memro-blood board --why` lists file holders, the machine ID and lease expiration times.
+- `memro-blood recall --why checkout` shows scope, matched terms and similarity.
+- `memro-blood recall --why --token-budget 100 checkout` also reports omissions from the ten-result shortlist. Ordinary recall is unchanged.
+
+The shared CLI shell is embedded in the binary. After changing `cli/src/dashboard.html`, regenerate the embedded page and its CSP hashes with `node blood/standalone/embed-dashboard.mjs`. Pass a path as the first argument when the shell is in a sibling checkout. This is a maintainer step only.

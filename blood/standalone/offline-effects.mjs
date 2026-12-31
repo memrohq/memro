@@ -14,7 +14,7 @@ const source = fileURLToPath(new URL("../coordinator/", import.meta.url));
 // The compiler restricts application code. Review the small exception separately:
 // the raw socket providers, fixed Git history command, entry point and pinned HTTP implementation.
 const reviewed = {
-  "loopback.blood": "42170b77ab0bdaa518872291f712ab08a901a055ae07efc47e12b43c8fe065f9",
+  "loopback.blood": "8bdf78de6e31c2f439fe2c2b374f38d196020444f34c9f9f78df2648b9690580",
   "package.blood": "26aaa12cdb3cfdc52957809ca6a82f40f5d1d6dbd9e04a0bb700f1009f4a250e",
   "package.lock": "08d6734ffd441516527b108787b4213ca917875fc08295ec45291394ba95faf3",
 };
@@ -60,6 +60,7 @@ try {
     ["main.blood", "let args = std.os.args()"],
     ["main.blood", 'let root = std.sys.Env.var("MEMRO_HOME")'],
     ["main.blood", "let id = req.route_id"],
+    ["dashboard.blood", "let tick = std.sys.Clock.now()"],
     ["client.blood", "let session = \"mcp-window:"],
     ["client.blood", "let row = std.json.decode_bytes"],
   ]) {
@@ -76,7 +77,7 @@ try {
     }
   }
   assert.deepEqual(failures, [], "unexpected raw network authority");
-  console.log("Dispatch, offline startup, request handler, MCP and hook reject raw network effects.");
+  console.log("Dispatch, offline startup, request handler, dashboard, MCP and hook reject raw network effects.");
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

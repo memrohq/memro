@@ -26,12 +26,13 @@ priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Pol
         defer { std.sys.Net.close(move listener) ?? () }
         settings.insert("enabled", .Bool(true))
         settings.insert("pid", std.json.Value.from_u64(pid))
-        settings.insert("port", std.json.Value.from_u64(std.sys.Net.local_port(listener)?.to_u64()))
+        let bound = std.sys.Net.local_port(listener)?.to_u64()
+        settings.insert("port", std.json.Value.from_u64(bound))
         settings.insert("token", string(token))
         settings.insert("machine_id", string(machine))
         if !commit(std.path.join(dir,"local.json"), settings) { return 6 }
         let days = retention_days(number(settings, "handoff_retention_days"))
-        provide { Local(move dir, move token, move machine, move mem, days, pid) } {
+        provide { Local(move dir, move token, move machine, move mem, days, pid, bound) } {
             http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
         }
         0
