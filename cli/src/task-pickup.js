@@ -37,13 +37,15 @@ export function startsTasks() {
   catch { return false; }
 }
 
+const onThisMachine = task => !task.machine || task.machine.toLowerCase() === os.hostname().toLowerCase();
+
 /** The ready tasks this window may take: assigned to it by name, or to any
  * agent of its tool on this machine, in the repo it works in. */
 export function tasksFor(tasks, session, tool, repo) {
   const here = os.hostname().toLowerCase();
   const name = (value) => String(value || "").split("/").pop().toLowerCase();
   return !TASK_TOOLS[tool] ? [] : (tasks || []).filter((task) => /^tsk_\w+$/.test(task.id) && task.state === "ready" && (task.assignee === session
-    ? !task.machine || task.machine.toLowerCase() === here
+    ? onThisMachine(task)
     : task.assignee === "any:" + TASK_TOOLS[tool] && task.machine?.toLowerCase() === here && name(task.repo) === name(repo)));
 }
 
@@ -83,7 +85,7 @@ async function returnTask(api, session, task, assignee) {
  * machine owner's own account: a teammate's text must not start work here.
  * `api(route, json, method)` calls Memro; `deliver` returns false when the
  * agent certainly didn't get the task. */
-export async function takeTask({ api, session, tasks, userId, memory, deliver = () => true, now = Date.now, minIdleMs = 0 }) {
+export async function takeTask({ api, session, tasks, userId, memory, onStale, deliver = () => true, now = Date.now, minIdleMs = 0 }) {
   // One task after each prompt from the person, so nothing runs on unattended.
   const ready = () => {
     const state = readState(session);
@@ -123,13 +125,24 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
           continue;
         }
         assigned = await api(route, { assignee: session, expected_assignee: task.assignee, expected_assignment_revision: task.assignment_revision }, "PUT");
+      } else {
+        // Named tasks have no conditional PUT. Re-read after memory I/O so
+        // neither Stop nor an idle wake can act on the old assignment (#665).
+        assigned = await api(route);
+        if (assigned?.id !== task.id || assigned.assignee !== session || assigned.created_by?.user_id !== userId ||
+            assigned.state !== "ready" || !onThisMachine(assigned) || assignmentVersion(assigned) !== assignmentVersion(task)) {
+          onStale?.(task.id);
+          continue;
+        }
       }
     } catch {
+      if (!open) onStale?.(task.id);
       await abandon();
       continue;
     }
     // Recheck after the last network call on both the Stop and wake paths.
-    if (!ready() || await deliver(task, note) === false) {
+    const selected = open ? task : assigned;
+    if (!ready() || await deliver(selected, note) === false) {
       if (open) {
         await returnTask(api, session, assigned || task, task.assignee);
         await abandon();
@@ -138,7 +151,7 @@ export async function takeTask({ api, session, tasks, userId, memory, deliver = 
     }
     firstSighting(session, "task-start " + task.id);
     writeState(session, { ...readState(session), auto_task: true });
-    return { task, note };
+    return { task: selected, note };
   }
   return null;
 }
