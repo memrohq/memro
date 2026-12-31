@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import { tempDir } from "../test-support/temp.js";
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
 import { createHmac } from "node:crypto";
@@ -23,6 +23,9 @@ process.env.MEMRO_HOME = process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.env.MEMRO_HOOKS_DIR = path.join(HOME, ".memro", "hooks");
 
+// Detached scanners cannot inherit this file's fake fetch and can outlive
+// the fixture. conflicts.test.js exercises the worker and its lifetimes.
+process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // the wait is tested on its own below
 const { addedText, behind, brokenRules, briefing, flushReports, forgetLocalCoordinator, handle, run, statedRules, handoffNote, herdrOf, herdrPaneForSession, herdrPaneForCodex, herdrParentSession, appOf, lastAssistantText, taskOf, patchFiles, recoveryNote, isTestCommand, ownChanges, sharesIntents, turnLines, workingNote, repoIdentity, repoName, repoOf, repoOfAsync, resourceFor, locate, normalizedCheckout, sessionOf, shellFiles, testsDecideExit, whereOf } = await import("../src/hook.js");
 const { readState, writeState, setConflicts } = await import("../src/status.js");
@@ -52,6 +55,8 @@ const serve = (reply) => {
   };
 };
 const fileClaims = () => calls.filter((c) => c.route === "/coordination/claim" && c.body?.resource && !c.body.resource.startsWith("agents/"));
+
+afterEach(() => flushReports());
 
 beforeEach(() => {
   // Retry: on Windows a file still being closed makes this fail with ENOTEMPTY.
@@ -2839,7 +2844,6 @@ test("after compaction the agent is told its task, uncommitted files and assigne
     writeState(session, { test: { command: "npm test", ok: false, at: "2026-12-28T02:10:00Z" } });
     // A real checkout: one file still changed, one already committed (dropped).
     const repo = tempDir("memro-recovery-repo-");
-    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
     const g = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
     g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
     fs.writeFileSync(path.join(repo, "done.js"), "1\n"); g("add", "done.js"); g("commit", "-qm", "base");

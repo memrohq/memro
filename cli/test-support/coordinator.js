@@ -35,3 +35,31 @@ export async function stopCoordinator(child) {
     clearTimeout(force);
   }
 }
+
+// Installing local.json can briefly leave it absent or incomplete on Windows.
+// Check the actual child and its loopback listener before handing it off.
+export async function waitForCoordinator(child, file) {
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (child.exitCode !== null || child.signalCode) {
+      throw Error("Coordinator exited before registration " + (child.signalCode || child.exitCode));
+    }
+    let local;
+    try { local = JSON.parse(fs.readFileSync(file, "utf8")); }
+    catch (error) {
+      if (!(error instanceof SyntaxError) && !["ENOENT", "EBUSY", "EPERM"].includes(error.code)) throw error;
+    }
+    if (child.pid && local?.pid === child.pid && local.token && Number.isInteger(local.port)
+        && local.port > 0 && local.port <= 65535 && local.port !== 47817) {
+      const res = await fetch("http://127.0.0.1:" + local.port + "/health", {
+        redirect: "error", signal: AbortSignal.timeout(1000),
+      }).catch(() => null);
+      if (res) {
+        await res.body?.cancel();
+        if (res.ok) return local;
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw Error("Coordinator never became ready for pid " + child.pid);
+}

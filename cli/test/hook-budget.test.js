@@ -69,7 +69,10 @@ test("the shorter Codex SessionEnd deadline is bounded too", async (t) => {
   // Isolate the stalled API deadline from host Git startup. The next test
   // explicitly exercises slow Git.
   const previous = process.env;
-  process.env = { ...previous, MEMRO_HOME: cwd, PATH: cwd };
+  // Windows may inherit Path instead of PATH. A replacement object loses
+  // case-insensitive lookup and can leave the real Git visible to spawn.
+  const isolated = Object.fromEntries(Object.entries(previous).filter(([key]) => key.toUpperCase() !== "PATH"));
+  process.env = { ...isolated, MEMRO_HOME: cwd, PATH: cwd };
   t.after(() => { process.env = previous; });
   const conflictScan = process.env.MEMRO_DISABLE_CONFLICT_SCAN;
   process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";

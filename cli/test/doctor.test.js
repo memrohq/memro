@@ -4,12 +4,12 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
+import { tempDir } from "../test-support/temp.js";
 import path from "node:path";
 import "../test-support/workspace-env.js";
 
 // Isolate HOME so tests never touch real configs.
-const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "memro-doctor-test-"));
+const TEST_DIR = tempDir("memro-doctor-test-");
 const HOME = path.join(TEST_DIR, "home");
 const PROJECT = path.join(TEST_DIR, "project");
 process.env.HOME = HOME;

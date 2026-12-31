@@ -589,6 +589,26 @@ test("remote worktrees use changed line ranges only", async () => {
   assert.ok(fs.existsSync(repo));
 });
 
+test("stopping drains the running conflict scan and discards queued work", async () => {
+  let release;
+  const calls = [];
+  const scheduler = createConflictScheduler(input => new Promise(resolve => {
+    calls.push(input);
+    release = resolve;
+  }));
+  scheduler.changed("active");
+  const active = scheduler.scanNow();
+  scheduler.changed("pending");
+  let done = false;
+  const stop = scheduler.stop().then(() => { done = true; });
+  await Promise.resolve();
+  assert.equal(done, false);
+  release();
+  await Promise.all([active, stop]);
+  assert.equal(done, true);
+  assert.deepEqual(calls, ["active"]);
+});
+
 test("conflict scheduler debounces edits and scans periodically", async () => {
   const calls = [];
   let next = 0;

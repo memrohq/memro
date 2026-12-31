@@ -4,19 +4,33 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "../src/child.js";
 
-// Give this run a private temp root. Never scan or delete a developer's other
-// fixtures. A crashed/timed-out test worker cannot run its own after hooks.
+// Only inspect this run's fixtures, including any left by a crashed worker.
+const cwd = fileURLToPath(new URL("../", import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cli-suite-"));
-try {
+function run(files, concurrency) {
   const result = spawnSync(process.execPath,
-    ["--test", "--test-timeout=90000", "--test-concurrency=8", ...process.argv.slice(2)], {
-      cwd: new URL("../", import.meta.url), stdio: "inherit",
-      env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root },
+    ["--test", "--test-timeout=90000", "--test-concurrency=" + concurrency, ...files], {
+      cwd, stdio: "inherit", env: { ...process.env, TMPDIR: root, TEMP: root, TMP: root },
     });
   if (result.error) throw result.error;
-  process.exitCode = result.status ?? 1;
+  if (result.status !== 0) process.exitCode = result.status ?? 1;
+}
+try {
+  const selected = process.argv.slice(2);
+  if (selected.length) run(selected, 8);
+  else {
+    // Both suites exercise real deadlines. Keep the cold installed CLI and
+    // the three-second SessionEnd hook out of the parallel Git workload.
+    const isolated = ["test/agent-events.test.js", "test/hook-budget.test.js"];
+    const others = fs.readdirSync(path.join(cwd, "test"), { recursive: true })
+      .filter(file => /\.[cm]?js$/.test(file)).map(file => "test/" + file.replaceAll("\\", "/"))
+      .filter(file => !isolated.includes(file));
+    run(isolated, 1);
+    run(others, 8);
+  }
   const leaked = fs.readdirSync(root).filter(name => /^memro[- ]/i.test(name));
   if (leaked.length) {
     console.error("Test fixtures left in TMPDIR", leaked);

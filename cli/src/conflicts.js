@@ -904,6 +904,8 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
   let lastInput = null;
   let running = false;
   let stopped = false;
+  let finish;
+  const drained = new Promise(resolve => { finish = resolve; });
   const run = async () => {
     if (running || stopped || !latest) return;
     running = true;
@@ -911,10 +913,12 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
     latest = null;
     try { await scan(input); } finally {
       running = false;
-      if (latest) void run(); // a change that arrived mid-scan shouldn't wait for the next interval
+      if (stopped) finish();
+      else if (latest) void run(); // a change that arrived mid-scan shouldn't wait for the next interval
     }
   };
   const changed = (input) => {
+    if (stopped) return;
     lastInput = input;
     latest = input;
     if (pending) timers.clearTimeout(pending);
@@ -930,7 +934,14 @@ export function createConflictScheduler(scan, { debounceMs = 250, everyMs = 5000
     changed,
     scanNow: run,
     isRunning: () => running,
-    stop() { stopped = true; if (pending) timers.clearTimeout(pending); timers.clearInterval(interval); },
+    // An in-flight Git scan can still write diagnostics into the session home.
+    stop() {
+      stopped = true;
+      if (pending) timers.clearTimeout(pending);
+      timers.clearInterval(interval);
+      if (!running) finish();
+      return drained;
+    },
   };
 }
 
