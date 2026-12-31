@@ -228,7 +228,7 @@ priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { 
     if !full.starts_with("$base/") || full != normalize(full) { return false }
     let resource = if repo.is_empty() { full.clone() } else { "$repo${full[base.len()..full.len()]}" }
     let id = field(row,"session_id")
-    if id.len() < 8 { return false }
+    if hook_session(id).is_empty() { return false }
     let bytes: [u8] = id
     for b in bytes { if b >= 128 { return false } }
     let short = if id.len() == 36 && id[14..15] == "7" { std.enc.hex_str(std.crypto.sha256(id))[0..12].clone() } else { id[0..8].clone() }

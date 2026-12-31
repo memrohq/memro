@@ -91,6 +91,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         return code
     }
     if args.len() == 1 && args[0] == "--context-plan" { return context_plan_cli()? }
+    if args.len() == 3 && args[0] == "rule" && args[1] == "add" {
+        return if add_rule(std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? return 2,args[2]) { 0 } else { 5 }
+    }
     if args.len() == 3 && args[0] == "hooks" && (args[1] == "install" || args[1] == "uninstall") {
         let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
         return if install_hooks(home,args[2],args[1] == "install") { 0 } else { 5 }
@@ -111,10 +114,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         let input = std.sys.Stdio.read_all_bytes(1048576)?
         let base = std.sys.Env.var_non_empty("MEMRO_WORKSPACE") ?? ""
         let repo = std.sys.Env.var_non_empty("MEMRO_REPO") ?? ""
-        if !edit(root,input.view_of(),base,repo) {
-            std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Memro could not confirm this file claim. Check the local coordinator and workspace or use the standard Node hook.\"}}\n")?
-        }
-        return 0
+        return native_hook(root,input.view_of(),base,repo)?
     }
     if !args.is_empty() && args[0] == "duplicates" {
         let .Some(result) = duplicates(args) else {
