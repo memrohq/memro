@@ -81,3 +81,6 @@ jobs:
           (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
           node blood/fault-build.mjs "$RUNNER_TEMP/fault-blood$ext"
           node blood/interop.mjs "$RUNNER_TEMP/memro-blood$ext" "$RUNNER_TEMP/fault-blood$ext"
+          export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
+          export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/fault-blood$ext"
+          node --test cli/test/local-durability.test.js cli/test/local-fast.test.js
