@@ -1,0 +1,179 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+
+namespace coordinator
+
+// Native receipts are separate from Node's VACUUM INTO snapshot and
+// birth-time receipt. Never adopt, overwrite or remove either Node file.
+priv fn identity(file: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(file) ?? return .None
+    if st.kind != .File || st.nlink != 1 { return .None }
+    let id = st.file_id() ?? return .None
+    .Some("${id.dev}:${id.high}:${id.low}")
+}
+
+priv fn store_digest(file: str) -> Option<str> needs { std.sys.Fs } {
+    let _ = identity(file) ?? return .None
+    let db = bsqlite.Database.open(file) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let check = db.query("PRAGMA integrity_check") ?? return .None
+    if check.rows.len() != 1 || check.rows[0].vals[0].as_str() != .Some("ok") { return .None }
+    let hash = std.crypto.Sha256.new()
+    for sql in [
+        "SELECT json_object('seq',seq,'hex(record)',hex(record),'exported',exported) FROM notes ORDER BY seq",
+        "SELECT json_object('seq',seq,'model',model,'version',version,'dims',dims,'status',status,'typeof(embedding)',typeof(embedding),'hex(embedding)',hex(embedding)) FROM vectors ORDER BY model,version,seq",
+        "SELECT json_object('digest',digest) FROM imports ORDER BY digest"
+    ] {
+        let rows = db.query(sql) ?? return .None
+        for r in rows.rows {
+            let text = r.vals[0].as_str() ?? return .None
+            hash.update(text)
+            hash.update("\n")
+        }
+    }
+    .Some(std.enc.hex_str(hash.finish()))
+}
+
+priv fn copy_private(src: str, dest: str) -> bool needs { std.sys.Fs } {
+    let _ = identity(src) ?? return false
+    let input = std.sys.Fs.open(src,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest),.CreateNew,384) ?? return false
+    defer std.sys.Fs.close_quiet(move output)
+    let size = std.sys.Fs.size(input) ?? return false
+    let at = 0u64
+    while at < size {
+        let buf = std.sys.Fs.read_exact_at(input,at,std.num.min(size-at,1048576)) ?? return false
+        std.sys.Fs.write_all(output,buf.view_of()) ?? return false
+        at += buf.len()
+    }
+    std.sys.Fs.sync(output,.Stable) ?? return false
+    true
+}
+
+priv fn checkpoint_copy(file: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(file) ?? return false
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA journal_mode=DELETE") ?? return false
+    true
+}
+
+priv fn standalone_db(file: str) -> bool needs { std.sys.Fs } {
+    for suffix in ["-wal","-shm","-journal"] {
+        if std.sys.Fs.exists("$file$suffix") ?? true { return false }
+    }
+    true
+}
+
+priv fn receipt(file: str) -> Option<str> needs { std.sys.Fs } {
+    if !standalone_db(file) { return .None }
+    let id = identity(file) ?? return .None
+    let digest = store_digest(file) ?? return .None
+    let bytes = std.sys.Fs.read(file) ?? return .None
+    .Some("$id:$digest:${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}")
+}
+
+priv fn retained(dir: str, verify_source: bool) -> Option<str> needs { std.sys.Fs } {
+    let folder = std.path.join(dir,"native-backup")
+    if (std.sys.Fs.lstat(folder) ?? return .None).kind != .Dir { return .None }
+    let db = std.path.join(folder,"memory.sqlite")
+    let r = read<Map<str,std.json.Value>>(std.path.join(folder,"receipt.json"),Map.new()) ?? return .None
+    if (receipt(db) ?? return .None) != field(r,"snapshot") { return .None }
+    if verify_source && (identity(std.path.join(dir,"local-memory.sqlite")) ?? return .None) != field(r,"source") { return .None }
+    .Some(db)
+}
+
+// Under the shared writer lock, stage the database and recovery logs in a
+// new private directory. Only the copy may recover/checkpoint WAL pages.
+priv fn ensure_native(dir: str, required: bool) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let target = std.path.join(dir,"native-backup")
+    if required || (std.sys.Fs.exists(target) ?? true) { return retained(dir,true) is .Some(_) }
+    let src = std.path.join(dir,"local-memory.sqlite")
+    let source = identity(src) ?? return false
+    let expected = store_digest(src) ?? return false
+    let nonce = std.Uuid.v4() ?? return false
+    let tmp = std.path.join(dir,".native-${nonce.text()}")
+    std.sys.Fs.create_dir_mode(tmp,448) ?? return false
+    let db = std.path.join(tmp,"memory.sqlite")
+    if !copy_private(src,db) { return false }
+    for suffix in ["-wal","-journal"] {
+        if (std.sys.Fs.exists("$src$suffix") ?? return false) && !copy_private("$src$suffix","$db$suffix") { return false }
+    }
+    if !checkpoint_copy(db) { return false }
+    if (store_digest(db) ?? return false) != expected || (store_digest(src) ?? return false) != expected || (identity(src) ?? return false) != source { return false }
+    let r: Map<str,std.json.Value> = Map.new()
+    r.insert("snapshot",string(receipt(db) ?? return false))
+    r.insert("source",string(source))
+    if !commit(std.path.join(tmp,"receipt.json"),r) { return false }
+    std.sys.Fs.rename(tmp,target) ?? return false
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? return false
+    retained(dir,true) is .Some(_)
+}
+
+// Recover into a fresh profile only. Keep the original (including any
+// uncheckpointed writes) for inspection and never copy its credentials.
+priv fn recover_profile(dir: str, home: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if !std.path.is_abs_in(std.path.host_flavor(),home) { return false }
+    let snapshot = retained(dir,false) ?? return false
+    let dest = std.path.join(home,".memro")
+    std.sys.Fs.create_dir_mode(dest,448) ?? return false
+    let file = std.path.join(dest,"local-memory.sqlite")
+    if !copy_private(snapshot,file) || (store_digest(file) ?? return false) != (store_digest(snapshot) ?? return false) { return false }
+    if !ensure_native(dest,false) { return false }
+    let creds: Map<str,std.json.Value> = Map.new()
+    creds.insert("mode",string("local"))
+    let cfg: Map<str,std.json.Value> = Map.new()
+    cfg.insert("enabled",.Bool(true))
+    cfg.insert("native_backup",.Bool(true))
+    cfg.insert("engine",string("blood"))
+    commit(std.path.join(dest,"credentials.json"),creds) && commit(std.path.join(dest,"local.json"),cfg)
+}
+
+priv fn select_profile(home: str, action: str, arg: str) -> u8 needs { std.sys.Fs, std.sys.Random } {
+    let dir = std.path.join(home,".memro")
+    let cfg = std.path.join(dir,"local.json")
+    if !std.path.is_abs_in(std.path.host_flavor(),home) || (std.sys.Fs.lstat(dir) ?? return 4).kind != .Dir { return 4 }
+    let lock = (std.sys.Fs.try_lock_path(cfg) ?? return 3) ?? return 3
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN EXCLUSIVE") ?? return 3
+    let creds = read<Map<str,std.json.Value>>(std.path.join(dir,"credentials.json"),Map.new()) ?? return 4
+    if field(creds,"mode") != "local" || creds.contains("api_key") || creds.contains("local_stack") { return 4 }
+    if action == "recover" { return if recover_profile(dir,arg) { 0 } else { 5 } }
+    let settings = read<Map<str,std.json.Value>>(cfg,Map.new()) ?? return 4
+    if arg == "blood" {
+        if !previous_backups_ok(dir,settings) { return 5 }
+        if std.sys.Fs.exists(std.path.join(dir,"local-memory.json")) ?? true { return 4 }
+        let _ = store_digest(std.path.join(dir,"local-memory.sqlite")) ?? return 5
+        let _ = read_notes(dir) ?? return 5
+        let state = read<Snapshot>(std.path.join(dir,"local-state.json"),.{}) ?? return 5
+        if !valid(state) { return 5 }
+        if !ensure_native(dir,settings.contains("native_backup")) { return 5 }
+        settings.insert("native_backup",.Bool(true))
+        settings.insert("engine",string("blood"))
+    } else if arg == "node" || arg == "off" {
+        let _ = settings.remove("engine")
+    } else { return 2 }
+    let _ = settings.remove("pid")
+    settings.insert("enabled",.Bool(arg != "off"))
+    settings.insert("port",std.json.Value.from_u64(0))
+    if commit(cfg,settings) { 0 } else { 5 }
+}
+
+priv fn previous_backups_ok(dir: str, cfg: Map<str,std.json.Value>) -> bool needs { std.sys.Fs } {
+    if (cfg.get("standalone") ?? .Null) == .Bool(true) && !backup_ok(dir,true) { return false }
+    let node = std.path.join(dir,"local-memory.before-blood.sqlite")
+    if (std.sys.Fs.exists(node) ?? true) || (std.sys.Fs.exists("$node.source") ?? true) {
+        let _ = identity(node) ?? return false
+        let _ = identity("$node.source") ?? return false
+        if !backup_ok(dir,false) { return false }
+        let stamp = std.sys.Fs.read_text("$node.source") ?? return false
+        let parts = stamp.split(":")
+        if parts.len() != 4 || (store_digest(node) ?? return false) != parts[3] { return false }
+        let src = std.sys.Fs.lstat(std.path.join(dir,"local-memory.sqlite")) ?? return false
+        if (std.num.parse_u64(parts[1]) ?? return false) != src.inode || (std.num.parse_u64(parts[2]) ?? 0) == 0 { return false }
+    }
+    true
+}

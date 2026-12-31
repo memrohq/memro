@@ -34,6 +34,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
         patch(dir, "store", insert, "${pause("before-insert")}$insert")?
         let commit = "let _ = db.exec(\"COMMIT\") ?? return false"
         patch(dir, "store", commit, "${pause("pause")}$commit\n    ${pause("after-commit")}")?
+        // Only the disposable binary has these crash barriers. The driver
+        // kills it as soon as it observes the atomic .hit marker.
+        let write = "std.sys.AtomicFile.commit_durable(move f, .Stable)?"
+        patch(dir,"durable",write,"switch_barrier(path,\"config\")\n    $write")?
+        // Force a multi-chunk copy even for the small test database.
+        patch(dir,"profile","std.num.min(size-at,1048576)","std.num.min(size-at,4096)")?
+        patch(dir,"profile","at += buf.len()","at += buf.len()\n        switch_barrier(src,\"copy\")")?
+        let rename = "std.sys.Fs.rename(tmp,target) ?? return false"
+        patch(dir,"profile",rename,"switch_barrier(src,\"rename\")\n    $rename")?
         let encode = "let buf = std.json.encode(data)"
         patch(dir, "json", encode, "if std.sys.Fs.exists(\"$${file}.fail\") ?? false { return false }\n    $encode")?
         let _ = std.sys.Fs.copy_file("fixtures/disk.blood.txt",std.path.join(dir,"disk.blood"))?

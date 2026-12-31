@@ -33,7 +33,7 @@ export function fixture(t) {
   async function start(){
     child=spawn(bin,["--offline"],{...opts,stdio:"inherit"});
     for(let i=0;i<400 && cfg().pid!==child.pid && child.exitCode===null;i++) await wait(20);
-    assert.equal(cfg().pid,child.pid);
+    assert.equal(cfg().pid,child.pid,"offline exit "+child.exitCode);
     assert.ok(cfg().port>0 && cfg().port!==47817);
   }
   async function request(route,body){

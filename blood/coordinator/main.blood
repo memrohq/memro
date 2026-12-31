@@ -91,6 +91,17 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
         return code
     }
     if args.len() == 1 && args[0] == "--context-plan" { return context_plan_cli()? }
+    if args.len() == 3 && args[0] == "hooks" && (args[1] == "install" || args[1] == "uninstall") {
+        let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+        return if install_hooks(home,args[2],args[1] == "install") { 0 } else { 5 }
+    }
+    if args.len() == 2 && (args[0] == "local" || args[0] == "recover") {
+        let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
+        let code = select_profile(home,args[0],args[1])
+        if code == 3 { std.sys.Stdio.write_err_bytes("Stop the current coordinator before switching. The writer lock is busy.\n")? }
+        if code == 4 || code == 5 { std.sys.Stdio.write_err_bytes("Refused profile change. Check offline selection, SQLite integrity and retained backup identity.\n")? }
+        return code
+    }
     if args.len() > 0 && args[0] == "session" { return session_cli(args)? }
     if args.len() > 0 && (args[0] == "send" || args[0] == "inbox" || args[0] == "intent") { return messages(args)? }
     if args.len() == 1 && (args[0] == "--mcp" || args[0] == "--hook") {
@@ -143,7 +154,12 @@ priv fn offline() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, Listene
     if field(creds, "mode") != "local" || creds.contains("api_key") { return 4 }
     let initial = (settings.get("standalone") ?? .Null) == .Bool(true) &&
         !(std.sys.Fs.exists(std.path.join(dir,"local-memory.before-blood.sqlite")) ?? true)
-    if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
+    if field(settings,"engine") != "blood" || (settings.get("enabled") ?? .Null) != .Bool(true) { return 5 }
+    if settings.contains("native_backup") {
+        if !previous_backups_ok(dir,settings) { return 5 }
+        let _ = retained(dir,true) ?? return 5
+        let _ = store_digest(std.path.join(dir,"local-memory.sqlite")) ?? return 5
+    } else if !backup_ok(dir,initial) { return 5 }
     let rows = read_notes(dir) ?? return 4
     let ix = index_notes(rows)
     let mem = Memory { rows, ix }
