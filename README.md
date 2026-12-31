@@ -109,6 +109,8 @@ In one folder Memro stops the second edit. Across worktrees, machines and teamma
 
 `npx memro-cli board` is a live view of every agent on every machine: what it's doing, which files it holds, and which one is waiting for you. `npx memro-cli send <agent> "…"` messages an agent and wakes it if it's idle. The desktop and mobile apps show the same board.
 
+Press **7** for open tasks. Use **/** to filter by repo, title, assignee or PR, then use the arrow keys to select a task. Press **o** to open its GitHub PR. Press **d** and then **Enter** to mark an eligible task complete, or **Esc** to cancel. This leaves the PR unchanged. A running task stays with its worker.
+
 In the terminal, use **Tab** or **Shift+Tab** to change tabs and **↑/↓** to pick an agent or scroll. Press **/** to filter the current list, **Enter** to keep the filter, and **Esc** to clear it. In Feed, a repository name matches messages involving agents currently reporting that repository. In Chat, type `@e` and press **Tab** to complete a unique agent name or see the matches.
 
 ## Run it your way
@@ -163,7 +165,7 @@ They work in a plain terminal, herdr, T3 Code or Orca. Claude Code also has a pl
 | `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
 | `npx memro-cli rules` | List the rules every agent is shown |
 | `npx memro-cli agents` | List every agent, its status and the files it holds |
-| `npx memro-cli board` | Live view in the terminal: agents, files, conflicts, inbox |
+| `npx memro-cli board` | Live terminal view of agents, files, conflicts, inbox and tasks |
 | `npx memro-cli send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
 | `npx memro-cli land` | Merge your branches one at a time, running your tests if a test command is set |
 | `npx memro-cli doctor` | Check that every tool is set up and reporting |

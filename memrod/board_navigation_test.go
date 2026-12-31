@@ -140,6 +140,10 @@ func TestBoardNavigationAllTabsAndResize(t *testing.T) {
 		}
 		boardPress(&b, tea.KeyTab)
 	}
+	if b.tab != tasksTab || !strings.Contains(b.View(), "7 Tasks") {
+		t.Fatal(b.View())
+	}
+	boardPress(&b, tea.KeyTab)
 	if b.tab != agentsTab || !strings.Contains(b.View(), "agent-40") {
 		t.Fatal(b.View())
 	}
