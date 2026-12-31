@@ -122,6 +122,12 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
+      - name: Check the small-device fixture on hosted Linux arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        timeout-minutes: 3
+        run: |
+          node --test blood/small-device/measure.test.mjs
+          node blood/small-device/measure.mjs "$RUNNER_TEMP/memro-blood"
       - name: Test offline read commands against both coordinators
         run: |
           set -euo pipefail
