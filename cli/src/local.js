@@ -583,24 +583,29 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
   try { saved = JSON.parse(fs.readFileSync(stateFile(), "utf8")); } catch { /* first start */ }
   let saveTimer = null;
   let conflictMonitor = null;
-  const save = (durable = false) => {
+  // Even a later, debounced event snapshot replaces the whole file. Flush
+  // every replacement so it cannot weaken a previously confirmed lease.
+  const save = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
+    const file = stateFile();
+    const tmp = file + ".tmp-" + process.pid;
     try {
-      const file = stateFile();
-      const tmp = file + ".tmp-" + process.pid;
       const fd = fs.openSync(tmp, "w", 0o600);
       try {
         fs.writeFileSync(fd, JSON.stringify(c.snapshot()));
-        if (durable) fs.fsyncSync(fd);
+        fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, file);
-      if (durable && process.platform !== "win32") {
+      if (process.platform !== "win32") {
         const dir = fs.openSync(path.dirname(file), "r");
         try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
       }
       return true;
-    } catch { return false; }
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* not created, or already renamed */ }
+      return false;
+    }
   };
   const feed = runtimeFeed(() => c.routes["GET /coordination/active"]({})[1].claims);
   const pendingMessageWakes = new Map();
@@ -721,6 +726,12 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     }
     try {
       const [code, out] = await route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
+      // A renewal can change the expiry without firing onChange. Check
+      // the actual reply, not the debounce timer. Denied and stale probes
+      // made no promise and should stay off the synchronous write path.
+      if (code === 200 && (out?.released || out?.handed_off || (out?.granted && out.lease_id)) && !save()) {
+        return send(503, { message: "Could not confirm local coordination state. Check disk space and active holds before retrying." });
+      }
       send(code, out);
     } catch {
       send(500, "Local operation failed. Check available disk space and permissions.");
@@ -979,7 +990,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
       if (latest.enabled && (keyChanged || hookUpdatesEnabled(latest)) && latest.pid === process.pid) restart(boundPort);
     });
   }
-  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl, os.hostname(), () => save(true));
+  if (cloud) await adoptCloudClaims(cloud, c, fetchImpl, os.hostname(), save);
   if (restart) {
     updateTimer = setInterval(checkForUpdate, 1000);
     updateTimer.unref?.();
