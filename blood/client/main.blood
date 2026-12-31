@@ -26,8 +26,63 @@ priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     .Some(std.json.Value.parse(std.sys.Fs.read_text(path) ?? return .None) ?? return .None)
 }
 
-priv fn run(args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if args.len() < 2 || args[1] != "--local-json" { return .None }
+// Match workspace.js for Claude Code's timestamp-prefixed UUIDv7 sessions.
+priv fn claude_session(id: str) -> str {
+    if id.is_empty() || id.len() > 200 { return "" }
+    let bytes: [u8] = id
+    for b in bytes { if b >= 128 { return "" } }
+    let v7 = id.len() == 36 && id[14..15] == "7" && "89abAB".contains(id[19..20])
+    if v7 {
+        for i in 0..36 {
+            let digit = id[i..i+1]
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if digit != "-" { v7 = false }
+            } else if !"0123456789abcdefABCDEF".contains(digit) { v7 = false }
+        }
+    }
+    if v7 { return "claude-code:${std.enc.hex_str(std.crypto.sha256(id))[0..12]}" }
+    let start = if id.starts_with("ses_") { 4u64 } else { 0u64 }
+    "claude-code:${id[start..std.num.min(start+8,id.len())]}"
+}
+
+priv fn counts(active: std.json.Value, dir: str, session: str) -> Option<str> needs { std.sys.Fs } {
+    let rows = active.get("claims") ?? return .None
+    let intents = active.get("intents") ?? return .None
+    if !rows.is_array() || !intents.is_array() || session.len() > 200 { return .None }
+    let claims = 0u64
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? return .None
+        if field(row,"released_at").is_empty() { claims += 1 }
+    }
+    if session.is_empty() { return .Some("Memro | claims $claims | messages - | inbox -") }
+    let slug = ""
+    for i in 0..session.len() {
+        let c = std.text.byte(session,i)
+        if c > 127 { return .None }
+        if std.text.is_ascii_alnum(c) || c == 95 || c == 45 { slug.push(session[i..i+1]) }
+        else { slug.push("_") }
+    }
+    let seen = read_json(std.path.join(dir,"hooks/seen-$slug.json")) ?? .Null
+    let total = 0u64
+    let unread = 0u64
+    for i in 0..intents.len() {
+        let row = intents.at(i) ?? return .None
+        if field(row,"resource") != "inbox/$session" { continue }
+        total += 1
+        let id = field(row,"id")
+        let known = false
+        if seen.is_array() {
+            for j in 0..seen.len() {
+                if (seen.at(j) ?? .Null).as_str() == .Some(id.clone()) { known = true; break }
+            }
+        }
+        if !known { unread += 1 }
+    }
+    .Some("Memro | claims $claims | messages $total | inbox $unread")
+}
+
+priv fn run(args: Vec<str>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if args.len() < 2 || (args[1] != "--local-json" && !(args[0] == "statusline" && args[1] == "--prompt")) { return .None }
     if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return .None }
     let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return .None
     let dir = std.path.join(root,".memro")
@@ -42,6 +97,19 @@ priv fn run(args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.
     let health = get("$base/health?nonce=$nonce","") ?? return .None
     let expected = std.enc.hex_str(std.crypto.hmac_sha256(token,nonce))
     if !std.crypto.ct_eq(field(health,"proof"), expected) { return .None }
+    if args[0] == "statusline" && args[1] == "--prompt" {
+        let active = get("$base/coordination/active",token) ?? return .None
+        let session = std.sys.Env.var("MEMRO_SESSION") ?? ""
+        if args.len() == 3 && args[2] == "--claude" {
+            let input = std.sys.Stdio.read_all_bytes(1048576) ?? return .None
+            let row = std.json.Value.parse_bytes(input.view_of()) ?? return .None
+            session = claude_session(field(row,"session_id"))
+        } else if args.len() != 2 { return .None }
+        if field(health,"engine") == "blood" && (health.get("local_intents") ?? .Null) != .Bool(true) {
+            session = ""
+        }
+        return counts(active,dir,session)
+    }
     if args[0] == "status" && args.len() == 2 {
         let engine = if field(health,"engine") == "blood" { "blood" } else { "node" }
         return .Some("{\"engine\":\"$engine\",\"port\":$port,\"online\":true}")

@@ -2,7 +2,7 @@
 # Copyright 2026 Memro (https://memro.co), subal@memro.co
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 dir=${0%/*}
-if [ "$2" = "--local-json" ] && [ -x "$dir/memro-client" ]; then
+if { [ "$2" = "--local-json" ] || { [ "$1" = statusline ] && [ "$2" = --prompt ]; }; } && [ -x "$dir/memro-client" ]; then
     "$dir/memro-client" "$@" && exit 0
 fi
 exec node "$dir/../fallback.mjs" "$@"

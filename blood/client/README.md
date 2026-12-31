@@ -27,3 +27,9 @@ Apple Silicon, 30 separate processes per command, three synthetic notes, warm Bl
 | recall | 3.93 / 5.89 | 9.88 / 11.69 | 100.66 / 193.59 |
 
 Set `MEMRO_CLIENT_BENCH=1` when running `cli/test/blood-client.test.js` with absolute paths in `MEMRO_CLIENT_TEST_BINARY` and `MEMRO_BLOOD_TEST_BINARY`. The launcher measurement requires the client built at the path above.
+
+## Opt-in prompt line
+
+For Claude Code, set the status line command to the absolute path of `bin/memro statusline --prompt --claude`. This reads the prompt JSON session_id from stdin, including UUIDv7 shortening, without writing the input to disk. For other prompts, set MEMRO_SESSION to your hook session ID and invoke `bin/memro statusline --prompt` from the prompt command. It prints a single line such as `Memro | claims 1 | messages 2 | inbox 1`. Claims exclude released history. Messages count active inbox intents for that session, and inbox counts those without hook receipts. Without a session both message counts appear as dashes. The command never displays text or writes receipts. Against older Blood coordinators without messaging, the counters show dashes. The standalone coordinator accepts `MEMRO_SESSION=alice memro-blood send bob 'Ready to review'` and `MEMRO_SESSION=bob memro-blood inbox` with MEMRO_HOME set. Inbox returns JSON for that session and leaves receipts unchanged. Both engines keep the latest 500 local messages in memory until expiry or restart. The native client does not wake agents. Node fallback uses the same counters.
+
+On Apple Silicon across 30 new processes per case, the direct native command measured 2.72/3.08 ms median/p95 against Node and 2.59/3.04 ms against Blood. The Node fallback took 89.65/101.94 and 59.79/61.76 ms respectively. These exclude shell wrapper time. Use PROMPT_BENCH=1 with the test variables above.

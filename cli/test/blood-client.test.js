@@ -53,6 +53,14 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
   }
   const {port, token} = settings;
   assert.ok(port > 0 && port !== 47817);
+  const url="http://127.0.0.1:"+port+"/coordination/status";
+  assert.equal((await fetch(url,{redirect:"error"})).status,401);
+  const status=await fetch(url,{redirect:"error",headers:{Authorization:"Bearer "+token}});
+  assert.equal(status.status,200);
+  assert.deepEqual(await status.json(),{
+    mode:"batch",machine_id:settings.machine_id,last_peer_at:null,
+    last_sync:{status:null,reason:"no cloud sync attempted yet"},
+  });
   const run = (cmd,args) => JSON.parse(execFileSync(cmd,args,options));
   const times = {};
   for (const [name, ...tail] of [["status"],["claims"],["recall","orbit 水"],["recall","--project","shop&tea","orbit 水"]]) {
@@ -77,6 +85,58 @@ for (const engine of ["node", "blood"]) test("native commands agree with Node ag
     }
   }
   if (process.env.MEMRO_CLIENT_BENCH) console.log(JSON.stringify(times));
+  const post = async (op,body) => {
+    const response=await fetch("http://127.0.0.1:"+port+"/coordination/"+op,{
+      method:"POST",redirect:"error",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+      body:JSON.stringify(body)
+    });
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  await post("claim",{resource:"private/path",session_id:"cli:alice",intent:"sensitive"});
+  {
+    const msg=target=>post("intent",{resource:"inbox/"+target,intent:"hidden text",session_id:"sender"});
+    const first=await msg("cli:alice");
+    const nativeEnv={...options.env, PATH:home, MEMRO_SESSION:"sender"};
+    const send=(...args)=>JSON.parse(execFileSync(process.env.MEMRO_BLOOD_TEST_BINARY,args,{...options,env:nativeEnv}));
+    const id=send("send","cli:alice","hidden 🌱");
+    assert.ok(id && id!==first.id);
+    await msg("other");
+    nativeEnv.MEMRO_SESSION="cli:alice";
+    const inbox=send("inbox");
+    assert.deepEqual(inbox.map(m=>m.id),[first.id,id]);
+    assert.equal(inbox[1].intent,"hidden 🌱");
+    assert.equal(inbox[1].session_id,"sender");
+    assert.equal(Date.parse(inbox[1].expires_at)-Date.parse(inbox[1].created_at),7200000);
+    const safe=await post("intent",{resource:"inbox/test",intent:"ok",from_person:true,id:"fake"});
+    assert.equal(safe.from_person,undefined);
+    assert.notEqual(safe.id,"fake");
+    fs.mkdirSync(path.join(dir,"hooks"),{recursive:true});
+    fs.writeFileSync(path.join(dir,"hooks","seen-cli_alice.json"),JSON.stringify([first.id]));
+  }
+  options.env.MEMRO_SESSION="cli:alice";
+  const prompt=["statusline","--prompt"];
+  const expected="Memro | claims 1 | messages 2 | inbox 1";
+  for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
+    const results=[];
+    for (let i=0;i<(process.env.PROMPT_BENCH?30:2);i++) {
+      const start=performance.now();
+      assert.equal(execFileSync(exe,args,options).trim(),expected);
+      results.push(performance.now()-start);
+    }
+    if (process.env.PROMPT_BENCH) {
+      results.sort((a,b)=>a-b);
+      t.diagnostic([engine,exe===binary?"Blood":"Node",results[14],results[28]].join(" "));
+    }
+  }
+  const id="019ad73e-5b11-7b5e-b712-32cbae639a12";
+  const {shortSessionId}=await import("../src/workspace.js");
+  await post("intent",{resource:"inbox/claude-code:"+shortSessionId(id,"claude-code"),intent:"private"});
+  const input=JSON.stringify({session_id:id});
+  for (const [exe,args] of [[binary,prompt],[process.execPath,[fallback,...prompt]]]) {
+    const line=execFileSync(exe,[...args,"--claude"],{...options,input}).trim();
+    assert.equal(line,"Memro | claims 1 | messages 1 | inbox 1");
+  }
   fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
   assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);
 });

@@ -1,0 +1,89 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// Like Node's localIntents, this queue is per listener, bounded and ephemeral.
+// Never accept an ID, trusted sender flag or absolute expiry from the caller.
+priv struct Intent { expires: u64, row: std.json.Value }
+priv struct Inbox { entries: Vec<Intent> = [] }
+
+priv fn live_intents(mut queue: Inbox, now: u64) -> std.json.Value {
+    queue.entries.retain { item => item.expires > now }
+    let rows: Vec<std.json.Value> = []
+    for item in queue.entries { rows.push(item.row.clone()) }
+    std.json.Value.parse(std.json.encode(rows)) ?? .Null
+}
+
+priv fn clipped(text: str, limit: u64) -> str {
+    let output = ""
+    let used = 0u64
+    for c in text.chars() {
+        used += if c > 65535 { 2 } else { 1 }
+        if used > limit { break }
+        std.text.push_char(mut output,c)
+    }
+    output
+}
+
+priv fn enqueue(mut queue: Inbox, body: Map<str,std.json.Value>, now: u64) -> http.Response needs { std.sys.Random } {
+    let resource = field(body,"resource")
+    let message = field(body,"intent")
+    if resource.is_empty() || message.trim().is_empty() { return error_reply(400,"resource and intent are required") }
+    let ttl = (body.get("ttl_seconds") ?? .Null).as_i64() ?? 7200
+    let seconds = if ttl == 0 { 7200 } else { std.num.clamp(ttl,60,86400) }
+    let expires = now + seconds.to_u64()*1000
+    let id = std.Uuid.v4() ?? return error_reply(500,"random failed")
+    let row: Map<str,std.json.Value> = Map.new()
+    row.insert("id",string(id.text()))
+    row.insert("resource",string(resource))
+    row.insert("intent",string(clipped(message,2000)))
+    row.insert("session_id",string(clipped(field(body,"session_id"),200)))
+    row.insert("created_at",string(iso(now)))
+    row.insert("expires_at",string(iso(expires)))
+    let value = std.json.Value.parse(std.json.encode(row)) ?? return error_reply(500,"encoding")
+    queue.entries.retain { item => item.expires > now }
+    if queue.entries.len() >= 500 { let _ = queue.entries.remove(0) ?? return error_reply(500,"queue") }
+    queue.entries.push(Intent { expires, row:move value })
+    http.Response.json(200,row)
+}
+
+priv fn messages(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, LocalClient, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return 2
+    if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
+    let session = std.sys.Env.var_non_empty("MEMRO_SESSION") ?? return 2
+    let server = endpoint(home) ?? return 1
+    if args[0] == "send" {
+        if args.len() != 3 || args[1].trim().is_empty() || args[2].trim().is_empty() { return 2 }
+        let body: Map<str,std.json.Value> = Map.new()
+        body.insert("resource",string("inbox/${args[1]}"))
+        body.insert("session_id",string(session))
+        body.insert("intent",string(args[2]))
+        let sent = LocalClient.exchange(server,"/coordination/intent",std.json.encode(body))
+        let id = (sent.get("id") ?? return 1).as_str() ?? return 1
+        std.sys.Stdio.write_out("${std.json.encode(id)}\n")?
+        return 0
+    }
+    if args.len() != 1 { return 2 }
+    let active = LocalClient.exchange(server,"/coordination/active","")
+    let rows = active.get("intents") ?? return 1
+    if !rows.is_array() { return 1 }
+    let mine: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? return 1
+        if (row.get("resource") ?? .Null).as_str() == .Some("inbox/$session") { mine.push(row.clone()) }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(mine)}\n")?
+    0
+}
+
+test "message expiry is exclusive and clipping preserves Unicode" {
+    let queue: Inbox = .{}
+    queue.entries.push(Intent { expires:100, row:string("first") })
+    queue.entries.push(Intent { expires:200, row:string("second") })
+    assert live_intents(mut queue,99).len() == 2
+    assert live_intents(mut queue,100).len() == 1
+    assert live_intents(mut queue,200).len() == 0
+    assert clipped("a🌱b",2) == "a"
+    assert clipped("a🌱b",3) == "a🌱"
+}

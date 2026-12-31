@@ -25,6 +25,17 @@ async function local([op, , ...words]) {
   };
   const health = await get("/health?nonce=" + nonce, false);
   if (health.proof !== createHmac("sha256", token).update(nonce).digest("hex")) throw Error();
+  if (op === "statusline" && !words.length) {
+    const { claims, intents } = await get("/coordination/active");
+    const count = claims.filter(c=>!c.released_at).length;
+    const session = env.MEMRO_SESSION;
+    if (!session || (health.engine==="blood" && !health.local_intents)) return "Memro | claims " + count + " | messages - | inbox -";
+    if (session.length>200) throw Error();
+    const { readSeen } = await import("../../cli/src/inbox-seen.js");
+    const seen = new Set(readSeen(session,join(dir,"..")));
+    const mine = intents.filter(m=>m.resource==="inbox/"+session);
+    return "Memro | claims " + count + " | messages " + mine.length + " | inbox " + mine.filter(m=>!seen.has(m.id)).length;
+  }
   if (op === "status" && !words.length) return {engine: health.engine === "blood" ? "blood" : "node", port, online: true};
   if (op === "claims" && !words.length) return get("/coordination/active");
   const scoped = words[0] === "--project";
@@ -39,7 +50,14 @@ async function local([op, , ...words]) {
 
 try {
   const args = process.argv.slice(2);
-  if (args[1] !== "--local-json") await (await import("../../cli/src/cli.js")).main(args);
+  if (args[0] === "statusline" && args[1] === "--prompt" && args[2] === "--claude" && args.length === 3) {
+    const {shortSessionId}=await import("../../cli/src/workspace.js");
+    const {session_id}=JSON.parse(readFileSync(0,"utf8"));
+    process.env.MEMRO_SESSION=session_id ? "claude-code:"+shortSessionId(String(session_id),"claude-code") : "";
+    args.pop();
+  }
+  if (args[0] === "statusline" && args[1] === "--prompt" && args.length === 2) console.log(await local(args));
+  else if (args[1] !== "--local-json") await (await import("../../cli/src/cli.js")).main(args);
   else console.log(JSON.stringify(await local(args)));
 } catch (err) {
   console.error(process.argv[3] === "--local-json" ?
