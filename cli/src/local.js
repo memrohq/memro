@@ -14,6 +14,7 @@
 // makes. ~/.memro/local.json holds its port and token; `memro local on|off`
 // sets "enabled".
 
+import { migrationRequest } from "./migrations.js";
 import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
 import { verifiedBinary } from "./blood-download.js";
@@ -774,7 +775,10 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
   let keyChanged = false;
   // Offline only: with an account, memory lives in the cloud.
   const memory = cloud ? null : createLocalMemory();
-  const memoryRoutes = memory ? { "POST /memory": memory.remember, "GET /search": memory.search } : {};
+  const offlineRoutes = memory ? {
+    "POST /memory": memory.remember, "GET /search": memory.search,
+    "POST /coordination/migration": body => migrationRequest(path.dirname(localFile()), body),
+  } : {};
   const server = http.createServer(async (req, res) => {
     // A watch must not keep the old coordinator alive across an account change.
     const watch = req.method === "GET" && req.url === "/coordination/runtime/stream";
@@ -812,7 +816,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       conflictMonitor?.changed({ session });
       return send(200, { accepted: true });
     }
-    const route = c.routes[`${req.method} ${url.pathname}`] || memoryRoutes[`${req.method} ${url.pathname}`];
+    const route = c.routes[`${req.method} ${url.pathname}`] || offlineRoutes[`${req.method} ${url.pathname}`];
     if (!route) return send(404, "Not served by the local coordinator");
     let body = {};
     if (req.method === "POST") {
@@ -825,7 +829,8 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       // A renewal can change the expiry without firing onChange. Check
       // the actual reply, not the debounce timer. Denied and stale probes
       // made no promise and should stay off the synchronous write path.
-      if (code === 200 && (c.pendingCleanup() || out?.released || out?.handed_off || (out?.granted && out.lease_id)) && !save()) {
+      const fileChange = out?.released || out?.handed_off || (out?.granted && out.lease_id);
+      if (code === 200 && url.pathname !== "/coordination/migration" && (c.pendingCleanup() || fileChange) && !save()) {
         return send(503, { message: "Could not confirm local coordination state. Check disk space and active holds before retrying." });
       }
       send(code, out);

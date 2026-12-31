@@ -17,6 +17,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
         b.add(.Post, "/search", 11)?
         b.add(.Post, "/coordination/events", 9)?
         b.add(.Post, "/coordination/heartbeat", 10)?
+        b.add(.Post, "/coordination/migration", 12)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
@@ -47,6 +48,7 @@ priv layer Local(move dir: str, move token: str, move machine: str, move initial
             std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
         }
         let now = (std.time.wall_ns() / 1000000).to_u64()
+        if id == 12 { return migration(dir,body,now) }
         if id == 7 || id == 8 || id == 11 {
             return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
         }

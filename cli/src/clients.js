@@ -499,7 +499,7 @@ export const hookSettingsFile = (scope = "user", cwd = process.cwd(), tool = "cl
 
 // Sibling modules shared by the hook and its on-demand local coordinator.
 export const HOOK_MODULES = Object.freeze([
-  "blood-download.js", "blood-release.json",
+  "blood-download.js", "blood-release.json", "migrations.js",
   "agent-events.js", "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "symbol-conflicts.js", "contracts.js",
   "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "local-search.js", "light-store.js",
