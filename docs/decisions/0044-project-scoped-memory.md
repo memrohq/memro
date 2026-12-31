@@ -43,7 +43,12 @@ memories plus global ones, and never another project's.
    1. A committed `.memro/project` at the repo's top. A renamed repo, a fork,
       or a repo that gains a remote later keeps its memory.
    2. The remote's identity.
-   3. A new id written to `.memro/project`.
+   3. A new id written to `.memro/project`. In a repository without a
+      remote, linked worktrees reuse the primary checkout's marker when
+      available. Before any marker exists they agree on one id through
+      local state keyed by the common Git directory. Existing checkout
+      markers stay authoritative, so previously separate histories remain
+      reachable.
    4. Outside a repo, a `.memro/project` in the folder or a parent below the
       home folder, so a plain folder can opt in.
    5. Outside a repo, the one repo this session's recent edits are in (an agent
