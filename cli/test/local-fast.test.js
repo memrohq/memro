@@ -12,18 +12,24 @@ import { spawn, execFile, execFileSync } from "../src/child.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "../src/light-store.js";
 import { ensureBackup, requireFast } from "../src/local-fast.js";
 import { fastBinary, localFile, memoryFile, readLocal } from "../src/local.js";
-import { trackCoordinator } from "../test-support/coordinator.js";
+import { stopCoordinator } from "../test-support/coordinator.js";
 
 function profile(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-switch-"));
   process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = home;
   process.env.MEMRO_KEYCHAIN = "off";
   for (const key of ["MEMRO_API_URL","MEMRO_API_KEY","MEMRO_LOCAL_PORT"]) delete process.env[key];
-  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 }));
+  // Windows keeps the coordinator's working directory and database handles
+  // open until process exit. Always stop children before deleting the profile.
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops.reverse()) await stop();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+  });
   const dir = path.dirname(localFile());
   fs.mkdirSync(dir, { mode: 0o700 });
   fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
-  return dir;
+  return { dir, stops };
 }
 
 test("unsupported platforms and absent builds leave Node selected", t => {
@@ -34,9 +40,8 @@ test("unsupported platforms and absent builds leave Node selected", t => {
 });
 
 test("verified backup includes WAL commits, survives repeated activation and refuses damage", { skip: !sqliteAvailable() }, async t => {
-  const dir = profile(t);
+  const { dir } = profile(t);
   const store = openLightStore(memoryFile());
-
   store.db.exec("PRAGMA journal_mode=WAL");
   store.insert({ id: "1", content: "first" });
   const file = lightDatabase(memoryFile());
@@ -54,7 +59,7 @@ test("verified backup includes WAL commits, survives repeated activation and ref
 });
 
 test("local on --fast and local off use one SQLite store and preserve vectors", { skip: !process.env.MEMRO_BLOOD_TEST_BINARY }, async t => {
-  const dir = profile(t);
+  const { dir, stops } = profile(t);
   fs.mkdirSync(path.dirname(fastBinary()));
   fs.copyFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, fastBinary());
   const db = lightDatabase(memoryFile());
@@ -68,15 +73,16 @@ test("local on --fast and local off use one SQLite store and preserve vectors", 
       MEMRO_HOME: process.env.HOME, MEMRO_KEYCHAIN: "off", PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       MEMRO_OFFLINE: "1", MEMRO_LOCAL_PORT: "0" },
   }, (err, stdout, stderr) => resolve({ status: err?.code || 0, stdout, stderr })));
-  const node = trackCoordinator(t, spawn(process.execPath, ["--input-type=module", "-e",
+  const node = spawn(process.execPath, ["--input-type=module", "-e",
     `import {serve} from ${JSON.stringify(new URL("../src/local.js",import.meta.url).href)};
      const s=await serve({port:0,cloud:null});process.on("SIGTERM",()=>{s.close();process.exit(0)});`],
-    { cwd: dir, stdio: "inherit" }));
+    { cwd: dir, stdio: "ignore" });
+  stops.push(() => stopCoordinator(node));
   for (let i = 0; i < 500 && readLocal().pid !== node.pid; i++) await wait(10);
   assert.equal(readLocal().pid, node.pid);
   const on = await invoke("on", "--fast");
   assert.equal(on.status, 0, on.stderr);
-  t.after(async () => { if (readLocal().engine === "blood") await invoke("off"); });
+  stops.push(async () => { if (readLocal().engine === "blood") await invoke("off"); });
   assert.match(on.stdout, /Keyword search only/);
   const { port, token, engine } = readLocal();
   assert.equal(engine, "blood");
@@ -105,7 +111,7 @@ test("local on --fast and local off use one SQLite store and preserve vectors", 
 });
 
 test("an installed hook falls back to Node if the fast executable disappears", { skip: !sqliteAvailable() }, async t => {
-  const dir = profile(t);
+  const { dir, stops } = profile(t);
   const net = await import("node:net");
   const socket = net.createServer();
   await new Promise(resolve => socket.listen(0, "127.0.0.1", resolve));
@@ -114,9 +120,10 @@ test("an installed hook falls back to Node if the fast executable disappears", {
   assert.notEqual(port, 47817);
   fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
   fs.writeFileSync(localFile(), JSON.stringify({ engine: "blood", enabled: true, port }));
-  const child = trackCoordinator(t, spawn(process.execPath, [fileURLToPath(new URL("../src/local.js", import.meta.url))],
-    { cwd: dir, stdio: "inherit", env: { HOME: process.env.HOME, USERPROFILE: process.env.HOME, MEMRO_HOME: process.env.HOME,
-      MEMRO_KEYCHAIN: "off", MEMRO_LOCAL_PORT: String(port), PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } }));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../src/local.js", import.meta.url))],
+    { cwd: dir, stdio: "ignore", env: { HOME: process.env.HOME, USERPROFILE: process.env.HOME, MEMRO_HOME: process.env.HOME,
+      MEMRO_KEYCHAIN: "off", MEMRO_LOCAL_PORT: String(port), PATH: process.env.PATH, SystemRoot: process.env.SystemRoot } });
+  stops.push(() => stopCoordinator(child));
   for (let i = 0; i < 500 && readLocal().pid !== child.pid; i++) await wait(10);
   assert.equal(readLocal().pid, child.pid);
   assert.equal(readLocal().engine, undefined);
