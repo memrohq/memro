@@ -36,7 +36,16 @@ async function launch(home, binary, stops, source = new URL("../../cli/src/local
   stops.push(kill);
   for (let i = 0; i < 6000; i++) {
     assert.equal(child.exitCode, null, "coordinator stopped");
-    const {pid, port, token} = JSON.parse(fs.readFileSync(file, "utf8"));
+    // Node writeLocal truncates and rewrites this discovery file in place.
+    // Wait for a complete publication before checking the writer's PID.
+    let config;
+    try { config = JSON.parse(fs.readFileSync(file, "utf8")); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      await wait(5);
+      continue;
+    }
+    const {pid, port, token} = config;
     if (child.pid && pid === child.pid && token) {
       const url = "http://127.0.0.1:"+validatePort(port);
       const call = async (route, body) => {
