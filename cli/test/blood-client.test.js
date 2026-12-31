@@ -1,0 +1,82 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "../src/child.js";
+import { setTimeout as wait } from "node:timers/promises";
+import { stopCoordinator } from "../test-support/coordinator.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { startBlood } from "../test-support/blood.js";
+import { openLightStore } from "../src/light-store.js";
+
+const binary = process.env.MEMRO_CLIENT_TEST_BINARY;
+const fallback = fileURLToPath(new URL("../../blood/client/fallback.mjs", import.meta.url));
+
+for (const engine of ["node", "blood"]) test("native commands agree with Node against " + engine, {skip: !binary}, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-client-"));
+  const dir = path.join(home, ".memro");
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, {recursive:true, force:true, maxRetries:8});
+  });
+  fs.mkdirSync(dir);
+  const store = openLightStore(path.join(dir, "local-memory.json"));
+  for (const project_id of ["", "shop&tea", "private"]) {
+    store.insert({id:project_id || "global", project_id, content: "orbit 水 " + project_id, created_at:"2026-12-31T00:00:00Z"});
+  }
+  store.close();
+  const options = { encoding:"utf8", timeout:8000, cwd:home, env:{
+    MEMRO_HOME:home,HOME:home,USERPROFILE:home,PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,
+  }};
+  let settings;
+  if (engine === "blood") settings = await startBlood(home,false,stops);
+  else {
+    const cfg = path.join(dir,"local.json");
+    fs.writeFileSync(cfg,'{"enabled":true,"port":0}');
+    fs.writeFileSync(path.join(dir,"credentials.json"),'{"mode":"local"}');
+    const src = JSON.stringify(new URL("../src/local.js",import.meta.url).href);
+    const child = spawn(process.execPath, ["--input-type=module","-e",
+      "import {serve} from " + src + "; await serve({port:0,cloud:null})"],
+      {cwd:home,env:{...options.env,MEMRO_LOCAL_PORT:"0",MEMRO_KEYCHAIN:"off"},stdio:"ignore"});
+    stops.push(()=>stopCoordinator(child));
+    for (let i=0;i<500;i++) {
+      settings = JSON.parse(fs.readFileSync(cfg,"utf8"));
+      if (settings.pid === child.pid) break;
+      await wait(20);
+    }
+    assert.equal(settings.pid,child.pid);
+  }
+  const {port, token} = settings;
+  assert.ok(port > 0 && port !== 47817);
+  const run = (cmd,args) => JSON.parse(execFileSync(cmd,args,options));
+  const times = {};
+  for (const [name, ...tail] of [["status"],["claims"],["recall","orbit 水"],["recall","--project","shop&tea","orbit 水"]]) {
+    const args = [name,"--local-json",...tail];
+    const actual = run(binary,args);
+    assert.deepEqual(actual,run(process.execPath,[fallback,...args]));
+    assert.ok(!JSON.stringify(actual).includes(token));
+    if (name === "recall") assert.deepEqual(actual.results.map(r=>r.id).sort(),tail.length>1?["global","shop&tea"]:["global"]);
+    if (name === "claims") assert.deepEqual(actual.claims,[]);
+    if (name === "status") assert.deepEqual(actual,{engine,port,online:true});
+    if (process.env.MEMRO_CLIENT_BENCH && engine === "blood" && !times[name]) {
+      const measure = (exe, prefix) => {
+        const ms = Array.from({length:30}, () => {
+          const start = performance.now();
+          assert.deepEqual(run(exe,[...prefix,...args]),actual);
+          return performance.now()-start;
+        }).sort((a,b)=>a-b);
+        return [ms[14], ms[28]].map(x=>Number(x.toFixed(2)));
+      };
+      times[name] = {native:measure(binary,[]),node:measure(process.execPath,[fallback])};
+      if (process.platform !== "win32") times[name].launcher = measure(fileURLToPath(new URL("../../blood/client/bin/memro",import.meta.url)),[]);
+    }
+  }
+  if (process.env.MEMRO_CLIENT_BENCH) console.log(JSON.stringify(times));
+  fs.writeFileSync(path.join(dir,"local.json"),JSON.stringify({enabled:true,port,token:"z".repeat(48)}));
+  assert.throws(()=>run(binary,["claims","--local-json"]), e=>e.status===75 && !e.stdout);
+});
