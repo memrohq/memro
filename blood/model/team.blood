@@ -1,0 +1,229 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// Ada owns devices 1 and 2 in both projects. Ben owns 3 and 4 in A only.
+// Project A has a directory and one child. B uses the same directory name.
+// Ben's phone (3) can queue one request that survives a membership change.
+@derive(Copy, Eq, Hash)
+priv struct TeamState {
+    parent: u8 = 0, child: u8 = 0, other: u8 = 0,
+    member: bool = true, phone: bool = true, revision: u8 = 1,
+    queued: u8 = 0, cancelled: bool = false, violation: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum TeamOp { Parent(u8), Child(u8), ProjectB(u8), Release(u8), Queue, Commit, RevokePhone, RemoveBen, Rejoin, Expire }
+@derive(Copy)
+priv struct TeamPolicy { fence: bool, overlap: bool }
+
+priv fn team_step(m: TeamPolicy, s: TeamState, op: TeamOp) -> TeamState {
+    let n = s
+    match op {
+        .Parent(d) => {
+            if (d <= 2 || (s.member && (d != 3 || s.phone))) && s.parent == 0 && (!m.overlap || s.child == 0) {
+                n.parent = d
+            }
+        },
+        .Child(d) => {
+            if (d <= 2 || (s.member && (d != 3 || s.phone))) && s.child == 0 && (!m.overlap || s.parent == 0) {
+                n.child = d
+            }
+        },
+        .ProjectB(d) => { if d <= 2 && s.other == 0 { n.other = d } },
+        .Release(d) => {
+            if d == s.parent { n.parent = 0 }
+            if d == s.child { n.child = 0 }
+        },
+        .Queue => {
+            if s.phone && s.queued == 0 { n.queued = s.revision; n.cancelled = false }
+        },
+        .Commit => {
+            if s.queued != 0 && s.phone && s.parent == 0 && s.child == 0 && (!m.fence || s.queued == s.revision) {
+                n.child = 3
+                if s.cancelled { n.violation = true }
+            }
+            n.queued = 0
+            n.cancelled = false
+        },
+        .RevokePhone => {
+            n.phone = false
+            if s.queued != 0 { n.cancelled = true }
+            if s.parent == 3 { n.parent = 0 }
+            if s.child == 3 { n.child = 0 }
+        },
+        .RemoveBen => {
+            n.member = false
+            n.phone = false
+            if s.queued != 0 { n.cancelled = true }
+            if s.parent >= 3 { n.parent = 0 }
+            if s.child >= 3 { n.child = 0 }
+        },
+        .Rejoin => {
+            if !s.phone && s.revision == 1 { n.member = true; n.phone = true; n.revision = 2 }
+        },
+        .Expire => { n.parent = 0; n.child = 0 },
+    }
+    if op is .ProjectB(d) {
+        if s.parent != n.parent || s.child != n.child || (d > 2 && s.other != n.other) { n.violation = true }
+    } else if n.other != s.other { n.violation = true }
+    if op == .RevokePhone && ((s.parent == 4 && n.parent != 4) || (s.child == 4 && n.child != 4)) { n.violation = true }
+    n
+}
+
+impl verify.Model<TeamState, TeamOp> for TeamPolicy {
+    fn init(_m: Self, mut out: Vec<TeamState>) { out.push(.{}) }
+    fn actions(_m: Self, _s: TeamState, mut out: Vec<TeamOp>) {
+        for device in [1u8, 2u8, 3u8, 4u8] {
+            out.push(.Parent(device))
+            out.push(.Child(device))
+            out.push(.ProjectB(device))
+            out.push(.Release(device))
+        }
+        out.push(.Queue)
+        out.push(.Commit)
+        out.push(.RevokePhone)
+        out.push(.RemoveBen)
+        out.push(.Rejoin)
+        out.push(.Expire)
+    }
+    fn step(m: Self, s: TeamState, op: TeamOp) -> Option<TeamState> { .Some(team_step(m, s, op)) }
+    fn check(_m: Self, s: TeamState, mut broken: Vec<verify.FailureId>) {
+        if s.parent != 0 && s.child != 0 {
+            broken.push(verify.FailureId.invariant("team", .Custom("overlap")))
+        }
+        if (!s.member && (s.parent >= 3 || s.child >= 3)) || (!s.phone && (s.parent == 3 || s.child == 3)) {
+            broken.push(verify.FailureId.invariant("team", .Custom("revoked grant")))
+        }
+        if s.other > 2 || s.violation { broken.push(verify.FailureId.invariant("team", .Custom("stale or wrong project"))) }
+    }
+}
+
+test "team grants fence membership and overlapping paths" {
+    let guarded = TeamPolicy { fence:true, overlap:true }
+    let result = verify.spec<TeamPolicy, TeamState, TeamOp>(guarded).try_explore(.{})
+    result.verdict.assert_proved()
+    dbg("rule team.guarded ${result.space.states_len()}")
+    for fence in [false, true] {
+        let control = TeamPolicy { fence, overlap:!fence }
+        let run = verify.spec<TeamPolicy, TeamState, TeamOp>(control).try_explore(.{})
+        let .Violated { witness, .. } = run.verdict else { assert false; return }
+        let .Trace { steps, .. } = witness else { assert false; return }
+        if fence {
+            let expected: Vec<TeamOp> = [.Parent(1), .Child(1)]
+            assert steps == expected
+        } else {
+            let expected: Vec<TeamOp> = [.Queue, .RevokePhone, .Rejoin, .Commit]
+            assert steps == expected
+        }
+    }
+}
+
+test "team replay isolates a second project and distinguishes devices from members" {
+    let m = TeamPolicy { fence:true, overlap:true }
+    let s = team_step(m, .{}, .Parent(4))
+    assert team_step(m, s, .Child(1)) == s
+    assert team_step(m, s, .Release(3)) == s
+    assert team_step(m, s, .ProjectB(4)) == s
+    let b = team_step(m, s, .ProjectB(2))
+    assert b.parent == 4 && b.other == 2
+    let revoked = team_step(m, b, .RevokePhone)
+    assert revoked.parent == 4
+    let removed = team_step(m, revoked, .RemoveBen)
+    assert removed.parent == 0 && removed.other == 2
+    assert team_step(m, removed, .Child(4)) == removed
+    let next = team_step(m, removed, .Child(1))
+    assert next.child == 1 && next.other == 2
+    assert team_step(m, next, .Parent(2)) == next
+}
+
+// One durable operation ID from Ben, then an independent replacement grant.
+// An ack can be lost. A duplicate gets the original receipt, never a new lease.
+@derive(Copy, Eq, Hash)
+priv struct TeamCommit {
+    live: u8 = 0, receipt: bool = false, acknowledged: bool = false,
+    pending: bool = false, online: bool = true, writable: bool = true,
+    retired: bool = false, bad: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum CommitOp { Submit, Persist, Ack, Crash, Partition, Disk, Expire, Replace, LateRelease }
+@derive(Copy)
+priv struct Ledger { early: bool }
+
+priv fn ledger_step(m: Ledger, s: TeamCommit, op: CommitOp) -> TeamCommit {
+    let n = s
+    match op {
+        .Submit => { if s.online { n.pending = true } },
+        .Persist => {
+            if s.pending && s.writable && s.online && !s.receipt && s.live == 0 {
+                n.live = 1
+                n.receipt = true
+            }
+        },
+        .Ack => {
+            if s.pending && s.online && (s.receipt || m.early) {
+                n.acknowledged = true
+                n.pending = false
+            }
+        },
+        .Crash => { n.pending = false },
+        .Partition => { n.online = !s.online },
+        .Disk => { n.writable = !s.writable },
+        .Expire => { if s.live == 1 { n.retired = true; n.live = 0 } },
+        .Replace => { if s.retired && s.online && s.writable { n.live = 2 } },
+        .LateRelease => {
+            if s.online && s.writable && s.live == 1 { n.retired = true; n.live = 0 }
+        },
+    }
+    if (!s.online || !s.writable) && op != .Expire && (s.live != n.live || s.receipt != n.receipt) { n.bad = true }
+    if s.live == 2 && n.live != 2 { n.bad = true }
+    n
+}
+
+impl verify.Model<TeamCommit, CommitOp> for Ledger {
+    fn init(_m: Self, mut out: Vec<TeamCommit>) { out.push(.{}) }
+    fn actions(_m: Self, _s: TeamCommit, mut out: Vec<CommitOp>) {
+        for op in [CommitOp.Submit, CommitOp.Persist, CommitOp.Ack, CommitOp.Crash, CommitOp.Partition,
+                   CommitOp.Disk, CommitOp.Expire, CommitOp.Replace, CommitOp.LateRelease] { out.push(op) }
+    }
+    fn step(m: Self, s: TeamCommit, op: CommitOp) -> Option<TeamCommit> { .Some(ledger_step(m, s, op)) }
+    fn check(_m: Self, s: TeamCommit, mut broken: Vec<verify.FailureId>) {
+        if s.bad || (s.acknowledged && !s.receipt) || (s.live == 1 && (!s.receipt || s.retired)) {
+            broken.push(verify.FailureId.invariant("team", .Custom("invalid durable result")))
+        }
+    }
+}
+
+test "team commits precede replies and retries cannot restore an expired claim" {
+    let m = Ledger { early:false }
+    let result = verify.spec<Ledger, TeamCommit, CommitOp>(m).try_explore(.{})
+    result.verdict.assert_proved()
+    dbg("rule team.durable ${result.space.states_len()}")
+    let run = verify.spec<Ledger, TeamCommit, CommitOp>(Ledger { early:true }).try_explore(.{})
+    let .Violated { witness, .. } = run.verdict else { assert false; return }
+    let .Trace { steps, .. } = witness else { assert false; return }
+    let expected: Vec<CommitOp> = [.Submit, .Ack]
+    assert steps == expected
+}
+
+test "team replay blocks failed writes and retries the same operation on either side of commit" {
+    let m = Ledger { early:false }
+    let pending = ledger_step(m, .{}, .Submit)
+    let before = ledger_step(m, pending, .Crash)
+    assert before.live == 0 && !before.receipt
+    for fault in [CommitOp.Partition, CommitOp.Disk] {
+        let down = ledger_step(m, pending, fault)
+        assert ledger_step(m, down, .Persist) == down
+        assert ledger_step(m, down, .Ack) == down
+    }
+    let committed = ledger_step(m, pending, .Persist)
+    let after = ledger_step(m, committed, .Crash)
+    assert after.live == 1 && after.receipt && !after.acknowledged
+    let retry = ledger_step(m, after, .Submit)
+    assert ledger_step(m, retry, .Persist) == retry
+    assert ledger_step(m, retry, .Ack).acknowledged
+    let expired = ledger_step(m, retry, .Expire)
+    assert ledger_step(m, expired, .Persist).live == 0
+    let next = ledger_step(m, expired, .Replace)
+    assert next.live == 2 && ledger_step(m, next, .LateRelease) == next
+}

@@ -1,0 +1,28 @@
+models: team.blood
+# Offline team claims
+
+The [team proposal](https://github.com/memrohq/memro/issues/706) has one
+authority. Ada and Ben each use two devices in project A. Only Ada can
+access project B. Both projects contain the same directory name.
+
+| Exploration | Distinct states | Required behavior |
+| --- | ---: | --- |
+| Membership and overlap | {{team.guarded}} | A directory and child cannot have simultaneous grants. Removing a member clears both devices. Revoking one device leaves the other alone. |
+| Commit and retry | {{team.durable}} | A receipt and grant become durable together. Losing a reply permits a retry without reviving an expired lease or releasing its replacement. |
+
+The first model allows one re-enrollment. Revocation cancels queued work,
+even if the same device rejoins. The second model separates submission,
+persistence and acknowledgement. It allows a partition, a failed disk,
+expiry and a crash before or after persistence. A historical receipt records
+the original result without conferring permission to edit.
+
+The controls must find three witnesses. Removing overlap checks permits
+parent and child grants. Ignoring membership revisions permits a delayed
+commit after rejoining. Replying before persistence acknowledges a missing
+grant. Replays exercise both directions of path conflict and independent
+access to the other project.
+
+Run `blood --frozen test -k team --show-output` in this package after
+`blood pkg fetch`. These are separate bounded explorations. They assume an
+authenticated identity and an atomic durable write. They do not test TLS,
+host storage or the behavior of an actual listener.
