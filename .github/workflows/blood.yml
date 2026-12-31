@@ -31,6 +31,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      profile: ${{ steps.diff.outputs.profile }}
       coordinator: ${{ steps.diff.outputs.coordinator }}
       model: ${{ steps.diff.outputs.model }}
       offline: ${{ steps.diff.outputs.offline }}
@@ -52,6 +53,7 @@ jobs:
           if grep -Eq '^(blood/coordinator/|blood/standalone/offline-effects\.mjs$|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
             echo offline=true >> "$GITHUB_OUTPUT"
           fi
+          if grep -q '^blood/profile/' "$RUNNER_TEMP/changed"; then echo profile=true >> "$GITHUB_OUTPUT"; fi
           if grep -q '^blood/' "$RUNNER_TEMP/changed"; then echo coordinator=true >> "$GITHUB_OUTPUT"; fi
           if grep -Eq '^(blood/model/|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
             echo docs=true >> "$GITHUB_OUTPUT"
@@ -178,6 +180,21 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           node --test blood/standalone/check.mjs
+      - name: Compare the isolated recall prototype and recover acknowledged writes
+        if: needs.changes.outputs.profile == 'true'
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
+          export PROFILE_CANDIDATE="$RUNNER_TEMP/profile-candidate$ext"
+          mkdir "$RUNNER_TEMP/profile-src"
+          # Read repository bytes so Windows checkout cannot rewrite patch context.
+          git -c core.autocrlf=false archive HEAD:blood/coordinator | (cd "$RUNNER_TEMP/profile-src" && tar -xf -)
+          git show HEAD:blood/profile/candidate.diff | (cd "$RUNNER_TEMP/profile-src" && git apply --no-index -)
+          (cd "$RUNNER_TEMP/profile-src" && blood pkg fetch && blood --frozen test && blood --frozen build --release -o "$PROFILE_CANDIDATE")
+          node blood/profile/run.mjs --smoke
       - name: Generate and run hybrid properties with Blood
         run: |
           set -euo pipefail

@@ -1,0 +1,216 @@
+--- a/memory.blood
++++ b/memory.blood
+@@ -24,29 +24,73 @@
+ }
+ priv fn index_notes(notes: Vec<Map<str, std.json.Value>>, forms: bool = false) -> Index {
+     let ix = Index { heads: Map.new(), postings: [], lengths: [], average: 0.0 }
+-    for i in 0..notes.len() {
+-        let words = words_of(field(notes[i],"content"),forms)
+-        ix.lengths.push(words.len().to_f64())
+-        ix.average += words.len().to_f64()
+-        for word in words {
+-            let slot = ix.heads.lookup(word) ?? ix.postings.len()
+-            if slot == ix.postings.len() {
+-                ix.heads.insert(word.clone(), slot)
+-                ix.postings.push([])
+-            }
+-            let n = ix.postings[slot].len()
+-            if n > 0 && ix.postings[slot][n - 1].0 == i {
+-                ix.postings[slot][n - 1].1 += 1
+-            } else {
+-                ix.postings[slot].push((i, 1))
+-            }
+-        }
+-    }
+-    if !notes.is_empty() { ix.average /= notes.len().to_f64() }
++    for row in notes { append_note(mut ix,row,forms) }
+     ix
+ }
+
+-priv struct Memory { rows: Vec<Map<str, std.json.Value>>, ix: Index, poisoned: bool = false }
++priv fn append_note(mut ix: Index, row: Map<str, std.json.Value>, forms: bool) {
++    let i = ix.lengths.len()
++    let words = words_of(field(row,"content"),forms)
++    ix.lengths.push(words.len().to_f64())
++    for word in words {
++        let slot = ix.heads.lookup(word) ?? ix.postings.len()
++        if slot == ix.postings.len() {
++            ix.heads.insert(word.clone(), slot)
++            ix.postings.push([])
++        }
++        let n = ix.postings[slot].len()
++        if n > 0 && ix.postings[slot][n - 1].0 == i {
++            ix.postings[slot][n - 1].1 += 1
++        } else {
++            ix.postings[slot].push((i, 1))
++        }
++    }
++    ix.average = (ix.average*i.to_f64() + words.len().to_f64()) / (i+1).to_f64()
++}
++
++priv struct Scope {
++    project: str = "", visible: Vec<bool> = [], count: u64 = 0,
++    avg: f64 = 0.0, reusable: bool = false
++}
++priv struct Memory {
++    rows: Vec<Map<str, std.json.Value>>, ix: Index, forms: Index,
++    scope: Scope = .{}, poisoned: bool = false
++}
++
++// One bounded entry. Token stemming changes keys but never the word count.
++priv fn prepare_scope(mut mem: Memory, project: str, now: u64) {
++    if mem.scope.reusable && mem.scope.project == project { return }
++    let reusable = true
++    let size = mem.rows.len()
++    let visible: Vec<bool> = Vec.filled(size,true)
++    let count = 0u64
++    let avg = 0.0
++    let replaced: Set<str> = Set.new()
++    for i in 0..size {
++        if !field(mem.rows[i],"valid_until").is_empty() || !field(mem.rows[i],"valid_from").is_empty() {
++            reusable = false
++        }
++        let p = field(mem.rows[i],"project_id")
++        visible[i] = (project.is_empty() || p.is_empty() || p == project) && current_note(mem.rows[i],now)
++        if !visible[i] { continue }
++        let target = field(mem.rows[i],"replaces")
++        if !target.is_empty() && target != field(mem.rows[i],"id") {
++            let pair: Vec<str> = [p,target]
++            let _ = replaced.insert(std.json.encode(pair))
++        }
++    }
++    for i in 0..size {
++        if !visible[i] { continue }
++        let pair: Vec<str> = [field(mem.rows[i],"project_id"),field(mem.rows[i],"id")]
++        if replaced.contains(std.json.encode(pair)) { visible[i] = false }
++        else {
++            count += 1
++            avg += mem.ix.lengths[i]
++        }
++    }
++    if count > 0 { avg /= count.to_f64() }
++    mem.scope = Scope { project: project.clone(), visible, count, avg, reusable }
++}
+
+ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64) -> http.Response needs { std.sys.Fs } {
+     let budget = field(args,"token_budget")
+@@ -58,30 +102,9 @@
+     let size = mem.rows.len()
+     let scores: Vec<f64> = Vec.filled(size, 0.0)
+     let matched: Vec<u64> = Vec.filled(size, 0)
+-    let visible: Vec<bool> = Vec.filled(size,true)
+-    let count = 0u64
+-    let avg = 0.0
+-    let replaced: Set<str> = Set.new()
+-    for i in 0..size {
+-        let p = field(mem.rows[i],"project_id")
+-        visible[i] = (project.is_empty() || p.is_empty() || p == project) && current_note(mem.rows[i],now)
+-        if !visible[i] { continue }
+-        let target = field(mem.rows[i],"replaces")
+-        if !target.is_empty() && target != field(mem.rows[i],"id") {
+-            let pair: Vec<str> = [p,target]
+-            let _ = replaced.insert(std.json.encode(pair))
+-        }
+-    }
+-    for i in 0..size {
+-        if !visible[i] { continue }
+-        let pair: Vec<str> = [field(mem.rows[i],"project_id"),field(mem.rows[i],"id")]
+-        if replaced.contains(std.json.encode(pair)) { visible[i] = false }
+-        else {
+-            count += 1
+-            avg += ix.lengths[i]
+-        }
+-    }
+-    if count > 0 { avg /= count.to_f64() }
++    let visible = mem.scope.visible
++    let count = mem.scope.count
++    let avg = mem.scope.avg
+     for word in words_of(field(args,"query"),hybrid) {
+         if !unique.insert(word.clone()) { continue }
+         let .Some(slot) = ix.heads.lookup(word) else { continue }
+@@ -174,10 +197,10 @@
+         mem.poisoned = true
+         return error_reply(503, "storage changed or unavailable; restart with Node")
+     }
++    if op == 8 || op == 11 { prepare_scope(mut mem,field(body,"project_id"),now) }
+     if op == 8 { return recall(mem,mem.ix,body,dir,false,now) }
+     if op == 11 {
+-        let forms = index_notes(mem.rows,true)
+-        return recall(mem,forms,body,dir,true,now)
++        return recall(mem,mem.forms,body,dir,true,now)
+     }
+     let text = field(body,"content").trim()
+     if text.is_empty() || std.text.char_count(text) > 10000 { return error_reply(400,"expected 1 to 10000 characters") }
+@@ -201,8 +224,10 @@
+         mem.poisoned = true
+         return error_reply(503,"Could not confirm memory save")
+     }
++    append_note(mut mem.ix,row,false)
++    append_note(mut mem.forms,row,true)
+     mem.rows.push(move row)
+-    mem.ix = index_notes(mem.rows)
++    mem.scope = .{}
+     let out: Map<str, std.json.Value> = Map.new()
+     out.insert("id",string(id.text()))
+     out.insert("stored",std.json.Value.from_u64(mem.rows.len()))
+--- a/main.blood
++++ b/main.blood
+@@ -103,7 +103,8 @@
+     if field(settings,"engine") != "blood" || !backup_ok(dir,initial) { return 5 }
+     let rows = read_notes(dir) ?? return 4
+     let ix = index_notes(rows)
+-    let mem = Memory { rows, ix }
++    let forms = index_notes(rows,true)
++    let mem = Memory { rows, ix, forms }
+     let snapshot = read<Snapshot>(std.path.join(dir, "local-state.json"), .{}) ?? return 4
+     if !valid(snapshot) { return 4 }
+     let old = field(settings, "token")
+--- a/semantic.blood
++++ b/semantic.blood
+@@ -33,18 +33,36 @@
+     let db = bsqlite.Database.open(std.path.join(dir,"local-memory.sqlite")) ?? return .None
+     defer bsqlite.Database.close(move db)
+     // read_notes uses the same order under the coordinator's writer lock.
+-    let sql = "SELECT v.embedding FROM notes n LEFT JOIN vectors v ON v.seq=n.seq AND v.model=? AND v.version=? AND v.dims=384 AND v.status='ready' AND length(v.embedding)=1536 WHERE n.exported=0 ORDER BY n.seq"
+-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(model), bsqlite.OwnedVal.text(version)]
+-    let result = db.query_params(sql,params.view_of()) ?? return .None
+-    if result.rows.len() != visible.len() { return .None }
++    let ids = db.query("SELECT seq FROM notes WHERE exported=0 ORDER BY seq") ?? return .None
++    if ids.rows.len() != visible.len() { return .None }
+     let values: Vec<f64> = Vec.filled(visible.len(),0.0)
+     let found = false
+-    for i in 0..visible.len() {
+-        if !visible[i] { continue }
+-        let .Some(bytes) = result.rows[i].vals[0].as_blob() else { continue }
+-        let .Some(value) = cosine(bytes, query) else { continue }
+-        values[i] = value
+-        found = true
++    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(model), bsqlite.OwnedVal.text(version)]
++    let offset = 0u64
++    while offset < visible.len() {
++        let keys: Vec<str> = []
++        let slots: Map<i64,u64> = Map.new()
++        while offset < visible.len() && keys.len() < 400 {
++            let i = offset
++            offset += 1
++            if !visible[i] { continue }
++            // Only integer primary keys from SQLite enter the IN list.
++            let seq = ids.rows[i].vals[0].as_i64() ?? return .None
++            slots.insert(seq,i)
++            keys.push("$seq")
++        }
++        if keys.is_empty() { continue }
++        let list = std.text.join(keys,",")
++        let sql = "SELECT seq, embedding FROM vectors WHERE model=? AND version=? AND dims=384 AND status='ready' AND seq IN ($list)"
++        let result = db.query_params(sql,params.view_of()) ?? return .None
++        for row in result.rows {
++            let seq = row.vals[0].as_i64() ?? return .None
++            let i = slots.lookup(seq) ?? return .None
++            let .Some(bytes) = row.vals[1].as_blob() else { continue }
++            let .Some(value) = cosine(bytes, query) else { continue }
++            values[i] = value
++            found = true
++        }
+     }
+     if found { .Some(move values) } else { .None }
+ }
