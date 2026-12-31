@@ -152,7 +152,7 @@ export function changedRanges(cwd) {
   for (const line of diff.split("\n")) {
     if (line.startsWith("+++ b/")) {
       if (current && current.lines.length) out.push(current);
-      const rel = line.slice(6).replaceAll("\\", "/");
+      const rel = line.slice(6).replace(/\t$/, "").replaceAll("\\", "/");
       current = rel === "/dev/null" ? null : { path: `${repo}/${rel}`, lines: [] };
     } else if (current && line.startsWith("@@ ")) {
       const m = line.match(/\+(\d+)(?:,(\d+))?/);
@@ -180,6 +180,20 @@ export function changedRanges(cwd) {
   return out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) }));
 }
 
+// One NUL-delimited record per path, including both sides of a rename.
+// Avoid refreshing the index on disk from an advisory background probe.
+export const worktreeStatusArgs = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
+export function worktreePaths(raw) {
+  const dirty = new Set(), untracked = [];
+  for (const row of raw.split("\0")) {
+    if (!row) continue;
+    const file = row.slice(3);
+    dirty.add(file);
+    if (row.startsWith("?? ")) untracked.push(file);
+  }
+  return { dirty, untracked };
+}
+
 const changedRangesInFlight = new Map();
 /** Parallel Git variant for hooks. It keeps a status refresh from serially
  * waiting on each independent Git probe on Windows and shares one local-only
@@ -194,20 +208,20 @@ export async function changedSnapshotAsync(cwd, head = "HEAD", force = false) {
   const root = path.resolve(cwd || process.cwd());
   const cacheSession = `git-cache:${createHash("sha256").update(root).digest("hex").slice(0, 24)}`;
   const cached = readState(cacheSession);
-  if (!force && cached.git_cache_cwd === root && Date.now() - Number(cached.git_cache_at || 0) < 30_000 &&
+  if (!force && cached.git_cache_cwd === root && Array.isArray(cached.git_cache_committed) && Date.now() - Number(cached.git_cache_at || 0) < 30_000 &&
       cached.git_cache_head === await head) {
-    return { files: cached.git_cache_files || [], mergeBase: cached.git_cache_base || "" };
+    return { files: cached.git_cache_files || [], committed: cached.git_cache_committed, mergeBase: cached.git_cache_base || "" };
   }
   if (!force && changedRangesInFlight.has(root)) {
     const running = await changedRangesInFlight.get(root);
     if (running.head === await head) return running;
   }
-  const task = computeChangedRangesAsync(root, head).then(async ({ files, mergeBase, error }) => {
+  const task = computeChangedRangesAsync(root, head).then(async ({ files, committed = [], mergeBase, error }) => {
     const revision = await head;
     if (error) return { files, mergeBase, head: revision, error }; // not cached: the next status retries
-    writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files,
+    writeState(cacheSession, { git_cache_cwd: root, git_cache_at: Date.now(), git_cache_files: files, git_cache_committed: committed,
       git_cache_base: mergeBase, git_cache_head: revision });
-    return { files, mergeBase, head: revision };
+    return { files, committed, mergeBase, head: revision };
   }).finally(() => { if (changedRangesInFlight.get(root) === task) changedRangesInFlight.delete(root); });
   changedRangesInFlight.set(root, task);
   return task;
@@ -224,7 +238,7 @@ async function computeChangedRangesAsync(root, head) {
     windowsHide: true,
   }, (error, stdout, stderr) => {
     const required = (args[0] === "rev-parse" && args[1] === "--show-toplevel") ||
-      args[0] === "diff" || args[2] === "ls-files";
+      args[0] === "diff" || args[3] === "status";
     if (error && !failure && required) {
       failure = error.killed ? "git timed out" : String(stderr || error.message).split("\n").find((l) => l.trim())?.trim().slice(0, 200) || "git failed";
     }
@@ -251,9 +265,9 @@ async function computeChangedRangesAsync(root, head) {
   const picked = pickBase(candidates, new Map(refs.map((ref, i) => [ref, found[i].trim()])));
   const mergeBase = picked.length > 1 ? (await git(...NEWEST, ...picked)).trim() || picked[0] : picked[0];
   if (!mergeBase) return empty;
-  const [diff, untracked] = await Promise.all([
+  const [diff, rawStatus] = await Promise.all([
     git("diff", "--no-ext-diff", "--unified=0", "--find-renames", mergeBase, "--"),
-    git("-C", top, "ls-files", "-z", "--others", "--exclude-standard"),
+    git("-C", top, ...worktreeStatusArgs),
   ]);
   if (failure) return { ...empty, error: failure };
   const remote = remoteRaw.trim();
@@ -265,7 +279,7 @@ async function computeChangedRangesAsync(root, head) {
   for (const line of diff.split("\n")) {
     if (line.startsWith("+++ b/")) {
       if (current && current.lines.length) out.push(current);
-      const rel = line.slice(6).replaceAll("\\", "/");
+      const rel = line.slice(6).replace(/\t$/, "").replaceAll("\\", "/");
       current = rel === "/dev/null" ? null : { path: `${repo}/${rel}`, lines: [] };
     } else if (current && line.startsWith("@@ ")) {
       const m = line.match(/\+(\d+)(?:,(\d+))?/);
@@ -280,7 +294,8 @@ async function computeChangedRangesAsync(root, head) {
   }
   if (current && current.lines.length) out.push(current);
   const tracked = new Set(out.map((f) => f.path.slice(repo.length + 1)));
-  for (const rel of untracked.split("\0").filter(Boolean)) {
+  const { dirty, untracked } = worktreePaths(rawStatus);
+  for (const rel of untracked) {
     if (out.length >= 100) break;
     const clean = rel.replaceAll("\\", "/");
     if (tracked.has(clean)) continue;
@@ -288,5 +303,8 @@ async function computeChangedRangesAsync(root, head) {
     if (!count) continue;
     out.push({ path: `${repo}/${clean}`, lines: [`1-${Math.max(1, count)}`] });
   }
-  return { mergeBase, files: out.slice(0, 100).map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) })) };
+  // Keep branch ranges for merge prediction. Only the dirty subset is live work.
+  const bounded = out.slice(0, 100);
+  const committed = bounded.filter(f => !dirty.has(f.path.slice(repo.length + 1))).map(f => short(f.path, 240));
+  return { mergeBase, committed, files: bounded.map((f) => ({ path: short(f.path, 240), lines: f.lines.slice(0, 20) })) };
 }

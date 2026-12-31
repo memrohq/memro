@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withReceiptLock } from "./inbox-seen.js";
-import { primaryBranch, readState, setConflicts as persistConflicts, writeState } from "./status.js";
+import { primaryBranch, readState, setConflicts as persistConflicts, worktreePaths, worktreeStatusArgs, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, promptPlans, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
 import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
@@ -119,7 +119,7 @@ function runAsync(cwd, args, { deadline, timeout = 10_000, ...options } = {}) {
       if (error) {
         error.gitOperation = args.slice(0, 3).join(" ");
         reject(error);
-      } else resolve(String(stdout || "").trim());
+      } else resolve(args.includes("-z") ? stdout : String(stdout || "").trim());
     });
   });
 }
@@ -635,9 +635,9 @@ async function splitTarget(cwd, ref, primary, deadline) {
 }
 
 /** A worktree's base went stale in a way that matters (ADR 0047): the branch it
- * lands on moved since this branch split off, and changed files this branch
- * changes too. Said once per new tip of that branch; "" otherwise. Git merging
- * cleanly later wouldn't mean the two changes still fit together. */
+ * lands on moved since this branch split off, and changed files with
+ * uncommitted edits in this checkout. Warn once per new tip, even when Git
+ * could merge the two changes cleanly. */
 export async function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
   const deadline = Date.now() + budgetMs;
   try {
@@ -653,11 +653,11 @@ export async function staleBaseNotice(cwd, session, { budgetMs = 1500 } = {}) {
     const base = await runAsync(top, ["merge-base", "HEAD", target], { deadline });
     if (base === tip) return "";
     const [theirsText, mineText] = await Promise.all([
-      runAsync(top, ["diff", "--name-only", base, target], { deadline }),
-      runAsync(top, ["diff", "--name-only", base], { deadline }),
+      runAsync(top, ["diff", "--name-only", "--no-renames", "-z", base, tip, "--"], { deadline }),
+      runAsync(top, worktreeStatusArgs, { deadline }),
     ]);
-    const theirs = theirsText.split("\n").filter(Boolean);
-    const mine = new Set(mineText.split("\n").filter(Boolean));
+    const theirs = theirsText.split("\0").filter(Boolean);
+    const { dirty: mine } = worktreePaths(mineText);
     const both = theirs.filter((f) => mine.has(f));
     if (!both.length) return "";
     writeState(session, { ...readState(session), stale_base_tip: tip });

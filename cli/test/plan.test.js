@@ -117,6 +117,17 @@ test("a plan is compared with what other agents are actually changing, not only 
   assert.equal(decodePlan(encodePlan({ paths: ["a"], inferred: true })).inferred, true);
 });
 
+test("committed branch history does not count as an edit, but a live claim still counts", () => {
+  const claims = [{ resource: "agents/codex:1", session_id: "codex:1",
+    status: { changed_files: [{ path: "repo/src/a.js", committed: true }] } }];
+  const options = { claims, repo: "repo", paths: ["src/a.js"], session: "codex:2" };
+  assert.deepEqual(planOverlaps(options), []);
+  claims.push({ resource: "repo/src/a.js", session_id: "codex:1" });
+  const [row] = planOverlaps(options);
+  assert.equal(row.session, "codex:1");
+  assert.equal(row.changed, false);
+});
+
 test("plan warnings reflect both planned and active edits in either claim order", () => {
   const claims = [
     { resource: "plans/repo/a", session_id: "codex:1", intent: encodePlan({ paths: ["src/b.js"] }) },

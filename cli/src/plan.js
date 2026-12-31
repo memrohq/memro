@@ -122,7 +122,7 @@ export function planAdvice({ paths, branch, claims = [], session = "", caller = 
     // An agent's status carries what it has actually changed (repo/path names):
     // planned files are compared with real changes too, not only with plans.
     const changed = resource.startsWith("agents/") && Array.isArray(claim.status?.changed_files)
-      ? claim.status.changed_files.map((f) => String(f?.path || "")).filter((p) => repo && p.startsWith(`${repo}/`)).map((p) => p.slice(repo.length + 1))
+      ? claim.status.changed_files.filter(f => f?.committed !== true).map((f) => String(f?.path || "")).filter((p) => repo && p.startsWith(`${repo}/`)).map((p) => p.slice(repo.length + 1))
       : [];
     const candidates = plan
       ? plan.paths

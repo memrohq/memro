@@ -430,13 +430,16 @@ test("inherited main changes belong to neither agent, even if they edit the same
     notify: (notice) => notices.push(notice) });
   assert.deepEqual((await scan("agent-b")).conflicts, []);
   assert.deepEqual((await scan("agent-a")).conflicts, []);
-  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved.*Dockerfile/);
+  assert.equal(await staleBaseNotice(stale, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "the stale checkout is clean");
   assert.equal(await staleBaseNotice(fresh, "agent-b", { budgetMs: SCAN_TEST_BUDGET_MS }), "");
   fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM main\nRUN setup\nCMD fresh\n");
   assert.deepEqual((await scan("agent-b")).conflicts, [], "the fresh branch only changed line three");
   assert.deepEqual(notices, []);
   fs.writeFileSync(path.join(fresh, "Dockerfile"), "FROM fresh\nRUN setup\nCMD fresh\n");
   assert.deepEqual((await scan("agent-b")).conflicts[0].files, [{ path: "repo/Dockerfile", lines: "1-1" }]);
+  fs.appendFileSync(path.join(stale, "Dockerfile"), "RUN build\n");
+  git(stale, "add", "Dockerfile");
+  assert.match(await staleBaseNotice(stale, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved.*Dockerfile/);
 });
 
 test("changes already merged to the default branch are no longer attributed to that worktree", async (t) => {
@@ -783,6 +786,9 @@ test("a worktree hears once when main changed files it changes too, and not for 
     assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "main moved, but not in a file this branch changes");
     fs.writeFileSync(path.join(repo, "Dockerfile"), "FROM main-image\nRUN setup\nCMD start\n");
     git(repo, "commit", "-qam", "main changes the Dockerfile");
+    assert.equal(git(a, "status", "--porcelain"), "");
+    assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "history alone is not an active edit");
+    fs.appendFileSync(path.join(a, "Dockerfile"), "RUN install\n");
     assert.match(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), /main moved 2 commits since this branch split off and changed files you're changing too: Dockerfile\. Rebase now/);
     assert.equal(await staleBaseNotice(a, "agent-a", { budgetMs: SCAN_TEST_BUDGET_MS }), "", "once per tip of main");
     git(repo, "commit", "-q", "--allow-empty", "-m", "main moves again");

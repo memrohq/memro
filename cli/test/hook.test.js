@@ -1347,6 +1347,39 @@ test("the legacy file claim does not warn when branch conflict prediction has no
   assert.equal(notices.length, 0);
 });
 
+test("active overlap tags exclude committed branch history even after a cached refresh", async () => {
+  const cwd = fs.mkdtempSync(path.join(TEST_DIR, "overlap-history-"));
+  const git = (...args) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=test", ...args], { cwd, stdio: "pipe" });
+  git("init", "-q", "-b", "main");
+  git("remote", "add", "origin", "https://example.test/team/shop.git");
+  const write = (name, data) => fs.writeFileSync(path.join(cwd, name), data + "\n");
+  for (const name of ["old.js", "working.js", "staged file.js"]) write(name, "base");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("switch", "-qc", "topic");
+  write("old.js", "committed");
+  git("commit", "-qam", "history");
+  write("working.js", "working");
+  write("staged file.js", "staged");
+  git("add", "staged file.js");
+  write("new.js", "untracked");
+  serve(inbox([]));
+  const report = async (cmd, event = "PreToolUse") => {
+    await run({ cwd, session_id: "history", status_only: true, hook_event_name: event,
+      tool_name: "exec_command", tool_input: { cmd, workdir: cwd } }, cfg, "codex");
+    const { intent, status } = calls.filter(c => c.body?.status).at(-1).body;
+    const tag = intent.match(/\[memro-files:([^\]]*)\]/)?.[1] || "";
+    assert.ok(status.changed_files.some(f => f.path === "shop/old.js" && f.committed), "retain branch ranges for merge prediction");
+    return tag.split(",").filter(Boolean).map(decodeURIComponent).sort();
+  };
+  const active = ["shop/new.js", "shop/staged file.js", "shop/working.js"];
+  assert.deepEqual(await report("git status"), active);
+  assert.deepEqual(await report("git push"), active);
+  git("add", ".");
+  git("commit", "-qm", "finish");
+  assert.deepEqual(await report("git commit -m finish", "PostToolUse"), []);
+});
+
 test("push overlap warnings identify the other branch and changed paths", async () => {
   const repo = path.join(TEST_DIR, "push-overlap");
   fs.mkdirSync(repo, { recursive: true });

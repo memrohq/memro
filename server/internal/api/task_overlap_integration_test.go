@@ -140,9 +140,19 @@ func TestTaskDuplicateWorkDetectionAndPaths(t *testing.T) {
 	status, body = taskCall(e, owner.key, activeSession, "POST", "/coordination/claim", map[string]any{
 		"resource": "agents/" + activeSession, "session_id": activeSession,
 		"intent": "working · memro — Build dashboard search [memro-files:memro%2Fserver%2Ftagged%2Ffile.go]", "ttl_seconds": 600,
-		"status": map[string]any{"state": "working", "task": "Build dashboard search", "repo": "memro", "machine": "mac-machine", "branch": "agent-branch", "changed_files": []any{map[string]any{"path": "server/active/file.go"}}},
+		"status": map[string]any{"state": "working", "task": "Build dashboard search", "repo": "memro", "machine": "mac-machine", "branch": "agent-branch", "changed_files": []any{
+			map[string]any{"path": "server/active/file.go"},
+			map[string]any{"path": "server/history/file.go", "committed": true},
+		}},
 	})
 	e.must(200, status, body, "record active agent")
+	status, overlaps = queryOverlaps(t, e, owner.key, "Unrelated settings page", []string{"server/history/file.go"})
+	e.must(200, status, nil, "committed history")
+	for _, item := range overlaps {
+		if item.ID == activeSession {
+			t.Fatalf("committed history counted as active work: %+v", item)
+		}
+	}
 	status, overlaps = queryOverlaps(t, e, owner.key, "Unrelated dashboard form", []string{"memro/server/active/file.go"})
 	e.must(200, status, nil, "active changed paths overlap")
 	var active *overlapItem
