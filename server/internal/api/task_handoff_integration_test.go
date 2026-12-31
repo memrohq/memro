@@ -68,6 +68,31 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 		t.Fatalf("creator inbox after review_required = %q", got)
 	}
 
+	// Reading the notification must not erase the creator's pending review.
+	recoverReviews := func(session, assignee string, want bool) {
+		t.Helper()
+		status, body := taskCall(e, owner.key, session, "GET", "/coordination/tasks?assignee="+assignee+"&include_pending_reviews=1", nil)
+		e.must(200, status, body, "recover reviews")
+		var page struct {
+			Pending []struct{ ID, Repo, Worker, Commit string } `json:"pending_reviews"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			t.Fatal(err)
+		}
+		if !want {
+			if len(page.Pending) != 0 {
+				t.Fatalf("unexpected reviews: %+v", page.Pending)
+			}
+			return
+		}
+		if len(page.Pending) != 1 || page.Pending[0].ID != task.ID || page.Pending[0].Repo != "memro" || page.Pending[0].Worker != worker || page.Pending[0].Commit != "abc123" {
+			t.Fatalf("missing review after notification: %s", body)
+		}
+	}
+	recoverReviews(lead, lead, true)
+	recoverReviews(worker, lead, false)
+	recoverReviews("codex:other", "codex:other", false)
+
 	review := func(session, decision string) (int, []byte) {
 		return taskCall(e, owner.key, session, "POST", "/coordination/tasks/"+task.ID+"/review", map[string]any{"decision": decision, "attempt_id": attempt, "note": "rank by repo first"})
 	}
@@ -79,6 +104,7 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	e.must(403, status, b, "an agent cannot approve")
 	status, b = review(lead, "changes")
 	e.must(200, status, b, "the creating agent sends it back")
+	recoverReviews(lead, lead, false)
 	if got := inbox(t, e, owner.key, worker); !strings.Contains(got, task.ID+" (Rank recall) needs changes: rank by repo first.") {
 		t.Fatalf("worker inbox after changes = %q", got)
 	}
