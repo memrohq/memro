@@ -31,7 +31,7 @@ import { createMessageWakeWorker } from "./message-wake.js";
 import { readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
-import { lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
+import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
 import { createSearch, embeddingQuery, relativeDay } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
@@ -573,7 +573,22 @@ export function restartCoordinator(port) {
 }
 
 /** Run the coordinator: listen on 127.0.0.1, sync to Memro. Resolves once listening. */
-export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
+export async function serve(options = {}) {
+  const unlock = acquireWriter(path.dirname(localFile()));
+  try {
+    if (readLocal().engine === "blood") {
+      if (!options.fallback || !sqliteAvailable()) throw Error("Fast mode is enabled. Run memro local off first.");
+      // No competing coordinator can publish settings while we own the lock.
+      writeLocal({ engine: undefined, pid: undefined });
+    }
+    return await serveLocked(unlock, options);
+  } catch (error) {
+    unlock();
+    throw error;
+  }
+}
+
+async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(), loadCloud = cloudConfig, fetchImpl = fetch, restart = null, onHomeGone = null,
   onSyncReject = (message) => console.warn("memro local: " + message), startRunner = startRemoteRunner, startMessageWakeWorker = createMessageWakeWorker() } = {}) {
   const settings = readLocal();
   const runningHook = readHookVersion();
@@ -697,7 +712,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     if (url.pathname === "/health") {
       const nonce = url.searchParams.get("nonce") || "";
       return send(200, {
-        ok: true, machine_id: machine,
+        ok: true, pid: process.pid, machine_id: machine,
         ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true }),
         ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
       });
@@ -966,6 +981,7 @@ export async function serve({ port = DEFAULT_PORT, cloud = cloudConfig(), loadCl
     conflictMonitor.stop();
     startMessageWakeWorker.close?.();
     memory?.close();
+    unlock();
     feed.close();
     server.close(after);
     server.closeIdleConnections?.();
@@ -1067,11 +1083,45 @@ export function cloudConfig(env = process.env) {
   return accountConfig(creds, env);
 }
 
+// Resolve only the explicitly installed binary in this private profile. Never
+// run a path supplied by a checkout, the working directory or local.json.
+export const fastBinary = () => path.join(memroHome(), ".memro", "bin", process.platform === "win32" ? "memro-blood.exe" : "memro-blood");
+export function startFast(port) {
+  const child = spawn(fastBinary(), ["--offline"], {
+    cwd: path.dirname(localFile()), detached: true, stdio: "ignore",
+    env: { HOME: memroHome(), USERPROFILE: memroHome(), MEMRO_HOME: memroHome(),
+      MEMRO_LOCAL_PORT: String(port), SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+  });
+  child.on("error", () => {});
+  child.unref();
+  return child;
+}
+
 // realpath: see hook.js; without it a symlinked path exited at once and never listened.
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
-  serve({ port: Number(process.env.MEMRO_LOCAL_PORT) || readLocal().port || DEFAULT_PORT,
+  const settings = readLocal();
+  const startNode = (fallback = false) => serve({ fallback, port: Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT,
     restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
   }, () => process.exit(0));
+  if (settings.engine !== "blood") startNode();
+  else if (settings.enabled) {
+    // A hook can restart the chosen coordinator after a crash. If the binary
+    // has disappeared or fails at startup, Node must win the same lock first.
+    const child = startFast(0);
+    child.ref();
+    const fallback = () => {
+      clearInterval(ready);
+      if (child.exitCode !== 3) startNode(true);
+    };
+    const ready = setInterval(() => {
+      if (child.pid && readLocal().pid === child.pid) {
+        clearInterval(ready);
+        child.unref();
+      }
+    }, 25);
+    child.once("error", fallback);
+    child.once("exit", fallback);
+  }
 }

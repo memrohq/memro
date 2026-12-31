@@ -1,0 +1,104 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { spawn, execFile, execFileSync } from "../src/child.js";
+import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "../src/light-store.js";
+import { ensureBackup, requireFast } from "../src/local-fast.js";
+import { fastBinary, localFile, memoryFile, readLocal } from "../src/local.js";
+import { trackCoordinator } from "../test-support/coordinator.js";
+
+function profile(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-switch-"));
+  process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = home;
+  process.env.MEMRO_KEYCHAIN = "off";
+  for (const key of ["MEMRO_API_URL","MEMRO_API_KEY","MEMRO_LOCAL_PORT"]) delete process.env[key];
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 }));
+  const dir = path.dirname(localFile());
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "credentials.json"), '{"mode":"local"}');
+  return dir;
+}
+
+test("unsupported platforms and absent builds leave Node selected", t => {
+  profile(t);
+  assert.throws(() => requireFast("darwin", "x64"), /No tested/);
+  assert.throws(() => requireFast("darwin", "arm64"), /missing or incompatible|node:sqlite/);
+  assert.equal(readLocal().engine, undefined);
+});
+
+test("verified backup includes WAL commits, survives repeated activation and refuses damage", { skip: !sqliteAvailable() }, async t => {
+  const dir = profile(t);
+  const store = openLightStore(memoryFile());
+  t.after(() => store.close());
+  store.db.exec("PRAGMA journal_mode=WAL");
+  store.insert({ id: "1", content: "first" });
+  const file = lightDatabase(memoryFile());
+  const backup = await ensureBackup(file);
+  const bytes = fs.readFileSync(backup);
+  store.insert({ id: "2", content: "second" });
+  await ensureBackup(file);
+  assert.deepEqual(fs.readFileSync(backup), bytes);
+  const release = acquireWriter(dir);
+  try { assert.throws(() => acquireWriter(dir), /writer lock/); } finally { release(); }
+  fs.writeFileSync(backup, "corrupt");
+  await assert.rejects(ensureBackup(file));
+  assert.equal(store.records().length, 2);
+});
+
+test("local on --fast and local off use one SQLite store and preserve vectors", { skip: !process.env.MEMRO_BLOOD_TEST_BINARY }, async t => {
+  const dir = profile(t);
+  fs.mkdirSync(path.dirname(fastBinary()));
+  fs.copyFileSync(process.env.MEMRO_BLOOD_TEST_BINARY, fastBinary());
+  const db = lightDatabase(memoryFile());
+  const store = openLightStore(memoryFile());
+  store.insert({ id: "1", content: "launch one" });
+  store.db.exec("INSERT INTO vectors VALUES(1,'m','v',1,'ready',X'0000803F')");
+  store.close();
+  const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
+  const invoke = (...args) => new Promise(resolve => execFile(process.execPath, [cli, "local", ...args], {
+    cwd: dir, encoding: "utf8", timeout: 20000, env: { HOME: process.env.HOME, USERPROFILE: process.env.HOME,
+      MEMRO_HOME: process.env.HOME, MEMRO_KEYCHAIN: "off", PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      MEMRO_OFFLINE: "1", MEMRO_LOCAL_PORT: "0" },
+  }, (err, stdout, stderr) => resolve({ status: err?.code || 0, stdout, stderr })));
+  const node = trackCoordinator(t, spawn(process.execPath, ["--input-type=module", "-e",
+    `import {serve} from ${JSON.stringify(new URL("../src/local.js",import.meta.url).href)};
+     const s=await serve({port:0,cloud:null});process.on("SIGTERM",()=>{s.close();process.exit(0)});`],
+    { cwd: dir, stdio: "inherit" }));
+  for (let i = 0; i < 500 && readLocal().pid !== node.pid; i++) await wait(10);
+  assert.equal(readLocal().pid, node.pid);
+  const on = await invoke("on", "--fast");
+  assert.equal(on.status, 0, on.stderr);
+  t.after(async () => { if (readLocal().engine === "blood") await invoke("off"); });
+  assert.match(on.stdout, /Keyword search only/);
+  const { port, token, engine } = readLocal();
+  assert.equal(engine, "blood");
+  assert.notEqual(port, 47817);
+  assert.throws(() => acquireWriter(dir), /writer lock/);
+  const response = await fetch("http://127.0.0.1:" + port + "/memory", { method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ content: "launch two" }) });
+  assert.equal(response.status, 200);
+  const { id } = await response.json();
+  const sql = "PRAGMA integrity_check; SELECT seq,hex(record),exported FROM notes ORDER BY seq; SELECT hex(embedding) FROM vectors";
+  const official = execFileSync("sqlite3", ["-readonly", db, sql], { encoding: "utf8" }).trim().split(/\r?\n/);
+  const { DatabaseSync } = await import("node:sqlite");
+  const check = new DatabaseSync(db, { readOnly: true });
+  assert.equal(check.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  assert.deepEqual(official, ["ok", ...check.prepare("SELECT seq,hex(record),exported FROM notes ORDER BY seq").all().map(row => Object.values(row).join("|")), "0000803F"]);
+  check.close();
+  const off = await invoke("off");
+  assert.equal(off.status, 0, off.stderr);
+  assert.equal(readLocal().engine, undefined);
+  assert.equal(readLocal().enabled, false);
+  assert.ok(fs.existsSync(path.join(dir,"local-memory.before-blood.sqlite")));
+  const reopened = openLightStore(memoryFile());
+  assert.deepEqual(reopened.records().map(row => row.id), ["1", id]);
+  assert.equal(reopened.db.prepare("SELECT hex(embedding) AS bytes FROM vectors").get().bytes, "0000803F");
+  reopened.close();
+});
