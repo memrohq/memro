@@ -9,8 +9,12 @@ namespace coordinator
 priv fn hook_commands(exe: str) -> Map<str,std.json.Value> {
     let commands: Map<str,std.json.Value> = Map.new()
     let command = std.json.encode("\"$exe\" --hook")
-    let group = "{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":10}]}"
+    let group = "{\"matcher\":\"Edit|Write|MultiEdit|Bash|PowerShell\",\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":10}]}"
     commands.insert("PreToolUse",std.json.Value.parse(group) ?? .Null)
+    let general = "{\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":10}]}"
+    for event in ["SessionStart","UserPromptSubmit","PostToolUse","PermissionRequest","Stop","SessionEnd"] {
+        commands.insert(event.clone(),std.json.Value.parse(general) ?? .Null)
+    }
     commands
 }
 
