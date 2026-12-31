@@ -48,3 +48,35 @@ test("bad input rolls back the derived view and keeps the previous snapshot", { 
   assert.throws(() => compact(dir));
   assert.equal([...readCompact(dir, "repo")][0].note.content, "first");
 });
+
+test("the watcher skips idle passes and refreshes on writes, exports and aging", { skip: !sqliteAvailable() }, async t => {
+  const { dir, store, add } = fixture(t);
+  const { openWatcher } = await import("../src/memory-cleanup.js");
+  const now = Date.parse("2026-01-01");
+  add("a", "long ".repeat(200), "repo", { created_at: "2025-12-03" });
+  const watcher = openWatcher(dir);
+  try {
+    assert.equal(watcher.tick(now).compressed, 0);
+    assert.equal(watcher.tick(now + 60000), null);
+    assert.equal(watcher.tick(now + 2 * 86400000).compressed, 1);
+    add("b", "Never use npm.");
+    assert.equal(watcher.tick(now).retained, 2);
+    store.db.exec("UPDATE notes SET exported=1 WHERE seq=1");
+    assert.equal(watcher.tick(now).retained, 1);
+    assert.deepEqual([...readCompact(dir, "repo")].map(r => r.note.id), ["b"]);
+  } finally { watcher.close(); }
+});
+
+test("duplicate groups cross batches while metadata and ambiguous prose stay distinct", { skip: !sqliteAvailable() }, t => {
+  const { dir, add } = fixture(t);
+  add("a", "ALWAYS use pnpm!");
+  for (let i = 0; i < 64; i++) add(String(i), "note " + i);
+  add("b", "ALWAYS use pnpm!");
+  add("c", "Never use pnpm.");
+  add("d", "Never use pnpm.\nExcept on Mondays.");
+  add("e", "ALWAYS use pnpm!", "repo", { tag: "other" });
+  assert.deepEqual(compact(dir), { retained: 68, merged: 1, compressed: 0, conflicts: 2 });
+  const rows = [...readCompact(dir, "repo")];
+  assert.deepEqual(rows.find(r => r.note.id === "c").opposes, ["b", "e"]);
+  assert.deepEqual(rows.find(r => r.note.id === "d").opposes, []);
+});

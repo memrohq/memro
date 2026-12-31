@@ -5,6 +5,10 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { memroHome } from "./home.js";
+import { execFileSync } from "./child.js";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
@@ -12,9 +16,40 @@ const view = dir => path.join(dir, "memory-compact.sqlite");
 
 // Only classify explicit opposing rules. A link asks for review and never
 // chooses a winner. Unknown metadata stays part of the duplicate key.
-function classify(text) {
-  const match = /^(always|never) use ([^\r\n]{1,200})$/i.exec(text);
-  return match ? [match[2].trim().replace(/[.!]$/, ""), match[1].toLowerCase() === "always" ? 1 : -1] : [null, 0];
+function stances(lines, binary) {
+  if (binary && path.isAbsolute(binary)) {
+    try {
+      const result = JSON.parse(execFileSync(binary, [], {
+        input: JSON.stringify(lines), encoding: "utf8", timeout: 2000, maxBuffer: 8192,
+        stdio: ["pipe", "pipe", "ignore"], env: { SystemRoot: process.env.SystemRoot },
+      }));
+      if (Array.isArray(result) && result.length === lines.length &&
+          result.every(s => ["+", "-", ""].includes(s))) return result;
+    } catch { /* Fall back to the local classifier. */ }
+  }
+  return lines.map(line => line.startsWith("always use ") ? "+" : line.startsWith("never use ") ? "-" : "");
+}
+
+function* batches(rows) {
+  let batch = [], size = 0;
+  for (const row of rows) {
+    const note = JSON.parse(row.record);
+    if (typeof note?.id !== "string" || typeof note.content !== "string") throw Error("Invalid note at sequence " + row.seq);
+    batch.push({ ...row, note });
+    size += row.record.length;
+    if (batch.length === 64 || size >= 131072) {
+      yield batch;
+      batch = [];
+      size = 0;
+    }
+  }
+  if (batch.length) yield batch;
+}
+
+function subject(text, sign) {
+  const value = text.slice(sign === "+" ? 11 : 10).trim().replace(/[.!]$/, "").trim();
+  if (!sign || !value || value.length > 200 || /[\r\n]/.test(text)) return [null, 0];
+  return [value, sign === "+" ? 1 : -1];
 }
 
 export function compact(dir, now = Date.now()) {
@@ -32,16 +67,20 @@ export function compact(dir, now = Date.now()) {
       DELETE FROM cards; DELETE FROM sources;`);
     const card = db.prepare("INSERT OR REPLACE INTO cards VALUES(?,?,?,?,?,?,?)");
     const link = db.prepare("INSERT INTO sources VALUES(?,?,?)");
-    for (const { seq, record } of source.prepare("SELECT seq,record FROM notes WHERE exported=0 ORDER BY seq").iterate()) {
-      const { id, created_at, ...fields } = JSON.parse(record);
-      if (typeof id !== "string" || typeof fields.content !== "string") throw Error("Invalid note at sequence " + seq);
-      const k = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-      const raw = Buffer.from(record);
-      const old = now - Date.parse(created_at) > 30 * 86400000;
-      const data = old && raw.length >= 512 ? deflateRawSync(raw) : raw;
-      const packed = data.length < raw.length;
-      card.run(k, fields.project_id || "", id, Number(packed), packed ? data : raw, ...classify(fields.content));
-      link.run(seq, k, id);
+    const rows = source.prepare("SELECT seq,record FROM notes WHERE exported=0 ORDER BY seq").iterate();
+    for (const batch of batches(rows)) {
+      const prefixes = batch.map(r => r.note.content.slice(0, 11).toLowerCase());
+      const signs = stances(prefixes, process.env.MEMRO_CLEANUP_BINARY);
+      for (const [i, { seq, record, note }] of batch.entries()) {
+        const { id, created_at, ...fields } = note;
+        const k = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+        const raw = Buffer.from(record);
+        const old = now - Date.parse(created_at) > 30 * 86400000;
+        const data = old && raw.length >= 512 ? deflateRawSync(raw) : raw;
+        const packed = data.length < raw.length;
+        card.run(k, fields.project_id || "", id, Number(packed), packed ? data : raw, ...subject(fields.content, signs[i]));
+        link.run(seq, k, id);
+      }
     }
     const stats = db.prepare(`SELECT count(*) AS retained, (SELECT count(*) FROM sources)-count(*) AS merged,
       coalesce(sum(packed),0) AS compressed, (SELECT count(*) FROM cards a JOIN cards b
@@ -66,4 +105,47 @@ export function* readCompact(dir, project) {
         opposes: opposed.all(project, row.subject, -row.stance).map(r => r.id) };
     }
   } finally { db.close(); }
+}
+
+// data_version is comparable only on the same connection. Sample before
+// the snapshot so a concurrent write will be picked up on the next tick.
+export function openWatcher(dir) {
+  const { DatabaseSync } = require("node:sqlite");
+  const source = new DatabaseSync(path.join(dir, "local-memory.sqlite"), { readOnly: true });
+  let version, refreshed;
+  return {
+    tick(now = Date.now()) {
+      const current = source.prepare("PRAGMA data_version").get().data_version;
+      if (version === current && now - refreshed < 86400000 && fs.existsSync(view(dir))) return null;
+      const stats = compact(dir, now);
+      version = current;
+      refreshed = now;
+      return stats;
+    },
+    close: () => source.close(),
+  };
+}
+
+async function main([action, project, ...extra]) {
+  const dir = path.join(memroHome(), ".memro");
+  if (action === "list" && project && !extra.length) {
+    for (const row of readCompact(dir, project)) console.log(JSON.stringify(row));
+  } else if (action === "compact" && project === undefined) {
+    console.log(JSON.stringify(compact(dir)));
+  } else if (action === "watch" && project === undefined) {
+    const watcher = openWatcher(dir);
+    try {
+      for (;;) {
+        const stats = watcher.tick();
+        if (stats) console.log(JSON.stringify(stats));
+        await delay(60000);
+      }
+    } finally { watcher.close(); }
+  } else {
+    throw Error("Usage: node memory-cleanup.js compact|watch|list <project_id>");
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
 }
