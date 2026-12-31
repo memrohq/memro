@@ -4,16 +4,57 @@
 name: Experimental Blood
 on:
   pull_request:
-    paths: ['blood/**']
+    paths: &sources
+      - 'blood/**'
+      - 'server/internal/store/coordination*.go'
+      - 'server/internal/store/resource_holds.go'
+      - 'server/internal/store/*task*.go'
+      - 'server/internal/api/handlers_tasks.go'
+      - 'server/migrations/0098_task_assignment_revision.sql'
+      - 'cli/src/task-pickup.js'
+      - 'cli/src/local.js'
+      - 'cli/src/task-queue.js'
+      - 'cli/src/queue-check.js'
+      - 'cli/src/queue-replay.js'
+      - 'cli/src/queue-verify.js'
+      - '.github/workflows/blood.yml'
   push:
     branches: [main]
-    paths: ['blood/**']
+    paths: *sources
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      coordinator: ${{ steps.diff.outputs.coordinator }}
+      model: ${{ steps.diff.outputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          range="$BASE..$HEAD_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then range="$BASE...$HEAD_SHA"; fi
+          git diff --name-only --no-renames "$range" > "$RUNNER_TEMP/changed"
+          if grep -q '^blood/' "$RUNNER_TEMP/changed"; then echo coordinator=true >> "$GITHUB_OUTPUT"; fi
+          if grep -Eq '^(blood/model/|blood/coordinator/leases\.blood$|server/|cli/|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
+            echo model=true >> "$GITHUB_OUTPUT"
+          fi
+
   blood:
+    needs: changes
+    if: needs.changes.outputs.coordinator == 'true'
     name: Blood on ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 30
@@ -24,7 +65,8 @@ jobs:
           - os: macos-15
             asset: macos-arm64.tar.gz
             sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
-          - os: ubuntu-24.04
+          - &linux
+            os: ubuntu-24.04
             asset: linux-x86_64.tar.gz
             sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           - os: ubuntu-24.04-arm
@@ -42,7 +84,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install the verified Blood 0.0.28 release
+      - &install-blood
+        name: Install the verified Blood 0.0.28 release
         env:
           ASSET: ${{ matrix.asset }}
           EXPECTED: ${{ matrix.sha }}
@@ -89,3 +132,26 @@ jobs:
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/fault-blood$ext"
           node --test --test-timeout=60000 cli/test/local-durability.test.js cli/test/local-fast.test.js
+
+  model:
+    name: Coordination model
+    needs: changes
+    if: needs.changes.outputs.model == 'true'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include: [*linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *install-blood
+      - name: Explore all coordination models
+        working-directory: blood/model
+        run: |
+          blood --version | grep -F '0.0.28'
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen test --show-output
