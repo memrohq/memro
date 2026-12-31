@@ -8,7 +8,15 @@ See who holds a file while you edit it. VS Code can use the local coordinator th
 2. Open the extension folder in VS Code and press F5. Open a trusted Git checkout in the development window.
 3. If you already use the local coordinator, keep it running. For an MCP account without a local coordinator, run **Memro: Set API Key** once. VS Code stores this key in its secret storage.
 4. Enable **Memro › Check On Open** in user settings. Have another agent claim a file or its folder and switch to the file. The warning shows the holder and available task details. **Message the agent** lets you type a message for the current holder. Memro checks the holder again before queuing the message for up to two hours. **Edit anyway** dismisses the warning without taking over the claim.
-5. To make your own edits visible, enable **Memro › Auto Claim On Edit**. Type in an unclaimed file, check the board in a second session, then save and check that the hold disappears.
+5. Leave automatic claiming off and type after a second agent takes the file. Memro checks again as you type, at most once per second, and warns when the holder changes. You can keep editing.
+6. With an offline coordinator running, click the session count in the status bar or run **Memro: Open Local Board**. The count groups live claims by session across the coordinator, just like `memro board --web`. One agent holding several files counts once. The warning stays visible in the status bar while the active file is held.
+7. To make your own edits visible, enable **Memro › Auto Claim On Edit**. Type in an unclaimed file, check the board in a second session, then save and check that the hold disappears.
+
+## Local board
+
+The command uses the same read-only, 15-minute ticket as `memro board --web`. It verifies the coordinator before requesting a ticket and opens the loopback page directly. No CLI subprocess, API key or additional server is needed. The Node and standalone Blood coordinators both work. Tickets are minted only on request. Keep the link private.
+
+The board shows global notes plus notes scoped to the active file's project marker or repository identity, when available. Without a project it shows only global notes. Opening the board requires a trusted local window because a remote extension host and the browser can have different loopback addresses.
 
 ## Memories about this file
 
@@ -20,7 +28,7 @@ Open the repository root or a parent folder. Memro skips metadata above the work
 
 | User setting | Default | Behavior |
 |---|---|---|
-| `memro.checkOnOpen` | Off | Read the active board and compare the current file with live file and folder claims. |
+| `memro.checkOnOpen` | Off | Check live file and folder holds when switching files or typing. Show the local session count. No claim is made. |
 | `memro.fileMemories` | Off | On first-line hover, send the repo name, relative path and project ID to the local coordinator or, if disabled, the configured MCP account. File contents and local rules stay on the computer. |
 | `memro.autoClaimOnEdit` | Off | Request a 90-second hold when typing. Further edits renew it after 25 seconds. Save, close or 60 seconds without changes releases it. |
 | `memro.mcpUrl` | `https://mcp.memro.co/mcp` | MCP endpoint for a saved key. Self-hosted servers require HTTPS except on localhost. |

@@ -5,9 +5,9 @@ import { randomUUID } from 'node:crypto';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { Backend, EditorHolds, heldFile, locateFile, localBackend } from './coordination.js';
+import { Backend, EditorHolds, heldFile, locateFile, localBackend, sessionCount } from './coordination.js';
 import * as vscode from 'vscode';
-import { fileContext, messageHolder } from './file-context.js';
+import { boardProject, fileContext, messageHolder } from './file-context.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { MemoryWebviewProvider } from './webview.js';
@@ -397,7 +397,7 @@ export function activate(context: vscode.ExtensionContext) {
         } 
       });
       vscode.window.showInformationMessage(`Memro: ${resource} released.`);
-      updateStatusBar('allow', '');
+      void refresh();
     } catch (e) {
       vscode.window.showErrorMessage('Release failed: ' + e);
     }
@@ -430,33 +430,50 @@ export function activate(context: vscode.ExtensionContext) {
         } 
       });
       vscode.window.showInformationMessage(`Memro: ${resource} handed off.`);
-      updateStatusBar('allow', '');
+      void refresh();
     } catch (e) {
       vscode.window.showErrorMessage('Handoff failed: ' + e);
     }
   });
 
   // --- Automated Coordination ---
-  function updateStatusBar(decision: string, reason: string) {
-    if (decision === 'block') {
-      statusBarItem.text = `$(lock) Memro: Claimed`;
-      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-      statusBarItem.tooltip = reason;
-    } else if (decision === 'warn') {
-      statusBarItem.text = `$(warning) Memro: Overlap`;
-      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-      statusBarItem.tooltip = reason;
-    } else {
-      statusBarItem.text = `$(outline-view) Memro`;
-      statusBarItem.backgroundColor = undefined;
-      statusBarItem.tooltip = reason || (decision === 'allow' ? 'Memro: No overlapping claim' : 'Memro');
-    }
+  function updateStatusBar(warning = '', count?: number, reason = '') {
+    const local = count !== undefined && !vscode.env.remoteName;
+    const summary = local ? count + ' active session' + (count === 1 ? '' : 's') + ' · Open local board' : '';
+    statusBarItem.command = local ? 'memro.openLocalBoard' : 'memro.memoryExplorer.focus';
+    statusBarItem.text = (warning ? '$(warning) Memro: Held' : '$(outline-view) Memro') +
+      (local ? ' · $(organization) ' + count : '');
+    statusBarItem.backgroundColor = warning ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    statusBarItem.tooltip = [warning || reason, summary].filter(Boolean).join('\n') || 'Memro';
   }
 
   const provider = new MemoryWebviewProvider(context.extensionUri, () => getMcpClient());
   const editorSession = 'vscode:' + hostname().replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 40) + '-' + randomUUID().slice(0, 8);
   const enabled = (option: string) => vscode.workspace.isTrusted && vscode.workspace.getConfiguration('memro').get<boolean>(option);
   const rootFor = (uri: vscode.Uri) => uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+
+  // Like memro board --web, mint a read-only ticket only on an explicit click.
+  // A remote extension host's loopback is not the browser's loopback.
+  context.subscriptions.push(vscode.commands.registerCommand('memro.openLocalBoard', async () => {
+    if (!vscode.workspace.isTrusted || vscode.env.remoteName) {
+      void vscode.window.showWarningMessage('Open a trusted local window to view the Memro board.');
+      return;
+    }
+    const editor = vscode.window.activeTextEditor;
+    const uri = editor?.document.uri;
+    const root = uri && rootFor(uri);
+    try {
+      const target = await localBackend();
+      if (!target?.boardUrl) throw Error();
+      const project = root && uri ? await boardProject(root, uri.fsPath) : '';
+      const link = await target.boardUrl(project);
+      if (!vscode.workspace.isTrusted || editor !== vscode.window.activeTextEditor) return;
+      if (!await vscode.env.openExternal(vscode.Uri.parse(link))) throw Error();
+    } catch {
+      // Never display a ticket, coordinator credential or browser error URL.
+      void vscode.window.showWarningMessage('Memro: Could not open the local board. Check that the offline coordinator is running.');
+    }
+  }));
 
   async function backend(): Promise<Backend> {
     const local = await localBackend();
@@ -524,9 +541,9 @@ export function activate(context: vscode.ExtensionContext) {
     const uri = editor?.document.uri;
     const root = uri && rootFor(uri);
     const check = enabled('checkOnOpen') || (enabled('autoClaimOnEdit') && editor?.document.isDirty);
-    if (notify || !check || !root) updateStatusBar('idle', '');
     if (!enabled('checkOnOpen') && !enabled('autoClaimOnEdit')) {
       provider.updateActiveWork([]);
+      updateStatusBar();
       return;
     }
     try {
@@ -537,14 +554,11 @@ export function activate(context: vscode.ExtensionContext) {
       ]);
       if (generation !== revision || editor !== vscode.window.activeTextEditor) return;
       provider.updateActiveWork(claims);
-      if (!file) {
-        updateStatusBar('idle', '');
-        return;
-      }
-      const held = heldFile(claims, file, editorSession);
+      const count = target.boardUrl ? sessionCount(claims) : undefined;
+      const held = file && heldFile(claims, file, editorSession);
       const warning = held?.warning;
-      updateStatusBar(warning ? 'warn' : 'allow', warning || '');
-      if (!warning) warned = '';
+      updateStatusBar(warning, count, file ? 'Memro: No overlapping claim' : '');
+      if (!warning || !file) warned = '';
       else if (notify && warned !== file.resource + warning) {
         warned = file.resource + warning;
         const to = held?.recipient;
@@ -572,7 +586,7 @@ export function activate(context: vscode.ExtensionContext) {
     } catch {
       if (generation !== revision) return;
       provider.updateActiveWork([]);
-      updateStatusBar('idle', 'Coordination unavailable');
+      updateStatusBar('', undefined, 'Coordination unavailable');
     }
   }
 
@@ -592,25 +606,44 @@ export function activate(context: vscode.ExtensionContext) {
     const released = holds.finish(doc.uri.fsPath);
     if (released) void released.then(() => refresh());
   };
+  // Coalesce typing without waiting for the user to stop. A sustained edit
+  // checks at most once per second, even with automatic claiming disabled.
+  let editTimer: NodeJS.Timeout | undefined;
+  let nextCheck = 0;
+  function resetChecks() {
+    clearTimeout(editTimer);
+    editTimer = undefined;
+    nextCheck = 0;
+    warned = '';
+    updateStatusBar();
+  }
   const poller = setInterval(() => {
     if (vscode.window.state.focused && (enabled('checkOnOpen') || enabled('autoClaimOnEdit'))) void refresh();
   }, 10000);
   context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(() => { warned = ''; void refresh(true); }),
+    vscode.window.onDidChangeActiveTextEditor(() => { resetChecks(); void refresh(true); }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => void refresh(true)),
     vscode.workspace.onDidChangeConfiguration(e => {
       if (!e.affectsConfiguration('memro')) return;
+      resetChecks();
       void holds.clear();
       void refresh(true);
     }),
     vscode.workspace.onDidChangeTextDocument(e => {
-      if (e.contentChanges.length && e.document.isDirty && enabled('autoClaimOnEdit') && rootFor(e.document.uri)) {
-        void holds.edit(e.document.uri.fsPath);
+      if (!e.contentChanges.length || !e.document.isDirty || !rootFor(e.document.uri)) return;
+      if (enabled('autoClaimOnEdit')) void holds.edit(e.document.uri.fsPath);
+      if (enabled('checkOnOpen') && e.document === vscode.window.activeTextEditor?.document && !editTimer) {
+        editTimer = setTimeout(() => {
+          editTimer = undefined;
+          if (e.document !== vscode.window.activeTextEditor?.document || !enabled('checkOnOpen')) return;
+          nextCheck = Date.now() + 1000;
+          void refresh(true);
+        }, Math.max(100, nextCheck - Date.now()));
       }
     }),
     vscode.workspace.onDidSaveTextDocument(finish),
     vscode.workspace.onDidCloseTextDocument(finish),
-    { dispose: () => { ++revision; clearInterval(poller); void holds.clear(); } },
+    { dispose: () => { ++revision; clearTimeout(editTimer); clearInterval(poller); void holds.clear(); } },
   );
   void refresh(true);
 

@@ -6,6 +6,8 @@ on:
   pull_request:
     paths: &sources
       - 'blood/**'
+      - 'integrations/vscode/**'
+      - 'cli/src/local-dashboard.js'
       - 'server/internal/store/coordination*.go'
       - 'server/internal/store/resource_holds.go'
       - 'server/internal/store/*task*.go'
@@ -31,6 +33,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      editor: ${{ steps.diff.outputs.editor }}
       profile: ${{ steps.diff.outputs.profile }}
       coordinator: ${{ steps.diff.outputs.coordinator }}
       model: ${{ steps.diff.outputs.model }}
@@ -53,6 +56,9 @@ jobs:
           if grep -Eq '^(blood/coordinator/|blood/standalone/offline-effects\.mjs$|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
             echo offline=true >> "$GITHUB_OUTPUT"
           fi
+          if grep -Eq '^(integrations/vscode/|blood/coordinator/|cli/src/local(-dashboard)?\.js$|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
+            echo editor=true >> "$GITHUB_OUTPUT"
+          fi
           if grep -q '^blood/profile/' "$RUNNER_TEMP/changed"; then echo profile=true >> "$GITHUB_OUTPUT"; fi
           if grep -q '^blood/' "$RUNNER_TEMP/changed"; then echo coordinator=true >> "$GITHUB_OUTPUT"; fi
           if grep -Eq '^(blood/model/|\.github/workflows/blood\.yml$)' "$RUNNER_TEMP/changed"; then
@@ -70,7 +76,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &platforms
         include:
           - os: macos-15
             binary: memro-blood-darwin-arm64
@@ -258,6 +264,36 @@ jobs:
           path: candidate/${{ matrix.binary }}
           if-no-files-found: error
           retention-days: 7
+
+  editor:
+    name: VS Code coordination on ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.editor == 'true'
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - *install-blood
+      - name: Verify editor warnings and scoped board tickets with both coordinators
+        run: |
+          set -euo pipefail
+          export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/${{ matrix.binary }}"
+          (cd blood/coordinator && blood pkg fetch && blood --frozen build --release -o "$MEMRO_BLOOD_TEST_BINARY")
+          cd integrations/vscode
+          npm ci --ignore-scripts --no-audit
+          npm run compile
+          node --test test/editor.test.cjs
 
   offline-effects:
     name: Offline loopback effects

@@ -37,6 +37,22 @@ async function metadata(top: string, name: string, limit: number) {
   }
 }
 
+function projectId(marker: string | undefined, location: Location) {
+  const project = marker === '' ? location.repo_id : marker?.trim();
+  return project && !/^memro_sk_/i.test(project) && /^[a-zA-Z0-9_.:-]{1,200}$/.test(project) ? project : '';
+}
+
+// Match file recall's read-only scope. Never create a marker or follow one
+// outside the trusted workspace just to open the local board.
+export async function boardProject(root: string, file: string) {
+  const located = await locateGitFile(root, file);
+  if (!located) return '';
+  const { workspace, top, location } = located;
+  const rel = path.relative(workspace, top);
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return '';
+  return projectId(await metadata(top, 'project', 256), location);
+}
+
 function mentions(resource: string) {
   const literal = (s: string) => s.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
   const relative = resource.slice(resource.indexOf('/') + 1);
@@ -65,8 +81,8 @@ export async function fileContext(root: string, file: string, backend: () => Pro
     if (rule.startsWith('- ') && about(rule)) lines.add('Rule · ' + display(rule.slice(2)));
     if (lines.size >= 3) break;
   }
-  const project = marker === '' ? location.repo_id : marker?.trim();
-  if (!project || /^memro_sk_/i.test(project) || !/^[a-zA-Z0-9_.:-]{1,200}$/.test(project) || !allowed()) return [...lines];
+  const project = projectId(marker, location);
+  if (!project || !allowed()) return [...lines];
   try {
     const target = await backend();
     if (!allowed()) return [];
