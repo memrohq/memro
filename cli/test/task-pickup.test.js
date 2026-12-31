@@ -236,6 +236,68 @@ test("an idle agent at its limit leaves a named assignment pending until quota r
   assert.equal((await wake()).prompts.length, 1);
 });
 
+test("a named assignment moved during memory loading cannot start or notify its former owner", async () => {
+  tasks = [task({ assignment_revision: 0 })];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") {
+      Object.assign(tasks[0], { assignee: B, assignment_revision: 1 });
+    }
+    return real(url, init);
+  };
+  assert.equal(await event("Stop"), null);
+  assert.ok(!readState(A).auto_task);
+  assert.deepEqual(puts, []);
+  assert.equal((await event("Stop", B))?.decision, "block");
+});
+
+for (const [label, change] of [
+  ["a later assignment to the same session", { assignment_revision: 2 }],
+  ["a new prerequisite", { state: "queued" }],
+  ["another machine", { machine: "other-" + os.hostname() }],
+  ["another creator", { created_by: { user_id: "peer" } }],
+]) test("a named idle pickup rechecks " + label, async () => {
+  await event("Stop");
+  tasks = [task({ assignment_revision: 0 })];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") Object.assign(tasks[0], change);
+    return real(url, init);
+  };
+  assert.deepEqual((await wake()).prompts, []);
+  assert.deepEqual(puts, []);
+  assert.ok(!readState(A).auto_task);
+  // An obsolete attempt must not consume a later, valid wake.
+  globalThis.fetch = real;
+  tasks = [task({ assignment_revision: 3 })];
+  assert.equal((await wake()).prompts.length, 1);
+});
+
+test("a named pickup still requires consent after its final task read", async () => {
+  tasks = [task()];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/tasks/tsk_1") settings({ start_tasks: false });
+    return real(url, init);
+  };
+  assert.notEqual((await event("Stop"))?.decision, "block");
+  assert.ok(!readState(A).auto_task);
+  assert.deepEqual(puts, []);
+});
+
+test("a path edit keeps the assignment and the prompt uses the refreshed paths", async () => {
+  tasks = [task({ assignment_revision: 0 })];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/coordination/working-memory") tasks[0].paths = ["src/current.js"];
+    return real(url, init);
+  };
+  const out = await event("Stop");
+  assert.equal(out.decision, "block");
+  assert.match(out.reason, /src\/current.js/);
+  assert.doesNotMatch(out.reason, /cli\/src/);
+});
+
 test("a new human wait while loading task memory prevents a stale wake", async () => {
   await event("Stop");
   tasks = [any()];

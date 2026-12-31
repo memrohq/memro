@@ -1624,11 +1624,11 @@ function taskNotice(tasks, session) {
 }
 
 /** The task this window starts now that its turn is over, or null. */
-async function nextTask(cfg, session, tasks, lastMessage) {
+async function nextTask(cfg, session, tasks, lastMessage, onStale) {
   writeState(session, { ...readState(session), asked: asksPerson(lastMessage) });
   if (!tasks.length || !startsTasks()) return null;
   const me = await call(cfg, "/auth/whoami", undefined, session, INBOX_TIMEOUT_MS).catch(() => null);
-  return takeTask({ session, tasks, userId: me?.user_id,
+  return takeTask({ session, tasks, onStale, userId: me?.user_id,
     memory: async (id) => workingNote(await fetchWorking(cfg, session, id), { session }),
     api: (route, json, method) => call(cfg, route, json, session, TIMEOUT_MS, method) });
 }
@@ -2195,14 +2195,15 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       pruneEdits(session);
       if (inbox.length) return { ...terminalNotice(inbox, tool), decision: "block", reason: formatMessages(inbox, session) };
       const lastMessage = input.last_assistant_message || lastAssistantText(input.transcript_path, tool);
-      const picked = await nextTask(cfg, session, tasks, lastMessage);
+      const stale = new Set();
+      const picked = await nextTask(cfg, session, tasks, lastMessage, id => stale.add(id));
       if (picked) {
         const { task: next, note } = picked;
         return { systemMessage: `Memro: starting the assigned task "${terminalText(next.title).slice(0, 200)}" (${next.id})`, decision: "block",
           reason: startTask(next, session, note) };
       }
       await releaseFiles(cfg, session, { note: handoffNote(session, task, lastMessage) });
-      const waiting = taskNotice(tasks, session);
+      const waiting = taskNotice(tasks.filter(t => !stale.has(t.id)), session);
       return waiting ? { systemMessage: waiting } : null;
     }
     const earlier = [...new Set([...(event === "UserPromptSubmit" ? readRules(input.cwd) : []), ...(older || []).map((r) => r.text)])]
