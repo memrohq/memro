@@ -1,0 +1,161 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// One task. 0 = any:codex, 1 = the picking session, 2 = another session.
+// The SQL trigger bumps revision even on same-value ownership writes.
+// A separate dirty bit is the oracle for a stale request, including ABA.
+@derive(Copy, Eq, Hash)
+priv struct Assignment {
+    owner: u8 = 0, revision: u8 = 0, ready: bool = true, remote: bool = false,
+    pending: bool = false, expected: u8 = 0, seen: u8 = 0, dirty: bool = false,
+    invalid: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum Write { Read, Set(u8), Machine, Paths, Dependency, Commit, LostReply }
+@derive(Copy)
+priv struct Revisions {}
+
+priv fn assign(mut n: Assignment, owner: u8) {
+    n.owner = owner
+    n.revision += 1
+    if n.pending { n.dirty = true }
+}
+
+impl verify.Model<Assignment, Write> for Revisions {
+    fn init(_m: Self, mut out: Vec<Assignment>) { out.push(.{}) }
+    fn actions(_m: Self, s: Assignment, mut out: Vec<Write>) {
+        if s.revision >= 4 { return }
+        if s.pending {
+            out.push(.Commit)
+            out.push(.LostReply)
+        } else if s.owner != 2 {
+            out.push(.Read)
+        }
+        out.push(.Set(0))
+        out.push(.Set(1))
+        out.push(.Set(2))
+        out.push(.Machine)
+        out.push(.Paths)
+        out.push(.Dependency)
+    }
+    fn step(_m: Self, s: Assignment, action: Write) -> Option<Assignment> {
+        let n = s
+        match action {
+            .Read => {
+                n.pending = true
+                n.expected = s.owner
+                n.seen = s.revision
+                n.dirty = false
+            },
+            .Set(who) => { assign(mut n, who) },
+            .Machine => {
+                n.remote = !s.remote
+                assign(mut n, s.owner)
+            },
+            .Paths => {}, // not in the trigger's UPDATE OF column list
+            .Dependency => { n.ready = !s.ready },
+            .Commit | .LostReply => {
+                // UpdateTaskAssignment compares both values under FOR UPDATE.
+                // A return retries the original payload after a lost reply.
+                let accept = s.owner == s.expected && s.revision == s.seen
+                if accept == s.dirty { n.invalid = true }
+                if accept { assign(mut n, if s.expected == 0 { 1 } else { 0 }) }
+                if action == .Commit { n.pending = false }
+            },
+        }
+        return .Some(n)
+    }
+    fn check(_m: Self, s: Assignment, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("assignment", .Custom("stale write or false conflict"))) }
+    }
+}
+
+// The server permits queued assignments. The CLI must only start ready
+// work. Split task-pickup.js at its memory read and conditional PUT.
+@derive(Copy, Eq, Hash)
+priv struct PickupState {
+    phase: u8 = 0, ready: bool = true, changed: bool = false, stale_start: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum PickupAction { List, Reassign, AddDependency, ReadBack, Put, Deliver }
+@derive(Copy)
+priv struct Pickup { named: bool, validate: bool }
+
+impl verify.Model<PickupState, PickupAction> for Pickup {
+    fn init(_m: Self, mut out: Vec<PickupState>) { out.push(.{}) }
+    fn actions(m: Self, s: PickupState, mut out: Vec<PickupAction>) {
+        if s.phase == 0 { out.push(.List) }
+        if s.phase == 1 {
+            out.push(.Reassign)
+            out.push(.AddDependency)
+            if m.named && !m.validate { out.push(.Deliver) } else { out.push(.ReadBack) }
+        }
+        if s.phase == 2 {
+            out.push(.Reassign)
+            out.push(.AddDependency)
+            out.push(.Put)
+        }
+        if s.phase == 3 { out.push(.Deliver) }
+    }
+    fn step(m: Self, s: PickupState, action: PickupAction) -> Option<PickupState> {
+        let n = s
+        match action {
+            .List => { n.phase = 1 },
+            .Reassign => { n.changed = true },
+            .AddDependency => { n.ready = false },
+            .ReadBack => {
+                if s.changed || !s.ready { return .None }
+                n.phase = if m.named { 3 } else { 2 }
+            },
+            .Put => {
+                // Owner or machine changes invalidate the revision. Adding
+                // a prerequisite only changes the state to queued.
+                if s.changed || (m.validate && !s.ready) { return .None }
+                n.phase = 3
+            },
+            .Deliver => {
+                // Delivery uses the validated read or write response.
+                n.stale_start = s.changed || !s.ready
+                n.phase = 4
+            },
+        }
+        return .Some(n)
+    }
+    fn check(_m: Self, s: PickupState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_start { broken.push(verify.FailureId.invariant("pickup", .Custom("started stale task"))) }
+    }
+}
+
+test "assignment revisions fence retries" {
+    let result = verify.spec<Revisions, Assignment, Write>(Revisions {}).try_explore(.{})
+    result.verdict.assert_proved()
+    let _ = dbg(result.space.states_len())
+}
+
+test "assignment delivery requires an eligible final read or write" {
+    for named in [true, false] {
+        for validate in [false, true] {
+            let sp = verify.spec<Pickup, PickupState, PickupAction>(Pickup { named, validate })
+            let result = sp.try_explore(.{})
+            dbg(named)
+            dbg(validate)
+            dbg(result.space.states_len())
+            if result.verdict is .Violated { witness, .. } {
+                assert !validate
+                let .Trace { steps, .. } = witness else { assert false; return }
+                dbg(steps.clone())
+                let expected: Vec<PickupAction> = if named {
+                    [.List, .Reassign, .Deliver]
+                } else {
+                    [.List, .ReadBack, .AddDependency, .Put, .Deliver]
+                }
+                assert steps == expected
+            } else {
+                result.verdict.assert_proved()
+                assert validate
+            }
+        }
+    }
+}
