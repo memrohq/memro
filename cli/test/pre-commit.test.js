@@ -85,7 +85,7 @@ test("entry point blocks a missing claim and accepts the same staged edit once h
   const { createHmac } = await import("node:crypto");
   const { createServer } = await import("node:http");
   const { promisify } = await import("node:util");
-  const { execFile } = await import("node:child_process");
+  const { execFile } = await import("../src/child.js");
   const { fileURLToPath } = await import("node:url");
   const { cwd, git, write, claim } = fixture(t);
   write("source file", "new\n");
