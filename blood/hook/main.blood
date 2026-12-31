@@ -1,0 +1,82 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace hook
+
+priv fn field(row: std.json.Value, key: str) -> str {
+    (row.get(key) ?? return "").as_str() ?? ""
+}
+
+// Forward only ordinary Claude file edits. Every other input is replayed
+// byte-for-byte to hook.js. No command lines, prompt bodies or temp files.
+priv fn eligible(raw: std.json.Value) -> bool {
+    let tool = field(raw,"tool_name")
+    field(raw,"hook_event_name") == "PreToolUse" && !field(raw,"session_id").is_empty() &&
+        (tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool == "NotebookEdit")
+}
+
+priv fn fast(input: [u8], started: i64, parent: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if input.len() > 1048576 { return .None }
+    let raw = std.json.Value.parse_bytes(input) ?? return .None
+    if !eligible(raw) { return .None }
+    for key in ["MEMRO_API_KEY","MEMRO_API_URL","MEMRO_TASK_ID","MEMRO_ATTEMPT_ID","MEMRO_SESSION_ID","GIT_DIR","GIT_WORK_TREE"] {
+        if std.sys.Env.var_non_empty(key) is .Some(_) { return .None }
+    }
+    let root = std.sys.Env.var_non_empty("MEMRO_HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? return .None
+    let desc = std.sys.Fs.read_text(std.path.join(root,".memro/fast-hook.json")) ?? return .None
+    let cfg = std.json.Value.parse(desc) ?? return .None
+    let port = (cfg.get("port") ?? return .None).as_u64() ?? return .None
+    if port < 1024 || port == 47817 || port > 65535 { return .None }
+    if field(cfg,"cwd") != field(raw,"cwd") { return .None }
+    let key = std.enc.hex_decode_vec(field(cfg,"key")) ?? return .None
+    if key.len() != 32 { return .None }
+    let nonce = std.sys.Random.bytes(12) ?? return .None
+    let id = std.enc.hex_str(nonce)
+    let aad = "$id/$started/$parent"
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key.view_of(),nonce,aad,input,mut sealed) ?? return .None
+    let url = "http://127.0.0.1:$port/edit/$aad"
+    provide { http.TlsNone, http.LiteralLookup } {
+        let req = http.ClientRequest.post(url).with_text_body(std.enc.hex_str(sealed.view_of())).with_timeout(.{connect_ms: 300, headers_ms: 95000, total_ms: 96000})
+        let reply = http.get_text(req,.{allow_http: true, allow_private_ips: true}) ?? return .None
+        let message = std.json.Value.parse(reply) ?? return .None
+        let text = field(message,"output")
+        let mac = std.enc.hex_str(std.crypto.hmac_sha256(key.view_of(),"reply/$id/$text"))
+        if !std.crypto.ct_eq(mac,field(message,"mac")) { return .None }
+        .Some(text)
+    }
+}
+
+priv fn fallback(input: [u8]) -> u8 needs { std.sys.Process } {
+    let here = std.path.parent(std.sys.Process.self_path() ?? return 1) ?? return 1
+    let cmd = std.sys.command("node")
+    cmd.args = [std.path.join(here,"../../cli/src/hook.js"),"claude-code"]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options) ?? return 1
+    try { child.write_all(input)? } catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            return 1
+        },
+    }
+    if (std.sys.IoChild.close_exit(move child) ?? return 1) == .Code(0) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let started = std.time.wall_ns() / 1000000
+        let args = std.os.args()
+        let parent = if args.len() == 1 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
+        let input = std.sys.Stdio.read_all_bytes(67108864)?
+        let reply = fast(input.view_of(),started,parent) ?? return fallback(input.view_of())
+        if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+        0
+    }
+}
+
+test "only native PreToolUse edits" {
+    assert !eligible(std.json.Value.parse("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\"}")?)
+}
