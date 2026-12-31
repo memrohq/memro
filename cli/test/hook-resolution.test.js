@@ -10,7 +10,7 @@ import path from "node:path";
 import { isolateGit } from "../test-support/git-env.js";
 import "../test-support/workspace-env.js";
 
-const root = tempDir("memro-resolution-test-");
+const root = tempDir("memro-resolution-test-", { workerLifetime: true });
 isolateGit(root);
 const home = path.join(root, "home");
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import "../test-support/workspace-env.js";
 import { detectWorkspace } from "../src/workspace.js";
 
-const testHome = tempDir("memro-workspace-matrix-");
+const testHome = tempDir("memro-workspace-matrix-", { workerLifetime: true });
 process.env.HOME = testHome;
 process.env.USERPROFILE = testHome;
 process.env.MEMRO_HOME = testHome;
