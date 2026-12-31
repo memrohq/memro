@@ -6,6 +6,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,4 +86,63 @@ func TestInboxAndQuietHours(t *testing.T) {
 	}
 	code, b = e.do(&a, "v2", "PUT", "/devices/quiet-hours", j(map[string]any{"token": "someone-else", "start": "22:00", "end": "07:00", "time_zone": "UTC"}), nil)
 	e.must(404, code, b, "unknown device")
+}
+
+func TestInboxHonorsProjectIntentVisibility(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	member := e.person("member", team)
+	outsider := e.person("member", team)
+	repoID := registerSharedCoordinationProject(t, e, owner)
+	grantCoordinationProject(t, e, owner, repoID, member, true)
+	code, body := taskCall(e, owner.key, "codex:one", "POST", "/coordination/claim", map[string]any{
+		"resource": "agents/codex:one", "repo_id": repoID,
+		"status": map[string]any{"v": 1, "state": "waiting_for_you", "machine": "laptop",
+			"task": "private task", "request_id": "request", "action_digest": "digest",
+			"approval": map[string]any{"tool": "Bash", "summary": "private action"},
+			"results":  map[string]any{"tests": map[string]any{"command": "private test", "ok": false}}},
+	})
+	e.must(200, code, body, "claim project agent status")
+	get := func(user teammate, want int) []store.InboxItem {
+		t.Helper()
+		code, body := taskCall(e, user.key, "codex:reader", "GET", "/coordination/inbox?repo_id="+repoID, nil)
+		e.must(want, code, body, "read project inbox")
+		if want != 200 {
+			return nil
+		}
+		var result struct{ Items []store.InboxItem }
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Items
+	}
+	get(outsider, 403)
+	if items := get(member, 200); len(items) != 1 || items[0].Kind != "question" || items[0].Detail != "" || items[0].Task != "" || items[0].Approval != nil || items[0].Machine != "laptop" || items[0].Repo != "memro" {
+		t.Fatalf("restricted project should only show waiting status: %+v", items)
+	}
+	code, body = taskCall(e, owner.key, "codex:one", "PUT", "/coordination/projects/"+repoID, map[string]any{
+		"canonical_repo": "https://github.com/memrohq/memro.git", "sharing_enabled": true, "share_intents": true,
+	})
+	e.must(200, code, body, "enable shared project intents")
+	if items := get(member, 200); len(items) != 2 || items[0].Kind != "approval" || items[0].Detail != "private action" || items[1].Detail != "private test" {
+		t.Fatalf("opted-in project did not show details: %+v", items)
+	}
+	// A notice sent while sharing is enabled should follow the current
+	// privacy setting when the recipient reads it later.
+	code, body = taskCall(e, member.key, "codex:two", "POST", "/coordination/conflict-notice", map[string]any{
+		"repo_id": repoID, "other_session": "codex:one", "resource": "memro/cart.go", "message": "private branch and ranges",
+	})
+	e.must(200, code, body, "send project conflict notice")
+	items := get(owner, 200)
+	if len(items) != 3 || items[1].Kind != "person_conflict" || !strings.Contains(items[1].Detail, "private branch and ranges") {
+		t.Fatalf("missing shared notice: %+v", items)
+	}
+	noticeID := items[1].ID
+	code, body = taskCall(e, owner.key, "codex:one", "PUT", "/coordination/projects/"+repoID, map[string]any{
+		"canonical_repo": "https://github.com/memrohq/memro.git", "sharing_enabled": true, "share_intents": false,
+	})
+	e.must(200, code, body, "disable shared project intents")
+	if items := get(owner, 200); len(items) != 2 || items[1].ID != noticeID || items[1].Resource == "" || strings.Contains(items[1].Detail, "private branch") {
+		t.Fatalf("restricted project should preserve the notice without its message: %+v", items)
+	}
 }

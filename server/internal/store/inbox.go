@@ -4,6 +4,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -20,6 +22,7 @@ type InboxItem struct {
 	OtherSession   string          `json:"other_session,omitempty"`
 	OtherPerson    string          `json:"other_person,omitempty"`
 	Resource       string          `json:"resource,omitempty"`
+	Repo           string          `json:"repo,omitempty"`
 	Machine        string          `json:"machine,omitempty"`
 	Task           string          `json:"task,omitempty"`
 	Detail         string          `json:"detail,omitempty"`
@@ -41,20 +44,22 @@ type InboxApproval struct {
 // then the oldest first.
 func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxItem {
 	items := []InboxItem{}
+	seenConflicts := make(map[string]bool)
 	for _, l := range leases {
 		session, ok := strings.CutPrefix(l.Resource, "agents/")
 		if !ok || len(l.Status) == 0 {
 			continue
 		}
 		var st struct {
-			State         string `json:"state"`
-			StateSince    string `json:"state_since"`
-			Machine       string `json:"machine"`
-			Task          string `json:"task"`
-			Question      string `json:"question"`
-			WaitingReason string `json:"waiting_reason"`
-			RequestID     string `json:"request_id"`
-			ActionDigest  string `json:"action_digest"`
+			State         string          `json:"state"`
+			StateSince    string          `json:"state_since"`
+			Repo          json.RawMessage `json:"repo"`
+			Machine       string          `json:"machine"`
+			Task          string          `json:"task"`
+			Question      string          `json:"question"`
+			WaitingReason string          `json:"waiting_reason"`
+			RequestID     string          `json:"request_id"`
+			ActionDigest  string          `json:"action_digest"`
 			Approval      *struct {
 				Tool    string `json:"tool"`
 				Summary string `json:"summary"`
@@ -62,13 +67,8 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 			RunID      string          `json:"run_id"`
 			AgentID    string          `json:"agent_id"`
 			Generation json.RawMessage `json:"generation"`
-			Conflicts  []struct {
-				With  string `json:"with"`
-				Files []struct {
-					Path string `json:"path"`
-				} `json:"files"`
-			} `json:"conflicts"`
-			Results struct {
+			Conflicts  []inboxConflict `json:"conflicts"`
+			Results    struct {
 				Tests struct {
 					Command string `json:"command"`
 					OK      *bool  `json:"ok"`
@@ -82,6 +82,9 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 			continue
 		}
 		base := InboxItem{Session: session, Machine: st.Machine, Task: st.Task, Since: st.StateSince}
+		// Optional fields from older clients may have a different shape.
+		// Ignore those fields without losing a pending approval.
+		_ = json.Unmarshal(st.Repo, &base.Repo)
 		var remote json.RawMessage
 		if st.RunID != "" {
 			remote, _ = json.Marshal(map[string]any{"run_id": st.RunID, "agent_id": st.AgentID, "session_id": session, "generation": st.Generation})
@@ -105,11 +108,12 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 			}
 		}
 		for _, c := range st.Conflicts {
-			files := make([]string, 0, len(c.Files))
-			for _, f := range c.Files {
-				files = append(files, f.Path)
+			it := c.item(base, l)
+			if seenConflicts[it.ID] {
+				continue
 			}
-			add("conflict", c.With+": "+strings.Join(files, ", "))
+			seenConflicts[it.ID] = true
+			items = append(items, it)
 		}
 		if t := st.Results.Tests; t.OK != nil && !*t.OK && t.Command != "" {
 			add("tests_failed", t.Command)
@@ -132,6 +136,53 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 		return ti.Before(tj)
 	})
 	return items
+}
+
+type inboxConflict struct {
+	With  string          `json:"with"`
+	Since json.RawMessage `json:"since"`
+	Files []struct {
+		Path  string          `json:"path"`
+		Lines json.RawMessage `json:"lines"`
+	} `json:"files"`
+}
+
+func (c inboxConflict) item(base InboxItem, l Lease) InboxItem {
+	it := base
+	it.Kind, it.OtherSession = "conflict", c.With
+	var since string
+	if json.Unmarshal(c.Since, &since) == nil {
+		if _, err := time.Parse(time.RFC3339, since); err == nil {
+			it.Since = since
+		}
+	}
+	// One session can overlap several peers during the same state.
+	// Include the peer and exact ranges, independent of report order.
+	ranges := make([][2]string, 0, len(c.Files))
+	for _, f := range c.Files {
+		var lines string
+		_ = json.Unmarshal(f.Lines, &lines)
+		ranges = append(ranges, [2]string{f.Path, lines})
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i][0] == ranges[j][0] {
+			return ranges[i][1] < ranges[j][1]
+		}
+		return ranges[i][0] < ranges[j][0]
+	})
+	encoded, _ := json.Marshal([]any{l.ScopeKey, l.RepoID, base.Session, c.With, it.Since, ranges})
+	sum := sha256.Sum256(encoded)
+	it.ID = base.Session + "|conflict|" + hex.EncodeToString(sum[:])
+	files := make([]string, 0, len(ranges))
+	for _, r := range ranges {
+		file := r[0]
+		if r[1] != "" {
+			file += ":" + r[1]
+		}
+		files = append(files, file)
+	}
+	it.Detail = c.With + ": " + strings.Join(files, ", ")
+	return it
 }
 
 func firstNonEmpty(v ...string) string {
