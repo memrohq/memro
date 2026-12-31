@@ -81,7 +81,7 @@ test("provider errors, overload and timeout report keyword fallback", { skip: !s
 test("--why reports a missing index even with no results", { skip: !sqliteAvailable() }, async t => {
   const { coordinatorHome } = await import("../test-support/coordinator.js");
   const { serve } = await import("../src/local.js");
-  const { execFile } = await import("node:child_process");
+  const { execFile } = await import("../src/child.js");
   const { promisify } = await import("node:util");
   const { fileURLToPath } = await import("node:url");
   let server;
@@ -93,7 +93,7 @@ test("--why reports a missing index even with no results", { skip: !sqliteAvaila
   fs.writeFileSync(path.join(dir, "light-search.json"), JSON.stringify({ provider: "local", model: localProfile.model }));
   server = await serve({ port: 0, cloud: null });
   assert.ok(server.port && server.port !== 47817);
-  const { stdout } = await promisify(execFile)(process.execPath, [
+  const stdout = await promisify(execFile)(process.execPath, [
     fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "recall", "--why", "bicycle",
   ], { cwd: home, env: { ...process.env, MEMRO_LOCAL_PORT: String(server.port), MEMRO_KEYCHAIN: "off" }, timeout: 15000 });
   assert.match(stdout, /fell back to keywords \(unavailable\)/);
