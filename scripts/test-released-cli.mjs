@@ -35,7 +35,7 @@ const env = {
   HOME: home, USERPROFILE: home, APPDATA: path.join(home, "roaming"), LOCALAPPDATA: path.join(home, "local"),
   MEMRO_HOME: home, MEMRO_LOCAL_PORT: String(port), CODEX_HOME: path.join(home, ".codex"),
   npm_config_cache: path.join(home, "cache"), npm_config_userconfig: path.join(home, ".npmrc"),
-  NO_COLOR: "1", CI: "true",
+  NO_COLOR: "1", CI: "true", MEMRO_HOOK_WAIT_SECONDS: "1",
 };
 const run = (exe, args, options = {}) => execFileSync(exe, args, {
   cwd: project, env, encoding: "utf8", timeout: 90000, ...options,
