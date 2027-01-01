@@ -11,10 +11,15 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { SERVER_NAME, KEY_ENV, HOOK_TARGETS, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
+import { SERVER_NAME, KEY_ENV, HOOK_TARGETS, HOOK_FILE, checkHooks, hookSettingsFile, readJSON } from "./clients.js";
 import { START, hasOwnMemroGuidance } from "./instructions.js";
 
 const SERVER_KEYS = ["mcpServers", "servers", "mcp", "context_servers"];
+
+function offlineServer(args) {
+  const entry = Array.isArray(args) && args.find(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs");
+  if (entry) return { offline: true, entry, auth: {}, ...(args.includes("--tools=lite") && { profile: "lite" }) };
+}
 
 /** The Memro entry in one tool's config file: { url, auth } or null. auth is
  * { key }, { env } (a variable to read the key from) or {} when there is none. */
@@ -27,11 +32,9 @@ export function readServer(file) {
   const entry = SERVER_KEYS.map((k) => cfg?.[k]?.[SERVER_NAME]).find(Boolean);
   if (!entry) return null;
   const args = Array.isArray(entry.command) ? entry.command.slice(1) : entry.args;
-  if (Array.isArray(args) && args.some(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs")) {
-    const command = Array.isArray(entry.command) ? entry.command[0] : entry.command;
-    return { offline: true, auth: {}, stdio: { command, args }, ...(args.includes("--tools=lite") && { profile: "lite" }) };
-  }
-  const url = entry.url || entry.serverUrl || entry.httpUrl || entry.args?.find((a) => /^https?:\/\//.test(a));
+  const offline = offlineServer(args);
+  if (offline) return offline;
+  const url = entry.url || entry.serverUrl || entry.httpUrl || (Array.isArray(args) ? args.find((a) => /^https?:\/\//.test(a)) : undefined);
   return { url, auth: parseAuth(entry.headers?.Authorization || entry.env?.MEMRO_AUTH) };
 }
 
@@ -44,18 +47,15 @@ function readCodex(text) {
     if (l.trim().startsWith("[")) break;
     body.push(l);
   }
-  const launcher = body.find(line => /^\s*args\s*=.*memro-mcp\.mjs"/.test(line));
   const value = (re) => body.join("\n").match(re)?.[1];
-  if (launcher) {
-    // The installer writes JSON-compatible TOML. Keep recognizing hand-edited
-    // launchers for doctor, but only verify an exact command and argument list.
-    let stdio;
+  // Memro writes a JSON-compatible array of TOML basic strings. Codex
+  // can reformat the same arguments across multiple lines.
+  const args = value(/^[ \t]*args[ \t]*=[ \t]*(\[(?:[^"\\\]]|"(?:\\.|[^"\\])*")*\])/m);
+  if (args) {
     try {
-      const command = JSON.parse(value(/^\s*command\s*=\s*(.+)$/m));
-      const args = JSON.parse(launcher.slice(launcher.indexOf("=") + 1));
-      stdio = { command, args };
-    } catch { /* Not the generated format. */ }
-    return { offline: true, auth: {}, stdio, ...(launcher.includes('"--tools=lite"') && { profile: "lite" }) };
+      const offline = offlineServer(JSON.parse(args.replace(/,\s*\]$/, "]")));
+      if (offline) return offline;
+    } catch { /* keep checking for an HTTP configuration */ }
   }
   const env = value(/^\s*bearer_token_env_var\s*=\s*"([^"]+)"/m);
   return {
@@ -122,11 +122,40 @@ function readJSONQuiet(file) {
 }
 
 function parseAuth(header) {
-  if (!header) return {};
+  if (typeof header !== "string" || !header) return {};
   const env = header.match(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/)?.[1];
   if (env) return { env };
   const key = header.replace(/^Bearer\s+/i, "").trim();
   return key ? { key } : {};
+}
+
+// An SSE server can keep the connection open after sending the tools/list
+// response. Finish at that event, ignore notifications and bound both formats.
+async function toolList(res) {
+  const decoder = new TextDecoder();
+  let buffer = "", bytes = 0, stream;
+  const parseEvent = event => {
+    const data = event.split(/\r?\n/).filter(s => s.startsWith("data:")).map(s => s.slice(5)).join("\n");
+    if (data.trim()) return JSON.parse(data);
+  };
+  for await (const chunk of res.body) {
+    bytes += chunk.length;
+    if (bytes > 2 * 1024 * 1024) throw Error("oversized tools list");
+    buffer += decoder.decode(chunk, { stream: true });
+    // Some proxies strip the event-stream content type. The previous
+    // decoder accepted both formats based on the body alone.
+    if (stream === undefined && buffer.trimStart()) stream = !buffer.trimStart().startsWith("{");
+    if (!stream) continue;
+    const events = buffer.split(/\r?\n\r?\n/);
+    buffer = events.pop();
+    for (const event of events) {
+      const message = parseEvent(event);
+      if (message?.id === 1) return message.result?.tools;
+    }
+  }
+  buffer += decoder.decode();
+  const message = stream ? parseEvent(buffer) : JSON.parse(buffer);
+  if (message?.id === 1) return message.result?.tools;
 }
 
 /** Ask the MCP server for its tools: { ok, status, tools, projectMemory } or { ok: false, error }.
@@ -141,19 +170,18 @@ export async function checkServer(url, key) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       signal: AbortSignal.timeout(15_000),
     });
-  } catch (err) {
-    return { ok: false, error: `can't reach ${new URL(url).host} (${err.cause?.code || err.name})` };
-  }
-  if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, error: "key rejected" };
-  if (!res.ok) return { ok: false, status: res.status, error: `server returned ${res.status}` };
-  // The hosted server answers as server-sent events; others may send plain JSON.
-  const text = await res.text();
-  const json = text.trimStart().startsWith("{") ? text : text.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).pop();
-  try {
-    const tools = JSON.parse(json).result.tools;
+    if (!res.ok) {
+      await res.body?.cancel();
+      const error = [401, 403].includes(res.status) ? "key rejected" : "server returned " + res.status;
+      return { ok: false, status: res.status, error };
+    }
+    const tools = await toolList(res);
+    if (!Array.isArray(tools)) return { ok: false, error: "unexpected reply from the server" };
     const remember = tools.find((t) => t.name === "remember");
     return { ok: true, tools: tools.length, projectMemory: !remember || Boolean(remember.inputSchema?.properties?.project_id) };
-  } catch {
+  } catch (err) {
+    if (!res) return { ok: false, error: "can't reach " + (hostOf(url) || "MCP server") + " (" + (err.cause?.code || err.name) + ")" };
+    if (err.name === "AbortError" || err.name === "TimeoutError") return { ok: false, error: "MCP tools list timed out. Check the server and retry." };
     return { ok: false, error: "unexpected reply from the server" };
   }
 }
@@ -189,6 +217,7 @@ function reportingHealth(client, scopes, cwd, mcpScope) {
  */
 export async function diagnose(clients, { cwd, inProject, env = process.env, check = checkServer }) {
   const cache = new Map();
+  const probes = [];
   const probe = (url, key) => {
     const id = `${url}\n${key}`;
     if (!cache.has(id)) cache.set(id, check(url, key));
@@ -234,17 +263,29 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       row.problem = "turned off for this project in Claude Code (/mcp to turn it on)";
     } else if (active.server.offline) {
       row.offline = true;
-      row.tools = active.server.profile === "lite" ? 2 : 5;
+      // Inspect the known installation only. Never execute a command or
+      // access an arbitrary network path supplied by a project config.
+      const entry = path.join(path.dirname(HOOK_FILE()), "memro-mcp.mjs");
+      if (path.relative(entry, active.server.entry) === "") {
+        try {
+          if (!fs.statSync(entry, { throwIfNoEntry: false })?.isFile()) {
+            row.problem = "Local memory launcher missing. Run npx memro-cli connect --offline" +
+              (fromRepo ? " --project" : "") + " --client " + c.id;
+          }
+        } catch { row.problem = "Cannot inspect the local memory launcher. Check file permissions."; }
+      }
+      if (!row.problem) row.tools = active.server.profile === "lite" ? 2 : 5;
     } else if (!url) row.problem = "no server URL";
     else if (fromRepo && auth.env && auth.env !== KEY_ENV) row.problem = `this project's config reads $${auth.env}, not $${KEY_ENV}: not checked`;
     else if (fromRepo && !memroHost(hostOf(url)) && !ownHosts.has(hostOf(url))) row.problem = `this project's config points to ${hostOf(url) || url}, not your Memro server: not checked`;
     else if (auth.env && !env[auth.env]) row.problem = `$${auth.env} is not set`;
     else if (!key) row.problem = "no key";
     else {
-      const res = await probe(url, key);
-      if (res.ok) row.tools = res.tools;
-      else row.problem = res.error;
-      if (res.ok && res.projectMemory === false) row.problem = "the server keeps no project memory (an older Memro server): every memory is shared by all your projects";
+      probes.push(Promise.resolve(probe(url, key)).then(res => {
+        if (res.ok) row.tools = res.tools;
+        else row.problem = res.error;
+        if (res.ok && res.projectMemory === false) row.problem = "the server keeps no project memory (an older Memro server): every memory is shared by all your projects";
+      }));
     }
     Object.assign(row, reportingHealth(c, scopes, cwd, active.scope));
     if (ignoredProject && !row.problem) row.problem = `uses the global config: ${CODEX_UNTRUSTED}`;
@@ -258,6 +299,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
     }
     rows.push(row);
   }
+  await Promise.all(probes);
   return rows;
 }
 
@@ -336,9 +378,9 @@ export function hookHealth(lines, { now = Date.now(), hours = 24 } = {}) {
   for (const line of lines) {
     let e;
     try { e = JSON.parse(line); } catch { continue; }
-    const at = Date.parse(e.t || e.at || "");
-    if (!(at >= since)) continue;
-    if (e.outcome === "hook-done" && Number.isFinite(e.ms)) {
+    const at = Date.parse(e?.t || e?.at || "");
+    if (!(at >= since && at <= now)) continue;
+    if (e.outcome === "hook-done" && Number.isFinite(e.ms) && e.ms >= 0 && typeof e.event === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(e.event)) {
       const list = events.get(e.event) || [];
       list.push(e.ms);
       events.set(e.event, list);
