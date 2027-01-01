@@ -30,7 +30,7 @@ async function readField(req, key, max) {
 
 // The CLI mints short-lived, read-only tickets. Never give browser scripts
 // the coordinator capability used by edit hooks. Restart revokes all tickets.
-export function dashboard({ token, machine, memory, active, now = Date.now }) {
+export function dashboard({ token, machine, memory, boardClaims, now = Date.now }) {
   const tickets = new Map();
   let document;
   return async (req, res, send) => {
@@ -72,8 +72,6 @@ export function dashboard({ token, machine, memory, active, now = Date.now }) {
     const results = found.results.filter(m => !m.project_id || m.project_id === scope.project)
       .map(({ id, content, project_id, saved_by, created_at, similarity, matched = [] }) =>
         ({ id, content, project_id, saved_by, created_at, similarity, matched }));
-    const claims = active()[1].claims.filter(c => !c.released_at && Date.parse(c.expires_at) > now())
-      .map(({ resource, session_id, expires_at }) => ({ resource, session_id, expires_at }));
-    return send(200, { machine_id: machine, claims, results, search_mode: found.search_mode || "keyword" });
+    return send(200, { machine_id: machine, claims: boardClaims(), results, search_mode: found.search_mode || "keyword" });
   };
 }

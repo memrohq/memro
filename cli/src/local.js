@@ -401,9 +401,25 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (!queue.length) handoffs.delete(resource);
     if (note) appendNote(resource, note);
   }
+  const exited = l => l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid);
+  // A read-only ticket must never trigger live(), cleanup or a snapshot write.
+  const boardClaims = () => {
+    const at = now();
+    const rows = [...leases.values()].filter(l => l.expires > at && !exited(l));
+    const tools = new Map();
+    for (const { resource, session, status } of rows) {
+      const tool = status?.tool;
+      if (resource === "agents/" + session && typeof tool === "string" && tool.trim() && tool.length <= 64) {
+        tools.set(session, tool.trim());
+      }
+    }
+    return rows.map(({ resource, session, expires }) => ({
+      resource, session_id: session, holder: tools.get(session) || "Local agent", expires_at: iso(expires),
+    }));
+  };
   const live = () => {
     for (const l of [...leases.values()]) {
-      if (l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid)) {
+      if (exited(l)) {
         const at = now();
         const status = { ...l.status, state: "crashed", event_at_ms: at, state_since: iso(at), waiting_reason: null,
           summary: l.status.summary || "Agent process exited unexpectedly." };
@@ -705,7 +721,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     syncMode = mode;
     changed(null);
   };
-  return { routes, pendingCleanup: () => pendingCleanup, saved: () => { pendingCleanup = false; },
+  return { routes, boardClaims, pendingCleanup: () => pendingCleanup, saved: () => { pendingCleanup = false; },
     syncPayload, controllableRuns, adopt, endSession, snapshot, isDirty: () => dirty || events.length > 0, setSyncMode, syncMode: () => syncMode,
     projectRepoIDs: () => remote.project_repo_ids || [] };
 }
@@ -867,7 +883,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
     "POST /memory": memory.remember, "GET /search": memory.search,
     "POST /coordination/migration": body => migrationRequest(path.dirname(localFile()), body),
   } : {};
-  const board = memory && dashboard({ token, machine, memory, active: c.routes["GET /coordination/active"] });
+  const board = memory && dashboard({ token, machine, memory, boardClaims: c.boardClaims });
   const server = http.createServer(async (req, res) => {
     // A watch must not keep the old coordinator alive across an account change.
     const watch = req.method === "GET" && req.url === "/coordination/runtime/stream";
