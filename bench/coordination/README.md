@@ -4,6 +4,9 @@ Do several coding agents on one repository collide less with Memro? These
 scripts measure it. Results from outside the team are welcome, whatever they
 show: open an issue with the output.
 
+See the [ten-agent acceptance map](reliability.md) for offline team checks,
+replay commands and the limits of single-host evidence.
+
 ## Reproduce
 
 Needs git, Python 3.10+ and Node 18+. The semantic benchmark also needs
