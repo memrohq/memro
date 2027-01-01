@@ -24,6 +24,7 @@ fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true }));
 
 const { handle, loadConfig, flushReports } = await import("../src/hook.js");
+const { drainSymbolScans } = await import("../src/symbol-status.js");
 const { serve } = await import("../src/local.js");
 const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 // Asynchronous: the coordinator runs in this process and must keep answering.
@@ -47,7 +48,15 @@ test("offline: agents see each other, are warned on the same file and can messag
     return realFetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
   };
   const coordinator = await serve({ port: 0, cloud: null });
-  t.after(async () => { await flushReports(); await coordinator.close(); globalThis.fetch = realFetch; });
+  t.after(async () => {
+    try {
+      await flushReports();
+      await drainSymbolScans();
+    } finally {
+      await coordinator.close();
+      globalThis.fetch = realFetch;
+    }
+  });
 
   const cfg = loadConfig();
   assert.deepEqual(cfg, { api: "", apiKey: "", localOnly: true });
