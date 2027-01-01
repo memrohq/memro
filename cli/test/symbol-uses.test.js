@@ -66,7 +66,7 @@ test("new calls use unchanged imports, skip shadowed bindings and read only comm
   ]);
   const pinned = { mergeBase, head, budgetMs: 5000 };
   assert.notDeepEqual(await changedSymbols(cwd, pinned), rows);
-  const cache = path.join(root, ".memro", "symbols", "v1", "used-" + mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "used-v2", "used-" + mergeBase + "-" + head + ".json");
   assert.deepEqual(JSON.parse(fs.readFileSync(cache, "utf8")), rows);
   const warm = performance.now();
   assert.deepEqual(await usedSymbols(path.join(root, "missing"), pinned), rows);
@@ -174,4 +174,18 @@ test("Python resolves relative and repository absolute imports, including aliase
   ]);
   assert.ok(rows.some(r => r.name === "User" && r.kind === "type" && r.defined_in === "pkg/models.py"));
   assert.ok(rows.some(r => r.kind === "import" && r.name === "login" && r.defined_in === "pkg/auth.py"));
+});
+
+test("named re-exports resolve a changed caller against the committed module only", async t => {
+  const { cwd, write, commit } = fixture(t);
+  write("auth/login.ts", "export function login(user: string) { return user; }");
+  write("auth/index.ts", 'export {\n login as signIn,\n} from "./login.js";');
+  write("session.ts", 'import { signIn as check } from "./auth";');
+  const mergeBase = commit("shared API");
+  write("session.ts", 'import { signIn as check } from "./auth";\nconst session = check("alice");');
+  const head = commit("call through index");
+  write("auth/index.ts", 'export { logout as signIn } from "./logout";');
+  assert.deepEqual(await usedSymbols(cwd, { mergeBase, head, budgetMs: 5000 }), [
+    { file: "session.ts", line: 2, name: "login", kind: "call", defined_in: "auth/login.ts" },
+  ]);
 });

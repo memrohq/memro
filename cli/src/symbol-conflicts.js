@@ -159,25 +159,39 @@ export async function liveCallers(active, session, {top, repo, files}) {
     known.set(file,full);
     return full;
   }
+  function readSource(file) {
+    if (!safe(file) || Date.now() >= deadline) return;
+    let fd, source;
+    try {
+      fd = fs.openSync(safe(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 65536) return;
+      const data = Buffer.alloc(stat.size);
+      if (fs.readSync(fd,data,0,stat.size,0) === stat.size) source = data.toString("utf8");
+    } catch { /* a caller may move during an edit */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+    return source;
+  }
+  const modules = new Map();
   let scanned = 0;
   const targets = new Set([...files,...(held.get(session) || [])]);
   for (const file of targets) {
     if (scanned >= 8 || self.uses.length >= 200 || Date.now() >= deadline) break;
     if (!/\.(?:[cm]?[jt]sx?|pyi?)$/i.test(file) || !safe(file)) continue;
-    let fd, source;
-    try {
-      fd = fs.openSync(safe(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > 65536) continue;
-      const data = Buffer.alloc(stat.size);
-      if (fs.readSync(fd,data,0,stat.size,0) === stat.size) source = data.toString("utf8");
-    } catch { /* a caller may move during an edit */ }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
+    const source = readSource(file);
     if (!source || source.includes("\0")) continue;
     scanned++;
     try {
       const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)},
-        read:async()=>new Map([[file,source]]), parsers:symbolParsers, deadline });
+        read:async paths => {
+          const result = new Map([[file, source]]);
+          for (const name of paths) {
+            if (name === file) continue;
+            if (modules.size < 8 && !modules.has(name)) modules.set(name, readSource(name));
+            result.set(name, modules.get(name));
+          }
+          return result;
+        }, parsers:symbolParsers, deadline });
       for (const r of rows) {
         if (r.defined_in) self.uses.push([r.name,r.defined_in,r.kind,r.file]);
         if (self.uses.length >= 200) break;

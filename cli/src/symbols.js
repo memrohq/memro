@@ -344,8 +344,34 @@ const uses = lang => ({ source, file, patch, deadline }) => {
   }
   return references(syntax,lang,file,patch,deadline);
 };
+function namedForwards(source, deadline) {
+  const { v, end } = tokens(source, false, deadline, true);
+  const edges = new Map();
+  for (let i = 0; i < v.length; i++) {
+    if (!(i % 512)) check(deadline);
+    if (end[i]) { i = end[i]; continue; }
+    if (v[i] !== "export" || v[i+1] !== "{") continue;
+    const close = end[i+1], literal = v[close+2];
+    if (!close || v[close+1] !== "from" || !/^["']\./.test(literal) || literal.at(-1) !== literal[0]) continue;
+    const spec = literal.slice(1, -1);
+    for (let j = i+2; j < close;) {
+      const name = v[j++];
+      let alias = name;
+      if (v[j] === "as") { alias = v[j+1]; j += 2; }
+      if ((j === close || v[j] === ",") && name !== "default" && alias !== "default" &&
+          identifier.test(name) && identifier.test(alias)) {
+        edges.set(alias, edges.has(alias) ? null : { name, spec });
+      }
+      while (j < close && v[j] !== ",") j++;
+      j++;
+    }
+    i = close;
+  }
+  return edges;
+}
+
 export const symbolParsers = [
-  { matches: file => /\.[cm]?[jt]sx?$/i.test(file), parse: (s, deadline) => braces(s, false, deadline), uses: uses("js") },
+  { matches: file => /\.[cm]?[jt]sx?$/i.test(file), parse: (s, deadline) => braces(s, false, deadline), uses: uses("js"), forwards: namedForwards },
   { matches: file => /\.go$/i.test(file), parse: (s, deadline) => braces(s, true, deadline), uses: uses("go") },
   { matches: file => /\.pyi?$/i.test(file), parse: python, uses: uses("py") },
 ];
@@ -542,7 +568,7 @@ async function scanSymbols(mode, cwd, { base = "main", head = "HEAD", mergeBase,
     if (!oid(head)) return [];
     if (!mergeBase) mergeBase = (await run(["merge-base", "--", base, head])).toString().trim();
     if (!oid(mergeBase) || mergeBase === head) return [];
-    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? (process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-v1" : "v1") : "v8",
+    const cache = path.join(memroHome(), ".memro", "symbols", mode === "used" ? (process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-v2" : "used-v2") : "v8",
       (mode === "used" ? "used-" : "") + mergeBase + "-" + head + ".json");
     if (parsers === symbolParsers) {
       try {
