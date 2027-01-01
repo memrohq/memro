@@ -203,6 +203,14 @@ jobs:
           if-no-files-found: error
       - run: node bin/memro.js --help
         working-directory: cli
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: "18"
+      - name: Account connect and offline refusal on Node 18
+        if: runner.os == 'Linux'
+        working-directory: cli
+        run: node --test test/offline-runtime.test.js
 
   support:
     name: Check adapter support documentation

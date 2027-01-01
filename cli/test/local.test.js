@@ -592,21 +592,16 @@ test("offline memory never drops anything, however many there are", async (ctx) 
   assert.equal(fs.existsSync(file + ".tmp"), false);
 });
 
-test("an unreadable memory file is kept aside, never overwritten", async (ctx) => {
+test("an unreadable legacy history blocks startup and stays in place for recovery", async (ctx) => {
   const { createLocalMemory } = await import("../src/local.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-localmem-"));
+  ctx.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "local-memory.json");
-  fs.writeFileSync(file, '[{"id":"a","content":"half writ');
-  const write = process.stderr.write;
-  process.stderr.write = () => true;
-  ctx.after(() => { process.stderr.write = write; });
-  const mem = createLocalMemory({ file, now: () => 42 });
-  assert.equal(fs.readFileSync(path.join(dir, "local-memory.json.unreadable-42"), "utf8"), '[{"id":"a","content":"half writ');
-  mem.remember({ content: "a fresh start" });
-  mem.close();
-  const reopened = createLocalMemory({ file });
-  ctx.after(() => { reopened.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); });
-  assert.equal(reopened.search({ query: "fresh" })[1].results.length, 1);
+  const raw = '[{"id":"a","content":"half writ';
+  fs.writeFileSync(file, raw);
+  assert.throws(() => createLocalMemory({ file }), /Invalid memory history/);
+  assert.equal(fs.readFileSync(file, "utf8"), raw);
+  assert.equal(fs.existsSync(file + ".migrated"), false);
 });
 
 test("cloud adoption retains the remote copy until a checkpoint succeeds", async () => {

@@ -6,29 +6,48 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 
-// Loading the coordinator must still work on Node 18 and builds without SQLite.
+// Account commands must load on Node 18 without importing node:sqlite.
 const require = createRequire(import.meta.url);
+export const sqliteMessage = "Update Node to 22.13 or newer with node:sqlite enabled to use offline memory. Account mode supports Node 18 or newer.";
 export function sqliteAvailable() {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) return false;
   try { return typeof require("node:sqlite").DatabaseSync === "function"; }
   catch { return false; }
 }
-export const lightDatabase = file => path.join(path.dirname(file), path.basename(file, ".json") + ".sqlite");
+export function requireSqlite() {
+  if (!sqliteAvailable()) throw Object.assign(Error(sqliteMessage), { code: "sqlite_required" });
+}
 
+// Older callers passed the JSON path. Normalize it only at the store boundary.
+export const lightDatabase = file => file.endsWith(".sqlite") ? file : file.replace(/(\.json)?$/, ".sqlite");
+const legacyFile = file => lightDatabase(file).replace(/\.sqlite$/, ".json");
+export const needsMigration = file => fs.existsSync(legacyFile(file));
+
+const digestOf = data => createHash("sha256").update(data).digest("hex");
 function migrate(db, file, insert) {
-  if (!fs.existsSync(file)) return;
-  const data = fs.readFileSync(file);
-  const digest = createHash("sha256").update(data).digest("hex");
-  const rows = JSON.parse(data.toString("utf8"));
+  let data;
+  try { data = fs.readFileSync(file); }
+  catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  const digest = digestOf(data);
+  let rows;
+  try { rows = JSON.parse(data.toString("utf8")); } catch { /* Never print private JSON in syntax errors. */ }
   if (!Array.isArray(rows)) throw Error("Invalid memory history. Original file preserved.");
   db.exec("BEGIN IMMEDIATE");
   try {
     // The marker and all rows commit together. A restart between commit and
     // rename cannot import the same source twice.
     if (db.prepare("INSERT OR IGNORE INTO imports(digest) VALUES(?)").run(digest).changes) {
+      const count = db.prepare("SELECT count(*) AS n FROM notes");
+      const before = count.get().n;
       for (const row of rows) {
         if (typeof row?.content !== "string") throw Error("Invalid memory row. Original file preserved.");
         insert(row);
       }
+      if (count.get().n - before !== rows.length) throw Error("Memory count mismatch. Original file preserved.");
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -36,7 +55,20 @@ function migrate(db, file, insert) {
     throw err;
   }
   const backup = file + ".migrated";
-  fs.renameSync(file, fs.existsSync(backup) ? backup + "." + digest : backup);
+  const alternate = backup + "." + digest;
+  const target = fs.existsSync(backup) ? alternate : backup;
+  try {
+    if (digestOf(fs.readFileSync(file)) !== digest) throw Error("Memory history changed during migration. Original file preserved.");
+    if (target === alternate && fs.existsSync(target) && digestOf(fs.readFileSync(target)) !== digest) {
+      throw Error("Memory backup already exists with different contents. Original file preserved.");
+    }
+    fs.renameSync(file, target);
+  } catch (error) {
+    // Another CLI can commit and rename this same snapshot while we wait
+    // for SQLite. A missing source alone is not evidence of a safe backup.
+    if (error.code !== "ENOENT" || fs.existsSync(file) ||
+        ![backup, alternate].some(name => fs.existsSync(name) && digestOf(fs.readFileSync(name)) === digest)) throw error;
+  }
 }
 
 // Overlay the end of a reviewed duplicate's validity at read time. Neither
@@ -52,6 +84,7 @@ export function visibleRecordsSQL(db) {
 }
 
 export function openLightStore(file) {
+  requireSqlite();
   const { DatabaseSync } = require("node:sqlite");
   const database = lightDatabase(file);
   fs.mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
@@ -75,7 +108,7 @@ export function openLightStore(file) {
     `);
     const add = db.prepare("INSERT INTO notes(record) VALUES(?)");
     const insert = item => add.run(JSON.stringify(item)).lastInsertRowid;
-    migrate(db, file, insert);
+    if (needsMigration(database)) migrate(db, legacyFile(database), insert);
     const sequences = [];
     const records = (offsets = sequences) => {
       offsets.length = 0;
@@ -95,8 +128,7 @@ export function openLightStore(file) {
 // Mark only rows the server acknowledged. Concurrent saves have higher
 // sequence numbers and stay pending for the next explicit import.
 export function pendingTransfer(file) {
-  if (!fs.existsSync(lightDatabase(file))) return null;
-  if (!sqliteAvailable()) throw Error("Use a Node version with node:sqlite to transfer local memories.");
+  if (!needsMigration(file) && !fs.existsSync(lightDatabase(file))) return null;
   const store = openLightStore(file);
   try {
     const rows = store.db.prepare("SELECT seq, record FROM notes WHERE exported=0 ORDER BY seq").all();
@@ -115,8 +147,9 @@ export function pendingTransfer(file) {
 }
 
 export function hasPendingMemories(file) {
-  if (fs.existsSync(file)) return true;
-  if (!fs.existsSync(lightDatabase(file)) || !sqliteAvailable()) return false;
+  if (needsMigration(file)) return true;
+  if (!fs.existsSync(lightDatabase(file))) return false;
+  if (!sqliteAvailable()) return true; // Keep the archive untouched until transfer is supported.
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync(lightDatabase(file), { readOnly: true });
   try { return Boolean(db.prepare("SELECT 1 FROM notes WHERE exported=0 LIMIT 1").get()); }
@@ -145,10 +178,7 @@ export function lightCoverage(file, { model, version, dims }) {
 // notes database open across requests. OS locks disappear on crash.
 export function acquireWriter(dir) {
   const file = path.join(dir, "local-writer.sqlite");
-  if (!sqliteAvailable()) {
-    if (fs.existsSync(file)) throw Error("This profile needs node:sqlite for the coordinator lock.");
-    return () => {};
-  }
+  requireSqlite();
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.closeSync(fs.openSync(file, "a", 0o600));
   const { DatabaseSync } = require("node:sqlite");

@@ -56,9 +56,12 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   const entry = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")).mcpServers.memro;
   assert.equal(entry.type, "stdio");
   const duplicates = [...Array(55).fill("zirconium"), ...Array.from({ length: 50 }, (_, i) => "zirconium fact " + i)];
-  fs.writeFileSync(memoryFile(), JSON.stringify(duplicates.map((content, i) => ({
-    content, project_id: "duplicates", id: String(i), created_at: new Date(i).toISOString(),
-  }))));
+  const seed = openLightStore(memoryFile());
+  try {
+    duplicates.forEach((content, i) => seed.insert({
+      content, project_id: "duplicates", id: String(i), created_at: new Date(i).toISOString(),
+    }));
+  } finally { seed.close(); }
   server = await serve({ port: 0, cloud: null });
   const run = (args, ...messages) => new Promise((resolve, reject) => {
     const child = execFile(entry.command, args, options, (err, out) => {

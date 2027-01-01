@@ -3,7 +3,7 @@
 
 import { discoverEmbeddings, embeddingItems } from "./embedding-choices.js";
 import { downloadBytes, localModel } from "./light-model.js";
-import { sqliteAvailable } from "./light-store.js";
+import { sqliteAvailable, sqliteMessage } from "./light-store.js";
 import { localServerOption } from "./local-stack.js";
 
 const providerName = choice => choice === "openai" ? "OpenAI" : choice === "voyage" ? "Voyage AI" : null;
@@ -29,7 +29,7 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
   // Returning from Tools resumes the last question. A saved server model
   // is fixed until a rebuild, so only its storage question was shown.
   let resume = choices.some(i => i.value === storage)
-    && !(storage === "docker" && option.saved) && !(storage === "light" && !sqlite());
+    && !(storage === "docker" && option.saved);
   if (fixed) {
     storage = choices[0].value;
     if (!resume) info(storage === "docker" ? "Memories stay on your local server."
@@ -47,30 +47,24 @@ export async function chooseMemorySetup({ where, choose, server = localServerOpt
       embeddings = option.saved;
       break;
     }
-    let available;
-    if (storage === "light" && !sqlite()) {
-      info("Memro will search by keyword. Update Node to 22.13 or later to search by meaning.");
-      embeddings = "keywords";
-      break;
-    } else {
-      found = await discover();
-      available = embeddingItems(found);
-      if (storage === "light") {
-        available = [
-          { value: "local", label: "By meaning, on this computer (recommended)",
-            hint: "Download " + (downloadBytes / 1e6).toFixed(1) + " MB once · BGE from Hugging Face + ONNX WASM from jsDelivr" },
-          ...(found.ollamaModel && found.ollamaDigest
-            ? [{ value: "ollama", label: "By meaning with Ollama", hint: found.ollamaModel }] : []),
-          ...available.filter(i => providerName(i.value)).map(i => ({
-            value: i.value, label: "By meaning with my " + i.label + " key",
-            hint: "Sends existing and new memories and searches to " + i.label + ". API charges may apply.",
-          })),
-          { value: "keywords", label: "Keywords only", hint: "No download or account" },
-        ];
-      }
-      const missing = [!found.openaiKey && "OPENAI_API_KEY", !found.voyageKey && "VOYAGE_API_KEY"].filter(Boolean);
-      if (storage === "docker" && missing.length) info("To use your own API key, set " + missing.join(" or ") + " before connect.");
+    if (storage === "light" && !sqlite()) throw Error(sqliteMessage);
+    found = await discover();
+    let available = embeddingItems(found);
+    if (storage === "light") {
+      available = [
+        { value: "local", label: "By meaning, on this computer (recommended)",
+          hint: "Download " + (downloadBytes / 1e6).toFixed(1) + " MB once · BGE from Hugging Face + ONNX WASM from jsDelivr" },
+        ...(found.ollamaModel && found.ollamaDigest
+          ? [{ value: "ollama", label: "By meaning with Ollama", hint: found.ollamaModel }] : []),
+        ...available.filter(i => providerName(i.value)).map(i => ({
+          value: i.value, label: "By meaning with my " + i.label + " key",
+          hint: "Sends existing and new memories and searches to " + i.label + ". API charges may apply.",
+        })),
+        { value: "keywords", label: "Keywords only", hint: "No download or account" },
+      ];
     }
+    const missing = [!found.openaiKey && "OPENAI_API_KEY", !found.voyageKey && "VOYAGE_API_KEY"].filter(Boolean);
+    if (storage === "docker" && missing.length) info("To use your own API key, set " + missing.join(" or ") + " before connect.");
     const choice = await choose(available, { title: "How should Memro search memories?", ...(!fixed && { back: true }),
       defaultIndex: Math.max(0, available.findIndex(i => i.value === embeddings)) });
     if (!choice) return null;

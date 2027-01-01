@@ -21,7 +21,7 @@ function fixture() {
   const claude = path.join(home, ".claude.json");
   const env = { HOME: home, USERPROFILE: home, MEMRO_HOME: home, CODEX_HOME: path.dirname(codex),
     TEMP: home, TMP: home, TMPDIR: home, SystemRoot: process.env.SystemRoot, PATH: path.dirname(process.execPath),
-    MEMRO_NO_CLAUDE_CLI: "1", MEMRO_KEYCHAIN: "off", MEMRO_CONTEXT: "0" };
+    MEMRO_NO_CLAUDE_CLI: "1", MEMRO_LOCAL_PORT: "0", MEMRO_KEYCHAIN: "off", MEMRO_CONTEXT: "0" };
   function run(...args) {
     const result = spawnSync(process.execPath, [cli, "quickstart", ...args], {
       env, cwd: home, encoding: "utf8", timeout: 30_000,
@@ -74,7 +74,8 @@ test("explicit Claude Code setup and a repeat keep the user's notes, chosen prof
   verified(repeat);
   assert.match(repeat.stdout, /already configured/);
   assert.equal(fs.readFileSync(claude, "utf8"), JSON.stringify(config));
-  assert.equal(fs.readFileSync(notes, "utf8"), '[{"id":"original","content":"my own memory"}]');
+  assert.equal(fs.existsSync(notes), false);
+  assert.equal(fs.readFileSync(notes + ".migrated", "utf8"), '[{"id":"original","content":"my own memory"}]');
 });
 
 test("connecting a second tool preserves an installed same-release patch", () => {

@@ -4,14 +4,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createEmbedder, modelDir, profileFor } from "./light-model.js";
-import { lightDatabase, sqliteAvailable } from "./light-store.js";
+import { lightDatabase, needsMigration, openLightStore, requireSqlite } from "./light-store.js";
 import { searchableContent } from "./local-search.js";
 
 // Recompute an installed model's vectors without starting a coordinator or
 // asking the normal worker to discard a usable index. Only the final copy
 // needs a write lock on the notes database.
 export async function rebuildLight(file, progress = () => {}) {
-  if (!sqliteAvailable()) throw Error("Use Node with node:sqlite to rebuild the Light index.");
+  requireSqlite();
   const root = path.dirname(file);
   const settings = path.join(root, "light-search.json");
   let saved, config;
@@ -24,15 +24,12 @@ export async function rebuildLight(file, progress = () => {}) {
   }
   const { model, version, dims } = profileFor(config);
   const database = lightDatabase(file);
-  if (fs.existsSync(file)) throw Error("Run memro recall first to import the existing local notes.");
-  if (!fs.existsSync(database)) return { count: 0 };
+  if (!fs.existsSync(database) && !needsMigration(database)) return { count: 0 };
   const checkSettings = () => {
     if (fs.readFileSync(settings, "utf8") !== saved) throw Error("Light search settings changed. Rebuild cancelled.");
   };
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(database);
+  const { db } = openLightStore(database);
   try {
-    db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL");
     // Notes are immutable. Bound the work at the last note present at start.
     // Later saves keep their normal worker and any vectors it has written.
     const { end, total } = db.prepare("SELECT max(seq) AS end, count(*) AS total FROM notes WHERE exported=0").get();

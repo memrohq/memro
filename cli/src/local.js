@@ -38,7 +38,7 @@ import { createMessageWakeWorker } from "./message-wake.js";
 import { currentStatus, idleSession, readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
-import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
+import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable, sqliteMessage } from "./light-store.js";
 import { createSearch, embeddingQuery, relativeDay, opposingRule } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
@@ -65,7 +65,7 @@ export function createStreamRetryBackoff() {
 
 export const localFile = () => path.join(memroHome(), ".memro", "local.json");
 // Remembered facts on a machine with no account (#364), kept in this one file.
-export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.json");
+export const memoryFile = () => path.join(memroHome(), ".memro", "local-memory.sqlite");
 // Nothing is ever dropped: past this many, `memro remember` suggests moving to an account.
 const WARN_AT = 50000;
 
@@ -80,35 +80,13 @@ export function memoryTooLong(text) {
 /** Local POST /memory and GET /search. Keyword search stays synchronous
  * for hooks. Optional model inference runs in a separate worker. */
 export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Date.now() } = {}) {
-  // After a runtime downgrade, never present an empty JSON history in
-  // place of an existing SQLite store. An older running coordinator can
-  // also see a migration after startup. Once seen, require a restart.
-  const sqlite = sqliteAvailable();
   const database = lightDatabase(file);
-  let migrated = false;
-  const needsSQLite = () => !sqlite && (migrated ||= fs.existsSync(database));
-  const unavailable = () => [503, {
-    code: "sqlite_required",
-    message: "Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run memro local off and memro local on when agents are idle.",
-  }];
-  let items = [];
-  if (!needsSQLite() && fs.existsSync(file)) {
-    const raw = fs.readFileSync(file, "utf8");
-    try { items = JSON.parse(raw); } catch { items = null; }
-    if (!Array.isArray(items)) {
-      // Never overwrite memories we can't read: keep the file aside and start a new one.
-      const kept = `${file}.unreadable-${now()}`;
-      fs.renameSync(file, kept);
-      process.stderr.write(`Memro: couldn't read ${file}; kept it as ${kept} and started a new one.\n`);
-      items = [];
-    }
-  }
-  const store = sqlite ? openLightStore(file) : null;
-  const identity = store && fs.statSync(database, { bigint: true });
-  const revision = store?.db.prepare("PRAGMA data_version");
-  let version = revision?.get().data_version;
-  if (store) items = store.records();
-  const semantic = store && lightSearch(file, store, idleMs);
+  const store = openLightStore(database);
+  const identity = fs.statSync(database, { bigint: true });
+  const revision = store.db.prepare("PRAGMA data_version");
+  let version = revision.get().data_version;
+  let items = store.records();
+  const semantic = lightSearch(database, store, idleMs);
   // One small, private repeat result per coordinator. Only cache complete
   // local indexes. Imported validity windows require a fresh clock check.
   let temporal = items.some(m => m.valid_from || m.valid_until);
@@ -117,7 +95,6 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
   function readReceipts(rows) {
     const result = new Map();
     for (const row of rows) if (row.save_id) result.set(row.save_id, row);
-    if (!store) return result;
     for (const { record } of store.db.prepare(`SELECT record FROM notes WHERE exported=1 AND record LIKE '%"save_id"%'`).iterate()) {
       const row = JSON.parse(record);
       if (row.save_id) result.set(row.save_id, row);
@@ -137,7 +114,6 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     return revision.get().data_version;
   }
   function refreshHistory() {
-    if (!store) return true;
     try {
       const nextVersion = currentVersion();
       if (version === nextVersion) return true;
@@ -162,31 +138,12 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       return true;
     } catch { return false; }
   }
-  // A save is acknowledged only once it is on disk: the new file is flushed before
-  // it replaces the old one, and the folder after, so a crash keeps one or the other.
-  const save = (next) => {
-    const dir = path.dirname(file);
-    fs.mkdirSync(dir, { recursive: true });
-    const fd = fs.openSync(file + ".tmp", "w", 0o600);
-    try {
-      fs.writeFileSync(fd, JSON.stringify(next));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(file + ".tmp", file);
-    try {
-      const dfd = fs.openSync(dir, "r");
-      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
-    } catch { /* Windows can't open a folder; its rename is already durable */ }
-  };
   return {
-    close() { store?.close(); return semantic?.close(); },
-    get supportsEmbeddings() { return !!semantic; },
-    get workerRunning() { return !!semantic?.running; },
-    get indexed() { return semantic?.indexed || 0; },
+    close() { store.close(); return semantic.close(); },
+    get supportsEmbeddings() { return true; },
+    get workerRunning() { return semantic.running; },
+    get indexed() { return semantic.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id, save_id }) {
-      if (needsSQLite()) return unavailable();
       if (!refreshHistory()) return changed();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
@@ -218,10 +175,8 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       const next = [...previous, item];
       const conflict = checkRules && opposingRule(next, now());
       try {
-        if (store) {
-          const seq = store.insert(item);
-          semantic?.added(seq);
-        } else save(next);
+        const seq = store.insert(item);
+        semantic.added(seq);
       } catch (error) {
         if (!save_id) throw error;
         uncertainSave = true;
@@ -234,7 +189,6 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
     },
     context(request) {
-      if (needsSQLite()) return unavailable();
       try {
         if (!refreshHistory()) return [200, { results: [] }];
         const rules = path.join(path.dirname(file), "context-policy.json");
@@ -248,7 +202,6 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       } catch { return [200, { results: [] }]; }
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget, explain, recent }) {
-      if (needsSQLite()) return unavailable();
       if (!refreshHistory()) return changed();
       // This project's memories and global ones, never another project's (ADR 0044).
       if (budget !== undefined && (!/^\d+$/.test(budget) || Number(budget) < 16 || Number(budget) > 1000000)) {
@@ -268,7 +221,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         if (budget !== undefined) return [200, fitSearchBudget(results, Number(budget), meta)];
         return [200, { ...meta, results, ...(distinct && { more }) }];
       };
-      if (!semantic?.enabled || mode === "keyword" || !query.trim()) return ranked(null);
+      if (!semantic.enabled || mode === "keyword" || !query.trim()) return ranked(null);
       const topic = embeddingQuery(query);
       if (!topic) return ranked(null);
       // Cache by the full question so two cutoffs never share a result.
@@ -791,7 +744,7 @@ export async function serve(options = {}) {
   const unlock = cloud ? () => {} : acquireWriter(path.dirname(localFile()));
   try {
     if (readLocal().engine === "blood") {
-      if (cloud || !options.fallback || !sqliteAvailable()) throw Error("Fast mode is enabled. Run memro local off first.");
+      if (cloud || !options.fallback) throw Error("Fast mode is enabled. Run memro local off first.");
       // No competing coordinator can publish settings while we own the lock.
       writeLocal({ engine: undefined, pid: undefined });
     }
@@ -1337,15 +1290,15 @@ export function startFast(port) {
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
   const settings = readLocal();
+  const cloud = cloudConfig();
+  if (!cloud && !sqliteAvailable()) {
+    console.error(sqliteMessage);
+    process.exit(1);
+  }
   const startNode = (fallback = false) => {
     const ephemeral = process.env.MEMRO_LOCAL_PORT === "0";
-    // Without the SQLite writer lock the fixed port is the only exclusion.
-    if (ephemeral && !sqliteAvailable()) {
-      console.error("MEMRO_LOCAL_PORT=0 requires node:sqlite. Use a fixed port instead.");
-      process.exit(1);
-    }
     const port = ephemeral ? 0 : Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT;
-    return serve({ fallback, port,
+    return serve({ cloud, fallback, port,
       restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
       for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
     }, () => process.exit(0));
