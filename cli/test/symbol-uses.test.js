@@ -7,8 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { execFileSync } from "../src/child.js";
-import { isolateGit } from "../test-support/git-env.js";
+import { fixtureGit, isolateGit } from "../test-support/git-env.js";
 import { installHookFiles } from "../src/clients.js";
 import { changedSymbols, usedSymbols } from "../src/symbols.js";
 
@@ -20,7 +19,7 @@ function fixture(t) {
   isolateGit(root);
   const cwd = path.join(root, "my repo");
   fs.mkdirSync(cwd);
-  const git = (...args) => execFileSync("git", args, { cwd, env: { ...process.env }, encoding: "utf8", timeout: 5000 }).trim();
+  const git = fixtureGit(cwd);
   const write = (file, source) => {
     fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
     fs.writeFileSync(path.join(cwd, file), source + "\n");

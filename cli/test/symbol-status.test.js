@@ -8,8 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import "../test-support/workspace-env.js";
-import { isolateGit } from "../test-support/git-env.js";
-import { execFileSync } from "../src/child.js";
+import { fixtureGit, isolateGit } from "../test-support/git-env.js";
 import { installHookFiles } from "../src/clients.js";
 import { projectSymbols, symbolStatus } from "../src/symbol-status.js";
 import { renderAgents } from "../src/board.js";
@@ -176,7 +175,7 @@ test("installed worker follows the tracked base, then all eight adapters publish
   const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
   const cwd = path.join(home, "repo");
   fs.mkdirSync(cwd);
-  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env }, timeout: 5000 }).trim();
+  const git = fixtureGit(cwd);
   const commit = name => { git("add", "-A"); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
   git("init", "-q", "-b", "main");
   git("commit", "-qm", "initial", "--allow-empty");
