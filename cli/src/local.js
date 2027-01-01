@@ -1244,7 +1244,7 @@ export function startFast(port) {
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
   const settings = readLocal();
-  const startNode = (fallback = false) => serve({ fallback, port: Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT,
+  const startNode = (fallback = false) => serve({ fallback, port: process.env.MEMRO_LOCAL_PORT === "0" ? 0 : Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT,
     restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
     for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
   }, () => process.exit(0));

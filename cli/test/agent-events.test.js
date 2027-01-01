@@ -118,23 +118,19 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   const dir = path.join(state, "hooks");
   fs.mkdirSync(state, { recursive: true });
   fs.writeFileSync(path.join(state, "local.json"), '{"enabled":true}');
-  // Run the real installed entry point. Reserve an ephemeral port in the
-  // test process and release it immediately before starting the CLI.
-  const { createServer } = await import("node:net");
-  const probe = createServer();
-  await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
-  const port = probe.address().port;
-  await new Promise(resolve => probe.close(resolve));
-  assert.notEqual(port, 47817);
-  const health = "http://127.0.0.1:" + port + "/health";
+  // Let the daemon own the ephemeral bind, without a close/rebind race.
+  const registration = path.join(state, "local.json");
   try {
     // The CLI starts a detached grandchild. Wait for the CLI's exit, not EOF
     // on a pipe that a Windows descendant could keep open until home cleanup.
+    // Delay only the installed grandchild past the old 20 x 100 ms poll loop.
+    const preload = path.join(home, "cold-start.cjs");
+    fs.writeFileSync(preload, 'if (process.argv[1]?.endsWith("memro-local.mjs")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2300);');
     const output = path.join(home, "list.json");
     const fd = fs.openSync(output, "w");
     try {
       const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
-        { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
+        { cwd: home, env: { ...process.env, NODE_OPTIONS: `--require="${preload.replaceAll("\\", "/")}"`, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: "0", MEMRO_DISABLE_AUTO_UPDATE: "1" },
           stdio: ["ignore", fd, "pipe"], timeout: 15000, signal: t.signal });
       let diagnostic = "";
       child.stderr.on("data", chunk => { diagnostic += chunk; });
@@ -145,18 +141,21 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
     }
     assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), []);
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
-    const local = JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8"));
-    assert.equal(local.port, port);
+    const local = JSON.parse(fs.readFileSync(registration, "utf8"));
+    const { port } = local;
+    assert.ok(Number.isInteger(port) && port > 0 && port !== 47817);
     const memory = await fetch("http://127.0.0.1:" + port + "/search?query=fixture", {
       headers: { Authorization: "Bearer " + local.token }, signal: AbortSignal.timeout(2000),
     });
     assert.equal(memory.status, 200, "observer overrides must not switch an offline daemon to cloud");
     await memory.text();
   } finally {
-    fs.rmSync(path.join(state, "local.json"), { force: true });
+    let port;
+    try { ({ port } = JSON.parse(fs.readFileSync(registration, "utf8"))); } catch { /* startup failed */ }
+    fs.rmSync(registration, { force: true });
     const deadline = Date.now() + 5000;
-    for (;;) {
-      const response = await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+    while (port && port !== 47817) {
+      const response = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(1000) }).catch(() => null);
       if (!response) break;
       await response.body?.cancel();
       assert.ok(Date.now() < deadline, "coordinator outlived its registration");

@@ -114,6 +114,32 @@ test('a dashboard response cannot substitute a URL or echo the coordinator token
   }
 });
 
+test('a slow proof is retried with a new nonce, a timed-out edit is never replayed', async t => {
+  const home = fixture(t);
+  const dir = path.join(home, '.memro');
+  fs.mkdirSync(dir);
+  const token = 'fixture';
+  fs.writeFileSync(path.join(dir, 'local.json'), JSON.stringify({ enabled: true, port: 12345, token }));
+  const backend = await localBackend(home);
+  const nonces = [];
+  let writes = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const nonce = new URL(url).searchParams.get('nonce');
+    if (nonce) {
+      assert.equal(init.headers, undefined);
+      nonces.push(nonce);
+      if (nonces.length > 1) return Response.json({ proof: require('node:crypto').createHmac('sha256', token).update(nonce).digest('hex') });
+    } else {
+      assert.equal(init.method, 'POST');
+      writes++;
+    }
+    throw new DOMException('slow loopback', 'TimeoutError');
+  });
+  await assert.rejects(backend.claim({ resource: 'shop/file' }, 'editor'), { name: 'TimeoutError' });
+  assert.equal(new Set(nonces).size, 2);
+  assert.equal(writes, 1);
+});
+
 test('the CLI coordinator sees an editor hold and a stale release cannot drop a newer hold', async t => {
   const { coordinatorHome } = await import('../../../cli/test-support/coordinator.js');
   const home = coordinatorHome(t, 'memro-vscode-');
