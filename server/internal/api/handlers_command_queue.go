@@ -55,7 +55,7 @@ type remoteRunCard struct {
 // POST /coordination/commands. The person identity is resolved from the
 // authenticated session; sender_id in the request is never trusted.
 func (s *Server) coordinationCommandCreate(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.taskAgent(w, r, agentFrom(r))
+	a, ok := s.coordinationReader(w, r)
 	if !ok {
 		return
 	}

@@ -18,7 +18,11 @@ const (
 
 // GET /coordination/settings: whether this account shares agent activity.
 func (s *Server) coordinationSettingsGet(w http.ResponseWriter, r *http.Request) {
-	on, err := s.store.ShareActivity(r.Context(), coordinationScope(agentFrom(r)))
+	agent, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
+	on, err := s.store.ShareActivity(r.Context(), coordinationScope(agent))
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to read settings")
 		return
@@ -29,7 +33,7 @@ func (s *Server) coordinationSettingsGet(w http.ResponseWriter, r *http.Request)
 // PUT /coordination/settings {"share_activity": bool}: off also deletes the
 // activity already shared.
 func (s *Server) coordinationSettingsPut(w http.ResponseWriter, r *http.Request) {
-	agent, ok := s.taskAgent(w, r, agentFrom(r))
+	agent, ok := s.coordinationReader(w, r)
 	if !ok {
 		return
 	}
@@ -68,8 +72,8 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 		httpError(w, http.StatusBadRequest, "activity must hold 1 to 50 lines")
 		return
 	}
-	agent := agentFrom(r)
-	if !s.coordWriteAllowed(w, agent) {
+	agent, ok := s.coordinationReader(w, r)
+	if !ok || !s.coordWriteAllowed(w, agent) {
 		return
 	}
 	for i := range req.Activity {
@@ -100,6 +104,10 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 // GET /coordination/activity?session=<agent>&limit=: the agent's last day of
 // activity, oldest first.
 func (s *Server) coordinationActivityList(w http.ResponseWriter, r *http.Request) {
+	agent, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
 	session := r.URL.Query().Get("session")
 	if session == "" {
 		httpError(w, http.StatusBadRequest, "session is required")
@@ -114,7 +122,7 @@ func (s *Server) coordinationActivityList(w http.ResponseWriter, r *http.Request
 		}
 		limit = min(n, 1000)
 	}
-	items, err := s.store.ActivityOf(r.Context(), coordinationScope(agentFrom(r)), session, limit)
+	items, err := s.store.ActivityOf(r.Context(), coordinationScope(agent), session, limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "Failed to list activity")
 		return

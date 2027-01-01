@@ -145,7 +145,10 @@ const streamPing = 25 * time.Second
 // the conflict log changed; clients then refetch /coordination/active or
 // /coordination/events. A comment every 25 s keeps proxies from closing it.
 func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
-	a := agentFrom(r)
+	a, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
 	repoID := r.URL.Query().Get("repo_id")
 	scope, _, ok := s.coordinationProjectScope(w, r, a, repoID)
 	if !ok {
@@ -167,15 +170,32 @@ func (s *Server) coordinationStream(w http.ResponseWriter, r *http.Request) {
 	ping := time.NewTicker(streamPing)
 	defer ping.Stop()
 	for {
+		changed := false
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ch:
-			if _, _, ok := s.coordinationProjectScope(w, r, a, repoID); !ok {
+			changed = true
+		case <-ping.C:
+		}
+		// A stream can outlive team membership or a project assignment.
+		// Close instead of switching to a different board mid-stream.
+		if a.Team != nil {
+			if a.UserID == nil {
 				return
 			}
+			role, _, err := s.store.TeamAccess(r.Context(), a.Team.ID, *a.UserID)
+			a.TeamRole = role
+			if err != nil || !a.teamCan(permCoordView) {
+				return
+			}
+			if current, _, ok := s.coordinationProjectScope(w, r, a, repoID); !ok || current != scope {
+				return
+			}
+		}
+		if changed {
 			fmt.Fprint(w, "event: change\ndata: {}\n\n")
-		case <-ping.C:
+		} else {
 			fmt.Fprint(w, ": ping\n\n")
 		}
 		if err := rc.Flush(); err != nil {

@@ -380,9 +380,37 @@ func (s *Server) coordinationCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// A person can select a team. A key can only confirm its own scope.
+// Check view permission before coordinationScope, which would otherwise
+// choose personal storage for a team role without coordination access.
+func (s *Server) coordinationReader(w http.ResponseWriter, r *http.Request) (Agent, bool) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok || !s.taskReadAllowed(w, a) {
+		return Agent{}, false
+	}
+	if a.teamKey && a.Team == nil {
+		httpError(w, http.StatusForbidden, "Team membership is required for this key")
+		return Agent{}, false
+	}
+	if a.Via != "session" {
+		id, ok := requestedTeamID(w, r)
+		if !ok {
+			return Agent{}, false
+		}
+		if id != nil && (a.Team == nil || a.Team.ID != *id) {
+			httpError(w, http.StatusForbidden, "This credential cannot select another coordination scope")
+			return Agent{}, false
+		}
+	}
+	return a, true
+}
+
 // GET /coordination/active
 func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
-	agent := agentFrom(r)
+	agent, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
 	prefix := r.URL.Query().Get("resource")
 	if prefix == "" {
 		prefix = r.URL.Query().Get("prefix")
@@ -508,7 +536,10 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 
 // GET /coordination/board includes terminal agent cards retained for seven days.
 func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
-	agent := agentFrom(r)
+	agent, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
 	scope, project, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
 	if !ok {
 		return
@@ -552,7 +583,11 @@ func (s *Server) coordinationBoard(w http.ResponseWriter, r *http.Request) {
 	}
 	stuck := s.scanStuck(r.Context(), scope, active, presence, intents)
 	symbolConflicts := store.SymbolConflicts(scope, active, presence, leases)
-	writeJSON(w, http.StatusOK, map[string]any{"leases": leases, "claims": claims, "stuck": stuck, "symbol_conflicts": symbolConflicts})
+	var teamID *uuid.UUID
+	if agent.Team != nil {
+		teamID = &agent.Team.ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"team_id": teamID, "leases": leases, "claims": claims, "stuck": stuck, "symbol_conflicts": symbolConflicts})
 }
 
 func statusParentSession(status json.RawMessage) string {
@@ -567,8 +602,8 @@ func statusParentSession(status json.RawMessage) string {
 
 // POST /coordination/intent
 func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
-	agent := agentFrom(r)
-	if !s.coordWriteAllowed(w, agent) {
+	agent, ok := s.coordinationReader(w, r)
+	if !ok || !s.coordWriteAllowed(w, agent) {
 		return
 	}
 	var req struct {
@@ -629,8 +664,8 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 // Only the recipient session in the account inbox can report pickup.
 // Do not disclose unmatched, expired, or previously recorded IDs.
 func (s *Server) coordinationMessageReceipts(w http.ResponseWriter, r *http.Request) {
-	a := agentFrom(r)
-	if !s.coordWriteAllowed(w, a) {
+	a, ok := s.coordinationReader(w, r)
+	if !ok || !s.coordWriteAllowed(w, a) {
 		return
 	}
 	var req struct {
@@ -650,8 +685,8 @@ func (s *Server) coordinationMessageReceipts(w http.ResponseWriter, r *http.Requ
 // POST /coordination/warning-receipts records hook delivery, not human reads.
 // Return the same response for missing, expired and already received IDs.
 func (s *Server) coordinationWarningReceipts(w http.ResponseWriter, r *http.Request) {
-	agent := agentFrom(r)
-	if !s.coordWriteAllowed(w, agent) {
+	agent, ok := s.coordinationReader(w, r)
+	if !ok || !s.coordWriteAllowed(w, agent) {
 		return
 	}
 	var req struct {
