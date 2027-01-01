@@ -192,6 +192,23 @@ new pairing. Pairing still expires after ten minutes. No device key is saved.
    read-only Kanban snapshot. Snapshots are never served or automatically
    updated. Revoking a member cannot recall an existing copy.
 
+### Recover an interrupted edit
+
+After a host restart, expiry, revocation or suspension, a ticket may return to
+ready with unfinished edits. A plain `start` then returns `check prior work`
+without a grant. Read `board` for the path, revision and last editor when
+known. Ask the prior worker about their worktree. Inspect tracked, staged and
+untracked changes, including any changes on another machine, and agree how
+to preserve them. If you cannot account for the work, stop and ask the host.
+
+Once checked, the assigned worker can enter e.g. `start form v5 checked`.
+Wait for a fresh grant. The prior lease can still block you. The confirmation
+is recorded in activity and applies only to that revision. It is a human
+attestation. Memro does not read, back up or transfer files. An explicit
+pause or return for changes ends the interrupted-edit check. If activity
+has rolled off and the host cannot tell what happened, it asks again.
+Use an updated host and client for this check.
+
 This is one authoritative board. Clients request fresh views and submit
 changes over mutually authenticated TLS. They do not queue offline writes
 or synchronize with cloud tasks. A successful update checkpoints the plan,

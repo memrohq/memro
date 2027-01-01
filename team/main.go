@@ -255,7 +255,7 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner, output io.Wr
 		return err
 	}
 	fmt.Fprintln(output, "Paired for 10 minutes. Claim again before expiry to renew. Only a live grant permits edits.")
-	const commands = "claim PATH | check PATH | release PATH | active | quit\nFor ticket projects: board | coverage | network | activity | start ID REV | renew ID REV | pause ID REV | submit ID REV REF | approve ID REV | changes ID REV"
+	const commands = "claim PATH | check PATH | release PATH | active | quit\nFor ticket projects: board | coverage | network | activity | start ID REV [checked] | renew ID REV | pause ID REV | submit ID REV REF | approve ID REV | changes ID REV"
 	fmt.Fprintln(output, commands)
 	for scanner.Scan() {
 		args := strings.Fields(scanner.Text())

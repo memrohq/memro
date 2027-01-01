@@ -5,7 +5,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 )
 
 var proofLabel = regexp.MustCompile("^(pr|commit|test)-[a-zA-Z0-9_-]{1,48}$")
@@ -66,6 +68,38 @@ func (g *gateway) effective(t ticket) (progress, reservation) {
 	return r, reservation{}
 }
 
+// A ready row is also the durable representation of an in-flight edit.
+// Look past reassignments. If the activity window rolled over, require a
+// check unless all revisions are accounted for by assignment alone.
+func (b *workboard) recoveryNotice(t ticket, r progress) string {
+	if r.Stage != "ready" || r.Revision == 1 {
+		return ""
+	}
+	previous := "Earlier work is outside the activity history."
+	remaining := r.Revision - 1
+	for i := len(b.History) - 1; i >= 0; i-- {
+		e := b.History[i]
+		if e.Task != t.ID {
+			continue
+		}
+		if strings.HasPrefix(e.Action, "assign to ") {
+			remaining--
+			if remaining == 0 {
+				return ""
+			}
+			continue
+		}
+		switch e.Action {
+		case "pause", "changes":
+			return ""
+		case "start", "start checked":
+			previous = fmt.Sprintf("Interrupted edit by @%s on %s.", e.Person, e.Device)
+		}
+		break
+	}
+	return fmt.Sprintf("%s Inspect and preserve any outstanding changes to %s before requesting a grant with start %s v%d checked", previous, t.Path, t.ID, r.Revision)
+}
+
 func (g *gateway) leave(m *member) {
 	if g.board == nil {
 		return
@@ -110,7 +144,7 @@ func (g *gateway) change(m *member, t ticket, op operation) (reply, error) {
 	if op.Revision != r.Revision {
 		return result("stale revision")
 	}
-	if op.Ref != "" && op.Action != "assign" && op.Action != "submit" {
+	if op.Ref != "" && op.Action != "assign" && op.Action != "submit" && !(op.Action == "start" && op.Ref == "checked") {
 		return result("invalid")
 	}
 	worker := m != nil && m.person == r.Owner && b.Plan.People[m.person] == "worker"
@@ -140,6 +174,19 @@ func (g *gateway) change(m *member, t ticket, op operation) (reply, error) {
 		if op.Action == "start" && r.Stage != "ready" || op.Action == "renew" && x.device != m {
 			return result("not ready on this device")
 		}
+		action := op.Action
+		if action == "start" {
+			notice := b.recoveryNotice(t, r)
+			if notice != "" && op.Ref == "" {
+				return reply{Result: "check prior work", View: notice}, nil
+			}
+			if op.Ref == "checked" {
+				if notice == "" {
+					return result("invalid")
+				}
+				action = "start checked"
+			}
+		}
 		grant, err := g.claimOperation(m, operation{Action: "claim", Path: t.Path})
 		if err != nil || grant.Result != "granted" {
 			return grant, err
@@ -151,7 +198,7 @@ func (g *gateway) change(m *member, t ticket, op operation) (reply, error) {
 		}
 		r.Revision++
 		b.Rows[t.ID] = r
-		if err := g.record(m, "start", t.ID); err != nil {
+		if err := g.record(m, action, t.ID); err != nil {
 			g.claimOperation(m, operation{Action: "release", Path: t.Path})
 			return reply{}, err
 		}
