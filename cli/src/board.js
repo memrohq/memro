@@ -38,8 +38,13 @@ function age(at, now) {
 }
 
 // Flag the age of the report without inferring that the agent stopped.
+// A coordinator may refresh a lease while its agent has stopped reporting.
+function lastActivity(a, now) {
+  return a.eventAt > 0 && a.eventAt <= now ? a.eventAt : a.at;
+}
+
 function staleWorking(a, now) {
-  return a.state === "working" && a.at > 0 && now - a.at > 10 * 60_000;
+  return a.state === "working" && lastActivity(a, now) > 0 && now - lastActivity(a, now) > 10 * 60_000;
 }
 
 const legacyStates = /^(working|idle|done|waiting for you|waiting_for_you|finished|stopped|crashed|offline)\b/i;
@@ -78,6 +83,9 @@ function describe(session, { status: claim, files, holdHost }) {
   const oldTask = label.split(" — ").slice(1).join(" — ");
   return {
     session: text(session), tool: text(status.tool) || text(session.split(":")[0]), state, local,
+    eventAt: Number.isSafeInteger(status.event_at_ms) ? status.event_at_ms : 0,
+    workspace: ["herdr", "orca", "t3"].includes(status.workspace?.kind) ? status.workspace.kind : "",
+    verified: status.workspace?.verified === true,
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
     task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
@@ -159,10 +167,17 @@ export function renderMachines(rows, now, expected) {
 const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
 function renderAgent(a, now) {
   const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
-  const updated = staleWorking(a, now) ? "stale " + elapsed(a.at, now) : a.at && age(a.at, now);
+  const at = lastActivity(a, now);
+  const updated = staleWorking(a, now) ? "stale " + elapsed(at, now) : at && age(at, now);
   // Shown only when the server verified more than a name the agent chose (ADR 0055).
   const lines = [[a.session, TOOLS[a.tool]?.name || a.tool, a.trust && "identity " + a.trust, state + (a.local ? " (local hook)" : ""), updated,
     a.sync && "sync " + a.sync].filter(Boolean).join(" · ")];
+  if (a.eventAt > 0 && a.eventAt <= now && a.at && a.at - a.eventAt > 30_000) {
+    lines.push("Last agent event " + age(a.eventAt, now) + " · heartbeat " + age(a.at, now));
+  }
+  if (a.workspace && a.state === "idle") {
+    lines.push(a.workspace + (a.verified ? " · verified workspace" : " · unverified workspace, inbox only"));
+  }
   if (a.task) lines.push("Task  " + a.task);
   if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));
   if (a.waiting) lines.push("Waiting  " + a.waiting);

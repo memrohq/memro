@@ -312,3 +312,15 @@ test("a fresh local tool event supersedes an older waiting lease on the same mac
   assert.match(view(machine,now-6000),/Waiting  approval/);
   assert.match(view("a-different-host",now),/Waiting  approval/);
 });
+
+test("a fresh coordinator heartbeat cannot make an old agent event current", () => {
+  const view = renderAgents(agentRows([
+    lease("codex:quiet", { event_at_ms: now - 45 * 60_000 }),
+    lease("codex:idle", { state: "idle", workspace: { kind: "herdr", verified: false } }),
+    lease("codex:future", { event_at_ms: now + 999999 }),
+  ], () => ({}), now), now);
+  assert.match(view, /codex:quiet.*working · stale 45m/);
+  assert.match(view, /Last agent event 45m ago · heartbeat 1s ago/);
+  assert.match(view, /herdr · unverified workspace, inbox only/);
+  assert.match(view, /codex:future.*working · 1s ago/);
+});

@@ -262,11 +262,12 @@ func (m *memro) clearStatus(ctx context.Context, session string) error {
 }
 
 type message struct {
-	ID         string `json:"id"`
-	From       string `json:"session_id"`
-	Text       string `json:"intent"`
-	Address    string `json:"resource"`
-	FromPerson bool   `json:"from_person"` // sent by a person signed in to the apps, not with an agent's key
+	ReceiptRequested bool   `json:"receipt_requested"`
+	ID               string `json:"id"`
+	From             string `json:"session_id"`
+	Text             string `json:"intent"`
+	Address          string `json:"resource"`
+	FromPerson       bool   `json:"from_person"` // sent by a person signed in to the apps, not with an agent's key
 }
 
 // answers returns messages a person sent the session that it hasn't seen, and
@@ -305,6 +306,22 @@ func (m *memro) answers(ctx context.Context, session string, anyone bool) ([]mes
 		b, _ := json.Marshal(seen)
 		_ = os.MkdirAll(memroDir("hooks"), 0o755)
 		_ = os.WriteFile(file, b, 0o644)
+	}
+	var receipts []string
+	for _, msg := range fresh {
+		if msg.ReceiptRequested && msg.ID != "" {
+			receipts = append(receipts, msg.ID)
+		}
+	}
+	if len(receipts) > 0 {
+		// A failed receipt never discards an incoming turn or grants approval.
+		delivery, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+		defer cancel()
+		for len(receipts) > 0 && delivery.Err() == nil {
+			n := min(len(receipts), 50)
+			_ = m.call(delivery, "/coordination/message-receipts", map[string]any{"ids": receipts[:n]}, session, nil)
+			receipts = receipts[n:]
+		}
 	}
 	return fresh, nil
 }

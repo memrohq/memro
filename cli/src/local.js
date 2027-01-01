@@ -528,7 +528,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, { handed_off: true, resource }];
   }
 
-  function active() {
+  function active({ session_id: reader } = {}) {
     expireNotes();
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
@@ -541,7 +541,13 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       ...(p.status ? { status: p.status } : {}),
     }));
     localIntents = localIntents.filter((m) => Date.parse(m.expires_at) > now());
-    return [200, { ...(cleanup && { handoff_cleanup: cleanup }), claims: [...local, ...finished, ...others], intents: [...remote.intents, ...localIntents] }];
+    const intents = [...remote.intents, ...localIntents].map(m => {
+      if (!m.receipt_requested && !m.received_at) return m;
+      if (typeof reader === "string" && reader && (reader === m.session_id || m.resource === "inbox/" + reader)) return m;
+      const { receipt_requested, received_at, ...visible } = m;
+      return visible;
+    });
+    return [200, { ...(cleanup && { handoff_cleanup: cleanup }), claims: [...local, ...finished, ...others], intents }];
   }
 
   function addEvents({ events: list = [] }) {
@@ -610,17 +616,29 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     };
   }
 
-  function intent({ resource, intent: text, session_id: from = "", ttl_seconds: ttl = 7200 }) {
+  function intent({ resource, intent: text, session_id: from = "", ttl_seconds: ttl = 7200, receipt_requested }) {
     if (typeof resource !== "string" || !resource || typeof text !== "string" || !text.trim()) return [400, "resource and intent are required"];
     const at = now();
     const message = { id: crypto.randomUUID(), resource, intent: text.slice(0, 2000), session_id: String(from).slice(0, 200),
       created_at: new Date(at).toISOString(), expires_at: new Date(at + Math.min(Math.max(Number(ttl) || 7200, 60), 86400) * 1000).toISOString() };
+    if (receipt_requested === true && resource.startsWith("inbox/")) message.receipt_requested = true;
     localIntents = [...localIntents, message].slice(-500);
     return [200, message];
   }
 
   const routes = {
     "POST /coordination/intent": intent,
+    "POST /coordination/message-receipts": ({ ids, session_id }) => {
+      if (typeof session_id !== "string" || !session_id.trim() || !Array.isArray(ids) || !ids.length ||
+          ids.length > 50 || ids.some(id => typeof id !== "string" ||
+            !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return [400, "Invalid receipt"];
+      const at = now();
+      for (const m of localIntents) {
+        if (m.resource === "inbox/" + session_id && m.receipt_requested && !m.received_at &&
+            Date.parse(m.expires_at) > at && ids.includes(m.id)) m.received_at = iso(at);
+      }
+      return [200, {}];
+    },
     "POST /coordination/claim": claim,
     "POST /coordination/release": release,
     "POST /coordination/handoff": handoff,
@@ -879,7 +897,14 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
     }
     try {
-      const [code, out] = await route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
+      if (req.method === "GET") body = Object.fromEntries(url.searchParams);
+      if (url.pathname === "/coordination/active" || url.pathname === "/coordination/message-receipts") {
+        const session = req.headers["x-session-id"];
+        if (req.method === "POST" && (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.session_id !== undefined && body.session_id !== session))) return send(400, "Invalid receipt session");
+        body.session_id = session;
+      }
+      const [code, out] = await route(body);
       // A renewal can change the expiry without firing onChange. Check
       // the actual reply, not the debounce timer. Denied and stale probes
       // made no promise and should stay off the synchronous write path.

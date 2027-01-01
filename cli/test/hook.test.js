@@ -3279,3 +3279,17 @@ test("the recovery file list stays compact and counts omitted paths", async () =
   assert.match(text, /… \d+ more$/);
   assert.ok(text.length <= 920);
 });
+
+test("the hook reports only newly consumed opt-in messages, independent of warning metrics", async () => {
+  serve(inbox([
+    { id: "requested", session_id: "a", intent: "Please review", receipt_requested: true },
+    { id: "ordinary", session_id: "a", intent: "Check tests" },
+    { id: "other", resource: "inbox/codex:other", session_id: "a", intent: "Other", receipt_requested: true },
+  ]));
+  await handle(ev("UserPromptSubmit"), cfg);
+  await handle(ev("UserPromptSubmit"), cfg);
+  await flushReports();
+  const reports = calls.filter(c => c.route === "/coordination/message-receipts");
+  assert.deepEqual(reports.map(c => c.body), [{ ids: ["requested"] }]);
+  assert.equal(reports[0].headers["X-Session-Id"], "claude-code:feedbeef");
+});

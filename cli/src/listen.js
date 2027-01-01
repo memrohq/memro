@@ -68,6 +68,9 @@ export async function listen(request, onMessage, { signal, log = console.log, po
         if (expires > Date.now()) {
           seen.set(m.id, expires);
           await onMessage(Object.freeze({ id: m.id, session, from: m.session_id, text: m.intent }), { signal });
+          if (m.receipt_requested === true && !m.received_at) {
+            await call("message-receipts", { ids: [m.id], session_id: session }).catch(() => {});
+          }
         }
         await report("idle");
       }

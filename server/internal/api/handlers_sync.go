@@ -319,6 +319,9 @@ func (s *Server) coordinationSync(w http.ResponseWriter, r *http.Request) {
 			for _, it := range scopeIntents {
 				if strings.HasPrefix(it.Resource, "inbox/") {
 					msg := map[string]any{"id": it.ID, "session_id": it.Session, "resource": it.Resource, "intent": it.Intent, "created_at": it.CreatedAt, "expires_at": it.ExpiresAt, "from_person": it.FromPerson}
+					if it.ReceiptRequested && it.ReceivedAt == nil {
+						msg["receipt_requested"] = true
+					}
 					if it.WarningPending {
 						msg["warning_pending"] = true
 					}
