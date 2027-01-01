@@ -8,6 +8,8 @@ from pathlib import Path
 import platform
 import queue
 import shutil
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -71,6 +73,8 @@ def trial(home, cancel):
                 line = output.get(timeout=max(0.01, 60-(time.monotonic()-start)))
                 if line is None:
                     raise AssertionError("tour stopped before "+marker)
+                if marker == "Editor recalled" and "2/4" in line:
+                    raise AssertionError("edit was proposed before recall")
                 if marker in line:
                     return line
 
@@ -83,7 +87,10 @@ def trial(home, cancel):
         keyword = "const" if cancel else "let"
         answer("" if cancel else keyword)
         assert "`"+keyword+"`" in expect("1/4")
-        stage("rule", "applied")
+        stage("rule", "recall")
+        decision = "The sample cart starts with 2 items."
+        assert decision in expect("Editor recalled")
+        stage("recall", "applied")
         proposed = keyword+" total = 2;"
         assert proposed in expect("2/4")
         stage("applied", "wait")
@@ -97,6 +104,12 @@ def trial(home, cancel):
         assert 1024 <= config["port"] <= 65535 and config["port"] != 47817
         assert config.get("engine", "node") == ENGINE
         state = scratch / ".memro/local-state.json"
+        # Check the saved project decision independently of terminal output.
+        db = scratch / ".memro/local-memory.sqlite"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            records = [json.loads(row[0]) for row in conn.execute("SELECT record FROM notes WHERE exported=0")]
+        assert any(row.get("project_id") == "shop" and row.get("content") == decision
+                   and row.get("saved_by") == "planner:11111111" for row in records)
         sample = scratch / "shop/cart.js"
         rules = (scratch / "shop/.memro/rules.md").read_text(encoding="utf8")
         assert "Never use `var`, use `"+keyword+"` instead." in rules
