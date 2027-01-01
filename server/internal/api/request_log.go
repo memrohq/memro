@@ -35,7 +35,17 @@ const requestLogFlush = 5 * time.Second
 // requestLogDays is how long request counts are kept.
 const requestLogDays = 90
 
-func (l *requestLog) record(a Agent, r *http.Request, status int, at time.Time) {
+// Only the presence of results crosses the handler boundary. Never inspect
+// the response body or retain a query, memory ID or prompt here.
+func recordSearchOutcome(w http.ResponseWriter, results int) {
+	if sw, ok := w.(*statusWriter); ok {
+		matched := results > 0
+		sw.searchMatched = &matched
+	}
+}
+
+func (l *requestLog) record(a Agent, r *http.Request, sw *statusWriter, started, at time.Time) {
+	status := sw.status
 	route := r.Pattern
 	if route == "" {
 		route = r.Method + " unmatched"
@@ -53,7 +63,26 @@ func (l *requestLog) record(a Agent, r *http.Request, status int, at time.Time) 
 		l.counts[k] = c
 	}
 	c.Count++
-	c.LastAt = at
+	if at.After(c.LastAt) {
+		c.LastAt = at
+	}
+	switch route {
+	case "GET /search", "GET /search/temporal", "POST /memory", "POST /memories/batch":
+		c.TimedCount++
+		c.ElapsedUS += max(0, at.Sub(started).Microseconds())
+		if c.FirstObservedAt == nil || at.Before(*c.FirstObservedAt) {
+			c.FirstObservedAt = &at
+		}
+		if status >= 200 && status < 300 && sw.searchMatched != nil {
+			c.SearchSamples++
+			if *sw.searchMatched {
+				c.SearchMatches++
+				if c.LastMatchAt == nil || at.After(*c.LastMatchAt) {
+					c.LastMatchAt = &at
+				}
+			}
+		}
+	}
 }
 
 func (l *requestLog) take() []store.RequestCount {

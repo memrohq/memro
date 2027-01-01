@@ -258,6 +258,7 @@ func (s *Server) Handler() http.Handler {
 	protected("GET /search", s.search)
 	protected("GET /search/temporal", s.searchTemporal)
 	protected("GET /stats/temporal", s.temporalStats)
+	protected("GET /observability/agent", s.agentObservability)
 	protected("GET /analyze/conflicts", s.analyzeConflicts)
 	protected("POST /mee/reason", s.reason)
 	protected("POST /mee/resolve", s.resolve)
@@ -309,6 +310,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /admin/tenants/{id}/{action}", s.adminTenantAction)
 	protected("DELETE /admin/tenants/{id}", s.adminTenantAction)
 	protected("GET /admin/activity", s.adminActivity)
+	protected("GET /admin/activation", s.adminActivation)
 	protected("POST /admin/memory-projects/backfill", s.adminBackfillMemoryProjects)
 	protected("POST /hooks", s.registerHook)
 	protected("GET /hooks/{event_type}", s.getHooks)
@@ -545,11 +547,12 @@ func (s *Server) requireAgent(next http.HandlerFunc) http.Handler {
 		r = r.WithContext(ctx)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		sw := &statusWriter{ResponseWriter: w}
+		started := time.Now()
 		next(sw, r)
 		if sw.status == 0 {
 			sw.status = http.StatusOK
 		}
-		s.requests.record(agent, r, sw.status, time.Now())
+		s.requests.record(agent, r, sw, started, time.Now())
 	})
 }
 
@@ -656,7 +659,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				return Agent{}, nil, http.StatusBadRequest, "Tenant keys must send " + endUserHeader + ": your user's ID (1-128 letters, digits or . _ - : @)"
 			}
 			lookup := s.endUser
-			if r.Pattern == "DELETE /end-user" { // deleting must not create the user first
+			if r.Pattern == "DELETE /end-user" || r.Pattern == "GET /observability/agent" { // reading metrics or deleting must not provision a user
 				lookup = s.store.EndUser
 			}
 			if id, err = lookup(ctx, tenantID, ext); err != nil {
@@ -902,7 +905,8 @@ func (s *Server) cors(next http.Handler) http.Handler {
 
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status        int
+	searchMatched *bool // nil when no successful search result was observed
 }
 
 func (w *statusWriter) WriteHeader(code int) {

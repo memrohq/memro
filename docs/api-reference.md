@@ -40,6 +40,30 @@ Today's usage for the agent.
 `memory_limit` is 0 when there is no limit. `warning` is set when the agent
 passes 80% of it.
 
+### 🔒 `GET /observability/agent?days=7`
+
+Check the authenticated agent identity over 7 (default) or 30 UTC calendar
+days, including today. A tenant key must send `X-Memro-User` for an existing
+end user. Reading metrics never provisions a user. Clients sharing an identity
+share these counts. A launcher’s restricted agent token cannot read them.
+
+- `writes` covers `POST /memory` and `POST /memories/batch`. Each call counts
+  once, including retries and batches. A successful request can reuse an
+  existing memory.
+- `searches` covers `GET /search` and `GET /search/temporal`. Both groups
+  report requests, successes (2xx), client errors (4xx), server errors (5xx),
+  last request time, timed request count and mean handler time in milliseconds
+  across those timed requests. Missing times are null.
+- `with_results`, `empty` and `unknown` split successful searches by outcome.
+  A search with five matches counts once. Older calls without a measurement
+  are unknown. `last_match_at` is the latest observed nonempty search.
+  A result does not prove relevance or use by the agent.
+
+Counts use the existing 90-day request log. They normally lag by five seconds
+and can miss unflushed requests, authentication failures and limits enforced
+before the handler. The report contains no queries, memory contents, client
+strings or memory IDs. Offline-only activity stays on the device.
+
 ### 🔒 `GET /stats/temporal`
 
 ```json
@@ -522,6 +546,7 @@ default tenant and get `403` from all of these.
 | 🔒 `GET /tenant/{id}/api-keys` | The tenant's active keys (no secrets). Owners, admins, platform admins. |
 | 🔒 `DELETE /tenant/{id}/api-keys/{key_id}` | Revokes a tenant key and the webhooks it registered. Owners, admins, platform admins. |
 | 🔒 `DELETE /end-user` | With a tenant key and `X-Memro-User`: deletes that end user, their memories and their files → `204` (`404` if there's no such user). |
+| 🔒 `GET /tenant/{id}/end-users/{agent_id}/observability?days=7` | Same agent report for one end user of this organisation. Requires an owner, admin or authorised platform admin dashboard session. The view is audited. |
 | 🔒 `GET /tenant/{id}/usage/members?month=2026-11` | Usage per end user for a month (default: this one): `{"month", "active_members", "members": [{"user", "agent_id", "metrics", "cost_usd"}], "totals", "cost_usd", "embedding_model"}`. `cost_usd` is an estimate from list prices. The organisation's members, platform admins, or the tenant's own key. No memory content (owners and admins read that with the endpoint below). |
 | 🔒 `GET /tenant/{id}/end-users/{agent_id}/memories?limit=` · `…/graph?limit=` | Owners and admins (and platform admins): one end user's memories (newest, at most 100) or memory graph, read-only. Each view is written to the organisation's audit log (`end_user.memories.view`, `end_user.graph.view`). `404` for anyone not an end user of this organisation (ADR 0030). |
 | 🔒 `GET /orgs` | Dashboard session: the organisations you belong to, `[{"tenant_id", "name", "role"}]`. |
@@ -550,6 +575,7 @@ default tenant and get `403` from all of these.
 | 🔒 `GET /admin/users/{id}` · `GET /admin/tenants/{id}` | Platform admins: everything about a person (agents, keys, sign-ins, organisations, usage by month, audit log) or an organisation (members, invitations, domains, keys, limits, usage by month, audit log). |
 | 🔒 `POST /admin/users/{id}/{action}` · `POST /admin/tenants/{id}/{action}` | Platform admins. `suspend` (body `{"reason"}`), `unsuspend`, `revoke-keys`, and for people `sign-out`. A suspended account's every request gets `403` with `Memro-Account: suspended`. Not for yourself, or for staff. |
 | 🔒 `DELETE /admin/users/{id}` · `DELETE /admin/tenants/{id}` | Platform admins, body `{"confirm": "<email or name>"}`: deletes the person (their own agents' data; `409` while they're an organisation's only owner) or the organisation with all its users' data. Irreversible. |
+| 🔒 `GET /admin/activation?days=30` | Staff dashboard sessions only. Counts non-staff personal signups over 7 (default) or 30 UTC dates. `agent_active` counts users with a successful agent write or search, `saved` counts users with a successful write, and `matched_after_save` requires a later nonempty search by the same identity. The search can return any memory. `day_7_active` counts successful agent usage on UTC day seven among `day_7_eligible` signups whose seventh day has ended. Dashboard traffic is excluded. Agent activity starts when instrumentation ships, so earlier cohorts have incomplete coverage. |
 | 🔒 `GET /admin/activity?action=` | Platform admins: `{"sign_ups", "organisations"}` per day for 30 days, `"queries"` per month, and `"feed"`: the newest 100 audit events, optionally those whose action starts with `action`. |
 
 Platform admins act only through a dashboard session; their API keys and

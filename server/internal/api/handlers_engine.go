@@ -179,6 +179,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Server-Timing", stages+fmt.Sprintf("search;dur=%.1f", float64(time.Since(searchStart).Microseconds())/1000))
 	metrics.SearchesTotal.Inc()
+	recordSearchOutcome(w, len(resp.Results))
 	s.audit(r, a, "memory.search", nil)
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)
 	s.recordUsage(r, a, extension.MetricQueries, 1)
@@ -273,6 +274,7 @@ func (s *Server) searchTemporal(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(tq.Query))
+	recordSearchOutcome(w, len(items))
 	writeJSON(w, http.StatusOK, map[string]any{"results": items, "total": len(items)})
 }
 

@@ -16,7 +16,7 @@ import (
 // view is written to the organisation's audit log, so customers can show
 // their users who looked. Billing and viewer members still see usage only.
 
-// GET /tenant/{id}/end-users/{agent_id}/memories?limit= and …/graph?limit=
+// GET /tenant/{id}/end-users/{agent_id}/memories?limit=, …/graph?limit= or …/observability?days=7
 func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 	tid, _, ok := s.tenantAccess(w, r, store.RoleOwner, store.RoleAdmin)
 	if !ok {
@@ -39,6 +39,12 @@ func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 	switch what {
 	case "memories":
 		res, err = s.store.ListMemories(ctx, agentID, tid, "", "", "", min(max(limit, 1), 100))
+	case "observability":
+		window, ok := observationWindow(w, r)
+		if !ok {
+			return
+		}
+		res, err = s.store.AgentObservability(ctx, tid, agentID, window)
 	case "graph":
 		res, err = s.engine.MemoryGraph(ctx, agentID, tid, limit)
 	default:
@@ -50,7 +56,7 @@ func (s *Server) viewEndUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("view end user", "what", what, "err", err)
-		httpError(w, http.StatusInternalServerError, "Failed to load memories")
+		httpError(w, http.StatusInternalServerError, "Failed to load end-user data")
 		return
 	}
 	// Into the organisation's own audit log, as the viewer's agent.
