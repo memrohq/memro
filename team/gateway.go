@@ -295,58 +295,66 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	out, err := g.memberReply(r, auth, op)
+	switch err {
+	case nil:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	case pairNotSaved:
+		http.Error(w, pairNotSaved.Error(), http.StatusServiceUnavailable)
+	case unavailable:
+		http.Error(w, "no confirmed grant", http.StatusServiceUnavailable)
+	default:
+		deny()
+	}
+}
+
+// Serialize authorization and state changes, then return a detached snapshot.
+// Never hold the membership lock while waiting for a client to read a reply.
+func (g *gateway) memberReply(r *http.Request, auth string, op operation) (reply, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	m := g.members[fingerprint(r.TLS.PeerCertificates[0].Raw)]
+	fp := fingerprint(r.TLS.PeerCertificates[0].Raw)
+	m := g.members[fp]
 	hash := sha256.Sum256([]byte(auth))
 	if g.closed || g.board != nil && g.board.failed || m == nil || !g.now().Before(m.until) || r.Context().Err() != nil {
-		deny()
-		return
+		return reply{}, denied
 	}
 	if subtle.ConstantTimeCompare(hash[:], m.ticket[:]) != 1 {
 		if !m.paired {
 			m.failures++
 			if m.failures >= 3 {
-				delete(g.members, fingerprint(r.TLS.PeerCertificates[0].Raw))
+				delete(g.members, fp)
 			}
 		}
-		deny()
-		return
+		return reply{}, denied
 	}
-	var out reply
 	if !m.paired {
 		if op != (operation{Action: "pair"}) {
-			deny()
-			return
+			return reply{}, denied
 		}
-		// The invitation stays valid until its audit event commits. Never
-		// publish a session ticket the client cannot receive on failure.
+		// The invitation stays valid until its audit event commits.
 		if err := g.record(m, "paired", ""); err != nil {
 			if errors.Is(err, pairNotSaved) {
-				http.Error(w, pairNotSaved.Error(), http.StatusServiceUnavailable)
-				return
+				return reply{}, pairNotSaved
 			}
-			deny()
-			return
+			return reply{}, denied
 		}
-		out = reply{Result: "paired", Ticket: secret()}
+		out := reply{Result: "paired", Ticket: secret()}
 		m.ticket = sha256.Sum256([]byte(out.Ticket))
 		m.paired = true
 		m.until = g.now().Add(lifetime)
-	} else {
-		if op.Seq != m.seq+1 || op.Action == "pair" {
-			deny()
-			return
-		}
-		m.seq = op.Seq
-		out, err = g.execute(m, op)
-		if err != nil || !g.now().Before(m.until) {
-			http.Error(w, "no confirmed grant", 503)
-			return
-		}
+		return out, nil
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(out)
+	if op.Seq != m.seq+1 || op.Action == "pair" {
+		return reply{}, denied
+	}
+	m.seq = op.Seq
+	out, err := g.execute(m, op)
+	if err != nil || !g.now().Before(m.until) {
+		return reply{}, unavailable
+	}
+	return out, nil
 }
 
 func (g *gateway) execute(m *member, op operation) (reply, error) {
