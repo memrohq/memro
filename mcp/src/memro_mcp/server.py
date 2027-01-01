@@ -536,12 +536,11 @@ def _tokens(item: dict) -> int:
 
 
 def _evidence_key(item: dict) -> tuple:
-    # The same observation on two dates can describe two separate events.
+    # A batch can assign different document and creation timestamps to
+    # undated turns. Preserve document dates for display, but only event
+    # times and validity windows distinguish occurrences of the same fact.
     text = " ".join(item.get("content", "").lower().split())
-    document = item.get("document_date")
-    if document == item.get("created_at"):
-        document = None  # default ingestion timestamp, not independent evidence
-    return (text, item.get("event_date") or document,
+    return (text, item.get("event_date"),
             item.get("valid_from"), item.get("valid_until"), item.get("fact_status"),
             item.get("saved_by"), item.get("author"))
 

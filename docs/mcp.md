@@ -97,6 +97,8 @@ order. Increase the budget if you need more detail from a single session.
 Hosted recall includes the event date when available and the document
 date when it differs from the save time. Use the event date to establish
 when something happened. The save time records when Memro learned it.
+A document timestamp alone does not make an identical save a separate
+event. Batch imports can assign that timestamp automatically.
 
 **Memory engine**
 

@@ -248,3 +248,20 @@ def test_long_alternate_cannot_displace_two_sessions():
     budget = (srv._json_bytes(expected) + 3) // 4
     items[2]["content"] = "b" * (2 * srv._json_bytes(items[0]))
     assert srv._fit_budget(items, budget) == expected
+
+
+def test_batch_turn_timestamps_do_not_turn_repeated_saves_into_new_events():
+    # A batch uses one document timestamp and advances created_at per turn.
+    rows = [{**hit(i, content, 0.9), "session_id": f"s{i}",
+             "document_date": f"2026-05-0{i}T09:00:00Z",
+             "created_at": f"2026-05-0{i}T09:00:00.002Z"}
+            for i, content in [(1, "Furnace ready"), (2, "Furnace ready"), (3, "Feeder closed")]]
+    flat, _ = recall(rows, token_budget=500)
+    assert [r["id"] for r in flat] == ["m1", "m3"]
+    assert flat[0]["document_date"] == rows[0]["document_date"]
+    groups = [{"session_id": r["session_id"], "items": [{**r, "matched": True}]} for r in rows]
+    assert srv._fit_context_budget(groups, 500) == [groups[0], groups[2]]
+    # Distinct event times remain evidence even with identical prose.
+    for i, group in enumerate(groups):
+        group["items"][0]["event_date"] = rows[i]["document_date"]
+    assert srv._fit_context_budget(groups, 500) == groups
