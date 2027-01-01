@@ -18,7 +18,7 @@ priv service LocalClient {
 }
 
 // http.listen in the locked http package binds IPv4 loopback only.
-priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Signals } {
     fn serve(port: u16, move dir: str, move token: str, move machine: str,
         move mem: Memory, move settings: Map<str, std.json.Value>) -> u8
         fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
@@ -32,10 +32,54 @@ priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Pol
         settings.insert("machine_id", string(machine))
         if !commit(std.path.join(dir,"local.json"), settings) { return 6 }
         let days = retention_days(number(settings, "handoff_retention_days"))
-        provide { Local(move dir, move token, move machine, move mem, days, pid, bound) } {
-            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+        let host = StoreHost { dir: move dir, token: move token, machine: move machine, pid, bound, days,
+            memory: std.sync.Shared.new_mutex(move mem),
+            inbox: std.sync.Shared.new_mutex(Inbox {}),
+            tickets: std.sync.Shared.new_mutex(BoardTickets {}) }
+        let lane = StorageLane {
+            state: std.sync.Mutex.new<StorageQueue>(StorageQueue {}),
+            wake: std.sync.Mutex.new<http.OffloadWake>(http.OffloadWake.none()),
+            signal: std.sync.Channel.new<u8>(1) }
+        defer {
+            std.sync.Mutex.into_inner<http.OffloadWake>(move lane.wake).release()
+            let _ = std.sync.Mutex.into_inner<StorageQueue>(move lane.state)
+            std.sync.Channel.release(move lane.signal)
+            std.sync.Shared.release_mutex(move host.memory)
+            std.sync.Shared.release_mutex(move host.inbox)
+            std.sync.Shared.release_mutex(move host.tickets)
+        }
+        // Install the watcher before forking so Linux workers inherit the mask.
+        // Windows process termination is abrupt and uses normal crash recovery.
+        if std.os.linux() || std.os.target() is .MacOs {
+            let signals = std.sys.Signals.open([.Term,.Int])?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            provide { DrainOnStop(signals) } { serve_store(listener,lane,host)? }
+        } else {
+            provide { http.Ticker.None } { serve_store(listener,lane,host)? }
         }
         0
+    }
+}
+
+priv layer DrainOnStop(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        if (std.sys.Signals.try_recv(signals) ?? return .Stop) is .Some { return .Stop }
+        .Continue
+    }
+}
+
+priv fn serve_store(listener: std.os.Fd, lane: StorageLane, host: StoreHost)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, http.Ticker }
+    fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let worker: std.tasks.Task<(),std.tasks.NoError> = fork { storage_worker(lane,host) }
+        defer {
+            std.sync.Channel.close(lane.signal)
+            std.tasks.Task.join_ok<()>(move worker)
+        }
+        provide { Local(host), Offload(lane,host), http.Exchange.FromApp, http.SseHub.None, http.PipeLane.None } {
+            http.serve_exchange_on(listener,http.ServeOptions { tick_ms: .Some(25) })?
+        }
     }
 }
 
@@ -122,7 +166,7 @@ pub fn main() -> u8
                 return code
             }
         }
-        provide { LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } {
+        provide { std.sys.Signals.Live, std.tasks.PoolTasks, LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } {
             let status = run()?
             if status == 0 && args.len() == 1 && args[0] == "--init" {
                 std.sys.Stdio.write_out("Try a one-minute handoff in a private workspace with memro-blood tour.\n")?

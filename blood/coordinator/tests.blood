@@ -110,3 +110,28 @@ test "refreshing the board replaces chat for the selected session and keeps bodi
     assert observe(mut b,reply,"",0)
     assert b.chat.len() == 0
 }
+
+test "starting a lease release near its admission deadline does not reset the budget" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /coordination/release HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"lease_id\":\"L\"}")
+    let scan = 0u64
+    match http.next_request(rx.view_of(),mut scan,65536) {
+        .Whole { req: wire } => {
+            let req = http.Request.from_wire(wire,move rx)
+            req.route_id = 3
+            let slot = Option.Some(move req)
+            let q = StorageQueue {}
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            assert enqueue_storage(mut q,conn,mut slot,0)
+            assert take_storage(mut q,STORAGE_NS-1) is .Some
+            assert q.bytes == 0 && q.replies.is_empty()
+            expire_storage(mut q,STORAGE_NS)
+            expire_storage(mut q,STORAGE_NS+1)
+            assert q.replies.len() == 1
+            if q.running is .Some(job) {
+                assert job.answered && job.key == "lease_id" && job.value == "L"
+            } else { assert false }
+        },
+        _ => { assert false },
+    }
+}

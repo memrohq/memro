@@ -13,6 +13,18 @@ Changing the note under the same UUID returns HTTP 409. Omitting the UUID keeps
 the existing behavior of saving a new note. The key lives in the same SQLite
 record, so a crash cannot commit the note separately from its retry key.
 
+## When storage is busy
+
+One worker runs storage requests in order. Up to 32 more requests can wait,
+with a 4 MiB limit on queued request bytes. The eight-second budget starts at
+admission. Health checks stay available while storage is blocked.
+
+* HTTP 503 `queue_full` with `accepted: false` and `Retry-After: 1` means the
+  request never started. This includes requests that expired while waiting.
+* HTTP 503 `outcome_unknown` means the operation may still commit. Check the
+  result using the supplied `save_id`, `claim_id` or `lease_id` when present.
+  A lost reply is also uncertain. Never replay an unkeyed write blindly.
+
 ## Build and verify
 
 Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Node 24 and the official SQLite CLI. From the repository root, on macOS or Linux, run
@@ -28,7 +40,7 @@ export MEMRO_BLOOD_FAULT_BINARY="$out/fault-blood"
 (cd blood/interop && blood pkg fetch && blood --frozen check &&
   blood --frozen run -- "$MEMRO_BLOOD_FAULT_BINARY" &&
   blood --frozen test --engine native --show-output)
-node --test cli/test/local-durability.test.js cli/test/local-fast.test.js
+node --test cli/test/local-durability.test.js cli/test/local-fast.test.js blood/interop/storage-queue.mjs
 ```
 
 Windows uses the same commands with .exe output names. The workflow tests macOS arm64, Linux x86_64 and arm64, and Windows x86_64. Its results are advisory while Blood is pre-alpha. The fault build instruments a temporary copy for tests. Never install it.
