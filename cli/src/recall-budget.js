@@ -33,12 +33,34 @@ export function fitRecallBudget(rows, budget, exceeded = false) {
 
   // Only reserve the warning when something actually has to be omitted.
   remaining = budget * 4 - Buffer.byteLength('{"results":[],"budget_exceeded":true}');
-  const kept = [];
-  for (let i = 0; i < results.length; i++) {
-    const bytes = costs[i] + (kept.length ? 1 : 0);
-    if (bytes > remaining) continue;
-    remaining -= bytes;
-    kept.push(results[i]);
+  const ranked = selectRows(results, costs, remaining, false);
+  if (ranked.sessions.size && results.some(row => row.session_id && !ranked.sessions.has(row.session_id))) {
+    const spread = selectRows(results, costs, remaining, true);
+    // A long row can crowd out several shorter ones. Prefer the original
+    // ranking unless the alternative actually covers more sessions.
+    if (spread.sessions.size > ranked.sessions.size) return spread.page;
   }
-  return { results: kept, budget_exceeded: true };
+  return ranked.page;
+}
+
+function selectRows(results, costs, remaining, diversify) {
+  const sessions = new Set();
+  const kept = new Set();
+  const take = i => {
+    const bytes = costs[i] + (kept.size ? 1 : 0);
+    if (bytes > remaining) return;
+    remaining -= bytes;
+    kept.add(i);
+    if (results[i].session_id) sessions.add(results[i].session_id);
+  };
+  // Let rank 4 displace a repeat at rank 2, but never rank 50. Only
+  // a fitting row covers a session. Emit selected rows in search order.
+  const deferred = [];
+  for (let i = 0; i < results.length; i++) {
+    while (deferred.length && 2 * (deferred[0] + 1) < i + 1) take(deferred.shift());
+    if (diversify && sessions.has(results[i].session_id)) deferred.push(i);
+    else take(i);
+  }
+  for (const i of deferred) take(i);
+  return { sessions, page: { results: results.filter((_, i) => kept.has(i)), budget_exceeded: true } };
 }

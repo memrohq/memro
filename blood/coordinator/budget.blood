@@ -24,6 +24,7 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
     let seen: Set<str> = Set.new()
     let values: Vec<std.json.Value> = []
     let costs: Vec<u64> = []
+    let sessions: Vec<str> = []
     let bytes = "{\"results\":[]}".len()
     for row in rows {
         if (row.get("is_superseded") ?? .Null) == .Bool(true) || !field(row,"superseded_by").is_empty() { continue }
@@ -32,6 +33,7 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
         if !values.is_empty() { bytes += 1 }
         bytes += text.len()
         costs.push(text.len())
+        sessions.push(field(row,"session_id"))
         values.push(std.json.Value.parse(text) ?? return .None)
     }
     let answer = std.json.object()
@@ -44,15 +46,51 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
         answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return .None)
     } else {
         let left = tokens * 4 - extra - "{\"results\":[],\"budget_exceeded\":true}".len()
+        let ranked = select_rows(costs,sessions,left,false)
+        let selected = ranked.kept
+        if ranked.coverage > 0 {
+            let spread = select_rows(costs,sessions,left,true)
+            if spread.coverage > ranked.coverage { selected = spread.kept }
+        }
         let kept: Vec<std.json.Value> = []
         for i in 0..values.len() {
-            let cost = costs[i] + if kept.is_empty() { 0u64 } else { 1u64 }
-            if cost > left { continue }
-            left -= cost
-            kept.push(values[i].clone())
+            if selected[i] { kept.push(values[i].clone()) }
         }
         answer.push("results",std.json.Value.parse(std.json.encode(kept)) ?? return .None)
         answer.push("budget_exceeded",.Bool(true))
     }
     .Some(std.json.ObjectBuilder.finish(move answer))
+}
+
+
+priv struct BudgetRows {
+    kept: Vec<bool>,
+    coverage: u64,
+}
+
+priv fn select_rows(costs: Vec<u64>, sessions: Vec<str>, available: u64, diversify: bool) -> BudgetRows {
+    let left = available
+    // A session repeat at rank r gets another turn at 2r, after
+    // fresh hits at that rank. A distant hit cannot jump the queue.
+    let covered: Set<str> = Set.new()
+    let selected: Vec<bool> = Vec.filled(costs.len(),false)
+    let comma = 0u64
+    let ticks = if diversify { 2*costs.len() } else { costs.len() }
+    for tick in 0..ticks {
+        let rank = tick + 1
+        for backfill in [false,true] {
+            if backfill && (!diversify || rank % 2 != 0) { continue }
+            let i = if backfill { rank/2 - 1 } else { tick }
+            if i >= costs.len() || selected[i] { continue }
+            let session = sessions[i]
+            if diversify && !backfill && covered.contains(session) { continue }
+            let cost = costs[i] + comma
+            if cost > left { continue }
+            left -= cost
+            comma = 1
+            selected[i] = true
+            if !session.is_empty() { let _ = covered.insert(session.clone()) }
+        }
+    }
+    BudgetRows { kept: selected, coverage: covered.len() }
 }
