@@ -122,6 +122,8 @@ export function lightSearch(file, { db, sequences }, idleMs = 60000) {
   refresh();
   fs.watchFile(configFile, { interval: 500, persistent: false }, refresh);
   return {
+    // An external removal can move every subsequent vector to another offset.
+    reload: refresh,
     get indexed() { return current?.indexed || 0; },
     get enabled() { return !!config; },
     get running() { return !!current || stopping.size > 0; },

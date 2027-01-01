@@ -12,7 +12,7 @@ import { openLightStore, sqliteAvailable } from "../src/light-store.js";
 
 // Exercise the real SQLite index, worker, queue and ranking without downloading
 // a model or sending a query to a provider.
-async function fixture(t) {
+async function fixture(t, onFile = () => {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-semantic-"));
   const src = path.join(dir, "src");
   let memory;
@@ -45,8 +45,22 @@ async function fixture(t) {
   fs.writeFileSync(path.join(dir, "light-search.json"), JSON.stringify({ provider: "local", model }));
   const { createLocalMemory } = await import(pathToFileURL(path.join(src, "local.js")));
   memory = createLocalMemory({ file });
+  onFile(file);
   return memory;
 }
+
+test("an external deletion cancels a pending semantic result and its cached predecessor", { skip: !sqliteAvailable() }, async t => {
+  let file;
+  const memory = await fixture(t, value => { file = value; });
+  const query = { query: "bicycle" };
+  assert.equal((await memory.search(query))[1].results[0].id, "pedals");
+  const pending = memory.search({ query: "stall" });
+  const second = openLightStore(file);
+  try { second.db.exec("DELETE FROM notes"); } finally { second.close(); }
+  assert.deepEqual((await memory.search(query))[1].results, []);
+  assert.deepEqual((await pending)[1].results, []);
+  assert.deepEqual((await memory.search(query))[1].results, []);
+});
 
 test("three bursts of 100 distinct semantic requests keep non-keyword matches", { skip: !sqliteAvailable() }, async t => {
   const memory = await fixture(t);
