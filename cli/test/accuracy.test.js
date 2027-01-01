@@ -1,7 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,11 +11,27 @@ import "../test-support/workspace-env.js";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-board-accuracy-"));
 process.env.MEMRO_HOME = process.env.HOME = home;
 process.env.USERPROFILE = home;
+// Detached scanners cannot inherit this process's fetch mock and may outlive
+// the fixture. Conflict scheduling is exercised in conflicts.test.js.
+process.env.MEMRO_DISABLE_CONFLICT_SCAN = "1";
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: false }));
 
-const { handle } = await import("../src/hook.js");
+const { flushReports, handle } = await import("../src/hook.js");
+const { drainSymbolScans } = await import("../src/symbol-status.js");
+
+// The fixture belongs to the file, even when only the sampler test runs.
+after(async () => {
+  try {
+    await flushReports();
+    await drainSymbolScans();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    assert.equal(fs.existsSync(home), false, "board accuracy fixture survived teardown");
+  }
+});
+
 const { createCoordinator } = await import("../src/local.js");
 const { readState, writeState } = await import("../src/status.js");
 const { observeHerdrState, tallyAccuracy } = await import("../test-support/board-accuracy-live.mjs");
@@ -84,6 +100,7 @@ test("scripted Claude and Codex sessions match board reality within 30 seconds",
     stage = "Claude start";
     await handle({ hook_event_name: "UserPromptSubmit", session_id: "claud001", cwd: repo, prompt: "Ship the board" }, cfg, "claude-code");
     let status = await waitFor(claude, (s) => s.state === "working" && s.task === "Ship the board");
+    assert.ok(!readState(claude).conflict_tool_scan_at, "mock board must not detach a conflict worker");
     assert.equal(status.workspace.verified, false, "plain terminal identity is never trusted for wake actions");
 
     stage = "Claude step";
@@ -124,6 +141,5 @@ test("scripted Claude and Codex sessions match board reality within 30 seconds",
     assert.equal(crashed.status.state, "crashed");
   } finally {
     os.hostname = originalHostname;
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });
