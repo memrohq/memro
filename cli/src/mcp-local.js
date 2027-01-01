@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
 import { filteredRecall } from "./memory-context.js";
 import { fitSearchBudget } from "./recall-budget.js";
 export { fitRecallBudget } from "./recall-budget.js";
@@ -153,17 +154,11 @@ async function request(route, body, budget) {
   if (route === "/memory" && body.content.length > memoryMaxChars && local.memoryMaxChars !== memoryMaxChars) {
     throw Error("Restart the updated local coordinator before saving this long Unicode memory.");
   }
-  const res = await fetch(local.url + route, {
+  const res = await coordinatorFetch(local.url + route, {
     method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(30000),
     headers: { Authorization: "Bearer " + local.token, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
-  });
-  if (res.status === 503 && (route === "/memory" || route.startsWith("/search?"))) {
-    const detail = await res.json().catch(() => null);
-    if (detail?.code === "sqlite_required") {
-      throw Error("Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run memro local off and memro local on when agents are idle.");
-    }
-  }
+  }, route, body);
   if (!res.ok) throw Error("Local coordinator returned " + res.status);
   if (semantic) {
     const data = await res.json();
@@ -173,16 +168,14 @@ async function request(route, body, budget) {
     }
     return data;
   }
-  return responseData(route, res);
+  return responseData(route, res, body);
 }
 
-async function responseData(route, res) {
-  if (route !== "/memory") return res.json();
-  const data = await res.json().catch(() => null);
-  if (typeof data?.id !== "string" || !data.id.trim()) {
-    throw Error("Could not confirm the save. Check recall before retrying.");
+async function responseData(route, res, body) {
+  if (route === "/memory" || (body && (route === "/coordination/claim" || route === "/coordination/release"))) {
+    return checkReceipt(route, body, await res.json().catch(() => null));
   }
-  return data;
+  return res.json();
 }
 
 function validate(name, args, available) {
