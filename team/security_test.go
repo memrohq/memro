@@ -92,7 +92,9 @@ func TestInvitationAndTicket(t *testing.T) {
 	if _, err := a.send("release", "file"); err == nil {
 		t.Fatal("sequence replayed")
 	}
-	g.revoke("ada")
+	if got, err := g.revoke("ada"); err != nil || got != "revoked" {
+		t.Fatal(got, err)
+	}
 	code = issue()
 	fresh := pair()
 	if _, err := a.send("release", "file"); err == nil {
@@ -231,7 +233,9 @@ func TestHostLocksFiveDeviceRoster(t *testing.T) {
 	if _, err := paired[0].send("release", "unowned"); err == nil {
 		t.Fatal("revoked device retained access")
 	}
-	g.setLocked(false)
+	if _, err := g.setLocked(false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := connect(g.addr, g.project, pending, invite); err == nil {
 		t.Fatal("unlock restored a cancelled invitation")
 	}

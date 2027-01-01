@@ -71,6 +71,13 @@ func TestFailedRevokeStillReleasesClaims(t *testing.T) {
 			if err := g.enrollmentCommand(&output, "revoke", "desk"); err == nil || output.Len() != 0 {
 				t.Fatalf("expected failure, got %q, %v", output.String(), err)
 			}
+			g.mu.Lock()
+			members := len(g.members)
+			_, reserved := g.board.running["form"]
+			g.mu.Unlock()
+			if members != 0 || reserved {
+				t.Fatalf("revoked device remained on board: members=%d reserved=%v", members, reserved)
+			}
 			if _, err := device.send("board", ""); err == nil {
 				t.Fatal("access survived failed checkpoint")
 			}

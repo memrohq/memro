@@ -60,7 +60,9 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 				people[owner+"2"] = addDevice(t, host, cert, owner, owner+"-second")
 			}
 		}
-		host.setLocked(true)
+		if _, err := host.setLocked(true); err != nil {
+			t.Fatal(err)
+		}
 		return host, people, func() { srv.Close(); closeBoard() }
 	}
 	g, people, stop := start()
