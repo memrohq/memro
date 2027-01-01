@@ -337,3 +337,41 @@ test("appending to a warm snapshot matches a fresh ranking through corrections a
   add({ id: "import", content: "invoice", created_at: "2025" });
   check();
 });
+
+test("two subject words in a connector title outweigh the same words in passing without changing hook coverage", () => {
+  const item = (id, title, body) => ({ id, project_id: "cart", created_at: "2026-01-01T00:00:00.000Z",
+    content: "[GitHub store/cart#" + id + " · " + title + "]\nPull request · State: merged\n" + body });
+  const items = [item("11", "Release checklist", "Invoice rounding"), item("12", "Invoice rounding", "Release checklist"),
+    { ...item("13", "Invoice rounding", "Invoice rounding"), project_id: "other" },
+    { ...item("14", "Invoice rounding", "Invoice rounding"), is_superseded: true }];
+  const index = createSearch({ immutable: true });
+  for (const semantic of [undefined, items.map(() => 0.75)]) {
+    const options = { project: "cart", semantic, explain: true };
+    const hits = index.rank(items, "What is invoice rounding?", options);
+    assert.deepEqual(hits.map(r => r.id), ["12", "11"]);
+    assert.equal(hits[0].similarity, hits[1].similarity);
+    assert.deepEqual(hits[0].matched, hits[1].matched);
+    assert.equal(index.rank(items, "invoice rounding", options)[0].id, "11");
+    assert.equal(index.rank(items, "What is rounding?", options)[0].id, "11");
+    assert.equal(index.rank(items, "What is the release checklist?", options)[0].id, "11");
+  }
+});
+
+test("repeated passage ranking stays fresh across corrections, edits, queries and cache eviction", () => {
+  const index = createSearch();
+  const rows = Array.from({ length: 560 }, (_, i) => ({ id: String(i), content: "module" + i + " invalidates cached receipts" }));
+  const check = query => {
+    const opts = { limit: 3, explain: true };
+    assert.deepEqual(index.rank(rows, query, opts), createSearch().rank(rows, query, opts));
+  };
+  for (let i = 0; i < rows.length; i += 20) {
+    const group = rows.slice(i, i + 20).map(r => "module" + r.id);
+    check("What about " + group.join(" ") + "?");
+  }
+  check("What invalidates cached receipts for module0?");
+  rows[0].content = "User: Keep module0 local\nAssistant: Consider cached receipts";
+  rows[1].is_superseded = true;
+  check("What did I say about module0 and cached receipts?");
+  index.forget();
+  check("What about local receipts?");
+});
