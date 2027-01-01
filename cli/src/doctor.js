@@ -28,7 +28,8 @@ export function readServer(file) {
   if (!entry) return null;
   const args = Array.isArray(entry.command) ? entry.command.slice(1) : entry.args;
   if (Array.isArray(args) && args.some(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs")) {
-    return { offline: true, auth: {}, ...(args.includes("--tools=lite") && { profile: "lite" }) };
+    const command = Array.isArray(entry.command) ? entry.command[0] : entry.command;
+    return { offline: true, auth: {}, stdio: { command, args }, ...(args.includes("--tools=lite") && { profile: "lite" }) };
   }
   const url = entry.url || entry.serverUrl || entry.httpUrl || entry.args?.find((a) => /^https?:\/\//.test(a));
   return { url, auth: parseAuth(entry.headers?.Authorization || entry.env?.MEMRO_AUTH) };
@@ -44,8 +45,18 @@ function readCodex(text) {
     body.push(l);
   }
   const launcher = body.find(line => /^\s*args\s*=.*memro-mcp\.mjs"/.test(line));
-  if (launcher) return { offline: true, auth: {}, ...(launcher.includes('"--tools=lite"') && { profile: "lite" }) };
   const value = (re) => body.join("\n").match(re)?.[1];
+  if (launcher) {
+    // The installer writes JSON-compatible TOML. Keep recognizing hand-edited
+    // launchers for doctor, but only verify an exact command and argument list.
+    let stdio;
+    try {
+      const command = JSON.parse(value(/^\s*command\s*=\s*(.+)$/m));
+      const args = JSON.parse(launcher.slice(launcher.indexOf("=") + 1));
+      stdio = { command, args };
+    } catch { /* Not the generated format. */ }
+    return { offline: true, auth: {}, stdio, ...(launcher.includes('"--tools=lite"') && { profile: "lite" }) };
+  }
   const env = value(/^\s*bearer_token_env_var\s*=\s*"([^"]+)"/m);
   return {
     url: value(/^\s*url\s*=\s*"([^"]+)"/m),

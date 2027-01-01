@@ -49,6 +49,10 @@ function offlineHome(t) {
   fs.writeFileSync(path.join(tools, "codex.cmd"), "@echo off\r\n");
   const env = { PATH: tools + path.delimiter + path.dirname(process.execPath), HOME: home, USERPROFILE: home, MEMRO_HOME: home,
     CODEX_HOME: path.join(home, ".codex"), SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT };
+  // The isolated PATH must still let Node launch cmd.exe for the Windows shim.
+  if (process.platform === "win32") {
+    env.ComSpec = path.join(process.env.SystemRoot, "System32", "cmd.exe");
+  }
   const run = (...args) => execFileSync(process.execPath, [bin, ...args],
     { env, cwd: home, encoding: "utf8", timeout: 30000 });
   return { env, run };
@@ -335,7 +339,8 @@ test("Light reconnect discloses saved providers without starting them or printin
   const dir = path.join(env.HOME, ".memro");
   const first = run("connect", "--offline", "--client", "codex");
   assert.match(first, /keyword search/);
-  assert.match(first, /embeddings status/);
+  assert.match(first, /Configuration verified/);
+  assert.doesNotMatch(first, /Local demo|memro-cli (tour|remember|recall|embeddings status)|★/);
   assert.match(first, /run \/hooks once/);
   const settings = path.join(dir, "light-search.json");
   for (const [provider, label] of [["openai", "OpenAI"], ["voyage", "Voyage AI"]]) {

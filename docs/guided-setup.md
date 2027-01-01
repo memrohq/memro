@@ -1,6 +1,6 @@
 # Set up Memro and try a handoff
 
-Run `npx memro-cli@latest connect` in a terminal. On a new machine, choose **Quick start on this computer** for all projects, keyword search and all three features. There is no account or model download. Check the detected tools, then review the settings. Choose **Set up and try a handoff** to practice immediately.
+Run `npx memro-cli@latest connect` in a terminal. On a new machine, choose **Quick start on this computer** for all projects, keyword search and all three features. There is no account or model download. Check the detected tools, then review the settings. Choose **Set up Memro** to apply the settings. Setup checks the saved configuration without creating sample memories.
 
 To customize the setup, choose **Only on this computer** or **Memro Cloud**. Select all projects or run inside a repository to select only that project. Use Space to change checkboxes, Enter to continue, and Left or Backspace to revisit an answer. Cancel at review to leave tool configuration unchanged.
 

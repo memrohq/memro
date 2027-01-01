@@ -37,10 +37,10 @@ searches may go to that provider for embeddings. Run
 `npx memro-cli embeddings use keywords` to switch to local keyword search.
 Check the selection and index coverage with `npx memro-cli embeddings status`.
 
-The first offline setup runs a temporary demo. It saves a note, reopens
-the store, finds the note and shows two simulated agents taking turns on
-a file. The demo uses isolated data and removes it afterwards. Run
-`npx memro-cli demo` to try it separately without configuring any tools.
+Setup checks the saved tool configuration and installed hooks without
+creating sample memories. Restart your tools to load Memro. To try an
+isolated example separately, run `npx memro-cli demo` for memory and file
+coordination or `npx memro-cli tour` for a guided handoff.
 
 To install with no network at all, copy the repository's `cli/` folder
 to a computer with Node.js 18 or newer. From the folder containing `cli/`, run

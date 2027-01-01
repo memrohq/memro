@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
@@ -20,7 +21,7 @@ import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProjec
 import { contractCheck, encodePlan, normalizePlanPaths, planFileOrder, planLeaseIdentity, planAdvice, planRepoKey, planRoots } from "./plan.js";
 import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetween } from "./conflicts.js";
 import { conversationID } from "./conversation-id.js";
-import { features, setupReview, practiceHandoff } from "./setup-review.js";
+import { features, setupReview } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
 import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
@@ -45,8 +46,6 @@ const ENVIRONMENTS = {
 
 const CREDENTIALS = () => path.join(memroHome(), ".memro", "credentials.json");
 const SSH_SESSION = () => path.join(memroHome(), ".memro", "ssh-session.json");
-
-const CONNECT_STAR = "★ If Memro helps, star it on GitHub: github.com/memrohq/memro";
 
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
@@ -981,9 +980,46 @@ export function toolsIn(file) {
 // A connect step that asks its own question again.
 const AGAIN = Symbol("again");
 
-// Codex runs new hooks only after the person approves them once (#568).
 const codexHooksNote = (hooked, mode) =>
   hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable " + (mode === "messages" ? "messages." : "coordination.")] : [];
+
+// One receipt per local profile across tools, worktrees and reconnects.
+// Exclusive creation also prevents simultaneous setups from asking twice.
+function inviteStar() {
+  try {
+    fs.writeFileSync(path.join(memroHome(), ".memro", "connect-star-shown"), "", { flag: "wx", mode: 0o600 });
+  } catch { return; } // Already shown or state unavailable. Setup still succeeded.
+  process.stdout.write(ui.c.dim("   ★ A GitHub star helps more developers like you discover Memro.\n     https://github.com/memrohq/memro") + "\n\n");
+}
+
+function connectSummary(opts, interactiveSetup, clean) {
+  const hooked = new Set();
+  return {
+    hooked,
+    warn(message) {
+      clean = false;
+      ui.warn(message);
+    },
+    finish(count, targets) {
+      if (!count) {
+        if (targets.length) ui.report("Run npx memro-cli doctor for details.");
+        return ui.outro("No tool was configured.");
+      }
+      const verified = clean && count === targets.length;
+      ui.gap();
+      if (verified) ui.ok("Configuration verified");
+      else ui.report("Setup needs attention. Run npx memro-cli doctor for details.");
+      // Static next steps and links must remain readable on narrow terminals.
+      const restart = count === targets.length && count <= 3
+        ? new Intl.ListFormat("en").format(targets.map(c => c.name))
+        : count === 1 ? "the configured tool" : "your configured tools";
+      ui.report(ui.c.bold(`Restart ${restart} to load Memro.`));
+      for (const note of codexHooksNote(hooked, opts.hookMode)) ui.report(note);
+      ui.outro(verified ? "Setup complete." : "Review the warnings above.");
+      if (verified && interactiveSetup) inviteStar();
+    },
+  };
+}
 
 // A locked or unavailable keychain still belongs to a configured account.
 // Never replace the reference just because the key itself couldn't be read.
@@ -998,12 +1034,12 @@ function keepAccount(opts) {
   return ui.outro("Account settings kept.");
 }
 
-async function importProjectRules(opts, cwd, creds) {
+async function importProjectRules(opts, cwd, creds, warn) {
   if (!opts.importRules || !opts.memory) return;
   const root = resolveProjectRoot(cwd);
-  if (isHomeOrRoot(root) || !fs.existsSync(path.join(root, ".git"))) return ui.warn("Rules import needs a Git repository.");
+  if (isHomeOrRoot(root) || !fs.existsSync(path.join(root, ".git"))) return warn("Rules import needs a Git repository.");
   const project = creds ? repoIdentity(root) : projectOf(root);
-  if (!project) return ui.warn("No project identity. Skipped importing rules.");
+  if (!project) return warn("No project identity. Skipped importing rules.");
   const { importRules } = await import("./import-rules.js");
   const count = await importRules({ root, home: memroHome(), project,
     destination: creds ? [opts.api, creds.agent_id] : "local",
@@ -1019,61 +1055,41 @@ async function importProjectRules(opts, cwd, creds) {
 }
 
 /** The local MCP server and optional hooks share one machine coordinator. */
-async function connectOffline(opts, { targets, scope, cwd, quick }) {
+async function connectOffline(opts, { targets, scope, cwd, summary }) {
   const existing = readCredentials(CREDENTIALS(), false);
   if (hasAccountKey(opts, existing)) return keepAccount(opts);
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
-  const hooked = new Set();
-  const ok = installLocalTools(opts, { targets, scope, cwd, hooked });
-  if (ok || !targets.length) await importProjectRules(opts, cwd);
+  const ok = installLocalTools(opts, { targets, scope, cwd, ...summary });
+  if (ok || !targets.length) await importProjectRules(opts, cwd, null, summary.warn);
   ui.gap();
-  if (!existing && !opts.startTour && opts.hookMode !== "messages" && (ok || !targets.length)) {
-    try { await (await import("./demo.js")).demo(opts); }
-    catch (error) { ui.warn(`Local demo failed. ${error.message} Run \`memro doctor\` for help.`); }
-    ui.gap();
-  }
   ui.line(ui.c.dim("No Memro account required."));
   if (opts.memory) {
     const { lightSetupSummary } = await import("./light-search.js");
-    const { label, disclosure } = lightSetupSummary(memoryFile());
-    ui.line(label);
+    const { label, disclosure, invalid } = lightSetupSummary(memoryFile());
+    if (invalid) summary.warn(label);
+    else ui.report(label);
     if (disclosure) {
-      // This disclosure must wrap in narrow terminals, never be clipped.
-      process.stdout.write(ui.bar() + "  " + disclosure + "\n");
+      ui.report(disclosure);
       ui.line("To keep search local, switch to keywords");
       ui.command("npx memro-cli embeddings use keywords");
     }
-    ui.line("Try a real project decision");
-    ui.command('npx memro-cli remember "<decision and why>"');
-    ui.command('npx memro-cli recall "<topic>"');
-    ui.line("Check indexing with `npx memro-cli embeddings status`.");
   }
-  if (hooked.size && opts.hookMode !== "messages") ui.line("View agents and file claims with `npx memro-cli agents`.");
-  if (quick) {
-    ui.line("Optional search by meaning · one-time model download");
-    ui.command("npx memro-cli embeddings use local --model bge-small-en-v1.5");
-  }
-  if (ok || !targets.length) await practiceHandoff(opts.startTour, ui);
-  ui.line("Change setup with `npx memro-cli connect`.");
-  if (!targets.length) return ui.outro("Local memory is ready. No tools detected.");
-  return ui.outro(ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "No tool was configured.",
-    ...(ok ? [...codexHooksNote(hooked, opts.hookMode), CONNECT_STAR] : []));
+  if (!targets.length) return ui.outro("No tools detected.");
+  summary.finish(ok, targets);
 }
 
-function setupBoardCommand(c, scope, cwd, width) {
+function setupBoardCommand(c, scope, cwd, warn) {
   if (!BOARD_COMMAND_TARGETS[c.id]) return;
   try {
     const cmd = installBoardCommand({ scope, cwd, tool: c.id });
-    const slash = c.id === "codex" ? "$memro" : "/memro";
-    const what = cmd.status === "kept-own" ? `kept your custom ${slash} command` : `live board command (${slash})`;
-    ui.ok("".padEnd(width), `${formatPath(cmd.file, scope, cwd)}  ${what}`);
+    if (cmd.status === "kept-own") ui.report(`Kept your custom command in ${formatPath(cmd.file, scope, cwd)}.`);
   } catch (err) {
-    ui.warn(`Could not install the board command for ${c.name}. ${err.message}`);
+    warn(`Could not install the board command for ${c.name}. ${err.message}`);
   }
 }
 
-function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set() }) {
+function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set(), warn = ui.warn }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
   const stdio = opts.memory && installLocalMCP({ preserveBuild: opts.quickstart });
@@ -1081,7 +1097,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
     try {
       const existing = opts.memory || preserveRemote ? readServer(c.file(scope, cwd)) : null;
       if (preserveRemote && existing && !existing.offline) {
-        ui.warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
+        warn(c.name + " already has a remote Memro connection. Leaving it unchanged.");
         continue;
       }
       const register = opts.hooks && HOOK_TARGETS[c.id] && !(opts.hookMode === "messages" && c.id === "windsurf");
@@ -1090,7 +1106,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         const health = checkHooks({ scope, cwd, tool: c.id });
         if (health.configured) hooked.add(c.id);
         else {
-          ui.warn(`${c.name} · ${health.problem || "hooks are unavailable"}. Automatic coordination is off.`);
+          warn(`${c.name} · ${health.problem || "hooks are unavailable"}. Automatic coordination is off.`);
           if (!opts.memory) continue;
         }
       }
@@ -1102,7 +1118,10 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
         const autoLite = opts.hookMode !== "messages" && !preserveRemote && !existing && hooked.has(c.id) && coordinates;
         const keepLite = existing?.profile === "lite" && (!register || hooked.has(c.id));
         lite = opts.tools ? opts.tools === "lite" : keepLite || autoLite;
-        c.add({ stdio: lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio }, { scope, cwd });
+        const launcher = lite ? { ...stdio, args: [...stdio.args, "--tools=lite"] } : stdio;
+        c.add({ stdio: launcher }, { scope, cwd });
+        const saved = readServer(c.file(scope, cwd));
+        if (!isDeepStrictEqual(saved?.stdio, launcher)) throw Error("Could not verify the local MCP configuration.");
       }
       const file = opts.memory && opts.instructions && c.rules?.(scope, cwd);
       if (file) {
@@ -1113,7 +1132,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
       const kind = opts.hookMode === "messages" ? "messages" : "coordination";
       const what = !opts.memory ? "Local " + kind : hooked.has(c.id) ? "Local memory and " + kind : "Local memory";
       ui.ok(c.name.padEnd(width), what + (lite ? " · Lite" : ""));
-      setupBoardCommand(c, scope, cwd, width);
+      setupBoardCommand(c, scope, cwd, warn);
     } catch (err) {
       ui.fail(c.name.padEnd(width), err.message);
     }
@@ -1128,6 +1147,7 @@ async function connect(opts) {
     const api = opts.apiExplicit ? opts.api : savedAPI;
     return connectSSH(opts, { api, token: personToken(api), requestFn: request });
   }
+  const interactiveSetup = interactive() && !opts.yes && !process.env.CI;
   // A new machine chooses between this computer and an account (#571).
   if (opts.offline && interactive() && !opts.clients) opts.yes = true;
   const ask = interactive() && !opts.yes && !opts.clients;
@@ -1252,7 +1272,8 @@ async function connect(opts) {
         ui.warn("Choose a tool with hooks for the selected features.");
         return AGAIN;
       }
-      if (opts.hooks && supported.length !== targets.length) {
+      answers.unsupportedHooks = opts.hooks && supported.length !== targets.length;
+      if (answers.unsupportedHooks) {
         ui.warn("These tools cannot use the selected hooks: " + targets.filter(c => !supported.includes(c)).map(c => c.name).join(", "));
       }
       if (!opts.memory) targets = supported;
@@ -1265,10 +1286,9 @@ async function connect(opts) {
       }
       const action = await pickOne([
         { label: "Set up Memro", value: "setup" },
-        { label: "Set up and try a handoff", hint: "One minute in a temporary workspace", value: "tour" },
+        { label: "Go back", value: "back" },
       ], { title: "Review setup", back: true });
-      if (action && action !== BACK) opts.startTour = action.value === "tour";
-      return action;
+      return action?.value === "back" ? BACK : action;
     }, { asks: true }),
   ].filter(Boolean);
   // Back returns to the last question actually asked; steps a flag answered rerun silently.
@@ -1279,21 +1299,22 @@ async function connect(opts) {
     i = result === BACK ? previous(i) : result === AGAIN ? i : i + 1;
   }
   if (!opts.memory && !opts.hooks) return ui.cancelled("Nothing selected. Nothing changed.");
+  // Only the confirmed selection counts, even after going back in the wizard.
+  const summary = connectSummary(opts, interactiveSetup, !answers.unsupportedHooks);
   // Set up anyway, since the config works once the tool is fixed, but say so now.
   for (const c of targets) {
     const problem = startProblem(c.id);
-    if (problem) ui.warn(problem);
+    if (problem) summary.warn(problem);
   }
   if (!opts.memory) {
     // Coordination runs in hooks: a tool without them would get nothing.
     const skipped = targets.filter((c) => !HOOK_TARGETS[c.id]);
     if (skipped.length && opts.clients) throw new Error(`${skipped.map((c) => c.name).join(", ")} can't coordinate without memory: ${skipped.length === 1 ? "it has" : "they have"} no hooks.`);
-    if (skipped.length) ui.warn(`Skipping ${skipped.map((c) => c.name).join(", ")}: coordination needs hooks, which ${skipped.length === 1 ? "it doesn't" : "they don't"} have.`);
+    if (skipped.length) summary.warn(`Skipping ${skipped.map((c) => c.name).join(", ")}: coordination needs hooks, which ${skipped.length === 1 ? "it doesn't" : "they don't"} have.`);
     targets.splice(0, targets.length, ...targets.filter((c) => HOOK_TARGETS[c.id]));
   }
   // Coordination only with no tool to coordinate: stop before any sign-in or key.
   if (targets.length === 0 && (!opts.yes || !opts.memory)) return ui.cancelled("No tools selected. Nothing changed.");
-  const localHooks = new Set();
   if (answers.setup) {
     // Another session may have connected while these prompts were open.
     if (opts.offline && !localServer && hasAccountKey(opts, readCredentials(CREDENTIALS(), false))) return keepAccount(opts);
@@ -1302,12 +1323,10 @@ async function connect(opts) {
       const { runLocalUp } = await import("./local-stack.js");
       const { message, installed } = await runLocalUp({
         targets, scope, cwd, embeddings: answers.setup.embeddings,
-        install: options => installLocalTools(opts, { ...options, hooked: localHooks }), notify: message => ui.warn(message),
+        install: options => installLocalTools(opts, { ...options, ...summary }), notify: summary.warn,
       });
       ui.line(message);
-      if (installed) await practiceHandoff(opts.startTour, ui);
-      return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-        ...(installed ? codexHooksNote(localHooks, opts.hookMode) : []));
+      return summary.finish(installed, targets);
     }
     const { configureLight } = await import("./light-search.js");
     const root = path.dirname(memoryFile());
@@ -1318,18 +1337,16 @@ async function connect(opts) {
     } catch (error) {
       if (config.provider !== "local") throw error;
       await configureLight(root, { provider: "keywords" });
-      ui.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
+      summary.warn("Local model unavailable. Keyword search is enabled. Run connect again to retry.");
     }
   }
   // A running stack has local credentials. Shortcuts and coordination-only
   // setup skip the search picker, but must still stay on this machine.
   if (localServer) {
-    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, hooked: localHooks });
-    if (installed) await practiceHandoff(opts.startTour, ui);
-    return ui.outro(installed ? "Restart configured tools to load local Memro." : "No tool was configured.",
-      ...(installed ? codexHooksNote(localHooks, opts.hookMode) : []));
+    const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, ...summary });
+    return summary.finish(installed, targets);
   }
-  if (opts.offline) return connectOffline(opts, { targets, scope, cwd, quick: answers.quick });
+  if (opts.offline) return connectOffline(opts, { targets, scope, cwd, summary });
 
   // Project files may already be tracked. Refuse inline credentials before
   // signing in or moving offline memories, even with --yes.
@@ -1344,7 +1361,7 @@ async function connect(opts) {
       const reason = skipped.map((c) => c.name).join(", ") + " would store your API key in project files. Use machine-wide setup or explicitly allow this with --inline-project-key.";
       targets = targets.filter((c) => c.supportsEnvKey);
       if (!targets.length) throw new Error(reason);
-      ui.warn("Skipped " + reason);
+      summary.warn("Skipped " + reason);
     }
   }
 
@@ -1423,13 +1440,17 @@ async function connect(opts) {
   const gitTracked = scope === "project" && isGitTracked(cwd);
   let ok = 0;
   let usedEnvKey = false;
-  const hooked = new Set();
+  const { hooked, warn } = summary;
   for (const c of targets) {
     try {
       const envKey = Boolean((projectEnv || opts.envKey) && c.supportsEnvKey);
       if (opts.memory) {
-        c.add({ ...conn, envKey, mcpUrl: withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd))) }, { scope, cwd });
-        ok++;
+        const mcpUrl = withSession(conn.mcpUrl, c.id, opts.tools || toolsIn(c.file(scope, cwd)));
+        c.add({ ...conn, envKey, mcpUrl }, { scope, cwd });
+        const saved = readServer(c.file(scope, cwd));
+        if (saved?.url !== mcpUrl || !(envKey ? saved.auth.env === KEY_ENV : saved.auth.key === conn.apiKey)) {
+          throw Error("Could not verify the saved MCP configuration.");
+        }
         usedEnvKey ||= envKey;
       }
       const configFile = c.file(scope, cwd);
@@ -1440,26 +1461,24 @@ async function connect(opts) {
         try {
           if (allowMemoryTools({ scope, cwd }).length) ui.line(ui.c.dim(`${"".padEnd(width + 3)}remember and recall run without a permission prompt (permissions.allow)`));
         } catch (err) {
-          ui.line(ui.c.dim(`${"".padEnd(width + 3)}couldn't pre-approve remember and recall: ${err.message}`));
+          warn(`Could not pre-approve remember and recall: ${err.message}`);
         }
       }
       if (opts.memory && c.id === "codex" && scope === "project" && !codexTrusts(c.file("user", cwd), cwd)) {
         ui.line(ui.c.dim(`${"".padEnd(width + 3)}Codex reads it once you open Codex in this folder and trust it`));
       }
-      setupBoardCommand(c, scope, cwd, width);
+      setupBoardCommand(c, scope, cwd, warn);
       if (HOOK_TARGETS[c.id] && opts.hooks && !(opts.hookMode === "messages" && c.id === "windsurf")) {
         // The hook reads $MEMRO_API_KEY or the saved key, never a --key passed here.
         if (opts.key && !envKey && process.env.MEMRO_API_KEY !== opts.key && loadCredentials()?.api_key !== opts.key) {
-          ui.warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
+          warn("Agent reporting needs the same key in MEMRO_API_KEY or saved Memro credentials.");
         } else {
           const file = installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode });
+          const health = checkHooks({ scope, cwd, tool: c.id });
+          if (!health.configured) throw Error(health.problem || "Could not verify hooks.");
           hooked.add(c.id);
-          if (!opts.memory) {
-            ok++;
-            usedEnvKey ||= envKey;
-          }
-          const trust = c.id === "codex" ? " · trust new or changed entries in Codex with /hooks" : "";
-          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.hookMode === "messages" ? "messages" : opts.memory ? "agent reporting" : "coordination"}${trust}`);
+          if (!opts.memory) usedEnvKey ||= envKey;
+          ui.ok((opts.memory ? "" : c.name).padEnd(width), `${formatPath(file, scope, cwd)}  ${opts.hookMode === "messages" ? "messages" : opts.memory ? "agent reporting" : "coordination"}`);
         }
       }
       if (opts.memory && opts.instructions && c.rules) {
@@ -1470,27 +1489,22 @@ async function connect(opts) {
           ui.ok("".padEnd(width), `${formatPath(rulesFile, scope, cwd)}  ${what}`);
         }
       }
+      if (opts.memory || hooked.has(c.id)) ok++;
     } catch (err) {
       ui.fail(c.name.padEnd(width), err.message);
     }
   }
   if (ok && opts.memory) ui.line(memoryLine(scope, cwd));
-  if (ok && creds?.api_key) await importProjectRules(opts, cwd, creds);
-  if (ok) {
-    await practiceHandoff(opts.startTour, ui);
-    ui.line("Change setup with `npx memro-cli connect`.");
-  }
-  ui.gap();
+  if (ok && creds?.api_key) await importProjectRules(opts, cwd, creds, warn);
   if (usedEnvKey) {
-    ui.line(`Set ${KEY_ENV} to your Memro key in your shell profile before starting those tools`);
-    ui.line(ui.c.dim("Use a key from the dashboard. Keep it out of the repository."));
+    if (process.env[KEY_ENV] !== conn.apiKey) {
+      warn(`Set ${KEY_ENV} to your Memro key before starting those tools.`);
+    }
+    ui.report(ui.c.dim("Keep your Memro key in your shell profile and out of the repository."));
     ui.gap();
   }
-  ui.outro(
-    ok ? `Done. Restart ${ok === 1 ? "the tool" : "your tools"} to load Memro.` : "Nothing was configured.",
-    "Manage or revoke the key in the dashboard → API keys.",
-    ...(ok ? [...codexHooksNote(hooked, opts.hookMode), CONNECT_STAR] : []),
-  );
+  if (ok) ui.line(ui.c.dim("Manage or revoke the key in the dashboard → API keys."));
+  summary.finish(ok, targets);
 }
 
 /** Which memory agents in `cwd` use. "Only this project" pins it, so the choice also keeps the memory apart. */

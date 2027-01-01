@@ -53,7 +53,10 @@ def trial(home, cancel):
     try:
         installed = subprocess.run(command + setup, cwd=home, env=env, timeout=25, check=True,
                                    capture_output=True, encoding="utf8")
-        assert ("memro-cli tour" if ENGINE == "node" else "memro-blood tour") in installed.stdout
+        if ENGINE == "node":
+            assert "Configuration verified" in installed.stdout and "Local demo" not in installed.stdout, installed.stdout
+        else:
+            assert "memro-blood tour" in installed.stdout
         profile = home / ".memro"
         saved = (profile / "local.json").read_bytes()
         stage("setup", "choice")

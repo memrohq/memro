@@ -36,17 +36,5 @@ export function setupReview({ opts, setup, targets, localServer, scope }) {
     : opts.hookMode === "messages" ? "Messages come from your Memro account."
     : "Agent status and file claims go to your Memro account.");
   if (opts.memory && opts.importRules) lines.push("Import eligible project rules from AGENTS.md and CLAUDE.md.");
-  lines.push("Run npx memro-cli connect again to change setup.");
   return lines;
-}
-
-// Hand off to the existing isolated tour. Finishing setup does not depend
-// on finishing practice or on a successful demo.
-export async function practiceHandoff(start, out, runTour = async () => (await import("./tour.js")).tour()) {
-  if (start) {
-    try { await runTour(); return; }
-    catch { out.warn("Setup finished. The practice workspace could not complete the handoff."); }
-  }
-  out.line("Try a one-minute handoff in a private workspace.");
-  out.command("npx memro-cli tour");
 }

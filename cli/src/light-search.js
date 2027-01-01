@@ -39,7 +39,7 @@ export function lightSetupSummary(file) {
     case "keywords": return { label: "Local memory · keyword search · no model download" };
     case "local": return { label: "Local memory · on-device model selected" };
     case "ollama": return { label: "Local memory · local Ollama selected" };
-    default: return { label: "Cannot verify search settings. Run npx memro-cli connect." };
+    default: return { invalid: true, label: "Cannot verify search settings. Run npx memro-cli connect." };
   }
 }
 
