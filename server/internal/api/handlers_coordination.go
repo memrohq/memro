@@ -446,6 +446,7 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	reader := coordinationSession(r, agent, "")
 	intentList := make([]map[string]any, len(intents))
 	for i, it := range intents {
 		intentList[i] = map[string]any{
@@ -458,7 +459,8 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"expires_at":  it.ExpiresAt,
 			"from_person": it.FromPerson,
 		}
-		if it.ReceiptRequested && it.Intent != "" {
+		sender := it.AgentID == agent.ID && it.Session == reader
+		if it.ReceiptRequested && it.Intent != "" && (sender || it.Resource == "inbox/"+reader) {
 			intentList[i]["receipt_requested"] = true
 			if it.ReceivedAt != nil {
 				intentList[i]["received_at"] = it.ReceivedAt

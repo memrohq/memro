@@ -497,21 +497,33 @@ const savedOffline = () => readCredentials(CREDENTIALS(), false)?.mode === "loca
 const restartOffline = "When agents are idle, run `memro local off`, then `memro local on`, then `memro doctor`.";
 
 /** The local coordinator for an offline machine, started if it isn't running. */
-async function offlineCoordinator({ installed = false } = {}) {
+async function offlineCoordinator({ installed = false, signal } = {}) {
   const reach = async () => {
+    signal?.throwIfAborted();
     const { port, token } = readLocal();
     if (!port || !token) return null;
     const nonce = installed ? randomUUID() : "";
-    const res = await fetch(`http://127.0.0.1:${port}/health` + (nonce ? "?nonce=" + nonce : ""), {
-      redirect: "error", signal: AbortSignal.timeout(300),
-    }).catch(() => null);
-    if (!res?.ok) return null;
-    const health = await res.json().catch(() => null);
+    const probe = new AbortController();
+    const cancel = () => probe.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, 300);
+    let health;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health` + (nonce ? "?nonce=" + nonce : ""), {
+        redirect: "error", signal: probe.signal,
+      });
+      if (res.ok) health = await res.json();
+    } catch { return null; }
+    finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+    }
     if (!health || (nonce && health.proof !== createHmac("sha256", token).update(nonce).digest("hex"))) return null;
     return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
       localEmbeddings: health?.local_embeddings };
   };
   let target = await reach();
+  signal?.throwIfAborted();
   if (!target) {
     let script = fileURLToPath(new URL("./local.js", import.meta.url));
     if (installed) {
@@ -546,7 +558,7 @@ async function offlineCoordinator({ installed = false } = {}) {
 /** Offline: coordination routes come from this machine; anything that needs an
  * account says so instead of reaching the network. Sign-in routes still work,
  * so `memro connect` can upgrade the machine. */
-async function offlineRequest(route, method, json, signal) {
+async function offlineRequest(route, method, json, signal, headers = {}) {
   if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
@@ -554,7 +566,8 @@ async function offlineRequest(route, method, json, signal) {
   if (saving && memoryTooLong(json.content)) {
     return { ok: false, status: 400, data: { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." } };
   }
-  const target = await offlineCoordinator();
+  const target = await offlineCoordinator({ signal });
+  signal?.throwIfAborted();
   if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Run memro doctor. If another user has the port, set MEMRO_LOCAL_PORT to a free port and retry." } };
   // Older coordinators silently slice by UTF-16 units. Never send them
   // a valid Unicode memory they cannot store intact.
@@ -563,7 +576,7 @@ async function offlineRequest(route, method, json, signal) {
   }
   const res = await fetch(target.url + route, {
     method,
-    headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
+    headers: { ...(headers["X-Session-Id"] && { "X-Session-Id": headers["X-Session-Id"] }), Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
     body: json ? JSON.stringify(json) : undefined,
     // A durable save may wait on disk. Give it the same budget as local MCP.
     signal: signal || AbortSignal.timeout(saving ? 30_000 : 3000),
@@ -579,7 +592,7 @@ async function offlineRequest(route, method, json, signal) {
 }
 
 async function request(api, route, { method = "GET", json, key, headers = {}, signal, checkout = process.cwd() } = {}) {
-  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json, signal);
+  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json, signal, headers);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
@@ -1809,47 +1822,85 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
   if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent] [--wait <seconds>]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
-  const res = await request(api, "/coordination/intent", {
-    method: "POST",
-    key,
-    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200,
-      ...(opts.waitSeconds && { receipt_requested: true }) },
-  });
-  if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-  if (opts.waitSeconds && res.data?.received_at) {
-    return log("The matching earlier message was already picked up. No new delivery was requested.");
-  }
-  // The intent is already queued even if the optional wake lookup fails.
-  const status = await agentStatus(api, key, to).catch(() => null);
-  const herdr = promptHerdr(status, to, run, has);
-  const app = herdr.woke ? "" : promptApp(status, run, has);
-  const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
-  if (herdr.woke) log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
-  else if (app) log(`Sent to ${to}, and woke it in its ${app}.`);
-  else log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
-  if (!opts.waitSeconds) return;
-  const confirmed = res.data?.receipt_requested === true && res.data.id &&
-    await waitForPickup(to, res.data.id, opts.waitSeconds, async (route, signal) => {
-      const snapshot = await request(api, route, { key, signal });
-      return snapshot.ok ? snapshot.data?.intents : [];
+  const from = senderOf(opts.from, opts.env);
+  const budget = opts.waitSeconds ? pickupBudget(opts.waitSeconds) : null;
+  const { signal } = budget || {};
+  const unconfirmed = () => {
+    log("Pickup unconfirmed. The client may be offline or lack receipt support. Avoid resending automatically.");
+    process.exitCode = 2;
+  };
+  try {
+    const sending = request(api, "/coordination/intent", {
+      method: "POST", key, signal,
+      json: { resource: `inbox/${to}`, intent: message, session_id: from, ttl_seconds: 7200,
+        ...(budget && { receipt_requested: true }) },
     });
-  if (confirmed) return log("The receiving client picked up the message. Work may still be pending.");
-  log("Pickup unconfirmed. The client may be offline or lack receipt support. Avoid resending automatically.");
-  process.exitCode = 2;
+    const res = budget ? await budget.run(sending) : await sending;
+    if (!res || budget?.expired()) throw Error("Send timed out. The message may have been queued. Check before retrying.");
+    if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
+    if (budget && res.data?.received_at) return log("The matching earlier message was already picked up. No new delivery was requested.");
+    // For short waits the receiving coordinator can wake its agent. Avoid
+    // spending the entire deadline on optional synchronous host commands.
+    let status;
+    if (!budget || budget.remaining() > 1500) {
+      const lookup = agentStatus(api, key, to, signal).catch(() => null);
+      status = budget ? await budget.run(lookup) : await lookup;
+    }
+    const boundedRun = budget ? (bin, args, options = {}) => {
+      const remaining = Math.floor(budget.remaining()) - 100;
+      if (remaining <= 0) throw Error("Wake deadline reached");
+      return run(bin, args, { ...options, timeout: Math.min(options.timeout || remaining, remaining), killSignal: "SIGKILL" });
+    } : run;
+    const herdr = promptHerdr(status, to, boundedRun, has);
+    const app = herdr.woke || budget?.expired() ? "" : promptApp(status, boundedRun, has);
+    const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
+    if (herdr.woke) log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
+    else if (app) log(`Sent to ${to}, and woke it in its ${app}.`);
+    else log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
+    if (!budget) return;
+    const confirmed = res.data?.receipt_requested === true && res.data.id &&
+      await pollPickup(to, res.data.id, budget, async route => {
+        const snapshot = await request(api, route, { key, signal, headers: { "X-Session-Id": from } });
+        return snapshot.ok ? snapshot.data?.intents : [];
+      });
+    if (confirmed) return log("The receiving client picked up the message. Work may still be pending.");
+    unconfirmed();
+  } finally {
+    budget?.close();
+  }
 }
 
-// Poll only the target inbox and never retry the send, even on a timeout.
+function pickupBudget(seconds) {
+  const until = performance.now() + seconds * 1000;
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => { resolve(null); controller.abort(); }, seconds * 1000);
+  });
+  return {
+    signal: controller.signal,
+    remaining: () => until - performance.now(),
+    expired: () => controller.signal.aborted || performance.now() >= until,
+    run: job => Promise.race([job, deadline]),
+    close() { clearTimeout(timer); controller.abort(); },
+  };
+}
+
 export async function waitForPickup(to, id, seconds, read) {
+  const budget = pickupBudget(seconds);
+  try { return await pollPickup(to, id, budget, read); }
+  finally { budget.close(); }
+}
+
+async function pollPickup(to, id, budget, read) {
   const inbox = "inbox/" + to;
   const route = "/coordination/active?resource=" + encodeURIComponent(inbox);
-  const until = performance.now() + seconds * 1000;
-  while (performance.now() < until) {
-    const remaining = Math.max(1, Math.ceil(until - performance.now()));
-    const messages = await read(route, AbortSignal.timeout(Math.min(3000, remaining))).catch(() => []);
+  while (!budget.expired()) {
+    const messages = await budget.run(read(route, budget.signal).catch(() => []));
+    if (budget.expired()) break;
     if (Array.isArray(messages) && messages.some(m => m.id === id && m.resource === inbox &&
         m.receipt_requested === true && Number.isFinite(Date.parse(m.received_at)))) return true;
-    const delay = Math.min(1000, until - performance.now());
-    if (delay > 0) await new Promise(done => setTimeout(done, delay));
+    await new Promise(done => setTimeout(done, Math.max(0, Math.min(500, budget.remaining()))));
   }
   return false;
 }
@@ -2159,8 +2210,8 @@ export async function wakeInHerdrResult(api, key, to, run = execFileSync, has = 
   return promptHerdr(await agentStatus(api, key, to), to, run, has);
 }
 
-async function agentStatus(api, key, to) {
-  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key });
+async function agentStatus(api, key, to, signal) {
+  const res = await request(api, `/coordination/active?resource=${encodeURIComponent(`agents/${to}`)}`, { key, signal });
   return res.data?.claims?.find((c) => c.resource === `agents/${to}`);
 }
 

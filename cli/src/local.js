@@ -528,7 +528,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     return [200, { handed_off: true, resource }];
   }
 
-  function active() {
+  function active({ session_id: reader } = {}) {
     expireNotes();
     trimHistory();
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
@@ -541,7 +541,13 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
       ...(p.status ? { status: p.status } : {}),
     }));
     localIntents = localIntents.filter((m) => Date.parse(m.expires_at) > now());
-    return [200, { ...(cleanup && { handoff_cleanup: cleanup }), claims: [...local, ...finished, ...others], intents: [...remote.intents, ...localIntents] }];
+    const intents = [...remote.intents, ...localIntents].map(m => {
+      if (!m.receipt_requested && !m.received_at) return m;
+      if (typeof reader === "string" && reader && (reader === m.session_id || m.resource === "inbox/" + reader)) return m;
+      const { receipt_requested, received_at, ...visible } = m;
+      return visible;
+    });
+    return [200, { ...(cleanup && { handoff_cleanup: cleanup }), claims: [...local, ...finished, ...others], intents }];
   }
 
   function addEvents({ events: list = [] }) {
@@ -623,7 +629,9 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   const routes = {
     "POST /coordination/intent": intent,
     "POST /coordination/message-receipts": ({ ids, session_id }) => {
-      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || !session_id) return [400, "Invalid receipt"];
+      if (typeof session_id !== "string" || !session_id.trim() || !Array.isArray(ids) || !ids.length ||
+          ids.length > 50 || ids.some(id => typeof id !== "string" ||
+            !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return [400, "Invalid receipt"];
       const at = now();
       for (const m of localIntents) {
         if (m.resource === "inbox/" + session_id && m.receipt_requested && !m.received_at &&
@@ -889,7 +897,14 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
       try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, "Invalid JSON body"); }
     }
     try {
-      const [code, out] = await route(req.method === "GET" ? Object.fromEntries(url.searchParams) : body);
+      if (req.method === "GET") body = Object.fromEntries(url.searchParams);
+      if (url.pathname === "/coordination/active" || url.pathname === "/coordination/message-receipts") {
+        const session = req.headers["x-session-id"];
+        if (req.method === "POST" && (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.session_id !== undefined && body.session_id !== session))) return send(400, "Invalid receipt session");
+        body.session_id = session;
+      }
+      const [code, out] = await route(body);
       // A renewal can change the expiry without firing onChange. Check
       // the actual reply, not the debounce timer. Denied and stale probes
       // made no promise and should stay off the synchronous write path.

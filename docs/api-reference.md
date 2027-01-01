@@ -718,6 +718,8 @@ records the first receipt only for active messages addressed to this session
 in this account or team. It ignores unmatched and repeated IDs.
 
 Check `received_at` on the matching ID in `GET /coordination/active?resource=inbox/<session>`.
+Supply your `X-Session-Id` on reads. Only the sender and the addressed
+session see the receipt fields, including on unfiltered requests.
 The timestamp disappears with the message. A missing receipt is inconclusive
 when clients are offline or running an older release. A shared credential can
 declare a session name. Never use pickup as identity verification, permission

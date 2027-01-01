@@ -4,8 +4,10 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/memrohq/memro/server/migrations"
 	"testing"
 	"time"
 
@@ -67,6 +69,23 @@ func TestMessageReceiptScopeAndRetries(t *testing.T) {
 		t.Fatal("wrong account or session acknowledged a message")
 	}
 	post(token, target, []uuid.UUID{id, id, ordinary, uuid.New()}, 204)
+	for _, path := range []string{"/coordination/active", "/coordination/active?resource=" + inbox} {
+		for _, key := range []string{token, other} {
+			code, body := taskCall(e, key, "codex:bystander", "GET", path, nil)
+			e.must(200, code, body, "unrelated reader")
+			var response struct {
+				Intents []store.Intent `json:"intents"`
+			}
+			if err := json.Unmarshal(body, &response); err != nil {
+				t.Fatal(err)
+			}
+			for _, it := range response.Intents {
+				if it.ID == id && (it.ReceiptRequested || it.ReceivedAt != nil || key == other) {
+					t.Fatal("receipt data leaked to an unrelated session")
+				}
+			}
+		}
+	}
 	first := read()
 	if first == nil {
 		t.Fatal("missing pickup")
@@ -74,5 +93,39 @@ func TestMessageReceiptScopeAndRetries(t *testing.T) {
 	post(token, target, []uuid.UUID{id}, 204)
 	if again := read(); again == nil || !again.Equal(*first) {
 		t.Fatal("retry changed pickup time")
+	}
+}
+
+func TestMessageReceiptMigrationReplay(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	tx, err := e.st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	sql, err := migrations.FS.ReadFile("0102_message_receipts.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A temporary shadow table keeps both partial and repeat scenarios
+	// isolated from the actual database and concurrent tests.
+	for i, statement := range []string{
+		"CREATE TEMP TABLE coordination_intents (id int, received_at timestamptz) ON COMMIT DROP",
+		"INSERT INTO coordination_intents VALUES (1, '2026-01-01T00:00:00Z')",
+		string(sql), string(sql),
+		"ALTER TABLE coordination_intents DROP COLUMN received_at",
+		string(sql), string(sql),
+	} {
+		if _, err = tx.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+
+		if statement == string(sql) {
+			var ok bool
+			if err = tx.QueryRow(ctx, "SELECT NOT receipt_requested AND CASE WHEN $1 THEN received_at IS NULL ELSE received_at='2026-01-01T00:00:00Z' END FROM coordination_intents", i > 4).Scan(&ok); err != nil || !ok {
+				t.Fatalf("unexpected stored values: %v", err)
+			}
+		}
 	}
 }
