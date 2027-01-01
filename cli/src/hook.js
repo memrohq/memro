@@ -31,6 +31,7 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
+import { hasSecret } from "./memory-secrets.js";
 import { coordinatorFetch, CoordinatorError, checkReceipt } from "./coordinator-response.js";
 import { execFile, execFileSync, spawn } from "./child.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -1294,9 +1295,24 @@ const PASTED_LINES = 15;
 
 const RELAYED_PROMPT = /^(?:\s*(?:FROM-[A-Z0-9_-]*|TO-[A-Z0-9_-]*|LEAD\b)|[\s\S]{0,160}\b(?:memro send|memro message|herdr agent prompt|wake text|new message is available|messages? from (?:other )?agents via memro)\b)/i;
 
+// The agent already sees the conversation. Only add a constant reminder
+// for a directly stated change, never a second copy of the user's text.
+const NO_SAVE = /\b(?:don['’]?t|do not|never|must not|should not|avoid)\s+(?:ever\s+)?(?:save|store|remember|record|retain|memorize|persist)\b|\b(?:off the record|no memory|keep (?:this|it) private|forget (?:this|that)|out of memory|(?:don['’]?t|do not|never) log (?:this|that|it|my|our))\b/i;
+const DURABLE = /^(?:please\s+)?(?:remember\b|(?:i|we)(?:['’]ve| have)?\s+(?:prefer|decided|chose|switched|moved|changed|no longer|now use|stopped using|replaced|agreed)\b|(?:correction|decision)\s*[:–—]|from now on\b)/i;
+
+export function extractionHint(input) {
+  if (input.hook_event_name !== "UserPromptSubmit" || !humanPrompt(input) || input.status_only) return "";
+  const text = first(input.prompt, input.user_prompt).trim();
+  if (!text || text.length > PASTED_LENGTH || text.split("\n").length > PASTED_LINES ||
+      text.replace(NOT_TYPED, "") !== text || RELAYED_PROMPT.test(text) || ONE_OFF.test(text) ||
+      /[?？]|^\s*>|```/m.test(text) || NO_SAVE.test(text) || hasSecret(text)) return "";
+  if (!DURABLE.test(text)) return "";
+  return "Memro: check recall for the relevant topic. Extract confirmed durable facts separately. Skip unchanged or excluded facts and secrets. Correct only a clear match. Never store this prompt verbatim.";
+}
+
 export function statedRules(prompt = "") {
   const raw = String(prompt);
-  if (raw.length > 300 || RELAYED_PROMPT.test(raw)) return [];
+  if (raw.length > 300 || RELAYED_PROMPT.test(raw) || NO_SAVE.test(raw) || hasSecret(raw)) return [];
   const typed = raw.replace(NOT_TYPED, "\n");
   if (typed.length > 300 || typed.split("\n").length > PASTED_LINES) return [];
   const sentences = typed.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
@@ -1418,7 +1434,7 @@ function ruleWarnings(input, tool, session) {
 function rulesOnly(input, tool) {
   const event = input.hook_event_name;
   if (event === "UserPromptSubmit") {
-    const stated = statedRules(input.prompt);
+    const stated = humanPrompt(input) ? statedRules(input.prompt) : [];
     try { addRules(input.cwd, stated); } catch { /* a read-only checkout */ }
     const earlier = readRules(input.cwd).filter((r) => !stated.some((s) => r === s.replace(/\s+/g, " ").trim()));
     return earlier.length ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: `Memro: rules the user set for this repo in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}` } } : null;
@@ -2382,6 +2398,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     const inboxText = inbox.length && formatMessages(inbox, session);
     const notes = [
       prNote,
+      !stated.length && extractionHint(input),
       earlier.length && `Memro: rules the user set for ${repo} in earlier sessions (.memro/rules.md). Follow them in this task:\n${earlier.map((r) => `- ${r}`).join("\n")}`,
       event === "UserPromptSubmit" && active !== none && briefing(active.claims || [], session, repo, input.prompt, { cfg, titles, repoId: sessionRepoIDs.get(session) }),
       behindNote,

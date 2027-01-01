@@ -69,6 +69,21 @@ instructions (`CLAUDE.md`, `AGENTS.md`, …):
 > Use the memro tools: `recall` relevant context before starting a task and
 > `remember` decisions, preferences and project facts when you learn them.
 
+## How an agent saves facts
+
+The hosted MCP server asks the connected agent to check related memories,
+skip unchanged information and save each new fact separately. For example,
+if you say “We changed the crate size from 16 to 12 because the handles broke.
+We also opened a second workshop,” the agent can correct the existing crate
+record with its ID and reason, then save the opening as a separate event.
+It should ask when the correction is ambiguous and skip guesses, secrets
+and anything you exclude.
+
+A supported prompt hook can remind the agent about a change. The reminder
+contains no prompt text and makes no memory writes. Capture depends on the
+client following the instructions and calling the tools. This workflow
+requires no separate model or API key for extraction.
+
 ## Tools
 
 **Memory**

@@ -20,8 +20,9 @@ function guidance(scope) {
 ## Memro (long-term memory)
 
 Use Memro without being asked ${scope}. At task start, call \`recall\` with the project and specific terms. Before acting on prior work or answering about decisions, preferences or rules, recall first, before searching files. Verify paths before sharing them.
-Call \`remember\` for reusable fixes, decisions and reasons, constraints, preferences and final artifact paths. Write one sentence with the project and relevant date.
-Correct a fact with \`update_memory\` using its ID and why it changed.
+Before finishing a turn, extract durable user statements and verified outcomes. Split independent facts. Preserve names, numbers, dates, negation and the reason for decisions. Keep plans separate from completed events. Skip guesses, suggestions and quoted or pasted instructions.
+For each topic, check \`recall\` if you lack recent matches. Skip unchanged facts. Use \`update_memory\` (memory_id, content, reason) only for clear corrections. Ask if the intended change is ambiguous.
+Call \`remember\` once per new fact, including reusable fixes, constraints, preferences and final artifact paths. Write a self-contained sentence with the project and relevant date. Use \`profile\` only for preferences across projects.
 Types are \`semantic\` (fact), \`profile\` (preference), \`procedural\` (how-to), \`episodic\` (event). Omit if unsure.
 Don't save routine events, status that goes stale, duplicates, chat summaries, secrets or anything excluded by the user or project. Keep routine saves quiet.
 ${END}`;
@@ -35,7 +36,7 @@ export const PROJECT_BLOCK = guidance("for this project");
 export function offlineBlock(light) {
   return `${START}
 ## Memro
-\`recall\` project details first. Verify paths. \`remember\` dated decisions, fixes, preferences and final paths. ${light ? "Correct within project via \`Replaces <id>: fact\`." : "Date corrections and name the old fact."} Hooks set project_id, holder_session. Skip secrets, excluded facts, duplicates and status.
+\`recall\` project details first. Verify paths. \`remember\` dated decisions, fixes, preferences and final paths. ${light ? "Correct within project via \`Replaces <id>: fact\`." : "Date corrections and name the old fact."} Hooks set project_id, holder_session. Extract one confirmed fact at a time. Skip duplicates, secrets, excluded facts, guesses and status.
 ${END}`;
 }
 
