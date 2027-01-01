@@ -5,8 +5,11 @@ Package {
     name: "coordinator"
     version: "0.1.0"
     entry: "coordinator.main"
+    ffi: Ffi {}
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },

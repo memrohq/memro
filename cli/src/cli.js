@@ -1654,8 +1654,7 @@ function showHandoffCleanup(event) {
   ui.line(`Offline handoff cleanup removed ${event.count} expired notes on ${new Date(event.at).toISOString().slice(0, 10)} (${event.total} total).`);
 }
 
-async function webBoard() {
-  if (!offline()) throw Error("The local web board requires offline mode.");
+async function boardTarget() {
   const target = await offlineCoordinator();
   if (!target) throw Error("No local coordinator. Run memro doctor.");
   // Only disclose the coordinator token after verifying the saved listener.
@@ -1665,6 +1664,12 @@ async function webBoard() {
   });
   const proof = createHmac("sha256", target.token).update(nonce).digest("hex");
   if (!health.ok || (await health.json()).proof !== proof) throw Error("Could not verify the local coordinator.");
+  return target;
+}
+
+async function webBoard() {
+  if (!offline()) throw Error("The local web board requires offline mode.");
+  const target = await boardTarget();
   const response = await fetch(target.url + "/dashboard/ticket", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + target.token, "Content-Type": "application/json" },
@@ -2789,6 +2794,13 @@ async function runCommand(opts) {
       if (opts.web && opts.why) throw Error("Choose either --web or --why.");
       if (opts.why) return agents(opts);
       if (opts.web) return webBoard();
+      if (!interactive()) return agents(opts);
+      if (offline() && !otherServer(opts, loadCredentials())) {
+        const { terminalBoard } = await import("./terminal-board.js");
+        let session;
+        try { session = senderOf(opts.from || process.env.MEMRO_SESSION); } catch { /* read-only */ }
+        return terminalBoard(await boardTarget(), agentRows, session);
+      }
       return board(opts, { dim: ui.c.dim, fallback: agents });
     case "share": {
       const { share } = await import("./share.js");

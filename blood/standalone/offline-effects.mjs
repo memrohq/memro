@@ -12,12 +12,12 @@ import { fileURLToPath } from "node:url";
 
 const source = fileURLToPath(new URL("../coordinator/", import.meta.url));
 // The compiler restricts application code. Review the small exception separately:
-// the raw socket providers, fixed Git history command, self-only tour launcher, entry point and pinned HTTP implementation.
+// the raw socket providers, fixed Git history command, self-only tour launcher, entry point and pinned HTTP and terminal packages.
 const reviewed = {
-  "loopback.blood": "01497892e8fdead4c665afd0134d3a99d439e0070ecf570952a6e98378e3a59a",
+  "loopback.blood": "105bf0d6867569989d0bfd721592a5b3463e47f27e5b6c59a99b5629246bb2fc",
   "tour_host.blood": "e2684cc43970762d202aaaacd1813250a51b95a5297890d6da3badcbb53390cc",
-  "package.blood": "26aaa12cdb3cfdc52957809ca6a82f40f5d1d6dbd9e04a0bb700f1009f4a250e",
-  "package.lock": "08d6734ffd441516527b108787b4213ca917875fc08295ec45291394ba95faf3",
+  "package.blood": "e9828a87028e17e000ece4d8263f35e11708a8892c4c86c518eb3ca72d852b4d",
+  "package.lock": "b843720473f57df3a2346e260a7a0720fa5c93b1f9e0a230a24f36048bb2c57b",
 };
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "memro-effects-"));
 const probe = `
@@ -62,6 +62,7 @@ try {
     ["main.blood", 'let root = std.sys.Env.var("MEMRO_HOME")'],
     ["main.blood", "let id = req.route_id"],
     ["dashboard.blood", "let tick = std.sys.Clock.now()"],
+    ["terminal-board.blood", "let host = terminal.Host.open_options("],
     ["tour.blood", "let file = std.path.join(workspace,"],
     ["client.blood", "let session = \"mcp-window:"],
     ["client.blood", "let row = std.json.decode_bytes"],
@@ -79,7 +80,7 @@ try {
     }
   }
   assert.deepEqual(failures, [], "unexpected raw network authority");
-  console.log("Dispatch, offline startup, request handler, dashboard, tour, MCP and hook reject raw network effects.");
+  console.log("Dispatch, offline startup, request handler, dashboard, terminal board, tour, MCP and hook reject raw network effects.");
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
