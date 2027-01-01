@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -204,20 +205,20 @@ func host(a netip.AddrPort, project, boardFile string, scanner *bufio.Scanner) e
 	}
 }
 
-func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
+func join(a netip.AddrPort, project string, scanner *bufio.Scanner, output io.Writer) error {
 	device, err := identity("")
 	if err != nil {
 		return err
 	}
-	fmt.Println("Give the host this device fingerprint:", fingerprint(device.Certificate[0]))
-	fmt.Println("Paste the private invitation from the verified host:")
+	fmt.Fprintln(output, "Give the host this device fingerprint:", fingerprint(device.Certificate[0]))
+	fmt.Fprintln(output, "Paste the private invitation from the verified host:")
 	if !scanner.Scan() {
 		return denied
 	}
 	invite := strings.TrimSpace(scanner.Text())
 	c, err := connect(a.String(), project, device, invite)
 	for errors.Is(err, pairNotSaved) {
-		fmt.Println("The host could not save the pairing. After the host fixes storage, type retry here or quit and request a new invitation.")
+		fmt.Fprintln(output, "The host could not save the pairing. After the host fixes storage, type retry here or quit and request a new invitation.")
 		if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "retry" {
 			return err
 		}
@@ -226,9 +227,9 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("Paired for 10 minutes. Claim again before expiry to renew. Only a live grant permits edits.")
+	fmt.Fprintln(output, "Paired for 10 minutes. Claim again before expiry to renew. Only a live grant permits edits.")
 	const commands = "claim PATH | check PATH | release PATH | active | quit\nFor ticket projects: board | coverage | network | activity | start ID REV | renew ID REV | pause ID REV | submit ID REV REF | approve ID REV | changes ID REV"
-	fmt.Println(commands)
+	fmt.Fprintln(output, commands)
 	for scanner.Scan() {
 		args := strings.Fields(scanner.Text())
 		op, ticket := parseTicket(args)
@@ -242,7 +243,7 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			op.Action = args[0]
 			op.Path = args[1]
 		default:
-			fmt.Println(commands)
+			fmt.Fprintln(output, commands)
 			continue
 		}
 		out, err := c.request(op)
@@ -253,11 +254,11 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			if len(out.View) > 512*1024 || strings.IndexFunc(out.View, func(r rune) bool { return r != '\n' && !unicode.IsPrint(r) }) >= 0 {
 				return denied
 			}
-			fmt.Println(out.View)
+			fmt.Fprintln(output, out.View)
 			continue
 		}
 		out.Ticket = ""
-		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		if err := json.NewEncoder(output).Encode(out); err != nil {
 			return err
 		}
 	}
@@ -295,7 +296,7 @@ func run(args []string) error {
 	if args[0] == "host" {
 		return host(a, *project, boardFile, scanner)
 	}
-	return join(a, *project, scanner)
+	return join(a, *project, scanner, os.Stdout)
 }
 func main() {
 	if err := run(os.Args[1:]); err != nil {
