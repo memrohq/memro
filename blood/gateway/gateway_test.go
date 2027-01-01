@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,11 +20,11 @@ import (
 	"time"
 
 	"github.com/zalando/go-keyring"
-	"os"
 )
 
 type memoryKeys map[string]string
 
+func (memoryKeys) lockIdentity() (func(), error) { return func() {}, nil }
 func (k memoryKeys) get(n string) (string, error) {
 	if k == nil {
 		return "", unavailable
@@ -176,15 +177,57 @@ type running struct {
 	present atomic.Bool
 }
 
+func testListener(listen func(string, string) (net.Listener, error)) (net.Listener, error) {
+	for range 20 {
+		ln, err := listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		if ln.Addr().(*net.TCPAddr).Port != 47817 {
+			return ln, nil
+		}
+		if err := ln.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("could not allocate a non-reserved test port")
+}
+
+type fakeListener struct {
+	net.Listener
+	port   int
+	closed bool
+}
+
+func (l *fakeListener) Addr() net.Addr { return &net.TCPAddr{Port: l.port} }
+func (l *fakeListener) Close() error   { l.closed = true; return nil }
+
+func TestListenerRetriesReservedPort(t *testing.T) {
+	first, second := &fakeListener{port: 47817}, &fakeListener{port: 49152}
+	calls := 0
+	ln, err := testListener(func(network, addr string) (net.Listener, error) {
+		calls++
+		if network != "tcp4" || addr != "127.0.0.1:0" {
+			t.Fatal("expected ephemeral loopback")
+		}
+		if calls == 1 {
+			return first, nil
+		}
+		if !first.closed {
+			t.Fatal("reserved listener still open")
+		}
+		return second, nil
+	})
+	if err != nil || calls != 2 || ln != second || second.closed {
+		t.Fatalf("retry failed: %v", err)
+	}
+}
+
 func serveTest(t *testing.T, a *authority) *running {
 	t.Helper()
-	ln, e := net.Listen("tcp4", "127.0.0.1:0")
+	ln, e := testListener(net.Listen)
 	if e != nil {
 		t.Fatal(e)
-	}
-	if ln.Addr().(*net.TCPAddr).Port == 47817 {
-		ln.Close()
-		t.Fatal("reserved port")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{addr: ln.Addr().String(), stop: cancel, done: make(chan error, 1), host: newID(t)}

@@ -22,6 +22,11 @@ type noteReceipt struct {
 	Change            change
 }
 
+func validNote(q request) bool {
+	return label.MatchString(q.Note) && label.MatchString(q.Operation) && len(q.Text) <= 10000 &&
+		((q.Action == "edit" && strings.TrimSpace(q.Text) != "") || (q.Action == "delete" && q.Text == ""))
+}
+
 func (a *authority) syncNotes(device string, q request) (response, error) {
 	var out response
 	if a.store == nil {
@@ -54,8 +59,7 @@ func (a *authority) syncNotes(device string, q request) (response, error) {
 		})
 		return out, err
 	}
-	if !label.MatchString(q.Note) || !label.MatchString(q.Operation) || len(q.Text) > 10000 ||
-		(q.Action == "edit" && strings.TrimSpace(q.Text) == "") || (q.Action == "delete" && q.Text != "") {
+	if !validNote(q) {
 		return out, denied
 	}
 	err := a.store.Update(func(tx *bolt.Tx) error {

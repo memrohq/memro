@@ -45,6 +45,22 @@ trusted filesystem. The journal is plaintext. Protect local backups too.
    EOF, interrupt and interface loss also shut the listener. After a
    restart, pair again to access the retained journal.
 
+## Renew an expired identity
+
+The device certificate lasts one year. Check the system clock first.
+If the certificate has expired, stop any gateway host on that device,
+run `./gateway renew` in a terminal and type `renew` to confirm. This
+replaces the key and certificate and changes the fingerprint. A valid,
+future-dated, damaged or inaccessible identity cannot be renewed.
+
+Repeat the pairing steps above for each affected connection. Run
+`./gateway id`, compare the new fingerprint, restart the host if needed,
+and use a fresh invitation with `./gateway pair`. The journal is unchanged.
+
+First use and renewal share an exclusive per-user lock in
+`~/.memro-gateway-identity.lock`. This file contains no credentials.
+Leave it in place so concurrent commands use the same lock.
+
 ## Exchange a note
 
 Run `./gateway share PRIVATE_IP:PORT PROJECT` in a paired terminal.
@@ -53,6 +69,13 @@ Enter one change, review the note and destination, then type `share`.
 ```json
 {"Action":"edit","Operation":"edit1","Note":"decision","Base":0,"Text":"Use the staging fixture"}
 ```
+
+For long edits, save one JSON object in a regular file and run
+`./gateway share PRIVATE_IP:PORT PROJECT --file edit.json`. The file
+can contain up to 64 KiB including whitespace. Note text is limited to
+10,000 UTF-8 bytes. Keep stdin and stderr connected to the terminal.
+Review the full change and destination there, then type `share` to send.
+The file supplies only the change. Protect or remove it after use.
 
 Project, operation and note IDs allow 1–64 ASCII letters, digits,
 underscores or hyphens. Use a fresh operation ID per device and change.
