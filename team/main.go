@@ -14,9 +14,10 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 )
 
-const usage = "memro-team host --listen PRIVATE_IP:PORT --project ID  |  memro-team join --address PRIVATE_IP:PORT --project ID"
+const usage = "memro-team plan --project ID --goal TEXT --owners A,B --out PLAN | memro-team preview PLAN [--html FILE] | memro-team host --listen PRIVATE_IP:PORT --project ID [--board PLAN]  |  memro-team join --address PRIVATE_IP:PORT --project ID"
 const disclosure = "Shared with this team: project ID, alias, relative file/directory path and exclusive claim expiry. Stop editing if disconnected or expired."
 
 func parseAddress(raw string) (netip.AddrPort, error) {
@@ -62,7 +63,7 @@ func (l subnetListener) Accept() (net.Conn, error) {
 	}
 }
 
-func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
+func host(a netip.AddrPort, project, boardFile string, scanner *bufio.Scanner) error {
 	subnet := network(a.Addr())
 	if !subnet.IsValid() {
 		return errors.New("address is not assigned to a local interface")
@@ -86,14 +87,33 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 	if err != nil {
 		return err
 	}
+	var b *workboard
+	if boardFile != "" {
+		opened, release, err := openBoard(boardFile, project)
+		if err != nil {
+			return err
+		}
+		defer release()
+		b = opened
+		fmt.Println("Board enabled. Paired members can read project tickets, roles, device aliases, evidence references and recent activity.")
+	}
 	listener, err := net.Listen("tcp4", a.String())
 	if err != nil {
 		return err
 	}
-	g := &gateway{addr: a.String(), project: project, local: c, members: map[string]*member{}, now: time.Now}
+	g := &gateway{board: b, addr: a.String(), project: project, local: c, members: map[string]*member{}, now: time.Now}
 	server := g.serveOn(subnetListener{listener, subnet}, cert)
-	defer server.Close()
-	const commands = "invite ALIAS DEVICE_FINGERPRINT | members | lock | unlock | revoke ALIAS | quit"
+	defer func() {
+		g.mu.Lock()
+		g.closed = true
+		g.mu.Unlock()
+		server.Close()
+	}()
+	commands := "invite ALIAS DEVICE_FINGERPRINT"
+	if b != nil {
+		commands = "invite PERSON DEVICE FINGERPRINT | suspend PERSON | restore PERSON | board | coverage | network | activity | assign ID REV PERSON | approve ID REV | changes ID REV | export NEW.html"
+	}
+	commands += " | members | lock | unlock | revoke ALIAS | quit"
 	fmt.Println("Hosting", project, "on", a, "—", commands)
 	input := make(chan string)
 	go func() {
@@ -111,16 +131,48 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			return errors.New("host certificate expired; start a new session")
 		case <-watch.C:
 			g.mu.Lock()
-			closed := g.closed
+			closed := g.closed || b != nil && b.failed
 			g.mu.Unlock()
 			if closed || network(a.Addr()) != subnet {
-				return errors.New("team listener or network changed; stopped")
+				return errors.New("team listener, storage or network unavailable; stopped")
 			}
 		case line, ok := <-input:
 			if !ok || line == "quit" {
 				return scanner.Err()
 			}
 			parts := strings.Fields(line)
+			if b != nil {
+				if len(parts) == 2 && (parts[0] == "suspend" || parts[0] == "restore") {
+					msg, err := g.membership(parts[1], parts[0] == "suspend")
+					if err != nil {
+						return err
+					}
+					fmt.Println(msg)
+					continue
+				}
+				if len(parts) == 2 && parts[0] == "export" {
+					if err := g.export(parts[1]); err != nil {
+						fmt.Println(err)
+					} else {
+						fmt.Println("Private snapshot written")
+					}
+					continue
+				}
+				if op, ok := parseTicket(parts); ok {
+					g.mu.Lock()
+					out, err := g.boardCommand(nil, op)
+					g.mu.Unlock()
+					if err != nil {
+						return err
+					}
+					if out.View != "" {
+						fmt.Println(out.View)
+					} else {
+						fmt.Println(out.Result)
+					}
+					continue
+				}
+			}
 			switch {
 			case len(parts) == 1 && parts[0] == "members":
 				fmt.Println(g.roster())
@@ -130,13 +182,18 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			case len(parts) == 1 && parts[0] == "unlock":
 				g.setLocked(false)
 				fmt.Println(g.roster())
-			case len(parts) == 3 && parts[0] == "invite":
-				code, err := g.invite(parts[1], parts[2])
+			case (b == nil && len(parts) == 3 || b != nil && len(parts) == 4) && parts[0] == "invite":
+				person := ""
+				if b != nil {
+					person = parts[1]
+				}
+				device := parts[len(parts)-2]
+				code, err := g.inviteAs(device, parts[len(parts)-1], person)
 				if err != nil {
 					fmt.Println(err)
 					continue
 				}
-				fmt.Println("Privately give", parts[1], "this single-use invitation (10 minutes):")
+				fmt.Println("Privately give", device, "this single-use invitation (10 minutes):")
 				fmt.Println(invitation(g.addr, project, cert, code))
 			case len(parts) == 2 && parts[0] == "revoke":
 				fmt.Println(g.revoke(parts[1]))
@@ -162,24 +219,34 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 		return err
 	}
 	fmt.Println("Paired for 10 minutes. Claim again before expiry to renew. Only a live grant permits edits.")
-	const commands = "claim PATH | check PATH | release PATH | active | quit"
+	const commands = "claim PATH | check PATH | release PATH | active | quit\nFor ticket projects: board | coverage | network | activity | start ID REV | renew ID REV | pause ID REV | submit ID REV REF | approve ID REV | changes ID REV"
 	fmt.Println(commands)
 	for scanner.Scan() {
 		args := strings.Fields(scanner.Text())
-		path := ""
+		op, ticket := parseTicket(args)
 		switch {
+		case ticket:
 		case len(args) == 1 && args[0] == "quit":
 			return nil
 		case len(args) == 1 && args[0] == "active":
+			op.Action = "active"
 		case len(args) == 2 && (args[0] == "claim" || args[0] == "check" || args[0] == "release") && validPath(args[1]):
-			path = args[1]
+			op.Action = args[0]
+			op.Path = args[1]
 		default:
 			fmt.Println(commands)
 			continue
 		}
-		out, err := c.send(args[0], path)
+		out, err := c.request(op)
 		if err != nil {
 			return err
+		}
+		if out.View != "" {
+			if len(out.View) > 512*1024 || strings.IndexFunc(out.View, func(r rune) bool { return r != '\n' && !unicode.IsPrint(r) }) >= 0 {
+				return denied
+			}
+			fmt.Println(out.View)
+			continue
 		}
 		out.Ticket = ""
 		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
@@ -190,13 +257,21 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "plan" {
+		return planCLI(args[1:])
+	}
+	if len(args) > 0 && args[0] == "preview" {
+		return preview(args[1:])
+	}
 	if len(args) == 0 || (args[0] != "host" && args[0] != "join") {
 		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	project := flags.String("project", "", "shared project ID")
+	var boardFile string
 	key := "address"
 	if args[0] == "host" {
+		flags.StringVar(&boardFile, "board", "", "approve and share a reviewed project plan")
 		key = "listen"
 	}
 	raw := flags.String(key, "", "private IPv4:port")
@@ -210,7 +285,7 @@ func run(args []string) error {
 	fmt.Println(disclosure)
 	scanner := bufio.NewScanner(os.Stdin)
 	if args[0] == "host" {
-		return host(a, *project, scanner)
+		return host(a, *project, boardFile, scanner)
 	}
 	return join(a, *project, scanner)
 }

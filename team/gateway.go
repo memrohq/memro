@@ -47,9 +47,11 @@ func validPath(p string) bool {
 }
 
 type operation struct {
-	Action string `json:"action"`
-	Path   string `json:"path,omitempty"`
-	Seq    uint64 `json:"seq"`
+	Revision uint64 `json:"revision,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+	Action   string `json:"action"`
+	Path     string `json:"path,omitempty"`
+	Seq      uint64 `json:"seq"`
 }
 type entry struct {
 	Path   string    `json:"path"`
@@ -57,18 +59,20 @@ type entry struct {
 	Until  time.Time `json:"until"`
 }
 type reply struct {
-	Result string  `json:"result"`
-	Claims []entry `json:"claims,omitempty"`
-	Ticket string  `json:"ticket,omitempty"`
+	Revision uint64  `json:"revision,omitempty"`
+	View     string  `json:"view,omitempty"`
+	Result   string  `json:"result"`
+	Claims   []entry `json:"claims,omitempty"`
+	Ticket   string  `json:"ticket,omitempty"`
 }
 type member struct {
-	name, session string
-	ticket        [32]byte
-	paired        bool
-	failures      int
-	until         time.Time
-	seq           uint64
-	leases        map[string]string
+	name, session, person string
+	ticket                [32]byte
+	paired                bool
+	failures              int
+	until                 time.Time
+	seq                   uint64
+	leases                map[string]string
 }
 
 type gateway struct {
@@ -79,6 +83,7 @@ type gateway struct {
 	now           func() time.Time
 	closed        bool
 	locked        bool
+	board         *workboard
 }
 
 // Only the host terminal can change enrollment. Pair and invite take the
@@ -99,6 +104,11 @@ func (g *gateway) setLocked(locked bool) int {
 			}
 		}
 	}
+	if locked {
+		g.record(nil, "lock", "")
+	} else {
+		g.record(nil, "unlock", "")
+	}
 	return cancelled
 }
 
@@ -106,6 +116,9 @@ func (g *gateway) setLocked(locked bool) int {
 func (g *gateway) roster() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.rosterLocked()
+}
+func (g *gateway) rosterLocked() string {
 	state := "invite-only"
 	if g.locked {
 		state = "locked"
@@ -122,7 +135,11 @@ func (g *gateway) roster() string {
 			status = "paired"
 			paired++
 		}
-		rows = append(rows, m.name+"  "+status+"  until "+m.until.UTC().Format(time.RFC3339))
+		who := m.name
+		if g.board != nil {
+			who = m.person + " / " + m.name + " / " + g.board.Plan.People[m.person]
+		}
+		rows = append(rows, who+"  "+status+"  until "+m.until.UTC().Format(time.RFC3339))
 	}
 	sort.Strings(rows)
 	header := fmt.Sprintf("%s, %d paired, %d invited", state, paired, len(rows)-paired)
@@ -130,8 +147,14 @@ func (g *gateway) roster() string {
 }
 
 func (g *gateway) invite(name, fp string) (string, error) {
+	return g.inviteAs(name, fp, "")
+}
+func (g *gateway) inviteAs(name, fp, person string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.board != nil && (g.board.failed || g.board.Suspended[person] || g.board.Plan.People[person] == "" || name == "host") || g.board == nil && person != "" {
+		return "", errors.New("choose a member of this project and a device alias")
+	}
 	if g.locked {
 		return "", errors.New("enrollment locked")
 	}
@@ -152,7 +175,11 @@ func (g *gateway) invite(name, fp string) (string, error) {
 		return "", errors.New("team full")
 	}
 	code := secret()
-	g.members[fp] = &member{name: name, session: "team:" + secret(), ticket: sha256.Sum256([]byte(code)), until: g.now().Add(lifetime), leases: make(map[string]string)}
+	g.members[fp] = &member{name: name, person: person, session: "team:" + secret(), ticket: sha256.Sum256([]byte(code)), until: g.now().Add(lifetime), leases: make(map[string]string)}
+	if err := g.record(g.members[fp], "invite", ""); err != nil {
+		delete(g.members, fp)
+		return "", err
+	}
 	return code, nil
 }
 
@@ -164,6 +191,8 @@ func (g *gateway) revoke(name string) string {
 	for fp, m := range g.members {
 		if m.name == name {
 			target = m
+			g.leave(m)
+			g.record(m, "revoke", "")
 			delete(g.members, fp)
 			break
 		}
@@ -172,12 +201,50 @@ func (g *gateway) revoke(name string) string {
 	if target == nil {
 		return "unknown member"
 	}
-	for resource, id := range target.leases {
-		if g.local.release(resource, target.session, id) != nil {
-			return "revoked; outstanding claims expire within 60 seconds"
+	return g.releaseRevoked([]*member{target})
+}
+
+func (g *gateway) releaseRevoked(devices []*member) string {
+	result := "revoked"
+	for _, target := range devices {
+		for resource, id := range target.leases {
+			if g.local.release(resource, target.session, id) != nil {
+				result = "revoked; outstanding claims expire within 60 seconds"
+			}
 		}
 	}
-	return "revoked"
+	return result
+}
+
+// Remove every current device and pending invitation before releasing claims.
+// Restoring the person never reactivates a prior ticket.
+func (g *gateway) membership(person string, suspend bool) (string, error) {
+	g.mu.Lock()
+	if g.board == nil || g.board.Plan.People[person] == "" {
+		g.mu.Unlock()
+		return "unknown member", nil
+	}
+	var targets []*member
+	action := "restore "
+	if suspend {
+		action = "suspend "
+		g.board.Suspended[person] = true
+		for fp, m := range g.members {
+			if m.person == person {
+				g.leave(m)
+				targets = append(targets, m)
+				delete(g.members, fp)
+			}
+		}
+	} else {
+		delete(g.board.Suspended, person)
+	}
+	err := g.record(nil, action+person, "")
+	g.mu.Unlock()
+	if suspend {
+		return g.releaseRevoked(targets), err
+	}
+	return "restored; pair each device again", err
 }
 
 func fingerprint(der []byte) string {
@@ -192,7 +259,7 @@ func (g *gateway) verify(state tls.ConnectionState) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	m := g.members[fingerprint(state.PeerCertificates[0].Raw)]
-	if g.closed || m == nil || !g.now().Before(m.until) {
+	if g.closed || g.board != nil && g.board.failed || m == nil || !g.now().Before(m.until) {
 		return errors.New("unpaired device")
 	}
 	return nil
@@ -232,7 +299,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer g.mu.Unlock()
 	m := g.members[fingerprint(r.TLS.PeerCertificates[0].Raw)]
 	hash := sha256.Sum256([]byte(auth))
-	if g.closed || m == nil || !g.now().Before(m.until) || r.Context().Err() != nil {
+	if g.closed || g.board != nil && g.board.failed || m == nil || !g.now().Before(m.until) || r.Context().Err() != nil {
 		deny()
 		return
 	}
@@ -256,6 +323,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.ticket = sha256.Sum256([]byte(out.Ticket))
 		m.paired = true
 		m.until = g.now().Add(lifetime)
+		if g.record(m, "paired", "") != nil {
+			deny()
+			return
+		}
 	} else {
 		if op.Seq != m.seq+1 || op.Action == "pair" {
 			deny()
@@ -273,6 +344,21 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) execute(m *member, op operation) (reply, error) {
+	if g.board != nil {
+		switch op.Action {
+		case "release", "claim":
+			return result("use ticket commands")
+		case "active", "check":
+		default:
+			return g.boardCommand(m, op)
+		}
+	}
+	if op.Revision != 0 || op.Ref != "" {
+		return result("invalid")
+	}
+	return g.claimOperation(m, op)
+}
+func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 	if op.Action == "active" && op.Path != "" || op.Action != "active" && !validPath(op.Path) {
 		return reply{Result: "invalid"}, nil
 	}
