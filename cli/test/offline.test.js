@@ -25,7 +25,7 @@ fs.mkdirSync(path.join(home, ".memro"), { recursive: true });
 fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({ mode: "local" }));
 fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabled: true }));
 
-const { handle, loadConfig, flushReports } = await import("../src/hook.js");
+const { handle, loadConfig, flushReports, forgetLocalCoordinator } = await import("../src/hook.js");
 const { drainSymbolScans } = await import("../src/symbol-status.js");
 const { serve } = await import("../src/local.js");
 const cli = fileURLToPath(new URL("../test-support/offline-cli.js", import.meta.url));
@@ -210,6 +210,59 @@ test("offline CLI does not acknowledge a truncated memory", async (t) => {
   assert.match(result.stderr + result.stdout, /10,000/);
   const found = await run(process.env, "recall", "overflow");
   assert.doesNotMatch(found.stdout, /overflow/);
+});
+
+test("offline send --wait confirms hook pickup once and keeps the message out of durable state", async t => {
+  const { server, coordinator, close } = await serve({ port: 0, cloud: null });
+  forgetLocalCoordinator();
+  t.after(async () => {
+    await flushReports();
+    forgetLocalCoordinator();
+    await close();
+  });
+  const cwd = path.join(home, "pickup");
+  fs.mkdirSync(cwd);
+  const sender = "codex:11111111", recipient = "codex:22222222";
+  const text = "Review the violet cart policy";
+  const send = () => run({ ...process.env, MEMRO_TEST_CWD: cwd }, "send", recipient, text, "--from", sender, "--wait", "15");
+  const inbox = () => coordinator.routes["GET /coordination/active"]({ session_id: sender })[1].intents
+    .filter(m => m.resource === "inbox/" + recipient);
+  const prompt = async () => {
+    const result = await handle({ hook_event_name: "UserPromptSubmit", session_id: "22222222", cwd,
+      prompt: "Continue the review" }, loadConfig(), "codex");
+    await flushReports();
+    return JSON.stringify(result ?? null);
+  };
+
+  // Synchronize with the real POST instead of guessing when the CLI started.
+  const queued = new Promise(resolve => {
+    function observe(req, res) {
+      if (req.method !== "POST" || req.url !== "/coordination/intent") return;
+      server.off("request", observe);
+      res.once("finish", resolve);
+    }
+    server.on("request", observe);
+  });
+  const pending = send();
+  const early = await Promise.race([queued, pending]);
+  assert.equal(early, undefined, "Sender exited before queueing the message");
+  const [message] = inbox();
+  assert.ok(message?.id && message.receipt_requested);
+  assert.equal(message.received_at, undefined);
+  assert.ok(!JSON.stringify(coordinator.snapshot()).includes(text));
+
+  assert.ok((await prompt()).includes(text));
+  const result = await pending;
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /receiving client picked up/);
+  const received = inbox()[0].received_at;
+  assert.ok(received);
+  const retry = await send();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.stdout, /already picked up/);
+  assert.deepEqual(inbox().map(m => [m.id, m.received_at]), [[message.id, received]]);
+  assert.ok(!(await prompt()).includes(text), "A retry must not deliver the same message twice");
+  assert.ok(!JSON.stringify(coordinator.snapshot()).includes(text));
 });
 
 test("offline doctor distinguishes coordination-only hooks from a local memory server", async (t) => {
