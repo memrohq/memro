@@ -45,7 +45,7 @@ export async function listen(request, onMessage, { signal, log = console.log, po
     if (!result?.granted || !result.lease_id) throw Error("Couldn't register the terminal listener.");
     lease = result.lease_id;
   }
-  let timer;
+  let timer, outcome = "abandoned";
   try {
     await report("idle");
     log("Listening as " + session + ". Press Ctrl+C to stop.");
@@ -75,10 +75,11 @@ export async function listen(request, onMessage, { signal, log = console.log, po
         if (err.name !== "AbortError") throw err;
       });
     }
+    outcome = "completed";
   } finally {
     clearInterval(timer);
     await pending;
-    if (lease) await call("release", { ...identity, lease_id: lease, status: "completed" })
+    if (lease) await call("release", { ...identity, lease_id: lease, status: outcome })
       .catch(() => log("Couldn't release listener status. It will expire shortly."));
   }
 }

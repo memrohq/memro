@@ -37,7 +37,10 @@ test("a listener consumes only fresh addressed messages, serially, and releases 
     }
     const [status, data] = routes[(body ? "POST " : "GET ") + route.split("?")[0]](body || {});
     if (!body) data.intents.push(data.intents[0], { ...data.intents[0], id: "expired", expires_at: new Date(0).toISOString() });
-    if (data.released) released = true;
+    if (data.released) {
+      assert.equal(body.status, "completed");
+      released = true;
+    }
     if (polls >= 2) stop.abort();
     return {ok: status === 200, status, data};
   };
@@ -55,11 +58,12 @@ test("a listener consumes only fresh addressed messages, serially, and releases 
 test("adapter failure exits and releases without retrying an uncertain delivery", async () => {
   const calls = [];
   const request = async (route, body, session) => {
-    calls.push(route);
+    calls.push({ route, body });
     return {ok:true, data:{granted:true, lease_id:"test", intents:[
       {resource:"inbox/"+session, intent:"one", id:"a", expires_at:new Date(Date.now()+10000).toISOString()}]}};
   };
   await assert.rejects(listen(request, () => { throw Error("adapter stopped"); }, {log:()=>{}}), /adapter stopped/);
-  assert.equal(calls.at(-1), "/coordination/release");
+  assert.equal(calls.at(-1).route, "/coordination/release");
+  assert.equal(calls.at(-1).body.status, "abandoned");
   assert.equal(calls.length, 4);
 });
