@@ -112,7 +112,21 @@ func (s *Server) coordinationHealth(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "days must be 7 or 30")
 		return
 	}
-	since := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1-days)
+	now := time.Now().UTC()
+	since := now.Truncate(24*time.Hour).AddDate(0, 0, 1-days)
+	if r.URL.Query().Get("view") == "work" {
+		if a.Team == nil {
+			httpError(w, 400, "Select a team to view throughput")
+			return
+		}
+		rows, err := s.store.TeamWork(r.Context(), coordinationScope(a), since.AddDate(0, 0, -days), now)
+		if err != nil {
+			serverError(w, err, "Failed to read team throughput")
+			return
+		}
+		writeRedactedJSON(w, http.StatusOK, map[string]any{"start": since.Format("2006-01-02"), "rows": rows})
+		return
+	}
 	report, err := s.store.CoordinationHealth(r.Context(), coordinationScope(a), since)
 	if err != nil {
 		serverError(w, err, "Failed to read coordination health")

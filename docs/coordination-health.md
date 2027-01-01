@@ -17,3 +17,14 @@ The server uses existing scope permissions and event records. Block and overlap 
 ## Optional hook timing
 
 The CLI keeps timing on this machine by default. To share successful hook timings with a connected account, set `MEMRO_SHARE_HOOK_TIMING=1` in the environment that starts your tool. Restart the tool after setting or unsetting the variable. Sharing also requires intent sharing to be enabled. The optional report contains the session, operating system, hook event and elapsed milliseconds with normal coordination routing metadata. It omits prompt text, commands and file contents. Offline-only setups never send these reports to the account.
+
+## Team throughput and conflicts
+
+Select a team in **Team metrics**. The work panel and **Export work CSV** compare the last 7 or 30 UTC calendar days (including today) with the preceding period. The project selector uses the task repo, PR repository name or first component of a recorded resource path. A person means the actor completing a task or the identity reporting an event or PR, which may differ from the author. Unattributed observations stay in team totals. A specific person or project only includes matching records.
+
+- Completed tasks use the first transition into completed per task in the two windows. Later edits do not move the completion date. The commit count uses the task result.
+- Merged PRs count distinct GitHub PR URLs reported merged by the hooks, using the same sources as `memro summary`. The first notice in the two windows gets credit. A PR link on a task by itself cannot establish a merge.
+- Conflict events count warnings, shared edits, pair notifications, push overlap warnings, unclaimed writes and edit or Git denials. The pre-merge percentage is the share of these events that were pair notifications or push overlap warnings. Several events can describe one collision. The data cannot tell us how many merges would have failed.
+- Possible false blocks use quiet-holder blocks divided by all recorded blocked checks. An older check with no project only counts under All projects. Clean resolutions are separate events. Neither signal confirms an incorrect block. Percentages use total counts across the selection and show a dash without a denominator.
+
+The team view of `GET /coordination/health?view=work&days=7` aggregates retained events before returning daily counts. It shares the health endpoint's permissions and does not depend on the recent event feed's 2,000-row limit.
