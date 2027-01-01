@@ -1,0 +1,186 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv const STORAGE_NS: u64 = 8000000000
+priv const STORAGE_BYTES: u64 = 4194304
+
+priv struct Pending {
+    conn: http.ConnId, deadline: u64, req: http.Request,
+}
+
+priv struct Executing {
+    conn: http.ConnId, deadline: u64, key: str, value: str, answered: bool = false,
+}
+
+priv struct StorageQueue {
+    waiting: Vec<Pending> = [],
+    running: Option<Executing> = .None,
+    bytes: u64 = 0,
+    replies: Vec<http.OffloadResult<http.Outcome>> = [],
+}
+
+priv struct StorageLane {
+    state: std.sync.Mutex<StorageQueue>,
+    wake: std.sync.Mutex<http.OffloadWake>,
+    signal: std.sync.Channel<u8>,
+}
+
+priv fn reject_storage() -> http.Response {
+    let body: Map<str,std.json.Value> = Map.new()
+    body.insert("code",string("queue_full"))
+    body.insert("accepted",.Bool(false))
+    body.insert("error",string("Local storage is busy. The request did not run."))
+    http.Response.json(503,body).with_header("Retry-After","1")
+}
+
+priv fn unknown_storage(job: Executing) -> http.Response {
+    let body: Map<str,std.json.Value> = Map.new()
+    body.insert("code",string("outcome_unknown"))
+    body.insert("error",string("Local storage is still busy. Check the outcome before retrying."))
+    if !job.key.is_empty() { body.insert(job.key.clone(),string(job.value)) }
+    http.Response.json(503,body)
+}
+
+priv fn completion(mut q: StorageQueue, conn: http.ConnId, move response: http.Response) {
+    q.replies.push(http.OffloadResult<http.Outcome> { conn, value: .Reply(move response) })
+}
+
+// Only echo a bounded operation identifier, never content or the request body.
+priv fn start_info(job: Pending) -> Executing {
+    let info = Executing { conn: job.conn, deadline: job.deadline, key:"", value:"" }
+    let id = job.req.route_id
+    if id != 7 && id != 2 && id != 3 && id != 4 && id != 10 && id != 12 && id != 15 { return info }
+    let body = std.json.decode_bytes<Map<str,std.json.Value>>(job.req.body_bytes()) ?? return info
+    for k in ["save_id","claim_id","lease_id"] {
+        if (id == 7) != (k == "save_id") { continue }
+        let value = field(body,k)
+        if !value.is_empty() && value.len() <= 128 {
+            info.key = k.clone()
+            info.value = value.clone()
+            break
+        }
+    }
+    info
+}
+
+// Admission, starting work and cancellation share this lock. Only an item
+// removed from waiting before dispatch can ever receive accepted:false.
+priv fn expire_storage(mut q: StorageQueue, now: u64) {
+    while !q.waiting.is_empty() && q.waiting[0].deadline <= now {
+        let job = q.waiting.remove(0) ?? break
+        q.bytes -= job.req.rx.len()
+        completion(mut q,job.conn,reject_storage())
+    }
+    if q.running is .Some(active) {
+        if !active.answered && now >= active.deadline {
+            completion(mut q,active.conn,unknown_storage(active))
+            let late = active.clone()
+            late.answered = true
+            q.running = .Some(move late)
+        }
+    }
+}
+
+priv fn take_storage(mut q: StorageQueue, now: u64) -> Option<Pending> {
+    expire_storage(mut q,now)
+    let job = q.waiting.remove(0) ?? return .None
+    q.bytes -= job.req.rx.len()
+    q.running = .Some(start_info(job))
+    .Some(move job)
+}
+
+priv fn enqueue_storage(mut q: StorageQueue, conn: http.ConnId, mut slot: Option<http.Request>, now: u64) -> bool {
+    expire_storage(mut q,now)
+    let req = std.mem.replace<Option<http.Request>>(mut slot,.None) ?? return false
+    let size = req.rx.len()
+    // While the worker wakes, the head reserves the one execution slot.
+    // It still counts against the byte limit and can expire before dispatch.
+    if q.waiting.len() >= (if q.running is .Some { 32u64 } else { 33u64 }) || size > STORAGE_BYTES - q.bytes {
+        completion(mut q,conn,reject_storage())
+        return false
+    }
+    q.bytes += size
+    q.waiting.push(Pending { conn, deadline: now + STORAGE_NS, req: move req })
+    true
+}
+
+priv fn check_storage(host: StoreHost, req: http.Request) -> Option<http.Response> needs { std.sys.Clock } {
+    let auth = req.header("authorization") ?? ""
+    if req.route_id == 18 {
+        if !local_page(req,host.bound,false) { return .Some(error_reply(403,"local requests only")) }
+        let now = std.sys.Clock.now()
+        if std.sync.Shared.with_mutex(host.tickets,{ mut bank => ticket_scope(bank,auth,now) }) is .None {
+            return .Some(error_reply(401,"unauthorized"))
+        }
+    } else if !std.crypto.ct_eq(auth,"Bearer ${host.token}") { return .Some(error_reply(401,"unauthorized")) }
+    .None
+}
+
+priv layer Offload(lane: StorageLane, host: StoreHost): http.WorkerLane needs { std.sys.Clock } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(_rid: u64, move wake: http.OffloadWake) -> bool {
+        let next = move wake
+        lane.wake.with { mut current => std.mem.swap(mut current,mut next) }
+        next.release()
+        true
+    }
+    fn release_reactor(_rid: u64) {
+        let old = lane.wake.with { mut current => std.mem.replace<http.OffloadWake>(mut current,http.OffloadWake.none()) }
+        old.release()
+    }
+    fn try_submit(_rid: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded,http.Request)> {
+        if check_storage(host,req) is .Some(err) {
+            let slot = Option.Some(move err)
+            lane.state.with { mut q =>
+                if std.mem.replace<Option<http.Response>>(mut slot,.None) is .Some(r) { completion(mut q,conn,move r) }
+            }
+            return .Ok(())
+        }
+        let slot = Option.Some(move req)
+        let accepted = lane.state.with { mut q => enqueue_storage(mut q,conn,mut slot,std.sys.Clock.now()) }
+        // One wake suffices. The worker drains the FIFO before sleeping again.
+        if accepted { let _ = lane.signal.try_send(1u8) }
+        .Ok(())
+    }
+    fn drain_into(_rid: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let done = lane.state.with { mut q =>
+            expire_storage(mut q,std.sys.Clock.now())
+            std.mem.replace<Vec<http.OffloadResult<http.Outcome>>>(mut q.replies,[])
+        }
+        let n = done.len()
+        for result in move done { out.push(move result) }
+        n
+    }
+    fn in_flight() -> u64 {
+        lane.state.with { mut q => q.waiting.len() + q.replies.len() + (if q.running is .Some { 1u64 } else { 0u64 }) }
+    }
+}
+
+priv fn storage_worker(lane: StorageLane, host: StoreHost) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    loop {
+        let _ = lane.signal.recv() ?? break
+        loop {
+            let work = lane.state.with { mut q => take_storage(mut q,std.sys.Clock.now()) }
+            let .Some(job) = move work else { break }
+            let response = respond(host,job.req)
+            let slot = Option.Some(move response)
+            lane.state.with { mut q =>
+                expire_storage(mut q,std.sys.Clock.now())
+                if q.running is .Some(active) {
+                    if !active.answered {
+                        if std.mem.replace<Option<http.Response>>(mut slot,.None) is .Some(r) { completion(mut q,job.conn,move r) }
+                    }
+                }
+                q.running = .None
+            }
+            let wake = lane.wake.with { mut w => w.share() }
+            wake.signal()
+            wake.release()
+        }
+    }
+}

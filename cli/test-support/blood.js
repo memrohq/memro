@@ -31,5 +31,5 @@ export async function startBlood(home, failSave, stops, settings = {}) {
     await exit;
   };
   stops.push(crash);
-  return { ...await waitForCoordinator(child, cfg), crash };
+  return { ...await waitForCoordinator(child, cfg), crash, child };
 }

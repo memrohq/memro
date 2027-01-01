@@ -21,9 +21,17 @@ priv fn trip(dir: str, sync: bool) needs { std.sys.Fs, std.sys.Clock } fails { s
     let file = std.path.join(dir,"disk-fault")
     let mode = std.sys.Fs.read_text(file) ?? return
     if sync && mode != "fsync" { return }
-    if !sync && mode != "full" && mode != "slow" { return }
+    if !sync && mode != "full" && mode != "slow" && mode != "hold" { return }
     std.sys.Fs.remove(file)?
     std.sys.Fs.write_atomic(std.path.join(dir,"disk-hit"),mode)?
+    // The parent removes the marker after checking both timeout outcomes.
+    if mode == "hold" {
+        let until = std.sys.Clock.now() + 30000000000u64
+        while std.sys.Clock.now() < until && (std.sys.Fs.exists(std.path.join(dir,"disk-hit")) ?? false) {
+            std.time.sleep(std.time.Duration { ns: 5000000 })
+        }
+        return
+    }
     if mode == "slow" {
         std.time.sleep(std.time.Duration { ns: 150000000 })
         return
