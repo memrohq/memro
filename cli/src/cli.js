@@ -168,6 +168,8 @@ Usage
                              Finish a board task by hand (or cancel it); task link
                              <id> <pr-url> finishes it automatically when the PR
                              merges or closes, which task sync, new and check notice
+  npx memro-cli listen --adapter ./trusted-adapter.mjs
+                             Receive inbox messages in a trusted local tool
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -241,6 +243,9 @@ export function parseArgs(argv) {
       if (!opts.embeddings || !["keywords", "local", "ollama", "openai", "voyage"].includes(opts.embeddings)) {
         throw Error("Choose --embeddings keywords|local|ollama|openai|voyage");
       }
+    } else if (a === "--adapter" && opts.command === "listen") {
+      if (opts.adapter || !argv[i + 1] || argv[i + 1].startsWith("-")) throw Error("Pass one trusted local .mjs adapter.");
+      opts.adapter = argv[++i];
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
     } else if (a === "--listen" && opts.command === "run") {
@@ -564,7 +569,7 @@ async function offlineRequest(route, method, json) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function request(api, route, { method = "GET", json, key, headers = {}, checkout = process.cwd() } = {}) {
+async function request(api, route, { method = "GET", json, key, headers = {}, signal, checkout = process.cwd() } = {}) {
   if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
@@ -576,7 +581,7 @@ async function request(api, route, { method = "GET", json, key, headers = {}, ch
   let res;
   try {
     res = await fetch(api + route, {
-      method,
+      method, signal,
       headers: { ...headers, ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: json ? JSON.stringify(json) : undefined,
     });
@@ -1808,7 +1813,7 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const app = promptApp(status, run, has);
   if (app) return log(`Sent to ${to}, and woke it in its ${app}.`);
   const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
-  log(`Queued: will be delivered when ${to} next acts (expires in 2 hours).${detail}`);
+  log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
 }
 
 async function plan(opts) {
@@ -2798,6 +2803,23 @@ async function runCommand(opts) {
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
     case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
+    case "listen": {
+      const { api, key } = account(opts);
+      const { listen, loadAdapter } = await import("./listen.js");
+      const adapter = await loadAdapter(opts.adapter);
+      const stop = new AbortController();
+      const cancel = () => stop.abort();
+      process.once("SIGINT", cancel);
+      process.once("SIGTERM", cancel);
+      try {
+        return await listen((route, json, session) => request(api, route, {
+          method: json ? "POST" : "GET", key, json, headers: { "X-Session-Id": session }, signal: AbortSignal.timeout(10000),
+        }), adapter, { signal: stop.signal });
+      } finally {
+        process.off("SIGINT", cancel);
+        process.off("SIGTERM", cancel);
+      }
+    }
     case "send": return send(opts);
     case "note": return note(opts);
     case "plan": return plan(opts);

@@ -6,7 +6,7 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 ## Run locally without an account
 
-On first use, run `npx memro-cli connect`, choose **Quick start on this
+On first use, run `npx memro-cli@latest connect`, choose **Quick start on this
 computer**, then confirm the tools. This enables local keyword search and
 coordination across projects without an account or a model download.
 For a custom scope, search model or storage provider, choose **Only on this
@@ -52,6 +52,40 @@ project it searches global memory only. For questions like “Which folder
 has yesterday’s video exports?”, matching notes with paths and notes saved
 on that local calendar day get a ranking boost. Check that a path still
 exists before relying on it.
+
+### Update an existing installation
+
+With npx, run `npx memro-cli@latest doctor` on each computer. This requests the
+current CLI and refreshes older installed hooks if automatic updates are on.
+For a global installation, run `npm install -g memro-cli@latest` followed by
+`memro doctor`. Restart the tools after their hooks change.
+
+### Receive messages in a regular terminal
+
+With a connected account, start a session in a Git repository from PowerShell,
+Command Prompt or a macOS or Linux shell. Use `claude` in place of `codex` for
+Claude Code.
+
+```sh
+npx memro-cli@latest run codex "Review the current changes" --here --listen
+```
+
+Keep this terminal open. After the task finishes, a message to the printed
+session ID can start another turn. Ctrl+C ends the listener. A plain shell
+opened separately does not give Memro permission to type into it.
+
+For other tools, this source build supports a trusted local JavaScript adapter.
+Run `memro listen --adapter ./adapter.mjs` with an adapter you have reviewed.
+The module runs with your user privileges. Export an async function named
+`onMessage({ id, session, from, text }, { signal })`. Forward the text as
+untrusted data through the tool's API. Never evaluate the text as shell code,
+use a sender label as proof of identity, or treat a message as an approval.
+
+The listener registers a fresh session with the configured local or hosted
+coordinator. Send to the printed ID with `memro send <session-id> "Review the diff"`.
+Memro waits for each handler to finish before handing it the next message.
+A handler error stops the listener to avoid retrying a partially completed action.
+Deduplication lasts for that session. Restarting creates a new inbox.
 
 ### Inspect local activity
 
@@ -165,7 +199,7 @@ In Termux, update the installed packages before installing Node.js and Git.
 ```sh
 pkg update && pkg upgrade
 pkg install nodejs-lts git
-npx memro-cli connect --offline --yes
+npx memro-cli@latest connect --offline --yes
 npx memro-cli status
 ```
 
@@ -389,10 +423,10 @@ For memory and coordination across machines and teammates, connect an account:
 
 ```bash
 # Global configuration (default)
-npx memro-cli connect
+npx memro-cli@latest connect
 
 # Project-level configuration (current directory)
-npx memro-cli connect --project
+npx memro-cli@latest connect --project
 ```
 
 1. Lists the supported tools with the ones on this machine already ticked.
@@ -457,7 +491,7 @@ npx memro-cli connect --project
    latest tool step, reports results and keeps terminal cards on the board for
    seven days. Status paths, commands and summaries are not synced when
    `share_intents` is disabled. See [ADR 0041](../docs/decisions/0041-agent-status-protocol.md).
-   On macOS, Windows and Linux, run `npx memro-cli connect` on each host
+   On macOS, Windows and Linux, run `npx memro-cli@latest connect` on each host
    where an agent runs, including each WSL distro or remote host. Reopen the
    coding tool after setup and use `npx memro-cli doctor` there to check for
    missing or disabled reporting hooks. Codex requires trust for new or changed
@@ -491,7 +525,7 @@ npx memro-cli connect --project
    A machine appears while at least one agent has a current status lease.
    A computer with only a saved login has no lease to list. A missing hook
    version is marked unverified. For an older or different build, run
-   `npx memro-cli connect` on that host and review any required hook approvals.
+   `npx memro-cli@latest connect` on that host and review any required hook approvals.
 
    `agents` groups the last reported task, branch, changed paths, held files,
    PRs, tests and waiting reason by host. Only fields the tool shares appear.
@@ -502,7 +536,7 @@ npx memro-cli connect --project
 
    A message is added to the agent's next prompt, or wakes it when the session
    is idle and its workspace adapter verifies the session. Herdr, T3 Code and
-   Orca can wake verified sessions; plain terminals and unverified workspaces
+   Orca can wake verified sessions. Plain terminals and unverified workspaces
    keep the message in the inbox for the next prompt or stop. One started
    with `memro run … --listen` takes the message as its next turn on any machine. An agent told a file is taken gets the command to ask the
    holder. Shell commands are covered too: a command that writes a file (`>`,
@@ -586,7 +620,7 @@ the environment. Set it in the environment that launches each tool. Each
 teammate should use their own key.
 
 ```bash
-npx memro-cli connect --project --client claude,codex
+npx memro-cli@latest connect --project --client claude,codex
 ```
 
 Memro skips project clients that require a raw key. Use machine-wide setup for
@@ -655,14 +689,14 @@ does not open a host SSH port.
 
 ```bash
 # Connect globally (default)
-npx memro-cli connect [--client cursor,claude] [--yes]
+npx memro-cli@latest connect [--client cursor,claude] [--yes]
 
 # Connect for the current project
-npx memro-cli connect --project [--client cursor,claude] [--yes]
+npx memro-cli@latest connect --project [--client cursor,claude] [--yes]
 
 # Explicit scope
-npx memro-cli connect --scope user
-npx memro-cli connect --scope project
+npx memro-cli@latest connect --scope user
+npx memro-cli@latest connect --scope project
 
 # Status, checks and disconnect
 npx memro-cli status [--project]
@@ -687,7 +721,7 @@ run it in:
 │                  overrides ~/.claude.json
 │  ! Codex         global ~/.codex/config.toml · key in the file · key rejected
 │                  no Memro note in its instructions: it uses Memro only when asked
-│  ! Cursor        installed, Memro not added · npx memro-cli connect --client cursor
+│  ! Cursor        installed, Memro not added · npx memro-cli@latest connect --client cursor
 ```
 
 - **Which config is used.** Inside a project, a project config replaces the
