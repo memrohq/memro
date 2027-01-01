@@ -23,7 +23,7 @@ for (const args of [["connect", "--offline"], ["offline"]]) {
         throw new Error("offline");
       };
     `);
-    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, MEMRO_HOME: home,
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0",
       CODEX_HOME: path.join(home, ".codex"), SystemRoot: process.env.SystemRoot };
     const output = execFileSync(process.execPath, ["--require", guard, bin, ...args, "--client", "codex"],
       { env, cwd: home, encoding: "utf8", timeout: 30000 });
@@ -47,7 +47,7 @@ function offlineHome(t) {
   fs.mkdirSync(tools);
   fs.writeFileSync(path.join(tools, "codex"), "#!/bin/sh\n", { mode: 0o755 });
   fs.writeFileSync(path.join(tools, "codex.cmd"), "@echo off\r\n");
-  const env = { PATH: tools + path.delimiter + path.dirname(process.execPath), HOME: home, USERPROFILE: home, MEMRO_HOME: home,
+  const env = { PATH: tools + path.delimiter + path.dirname(process.execPath), HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0",
     CODEX_HOME: path.join(home, ".codex"), SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT };
   // The isolated PATH must still let Node launch cmd.exe for the Windows shim.
   if (process.platform === "win32") {
@@ -70,6 +70,7 @@ test("connect --offline --no-memory sets up coordination only", (t) => {
   const { env, run } = offlineHome(t);
   const output = run("connect", "--offline", "--client", "codex", "--no-memory");
   assert.match(output, /Local coordination/);
+  assert.doesNotMatch(output, /embeddings use local/);
   assert.ok(fs.existsSync(path.join(env.CODEX_HOME, "hooks.json")));
   const config = path.join(env.CODEX_HOME, "config.toml");
   assert.ok(!fs.existsSync(config) || !/memro-mcp/.test(fs.readFileSync(config, "utf8")), "no memory tools");
@@ -332,6 +333,17 @@ test("disconnecting an offline machine mentions no key or dashboard", (t) => {
     { env: { ...env, MEMRO_API_KEY: "memro_sk_in_env" }, cwd: env.HOME, encoding: "utf8", timeout: 30000 });
   assert.match(output, /Turned off offline mode\. Memories saved on this machine stay in ~[\\/]\.memro/);
   assert.doesNotMatch(output, /dashboard|Revoke/, "a key in the environment doesn't make this an account");
+});
+
+test("non-interactive offline connect explains keyword recall and how to enable the local model", (t) => {
+  const { env, run } = offlineHome(t);
+  const settings = path.join(env.HOME, ".memro", "light-search.json");
+  const output = run("connect", "--offline", "--client", "codex");
+  assert.match(output, /keyword search.*matches words.*paraphrases.*npx memro-cli embeddings use local --model Xenova\/bge-small-en-v1\.5 --yes/);
+  assert.equal(fs.existsSync(settings), false, "showing the command must not change the search mode");
+
+  fs.writeFileSync(settings, JSON.stringify({ provider: "local", model: "Xenova/bge-small-en-v1.5" }));
+  assert.doesNotMatch(run("offline", "--client", "codex"), /embeddings use local|keyword search/);
 });
 
 test("Light reconnect discloses saved providers without starting them or printing settings", (t) => {
