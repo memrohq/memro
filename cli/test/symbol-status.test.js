@@ -178,6 +178,7 @@ test("installed worker follows the tracked base, then all eight adapters publish
   const git = fixtureGit(cwd);
   const commit = name => { git("add", "-A"); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
   git("init", "-q", "-b", "main");
+  assert.equal(git("config", "--global", "user.name"), "memro-test");
   git("commit", "-qm", "initial", "--allow-empty");
   git("switch", "-qc", "parent");
   fs.writeFileSync(path.join(cwd, "auth.ts"), "export function login() { return true; }\n");

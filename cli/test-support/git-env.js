@@ -20,5 +20,9 @@ export function isolateGit(root) {
 // Windows CI can spend over five seconds on a single fixture commit.
 // Building the Git history is separate from the symbol scan's deadline.
 export function fixtureGit(cwd) {
-  return (...args) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: 20_000 }).trim();
+  // The suites replace process.env. Pass a copy so Git gets their isolated
+  // identity even when Node would otherwise inherit the OS environment.
+  return (...args) => execFileSync("git", args, {
+    cwd, env: { ...process.env }, encoding: "utf8", timeout: 20_000,
+  }).trim();
 }
