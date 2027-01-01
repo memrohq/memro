@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -217,10 +218,27 @@ func TestOwnersReadEndUsersMemories(t *testing.T) {
 	e.must(200, code, body, "viewer accepts")
 	code, body = e.do(nil, "", "GET", base+mine+"/memories", nil, bearer(viewer))
 	e.must(403, code, body, "viewer reads memories")
+	e.api.FlushRequestLog(context.Background())
+	code, body = e.do(nil, "", "GET", "/observability/agent", nil, asUser(key, "never-seen"))
+	e.must(404, code, body, "reading metrics must not provision an end user")
+	code, body = e.do(nil, "", "GET", "/observability/agent", nil, asUser(key, "u_1"))
+	e.must(200, code, body, "customer checks their agent")
+	if !strings.Contains(string(body), `"successes":1`) {
+		t.Fatalf("customer metrics: %s", body)
+	}
+	code, body = e.do(nil, "", "GET", base+mine+"/observability", nil, bearer(owner))
+	e.must(200, code, body, "owner reads agent metrics")
+	if !strings.Contains(string(body), `"successes":1`) || strings.Contains(string(body), "intro emails") {
+		t.Fatalf("metrics: %s", body)
+	}
+	code, body = e.do(nil, "", "GET", base+theirs+"/observability", nil, bearer(owner))
+	e.must(404, code, body, "another organisation's metrics")
+	code, body = e.do(nil, "", "GET", base+mine+"/observability", nil, bearer(viewer))
+	e.must(403, code, body, "viewer reads metrics")
 
 	code, body = e.do(nil, "", "GET", "/admin/tenants/"+tid, nil, bearer(staff))
 	e.must(200, code, body, "org audit")
-	if !strings.Contains(string(body), "end_user.memories.view") || !strings.Contains(string(body), "end_user.graph.view") {
+	if !strings.Contains(string(body), "end_user.observability.view") || !strings.Contains(string(body), "end_user.memories.view") || !strings.Contains(string(body), "end_user.graph.view") {
 		t.Fatalf("views not audited: %s", body)
 	}
 }
