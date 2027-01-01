@@ -10,8 +10,7 @@ import (
 
 var proofLabel = regexp.MustCompile("^(pr|commit|test)-[a-zA-Z0-9_-]{1,48}$")
 
-// The caller holds gateway.mu. A failed checkpoint is a stop condition:
-// never serve uncommitted state, even if the failed write was an access event.
+// The caller holds gateway.mu. Never serve uncommitted state.
 func (g *gateway) record(m *member, action, id string) error {
 	b := g.board
 	if b == nil {
@@ -25,14 +24,24 @@ func (g *gateway) record(m *member, action, id string) error {
 		e.Person = m.person
 		e.Device = m.name
 	}
-	b.History = append(b.History, e)
-	if n := len(b.History); n > 256 {
-		b.History = b.History[n-256:]
+	next := b.boardState
+	next.History = append(b.History[:len(b.History):len(b.History)], e)
+	if n := len(next.History); n > 256 {
+		next.History = next.History[n-256:]
 	}
-	if b.persist != nil && b.persist(b.boardState) != nil {
-		b.failed = true
-		return errors.New("team checkpoint failed; stop and check the host")
+	if b.persist != nil {
+		if err := b.persist(next); err != nil {
+			// Only pairing stages the entire change before record. Other
+			// callers may already have changed rows or revoked access.
+			var untouched beforeReplace
+			if action == "paired" && errors.As(err, &untouched) {
+				return pairNotSaved
+			}
+			b.failed = true
+			return errors.New("team checkpoint failed; stop and check the host")
+		}
 	}
+	b.History = next.History
 	return nil
 }
 

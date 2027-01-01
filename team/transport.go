@@ -20,6 +20,8 @@ import (
 	"time"
 )
 
+var pairNotSaved = errors.New("pairing not saved")
+
 // Keys exist only for the lifetime of this terminal session.
 func identity(host string) (tls.Certificate, error) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
@@ -87,6 +89,9 @@ func connect(addr, project string, device tls.Certificate, invite string) (*clie
 	tr := &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 4096}
 	c := &client{http: &http.Client{Timeout: 7 * time.Second, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, url: "https://" + addr + "/v1/" + project, ticket: fields[3]}
 	out, err := c.send("pair", "")
+	if errors.Is(err, pairNotSaved) {
+		return nil, err
+	}
 	if err != nil || out.Result != "paired" || len(out.Ticket) != 64 {
 		return nil, denied
 	}
@@ -113,6 +118,9 @@ func (c *client) request(op operation) (reply, error) {
 	defer res.Body.Close()
 	var out reply
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err == nil && op.Action == "pair" && res.StatusCode == http.StatusServiceUnavailable && string(raw) == pairNotSaved.Error()+"\n" {
+		return reply{}, pairNotSaved
+	}
 	if err != nil || res.StatusCode != 200 || len(raw) >= 1<<20 || json.Unmarshal(raw, &out) != nil || out.Result == "" {
 		return reply{}, denied
 	}

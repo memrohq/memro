@@ -77,11 +77,17 @@ func readJSON(name string, target any) error {
 	return nil
 }
 
+// Only failures before attempting the rename prove the old file is intact.
+// Treat rename, directory sync and unknown storage errors as indeterminate.
+type beforeReplace struct{ error }
+
+func (e beforeReplace) Unwrap() error { return e.error }
+
 func saveState(name string, s boardState) error {
 	dir := filepath.Dir(name)
 	f, err := os.CreateTemp(dir, ".tickets-*")
 	if err != nil {
-		return err
+		return beforeReplace{err}
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(s)
@@ -92,7 +98,7 @@ func saveState(name string, s boardState) error {
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		return beforeReplace{err}
 	}
 	if err := os.Rename(f.Name(), name); err != nil {
 		return err
