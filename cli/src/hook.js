@@ -739,10 +739,11 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
   if (!workspace) {
     // Let the other adapters verify their own environment first. Resolve
     // Herdr once, using the disk cache across short-lived hook processes.
-    if (process.env.HERDR_ENV !== "1") workspace = detectWorkspace(session, process.env, execFileSync, paneCwd);
+    const { HERDR_ENV, ...otherEnv } = process.env;
+    workspace = detectWorkspace(session, otherEnv, execFileSync, paneCwd);
     if (!workspace?.verified) {
       const resolved = discoverHerdr(session, paneCwd, {
-        cached: herdrFallback,
+        cached: herdrFallback, parent: hookParent,
         onUnavailable() {
           try {
             appendLog(path.join(memroHome(), ".memro", "hooks", "log.jsonl"),
@@ -752,7 +753,7 @@ async function postStatus(cfg, session, state, repo, task, cwd, tool = "claude-c
       });
       herdrFallback = resolved.cache;
       if (resolved.workspace.verified) workspace = resolved.workspace;
-      else workspace ??= { kind: "herdr", id: null, verified: false };
+      else if (HERDR_ENV === "1" && workspace.kind === "unknown") workspace = { kind: "herdr", id: null, verified: false };
     }
   }
   const conflicts = sameRoot ? previous.conflicts || [] : [];

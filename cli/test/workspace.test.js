@@ -108,7 +108,7 @@ test("workspace conformance: detection, status, approval, wake and inbox deliver
       assert.ok(wakes[0].includes(action) && wakes[0].includes(id), kind);
       if (environment) assert.deepEqual(wakes[0].slice(-2), ["--environment", environment]);
       assert.match(logs[0], /woke it/);
-    } else assert.ok(logs[0].includes(`Queued: will be delivered when ${session} next acts`), kind);
+    } else assert.ok(logs[0].includes(`Queued: waiting for ${session} to check its inbox`), kind);
     const prompt = await event("UserPromptSubmit", { prompt: "continue" });
     assert.match(prompt.hookSpecificOutput.additionalContext, /first message/, kind);
     assert.equal(claim.status.state, "working", kind);
@@ -251,4 +251,40 @@ test("adapter matrix keeps status, inbox and claims consistent across Herdr, Orc
     all.push(statusClaim.status.workspace.kind);
   }
   assert.deepEqual(all, ["terminal", "vscode", "orca", "t3", "herdr"]);
+});
+
+test("a stale Herdr or Orca environment cannot mask a verified native thread", () => {
+  const env = { HERDR_ENV: "1", ORCA_TERMINAL_HANDLE: "other", ORCA_SESSION_ID: "other",
+    T3CODE_THREAD_ID: "thread-A", T3CODE_SESSION_ID: "aaaaaaaa-1111" };
+  const run = () => JSON.stringify({ agents: [] });
+  assert.deepEqual(detectWorkspace("codex:aaaaaaaa", env, run),
+    { kind: "t3", id: "thread-A", verified: true });
+  assert.equal(detectWorkspace("codex:aaaaaaaa", { ...env, T3CODE_SESSION_ID: "", ORCA_SESSION_ID: "aaaaaaaa-1111" }, run).kind, "orca");
+});
+
+test("Windows shell wrappers resolve a unique Codex parent, with live revalidation", async () => {
+  const { discoverHerdr, sameHerdrProcess } = await import("../src/workspace.js");
+  const cwd = "C:/My work", session = "codex:session1";
+  const agents = [111, 222].map(pid => ({ agent: "codex", pane_id: "p" + pid, terminal_id: "t" + pid,
+    foreground_cwd: cwd, foreground_pid: pid }));
+  let probes = 0;
+  const discover = result => discoverHerdr(session, cwd, { parent: 333, platform: "win32", env: {},
+    run: (bin, args, options) => {
+      if (bin === "herdr") return JSON.stringify({ agents });
+      probes++;
+      assert.match(bin, /WindowsPowerShell.*powershell\.exe$/);
+      assert.ok(options.timeout > 0 && options.timeout <= 1200);
+      assert.match(args.at(-1), /\$n = 333/);
+      if (result instanceof Error) throw result;
+      return result;
+    } }).workspace;
+  const verified = discover("222\r\n");
+  assert.equal(verified.id, "p222");
+  assert.equal(probes, 1);
+  assert.equal(sameHerdrProcess(agents, session, verified), agents[1]);
+  for (const result of ["111\n222", "", "444", Error("timeout")]) assert.equal(discover(result).verified, false);
+  agents[1].terminal_id = "replaced";
+  assert.equal(sameHerdrProcess(agents, session, verified), null);
+  agents[0].foreground_pid = 222;
+  assert.equal(discover("222").verified, false);
 });

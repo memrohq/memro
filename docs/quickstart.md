@@ -2,55 +2,84 @@
 
 > Also on memro.co: [memro.co/docs/quickstart.html](https://memro.co/docs/quickstart.html)
 
-## Give your coding tools a memory (1 minute)
+## Connect your coding tools
 
-```bash
-npx memro-cli connect
+Install Node.js 18 or newer with npm. In PowerShell, Command Prompt, or a
+macOS or Linux terminal, run this once on each computer.
+
+```sh
+npx memro-cli@latest connect
 ```
 
-This opens the dashboard so you can sign in with your email, asks you to
-confirm the code shown in your terminal, then adds Memro to every supported
-tool it finds on your machine: Claude Code, Codex, Cursor, Antigravity,
-OpenCode, Gemini CLI, VS Code, Windsurf and Claude Desktop. Restart the tool
-(or run `/mcp` in Claude Code) and ask it to remember something:
+Choose where to keep your memory, then select the tools you use.
 
-> Remember that our API uses snake_case JSON and that deploys go out on Tuesdays.
+- **Quick start on this computer** sets up local memory, keyword search and coordination across projects. No account or model download is required.
+- **Only on this computer** lets you customize storage, search and project scope. Check the provider disclosure before selecting a hosted embedding service.
+- **Memro Cloud** connects multiple computers or teammates. Sign in through your browser and check that the approval code matches your terminal. Connecting an existing offline profile with memory enabled can move its saved memories to your account.
 
-In a later session, ask *"How do we name JSON fields?"*. The tool calls
-Memro's `recall` and answers from memory.
+Restart the selected tools. If you installed Codex hooks, open `/hooks` and
+approve Memro. Run `npx memro-cli@latest doctor` to check the setup.
 
-| Command | |
+## Update Memro
+
+An unversioned npx command can reuse a previously installed CLI.
+Use `@latest` to request the current npm release. You can update without
+repeating setup or changing your tool selection.
+
+**If you use npx**, run the latest CLI to check your installation and refresh
+older installed hooks when automatic hook updates are enabled.
+
+```sh
+npx memro-cli@latest doctor
+```
+
+**If you installed Memro globally**, update the installed command and check it.
+
+```sh
+npm install -g memro-cli@latest
+memro doctor
+```
+
+Restart the connected tools after a hook update. Run `npx memro-cli@latest machines`
+to see the versions reported by connected agents. An idle session may still
+show its previous version until it reports again. Use `npm view memro-cli version`
+to check the published version. Running through npx leaves a global install unchanged.
+
+## Work with agents
+
+Run `npx memro-cli@latest agents` to find a session ID. Use
+`npx memro-cli@latest send <session-id> "Please review the current changes"`
+with the ID shown. Herdr, Orca and T3 Code can wake a verified idle session.
+If Memro cannot identify the target, it queues the message for the next hook.
+
+For a session that can receive new turns in a regular terminal, start Codex
+or Claude Code with Memro in a Git repository. This example uses the current
+checkout and requires a connected account.
+
+```sh
+npx memro-cli@latest run codex "Review the current changes" --here --listen
+```
+
+Use `claude` in place of `codex` for Claude Code. Leave the terminal open.
+After the task finishes, a message to the printed session ID starts the next
+turn. Press Ctrl+C to stop listening.
+
+## Other setup options
+
+| Goal | Command |
 |---|---|
-| `npx memro-cli connect --client cursor,claude-code` | Only these tools |
-| `npx memro-cli status` | Show the account and which tools are configured |
-| `npx memro-cli disconnect` | Remove Memro from your tools and delete the local key |
-| `npx memro-cli connect --api http://localhost:8081` | Use a self-hosted server |
+| Configure local memory for specific tools | `npx memro-cli@latest connect --offline --client cursor,claude-code` |
+| Inspect configured tools | `npx memro-cli@latest status` |
+| Use a self-hosted server | `npx memro-cli@latest connect --api http://localhost:8081` |
+| Remove the integration and local key | `npx memro-cli@latest disconnect` |
 
-Setting a tool up by hand instead? See [MCP server](mcp.md).
-
-## Try it without an account
-
-```bash
-npx memro-cli connect --offline
-```
-
-This adds only the hooks, pointed at a coordinator on this machine. With no
-account and nothing sent anywhere, agents on this machine see each other
-(`npx memro-cli agents`), the second agent to edit a file in the same checkout
-is told who holds it, and `npx memro-cli send <agent> "…"` messages work.
-`npx memro-cli remember "<fact>"` keeps a fact on this machine,
-`npx memro-cli recall <query>` finds it, and an agent sees the facts about a
-file the first time it edits it. Other machines and teammates need an account:
-run `npx memro-cli connect` when you want them. It signs you in, moves what this
-machine remembered into your account (keeping each fact's project and date),
-and starts syncing this machine's agents.
+For manual configuration, see [MCP server](mcp.md).
 
 ## Use Memro from code (5 minutes)
 
 ### 1. Get an API key
 
-Run `npx memro-cli connect` (the key is saved in `~/.memro/credentials.json`), or
-open [app.memro.co](https://app.memro.co) → **API keys** → **New key**.
+For a separate SDK key, open [app.memro.co](https://app.memro.co) → **API keys** → **New key**.
 Keys look like `memro_sk_…` and are shown once.
 
 ```bash
