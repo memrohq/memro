@@ -36,3 +36,38 @@ def test_a_client_receives_the_instructions():
     result = anyio.run(handshake)
     assert result.instructions == srv.INSTRUCTIONS
     assert result.serverInfo.name == "memro-memory"
+
+
+def test_agent_extraction_uses_single_fact_and_correction_contracts():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    tools = {tool.name: tool.inputSchema for tool in srv._all_tools()}
+    assert "Split independent facts" in srv.INSTRUCTIONS
+    assert "Skip unchanged facts" in srv.INSTRUCTIONS
+    assert "is_atomic=true" in srv.INSTRUCTIONS
+    assert set(tools["update_memory"]["required"]) == {"memory_id", "content", "reason"}
+    agent = Mock(agent_id="fixture", _private_key=b"fixture")
+    agent.remember.return_value = SimpleNamespace(content="saved", id="f1")
+    agent.client._json.return_value = {"memory": {"id": "v2"}}
+    for fact in [
+        {"content": "The studio opened on May 5.", "event_date": "2026-05-05T10:00:00Z"},
+        {"content": "The studio uses a paper ledger."},
+    ]:
+        args = {**fact, "project_id": "studio", "is_atomic": True}
+        assert args.keys() <= tools["remember"]["properties"].keys()
+        srv._run_tool(agent, "codex:fixture", "remember", args)
+        sent = agent.remember.call_args.kwargs
+        assert sent["content"] == fact["content"]
+        assert sent["event_date"] == fact.get("event_date")
+        assert sent["is_atomic"] is True
+        assert sent["visibility"] == "private"
+        assert sent["project_id"] == "studio"
+    srv._run_tool(agent, "codex:fixture", "update_memory", {
+        "memory_id": "f1", "content": "The studio opens at noon.", "reason": "Confirmed change",
+    })
+    assert agent.remember.call_count == 2
+    assert agent.client._json.call_args.args == ("PUT", "/memory/f1")
+    assert agent.client._json.call_args.kwargs["json_body"] == {
+        "content": "The studio opens at noon.", "reason": "Confirmed change",
+    }

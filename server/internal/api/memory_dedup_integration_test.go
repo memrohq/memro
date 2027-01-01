@@ -101,3 +101,61 @@ func TestMemoryOnlyExactNormalizedDuplicatesUseSameProjectAndAgentScope(t *testi
 		t.Fatalf("second agent memory count = %d, err=%v; want 1", count, err)
 	}
 }
+
+func TestAgentFactsKeepDistinctEventsAndValidity(t *testing.T) {
+	e := setup(t, func(d *api.Deps) { d.Config.MemorySoftCap = 30 })
+	a := newAgent(t)
+	e.register(a)
+	save := func(text string, fields map[string]string) string {
+		t.Helper()
+		req := map[string]any{"content": text, "memory_type": "episodic", "is_atomic": true, "project_id": "kiln"}
+		for key, value := range fields {
+			req[key] = value
+		}
+		code, body := e.do(&a, "v2", "POST", "/memory", j(req), nil)
+		e.must(200, code, body, "save agent fact")
+		var m struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(body, &m); err != nil || m.ID == "" {
+			t.Fatalf("missing receipt: %s", body)
+		}
+		return m.ID
+	}
+	const note = "The technician calibrated the kiln."
+	seen := map[string]bool{}
+	for i, fields := range []map[string]string{
+		{},
+		{"event_date": "2026-04-10T08:00:00Z"},
+		{"event_date": "2026-04-10T17:00:00Z"},
+		{"valid_from": "2026-04-10T00:00:00Z"},
+		{"valid_from": "2026-04-11T00:00:00Z"},
+		{"valid_until": "2099-04-11T00:00:00Z"},
+		{"fact_status": "planned"},
+		{"fact_status": "cancelled"},
+	} {
+		id := save(note, fields)
+		if seen[id] {
+			t.Errorf("collapsed distinct evidence %v", fields)
+		}
+		seen[id] = true
+		if i == 1 && save(note, fields) != id {
+			t.Errorf("same observation was stored twice %v", fields)
+		}
+	}
+	for _, explicitFirst := range []bool{false, true} {
+		text := "The technician calibrated the kiln yesterday."
+		if explicitFirst {
+			text = "The technician inspected the kiln yesterday."
+		}
+		inferred := map[string]string{"document_date": "2026-04-10T08:00:00Z"}
+		explicit := map[string]string{"document_date": "2026-04-10T11:00:00Z", "event_date": "2026-04-09T11:00:00Z"}
+		first, second := inferred, explicit
+		if explicitFirst {
+			first, second = second, first
+		}
+		if save(text, first) == save(text, second) {
+			t.Errorf("collapsed different times with explicit first = %t", explicitFirst)
+		}
+	}
+}

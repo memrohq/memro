@@ -49,7 +49,13 @@ func (d memoryDates) apply(m *domain.Memory, old *domain.Memory) error {
 		m.DocumentDate = *t
 	}
 	if d.EventDate == nil && old == nil {
-		m.EventDate = extract.EventDate(m.Content, m.DocumentDate)
+		anchor := m.DocumentDate
+		if d.DocumentDate == nil {
+			// A live "yesterday" conveys a day, not the clock time of the
+			// write. Keep retries stable. Imports keep their supplied anchor.
+			anchor = anchor.UTC().Truncate(24 * time.Hour)
+		}
+		m.EventDate = extract.EventDate(m.Content, anchor)
 	}
 	for _, f := range []struct {
 		name string

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import { BLOCK, PROJECT_BLOCK, START, upsertBlock, removeBlock, installInstructions, uninstallInstructions } from "../src/instructions.js";
+import { BLOCK, PROJECT_BLOCK, offlineBlock, START, upsertBlock, removeBlock, installInstructions, uninstallInstructions } from "../src/instructions.js";
 
 const mine = "# My rules\n\nAlways use tabs.\n";
 
@@ -86,4 +86,18 @@ test("orphan or broken markers are cleaned up cleanly", () => {
   assert.equal(cleaned2.includes("<!-- memro:end -->"), false);
   assert.ok(cleaned2.includes("# Rules"));
   assert.ok(cleaned2.includes("# Other rules"));
+});
+
+test("hosted and offline agents split lasting facts using their own tool contracts", () => {
+  for (const block of [BLOCK, PROJECT_BLOCK]) {
+    assert.match(block, /Split independent facts/);
+    assert.match(block, /Skip unchanged facts/);
+    assert.match(block, /memory_id, content, reason/);
+    assert.match(block, /once per new fact/);
+  }
+  for (const light of [true, false]) {
+    const block = offlineBlock(light);
+    assert.match(block, /one confirmed fact/);
+    assert.doesNotMatch(block, /update_memory|is_atomic|event_date/);
+  }
 });

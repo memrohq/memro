@@ -35,3 +35,23 @@ func TestMemoryDateInputs(t *testing.T) {
 		t.Fatalf("edit: %+v", updated)
 	}
 }
+
+func TestMemoryDateLiveRelativeDayIsStable(t *testing.T) {
+	for _, tc := range []struct{ saved, want string }{
+		{"2026-04-10T08:30:00Z", "2026-04-09T00:00:00Z"},
+		{"2026-04-10T19:45:00Z", "2026-04-09T00:00:00Z"},
+		{"2026-04-11T00:00:01Z", "2026-04-10T00:00:00Z"},
+	} {
+		anchor, err := time.Parse(time.RFC3339, tc.saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := domain.Memory{Content: "The kiln was calibrated yesterday.", DocumentDate: anchor}
+		if err := (memoryDates{}).apply(&m, nil); err != nil {
+			t.Fatal(err)
+		}
+		if m.EventDate == nil || m.EventDate.Format(time.RFC3339) != tc.want || !m.DocumentDate.Equal(anchor) {
+			t.Errorf("saved %s: got %v anchored at %v, want %s", tc.saved, m.EventDate, m.DocumentDate, tc.want)
+		}
+	}
+}
