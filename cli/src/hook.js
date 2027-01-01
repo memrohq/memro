@@ -2423,7 +2423,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
   }
   if (!waiting && !advice && !inbox.length) return handled;
   if (inbox.length) shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
-  return { ...handled, ...terminalNotice(inbox, tool), hookSpecificOutput: {
+  const systemMessage = [handled?.systemMessage, terminalNotice(inbox, tool).systemMessage].filter(Boolean).join("\n");
+  return { ...handled, ...(systemMessage && { systemMessage }), hookSpecificOutput: {
     hookEventName: event, ...h,
     additionalContext: [h?.additionalContext, waiting, advice, inbox.length && formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
   } };
@@ -2652,6 +2653,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const shell = command || coordination.shellCommand({ ...input, tool_input: {
     ...input.tool_input, command: input.tool_input?.command ?? input.tool_input?.cmd,
   } });
+  const waits = [];
   for (const file of shell ? shellFiles(shell) : TOOLS[tool].files(input)) {
     const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
       if (err instanceof CoordinatorError) {
@@ -2662,7 +2664,8 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       log({ tool, session, resource: locate(file, input.cwd).resource, outcome: "busy" });
       return { deny: "Memro is busy (too many requests) and couldn't claim this file. Wait a few seconds, then retry this same edit. Don't stop or ask the user." };
     });
-    if (verdict?.deny) return deny(verdict.deny);
+    if (verdict?.waitNotice) waits.push(verdict.waitNotice);
+    if (verdict?.deny) return { ...deny(verdict.deny), ...(waits.length && { systemMessage: waits.join("\n") }) };
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
     const location = fileLocation(file, input.cwd);
@@ -2672,7 +2675,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }
-  return warnings.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnings.join("\n") } } : null;
+  if (!waits.length && !warnings.length) return null;
+  return {
+    ...(waits.length && { systemMessage: waits.join("\n") }),
+    hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: [...waits, ...warnings].join("\n") },
+  };
 }
 
 /** Memro's MCP coordination tools, as Claude Code and Codex name them. */
@@ -3188,7 +3195,21 @@ function log(event, localOnly = false) {
 /** Wait for event reports still in flight, so a short-lived hook doesn't drop them. */
 export const flushReports = () => Promise.allSettled(reports.splice(0));
 
-/** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
+function fileHolder(claim) {
+  const holder = claim.holder_session || claim.holder || "another agent";
+  const task = untagged(claim.intent) || "task unspecified";
+  return oneLine(`${holder} (${task})`);
+}
+
+// stdout must remain a single hook response. Also return the outcome in
+// that response for hosts that buffer or hide a successful hook's stderr.
+function waitProgress(message) {
+  const line = "Memro: " + message;
+  process.stderr.write(line + "\n");
+  return line;
+}
+
+/** Claim one file, optionally waiting for a same-checkout hold. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout, top, repo, remote } = fileLocation(file, cwd);
   // The claim's metadata describes the session cwd, even for an edit in a
@@ -3215,13 +3236,36 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   let r = await claim();
   // Same checkout: wait in line for the holder's turn to end.
   const waited = wait && !ours(r) && whereOf(r.intent) === checkout ? waitMs() : 0;
-  if (waited) log({ tool, session, resource, outcome: "waiting", holder: r.holder_session || r.holder, term: r.holder_mode });
-  for (const until = Date.now() + waited; !ours(r) && Date.now() < until;) {
-    await new Promise((done) => setTimeout(done, POLL_MS));
-    r = await claim();
+  let waitNotice;
+  if (waited > 0 && Number.isFinite(waited)) {
+    const name = oneLine(resource);
+    const holder = fileHolder(r);
+    const limit = `${waited / 1000}s`;
+    const start = Date.now();
+    log({ tool, session, resource, outcome: "waiting", holder: r.holder_session || r.holder, term: r.holder_mode });
+    waitProgress(`Waiting up to ${limit} for ${name} held by ${holder}.`);
+    try {
+      while (!ours(r) && whereOf(r.intent) === checkout) {
+        const remaining = start + waited - Date.now();
+        if (remaining <= 0) break;
+        await new Promise(done => setTimeout(done, Math.min(POLL_MS, remaining)));
+        r = await claim();
+      }
+    } catch (err) {
+      waitProgress(`Wait interrupted for ${name} held by ${holder} (limit ${limit}).`);
+      throw err;
+    }
+    const elapsed = `${(Date.now() - start) / 1000}s`;
+    if (ours(r)) {
+      log({ tool, session, resource, outcome: "waited" });
+      waitNotice = waitProgress(`Acquired ${name} from ${holder} after ${elapsed} (limit ${limit}).`);
+    } else if (whereOf(r.intent) !== checkout) {
+      waitNotice = waitProgress(`Wait ended for ${name} after ${elapsed} (limit ${limit}). ${holder} no longer holds it here.`);
+    } else {
+      waitNotice = waitProgress(`Timed out waiting for ${name} held by ${fileHolder(r)} after ${elapsed} (limit ${limit}).`);
+    }
   }
   if (ours(r)) {
-    if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
     const previous = touched.find(item => touchedResource(item) === resource);
     if (r.handoff_id && r.lease_id) {
@@ -3239,9 +3283,9 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     writeEdits(session, edits);
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${r.handoff_id || note}`)) {
-      return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
+      return { waitNotice, note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
     }
-    return null;
+    return waitNotice ? { waitNotice } : null;
   }
 
   const what = r.holder_resource && r.holder_resource !== resource ? `${resource} (inside ${r.holder_resource})` : resource;
@@ -3250,14 +3294,14 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const doing = r.intent ? ` (${untagged(r.intent)})` : "";
   if (theirs && theirs !== checkout) {
     log({ tool, session, resource, outcome: "cross-checkout-open", holder });
-    return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
+    return waitNotice ? { waitNotice } : null;
   }
   if (wait) log({ tool, session, resource, outcome: "deny", holder, term: r.holder_mode });
   return {
-    resource, what, holder,
+    resource, what, holder, waitNotice,
     // Benchmark agents told "ask the user" stopped and lost the task; the file
     // is usually free again within a minute or two.
-    deny: `Memro: ${what} is being changed by ${holder}${doing}${waited ? `, and was still held after waiting ${Math.round(waited / 1000)}s` : ""}. ` +
+    deny: `Memro: ${what} is being changed by ${holder}${doing}${waitNotice ? `, and was still held after waiting ${waited / 1000}s` : ""}. ` +
     "It frees up as soon as that agent stops editing it. Don't stop or ask the user yet: do the rest of your task first, " +
     "then retry this same edit (re-read the file first, since it may have changed). " +
     `Only if it is still refused after several retries, message the holder (npx memro-cli send ${holder} "<message>" --from ${session}) or tell the user. ${NAMES}`,

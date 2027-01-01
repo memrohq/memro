@@ -260,7 +260,9 @@ test("a held file in the same checkout is waited for, then claimed", async () =>
   try {
     let n = 0;
     serve((route, body) => (route !== "/coordination/claim" || body.resource !== A ? {} : ++n === 1 ? { granted: false, holder_session: "codex:1", intent: `x [${ROOT_CHECKOUT}]` } : { granted: true }));
-    assert.equal(await handle(edit("/x/a.js"), cfg), null);
+    const reply = await handle(edit("/x/a.js"), cfg);
+    assert.equal(reply.hookSpecificOutput.permissionDecision, undefined);
+    assert.match(reply.hookSpecificOutput.additionalContext, /Acquired .*a\.js from codex:1 \(x\).*limit 5s/);
     assert.equal(n, 2, "claimed on the second try");
     await flushReports();
     const events = calls.filter((c) => c.route === "/coordination/events").flatMap((c) => c.body.events);
