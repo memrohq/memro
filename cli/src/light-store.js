@@ -77,10 +77,10 @@ export function openLightStore(file) {
     const insert = item => add.run(JSON.stringify(item)).lastInsertRowid;
     migrate(db, file, insert);
     const sequences = [];
-    const records = () => {
-      sequences.length = 0;
+    const records = (offsets = sequences) => {
+      offsets.length = 0;
       return db.prepare(visibleRecordsSQL(db)).all().map(row => {
-        sequences.push(row.seq);
+        offsets.push(row.seq);
         return JSON.parse(row.record);
       });
     };
