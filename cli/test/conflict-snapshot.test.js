@@ -61,3 +61,14 @@ test("a snapshot stopped at its deadline leaves nothing behind", async () => {
   assert.deepEqual(fs.readdirSync(path.join(cwd, ".git")).filter((name) => name.startsWith("index")), ["index"]);
   assert.deepEqual(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(`memro-conflict-index-${process.pid}-`)), []);
 });
+
+test("a failing git add removes its private index and lock", async () => {
+  const { cwd, git, write } = repo("failed-add");
+  const index = fs.readFileSync(path.join(cwd, ".git", "index"));
+  write(".gitattributes", "edited filter=reject\n");
+  git("config", "filter.reject.required", "true");
+  write("edited", "needs a missing clean filter\n");
+  await assert.rejects(snapshotWorktree(cwd), { gitOperation: "add -A --" });
+  assert.deepEqual(fs.readFileSync(path.join(cwd, ".git", "index")), index);
+  assert.deepEqual(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith(`memro-conflict-index-${process.pid}-`)), []);
+});

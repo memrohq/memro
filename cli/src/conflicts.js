@@ -114,14 +114,19 @@ export function debugFailure(operation, detail = "", now = Date.now()) {
 function runAsync(cwd, args, { deadline, timeout = 10_000, ...options } = {}) {
   const remaining = deadline === undefined ? timeout : Math.min(timeout, deadline - Date.now());
   if (remaining <= 0) return Promise.reject(Object.assign(new Error("conflict scan budget exhausted"), { code: "MEMRO_SCAN_BUDGET" }));
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), killSignal: "SIGTERM", maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
+  // execFile can report an error before the process and its pipes close.
+  // Keep the caller's private index alive until both notifications arrive.
+  let closed;
+  const result = new Promise((resolve, reject) => {
+    const git = execFile("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining), killSignal: "SIGTERM", maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout) => {
       if (error) {
         error.gitOperation = args.slice(0, 3).join(" ");
         reject(error);
       } else resolve(args.includes("-z") ? stdout : String(stdout || "").trim());
     });
+    closed = new Promise(done => git.once("close", done));
   });
+  return result.finally(() => closed);
 }
 
 export function gitTop(cwd, deadline) {
@@ -441,9 +446,11 @@ export function rangeOverlaps(first = [], second = []) {
  * the user's next commit. The copy keeps Git's record of unchanged files, so
  * only changed ones are read. */
 export async function snapshotWorktree(cwd, deadline) {
-  const index = path.join(os.tmpdir(), `memro-conflict-index-${process.pid}-${crypto.randomUUID()}`);
-  const env = { ...process.env, GIT_INDEX_FILE: index };
   const [head, headTree, top, source] = (await runAsync(cwd, ["rev-parse", "HEAD", "HEAD^{tree}", "--show-toplevel", "--git-path", "index"], { deadline })).split(/\r?\n/);
+  // Removing the parent also fences late writers after a Git timeout.
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `memro-conflict-index-${process.pid}-`));
+  const index = path.join(dir, "index");
+  const env = { ...process.env, GIT_INDEX_FILE: index };
   try {
     try { fs.copyFileSync(path.resolve(cwd, source), index); }
     catch { await runAsync(top, ["read-tree", head], { env, deadline }); }
@@ -453,8 +460,9 @@ export async function snapshotWorktree(cwd, deadline) {
     const ref = await runAsync(top, ["-c", "user.name=Memro", "-c", "user.email=memro@localhost", "commit-tree", tree, "-p", head, "-m", "Memro conflict snapshot"], { deadline });
     return { ref, owned: true };
   } finally {
-    fs.rmSync(index, { force: true });
-    fs.rmSync(`${index}.lock`, { force: true });
+    // Windows may briefly retain a handle after close. Retry the entire
+    // private directory, including index.lock, and propagate permanent errors.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
   }
 }
 
@@ -706,7 +714,10 @@ export async function predictLocalPair({ cwd, first, second, repo = "", deadline
   const firstRoot = knownFirst || localCheckout(first, cwd, deadline);
   const secondRoot = knownSecond || localCheckout(second, cwd, deadline);
   if (!root || !firstRoot || !secondRoot) return null;
-  const [a, b] = await Promise.all([snapshotWorktree(firstRoot, deadline), snapshotWorktree(secondRoot, deadline)]);
+  // A failed snapshot must not let the worker exit during its sibling's cleanup.
+  const snapshots = await Promise.allSettled([snapshotWorktree(firstRoot, deadline), snapshotWorktree(secondRoot, deadline)]);
+  for (const snapshot of snapshots) if (snapshot.status === "rejected") throw snapshot.reason;
+  const [a, b] = snapshots.map(snapshot => snapshot.value);
   try {
     const merge = conflictFiles(root, a.ref, b.ref, deadline);
     if (!merge.ok && !merge.files.length) return null;

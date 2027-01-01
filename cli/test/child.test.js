@@ -3,7 +3,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,4 +56,70 @@ test("all four wrappers preserve arguments and force windowsHide, including call
   }
   assert.deepEqual(api.execFile("open", ["url"], callback), ["open", ["url"], { windowsHide: true }, callback]);
   assert.deepEqual(api.spawnSync("npm test", { shell: true }), ["npm test", [], { shell: true, windowsHide: true }]);
+});
+
+test("a failed scan waits for the other Git child to close before removing its index", async (t) => {
+  const child = (await import("node:child_process")).default;
+  const { predictLocalPair } = await import("../src/conflicts.js");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "memro-child-index-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10 }));
+  fs.writeFileSync(path.join(cwd, "index"), "test index");
+  const missing = path.join(cwd, "missing");
+  let failFirst, reportError, index;
+  const writer = new EventEmitter();
+  let writerClosed = false;
+  writer.once("close", () => { writerClosed = true; });
+  // A pending asynchronous removal can leave files visible after rm starts.
+  const cleanupAfterClose = [];
+  const remove = fs.promises.rm;
+  t.mock.method(fs.promises, "rm", (dir, options) => {
+    if (index && dir === path.dirname(index)) cleanupAfterClose.push(writerClosed);
+    return remove(dir, options);
+  });
+  let ready;
+  const writing = new Promise(resolve => { ready = resolve; });
+  t.mock.method(child, "execFile", (cmd, args, options, callback) => {
+    if (options.cwd === missing) {
+      const proc = new EventEmitter();
+      failFirst = () => {
+        callback(new Error("first snapshot failed"));
+        proc.emit("close", 1);
+      };
+      return proc;
+    }
+    if (args[0] === "rev-parse") {
+      const proc = new EventEmitter();
+      queueMicrotask(() => {
+        callback(null, `head\ntree\n${cwd}\nindex\n`);
+        proc.emit("close", 0);
+      });
+      return proc;
+    }
+    assert.equal(cmd, "git");
+    assert.equal(args[0], "add");
+    index = options.env.GIT_INDEX_FILE;
+    fs.writeFileSync(index + ".lock", "");
+    reportError = () => callback(new Error("second snapshot failed"));
+    ready();
+    return writer;
+  });
+
+  let settled = false;
+  const pair = predictLocalPair({ cwd, root: cwd, firstRoot: missing, secondRoot: cwd })
+    .finally(() => { settled = true; });
+  const failed = assert.rejects(pair, /first snapshot failed/);
+  await writing;
+  failFirst();
+  reportError(); // execFile can report an error before the child's close event.
+  await new Promise(resolve => setImmediate(resolve));
+  const early = settled;
+  const held = fs.existsSync(index) && fs.existsSync(index + ".lock");
+  writer.emit("close", 1);
+  await failed;
+  assert.equal(early, false, "the caller must await both snapshots");
+  assert.deepEqual(cleanupAfterClose, [true], "cleanup must start after Git closes");
+  assert.equal(held, true, "Git still owns the temporary files before close");
+  assert.equal(fs.existsSync(index), false);
+  assert.equal(fs.existsSync(index + ".lock"), false);
+  assert.equal(fs.existsSync(path.dirname(index)), false, "a late writer cannot recreate the index");
 });
