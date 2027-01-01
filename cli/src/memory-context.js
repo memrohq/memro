@@ -5,15 +5,29 @@ import { fitRecallBudget } from "./recall-budget.js";
 
 // Local, optional, after access checks. No I/O, remote inference or authority
 // to change a permission. Keep these decisions aligned with blood/context.
-const tokens = text => new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+const wordsOf = text => text.toLowerCase().replace(/['’]/g, "").match(/[\p{L}\p{N}]+/gu) || [];
+const tokens = text => new Set(wordsOf(text));
+const quantities = /^[0-9]+$/;
+const videoTerms = tokens("clip clips video videos");
 const filler = tokens("a an the and or in on of to by for from with about can we i me my our please do does you how when where what why is are it this that build make create add show tell use");
 const negative = tokens("never not no dont without skip exclude avoid");
 const permitted = new Set(["fact", "private", "public"]);
 
 export function planContext({ query, project, audience, notes }) {
-  const words = tokens(query.replace(/['’]/g, ""));
-  const negated = [...words].some(word => negative.has(word));
-  const wanted = [...words].filter(word => !filler.has(word) && !negative.has(word));
+  const words = wordsOf(query);
+  const negated = words.some(word => negative.has(word));
+  const cut = words.indexOf("without");
+  const task = cut < 0 ? words : words.slice(0, cut);
+  const numbers = task.filter(word => quantities.test(word));
+  // Keep "clip" literal in ordinary coding questions such as "clip path".
+  const subject = word => numbers.length && videoTerms.has(word) ? "video" : word;
+  const wanted = [...new Set(task.filter(word => !filler.has(word) && !negative.has(word)).map(subject))];
+  const required = wanted.length >= 5 ? 3 : Math.min(2, wanted.length);
+  // A narrow exception for a prerequisite. Only accept a note whose final
+  // clause names the exact excluded step, with the task in its prefix.
+  const before = cut > 0 && cut + 2 < words.length && words[cut + 1].endsWith("ing") && wanted.length >= 2 &&
+    words.filter(word => negative.has(word)).length === 1 ?
+    " before " + words.slice(cut + 1).join(" ") : "";
   const seen = new Set();
   return notes.map(({ text, tag, project: scope }) => {
     if (scope !== "" && scope !== project) return "scope";
@@ -21,11 +35,17 @@ export function planContext({ query, project, audience, notes }) {
     if (tag === "constraint") return "shadow";
     if (!permitted.has(tag)) return "untrusted";
     if (audience !== "private" && (audience !== "public" || tag !== "public")) return "audience";
-    // Abstain on a negative request rather than mistaking a forbidden
-    // action for the task. Explicit history search remains available.
-    if (negated) return "negated";
-    const terms = tokens(text.replace(/['’]/g, ""));
-    if (!wanted.length || wanted.filter(word => terms.has(word)).length < Math.min(2, wanted.length)) return "unrelated";
+    if (negated && !before) return "negated";
+    let body = wordsOf(text);
+    if (negated) {
+      const line = body.join(" ");
+      if (!line.endsWith(before) || body.some(word => negative.has(word))) return "negated";
+      body = line.slice(0, -before.length).split(" ");
+      if (body.includes(words[cut + 1])) return "negated";
+    }
+    const terms = new Set(body.map(subject));
+    if (!wanted.length || numbers.some(word => !terms.has(word)) ||
+        wanted.filter(word => terms.has(word)).length < required) return negated ? "negated" : "unrelated";
     if (seen.has(text)) return "duplicate";
     seen.add(text);
     return "active";
