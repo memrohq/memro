@@ -975,6 +975,9 @@ export function toolsIn(file) {
 // A connect step that asks its own question again.
 const AGAIN = Symbol("again");
 
+const codexHooksNote = (hooked, mode) =>
+  hooked.has("codex") ? ["In Codex, run /hooks once and approve Memro to enable " + (mode === "messages" ? "messages." : "coordination.")] : [];
+
 // One receipt per local profile across tools, worktrees and reconnects.
 // Exclusive creation also prevents simultaneous setups from asking twice.
 function inviteStar() {
@@ -1006,8 +1009,7 @@ function connectSummary(opts, interactiveSetup, clean) {
         ? new Intl.ListFormat("en").format(targets.map(c => c.name))
         : count === 1 ? "the configured tool" : "your configured tools";
       ui.report(ui.c.bold(`Restart ${restart} to load Memro.`));
-      if (hooked.has("codex")) ui.report("In Codex, run /hooks once and approve Memro to enable " +
-        (opts.hookMode === "messages" ? "messages." : "coordination."));
+      for (const note of codexHooksNote(hooked, opts.hookMode)) ui.report(note);
       ui.outro(verified ? "Setup complete." : "Review the warnings above.");
       if (verified && interactiveSetup) inviteStar();
     },

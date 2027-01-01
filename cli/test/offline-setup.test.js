@@ -49,6 +49,10 @@ function offlineHome(t) {
   fs.writeFileSync(path.join(tools, "codex.cmd"), "@echo off\r\n");
   const env = { PATH: tools + path.delimiter + path.dirname(process.execPath), HOME: home, USERPROFILE: home, MEMRO_HOME: home,
     CODEX_HOME: path.join(home, ".codex"), SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT };
+  // The isolated PATH must still let Node launch cmd.exe for the Windows shim.
+  if (process.platform === "win32") {
+    env.ComSpec = path.join(process.env.SystemRoot, "System32", "cmd.exe");
+  }
   const run = (...args) => execFileSync(process.execPath, [bin, ...args],
     { env, cwd: home, encoding: "utf8", timeout: 30000 });
   return { env, run };
