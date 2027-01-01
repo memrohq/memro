@@ -1,7 +1,8 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { useEffect, useState } from "react";
+import AgentSummary from "./AgentSummary";
+import { useEffect, useRef, useState } from "react";
 import { Panel } from "../components/ui";
 import { api } from "../lib/api";
 import { healthCharts, timelineUrl } from "../lib/coordination-health";
@@ -36,6 +37,15 @@ function Chart({ chart, dates }) {
 export default function CoordinationHealth({ apiBase, auth, teamId, days, dates }) {
   const [report, setReport] = useState(null);
   const [session, setSession] = useState("");
+  const input = useRef(null);
+  function showSession(next) {
+    if (next !== session) { setHistory(null); setSession(next); }
+    if (input.current) {
+      input.current.value = next;
+      input.current.focus();
+      input.current.scrollIntoView({ block: "center" });
+    }
+  }
   const [history, setHistory] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -60,7 +70,9 @@ export default function CoordinationHealth({ apiBase, auth, teamId, days, dates 
   const charts = healthCharts(report?.series, dates);
   const machines = report?.machines || [];
   const oldest = Math.max(1, ...machines.map(m => m.age_seconds));
-  return <Panel title="Coordination health" description={(teamId ? "Team" : "Personal") + " · All projects · Latest observed values by UTC day"}
+  return <>
+    <AgentSummary apiBase={apiBase} auth={auth} teamId={teamId} onSession={showSession} />
+    <Panel title="Coordination health" description={(teamId ? "Team" : "Personal") + " · All projects · Latest observed values by UTC day"}
     action={<button className="btn-secondary" onClick={() => { setError(""); setReport(null); setHistory(null); setRefresh(x => x + 1); }}>Refresh</button>}>
     {error ? <p role="alert">{error}</p> : !report ? <p role="status">Loading health…</p> : <div className="space-y-5">
       <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -74,14 +86,14 @@ export default function CoordinationHealth({ apiBase, auth, teamId, days, dates 
         <div className="bg-line h-1.5 rounded-full"><div className={(m.fresh ? "bg-accent" : "bg-warning") + " h-full rounded-full"} style={{ width: m.age_seconds / oldest * 100 + "%" }} /></div>
         <span>{format(m.age_seconds)} s ago · {m.fresh ? "Fresh" : "Stale"}</span>
       </div>)}
-      <form className="flex flex-wrap gap-2 items-center border-t border-line pt-5" onSubmit={e => {
+    </div>}
+      <form className="mt-5 flex flex-wrap gap-2 items-center border-t border-line pt-5" onSubmit={e => {
         e.preventDefault();
-        const next = e.currentTarget.elements.session.value.trim();
-        if (next !== session) { setHistory(null); setSession(next); }
+        showSession(input.current.value.trim());
       }}>
         <label className="text-sm font-medium" htmlFor="agent-history">Agent timeline</label>
-        <input className="input flex-1 min-w-0" id="agent-history" name="session" placeholder="Choose or enter a session" list="agent-sessions" required maxLength={200} />
-        <datalist id="agent-sessions">{report.sessions?.map(id => <option key={id} value={id} />)}</datalist>
+        <input ref={input} className="input flex-1 min-w-0" id="agent-history" name="session" placeholder="Choose or enter a session" list="agent-sessions" required maxLength={200} />
+        <datalist id="agent-sessions">{report?.sessions?.map(id => <option key={id} value={id} />)}</datalist>
         <button className="btn-secondary">View history</button>
       </form>
       {session && <div className="text-[13px] break-words" aria-live="polite">
@@ -94,6 +106,6 @@ export default function CoordinationHealth({ apiBase, auth, teamId, days, dates 
             </div>
           </li>)}</ol>}
       </div>}
-    </div>}
-  </Panel>;
+    </Panel>
+  </>;
 }
