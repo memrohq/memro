@@ -35,6 +35,8 @@ test("all CLI and test process launches use the hidden child module", () => {
       source = source.replace(name === "src/opencode-plugin.js"
         ? 'import { spawn } from "node:child_process";' : 'require("child_process");', "");
     }
+    // Observing the diagnostics channel imports no process launcher.
+    if (name === "test-support/coordinator.js") source = source.replace('channel("child_process")', "");
     if (name === "test/child.test.js") continue; // import literals in this lint
     assert.doesNotMatch(source, /["'](?:node:)?child_process["']/, name + " must use src/child.js");
   }

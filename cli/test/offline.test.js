@@ -14,6 +14,7 @@ import { execFileSync, spawn } from "../src/child.js";
 import "../test-support/workspace-env.js";
 
 const home = coordinatorHome(test, "memro-offline-");
+process.env.MEMRO_LOCAL_PORT = "0"; // even a fallback must bind an ephemeral port
 process.env.MEMRO_HOOKS_DIR = path.join(home, ".memro", "hooks");
 delete process.env.MEMRO_API_KEY;
 process.env.MEMRO_HOOK_WAIT_SECONDS = "0"; // refuse at once instead of waiting in line for the holder
@@ -26,7 +27,7 @@ fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ enabl
 const { handle, loadConfig, flushReports } = await import("../src/hook.js");
 const { drainSymbolScans } = await import("../src/symbol-status.js");
 const { serve } = await import("../src/local.js");
-const cli = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
+const cli = fileURLToPath(new URL("../test-support/offline-cli.js", import.meta.url));
 // Asynchronous: the coordinator runs in this process and must keep answering.
 const run = (env, ...args) => new Promise((resolve) => {
   const child = spawn(process.execPath, [cli, ...args], { env, cwd: env.MEMRO_TEST_CWD || process.cwd() });

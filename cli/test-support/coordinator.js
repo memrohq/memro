@@ -5,27 +5,43 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { sqliteAvailable } from "../src/light-store.js";
+import { channel } from "node:diagnostics_channel";
+import { fileURLToPath } from "node:url";
+
+// Observe the actual ChildProcess at construction, before the CLI can
+// detach it or the coordinator can publish (or replace) local.json.
+// Each node:test file runs in its own process. A CLI subprocess needs its
+// own observer too, since the parent cannot wait on a grandchild.
+export function watchCoordinators(home) {
+  const scripts = new Set([
+    fileURLToPath(new URL("../src/local.js", import.meta.url)),
+    path.join(home, ".memro", "hooks", "memro-local.mjs"),
+  ]);
+  const children = new Set();
+  const launches = channel("child_process");
+  const observe = ({ process: child }) => {
+    if (process.env.MEMRO_HOME !== home) return;
+    // spawnargs is initialized after this notification.
+    children.add(child);
+    child.once("close", () => children.delete(child));
+  };
+  launches.subscribe(observe);
+  return async () => {
+    launches.unsubscribe(observe);
+    await Promise.all([...children].filter(child =>
+      child.spawnfile === process.execPath && scripts.has(child.spawnargs?.[1])
+    ).map(stopCoordinator));
+  };
+}
 
 // The hook prefers MEMRO_HOME to HOME. Never inherit a developer's setting.
-// A CLI child can leave a detached coordinator behind even after its own exit.
 export function coordinatorHome(t, prefix) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   process.env.HOME = process.env.USERPROFILE = process.env.MEMRO_HOME = home;
   for (const name of ["MEMRO_API_KEY", "MEMRO_API_URL", "MEMRO_LOCAL_PORT"]) delete process.env[name];
+  const drain = watchCoordinators(home);
   t.after(async () => {
-    const dir = path.join(home, ".memro");
-    const writer = path.join(dir, "local-writer.sqlite");
-    if (fs.existsSync(writer) && sqliteAvailable()) {
-      // The standalone coordinator watches its registration. Withdraw it
-      // first, then wait for the daemon to close its memory store and drop
-      // the SQLite writer lock. Never signal a PID from the registration.
-      fs.rmSync(path.join(dir, "local.json"), { force: true });
-      const { DatabaseSync } = await import("node:sqlite");
-      const db = new DatabaseSync(writer);
-      try { db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE"); }
-      finally { db.close(); }
-    }
+    await drain();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 });
   });
   return home;
