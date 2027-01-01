@@ -102,12 +102,24 @@ function cached(file) {
   } catch { /* cache miss */ }
 }
 
+// Hooks keep scanning off the critical path. Owners of short-lived homes
+// can explicitly drain their own writers before removing the cache tree.
+const scans = new Set();
+export async function drainSymbolScans() {
+  await Promise.all([...scans].map(child => new Promise(resolve => {
+    child.once("close", resolve);
+    child.ref();
+  })));
+}
+
 function launch(cwd, mergeBase, head) {
   const env = { ...process.env };
   delete env.MEMRO_API_KEY;
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--scan-symbols", mergeBase, head],
     { cwd, detached: true, stdio: "ignore", env });
   child.on("error", () => {}); // retry after the short lock expires
+  scans.add(child);
+  child.once("close", () => scans.delete(child));
   child.unref();
 }
 
