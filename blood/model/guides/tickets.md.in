@@ -1,0 +1,20 @@
+models: tickets.blood
+# Offline team tickets
+
+The model explores {{tickets.states}} distinct states for one ticket, one
+prerequisite, two devices belonging to one worker and one reviewer. Revisions
+are bounded at eight. A lost grant also represents expiry or host restart.
+Suspending the worker cancels the live grant. Restoring access requires a
+fresh start. Submitted work can still be reviewed after a suspension.
+
+An approval must refer to the revision displayed to the reviewer. Once a
+reviewer requests changes, an old approval cannot complete the new submission.
+Only the device with the current grant can submit. A ticket cannot start
+before its prerequisite is approved. Removing each of those three checks
+individually must produce a failing trace.
+
+The replay covers a return for changes, a new submission from another device
+and a delayed approval. The Go team suite exercises the same sequence over
+TLS with both local coordinators in [PR #792](https://github.com/memrohq/memro/pull/792).
+This model abstracts the transport, disk, clocks, membership proof and the
+contents of test evidence. It checks the bounded rules, not a deployed host.

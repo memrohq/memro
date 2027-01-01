@@ -1,0 +1,101 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace model
+
+// A worker has two devices. A reviewer can save the revision they saw
+// and send that approval later, after changes and a second submission.
+@derive(Copy, Eq, Hash)
+priv struct TicketState {
+    prerequisite: bool = false, suspended: bool = false,
+    device: u8 = 0, review: bool = false, done: bool = false,
+    revision: u8 = 1, displayed: u8 = 0, bad: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum TicketOp { FinishDependency, Start(u8), Submit(u8), LoseGrant, Suspend, Restore, Inspect, Changes, Approve }
+@derive(Copy)
+priv struct TicketRules { revisions: bool, device: bool, dependency: bool }
+
+priv fn ticket_step(m: TicketRules, s: TicketState, op: TicketOp) -> TicketState {
+    let n = s
+    // Enough revisions to check two complete submissions and a stale approval.
+    if s.done || s.revision >= 8 { return n }
+    match op {
+        .FinishDependency => { n.prerequisite = true },
+        .Start(d) => {
+            if !s.suspended && s.device == 0 && !s.review && (s.prerequisite || !m.dependency) {
+                n.device = d
+                n.revision = s.revision + 1
+            }
+        },
+        .Submit(d) => {
+            if s.device != 0 && (s.device == d || !m.device) {
+                if s.device != d { n.bad = true }
+                n.review = true
+                n.device = 0
+                n.revision = s.revision + 1
+            }
+        },
+        .LoseGrant => { n.device = 0 },
+        .Suspend => { n.suspended = true; n.device = 0 },
+        .Restore => { n.suspended = false },
+        .Inspect => { if s.review { n.displayed = s.revision } },
+        .Changes => {
+            if s.review {
+                n.review = false
+                n.revision = s.revision + 1
+            }
+        },
+        .Approve => {
+            if s.review && s.displayed != 0 && (!m.revisions || s.displayed == s.revision) {
+                if s.displayed != s.revision { n.bad = true }
+                n.done = true
+                n.review = false
+                n.revision = s.revision + 1
+            }
+        },
+    }
+    n
+}
+
+impl verify.Model<TicketState, TicketOp> for TicketRules {
+    fn init(_m: Self, mut out: Vec<TicketState>) { out.push(.{}) }
+    fn actions(_m: Self, _s: TicketState, mut out: Vec<TicketOp>) {
+        for op in [TicketOp.FinishDependency, TicketOp.Start(1), TicketOp.Start(2),
+                   TicketOp.Submit(1), TicketOp.Submit(2), TicketOp.LoseGrant,
+                   TicketOp.Suspend, TicketOp.Restore, TicketOp.Inspect,
+                   TicketOp.Changes, TicketOp.Approve] { out.push(op) }
+    }
+    fn step(m: Self, s: TicketState, op: TicketOp) -> Option<TicketState> { .Some(ticket_step(m,s,op)) }
+    fn check(_m: Self, s: TicketState, mut broken: Vec<verify.FailureId>) {
+        if s.bad || (s.device != 0 && (!s.prerequisite || s.suspended || s.review || s.done)) ||
+            (s.done && (!s.prerequisite || s.review)) {
+            broken.push(verify.FailureId.invariant("tickets", .Custom("wrong device, missing prerequisite or obsolete approval")))
+        }
+    }
+}
+
+test "team tickets require the prerequisite, a live device and the reviewed revision" {
+    let rules = TicketRules { revisions:true, device:true, dependency:true }
+    let result = verify.spec<TicketRules, TicketState, TicketOp>(rules).try_explore(.{})
+    result.verdict.assert_proved()
+    dbg("rule tickets.states ${result.space.states_len()}")
+    for broken in [TicketRules { revisions:false, device:true, dependency:true },
+                   TicketRules { revisions:true, device:false, dependency:true },
+                   TicketRules { revisions:true, device:true, dependency:false }] {
+        let run = verify.spec<TicketRules, TicketState, TicketOp>(broken).try_explore(.{})
+        let .Violated { .. } = run.verdict else { assert false; return }
+    }
+}
+
+test "a returned submission needs a fresh review even on a different paired device" {
+    let rules = TicketRules { revisions:true, device:true, dependency:true }
+    let s: TicketState = .{}
+    for op in [TicketOp.FinishDependency, TicketOp.Start(1), TicketOp.Submit(1),
+               TicketOp.Inspect, TicketOp.Changes, TicketOp.Start(2), TicketOp.Submit(2),
+               TicketOp.Approve] { s = ticket_step(rules,s,op) }
+    assert s.review && !s.done && s.displayed < s.revision
+    s = ticket_step(rules,s,.Inspect)
+    s = ticket_step(rules,s,.Approve)
+    assert s.done && !s.review && s.device == 0
+}
