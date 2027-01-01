@@ -78,6 +78,30 @@ const LOCATION = /\b(?:folder|directory|filepath|file path|path to)\b/i;
 const ARTIFACT = /\b(?:saved?|stored?|files?|exports?|outputs?|videos?|renders?|reports?|images?|clips?)\b/i;
 const PATH = /(?:^|[\s('"`=])(?:[A-Za-z]:[\\/]|~?\/|\.\.?\/|[\w.-]+[\\/])[^\\/\s]+/u;
 const LOCATION_WORDS = new Set(["folder", "directory", "filepath", "path", "file", "saved", "stored"].map(stem));
+// Tokenization loses both path order and separators. Prefer the literal
+// reference over a different path containing the same words. Only use this
+// tie-break for an unambiguous, single file reference, never a URL.
+function fileReference(query) {
+  if (!/[\\/]/.test(query) || query.includes("://")) return;
+  let ref;
+  for (const [token] of query.replaceAll("\\", "/").matchAll(/[\p{L}\p{N}_.\/-]+/gu)) {
+    const path = token.replace(/^\.?\//, "").replace(/\.$/, "");
+    if (!path.includes("/") || !/[\p{L}\p{N}_-]\.[\p{L}\p{N}_-]+$/u.test(path)) continue;
+    if (ref) return;
+    ref = path;
+  }
+  return ref;
+}
+
+function mentionsFile(content, ref) {
+  const text = content.replaceAll("\\", "/");
+  for (let i = text.indexOf(ref); i !== -1; i = text.indexOf(ref, i + ref.length)) {
+    if (i && /[\p{L}\p{N}_.-]/u.test(text[i - 1])) continue;
+    const end = i + ref.length;
+    if (!/^[\p{L}\p{N}_/-]|^\.[\p{L}\p{N}_-]/u.test(text.slice(end, end + 2))) return true;
+  }
+  return false;
+}
 // Hooks look up literal resource paths, including paths with spaces.
 const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
   && !/\.[\p{L}\p{N}_-]+$/u.test(query.trim());
@@ -389,8 +413,17 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       // Rank is synchronous. Reuse the scratch space for the next query.
       const scores = (snapshot.scores ??= new Float64Array(visible.length)).subarray(0, docs.length);
       const matched = (snapshot.matched ??= new Float64Array(visible.length)).subarray(0, docs.length);
-      scores.fill(0);
-      matched.fill(0);
+      // Rare identifiers usually touch just a few postings. Reuse those
+      // offsets for clearing, project boosts and selection. Dense queries
+      // and semantic queries still use a contiguous scan.
+      if (snapshot.touched) {
+        for (const i of snapshot.touched) scores[i] = matched[i] = 0;
+      } else {
+        scores.fill(0);
+        matched.fill(0);
+      }
+      const sparseLimit = Math.min(4096, Math.ceil(docs.length / 16));
+      let touched = snapshot.touched = semantic ? null : [];
       const reasons = explain ? [] : null;
       for (const q of wanted) {
         let word = q, weight = 1, near;
@@ -438,19 +471,23 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
               weight = Math.max(weight, w);
             }
           }
+          if (touched && !scores[i] && touched.push(i) > sparseLimit) touched = snapshot.touched = null;
           scores[i] += weight * rarity * (count * (K1 + 1)) / (count + K1 * (1 - B + B * lengths[i] / average));
           matched[i] += weight;
         }
       }
       // Apply the project boost over the full score range before selecting hits.
+      const span = touched ? touched.length : scores.length;
       if (project) {
         let low = Infinity, high = 0;
-        for (let i = 0; i < scores.length; i++) {
+        for (let j = 0; j < span; j++) {
+          const i = touched ? touched[j] : j;
           if (!scores[i]) continue;
           low = Math.min(low, scores[i]);
           high = Math.max(high, scores[i]);
         }
-        for (let i = 0; i < scores.length; i++) {
+        for (let j = 0; j < span; j++) {
+          const i = touched ? touched[j] : j;
           if (scores[i] && items[i].project_id === project) {
             scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
           }
@@ -498,15 +535,25 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
           scores[i] += bonus * (semantic ? 1 : scores[i]);
         }
       }
-      const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a))) || scores[b] - scores[a]
+      const ref = fileReference(query);
+      let literal;
+      if (ref) {
+        for (let j = 0; j < span; j++) {
+          const i = touched ? touched[j] : j;
+          if (scores[i] && mentionsFile(searchableContent(items[i].content), ref)) (literal ??= new Set()).add(i);
+        }
+      }
+      const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a)))
+        || (semantic && Number(scores[b] >= 3) - Number(scores[a] >= 3))
+        || (literal && Number(literal.has(b)) - Number(literal.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const count = hints && limit > 0 ? Math.max(20, limit) : limit;
-      const hits = distinct ? distinctHits(items, scores, count, compare) : bestHits(scores, count, compare);
+      const hits = distinct ? distinctHits(items, scores, count, compare, touched) : bestHits(scores, count, compare, touched);
       if (hints && hits.length > 1) {
         const candidates = hits.slice(0, 20);
         const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints)]));
         candidates.sort((a, b) => {
-          if (datedExact?.has(a) !== datedExact?.has(b)) return compare(a, b);
+          if (datedExact?.has(a) !== datedExact?.has(b) || literal?.has(a) !== literal?.has(b)) return compare(a, b);
           if (semantic) {
             if ((scores[a] >= 3) !== (scores[b] >= 3)) return compare(a, b);
             return (scores[b] + bonus.get(b)) - (scores[a] + bonus.get(a)) || compare(a, b);
@@ -523,10 +570,10 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
 
 // Grow the shortlist only when duplicate copies would hide a distinct hit.
 // Retain the best-ranked copy, with its own ID, in each project.
-function distinctHits(items, scores, limit, compare) {
+function distinctHits(items, scores, limit, compare, touched) {
   let count = limit;
   for (;;) {
-    const ranked = bestHits(scores, count, compare);
+    const ranked = bestHits(scores, count, compare, touched);
     const hits = [], seen = new Set();
     for (const i of ranked) {
       const key = JSON.stringify([items[i].project_id || "", searchableContent(items[i].content)]);
@@ -543,13 +590,17 @@ function distinctHits(items, scores, limit, compare) {
 // Keep the worst retained hit at the root, so most candidates cost one
 // comparison. Scan newest insertions first for append-only histories.
 // The comparator includes the original position to preserve stable ties.
-function bestHits(scores, limit, compare) {
+function bestHits(scores, limit, compare, touched) {
   const hits = [];
+  if (touched && (!Number.isInteger(limit) || limit <= 0 || limit >= touched.length)) {
+    return touched.slice().sort(compare);
+  }
   if (!Number.isInteger(limit) || limit <= 0 || limit >= scores.length) {
     for (let i = 0; i < scores.length; i++) if (scores[i]) hits.push(i);
     return hits.sort(compare);
   }
-  for (let i = scores.length - 1; i >= 0; i--) {
+  for (let j = (touched ? touched.length : scores.length) - 1; j >= 0; j--) {
+    const i = touched ? touched[j] : j;
     if (!scores[i]) continue;
     if (hits.length < limit) {
       hits.push(i);
