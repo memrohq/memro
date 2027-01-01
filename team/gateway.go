@@ -59,11 +59,12 @@ type entry struct {
 	Until  time.Time `json:"until"`
 }
 type reply struct {
-	Revision uint64  `json:"revision,omitempty"`
-	View     string  `json:"view,omitempty"`
-	Result   string  `json:"result"`
-	Claims   []entry `json:"claims,omitempty"`
-	Ticket   string  `json:"ticket,omitempty"`
+	BlockedBy *entry  `json:"blocked_by,omitempty"`
+	Revision  uint64  `json:"revision,omitempty"`
+	View      string  `json:"view,omitempty"`
+	Result    string  `json:"result"`
+	Claims    []entry `json:"claims,omitempty"`
+	Ticket    string  `json:"ticket,omitempty"`
 }
 type member struct {
 	name, session, person string
@@ -372,6 +373,53 @@ func (g *gateway) execute(m *member, op operation) (reply, error) {
 	}
 	return g.claimOperation(m, op)
 }
+
+// Use the same visibility boundary for active and denied paths. A local
+// session, or a grant no longer tracked by this host, stays anonymous.
+func (g *gateway) publicClaim(row lease) *entry {
+	path, ok := strings.CutPrefix(row.Resource, g.project+"/")
+	now := g.now()
+	if !ok || !validPath(path) || row.ID == "" || row.Released != "" || !row.Expires.After(now) {
+		return nil
+	}
+	for _, peer := range g.members {
+		if peer.paired && peer.session == row.Session && now.Before(peer.until) && peer.leases[row.Resource] == row.ID {
+			return &entry{path, peer.name, row.Expires}
+		}
+	}
+	return nil
+}
+
+// A denial carries the session but no lease ID. Only consult active for
+// a known team holder, then require the original path, session, expiry
+// and the exact lease ID the gateway issued. Never retry the claim.
+func (g *gateway) deniedBy(session, resource string, expires time.Time) *entry {
+	if !expires.After(g.now()) {
+		return nil
+	}
+	for _, peer := range g.members {
+		if !peer.paired || peer.session != session || !g.now().Before(peer.until) || peer.leases[resource] == "" {
+			continue
+		}
+		// The outcome is already known. Limit optional I/O under the host lock.
+		rows, err := g.local.activeUntil(time.Now().Add(100 * time.Millisecond))
+		if err != nil {
+			return nil
+		}
+		for _, row := range rows {
+			if row.Resource == resource && row.Session == session && row.Expires.Equal(expires) {
+				return g.publicClaim(row)
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func overlaps(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
 func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 	if op.Action == "active" && op.Path != "" || op.Action != "active" && !validPath(op.Path) {
 		return reply{Result: "invalid"}, nil
@@ -400,15 +448,24 @@ func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 			return reply{}, unavailable
 		}
 		var grant struct {
-			Granted *bool
-			ID      string    `json:"lease_id"`
-			Expires time.Time `json:"expires_at"`
+			Granted  *bool
+			Holder   string    `json:"holder_session"`
+			Resource string    `json:"holder_resource"`
+			ID       string    `json:"lease_id"`
+			Expires  time.Time `json:"expires_at"`
 		}
 		if g.local.call("claim", map[string]any{"resource": resource, "session_id": m.session, "ttl_seconds": seconds}, &grant) != nil || grant.Granted == nil {
 			return reply{}, unavailable
 		}
 		if !*grant.Granted {
-			return reply{Result: "blocked"}, nil
+			if grant.Resource == "" {
+				grant.Resource = resource
+			}
+			blocked := reply{Result: "blocked"}
+			if grant.Holder != m.session && overlaps(grant.Resource, resource) {
+				blocked.BlockedBy = g.deniedBy(grant.Holder, grant.Resource, grant.Expires)
+			}
+			return blocked, nil
 		}
 		if grant.ID == "" || !grant.Expires.After(g.now()) || grant.Expires.After(g.now().Add(time.Minute)) {
 			return reply{}, unavailable
@@ -439,9 +496,9 @@ func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 				continue
 			}
 			if op.Action == "check" {
-				if row.Resource == resource || strings.HasPrefix(row.Resource, resource+"/") || strings.HasPrefix(resource, row.Resource+"/") {
+				if overlaps(row.Resource, resource) {
 					if row.Session != m.session {
-						return reply{Result: "blocked"}, nil
+						return reply{Result: "blocked", BlockedBy: g.publicClaim(row)}, nil
 					}
 					if row.Resource == resource && row.ID != "" && row.ID == m.leases[resource] {
 						result.Result = "held"
@@ -450,14 +507,8 @@ func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 				}
 				continue
 			}
-			path, ok := strings.CutPrefix(row.Resource, g.project+"/")
-			if !ok || !validPath(path) {
-				continue
-			}
-			for _, peer := range g.members {
-				if peer.session == row.Session && row.ID != "" && peer.leases[row.Resource] == row.ID && g.now().Before(peer.until) {
-					result.Claims = append(result.Claims, entry{path, peer.name, row.Expires})
-				}
+			if shared := g.publicClaim(row); shared != nil {
+				result.Claims = append(result.Claims, *shared)
 			}
 		}
 		return result, nil
