@@ -518,14 +518,10 @@ async function offlineCoordinator({ installed = false } = {}) {
     let failed = false;
     child.once("error", () => { failed = true; });
     child.unref();
-    // Installing the daemon, loading its modules and opening SQLite can take
-    // longer than the usual readiness window on a cold Windows machine.
-    // Follow a live child until it publishes a verifiable listener. A losing
-    // launcher can exit while the writer-lock winner is still registering.
-    const started = performance.now();
-    while (!target && !failed) {
-      const exited = child.exitCode !== null || child.signalCode !== null;
-      if (performance.now() - started >= (exited ? 2000 : 10000)) break;
+    // The losing child exits before the writer-lock winner publishes its
+    // listener. Both launchers must allow the same cold-start window.
+    const deadline = performance.now() + 10000;
+    while (!target && !failed && performance.now() < deadline) {
       await new Promise((done) => setTimeout(done, 100));
       target = await reach();
     }
