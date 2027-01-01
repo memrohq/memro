@@ -92,7 +92,11 @@ TLS connection. Revocation denies further requests immediately and attempts
 to release the device's grants. On disconnect, failed release or host exit,
 outstanding claims may still block for up to 60 seconds. Quit closes the LAN
 listener. Start a new host after an interface change or 24 hours. Re-pair
-after ten minutes, a lost reply, or restart. No persistent keys or retries.
+after ten minutes, a lost reply, or restart. Keys are never persisted. Only if the host confirms it could not write
+the pairing checkpoint can you type `retry` in the same terminal after
+storage recovers. The original invitation must still be valid. No automatic
+retries. If the checkpoint outcome is uncertain, the board stops and
+you must pair again after restart.
 A coordinator outage stops grants. A host restart invalidates all tickets.
 
 Use lowercase ASCII letters, digits, underscores and hyphens for IDs and

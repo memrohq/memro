@@ -247,3 +247,68 @@ func TestPausedClaimAndFailedCheckpoint(t *testing.T) {
 		t.Fatal("claim remained active", rows, err)
 	}
 }
+
+func TestPairCheckpointFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		uncertain bool
+	}{{"before_write", false}, {"unknown_commit", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, cert := boardFixture(t, coordinator{})
+			d, err := identity("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp := fingerprint(d.Certificate[0])
+			code, err := g.inviteAs("device", fp, "ada")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := func() error {
+				_, err := connect(g.addr, g.project, d, invitation(g.addr, g.project, cert, code))
+				return err
+			}
+			path := filepath.Join(t.TempDir(), "state")
+			g.mu.Lock()
+			m := g.members[fp]
+			oldTicket, oldUntil := m.ticket, m.until
+			g.board.persist = func(s boardState) error {
+				if tc.uncertain {
+					if err := saveState(path, s); err != nil {
+						return err
+					}
+					return unavailable
+				}
+				return saveState(filepath.Join(path, "missing", "state"), s)
+			}
+			g.mu.Unlock()
+			if err := pair(); err == nil || (err == pairNotSaved) == tc.uncertain {
+				t.Fatal("incorrect retry advice after checkpoint failure", err)
+			}
+			g.mu.Lock()
+			unchanged := !m.paired && m.ticket == oldTicket && m.until.Equal(oldUntil) && len(g.board.History) == 1 && g.board.History[0].Action == "invite"
+			failed := g.board.failed
+			g.board.persist = func(s boardState) error { return saveState(path, s) }
+			g.mu.Unlock()
+			if !unchanged || failed != tc.uncertain {
+				t.Fatalf("unchanged=%v, stopped=%v", unchanged, failed)
+			}
+			if tc.uncertain {
+				if pair() == nil {
+					t.Fatal("retried after ambiguous commit")
+				}
+				return
+			}
+			if err := pair(); err != nil {
+				t.Fatal("retry after storage recovery", err)
+			}
+			if pair() == nil {
+				t.Fatal("invitation reused")
+			}
+			var saved boardState
+			if err := readJSON(path, &saved); err != nil || len(saved.History) != 2 || saved.History[1].Action != "paired" {
+				t.Fatal("expected exactly one saved pairing", err)
+			}
+		})
+	}
+}

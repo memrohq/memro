@@ -319,14 +319,20 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
+		// The invitation stays valid until its audit event commits. Never
+		// publish a session ticket the client cannot receive on failure.
+		if err := g.record(m, "paired", ""); err != nil {
+			if errors.Is(err, pairNotSaved) {
+				http.Error(w, pairNotSaved.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			deny()
+			return
+		}
 		out = reply{Result: "paired", Ticket: secret()}
 		m.ticket = sha256.Sum256([]byte(out.Ticket))
 		m.paired = true
 		m.until = g.now().Add(lifetime)
-		if g.record(m, "paired", "") != nil {
-			deny()
-			return
-		}
 	} else {
 		if op.Seq != m.seq+1 || op.Action == "pair" {
 			deny()

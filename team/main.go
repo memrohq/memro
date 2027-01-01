@@ -214,7 +214,15 @@ func join(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 	if !scanner.Scan() {
 		return denied
 	}
-	c, err := connect(a.String(), project, device, strings.TrimSpace(scanner.Text()))
+	invite := strings.TrimSpace(scanner.Text())
+	c, err := connect(a.String(), project, device, invite)
+	for errors.Is(err, pairNotSaved) {
+		fmt.Println("The host could not save the pairing. After the host fixes storage, type retry here or quit and request a new invitation.")
+		if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "retry" {
+			return err
+		}
+		c, err = connect(a.String(), project, device, invite)
+	}
 	if err != nil {
 		return err
 	}
