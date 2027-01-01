@@ -11,7 +11,7 @@ import re
 import hashlib
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from contextvars import ContextVar
 from dotenv import load_dotenv
@@ -535,57 +535,101 @@ def _tokens(item: dict) -> int:
     return _json_bytes(item) // 4 + 1
 
 
+def _evidence_key(item: dict) -> tuple:
+    # The same observation on two dates can describe two separate events.
+    text = " ".join(item.get("content", "").lower().split())
+    document = item.get("document_date")
+    if document == item.get("created_at"):
+        document = None  # default ingestion timestamp, not independent evidence
+    return (text, item.get("event_date") or document,
+            item.get("valid_from"), item.get("valid_until"), item.get("fact_status"),
+            item.get("saved_by"), item.get("author"))
+
+
+def _select_evidence(groups, budget, rank=None, *, flat=False):
+    """Select whole matches in rank order, with a bounded preference for new sessions."""
+    matches, neighbors = [], []
+    headers, costs, sessions, keys = {}, {}, {}, {}
+    for g, group in enumerate(groups):
+        headers[g] = 0 if flat else _json_bytes({**group, "items": []})
+        for i, item in enumerate(group.get("items", [])):
+            if item.get("is_superseded") or item.get("superseded_by") or (flat and "superseded_by" in item):
+                continue
+            pos = (g, i)
+            if not flat and not item.get("matched", True):
+                neighbors.append(pos)
+            elif rank is None or item.get("memory_id") in rank:
+                matches.append(pos)
+            else:
+                continue
+            keys[pos] = _evidence_key(item)
+            costs[pos] = _json_bytes(item)
+            sessions[pos] = (item if flat else group).get("session_id")
+    if rank is not None:
+        matches.sort(key=lambda pos: rank[groups[pos[0]]["items"][pos[1]]["memory_id"]])
+
+    def select(diversify):
+        remaining = 4 * budget - (2 if flat else _json_bytes({"contexts": []}) + 1)
+        selected, opened, covered, seen = set(), set(), set(), set()
+        deferred, pending = deque(), set()
+
+        def take(pos):
+            nonlocal remaining
+            g, _ = pos
+            key = keys[pos]
+            pending.discard(key)
+            if not key[0] or key in seen:
+                return
+            # One comma per subsequent item or group. Charge a session
+            # header only when its first complete match actually fits.
+            cost = costs[pos] + int(bool(selected)) + (0 if g in opened else headers[g])
+            if cost > remaining:
+                return
+            remaining -= cost
+            opened.add(g)
+            selected.add(pos)
+            seen.add(key)
+            if sessions[pos]:
+                covered.add(sessions[pos])
+
+        for r, pos in enumerate(matches, 1):
+            # A repeat can yield to a fresh hit up to twice its rank.
+            while deferred and deferred[0][0] < r:
+                take(deferred.popleft()[1])
+            if diversify and (sessions[pos] in covered or keys[pos] in pending):
+                deferred.append((2 * r, pos))
+                pending.add(keys[pos])
+            else:
+                take(pos)
+        for _, pos in deferred:
+            take(pos)
+        for pos in neighbors:
+            if pos[0] in opened:
+                take(pos)
+        return selected, len(covered)
+
+    ranked, count = select(False)
+    if count and count < len({s for s in sessions.values() if s}):
+        spread, broader = select(True)
+        if broader > count:
+            return spread
+    return ranked
+
+
 def _fit_budget(items: list, budget: int) -> list:
-    """Best-ranked items whose total estimated tokens fit the budget, without superseded or duplicate memories."""
-    out, seen, used = [], set(), 0
-    for item in items:
-        key = " ".join(item["content"].lower().split())
-        if "superseded_by" in item or key in seen:
-            continue
-        cost = _tokens(item)
-        if used + cost > budget:
-            continue  # a shorter, lower-ranked memory may still fit
-        seen.add(key)
-        out.append(item)
-        used += cost
-    return out
+    selected = _select_evidence([{"items": items}], budget, flat=True)
+    return [item for i, item in enumerate(items) if (0, i) in selected]
 
 
 def _fit_context_budget(contexts: list, budget: int, rank: dict[str, int] | None = None) -> list:
-    """Spend on matches first, then add neighbors only to sessions with a retained hit."""
-    # Account for the compact response, including session metadata and commas.
-    remaining = 4 * budget - 1 - _json_bytes({"contexts": []})
-    seen = set()
-    selected = [set() for _ in contexts]
-    groups = 0
-    for matches in (True, False):
-        for context, kept in zip(contexts, selected):
-            if not matches and not kept:
-                continue
-            items = context.get("items", [])
-            indices = [i for i, item in enumerate(items) if item.get("matched", True) == matches]
-            if matches and rank is not None:
-                indices = [i for i in indices if items[i].get("memory_id") in rank]
-                indices.sort(key=lambda i: rank[items[i]["memory_id"]])
-            for index in indices:
-                item = items[index]
-                key = " ".join(item.get("content", "").lower().split())
-                if not key or key in seen or item.get("is_superseded") or item.get("superseded_by"):
-                    continue
-                cost = _json_bytes(item)
-                if kept:
-                    cost += 1
-                else:
-                    cost += _json_bytes({**context, "items": []}) + int(groups > 0)
-                if cost > remaining:
-                    continue
-                remaining -= cost
-                if not kept:
-                    groups += 1
-                kept.add(index)
-                seen.add(key)
-    return [{**context, "items": [item for i, item in enumerate(context["items"]) if i in kept]}
-            for context, kept in zip(contexts, selected) if kept]
+    """Keep newest sessions first and restore the order of turns within them."""
+    selected = _select_evidence(contexts, budget, rank)
+    out = []
+    for g, context in enumerate(contexts):
+        items = [item for i, item in enumerate(context.get("items", [])) if (g, i) in selected]
+        if items:
+            out.append({**context, "items": items})
+    return out
 
 
 # Validity labels the API returns with a search result; MCP passes on the set ones.
@@ -658,7 +702,9 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
-                  **{k: r[k] for k in ("saved_by", "session_id") if r.get(k)},
+                  **{k: r[k] for k in ("saved_by", "session_id", "event_date") if r.get(k)},
+                  **({"document_date": r["document_date"]} if r.get("document_date") and
+                     r["document_date"] != r["created_at"] else {}),
                   **({"evidence": r["evidence"]} if r.get("evidence") else {}),
                   **({"superseded_by": r.get("superseded_by")} if r.get("is_superseded") else {}),
                   # Whether a fact still holds, so an agent can tell old from current.

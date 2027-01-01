@@ -87,6 +87,17 @@ instructions (`CLAUDE.md`, `AGENTS.md`, …):
 | `get_temporal_stats` | | Totals by period and type |
 | `generate_atomic_facts` | `text` | Split text into facts (not stored) |
 
+With a `token_budget`, recall keeps memories whole. It tries to include
+evidence from different sessions when space is tight. A new session can
+overtake a repeat up to twice the repeat’s rank, and only if that improves
+session coverage. Flat results retain search order. In session mode,
+matches take priority over neighboring turns, which stay in conversation
+order. Increase the budget if you need more detail from a single session.
+
+Hosted recall includes the event date when available and the document
+date when it differs from the save time. Use the event date to establish
+when something happened. The save time records when Memro learned it.
+
 **Memory engine**
 
 | Tool | Arguments | |

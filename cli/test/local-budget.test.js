@@ -29,6 +29,13 @@ for (const engine of ["Node", "Blood"]) test(engine + " fits whole ranked result
     ['orbit "東京"\napproved', "B"], ['orbit "東京"\nnot approved', "A"],
     ["orbit " + "x".repeat(3000), "C"],
   ]) assert.equal(seed.remember({ content, saved_by })[0], 200);
+  // Three close matches in one session compete with another dated source.
+  const sessionA = "00000000-0000-4000-8000-000000000001";
+  const sessionB = "00000000-0000-4000-8000-000000000002";
+  for (const [content, session_id] of [
+    ["kiln sensor ceramic", sessionA], ["kiln sensor thermal", sessionA],
+    ["kiln sensor silicon", sessionA], ["kiln output ceramic", sessionB],
+  ]) assert.equal(seed.remember({ content, session_id })[0], 200);
   await seed.close();
   let search;
   if (engine === "Blood") {
@@ -56,6 +63,16 @@ for (const engine of ["Node", "Blood"]) test(engine + " fits whole ranked result
     if (tokens === 16) assert.deepEqual(packed, {results: [], budget_exceeded: true});
     if (tokens === 2000) assert.equal(packed.results.length, 4);
   }
+  const query = { query: "kiln sensor", mode: "keyword" };
+  const [, { results: ranked }] = await search(query);
+  assert.deepEqual(ranked.map(row => row.session_id), [sessionA, sessionA, sessionA, sessionB]);
+  const expected = { results: [ranked[0], ranked[1], ranked[3]], budget_exceeded: true };
+  // Native JSON may spell the integral similarity as 1.0 instead of 1.
+  const tokens = Math.ceil(Buffer.byteLength(JSON.stringify(expected)) / 4) + 2;
+  const [, actual] = await search({ ...query, token_budget: String(tokens) });
+  assert.deepEqual(actual, expected);
+  assert.ok(Buffer.byteLength(JSON.stringify(actual)) <= tokens * 4);
+  assert.deepEqual((await search({ ...query, token_budget: "2000" }))[1].results, ranked);
   for (const bad of ["", "15", "1.5", "-1", "1000001", "x"]) {
     assert.equal((await search({ ...args, token_budget: bad }))[0], 400, bad);
   }
@@ -195,5 +212,42 @@ for (const engine of ["Node", "Blood"]) test(engine + " duplicate preview, expli
     const res = await fetch("http://127.0.0.1:"+port+"/search?query=checkout&project_id=shop",{
       headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(5000)});
     assert.deepEqual((await res.json()).results.filter(r=>["one","two","three"].includes(r.id)).map(r=>r.id),["three"]);
+  }
+});
+
+test("a skipped or oversized memory cannot reserve a session's place", () => {
+  const rows = [
+    { content: "A".repeat(800), session_id: "a" },
+    { content: "retired", session_id: "a", superseded_by: "later" },
+    { content: "opening", session_id: "b" },
+    { content: "closing", session_id: "b" },
+    { content: "reading", session_id: "a" },
+  ];
+  const expected = { results: [rows[2], rows[4]], budget_exceeded: true };
+  const budget = Math.ceil(Buffer.byteLength(JSON.stringify(expected)) / 4);
+  assert.deepEqual(fitRecallBudget(rows, budget), expected);
+  const ungrouped = rows.map(({content}) => ({content}));
+  assert.deepEqual(fitRecallBudget(ungrouped, budget).results, ungrouped.slice(1, 4));
+});
+
+test("a distant session cannot displace the second-ranked hit", () => {
+  const rows = Array.from({ length: 50 }, (_, i) => ({
+    session_id: i < 49 ? "a" : "b", content: String(i).padStart(2, "0"),
+  }));
+  const expected = { results: rows.slice(0, 2), budget_exceeded: true };
+  const budget = Math.ceil(Buffer.byteLength(JSON.stringify(expected)) / 4);
+  assert.deepEqual(fitRecallBudget(rows, budget), expected);
+});
+
+test("a long alternate hit cannot reduce session coverage or break a tie", () => {
+  const rows = ["a", "a", "b", "c", "d"].map((session_id, i) => ({ session_id, content: String(i) }));
+  // The long hit fits only if we defer the second hit from A. With
+  // four candidates that ties the session count. With five it loses D.
+  const width = Buffer.byteLength(JSON.stringify(rows[0])) + 1;
+  for (const n of [4, 5]) {
+    const expected = { results: [rows[0], rows[1], ...rows.slice(3, n)], budget_exceeded: true };
+    const budget = Math.ceil(Buffer.byteLength(JSON.stringify(expected)) / 4);
+    rows[2].content = "b".repeat((n - 3) * width - 5);
+    assert.deepEqual(fitRecallBudget(rows.slice(0, n), budget), expected);
   }
 });

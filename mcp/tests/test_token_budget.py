@@ -190,3 +190,61 @@ def test_many_sessions_fit_the_estimated_output_budget():
         assert kept and all(any(i["matched"] for i in c["items"]) for c in kept)
         if budget >= 500:
             assert len(kept) == len(contexts)
+
+
+def test_session_budget_prefers_rank_across_sessions_then_backfills_in_order():
+    def match(i):
+        return {"memory_id": f"m{i}", "content": f"Firing record {i}", "matched": True}
+
+    newest = {"session_id": "new", "items": [match(3), match(2), match(4)]}
+    older = {"session_id": "old", "items": [match(1)]}
+    data = {"results": [hit(i, f"Firing record {i}", 1 / i) for i in range(1, 5)],
+            "contexts": [newest, older]}
+    for expected in [[older], [{**newest, "items": [match(2)]}, older],
+                     [{**newest, "items": [match(3), match(2)]}, older], [newest, older]]:
+        payload = {"contexts": expected}
+        result, _ = recall(data, context_mode="session", token_budget=srv._tokens(payload))
+        assert result == payload
+
+
+def test_budget_keeps_dated_observations_and_restores_search_order():
+    rows = [{**hit(i, f"Instrument {i}", 0.9), "session_id": session}
+            for i, session in enumerate(["a", "a", "a", "b"])]
+    rows[3].update(content=rows[0]["content"], event_date="2026-10-02", document_date="2026-10-03")
+    rows[0].update(event_date="2026-10-01", document_date="2026-10-03")
+    items, _ = recall(rows)
+    assert items[3]["event_date"] == "2026-10-02" and items[3]["document_date"] == "2026-10-03"
+    chosen = [items[0], items[1], items[3]]
+    packed, _ = recall(rows, token_budget=sum(map(srv._tokens, chosen)))
+    assert packed == chosen
+    assert recall(rows, token_budget=1000)[0] == items
+
+
+def test_budget_keeps_preferred_duplicate_even_across_default_document_dates():
+    rows = [{**hit(i, text, 0.8), "session_id": session,
+             "created_at": f"2026-11-0{i}", "document_date": f"2026-11-0{i}"}
+            for i, text, session in [(1, "First", "a"), (2, "Same", "a"), (3, "Same", "b")]]
+    groups = [{"session_id": "a", "items": rows[:2]}, {"session_id": "b", "items": rows[2:]}]
+    assert srv._fit_context_budget(groups, 1000) == groups[:1]
+    assert [x["id"] for x in recall(rows, token_budget=1000)[0]] == ["m1", "m2"]
+
+
+def test_budget_bounds_session_preference_and_counts_array_bytes():
+    rows = [{**hit(i, f"record {i:02}", 0.8), "session_id": "a" if i < 49 else "b"}
+            for i in range(50)]
+    first_two = recall(rows)[0][:2]
+    budget = (srv._json_bytes(first_two) + 3) // 4
+    assert recall(rows, token_budget=budget)[0] == first_two
+    for n in range(20):
+        one = [{"content": "東京" + "z" * n}]
+        size = srv._json_bytes(one)
+        assert srv._fit_budget(one, (size - 1) // 4) == []
+        assert srv._fit_budget(one, (size + 3) // 4) == one
+
+
+def test_long_alternate_cannot_displace_two_sessions():
+    items = [{"session_id": s, "content": str(i)} for i, s in enumerate("aabcd")]
+    expected = [items[i] for i in (0, 1, 3, 4)]
+    budget = (srv._json_bytes(expected) + 3) // 4
+    items[2]["content"] = "b" * (2 * srv._json_bytes(items[0]))
+    assert srv._fit_budget(items, budget) == expected
