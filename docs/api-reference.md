@@ -482,7 +482,7 @@ It can use memory, rules and coordination only.
 | `DELETE /agent-tokens/{id}` | `204`. The token stops working at once. Revoking the API key that issued it ends it too. |
 
 Device login endpoints are described in
-[Authentication](authentication.md#device-login-how-npx-memro-connect-works).
+[Authentication](authentication.md#device-login-for-memro-cloud).
 
 ## Teams (ADR 0045)
 
