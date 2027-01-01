@@ -43,3 +43,70 @@ test "handoff order skips own notes and other resources" {
     assert retention_days(0) == 30
     assert retention_days(2) == 2
 }
+
+test "only a strictly later tool step clears a pending approval" {
+    for state in ["waiting_for_you", "waiting"] {
+        let pending = std.json.Value.parse("{\"state\":\"$state\",\"state_since\":\"2026-12-01T12:00:00.001Z\",\"waiting_reason\":\"approval\",\"request_id\":\"r1\",\"action_digest\":\"digest\",\"approval\":{\"tool\":\"edit\"}}")?
+        assert note_field(pending,"state") == state
+        assert current_status(pending.clone()).encode() == pending.encode()
+        let row = std.json.decode<Map<str,std.json.Value>>(pending.encode())?
+        for at in ["invalid", "2026-12-01T12:00:00.000Z", "2026-12-01T12:00:00.001Z"] {
+            row.insert("now_at",string(at))
+            let old = std.json.Value.parse(std.json.encode(row))?
+            assert current_status(old.clone()).encode() == old.encode()
+        }
+        row.insert("now_at",string("2026-12-01T12:00:00.002Z"))
+        let next = current_status(std.json.Value.parse(std.json.encode(row))?)
+        assert note_field(next,"state") == "working"
+        assert next.get("waiting_reason")?.is_null()
+        let fields = std.json.decode<Map<str,std.json.Value>>(next.encode())?
+        for key in ["request_id","action_digest","approval"] { assert !fields.contains(key) }
+    }
+}
+
+test "completed turns and resumed work drop approval details but file conflicts stay visible" {
+    for state in ["done", "working", "idle"] {
+        let value = std.json.Value.parse("{\"state\":\"$state\",\"waiting_reason\":\"approval\",\"request_id\":\"old\",\"action_digest\":\"old\",\"approval\":{},\"task\":\"checkout\"}")?
+        let next = current_status(move value)
+        assert note_field(next,"state") == (if state == "done" { "idle" } else { state })
+        assert note_field(next,"task") == "checkout"
+        assert next.get("waiting_reason")?.is_null()
+        let fields = std.json.decode<Map<str,std.json.Value>>(next.encode())?
+        for key in ["request_id","action_digest","approval"] { assert !fields.contains(key) }
+    }
+    let conflict = std.json.Value.parse("{\"state\":\"working\",\"waiting_reason\":\"conflict\"}")?
+    assert note_field(current_status(move conflict),"waiting_reason") == "conflict"
+}
+
+test "status ordering compares timestamps only on the same machine and protects terminal ties" {
+    let working = std.json.Value.parse("{\"state\":\"working\",\"machine\":\"mac\",\"event_at_ms\":20}")?
+    assert note_field(working,"state") == "working"
+    for state in ["idle","done","finished","stopped","crashed"] {
+        let old = std.json.Value.parse("{\"state\":\"$state\",\"machine\":\"mac\",\"event_at_ms\":20}")?
+        assert stale_status(old,working)
+    }
+
+    assert !stale_status(working,working)
+    let local = std.json.Value.parse("{\"state\":\"waiting_for_you\",\"machine\":\"mac\",\"event_at_ms\":21}")?
+    let other = std.json.Value.parse("{\"state\":\"waiting_for_you\",\"machine\":\"pc\",\"event_at_ms\":21}")?
+    assert stale_status(local,working)
+    assert !stale_status(other,working)
+}
+
+test "refreshing the board replaces chat for the selected session and keeps bodies out of the feed" {
+    let b = TerminalBoard {}
+    let incoming = "{\"id\":\"1\",\"session_id\":\"bob\",\"resource\":\"inbox/alice\",\"intent\":\"incoming-text\"}"
+    let outgoing = "{\"id\":\"2\",\"session_id\":\"alice\",\"resource\":\"inbox/zoe\",\"intent\":\"outgoing-text\"}"
+    let similar = "{\"id\":\"3\",\"session_id\":\"zoe\",\"resource\":\"inbox/alice2\",\"intent\":\"other-text\"}"
+    let reply = std.json.Value.parse("{\"claims\":[],\"intents\":[$incoming,$outgoing,$similar]}")?
+    assert observe(mut b,reply,"alice",0)
+    assert b.chat.len() == 2
+    assert b.chat[0].contains("incoming-text") && b.chat[1].contains("outgoing-text")
+    assert b.feed.len() == 3
+    for line in b.feed { assert !line.contains("-text") }
+    assert observe(mut b,reply,"alice2",0)
+    assert b.chat.len() == 1 && b.chat[0].contains("other-text")
+    assert b.feed.len() == 3
+    assert observe(mut b,reply,"",0)
+    assert b.chat.len() == 0
+}
