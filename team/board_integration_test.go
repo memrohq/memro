@@ -179,7 +179,7 @@ func TestRevocationAndExpiryDropWorkingState(t *testing.T) {
 	g, cert := boardFixture(t, engine(t, false))
 	a := addDevice(t, g, cert, "ada", "mac")
 	action(t, a, "start form 1", "granted")
-	if g.revoke("mac") != "revoked" {
+	if got, err := g.revoke("mac"); err != nil || got != "revoked" {
 		t.Fatal("revoke failed")
 	}
 	b := addDevice(t, g, cert, "ada", "pc")

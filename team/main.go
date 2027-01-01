@@ -64,6 +64,33 @@ func (l subnetListener) Accept() (net.Conn, error) {
 	}
 }
 
+// Report checkpoint failures synchronously, even if the next input is "quit".
+func (g *gateway) enrollmentCommand(out io.Writer, action, alias string) error {
+	switch action {
+	case "revoke":
+		result, err := g.revoke(alias)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, result)
+		return err
+	case "lock", "unlock":
+		cancelled, err := g.setLocked(action == "lock")
+		if err != nil {
+			return err
+		}
+		if action == "lock" {
+			if _, err = fmt.Fprintln(out, "Cancelled invitations:", cancelled); err != nil {
+				return err
+			}
+		}
+		_, err = fmt.Fprintln(out, g.roster())
+		return err
+	default:
+		return errors.New("unknown enrollment command")
+	}
+}
+
 func host(a netip.AddrPort, project, boardFile string, scanner *bufio.Scanner) error {
 	subnet := network(a.Addr())
 	if !subnet.IsValid() {
@@ -177,12 +204,10 @@ func host(a netip.AddrPort, project, boardFile string, scanner *bufio.Scanner) e
 			switch {
 			case len(parts) == 1 && parts[0] == "members":
 				fmt.Println(g.roster())
-			case len(parts) == 1 && parts[0] == "lock":
-				fmt.Println("Cancelled invitations:", g.setLocked(true))
-				fmt.Println(g.roster())
-			case len(parts) == 1 && parts[0] == "unlock":
-				g.setLocked(false)
-				fmt.Println(g.roster())
+			case len(parts) == 1 && (parts[0] == "lock" || parts[0] == "unlock"):
+				if err := g.enrollmentCommand(os.Stdout, parts[0], ""); err != nil {
+					return err
+				}
 			case (b == nil && len(parts) == 3 || b != nil && len(parts) == 4) && parts[0] == "invite":
 				person := ""
 				if b != nil {
@@ -197,7 +222,9 @@ func host(a netip.AddrPort, project, boardFile string, scanner *bufio.Scanner) e
 				fmt.Println("Privately give", device, "this single-use invitation (10 minutes):")
 				fmt.Println(invitation(g.addr, project, cert, code))
 			case len(parts) == 2 && parts[0] == "revoke":
-				fmt.Println(g.revoke(parts[1]))
+				if err := g.enrollmentCommand(os.Stdout, "revoke", parts[1]); err != nil {
+					return err
+				}
 			default:
 				fmt.Println(commands)
 			}

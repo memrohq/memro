@@ -195,7 +195,7 @@ func TestHostLocksFiveDeviceRoster(t *testing.T) {
 	if roster := g.roster(); !strings.Contains(roster, "pending  invited") || strings.Contains(roster, code) || strings.Contains(roster, fp) {
 		t.Fatal("missing invitation or exposed device data")
 	}
-	if cancelled := g.setLocked(true); cancelled != 1 {
+	if cancelled, err := g.setLocked(true); err != nil || cancelled != 1 {
 		t.Fatalf("cancelled %d invitations", cancelled)
 	}
 	roster := g.roster()
@@ -225,7 +225,7 @@ func TestHostLocksFiveDeviceRoster(t *testing.T) {
 	if _, err := connect(g.addr, g.project, pending, invite); err == nil {
 		t.Fatal("pending invitation survived lock")
 	}
-	if g.revoke("eve") != "revoked" || !strings.Contains(g.roster(), "locked, 4 paired") {
+	if got, err := g.revoke("eve"); err != nil || got != "revoked" || !strings.Contains(g.roster(), "locked, 4 paired") {
 		t.Fatal("could not revoke while locked")
 	}
 	if _, err := paired[0].send("release", "unowned"); err == nil {
@@ -251,7 +251,9 @@ func TestRosterOmitsExpiredDevices(t *testing.T) {
 	if got := g.roster(); got != "invite-only, 0 paired, 1 invited\ncurrent  invited  until 1970-01-01T00:02:40Z" {
 		t.Fatalf("unexpected roster: %s", got)
 	}
-	if g.setLocked(true) != 1 || g.setLocked(true) != 0 {
+	first, err1 := g.setLocked(true)
+	second, err2 := g.setLocked(true)
+	if err1 != nil || err2 != nil || first != 1 || second != 0 {
 		t.Fatal("count only live invitations once")
 	}
 }

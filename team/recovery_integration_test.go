@@ -69,8 +69,8 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 	action(t, people["cam"], "start session 1", "granted")
 	action(t, people["dan"], "start endpoint 1", "not ready on this device")
 	action(t, people["eve"], "start journey 1", "not ready on this device")
-	if got := g.revoke("cam-first"); got != "revoked" {
-		t.Fatal(got)
+	if got, err := g.revoke("cam-first"); err != nil || got != "revoked" {
+		t.Fatal(got, err)
 	}
 	action(t, people["cam2"], "start session 2", "granted")
 	if _, err := people["cam"].request(operation{Action: "submit", Path: "session", Revision: 3, Ref: "test-late"}); err == nil {

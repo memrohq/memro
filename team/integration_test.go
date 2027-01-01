@@ -161,7 +161,7 @@ func exercise(t *testing.T, local coordinator) {
 	want(t, a, "claim", path, "granted")
 	want(t, a, "release", path, "released")
 	want(t, b, "claim", other, "granted")
-	if g.revoke(want(t, b, "check", other, "held").Claims[0].Member) != "revoked" {
+	if got, err := g.revoke(want(t, b, "check", other, "held").Claims[0].Member); err != nil || got != "revoked" {
 		t.Fatal("failed revoke")
 	}
 	if _, err := b.send("claim", other); err == nil {
