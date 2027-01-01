@@ -18,6 +18,7 @@ import { migrationRequest } from "./migrations.js";
 import { dashboard } from "./local-dashboard.js";
 import { runtimeFeed } from "./agent-events.js";
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import http from "node:http";
@@ -103,24 +104,64 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     }
   }
   const store = sqlite ? openLightStore(file) : null;
+  const identity = store && fs.statSync(database, { bigint: true });
+  const revision = store?.db.prepare("PRAGMA data_version");
+  let version = revision?.get().data_version;
   if (store) items = store.records();
   const semantic = store && lightSearch(file, store, idleMs);
   // One small, private repeat result per coordinator. Only cache complete
   // local indexes. Imported validity windows require a fresh clock check.
-  const temporal = items.some(m => m.valid_from || m.valid_until);
+  let temporal = items.some(m => m.valid_from || m.valid_until);
   let lastRecall, uncertainSave = false;
   // The writer lock covers this index. Keep exported receipts out of recall.
-  const receipts = new Map();
-  for (const row of items) if (row.save_id) receipts.set(row.save_id, row);
-  if (store) {
+  function readReceipts(rows) {
+    const result = new Map();
+    for (const row of rows) if (row.save_id) result.set(row.save_id, row);
+    if (!store) return result;
     for (const { record } of store.db.prepare(`SELECT record FROM notes WHERE exported=1 AND record LIKE '%"save_id"%'`).iterate()) {
       const row = JSON.parse(record);
-      if (row.save_id) receipts.set(row.save_id, row);
+      if (row.save_id) result.set(row.save_id, row);
     }
+    return result;
   }
+  let receipts = readReceipts(items);
   const checkRules = fs.existsSync(path.join(path.dirname(file), "check-contradictions"));
-  const index = createSearch({ immutable: true, checkRules }); // remember replaces the array on every save
+  let index = createSearch({ immutable: true, checkRules }); // remember replaces the array on every save
   index.warm(items).catch(() => { /* a damaged entry: the query reports it */ });
+  const changed = () => [503, { message: "Cannot confirm the current local history. Restart the offline coordinator." }];
+  // data_version observes commits by other SQLite connections (including WAL),
+  // not a replacement of the file behind this connection or our own inserts.
+  function currentVersion() {
+    const stat = fs.statSync(database, { bigint: true });
+    if (stat.dev !== identity.dev || stat.ino !== identity.ino) throw Error("Local history replaced");
+    return revision.get().data_version;
+  }
+  function refreshHistory() {
+    if (!store) return true;
+    try {
+      const nextVersion = currentVersion();
+      if (version === nextVersion) return true;
+      // Stage both arrays. A failed read must leave the active offsets intact.
+      const offsets = [];
+      const rows = store.records(offsets);
+      const nextReceipts = readReceipts(rows);
+      if (nextVersion !== currentVersion()) return false;
+      // Embedding writes also change data_version. Do not restart the worker
+      // for its own writes or reuse vector offsets across a changed history.
+      if (!isDeepStrictEqual(offsets, store.sequences) || !isDeepStrictEqual(items, rows)) {
+        items = rows;
+        store.sequences.length = 0;
+        for (const seq of offsets) store.sequences.push(seq);
+        temporal = rows.some(m => m.valid_from || m.valid_until);
+        lastRecall = undefined;
+        index = createSearch({ immutable: true, checkRules });
+        semantic.reload();
+      }
+      receipts = nextReceipts;
+      version = nextVersion;
+      return true;
+    } catch { return false; }
+  }
   // A save is acknowledged only once it is on disk: the new file is flushed before
   // it replaces the old one, and the folder after, so a crash keeps one or the other.
   const save = (next) => {
@@ -146,6 +187,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     get indexed() { return semantic?.indexed || 0; },
     remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id, save_id }) {
       if (needsSQLite()) return unavailable();
+      if (!refreshHistory()) return changed();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
       if (memoryTooLong(text)) return [400, { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." }];
@@ -194,14 +236,20 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     context(request) {
       if (needsSQLite()) return unavailable();
       try {
-        const policy = JSON.parse(fs.readFileSync(path.join(path.dirname(file), "context-policy.json"), "utf8"));
+        if (!refreshHistory()) return [200, { results: [] }];
+        const rules = path.join(path.dirname(file), "context-policy.json");
+        const before = fs.readFileSync(rules);
+        const policy = JSON.parse(before.toString("utf8"));
+        const history = items;
         const results = rankPermitted(items, request, policy, (rows, query) =>
           createSearch().rank(rows, query, { project: policy.project, limit: 20, now: now() }));
+        if (!refreshHistory() || items !== history || !before.equals(fs.readFileSync(rules))) return [200, { results: [] }];
         return [200, { results }];
       } catch { return [200, { results: [] }]; }
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget, explain, recent }) {
       if (needsSQLite()) return unavailable();
+      if (!refreshHistory()) return changed();
       // This project's memories and global ones, never another project's (ADR 0044).
       if (budget !== undefined && (!/^\d+$/.test(budget) || Number(budget) < 16 || Number(budget) > 1000000)) {
         return [400, { message: "invalid token_budget" }];
@@ -209,9 +257,11 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       const distinct = requested === "true";
       const count = Math.min(Math.max(Math.trunc(Number(limit)) || 10, 1), 50);
       const ranked = (scores, fallback) => {
+        const history = items;
         const results = index.rank(items, query, {
           project, now: now(), limit: distinct ? count + 1 : count, semantic: scores, distinct, explain: explain === "true", recent: recent === true,
         });
+        if (!refreshHistory() || history !== items) return changed();
         const more = results.length > count;
         if (more) results.pop();
         const meta = scores ? { search_mode: "hybrid" } : fallback ? { search_mode: "keyword", fallback } : {};
@@ -227,10 +277,12 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
           lastRecall.project === project && lastRecall.limit === limit && lastRecall.distinct === distinct && lastRecall.budget === budget && lastRecall.explain === explain) {
         return Promise.resolve(structuredClone(lastRecall.result));
       }
-      const size = items.length;
+      const history = items;
       return semantic.scores(topic).then(({ scores, fallback }) => {
+        if (!refreshHistory()) return changed();
+        if (history !== items) return ranked(null, "history_changed");
         const result = ranked(scores, fallback);
-        if (generation && scores && generation === semantic.generation && size === items.length) {
+        if (result[0] === 200 && generation && scores && generation === semantic.generation && history === items) {
           lastRecall = { generation, query, project, limit, distinct, budget, explain, result: structuredClone(result) };
         }
         return result;
@@ -621,7 +673,23 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const at = now();
     const message = { id: crypto.randomUUID(), resource, intent: text.slice(0, 2000), session_id: String(from).slice(0, 200),
       created_at: new Date(at).toISOString(), expires_at: new Date(at + Math.min(Math.max(Number(ttl) || 7200, 60), 86400) * 1000).toISOString() };
-    if (receipt_requested === true && resource.startsWith("inbox/")) message.receipt_requested = true;
+    if (receipt_requested === true) {
+      if (!resource.startsWith("inbox/") || resource === "inbox/") return [400, "Receipts require an inbox message"];
+      // A receipt for a truncated prefix could confirm the wrong message.
+      if (text.length > 2000 || String(from).length > 200) return [400, "Tracked message or sender too long"];
+      message.receipt_requested = true;
+      // Match the hosted ten-minute agent retry window. A person can answer
+      // two different prompts with the same words, so never merge their sends.
+      if (typeof from === "string" && from.trim() && from !== "user") {
+        const prior = localIntents.find(m => m.receipt_requested && m.session_id === from &&
+          m.resource === resource && m.intent === text && Date.parse(m.expires_at) > at &&
+          Date.parse(m.created_at) > at - 10 * 60 * 1000);
+        if (prior) {
+          if (prior.expires_at < message.expires_at) prior.expires_at = message.expires_at;
+          return [200, prior];
+        }
+      }
+    }
     localIntents = [...localIntents, message].slice(-500);
     return [200, message];
   }

@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -23,7 +24,7 @@ import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetwee
 import { conversationID } from "./conversation-id.js";
 import { features, setupReview } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, terminalLabel } from "./board.js";
+import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, renderQueue, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -97,6 +98,8 @@ Usage
   npx memro-cli board --why   List holders, machines and lease expirations
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
+  npx memro-cli board --queue <owner/repo> [--target <branch>] [--task-repo <id>]
+                             Show a read-only snapshot of the proposed PR test order
   npx memro-cli timeline <session>
                              What one agent was told, claimed, warned about and did
   npx memro-cli summary [--since 12h]
@@ -192,6 +195,12 @@ Usage
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
   npx memro-cli task list|show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
+  npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]
+                             Preview GitHub PR order, dependencies and overlaps.
+                             --check rehearses merges with local Git objects.
+                             --replay writes a local rebased bundle and review diffs.
+                             --after-merge refreshes children of a merged PR locally.
+                             --verify-image tests each candidate in a local container.
   npx memro-cli task recover <id>    Inspect worker activity before deciding
   npx memro-cli task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]
                              Answers, reviews and recovery need a human session token in
@@ -361,6 +370,10 @@ export function parseArgs(argv) {
       opts.sources = true;
     } else if (a === "--ids" && opts.command === "recall") {
       opts.ids = true;
+    } else if (opts.command === "board" && ["--queue", "--target", "--task-repo"].includes(a)) {
+      const value = argv[++i];
+      if (!value || value.startsWith("-")) throw new Error(a + " needs a value");
+      opts.args.push(a === "--queue" ? "--repo" : a, value);
     } else if (a === "--since" && opts.command === "summary") {
       opts.since = argv[++i];
     } else if (["agent", "events", "send", "note", "rules", "local", "embeddings", "run", "release", "plan", "ssh", "claim", "unclaim", "migration", "task", "allow", "timeline", "approve", "deny", "remember", "recall", "skills"].includes(opts.command)) {
@@ -561,6 +574,10 @@ async function offlineRequest(route, method, json, signal, headers = {}) {
   if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
+  if (route === "/coordination/intent" && json?.receipt_requested &&
+      (json.intent.length > 2000 || json.session_id.length > 200)) {
+    throw Error("Offline pickup tracking requires a shorter message or sender ID. No message was sent.");
+  }
   const saving = method === "POST" && route === "/memory";
   if (saving && memoryTooLong(json.content)) {
     return { ok: false, status: 400, data: { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." } };
@@ -573,20 +590,15 @@ async function offlineRequest(route, method, json, signal, headers = {}) {
   if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
     return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory. " + restartOffline } };
   }
-  const res = await fetch(target.url + route, {
+  const res = await coordinatorFetch(target.url + route, {
     method,
     headers: { ...(headers["X-Session-Id"] && { "X-Session-Id": headers["X-Session-Id"] }), Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
     body: json ? JSON.stringify(json) : undefined,
     // A durable save may wait on disk. Give it the same budget as local MCP.
     signal: signal || AbortSignal.timeout(saving ? 30_000 : 3000),
-  }).catch(() => null);
-  const data = await res?.json().catch(() => null);
-  // The write may have committed before the connection closed. Never retry
-  // or claim success without the coordinator's receipt.
-  if (saving && !res) {
-    return { ok: false, status: 503, data: { message: "Could not confirm the save. Check memro recall before retrying." } };
-  }
-  if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
+  }, route, json);
+  const data = await res.json().catch(() => null);
+  if (res.ok && method === "POST") checkReceipt(route, json, data);
   return { ok: res.ok, status: res.status, data };
 }
 
@@ -1003,10 +1015,15 @@ const codexHooksNote = (hooked, mode) =>
 
 // One receipt per local profile across tools, worktrees and reconnects.
 // Exclusive creation also prevents simultaneous setups from asking twice.
-function inviteStar() {
+function firstSetupNotice(file) {
   try {
-    fs.writeFileSync(path.join(memroHome(), ".memro", "connect-star-shown"), "", { flag: "wx", mode: 0o600 });
-  } catch { return; } // Already shown or state unavailable. Setup still succeeded.
+    fs.writeFileSync(path.join(memroHome(), ".memro", file), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch { return false; } // Already shown or state unavailable. Setup still succeeded.
+}
+
+function inviteStar() {
+  if (!firstSetupNotice("connect-star-shown")) return;
   process.stdout.write(ui.c.dim("   ★ A GitHub star helps more developers like you discover Memro.\n     https://github.com/memrohq/memro") + "\n\n");
 }
 
@@ -1033,6 +1050,11 @@ function connectSummary(opts, interactiveSetup, clean) {
         : count === 1 ? "the configured tool" : "your configured tools";
       ui.report(ui.c.bold(`Restart ${restart} to load Memro.`));
       for (const note of codexHooksNote(hooked, opts.hookMode)) ui.report(note);
+      if (verified && interactiveSetup && opts.memory && firstSetupNotice("connect-memory-tip-shown")) {
+        ui.gap();
+        ui.report("After restart, paste this into your agent");
+        ui.report("Ask me how to run tests in this project. Save my answer in Memro for this project, then recall it and show me what you found.");
+      }
       ui.outro(verified ? "Setup complete." : "Review the warnings above.");
       if (verified && interactiveSetup) inviteStar();
     },
@@ -1852,7 +1874,15 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
     const res = budget ? await budget.run(sending) : await sending;
     if (!res || budget?.expired()) throw Error("Send timed out. The message may have been queued. Check before retrying.");
     if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-    if (budget && res.data?.received_at) return log("The matching earlier message was already picked up. No new delivery was requested.");
+    if (budget && res.data?.received_at != null) {
+      // A duplicate response must describe this exact send. Never wake the
+      // recipient again or report success from an unrelated receipt.
+      const m = res.data;
+      if (isPickup(m, m.id, "inbox/" + to) && (m.session_id ?? m.session) === from && m.intent === message) {
+        return log("The matching earlier message was already picked up. No new delivery was requested.");
+      }
+      return unconfirmed();
+    }
     // For short waits the receiving coordinator can wake its agent. Avoid
     // spending the entire deadline on optional synchronous host commands.
     let status;
@@ -1906,14 +1936,19 @@ export async function waitForPickup(to, id, seconds, read) {
   finally { budget.close(); }
 }
 
+function isPickup(m, id, inbox) {
+  return typeof id === "string" && id.trim() && m?.id === id && m.resource === inbox &&
+    m.receipt_requested === true && typeof m.received_at === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(m.received_at) && Number.isFinite(Date.parse(m.received_at));
+}
+
 async function pollPickup(to, id, budget, read) {
   const inbox = "inbox/" + to;
   const route = "/coordination/active?resource=" + encodeURIComponent(inbox);
   while (!budget.expired()) {
     const messages = await budget.run(read(route, budget.signal).catch(() => []));
     if (budget.expired()) break;
-    if (Array.isArray(messages) && messages.some(m => m.id === id && m.resource === inbox &&
-        m.receipt_requested === true && Number.isFinite(Date.parse(m.received_at)))) return true;
+    if (Array.isArray(messages) && messages.some(m => isPickup(m, id, inbox))) return true;
     await new Promise(done => setTimeout(done, Math.max(0, Math.min(500, budget.remaining()))));
   }
   return false;
@@ -1947,13 +1982,12 @@ async function planIn(opts, { cwd, paths, branch }) {
   const local = other ? {} : readLocal(); // it syncs to the connected account, not to another server
   let res;
   if (local.enabled && local.port && local.token) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${local.port}/coordination/claim`, {
-        method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(payload), signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) res = { ok: true, data: await response.json() };
-    } catch { /* fall back to cloud */ }
+    const route = "/coordination/claim";
+    const response = await coordinatorFetch(`http://127.0.0.1:${local.port}${route}`, {
+      method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(1000),
+    }, route, payload);
+    if (response.ok) res = { ok: true, data: checkReceipt(route, payload, await response.json().catch(() => null)) };
   }
   if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload, checkout: cwd });
   if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);
@@ -2920,6 +2954,12 @@ async function runCommand(opts) {
     case "remember": return remember(opts);
     case "recall": return recall(opts);
     case "board":
+      if (opts.args.length) {
+        if (opts.web || opts.why) throw Error("Choose --queue, --web or --why.");
+        if (!opts.args.includes("--repo")) throw new Error("Use memro board --queue <owner/repo>.");
+        const { api, key } = account(opts);
+        return taskCommand(["queue", ...opts.args], { api, key, out: queue => console.log(renderQueue(queue)) });
+      }
       if (opts.web && opts.why) throw Error("Choose either --web or --why.");
       if (opts.why) return agents(opts);
       if (opts.web) return webBoard();
@@ -2994,6 +3034,7 @@ async function runCommand(opts) {
       return taskCommand(opts.args, { api, key,
         onAssigned: task => wakeAssigned(task, { lookup: to => agentStatus(api, key, to) }),
         humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
+        if (opts.args[0] === "queue" && value?.verification === "incomplete") process.exitCode = 1;
         const formatted = opts.args[0] === "list" ? taskListText(value) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });

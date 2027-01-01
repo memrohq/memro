@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { lightCoverage, lightDatabase, sqliteAvailable } from "./light-store.js";
-import { installModel, modelDir, modelFilesStatus, profileFor } from "./light-model.js";
+import { installModel, localProfile, modelDir, modelFilesStatus, profileFor } from "./light-model.js";
 
 // The worker already drains its FIFO serially. Admit a burst while bounding
 // outstanding messages (including timed-out work until the worker drains it).
@@ -36,7 +36,11 @@ export function lightSetupSummary(file) {
         disclosure: "Existing notes, new notes and searches may be sent to " + name + ". API charges may apply.",
       };
     }
-    case "keywords": return { label: "Local memory · keyword search · no model download" };
+    case "keywords": return {
+      label: "Local memory · keyword search matches words and may miss paraphrases. " +
+        (sqliteAvailable() ? "Download the local model for semantic search with " : "Update Node to enable node:sqlite, then run ") +
+        `npx memro-cli embeddings use local --model ${localProfile.model} --yes`,
+    };
     case "local": return { label: "Local memory · on-device model selected" };
     case "ollama": return { label: "Local memory · local Ollama selected" };
     default: return { invalid: true, label: "Cannot verify search settings. Run npx memro-cli connect." };
@@ -122,6 +126,8 @@ export function lightSearch(file, { db, sequences }, idleMs = 60000) {
   refresh();
   fs.watchFile(configFile, { interval: 500, persistent: false }, refresh);
   return {
+    // An external removal can move every subsequent vector to another offset.
+    reload: refresh,
     get indexed() { return current?.indexed || 0; },
     get enabled() { return !!config; },
     get running() { return !!current || stopping.size > 0; },

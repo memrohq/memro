@@ -31,6 +31,7 @@
 // server saying "too many requests": the edit is refused with a retry, since
 // letting it through unclaimed is how agents overwrite each other at scale.
 
+import { coordinatorFetch, CoordinatorError, checkReceipt } from "./coordinator-response.js";
 import { execFile, execFileSync, spawn } from "./child.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -488,6 +489,9 @@ export function prepareLocalHook(parent) {
   forgetLocalCoordinator();
 }
 
+// Prompt, status and inbox work start concurrently. Share discovery only
+// while the same kind of verification is in flight, including on cold start.
+const probes = new Map();
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
 
@@ -529,6 +533,14 @@ function startCoordinator(script) {
 async function localCoordinator(force = false) {
   // Offline (force), a miss is retried on the next call: there is no cloud to use instead.
   if (localTarget !== undefined && (localTarget || !force)) return localTarget;
+  if (probes.has(force)) return probes.get(force);
+  const probe = discoverCoordinator(force).finally(() => probes.delete(force));
+  probes.set(force, probe);
+  return probe;
+}
+
+async function discoverCoordinator(force) {
+  const transport = force ? (await import("./loopback.js")).loopback : fetch;
   const settingsFile = path.join(memroHome(), ".memro", "local.json");
   const settings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
   let local = settings();
@@ -543,11 +555,11 @@ async function localCoordinator(force = false) {
   if (!local.enabled && !force) return (localTarget = null);
   const reach = async () => {
     const { port, token, pid } = settings();
-    if (!port || !token) return null;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) return null;
     const nonce = randomBytes(16).toString("hex");
-    const res = await fetch(`http://127.0.0.1:${port}/health?nonce=${nonce}`, { signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
+    const res = await transport(`http://127.0.0.1:${port}/health?nonce=${nonce}`, { redirect: "error", signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
     const body = res?.ok ? await res.json().catch(() => null) : null;
-    return body && coordinatorProven(body, token, nonce, pid) ? { url: `http://127.0.0.1:${port}`, token } : null;
+    return body && coordinatorProven(body, token, nonce, pid) ? { url: `http://127.0.0.1:${port}`, token, transport } : null;
   };
   let t = await reach();
   if (!t) {
@@ -578,14 +590,13 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
     // Never fall back to the network: unserved routes fail like being offline.
     const local = OFFLINE_ROUTES.has(route.split("?")[0]) ? await localCoordinator(true) : null;
     if (!local) throw Object.assign(new Error(`${route}: offline`), { status: 0 });
-    const res = await fetch(local.url + route, {
+    const res = await coordinatorFetch(local.url + route, {
       method,
       headers: { Authorization: `Bearer ${local.token}`, ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}), ...(session ? { "X-Session-Id": session } : {}) },
       body: json ? JSON.stringify(json) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
-    return res.status === 204 ? null : res.json();
+    }, route, json, local.transport);
+    return hookReply(res, route, json, true);
   }
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;
   const repoID = route.startsWith("/coordination/") ? sessionRepoIDs.get(session) || "" : "";
@@ -600,7 +611,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
     scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
     if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
   }
-  const send = () => fetch((local ? local.url : cfg.api) + scopedRoute, {
+  const options = {
     method,
     headers: {
       Authorization: `Bearer ${local ? local.token : cfg.apiKey}`,
@@ -609,20 +620,27 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
     },
     body: scopedJSON ? JSON.stringify(scopedJSON) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
-  });
-  // A burst can make the local coordinator drop a connection; retrying is cheap
-  // and beats letting the edit through unclaimed.
+  };
   let res;
-  for (let attempt = 0; ; attempt++) {
-    try {
+  if (!local) res = await fetch(cfg.api + scopedRoute, options);
+  else {
+    const send = () => coordinatorFetch(local.url + scopedRoute, options, route, scopedJSON);
+    try { res = await send(); }
+    catch (err) {
+      // A transient dropped read may be repeated. Never replay a mutation.
+      if (method !== "GET" || err instanceof CoordinatorError) throw err;
+      await new Promise(done => setTimeout(done, 25));
       res = await send();
-      break;
-    } catch (err) {
-      if (!local || attempt >= 1) throw err;
-      await new Promise((done) => setTimeout(done, 25 * 2 ** attempt));
     }
   }
+  return hookReply(res, route, scopedJSON, !!local);
+}
+
+async function hookReply(res, route, json, local) {
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
+  if (local && json && ["/coordination/claim", "/coordination/release", "/coordination/handoff"].includes(route)) {
+    return checkReceipt(route, json, await res.json().catch(() => null));
+  }
   return res.status === 204 ? null : res.json();
 }
 
@@ -1962,6 +1980,7 @@ async function releaseFiles(cfg, session, { all = false, note = "", ending } = {
   const offers = new Map(touched.filter(item => item?.handoff_ack).map(item => [item.resource, item]));
   writeTouched(session, []);
   let conflicts = 0;
+  const notices = new Set();
   await Promise.all(resources.map(async resource => {
     const offer = offers.get(resource);
     // A delayed Stop must never downgrade a receipt to a resource-only
@@ -1973,13 +1992,20 @@ async function releaseFiles(cfg, session, { all = false, note = "", ending } = {
         await call(cfg, "/coordination/handoff", { ...target, ...receipt, summary: note });
         return;
       } catch (err) {
+        if (err instanceof CoordinatorError) {
+          notices.add(err.message);
+          return; // A release could discard a handoff that is still committing.
+        }
         // A full queue must not silently discard a new note. Leave the
         // previous offer unconsumed if publishing the next one failed.
         if (err?.status === 409) conflicts++;
       }
     }
-    await call(cfg, "/coordination/release", { ...target, ...(!note && receipt), status: "completed" }).catch(() => {});
+    await call(cfg, "/coordination/release", { ...target, ...(!note && receipt), status: "completed" }).catch(err => {
+      if (err instanceof CoordinatorError) notices.add(err.message);
+    });
   }));
+  if (notices.size) return "Memro: file handoff or release unconfirmed. " + [...notices].join(" ");
   if (conflicts) return `Memro: ${conflicts} ${conflicts === 1 ? "handoff note was" : "handoff notes were"} declined. Check the file holders and pending handoffs.`;
 }
 
@@ -2215,12 +2241,17 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     // T3 Code ends the process after each turn and resumes the same session on the
     // next, so there the session isn't over: free its files, keep its idle status
     // (so `memro send` can wake the thread) and its notes.
-    if (t3Thread()) return releaseFiles(cfg, session, { ending }).then(() => null);
+    if (t3Thread()) {
+      const notice = await releaseFiles(cfg, session, { ending });
+      return notice ? { systemMessage: notice } : null;
+    }
     const currentTask = readTask(session);
     const summary = lastMessageOf(input, tool);
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
       await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
-    if (await releaseFiles(cfg, session, { all: true, ending }) === false || resumedSince(readState(session), ending)) return null;
+    const notice = await releaseFiles(cfg, session, { all: true, ending });
+    if (notice === false || resumedSince(readState(session), ending)) return null;
+    if (notice) return { systemMessage: notice };
     fs.rmSync(seenFile(session), { force: true });
     fs.rmSync(coordination.adviceFile(session), { force: true });
     fs.rmSync(taskFile(session), { force: true });
@@ -2392,7 +2423,8 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
   }
   if (!waiting && !advice && !inbox.length) return handled;
   if (inbox.length) shareActivity(cfg, session, inbox.filter(fromPerson).map((m) => ({ kind: "prompt", text: m.intent })));
-  return { ...handled, ...terminalNotice(inbox, tool), hookSpecificOutput: {
+  const systemMessage = [handled?.systemMessage, terminalNotice(inbox, tool).systemMessage].filter(Boolean).join("\n");
+  return { ...handled, ...(systemMessage && { systemMessage }), hookSpecificOutput: {
     hookEventName: event, ...h,
     additionalContext: [h?.additionalContext, waiting, advice, inbox.length && formatMessages(inbox, session)].filter(Boolean).join("\n\n"),
   } };
@@ -2621,13 +2653,19 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const shell = command || coordination.shellCommand({ ...input, tool_input: {
     ...input.tool_input, command: input.tool_input?.command ?? input.tool_input?.cmd,
   } });
+  const waits = [];
   for (const file of shell ? shellFiles(shell) : TOOLS[tool].files(input)) {
     const verdict = await claimFile(cfg, file, input.cwd, session, tool).catch((err) => {
+      if (err instanceof CoordinatorError) {
+        log({ tool, session, outcome: err.code }, true);
+        return { deny: "Memro: edit paused because the file claim is unconfirmed. " + err.message };
+      }
       if (err.status !== 429) throw err;
       log({ tool, session, resource: locate(file, input.cwd).resource, outcome: "busy" });
       return { deny: "Memro is busy (too many requests) and couldn't claim this file. Wait a few seconds, then retry this same edit. Don't stop or ask the user." };
     });
-    if (verdict?.deny) return deny(verdict.deny);
+    if (verdict?.waitNotice) waits.push(verdict.waitNotice);
+    if (verdict?.deny) return { ...deny(verdict.deny), ...(waits.length && { systemMessage: waits.join("\n") }) };
     if (verdict?.warn) warnings.push(verdict.warn);
     if (verdict?.note) warnings.push(verdict.note);
     const location = fileLocation(file, input.cwd);
@@ -2637,7 +2675,11 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
   }
-  return warnings.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnings.join("\n") } } : null;
+  if (!waits.length && !warnings.length) return null;
+  return {
+    ...(waits.length && { systemMessage: waits.join("\n") }),
+    hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: [...waits, ...warnings].join("\n") },
+  };
 }
 
 /** Memro's MCP coordination tools, as Claude Code and Codex name them. */
@@ -3153,7 +3195,21 @@ function log(event, localOnly = false) {
 /** Wait for event reports still in flight, so a short-lived hook doesn't drop them. */
 export const flushReports = () => Promise.allSettled(reports.splice(0));
 
-/** Claim one file: null when it's ours, { warn } when another checkout has it, { deny } when this one does. */
+function fileHolder(claim) {
+  const holder = claim.holder_session || claim.holder || "another agent";
+  const task = untagged(claim.intent) || "task unspecified";
+  return oneLine(`${holder} (${task})`);
+}
+
+// stdout must remain a single hook response. Also return the outcome in
+// that response for hosts that buffer or hide a successful hook's stderr.
+function waitProgress(message) {
+  const line = "Memro: " + message;
+  process.stderr.write(line + "\n");
+  return line;
+}
+
+/** Claim one file, optionally waiting for a same-checkout hold. */
 async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const { resource, checkout, top, repo, remote } = fileLocation(file, cwd);
   // The claim's metadata describes the session cwd, even for an edit in a
@@ -3180,13 +3236,36 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   let r = await claim();
   // Same checkout: wait in line for the holder's turn to end.
   const waited = wait && !ours(r) && whereOf(r.intent) === checkout ? waitMs() : 0;
-  if (waited) log({ tool, session, resource, outcome: "waiting", holder: r.holder_session || r.holder, term: r.holder_mode });
-  for (const until = Date.now() + waited; !ours(r) && Date.now() < until;) {
-    await new Promise((done) => setTimeout(done, POLL_MS));
-    r = await claim();
+  let waitNotice;
+  if (waited > 0 && Number.isFinite(waited)) {
+    const name = oneLine(resource);
+    const holder = fileHolder(r);
+    const limit = `${waited / 1000}s`;
+    const start = Date.now();
+    log({ tool, session, resource, outcome: "waiting", holder: r.holder_session || r.holder, term: r.holder_mode });
+    waitProgress(`Waiting up to ${limit} for ${name} held by ${holder}.`);
+    try {
+      while (!ours(r) && whereOf(r.intent) === checkout) {
+        const remaining = start + waited - Date.now();
+        if (remaining <= 0) break;
+        await new Promise(done => setTimeout(done, Math.min(POLL_MS, remaining)));
+        r = await claim();
+      }
+    } catch (err) {
+      waitProgress(`Wait interrupted for ${name} held by ${holder} (limit ${limit}).`);
+      throw err;
+    }
+    const elapsed = `${(Date.now() - start) / 1000}s`;
+    if (ours(r)) {
+      log({ tool, session, resource, outcome: "waited" });
+      waitNotice = waitProgress(`Acquired ${name} from ${holder} after ${elapsed} (limit ${limit}).`);
+    } else if (whereOf(r.intent) !== checkout) {
+      waitNotice = waitProgress(`Wait ended for ${name} after ${elapsed} (limit ${limit}). ${holder} no longer holds it here.`);
+    } else {
+      waitNotice = waitProgress(`Timed out waiting for ${name} held by ${fileHolder(r)} after ${elapsed} (limit ${limit}).`);
+    }
   }
   if (ours(r)) {
-    if (waited) log({ tool, session, resource, outcome: "waited" });
     const touched = readTouched(session);
     const previous = touched.find(item => touchedResource(item) === resource);
     if (r.handoff_id && r.lease_id) {
@@ -3204,9 +3283,9 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     writeEdits(session, edits);
     const note = r.handoff_summary;
     if (note && !note.startsWith(`${session} `) && !note.startsWith(`${session}:`) && firstSighting(session, `${resource} ${r.handoff_id || note}`)) {
-      return { note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
+      return { waitNotice, note: `Memro: the last change to ${resource} was by ${note} ${NAMES}` };
     }
-    return null;
+    return waitNotice ? { waitNotice } : null;
   }
 
   const what = r.holder_resource && r.holder_resource !== resource ? `${resource} (inside ${r.holder_resource})` : resource;
@@ -3215,14 +3294,14 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   const doing = r.intent ? ` (${untagged(r.intent)})` : "";
   if (theirs && theirs !== checkout) {
     log({ tool, session, resource, outcome: "cross-checkout-open", holder });
-    return null; // merge-tree / changed-ranges detection is the only cross-checkout notice path.
+    return waitNotice ? { waitNotice } : null;
   }
   if (wait) log({ tool, session, resource, outcome: "deny", holder, term: r.holder_mode });
   return {
-    resource, what, holder,
+    resource, what, holder, waitNotice,
     // Benchmark agents told "ask the user" stopped and lost the task; the file
     // is usually free again within a minute or two.
-    deny: `Memro: ${what} is being changed by ${holder}${doing}${waited ? `, and was still held after waiting ${Math.round(waited / 1000)}s` : ""}. ` +
+    deny: `Memro: ${what} is being changed by ${holder}${doing}${waitNotice ? `, and was still held after waiting ${waited / 1000}s` : ""}. ` +
     "It frees up as soon as that agent stops editing it. Don't stop or ask the user yet: do the rest of your task first, " +
     "then retry this same edit (re-read the file first, since it may have changed). " +
     `Only if it is still refused after several retries, message the holder (npx memro-cli send ${holder} "<message>" --from ${session}) or tell the user. ${NAMES}`,

@@ -23,7 +23,7 @@ test("offline pickup requires an opted-in, unexpired message and exact recipient
   const msg = { session_id: "codex:sender", resource: "inbox/codex:peer", intent: "review", ttl_seconds: 60 };
   const tracked = post("intent", {...msg, receipt_requested: true});
   const plain = post("intent", msg);
-  const expired = post("intent", {...msg, receipt_requested: true});
+  const expired = post("intent", {...msg, intent: "expires first", receipt_requested: true});
   const ids = [tracked.id, plain.id];
   const acknowledge = routes["POST /coordination/message-receipts"];
   for (const session_id of [null, 5, ["codex:peer"], {}, "", " "]) {
@@ -63,7 +63,7 @@ test("unrelated, untracked and malformed responses never confirm pickup", async 
   const msg = {resource:"inbox/peer",id:"one",receipt_requested:true,received_at:new Date().toISOString()};
   assert.equal(await waitForPickup("peer","one",0.05,async () => [
     {...msg, id:"two"}, {...msg,resource:"inbox/elsewhere"}, {...msg,receipt_requested:false},
-    {...msg,received_at:"invalid"},
+    null, {...msg,received_at:"invalid"}, {...msg,received_at:1}, {...msg,received_at:"1"},
   ]),false);
 });
 
@@ -82,42 +82,105 @@ test("pickup discards late confirmations and cancels a stalled read", {timeout: 
 });
 
 for (const stage of ["enqueue", "lookup", "poll", "success"]) {
-  test("send --wait uses a single deadline and one POST at " + stage, {timeout: 6000}, async t => {
+  test("send --wait uses a single deadline and one POST at " + stage, { timeout: 15000 }, async t => {
     const previous = process.exitCode;
     t.after(() => { process.exitCode = previous; });
-    let posts = 0, signal;
-    const output = [];
+    // Drive both clocks explicitly. A busy Windows runner can spend longer
+    // than the entire short-wait budget just starting the first request.
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const waitSeconds = stage === "lookup" ? 2 : 1;
+    const calls = [], output = [];
     const msg = { id: "one", resource: "inbox/peer", receipt_requested: true };
     t.mock.method(globalThis, "fetch", async (url, opts) => {
-      if (opts.method === "POST") {
-        posts++;
-        signal = opts.signal;
-        assert.equal(JSON.parse(opts.body).session_id, "codex:sender");
-        if (stage === "enqueue") return new Promise(() => {});
-        return Response.json(msg);
+      const phase = opts.method === "POST" ? "enqueue" : url.includes("agents%2F") ? "lookup" : "poll";
+      calls.push({ phase, opts });
+      if (phase === stage) {
+        now = waitSeconds * 1000;
+        t.mock.timers.tick(now);
+        return new Promise(() => {});
       }
-      assert.equal(opts.signal, signal);
-      if (url.includes("agents%2F")) return new Promise(() => {});
-      assert.equal(opts.headers["X-Session-Id"], "codex:sender");
-      if (stage === "poll") return new Promise(() => {});
-      return Response.json({intents:[{...msg,received_at:new Date().toISOString()}]});
+      if (phase === "enqueue") return Response.json(msg);
+      return Response.json({ intents: [{ ...msg, received_at: new Date().toISOString() }] });
     });
-    const start = performance.now();
-    const pending = send({api:"http://api", key:"k", args:["peer","hello"], from:"codex:sender",
-      waitSeconds:stage === "lookup" ? 2 : 0.4}, {has:() => false, log:line => output.push(line)});
+    const pending = send({ api: "http://api", key: "k", args: ["peer", "hello"], from: "codex:sender",
+      waitSeconds }, { has: () => false, log: line => output.push(line) });
     if (stage === "enqueue") {
       await assert.rejects(pending, /may have been queued/);
       assert.deepEqual(output, []);
     } else {
       await pending;
-      if (stage === "success") assert.match(output.at(-1), /picked up/);
-      else {
+      if (stage === "success") {
+        assert.equal(now, 0);
+        assert.equal(process.exitCode, previous);
+        assert.match(output.at(-1), /picked up/);
+      } else {
         assert.equal(process.exitCode, 2);
         assert.match(output.at(-1), /unconfirmed/);
       }
     }
-    assert.equal(posts, 1);
+    const expected = stage === "enqueue" ? ["enqueue"] : ["enqueue", stage === "lookup" ? "lookup" : "poll"];
+    assert.deepEqual(calls.map(c => c.phase), expected);
+    const { signal, body } = calls[0].opts;
+    assert.equal(JSON.parse(body).session_id, "codex:sender");
+    for (const { phase, opts } of calls) {
+      assert.equal(opts.signal, signal);
+      if (phase === "poll") assert.equal(opts.headers["X-Session-Id"], "codex:sender");
+    }
     assert.ok(signal.aborted);
-    assert.ok(performance.now() - start < (stage === "lookup" ? 3500 : 1900));
   });
 }
+
+test("offline tracked retries preserve pickup and separate users, inboxes, content and expiry", () => {
+  let now = Date.now();
+  const { routes } = createCoordinator({ now: () => now });
+  const message = { session_id: "codex:sender", resource: "inbox/peer", intent: "review", receipt_requested: true };
+  const post = changes => routes["POST /coordination/intent"]({ ...message, ...changes });
+  const send = changes => post(changes)[1];
+  const first = send({ ttl_seconds: 60 });
+  now += 1000;
+  assert.equal(send().id, first.id);
+  routes["POST /coordination/message-receipts"]({ session_id: "peer", ids: [first.id] });
+  const received = first.received_at;
+  assert.ok(received);
+  now += 61000;
+  const retry = send();
+  assert.equal(retry.id, first.id);
+  assert.equal(retry.received_at, received);
+  assert.equal(routes["GET /coordination/active"]({})[1].intents.length, 1);
+  for (const changes of [{ session_id: "other" }, { resource: "inbox/other" }, { intent: "another" },
+    { receipt_requested: false }]) assert.notEqual(send(changes).id, first.id);
+  for (const session_id of ["user", ""]) assert.notEqual(send({ session_id }).id, send({ session_id }).id);
+  const expired = send({ intent: "expires", ttl_seconds: 60 });
+  now += 60000;
+  assert.notEqual(send({ intent: "expires" }).id, expired.id);
+  now += 478000;
+  assert.notEqual(send().id, first.id);
+  assert.equal(post({ intent: "x".repeat(2001) })[0], 400);
+  assert.equal(post({ session_id: "x".repeat(201) })[0], 400);
+  assert.equal(post({ resource: "inbox/" })[0], 400);
+});
+
+test("only a matching immediate receipt confirms pickup and avoids a second wake", async t => {
+  const previous = process.exitCode;
+  t.after(() => { process.exitCode = previous; });
+  const valid = { id: "one", session: "codex:sender", resource: "inbox/peer", intent: "review",
+    receipt_requested: true, received_at: new Date().toISOString() };
+  let reply, calls = 0;
+  t.mock.method(globalThis, "fetch", async () => { calls++; return Response.json(reply); });
+  for (const patch of [{}, { session_id: "codex:sender", session: undefined }, { session: "other" }, { id: "" },
+    { resource: "inbox/other" }, { intent: "other" }, { receipt_requested: false }, { received_at: "bad" }]) {
+    reply = { ...valid, ...patch };
+    calls = 0;
+    process.exitCode = 0;
+    const lines = [];
+    await send({ api: "http://api", key: "k", args: ["peer", "review"], from: "codex:sender", waitSeconds: 5 },
+      { has: () => false, log: line => lines.push(line) });
+    const ok = patch.session_id === "codex:sender" || !Object.keys(patch).length;
+    assert.equal(process.exitCode, ok ? 0 : 2);
+    assert.equal(calls, 1);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], ok ? /already picked up/ : /unconfirmed/);
+  }
+});

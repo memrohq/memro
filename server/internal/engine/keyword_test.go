@@ -12,12 +12,60 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/engine"
 	"github.com/memrohq/memro/server/internal/testdb"
 )
+
+func TestKeywordRecallSkipsLockedCounters(t *testing.T) {
+	f := newEvolveFixture(t)
+	const busy, free = "Zirconium billing policy", "Zirconium deployment window"
+	f.insert(busy, "semantic", time.Now())
+	f.insert(free, "semantic", time.Now())
+
+	// Keep the writer open until after recall. A bounded lock timeout turns
+	// a blocking counter update into an error instead of hanging the test.
+	writer, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(context.Background())
+	var id uuid.UUID
+	if err := writer.QueryRow(f.ctx, `SELECT id FROM memories WHERE agent_id=$1 AND content=$2 FOR UPDATE`, f.agent, busy).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := f.pool.Config()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "500ms"
+	reader, err := pgxpool.NewWithConfig(f.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	q := domain.SearchQuery{AgentID: f.agent, Query: "zirconium", Mode: "keyword", Limit: 2}
+	resp, err := engine.New(reader, nil, dummyIndexer{}).Search(f.ctx, q, f.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 2 || (resp.Results[0].MemoryID != id.String() && resp.Results[1].MemoryID != id.String()) {
+		t.Fatalf("expected both results including locked memory %s, got %+v", id, resp.Results)
+	}
+	var skipped, counted int
+	if err := writer.QueryRow(f.ctx, `SELECT access_count FROM memories WHERE id=$1`, id).Scan(&skipped); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.QueryRow(f.ctx, `SELECT access_count FROM memories WHERE agent_id=$1 AND content=$2`, f.agent, free).Scan(&counted); err != nil {
+		t.Fatal(err)
+	}
+	if skipped != 0 || counted != 1 {
+		t.Fatalf("access counts for locked and unlocked rows = %d, %d, want 0, 1", skipped, counted)
+	}
+}
 
 // Keyword search ranks with BM25: a memory with the question's rare word beats
 // memories that only share its common words, and a memory with just one of the

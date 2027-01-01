@@ -18,6 +18,13 @@ type RequestCount struct {
 	Client  string
 	Count   int64
 	LastAt  time.Time
+
+	FirstObservedAt *time.Time
+	LastMatchAt     *time.Time
+	TimedCount      int64
+	ElapsedUS       int64
+	SearchSamples   int64
+	SearchMatches   int64
 }
 
 // AddRequestCounts adds counts to request_log in one statement. Agents deleted
@@ -28,18 +35,33 @@ func (s *Store) AddRequestCounts(ctx context.Context, rows []RequestCount) error
 	}
 	days, agents, routes, clients := make([]time.Time, len(rows)), make([]string, len(rows)), make([]string, len(rows)), make([]string, len(rows))
 	statuses, counts, lasts := make([]int32, len(rows)), make([]int64, len(rows)), make([]time.Time, len(rows))
+	firsts, matches := make([]*time.Time, len(rows)), make([]*time.Time, len(rows))
+	timed, elapsed := make([]int64, len(rows)), make([]int64, len(rows))
+	samples, hits := make([]int64, len(rows)), make([]int64, len(rows))
 	for i, r := range rows {
+		firsts[i], matches[i] = r.FirstObservedAt, r.LastMatchAt
+		timed[i], elapsed[i] = r.TimedCount, r.ElapsedUS
+		samples[i], hits[i] = r.SearchSamples, r.SearchMatches
 		days[i], agents[i], routes[i], statuses[i], clients[i], counts[i], lasts[i] = r.Day, r.AgentID, r.Route, int32(r.Status), r.Client, r.Count, r.LastAt
 	}
 	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO request_log (day, agent_id, route, status, client, count, last_at)
-		SELECT r.day::date, r.agent_id, r.route, r.status, r.client, r.count, r.last_at
-		FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::int[], $5::text[], $6::bigint[], $7::timestamptz[])
-			AS r(day, agent_id, route, status, client, count, last_at)
+		INSERT INTO request_log (day, agent_id, route, status, client, count, last_at,
+			first_observed_at, last_match_at, timed_count, elapsed_us, search_samples, search_matches)
+		SELECT (r.day AT TIME ZONE 'UTC')::date, r.agent_id, r.route, r.status, r.client, r.count, r.last_at,
+			r.first_at, r.match_at, r.timed, r.elapsed, r.samples, r.hits
+		FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::int[], $5::text[], $6::bigint[], $7::timestamptz[],
+			$8::timestamptz[], $9::timestamptz[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[])
+			AS r(day, agent_id, route, status, client, count, last_at, first_at, match_at, timed, elapsed, samples, hits)
 		JOIN agent_identities a ON a.id = r.agent_id
 		ON CONFLICT (agent_id, day, route, status, client)
-		DO UPDATE SET count = request_log.count + EXCLUDED.count, last_at = GREATEST(request_log.last_at, EXCLUDED.last_at)`,
-		days, agents, routes, statuses, clients, counts, lasts)
+		DO UPDATE SET count = request_log.count + EXCLUDED.count, last_at = GREATEST(request_log.last_at, EXCLUDED.last_at),
+			first_observed_at = LEAST(request_log.first_observed_at, EXCLUDED.first_observed_at),
+			last_match_at = GREATEST(request_log.last_match_at, EXCLUDED.last_match_at),
+			timed_count = request_log.timed_count + EXCLUDED.timed_count,
+			elapsed_us = request_log.elapsed_us + EXCLUDED.elapsed_us,
+			search_samples = request_log.search_samples + EXCLUDED.search_samples,
+			search_matches = request_log.search_matches + EXCLUDED.search_matches`,
+		days, agents, routes, statuses, clients, counts, lasts, firsts, matches, timed, elapsed, samples, hits)
 	return err
 }
 

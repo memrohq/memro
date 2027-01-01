@@ -47,10 +47,13 @@ test("offline setup verifies configuration without a demo and invites once after
   const { connect, run, calls } = await fixture(t);
   const first = await connect("--offline");
   assert.match(first, /Configuration verified[\s\S]+Restart .* to load Memro\.[\s\S]+run \/hooks once[\s\S]+★ A GitHub star helps more developers like you discover Memro\./);
+  const prompt = "Ask me how to run tests in this project. Save my answer in Memro for this project, then recall it and show me what you found.";
+  assert.ok(first.includes(prompt));
+  assert.ok(first.indexOf("Restart ") < first.indexOf(prompt) && first.indexOf(prompt) < first.indexOf("★"));
   assert.ok(first.includes("https://github.com/memrohq/memro"));
   assert.doesNotMatch(first, /Local demo|Saved and recalled|handoff|memro-cli (tour|demo)/);
   assert.equal(first.split("★").length, 2);
-  assert.doesNotMatch(await connect("--offline"), /★/);
+  assert.doesNotMatch(await connect("--offline"), /★|Ask me how to run tests/);
   assert.deepEqual(calls, []);
   assert.match(await run("demo"), /Local demo · temporary data/);
 });
@@ -58,22 +61,22 @@ test("offline setup verifies configuration without a demo and invites once after
 test("unattended and stopped setups leave the invitation for a verified interactive setup", async t => {
   const { connect, home, calls } = await fixture(t);
   process.env.CI = "true";
-  assert.doesNotMatch(await connect("--offline"), /★/);
+  assert.doesNotMatch(await connect("--offline"), /★|Ask me how to run tests/);
   delete process.env.CI;
   process.stdout.isTTY = false;
-  assert.doesNotMatch(await connect("--offline"), /★/);
+  assert.doesNotMatch(await connect("--offline"), /★|Ask me how to run tests/);
   process.stdout.isTTY = true;
-  assert.doesNotMatch(await connect("--offline", "--yes"), /★/);
+  assert.doesNotMatch(await connect("--offline", "--yes"), /★|Ask me how to run tests/);
   const file = path.join(home, ".memro", "credentials.json");
   fs.writeFileSync(file, JSON.stringify({ api_key: "memro_sk_test" }));
   assert.doesNotMatch(await connect("--offline"), /★|Configuration verified/);
   fs.unlinkSync(file);
   const cloud = await connect("--key", "memro_sk_test", "--no-hooks");
-  assert.match(cloud, /Configuration verified[\s\S]+★/);
+  assert.match(cloud, /Configuration verified[\s\S]+Ask me how to run tests[\s\S]+★/);
   assert.doesNotMatch(cloud, /memro_sk_test|\/hooks/);
   assert.equal(calls.length, 1);
   assert.match(calls[0], /\/auth\/whoami$/);
-  assert.doesNotMatch(await connect("--offline"), /★/);
+  assert.doesNotMatch(await connect("--offline"), /★|Ask me how to run tests/);
 });
 
 test("a missing config or partial setup cannot claim success or consume the invitation", async t => {
@@ -86,7 +89,7 @@ test("a missing config or partial setup cannot claim success or consume the invi
   assert.doesNotMatch(failed, /★|Configuration verified|Restart/);
   const partial = await setup("cursor,codex");
   assert.match(partial, /memro-cli doctor/);
-  assert.doesNotMatch(partial, /★|Configuration verified|Setup complete/);
+  assert.doesNotMatch(partial, /★|Configuration verified|Setup complete|Ask me how to run tests/);
   add.mock.restore();
   assert.match(await connect("--offline"), /★/);
 });
@@ -113,4 +116,13 @@ test("a warning about disabled hooks defers the invitation until a clean run", a
   assert.match(disabled, /memro-cli doctor/);
   assert.doesNotMatch(disabled, /★|Configuration verified/);
   assert.match(await setup("--no-hooks"), /★/);
+});
+
+test("coordination-only setup never suggests saving through an unconfigured memory tool", async t => {
+  const { connect, calls } = await fixture(t);
+  const output = await connect("--offline", "--no-memory");
+  assert.match(output, /Configuration verified/);
+  assert.doesNotMatch(output, /Ask me how to run tests/);
+  assert.match(await connect("--offline"), /Ask me how to run tests/);
+  assert.deepEqual(calls, []);
 });

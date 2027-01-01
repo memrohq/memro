@@ -44,13 +44,14 @@ func (s *Store) PruneMemoryRecallCounts(ctx context.Context, before time.Time) e
 // TopMemoryRecalls returns the most frequently returned memories in a scope
 // since since. Deleted memories are omitted by the join.
 func (s *Store) TopMemoryRecalls(ctx context.Context, scopeKey string, userID, tenantID uuid.UUID, since time.Time, limit int) ([]MemoryRecall, int64, error) {
+	ctx = systemMemoryScope(ctx, "user digest across owned agents")
 	var total int64
 	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(r.count), 0) FROM memory_recall_counts r
 		JOIN agent_identities a ON a.id = r.agent_id
 		WHERE r.scope_key = $1 AND a.user_id = $2 AND a.tenant_id = $3 AND r.day >= $4::date`, scopeKey, userID, tenantID, since).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT r.memory_id, m.content, SUM(r.count) AS n
+	rows, err := s.RLS.Query(ctx, `SELECT r.memory_id, m.content, SUM(r.count) AS n
 		FROM memory_recall_counts r JOIN memories m ON m.id = r.memory_id AND m.agent_id = r.agent_id
 		JOIN agent_identities a ON a.id = r.agent_id
 		WHERE r.scope_key = $1 AND a.user_id = $2 AND a.tenant_id = $3 AND m.tenant_id = $3 AND r.day >= $4::date

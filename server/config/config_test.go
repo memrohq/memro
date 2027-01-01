@@ -86,3 +86,12 @@ func TestOwnerSearchLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeDatabaseSettings(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://app")
+	t.Setenv("MEMRO_REQUIRE_RLS", "true")
+	cfg := Load()
+	if !cfg.RequireRLS || cfg.DatabaseURL != "postgres://app" {
+		t.Fatal("runtime role settings not loaded")
+	}
+}

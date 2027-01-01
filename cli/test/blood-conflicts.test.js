@@ -153,6 +153,9 @@ test("live callers skip symlinks, oversized files and parent traversal", async t
 });
 
 test("caller priority, consumed results, probe bounds and partial progress", async t => {
+  // Await each scan without charging runner preemption to its 60 ms budget.
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const { liveCallers } = await import("../src/symbol-conflicts.js");
   const { symbolParsers } = await import("../src/symbols.js");
   const fs = await import("node:fs");
@@ -189,9 +192,16 @@ test("caller priority, consumed results, probe bounds and partial progress", asy
   claims.pop();
   const parser = symbolParsers.find(p=>p.matches("pay.jsx"));
   const uses = parser.uses;
-  parser.uses = opts => { if (opts.file === "pay.jsx") throw Error("symbol budget"); return uses(opts); };
-  try { assert.match((await run(["held.js","pay.jsx"]))[0],/held.js/); }
-  finally { parser.uses = uses; }
+  // Expire the real parser budget only when the second caller reaches it.
+  write("pay.jsx",js+"const total = x()");
+  const parse = t.mock.method(parser, "uses", opts => {
+    if (opts.file === "pay.jsx") now = opts.deadline;
+    return uses(opts);
+  });
+  const partial = await run(["held.js","pay.jsx"]);
+  assert.deepEqual(parse.mock.calls.map(c => c.arguments[0].file), ["held.js","pay.jsx"]);
+  assert.equal(partial.length, 1);
+  assert.match(partial[0], /price .*held.js/);
   claims[0].status.changed_symbols = [{...changed,file:"rates.py",changes:["parameters"]}];
   claims[2].resource = "demo/rates.py";
   write("pay.py",Array.from({length:25},(_,i)=>"import lib"+i+"\n").join("")+"from rates import price\nprice(1)");

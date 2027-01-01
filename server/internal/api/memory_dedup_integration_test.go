@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/memrohq/memro/server/internal/api"
+	"github.com/memrohq/memro/server/internal/domain"
 )
 
 func TestMemoryDuplicateIsReusedBeforeSoftCap(t *testing.T) {
@@ -32,7 +33,7 @@ func TestMemoryDuplicateIsReusedBeforeSoftCap(t *testing.T) {
 	if duplicate.ID != first || !duplicate.Deduplicated {
 		t.Fatalf("duplicate response = %+v, want id %s and deduplicated=true", duplicate, first)
 	}
-	if count, err := e.st.CountMemories(t.Context(), a.id); err != nil || count != 1 {
+	if count, err := e.st.CountMemories(t.Context(), a.id, domain.DefaultTenantID); err != nil || count != 1 {
 		t.Fatalf("memory count = %d, err=%v; want 1", count, err)
 	}
 
@@ -93,10 +94,10 @@ func TestMemoryOnlyExactNormalizedDuplicatesUseSameProjectAndAgentScope(t *testi
 	if otherAgent == first {
 		t.Fatal("same content from a different agent was merged")
 	}
-	if count, err := e.st.CountMemories(t.Context(), a.id); err != nil || count != 6 {
+	if count, err := e.st.CountMemories(t.Context(), a.id, domain.DefaultTenantID); err != nil || count != 6 {
 		t.Fatalf("first agent memory count = %d, err=%v; want 6", count, err)
 	}
-	if count, err := e.st.CountMemories(t.Context(), other.id); err != nil || count != 1 {
+	if count, err := e.st.CountMemories(t.Context(), other.id, domain.DefaultTenantID); err != nil || count != 1 {
 		t.Fatalf("second agent memory count = %d, err=%v; want 1", count, err)
 	}
 }

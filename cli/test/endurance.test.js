@@ -7,8 +7,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { tempDir } from "../test-support/temp.js";
 import { sqliteAvailable } from "../src/light-store.js";
-import { meetsRoundCoverage, runSoak } from "../bench/endurance/soak.mjs";
+import { meetsRoundCoverage, runSoak, waitUntil } from "../bench/endurance/soak.mjs";
 import { evaluate } from "../bench/endurance/coding.mjs";
+
+test("an early timer cannot start another round before the deadline", async () => {
+  let now = 0;
+  const delays = [];
+  await waitUntil(1000, async delay => {
+    delays.push(delay);
+    now += delay - (delays.length === 1 ? 0.25 : 0);
+  }, () => now);
+  assert.deepEqual(delays, [1000, 1]);
+  assert.ok(now >= 1000);
+  await waitUntil(1000, assert.fail, () => now);
+});
 
 test("99% requires full coverage on short runs and rounds up at the daily boundary", () => {
   assert.equal(meetsRoundCoverage(0, 1, 10000), false);

@@ -4,23 +4,29 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 > ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
 
-## Try your first memory
-
-Connect Codex or Claude Code on this computer with one command. If both
-are installed, pick one when prompted.
+## Save your first project decision
 
 ```sh
-npx --yes memro-cli@latest quickstart
+npx memro-cli@latest connect
 ```
 
-To skip the picker, append `codex` or `claude`. Quickstart configures that
-tool across projects. It saves a sample in a temporary workspace, recalls
-it in a fresh memory session and deletes the workspace. No account or model
-download is needed. Your own memories stay separate.
+Choose where to store memories and which tools to connect. Restart your
+configured tool. In Codex, approve Memro once in `/hooks` to enable
+coordination. Setup checks the configuration without saving a sample.
 
-Open or restart the tool and tell it a real project decision to remember.
-In Codex, approve Memro once in `/hooks` to enable coordination.
-Use `memro connect` for other tools, a shared account or project-only setup.
+Open your project and paste this into your agent.
+
+> Ask me how to run tests in this project. Save my answer in Memro for this project, then recall it and show me what you found.
+
+Give it the actual test command, leaving out any credentials. In a fresh
+conversation in the same project, ask “Using Memro, how do I run the tests?”
+Check that it returns the command you gave it. If the tool cannot find Memro,
+run `npx memro-cli@latest doctor` and check the configured client.
+
+For a separate offline walkthrough, `npx --yes memro-cli@latest quickstart`
+configures Codex or Claude Code across projects and tests a sample in a
+temporary workspace. It removes that workspace afterward. Append `codex` or
+`claude` to skip the picker.
 
 ## Run locally without an account
 
@@ -96,10 +102,15 @@ To wait up to 30 seconds for the receiving client to pick up a message, run
 `memro send <session-id> "Please review the changes" --wait 30`. The supported
 range is 1 to 120 seconds. A receipt confirms client pickup only. A person
 may still need to review or approve the work. If pickup is unconfirmed, the
-command exits with status 2 and leaves the message queued. An older client or
-server may deliver the message without returning a receipt. Check before
-sending again. Without `--wait`, the sender returns immediately after queuing
-and attempting a wake.
+command exits with status 2. An older client or server may deliver the message
+without returning a receipt. Check with the recipient before resending. Without
+`--wait`, the sender returns immediately after queuing and attempting a wake.
+
+The Node offline coordinator keeps its inbox in memory. A coordinator restart
+clears pending messages and pickup receipts. While it is running, repeating an
+identical tracked message from the same agent to the same inbox within ten
+minutes reuses its unexpired message ID and any pickup receipt. Messages
+from a person remain separate, even when the text is identical.
 
 For other tools, this source build supports a trusted local JavaScript adapter.
 Run `memro listen --adapter ./adapter.mjs` with an adapter you have reviewed.
@@ -310,6 +321,18 @@ and `memro board` show the most recent cleanup date, the number removed
 and the running total. Older notes without a timestamp start their
 retention period at upgrade.
 
+### When the local coordinator is busy
+
+If Memro says a request was **not accepted**, the coordinator declined it
+before execution. Wait at least one second before trying again.
+
+If Memro **cannot confirm** a change, it may have completed after the
+connection closed. Check `memro recall` before repeating a save. If you
+provided an MCP `save_id`, reuse that ID with the identical note on retry.
+Check the current holder and lease before releasing a file or sending a
+handoff again. The edit hook pauses the edit when the local coordinator
+cannot confirm the claim.
+
 ### Preview the single-user Docker server
 
 Use this for the Go API, local PostgreSQL and a persistent task board.
@@ -423,6 +446,111 @@ memro migration merge server/migrations 0102 LEASE_ID --from alice
 The merge command only records the number. It never runs Git or applies SQL. Grants default to 15 minutes and last up to 120 minutes. A stale or foreign lease ID cannot finish a replacement. Both commands accept `MEMRO_SESSION`. The Node CLI also detects supported agent sessions.
 
 Reservations are scoped to the offline profile, repository and directory. Linked worktrees share a stream. Independent clones have separate streams. Both offline engines use `local-migrations.json` under the profile’s state directory. Existing files, manual reservations outside the directory and agents on other machines still need review before landing. Use this command consistently across sessions. Ordinary file claims, generic resource claims and cloud coordination do not allocate migration numbers.
+
+## Preview a pull request queue
+
+From a connected Memro account with GitHub CLI access, run
+
+```sh
+memro board --queue acme/shop --target main
+memro task queue --repo acme/shop --target main
+memro task queue --repo acme/shop --target main --check
+memro task queue --repo acme/shop --target main --replay ../shop-review
+```
+
+The board shows a one-time snapshot of the proposed test order and the
+PRs needing review. It marks drafts, incomplete file lists, shared files
+and contract dependencies. It never initiates a replay or starts tests.
+The ordinary `memro board` stays live.
+
+The JSON report from `task queue` orders open PRs by their GitHub bases and linked task
+dependencies. Among eligible PRs it prefers a changed contract before a
+caller, then related files, then older PRs. The target defaults to `main`.
+The queue reads its tip directly from the branch because a PR can still
+report the base from an earlier update.
+For tasks created with a short repository name, add `--task-repo shop`.
+Only exact PR links for the requested GitHub repository contribute tasks.
+Live file and symbol hints depend on what agents share. Missing reports
+or incomplete file lists leave overlap unknown.
+
+Read `after` for prerequisites, `overlaps` for earlier changes to retest
+and `review` for unresolved dependencies, cycles or other target branches.
+This is a proposed test order. Drafts can appear in it. Approval, required
+checks and the final landing decision stay separate.
+
+With Git 2.38 or newer, `--check` uses commits already available in the
+current clone. It combines each clean result with the next PR in a temporary
+Git repository. A conflict lists paths and pauses dependent PRs. Later
+independent checks exclude that change. Missing commits require a refresh
+of your clone. No checkout, tests, push, branch rewrite or merge is performed
+in your repository. The rehearsal uses Git merge semantics, so a rebase or
+squash can give different results. Recheck after a branch moves.
+
+For a commit-by-commit review, use `--replay` with a new private directory
+outside the checkout. This needs Git with `merge-tree --merge-base`. A
+temporary Git repository replays each linear PR range onto the cumulative
+result, preserving authors and commit messages. Stacked children must still
+contain their base tip. A changed parent or non-linear range needs review.
+
+Read `queue.json` for the original and replayed commit IDs. If any PR
+replayed, `queue.bundle` contains the cumulative commits under
+`refs/heads/memro/queue/<number>` and requires the original target tip.
+Use `git bundle verify ../shop-review/queue.bundle` in the source clone.
+These review artifacts can contain private code. Keep them local.
+
+Only disjoint additions to the literal `HOOK_MODULES` list in
+`cli/src/clients.js` can be combined automatically. Other conflicts
+leave `<number>-queue.diff` and `<number>-incoming.diff` for comparison
+against the same original parent. A stopped PR contributes no commits,
+even if an earlier commit in it replayed cleanly.
+
+### Refresh the queue after a parent PR lands
+
+If PR 42 landed on `main`, fetch the updated target and retain the original
+parent and child commits locally. Give replay the merged PR number.
+
+```sh
+memro task queue --repo acme/shop --target main --after-merge 42 --replay ../shop-after-42
+```
+
+The CLI verifies that GitHub reports a same-repository merge into the
+selected target and that the target contains the reported merge commit.
+It excludes the original parent's commits from replay, even after a
+squash or an automatic base change on GitHub. Direct children that still
+point to the old parent get a proposed base in the local report, with the
+old branch recorded as `retargetFrom`. Grandchildren stay stacked. A moved
+parent or a branch reused by another open PR needs review.
+
+This command only refreshes the local bundle. It leaves GitHub bases and
+remote branches unchanged. Test the new heads and obtain fresh approval.
+
+### Test the combined result after each PR
+
+Plain replay never runs project code. To run the full landing suite after
+each candidate, supply the immutable ID of a trusted, locally installed
+Linux Docker image. Its default command must run the suite from `/src`
+and exit zero on success. Include all dependencies in the image and keep
+credentials out of it. Use a different new output directory for each run.
+
+```sh
+image=$(docker image inspect --format '{{.Id}}' shop-land-tests)
+memro task queue --repo acme/shop --replay ../shop-tested --verify-image "$image"
+```
+
+Memro uses the default local Docker socket with an empty client config.
+Each candidate runs as UID 65534 with a read-only checkout, a writable
+`/tmp`, no network and no access to the host checkout or Git credentials.
+The container has a ten-minute limit, two CPUs and 2 GiB of memory. The
+checkout includes tracked files only. Submodules require manual review,
+and Git LFS objects are not fetched. Tests that write build artifacts
+can copy the source into `/tmp` first.
+
+`queue.json` records the image, tested tree, candidate commit and exit
+status. Test output stays out of the report. A failed candidate and its
+dependents stay out of the bundle. Independent PRs continue on the last
+passing result. Incomplete verification exits nonzero. A local pass
+still requires remote checks and approval of the final head and target.
+The queue never publishes or grants approval.
 
 ## Repository rules
 
