@@ -84,16 +84,19 @@ test("doctor checks different servers in parallel and preserves config order and
 
 test("offline setup reports a missing installed launcher and gives a scoped repair command", async t => {
   const home = tempDir("memro offline doctor ");
-  const previous = process.env.MEMRO_HOME;
-  process.env.MEMRO_HOME = home;
-  t.after(() => {
-    if (previous === undefined) delete process.env.MEMRO_HOME;
-    else process.env.MEMRO_HOME = previous;
-  });
+  for (const [name, value] of Object.entries({ MEMRO_HOME: home, CODEX_HOME: path.join(home, ".codex") })) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
   const entry = path.join(home, ".memro", "hooks", "memro-mcp.mjs");
   const file = path.join(home, "config.toml");
   fs.writeFileSync(file, '[mcp_servers.memro]\ncommand = "node"\nargs = [\n' + JSON.stringify(entry) + ',\n"--tools=lite",\n]\n');
   assert.equal(readServer(file).profile, "lite");
+  assert.deepEqual(readServer(file).stdio, { command: "node", args: [entry, "--tools=lite"] });
   const options = { cwd: home, inProject: false, check: () => assert.fail("offline diagnostics contacted a server") };
   const [broken] = await diagnose([client(file, "codex")], options);
   assert.match(broken.problem, /launcher missing.*connect --offline --client codex/);
@@ -103,6 +106,19 @@ test("offline setup reports a missing installed launcher and gives a scoped repa
   const [repaired] = await diagnose([client(file, "codex")], options);
   assert.equal(repaired.tools, 2);
   assert.equal(repaired.problem, undefined);
+});
+
+test("doctor retains the exact stdio launcher for JSON arrays and command strings", () => {
+  const home = tempDir("memro-stdio-");
+  const entry = path.join(home, "hooks", "memro-mcp.mjs");
+  const command = path.join(home, "Node Files", "node.exe");
+  const args = [entry, "--tools=lite"];
+  const file = path.join(home, "settings.json");
+  for (const server of [{ command, args }, { command: [command, ...args] }]) {
+    fs.writeFileSync(file, JSON.stringify({ mcpServers: { memro: server } }));
+    assert.deepEqual(readServer(file).stdio, { command, args });
+    assert.equal(readServer(file).entry, entry);
+  }
 });
 
 test("doctor ignores damaged timing records, negative durations and clocks in the future", () => {

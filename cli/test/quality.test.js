@@ -51,8 +51,14 @@ test("percentiles use nearest rank and leave unmeasured samples empty", () => {
   assert.equal(percentile(Array.from({ length: 20 }, (_, n) => 20 - n), .95), 19);
 });
 
-test("a partial path match cannot outrank full lexical coverage in hybrid search", () => {
-  const items = [{ id: "partial", content: "src/cart.ts" }, { id: "all", content: "cart ts src rounding" }];
-  const result = createSearch().rank(items, "src/cart.ts rounding", { semantic: [.99, .5], limit: 1 });
-  assert.equal(result[0].id, "all");
+test("a partial path match cannot outrank full coverage in keyword or hybrid search", () => {
+  const items = [{ id: "partial", content: "src/cart.ts" }, { id: "all", content: "rounding cart.ts in src" }];
+  for (const semantic of [undefined, [.99, .5]]) {
+    const search = createSearch({ immutable: true });
+    for (const limit of [1, 2]) {
+      const result = search.rank(items, "src/cart.ts rounding", { semantic, limit });
+      assert.equal(result[0].id, "all");
+      assert.equal(result[0].similarity, 1);
+    }
+  }
 });

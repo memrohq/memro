@@ -16,9 +16,10 @@ import { START, hasOwnMemroGuidance } from "./instructions.js";
 
 const SERVER_KEYS = ["mcpServers", "servers", "mcp", "context_servers"];
 
-function offlineServer(args) {
+function offlineServer(command, args) {
   const entry = Array.isArray(args) && args.find(arg => typeof arg === "string" && path.basename(arg) === "memro-mcp.mjs");
-  if (entry) return { offline: true, entry, auth: {}, ...(args.includes("--tools=lite") && { profile: "lite" }) };
+  if (entry) return { offline: true, entry, stdio: { command, args }, auth: {},
+    ...(args.includes("--tools=lite") && { profile: "lite" }) };
 }
 
 /** The Memro entry in one tool's config file: { url, auth } or null. auth is
@@ -32,7 +33,7 @@ export function readServer(file) {
   const entry = SERVER_KEYS.map((k) => cfg?.[k]?.[SERVER_NAME]).find(Boolean);
   if (!entry) return null;
   const args = Array.isArray(entry.command) ? entry.command.slice(1) : entry.args;
-  const offline = offlineServer(args);
+  const offline = offlineServer(Array.isArray(entry.command) ? entry.command[0] : entry.command, args);
   if (offline) return offline;
   const url = entry.url || entry.serverUrl || entry.httpUrl || (Array.isArray(args) ? args.find((a) => /^https?:\/\//.test(a)) : undefined);
   return { url, auth: parseAuth(entry.headers?.Authorization || entry.env?.MEMRO_AUTH) };
@@ -53,7 +54,8 @@ function readCodex(text) {
   const args = value(/^[ \t]*args[ \t]*=[ \t]*(\[(?:[^"\\\]]|"(?:\\.|[^"\\])*")*\])/m);
   if (args) {
     try {
-      const offline = offlineServer(JSON.parse(args.replace(/,\s*\]$/, "]")));
+      const command = value(/^[ \t]*command[ \t]*=[ \t]*("(?:\\.|[^"\\])*")[ \t]*(?:#.*)?\r?$/m);
+      const offline = offlineServer(command && JSON.parse(command), JSON.parse(args.replace(/,\s*\]$/, "]")));
       if (offline) return offline;
     } catch { /* keep checking for an HTTP configuration */ }
   }

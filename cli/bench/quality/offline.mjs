@@ -158,7 +158,12 @@ async function transfer(call, { owner, peer }, p) {
   assert.ok(next.granted && next.lease_id && next.lease_id !== owner.lease_id && next.handoff_id);
   assert.equal(next.handoff_from, owner.session_id);
   assert.equal(next.handoff_summary, summary);
+  const log = path.join(p.hooks, "log.jsonl");
+  const offset = fs.statSync(log).size;
   assert.notEqual((await edit())?.permissionDecision, "deny", "New owner blocked after handoff");
+  const added = fs.readFileSync(log).subarray(offset).toString().trim().split("\n").filter(Boolean).map(JSON.parse);
+  assert.ok(added.some(r => r.outcome === "hook-done" && r.event === "PreToolUse" &&
+    r.session === peer.session_id && r.tool === "codex"), "New owner's edit hook did not complete");
   assert.equal(fs.readFileSync(path.join(p.cwd, "cart.js"), "utf8"), "old\n");
   const done = await call("/coordination/release", { ...peer, lease_id: next.lease_id,
     handoff_ack: next.handoff_id, status: "completed" });

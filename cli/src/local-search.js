@@ -543,8 +543,11 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
           if (scores[i] && mentionsFile(searchableContent(items[i].content), ref)) (literal ??= new Set()).add(i);
         }
       }
+      // A file mention alone must never displace a full answer about that
+      // file. Preserve the same ordering during the passage rerank below.
+      const complete = i => semantic ? scores[i] >= 3 : matched[i] === wanted.length;
       const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a)))
-        || (semantic && Number(scores[b] >= 3) - Number(scores[a] >= 3))
+        || ((literal || semantic) && Number(complete(b)) - Number(complete(a)))
         || (literal && Number(literal.has(b)) - Number(literal.has(a))) || scores[b] - scores[a]
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const count = hints && limit > 0 ? Math.max(20, limit) : limit;
@@ -553,9 +556,9 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
         const candidates = hits.slice(0, 20);
         const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints)]));
         candidates.sort((a, b) => {
-          if (datedExact?.has(a) !== datedExact?.has(b) || literal?.has(a) !== literal?.has(b)) return compare(a, b);
+          if (datedExact?.has(a) !== datedExact?.has(b) || literal?.has(a) !== literal?.has(b) ||
+              ((literal || semantic) && complete(a) !== complete(b))) return compare(a, b);
           if (semantic) {
-            if ((scores[a] >= 3) !== (scores[b] >= 3)) return compare(a, b);
             return (scores[b] + bonus.get(b)) - (scores[a] + bonus.get(a)) || compare(a, b);
           }
           return scores[b] * (1 + bonus.get(b)) - scores[a] * (1 + bonus.get(a)) || compare(a, b);
