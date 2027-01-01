@@ -5,6 +5,9 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/json"
+	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +58,17 @@ func TestTicketsNode(t *testing.T)  { exerciseTickets(t, engine(t, false)) }
 func TestTicketsBlood(t *testing.T) { exerciseTickets(t, engine(t, true)) }
 func exerciseTickets(t *testing.T, c coordinator) {
 	g, cert := boardFixture(t, c)
+	file := filepath.Join(t.TempDir(), "login.json")
+	if err := writeNew(file, func(w io.Writer) error { return json.NewEncoder(w).Encode(g.board.Plan) }); err != nil {
+		t.Fatal(err)
+	}
+	board, release, err := openBoard(file, g.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	g.board = board
+	g.mu.Unlock()
 	people := map[string]*client{}
 	for _, name := range []string{"ada", "ben", "cam", "dan", "eve", "lee", "viv"} {
 		people[name] = addDevice(t, g, cert, name, name+"-laptop")
@@ -100,6 +114,7 @@ func exerciseTickets(t *testing.T, c coordinator) {
 	action(t, people["lee"], "approve form 3", "stale revision")
 	action(t, b, "start form 4", "granted")
 	action(t, b, "submit form 5 pr-22", "updated")
+	action(t, people["lee"], "approve form 3", "stale revision")
 	action(t, people["lee"], "approve form 6", "updated")
 	for i, item := range []struct{ person, id string }{{"ben", "password"}, {"cam", "session"}, {"dan", "endpoint"}, {"eve", "journey"}} {
 		actor := people[item.person]
@@ -118,6 +133,23 @@ func exerciseTickets(t *testing.T, c coordinator) {
 		if tab == "activity" && !strings.Contains(got, "lee / lee-laptop  approve journey") {
 			t.Fatal("missing review event")
 		}
+	}
+	// Simulate the next foreground host reading only durable state. No session
+	// or permission to edit can be reconstructed from this checkpoint.
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	release()
+	resumed, close, err := openBoard(file, g.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer close()
+	fresh := gateway{project: g.project, board: resumed, now: time.Now}
+	if len(resumed.running) != 0 || !strings.Contains(fresh.view("network"), "0 paired, 0 invited") ||
+		!strings.Contains(fresh.view("coverage"), "5/5 approved") || resumed.Rows["form"].Evidence != "pr-22" ||
+		!strings.Contains(fresh.view("activity"), "approve journey") {
+		t.Fatal("lost reviewed work or restored membership")
 	}
 }
 
