@@ -81,7 +81,7 @@ export async function syncTaskPRs({ api, key, repo, fetchImpl = fetch, prState =
 /** Parse and execute the public task command against /coordination/tasks. */
 // `session` names the agent running the command, so the server can tell it
 // when a task it handed out is done and tell its worker the review (#492).
-export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, out = console.log, warn = console.error } = {}) {
+export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cwd(), humanToken = process.env.MEMRO_HUMAN_SESSION_TOKEN, session = "", project = "", fetchImpl = fetch, readPRs, out = console.log, warn = console.error } = {}) {
   if (!api || !key) throw new Error("Task commands need a connected Memro account.");
   const [verb, ...args] = argv;
   const call = async (route, { method = "GET", json, key: requestKey = key } = {}) => {
@@ -216,6 +216,13 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
       method: "PUT", json: { assignee, ...(machine !== undefined ? { machine } : {}) },
     });
     return assigned(result, assignee);
+  }
+
+  if (verb === "queue") {
+    const { taskQueue } = await import("./task-queue.js");
+    const result = await taskQueue(args, { api, key, cwd, fetchImpl, readPRs, call });
+    out(result);
+    return result;
   }
 
   if (verb === "graph") {
@@ -357,5 +364,5 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
     out(result);
     return result;
   }
-  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, link, done, sync, answer, approve or changes.`);
+  throw new Error(`Unknown task command "${verb || ""}". Use add, list, show, assign, graph, queue, link, done, sync, answer, approve or changes.`);
 }

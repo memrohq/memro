@@ -424,6 +424,111 @@ The merge command only records the number. It never runs Git or applies SQL. Gra
 
 Reservations are scoped to the offline profile, repository and directory. Linked worktrees share a stream. Independent clones have separate streams. Both offline engines use `local-migrations.json` under the profile’s state directory. Existing files, manual reservations outside the directory and agents on other machines still need review before landing. Use this command consistently across sessions. Ordinary file claims, generic resource claims and cloud coordination do not allocate migration numbers.
 
+## Preview a pull request queue
+
+From a connected Memro account with GitHub CLI access, run
+
+```sh
+memro board --queue acme/shop --target main
+memro task queue --repo acme/shop --target main
+memro task queue --repo acme/shop --target main --check
+memro task queue --repo acme/shop --target main --replay ../shop-review
+```
+
+The board shows a one-time snapshot of the proposed test order and the
+PRs needing review. It marks drafts, incomplete file lists, shared files
+and contract dependencies. It never initiates a replay or starts tests.
+The ordinary `memro board` stays live.
+
+The JSON report from `task queue` orders open PRs by their GitHub bases and linked task
+dependencies. Among eligible PRs it prefers a changed contract before a
+caller, then related files, then older PRs. The target defaults to `main`.
+The queue reads its tip directly from the branch because a PR can still
+report the base from an earlier update.
+For tasks created with a short repository name, add `--task-repo shop`.
+Only exact PR links for the requested GitHub repository contribute tasks.
+Live file and symbol hints depend on what agents share. Missing reports
+or incomplete file lists leave overlap unknown.
+
+Read `after` for prerequisites, `overlaps` for earlier changes to retest
+and `review` for unresolved dependencies, cycles or other target branches.
+This is a proposed test order. Drafts can appear in it. Approval, required
+checks and the final landing decision stay separate.
+
+With Git 2.38 or newer, `--check` uses commits already available in the
+current clone. It combines each clean result with the next PR in a temporary
+Git repository. A conflict lists paths and pauses dependent PRs. Later
+independent checks exclude that change. Missing commits require a refresh
+of your clone. No checkout, tests, push, branch rewrite or merge is performed
+in your repository. The rehearsal uses Git merge semantics, so a rebase or
+squash can give different results. Recheck after a branch moves.
+
+For a commit-by-commit review, use `--replay` with a new private directory
+outside the checkout. This needs Git with `merge-tree --merge-base`. A
+temporary Git repository replays each linear PR range onto the cumulative
+result, preserving authors and commit messages. Stacked children must still
+contain their base tip. A changed parent or non-linear range needs review.
+
+Read `queue.json` for the original and replayed commit IDs. If any PR
+replayed, `queue.bundle` contains the cumulative commits under
+`refs/heads/memro/queue/<number>` and requires the original target tip.
+Use `git bundle verify ../shop-review/queue.bundle` in the source clone.
+These review artifacts can contain private code. Keep them local.
+
+Only disjoint additions to the literal `HOOK_MODULES` list in
+`cli/src/clients.js` can be combined automatically. Other conflicts
+leave `<number>-queue.diff` and `<number>-incoming.diff` for comparison
+against the same original parent. A stopped PR contributes no commits,
+even if an earlier commit in it replayed cleanly.
+
+### Refresh the queue after a parent PR lands
+
+If PR 42 landed on `main`, fetch the updated target and retain the original
+parent and child commits locally. Give replay the merged PR number.
+
+```sh
+memro task queue --repo acme/shop --target main --after-merge 42 --replay ../shop-after-42
+```
+
+The CLI verifies that GitHub reports a same-repository merge into the
+selected target and that the target contains the reported merge commit.
+It excludes the original parent's commits from replay, even after a
+squash or an automatic base change on GitHub. Direct children that still
+point to the old parent get a proposed base in the local report, with the
+old branch recorded as `retargetFrom`. Grandchildren stay stacked. A moved
+parent or a branch reused by another open PR needs review.
+
+This command only refreshes the local bundle. It leaves GitHub bases and
+remote branches unchanged. Test the new heads and obtain fresh approval.
+
+### Test the combined result after each PR
+
+Plain replay never runs project code. To run the full landing suite after
+each candidate, supply the immutable ID of a trusted, locally installed
+Linux Docker image. Its default command must run the suite from `/src`
+and exit zero on success. Include all dependencies in the image and keep
+credentials out of it. Use a different new output directory for each run.
+
+```sh
+image=$(docker image inspect --format '{{.Id}}' shop-land-tests)
+memro task queue --repo acme/shop --replay ../shop-tested --verify-image "$image"
+```
+
+Memro uses the default local Docker socket with an empty client config.
+Each candidate runs as UID 65534 with a read-only checkout, a writable
+`/tmp`, no network and no access to the host checkout or Git credentials.
+The container has a ten-minute limit, two CPUs and 2 GiB of memory. The
+checkout includes tracked files only. Submodules require manual review,
+and Git LFS objects are not fetched. Tests that write build artifacts
+can copy the source into `/tmp` first.
+
+`queue.json` records the image, tested tree, candidate commit and exit
+status. Test output stays out of the report. A failed candidate and its
+dependents stay out of the bundle. Independent PRs continue on the last
+passing result. Incomplete verification exits nonzero. A local pass
+still requires remote checks and approval of the final head and target.
+The queue never publishes or grants approval.
+
 ## Repository rules
 
 ```bash
