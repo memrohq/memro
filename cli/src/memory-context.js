@@ -97,19 +97,26 @@ export async function filteredRecall(args, lite, readPolicy, search) {
 // Local policy applies only to the local owner's plain records. Do not
 // interpret imported team, sensitivity or identity fields as permission.
 // Check metadata before reading text or invoking any ranking function.
-const localFields = new Set(["id", "content", "memory_type", "project_id", "saved_by", "saved_via", "session_id", "created_at"]);
+const localFields = new Set(["id", "save_id", "content", "memory_type", "project_id", "saved_by", "saved_via", "session_id", "created_at"]);
 export function rankPermitted(rows, request, policy, rank) {
   if (typeof request?.query !== "string" || !request.query.trim() || request.query.length > 10000 ||
       typeof policy?.project !== "string" || policy.project !== request.project_id ||
       !["public", "private"].includes(policy.audience) || !policy.labels ||
       typeof policy.labels !== "object" || Array.isArray(policy.labels)) return [];
-  const allowed = rows.filter(row => {
+  const allowed = [];
+  for (const row of rows) {
     if (!row || typeof row.id !== "string" || !row.id ||
         (row.project_id !== "" && row.project_id !== policy.project) ||
-        !Object.hasOwn(policy.labels, row.id)) return false;
+        !Object.hasOwn(policy.labels, row.id)) continue;
     const label = policy.labels[row.id];
-    return permitted.has(label) && (policy.audience === "private" || label === "public") &&
-      Object.keys(row).every(key => localFields.has(key)) && typeof row.content === "string";
-  });
+    if (!permitted.has(label) || (policy.audience === "public" && label !== "public") ||
+        !Object.keys(row).every(key => localFields.has(key))) continue;
+    // The retry key is local bookkeeping. Only the note id can carry a label.
+    if (Object.hasOwn(row, "save_id") && (typeof row.save_id !== "string" ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(row.save_id))) continue;
+    if (typeof row.content !== "string") continue;
+    const { save_id, ...note } = row;
+    allowed.push(note);
+  }
   return rank(allowed, request.query).map(({ id, content, project_id }) => ({ id, content, project_id }));
 }
