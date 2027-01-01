@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
 import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -585,20 +586,15 @@ async function offlineRequest(route, method, json, signal, headers = {}) {
   if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
     return { ok: false, status: 409, data: { message: "Restart the updated local coordinator before saving this long Unicode memory. " + restartOffline } };
   }
-  const res = await fetch(target.url + route, {
+  const res = await coordinatorFetch(target.url + route, {
     method,
     headers: { ...(headers["X-Session-Id"] && { "X-Session-Id": headers["X-Session-Id"] }), Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
     body: json ? JSON.stringify(json) : undefined,
     // A durable save may wait on disk. Give it the same budget as local MCP.
     signal: signal || AbortSignal.timeout(saving ? 30_000 : 3000),
-  }).catch(() => null);
-  const data = await res?.json().catch(() => null);
-  // The write may have committed before the connection closed. Never retry
-  // or claim success without the coordinator's receipt.
-  if (saving && !res) {
-    return { ok: false, status: 503, data: { message: "Could not confirm the save. Check memro recall before retrying." } };
-  }
-  if (!res) return { ok: false, status: 503, data: { message: "The local coordinator didn't answer." } };
+  }, route, json);
+  const data = await res.json().catch(() => null);
+  if (res.ok && method === "POST") checkReceipt(route, json, data);
   return { ok: res.ok, status: res.status, data };
 }
 
@@ -1959,13 +1955,12 @@ async function planIn(opts, { cwd, paths, branch }) {
   const local = other ? {} : readLocal(); // it syncs to the connected account, not to another server
   let res;
   if (local.enabled && local.port && local.token) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${local.port}/coordination/claim`, {
-        method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(payload), signal: AbortSignal.timeout(1000),
-      });
-      if (response.ok) res = { ok: true, data: await response.json() };
-    } catch { /* fall back to cloud */ }
+    const route = "/coordination/claim";
+    const response = await coordinatorFetch(`http://127.0.0.1:${local.port}${route}`, {
+      method: "POST", headers: { Authorization: `Bearer ${local.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(1000),
+    }, route, payload);
+    if (response.ok) res = { ok: true, data: checkReceipt(route, payload, await response.json().catch(() => null)) };
   }
   if (!res) res = await request(api, "/coordination/claim", { method: "POST", key, json: payload, checkout: cwd });
   if (!res.ok || !res.data?.granted) throw new Error(`Couldn't save this plan: ${res.data?.message || res.data?.holder_session || res.status}`);

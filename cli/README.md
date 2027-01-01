@@ -310,6 +310,18 @@ and `memro board` show the most recent cleanup date, the number removed
 and the running total. Older notes without a timestamp start their
 retention period at upgrade.
 
+### When the local coordinator is busy
+
+If Memro says a request was **not accepted**, the coordinator declined it
+before execution. Wait at least one second before trying again.
+
+If Memro **cannot confirm** a change, it may have completed after the
+connection closed. Check `memro recall` before repeating a save. If you
+provided an MCP `save_id`, reuse that ID with the identical note on retry.
+Check the current holder and lease before releasing a file or sending a
+handoff again. The edit hook pauses the edit when the local coordinator
+cannot confirm the claim.
+
 ### Preview the single-user Docker server
 
 Use this for the Go API, local PostgreSQL and a persistent task board.
