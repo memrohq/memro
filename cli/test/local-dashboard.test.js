@@ -90,14 +90,27 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   }
   const held = await request("/coordination/claim",token,{ session_id:"agent-a", resource:"shop/checkout.ts", intent:"private reason" });
   assert.ok(JSON.parse(held.text).granted);
+  const bare = await request("/coordination/claim",token,{ session_id:"agent-c",resource:"shop/bare.ts",
+    status:{ tool:"unrelated file status" } });
+  assert.ok(JSON.parse(bare.text).granted);
+  // Presence can arrive after the file claim. The tool belongs to the
+  // matching live session, never to a file's arbitrary status or intent.
+  for (const [session_id,tool] of [["agent-a","codex"],["agent-b","claude-code"]]) {
+    const presence = await request("/coordination/claim",token,{ session_id,resource:"agents/"+session_id,
+      status:{ tool,state:"working",summary:"private status",machine:"private hostname" } });
+    assert.ok(JSON.parse(presence.text).granted);
+  }
   const result = await request(view,ticket,query,{ Origin:"http://127.0.0.1:"+port });
   assert.equal(result.code, 200);
   assert.equal(result.headers["cache-control"],"no-store");
-  assert.doesNotMatch(result.text,/elsewhere|private reason|lease_id/);
+  assert.doesNotMatch(result.text,/elsewhere|private reason|private status|private hostname|lease_id/);
   const data = JSON.parse(result.text);
   assert.ok(data.machine_id);
   assert.equal(data.claims[0].session_id,"agent-a");
   assert.equal(data.claims[0].resource,"shop/checkout.ts");
+  assert.equal(data.claims[0].holder,"codex");
+  assert.equal(data.claims.find(c=>c.session_id==="agent-b").holder,"claude-code");
+  assert.equal(data.claims.find(c=>c.session_id==="agent-c").holder,"Local agent");
   assert.ok(Date.parse(data.claims[0].expires_at) > 0);
   assert.equal(data.results.length,2);
   assert.deepEqual(data.results[0].matched, ["checkout"]);
@@ -106,6 +119,23 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(JSON.parse(recent.text).results.length,2);
   const outside = JSON.parse((await request(mint,token,{project_id:""})).text).ticket;
   assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
+});
+
+test("viewing the Node dashboard leaves handoff cleanup to the coordinator", async t => {
+  // Freeze the conflict monitor's scheduled active scan, which legitimately
+  // runs cleanup on its own. Only the dashboard should read during this test.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { port, token, coordinator } = await start(t, null);
+  const request = client(port);
+  const sent = await request("/coordination/handoff", token, {resource:"shop/job",summary:"pending"});
+  assert.equal(sent.code,200);
+  const future = Date.now() + 31 * 86400000;
+  t.mock.method(Date, "now", () => future);
+  const { ticket } = JSON.parse((await request("/dashboard/ticket", token, { project_id:"shop" })).text);
+  assert.equal((await request("/dashboard/view", ticket, {query:""})).code,200);
+  assert.equal(coordinator.snapshot().handoffs.length,1);
+  coordinator.routes["GET /coordination/active"]();
+  assert.equal(coordinator.snapshot().handoffs.length,0);
 });
 
 test("terminal explanations use actual matching terms and don't change ordinary recall", async t => {

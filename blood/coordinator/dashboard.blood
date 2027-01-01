@@ -101,12 +101,21 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
 priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.json.Value>>) -> http.Response needs { std.sys.Fs } {
     let state = read<Snapshot>(std.path.join(dir,"local-state.json"),.{}) ?? return error_reply(503,"state unavailable")
     if !valid(state) { return error_reply(503,"state unavailable") }
+    // The presence lease can follow its file claims in the snapshot.
+    let tools: Map<str,str> = Map.new()
+    for lease in state.leases {
+        let session = field(lease,"session")
+        if number(lease,"expires") <= now || field(lease,"resource") != "agents/$session" { continue }
+        let tool = note_field(lease.get("status") ?? .Null,"tool")
+        if !tool.trim().is_empty() && clipped(tool,64) == tool { tools.insert(session.clone(),tool.trim()) }
+    }
     let claims: Vec<Map<str,str>> = []
     for lease in state.leases {
         if number(lease,"expires") <= now { continue }
         let row: Map<str,str> = Map.new()
         row.insert("resource",field(lease,"resource"))
         row.insert("session_id",field(lease,"session"))
+        row.insert("holder",tools.get(field(lease,"session")) ?? "Local agent")
         row.insert("expires_at",iso(number(lease,"expires")))
         claims.push(move row)
     }

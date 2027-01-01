@@ -61,13 +61,13 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
     get("machine").textContent = "Machine · " + data.machine_id;
     const agents = new Map();
     for (const row of data.claims) {
-      if (!agents.has(row.session_id)) agents.set(row.session_id, []);
-      if (!row.resource.startsWith("agents/")) agents.get(row.session_id).push(row);
+      if (!agents.has(row.session_id)) agents.set(row.session_id, { holder: row.holder, files: [] });
+      if (!row.resource.startsWith("agents/")) agents.get(row.session_id).files.push(row);
     }
-    get("owners").replaceChildren(...Array.from(agents, ([session, claims]) => {
-      const row = item(line(session, "owner"));
-      if (!claims.length) row.append(line("No files held", "detail"));
-      for (const c of claims) {
+    get("owners").replaceChildren(...Array.from(agents, ([session, { holder, files }]) => {
+      const row = item(line(holder, "owner"), line("Session · " + session, "detail"));
+      if (!files.length) row.append(line("No files held", "detail"));
+      for (const c of files) {
         row.append(line(c.resource,"file"), line("Held until " + new Date(c.expires_at).toLocaleString(), "detail"));
       }
       return row;

@@ -4,7 +4,7 @@
 namespace coordinator
 
 // Generated from cli/src/dashboard.html by blood/standalone/embed-dashboard.mjs.
-priv fn dashboard_policy() -> str { "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; style-src 'sha256-5Y3rnOZDL7UmzdL6+dhBuTCX5+6OMXw1x+KR/nlh2h0='; script-src 'sha256-+Gd6r26eXaZq6XlrS/U0b2ycPQRbmyRl6jLik9J6g6c='" }
+priv fn dashboard_policy() -> str { "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; style-src 'sha256-5Y3rnOZDL7UmzdL6+dhBuTCX5+6OMXw1x+KR/nlh2h0='; script-src 'sha256-R8RTDk5wX9vCdBx1gQ2mdgYyJaf3gWZg778xfmqnHhM='" }
 
 priv fn dashboard_page() -> str {
     let lines: Vec<str> = [
@@ -71,13 +71,13 @@ priv fn dashboard_page() -> str {
         "    get(\"machine\").textContent = \"Machine · \" + data.machine_id;",
         "    const agents = new Map();",
         "    for (const row of data.claims) {",
-        "      if (!agents.has(row.session_id)) agents.set(row.session_id, []);",
-        "      if (!row.resource.startsWith(\"agents/\")) agents.get(row.session_id).push(row);",
+        "      if (!agents.has(row.session_id)) agents.set(row.session_id, { holder: row.holder, files: [] });",
+        "      if (!row.resource.startsWith(\"agents/\")) agents.get(row.session_id).files.push(row);",
         "    }",
-        "    get(\"owners\").replaceChildren(...Array.from(agents, ([session, claims]) => {",
-        "      const row = item(line(session, \"owner\"));",
-        "      if (!claims.length) row.append(line(\"No files held\", \"detail\"));",
-        "      for (const c of claims) {",
+        "    get(\"owners\").replaceChildren(...Array.from(agents, ([session, { holder, files }]) => {",
+        "      const row = item(line(holder, \"owner\"), line(\"Session · \" + session, \"detail\"));",
+        "      if (!files.length) row.append(line(\"No files held\", \"detail\"));",
+        "      for (const c of files) {",
         "        row.append(line(c.resource,\"file\"), line(\"Held until \" + new Date(c.expires_at).toLocaleString(), \"detail\"));",
         "      }",
         "      return row;",
