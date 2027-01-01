@@ -201,3 +201,12 @@ empty executable search path and ephemeral loopback listeners. The tests
 exercise the actual TLS transport without opening a LAN port. The production
 address and subnet policies are tested separately. Use
 `go build -trimpath -o memro-team .` for a local development build.
+
+Run `go test -v -count=1 -run '^TestConcurrentTeams' .` with the same two
+environment variables to replay the 5, 10 and 16 device cases. Check that
+neither engine was skipped. Each case races independent paths, releases them,
+then races identical or nested paths and revokes the winner. The next owner
+must retain its grant after a late release from the revoked device. At the
+16-device limit, a seventeenth invitation must fail. Timings include loopback
+TLS and coordinator I/O. They describe one run on one host. Physical network
+failures and agent behavior require separate trials.
