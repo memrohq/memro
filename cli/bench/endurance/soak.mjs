@@ -104,6 +104,16 @@ export function meetsRoundCoverage(rounds, seconds, interval) {
   return rounds > 0 && scheduled > 0 && rounds * 100 >= scheduled * 99;
 }
 
+// A timer can fire just before its target. Recheck the monotonic clock
+// before allowing another round, including at the end of the run.
+export async function waitUntil(target, sleep = wait, clock = () => performance.now()) {
+  for (;;) {
+    const remaining = target - clock();
+    if (remaining <= 0) return;
+    await sleep(Math.ceil(remaining));
+  }
+}
+
 export async function runSoak({ out, seconds = 86400, interval = 10000, restartEvery = 360 }) {
   if (!sqliteAvailable()) throw Error("Endurance requires node:sqlite.");
   for (const [key, n, min, max] of [["seconds", seconds, 1, 86400], ["interval", interval, 100, 30000],
@@ -137,17 +147,19 @@ export async function runSoak({ out, seconds = 86400, interval = 10000, restartE
     report();
     available(home);
     live = await startCoordinator(home, observe);
-    const started = Date.now(), deadline = started + seconds * 1000;
-    state.started = new Date(started).toISOString();
-    state.due = new Date(deadline).toISOString();
+    const wall = Date.now();
+    const started = performance.now(), deadline = started + seconds * 1000;
+    state.started = new Date(wall).toISOString();
+    state.due = new Date(wall + seconds * 1000).toISOString();
     state.state = "running";
-    let prior = started;
+    let prior = wall;
     for (;;) {
-      const now = Date.now();
-      const gap = now - prior;
+      const now = performance.now();
+      const stamp = Date.now();
+      const gap = stamp - prior;
       if (gap > Math.max(5000, interval * 2)) state.gaps++;
       state.maxGapMs = Math.max(state.maxGapMs, gap);
-      prior = now;
+      prior = stamp;
       if (fs.existsSync(path.join(out, "STOP"))) { state.state = "stopped"; break; }
       if (now >= deadline) break;
       if (state.rounds % 30 === 0) { available(home); available(out); }
@@ -209,11 +221,11 @@ export async function runSoak({ out, seconds = 86400, interval = 10000, restartE
       state.rounds++;
       state.maxSupervisorDelayMs = Math.round(delay.max / 1e6);
       report();
-      await wait(Math.max(0, Math.min(now + interval, deadline) - Date.now()));
+      await waitUntil(Math.min(now + interval, deadline));
     }
     await live.crash();
     state.inspected = await audit(home, receipts);
-    state.elapsedMs = Date.now() - started;
+    state.elapsedMs = Math.floor(performance.now() - started);
     if (state.state !== "stopped") {
       assert.ok(state.gaps === 0 && meetsRoundCoverage(state.rounds, seconds, interval),
         "Interrupted run or insufficient round coverage");
