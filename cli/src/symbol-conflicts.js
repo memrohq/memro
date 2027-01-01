@@ -143,11 +143,15 @@ export async function liveCallers(active, session, {top, repo, files}) {
   const { usedInTree } = await import("./symbol-uses.js");
   const deadline = Date.now() + 60;
   const root = fs.realpathSync(top);
-  const known = new Map();
-  function safe(file) {
-    if (known.has(file)) return known.get(file);
-    if (known.size >= 80 || Date.now() >= deadline || !file || file.length > 1024 || /[:\\\x00-\x1f]/.test(file) ||
+  // An optional index lookup must not spend the 80 direct path probes
+  // shared by the current edit and the session's other held files.
+  const known = new Map(), forwarded = new Map();
+  const forwardTree = { has: file => !!safe(file, forwarded, 32) };
+  function safe(file, cache = known, limit = 80) {
+    if (cache.has(file)) return cache.get(file);
+    if (cache.size >= limit || Date.now() >= deadline || !file || file.length > 1024 || /[:\\\x00-\x1f]/.test(file) ||
         file.split("/").some(p => !p || p === ".." || p === "." || p.startsWith("."))) return false;
+    cache.set(file, false); // count rejected links too
     let full = root;
     try {
       for (const part of file.split("/")) {
@@ -156,7 +160,7 @@ export async function liveCallers(active, session, {top, repo, files}) {
       }
       if (!fs.statSync(full).isFile()) full = false;
     } catch { full = false; }
-    known.set(file,full);
+    cache.set(file,full);
     return full;
   }
   function readSource(file) {
@@ -182,7 +186,7 @@ export async function liveCallers(active, session, {top, repo, files}) {
     if (!source || source.includes("\0")) continue;
     scanned++;
     try {
-      const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)},
+      const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)}, forwardTree,
         read:async paths => {
           const result = new Map([[file, source]]);
           for (const name of paths) {

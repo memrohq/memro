@@ -319,7 +319,7 @@ function packageDir(tree, sources, file, spec) {
 
 // Never consult the working tree. Resolution uses the same pinned tree and
 // object reader as the changed files, including the nearest Go module.
-export async function usedInTree({ files, tree, read, parsers, deadline }) {
+export async function usedInTree({ files, tree, forwardTree = tree, read, parsers, deadline }) {
   const inputs = new Set();
   for (const { file } of files) {
     if (!tree.has(file) || !parsers.some(p => p.uses && p.matches(file))) continue;
@@ -387,7 +387,7 @@ export async function usedInTree({ files, tree, read, parsers, deadline }) {
     else if (spec && lang === "js") {
       target = ref.direct;
       const edge = ref.named && forwards.get(target)?.get(name);
-      const origin = edge && jsFile(tree, target, edge.spec);
+      const origin = edge && jsFile(forwardTree, target, edge.spec);
       if (origin && origin !== target) { target = origin; name = edge.name; }
     }
     else if (spec && lang === "py") target = pyFile(tree, file, spec, owner || name);

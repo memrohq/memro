@@ -245,4 +245,16 @@ test("live forwarding stays bounded and preserves direct callers", async t => {
   assert.deepEqual(await run(), [], "the ninth forwarding module is outside the live read budget");
   write("pay.js", lines.join("\n") + "\nimport { price } from './rates.js';\nprice(2);");
   assert.deepEqual(await run(), high, "direct calls still resolve after the forwarding budget");
+
+  // Six directory-index resolutions take 72 probes in addition to the
+  // direct imports. They must not hide a direct caller in a later file.
+  for (let i = 0; i < 6; i++) {
+    fs.mkdirSync(path.join(top, "o" + i));
+    write("o" + i + "/index.js", "export function price() {}");
+    write("m" + i + ".js", "export { price as quote } from './o" + i + "';");
+  }
+  write("pay.js", lines.slice(0, 12).join("\n"));
+  write("held.js", "import { price } from './rates.js';\nprice(1);");
+  claims.push({session_id:"b", resource:"demo/held.js"});
+  assert.deepEqual(await run(), high, "re-export probes cannot crowd out a later held file");
 });

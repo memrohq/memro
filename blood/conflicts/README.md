@@ -19,7 +19,9 @@ parameter or return-type change. It resolves direct local JS/TS and Python
 imports and follows one explicit JS/TS named re-export, including aliases.
 It skips wildcard and default forwarding. An ignored return value does not trigger a return-type warning.
 It checks at most eight callers and eight imported modules, up to 64 KiB
-each, within the same 60 ms deadline. It skips linked and hidden paths
+each, within the same 60 ms deadline. The live check reserves 80 path probes
+for direct resolution and allows up to 32 separate probes for forwarded
+names across the scan. It skips linked and hidden paths
 and leaves dynamic imports and cross-language contracts unresolved.
 
 Only local symbol metadata reaches the matcher. A fourth entry in a use row
