@@ -6,6 +6,8 @@ on:
   pull_request:
     paths: &sources
       - 'team/**'
+      - 'bench/coordination/check_team.py'
+      - 'bench/coordination/test_check_team.py'
       - 'go.work'
       - 'blood/coordinator/**'
       - 'cli/src/local.js'
@@ -85,7 +87,11 @@ jobs:
           (cd blood/coordinator && blood pkg fetch && blood --frozen build --release -o "$TEAM_BLOOD_BINARY")
           cd team
           go vet ./...
-          go test -count=1 -v ./...
+          go test -count=1 -json ./... | tee "$RUNNER_TEMP/team.jsonl"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" -B ../bench/coordination/test_check_team.py
+          "$py" ../bench/coordination/check_team.py < "$RUNNER_TEMP/team.jsonl"
           go build -trimpath -o "memro-team$ext" .
           if command -v sha256sum; then sha256sum "memro-team$ext" > SHA256SUMS; else shasum -a 256 "memro-team$ext" > SHA256SUMS; fi
       - uses: actions/upload-artifact@v4
