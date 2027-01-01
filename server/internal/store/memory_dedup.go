@@ -26,8 +26,9 @@ func (s *Store) FindDuplicateMemory(ctx context.Context, candidate *domain.Memor
 	if topics == nil {
 		topics = []string{}
 	}
+	ctx = memoryScope(ctx, candidate.TenantID, candidate.AgentID)
 	var duplicateID uuid.UUID
-	err := s.Pool.QueryRow(ctx, `SELECT id FROM memories
+	err := s.RLS.QueryRow(ctx, `SELECT id FROM memories
 		WHERE agent_id=$1 AND tenant_id=$2 AND memory_type=$3 AND visibility=$4
 		  AND project_id IS NOT DISTINCT FROM $5 AND team_id IS NOT DISTINCT FROM $6
 		  AND COALESCE(topics, '{}')=$7::text[] AND COALESCE(is_atomic, false)=$8

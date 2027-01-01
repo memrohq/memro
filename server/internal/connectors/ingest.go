@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/memrohq/memro/server/extension"
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/extract"
 	"github.com/memrohq/memro/server/internal/hooks"
@@ -76,6 +77,7 @@ type storedMemory struct {
 // memory and embedding. A chunk the user deleted is not stored again unless
 // its text changes.
 func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
+	ctx = db.WithRLSScope(ctx, c.TenantID, c.AgentID, nil)
 	meta := map[string]any{"source": c.Provider, "connector": true, "connection_id": c.ID.String()}
 	for k, v := range it.Meta {
 		meta[k] = v
@@ -96,6 +98,9 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := scopeConnection(ctx, tx, c); err != nil {
+		return err
+	}
 
 	prev, err := lockItem(ctx, tx, c.ID, it.Key, it.SourceID)
 	if err != nil {
@@ -194,16 +199,16 @@ func (m *Manager) storeItem(ctx context.Context, c *conn, it item) error {
 			return err
 		}
 	} else if len(created) > 1 {
-		_, err := tx.CopyFrom(ctx, pgx.Identifier{"memories"}, []string{
+		err := db.InsertMemoryRows(ctx, tx, []string{
 			"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 			"document_date", "event_date", "is_atomic", "entity_tags", "relationship_types", "access_count",
 			"confidence", "last_accessed_at", "metadata", "connection_id", "source_item",
-		}, pgx.CopyFromSlice(len(created), func(i int) ([]any, error) {
+		}, len(created), func(i int) []any {
 			mem := &created[i]
 			return []any{mem.ID, mem.AgentID, mem.TenantID, mem.Content, string(mem.MemoryType), string(mem.Visibility),
 				mem.CreatedAt, mem.DocumentDate, mem.EventDate, mem.IsAtomic, mem.EntityTags, mem.RelationshipTypes,
-				mem.AccessCount, mem.Confidence, mem.LastAccessedAt, metaJSON, c.ID, it.Key}, nil
-		}))
+				mem.AccessCount, mem.Confidence, mem.LastAccessedAt, metaJSON, c.ID, it.Key}
+		})
 		if err != nil {
 			return err
 		}
@@ -235,11 +240,15 @@ func (m *Manager) removeItem(ctx context.Context, c *conn, key string) error {
 }
 
 func (m *Manager) removeItemAt(ctx context.Context, c *conn, key string, at time.Time) error {
+	ctx = db.WithRLSScope(ctx, c.TenantID, c.AgentID, nil)
 	tx, err := m.deps.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := scopeConnection(ctx, tx, c); err != nil {
+		return err
+	}
 	n, err := deleteItem(ctx, tx, c.ID, key, at)
 	if err != nil {
 		return err
@@ -346,10 +355,11 @@ func lockItem(ctx context.Context, tx pgx.Tx, connID uuid.UUID, key, sourceID st
 }
 
 // storedMeta returns the metadata of an item's stored memories, or nil.
-func (m *Manager) storedMeta(ctx context.Context, connID uuid.UUID, key string) (map[string]any, error) {
+func (m *Manager) storedMeta(ctx context.Context, c *conn, key string) (map[string]any, error) {
+	ctx = db.WithRLSScope(ctx, c.TenantID, c.AgentID, nil)
 	var meta map[string]any
-	err := m.deps.Pool.QueryRow(ctx, `SELECT metadata FROM memories WHERE connection_id = $1 AND source_item = $2 LIMIT 1`,
-		connID, key).Scan(&meta)
+	err := m.deps.Store.RLS.QueryRow(ctx, `SELECT metadata FROM memories WHERE connection_id = $1 AND source_item = $2 LIMIT 1`,
+		c.ID, key).Scan(&meta)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -372,4 +382,11 @@ func itemMemories(ctx context.Context, tx pgx.Tx, connID uuid.UUID, key string) 
 		out = append(out, storedMemory{id, hashOf(content)})
 	}
 	return out, rows.Err()
+}
+
+// A webhook delivery can cover multiple accounts. Bind each connection's
+// owner inside the same transaction as its receipt and memory changes.
+func scopeConnection(ctx context.Context, tx pgx.Tx, c *conn) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('memro.tenant_id',$1,true), set_config('memro.agent_id',$2,true), set_config('memro.team_id','',true)`, c.TenantID.String(), c.AgentID)
+	return err
 }

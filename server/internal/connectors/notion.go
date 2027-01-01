@@ -499,7 +499,7 @@ func (p *notionProvider) syncPage(ctx context.Context, c *conn, pageID string, w
 	}
 
 	// Unchanged since it was stored: its text and its sub-pages are the same.
-	meta, err := p.m.storedMeta(ctx, c.ID, "page:"+pg.ID)
+	meta, err := p.m.storedMeta(ctx, c, "page:"+pg.ID)
 	if err != nil {
 		return err
 	}

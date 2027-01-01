@@ -49,7 +49,8 @@ func githubProjectID(fullName string) string {
 // in the same transaction, so an applied backfill always has its audit event.
 func (s *Store) BackfillMemoryProjects(ctx context.Context, dryRun bool, audit func(ProjectBackfill) AuditRecord) (ProjectBackfill, error) {
 	out := ProjectBackfill{DryRun: dryRun, Samples: []ProjectBackfillSample{}}
-	tx, err := s.Pool.Begin(ctx)
+	ctx = systemMemoryScope(ctx, "operator memory project backfill")
+	tx, err := s.RLS.Begin(ctx)
 	if err != nil {
 		return out, err
 	}

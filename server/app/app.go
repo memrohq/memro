@@ -114,6 +114,12 @@ func Run(ctx context.Context, cfg config.Config, opts ...Option) error {
 		}
 		slog.Info("migrations up to date")
 	}
+	if err := db.CheckRuntimeRLS(ctx, pool); err != nil {
+		if cfg.RequireRLS {
+			return err
+		}
+		slog.Error("Memory row security is not enforced. Use a separate restricted DATABASE_URL and set MEMRO_REQUIRE_RLS=true", "err", err)
+	}
 	for _, fn := range o.onStart {
 		if err := fn(ctx, pool); err != nil {
 			return err

@@ -122,7 +122,7 @@ func (s *Server) gatePlan(w http.ResponseWriter, r *http.Request, a Agent, metri
 	}
 	switch metric {
 	case extension.MetricStoredTokens:
-		return check("stored_tokens_per_user", l.MaxStoredTokensPerUser, func() (int64, error) { return s.store.AgentStoredTokens(ctx, a.ID) },
+		return check("stored_tokens_per_user", l.MaxStoredTokensPerUser, func() (int64, error) { return s.store.AgentStoredTokens(ctx, a.ID, a.TenantID) },
 			"Storage limit reached: this user stores %d of the %d tokens your organisation's plan allows per user. Delete old memories or contact Memro to raise the limit.") &&
 			check("stored_tokens_total", l.MaxStoredTokensTotal, func() (int64, error) { return s.store.TenantStoredTokens(ctx, a.TenantID) },
 				"Storage limit reached: your organisation's users store %d of the %d tokens they share. Delete old memories or contact Memro to raise the limit."), true

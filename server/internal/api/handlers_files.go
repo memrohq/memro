@@ -362,7 +362,7 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request) {
 	mems, ok := s.storeChunks(w, r, a, f, text, domain.Semantic, domain.Private, "memory.doc_upload")
 	if !ok {
 		// Don't keep a file nothing refers to.
-		if p, err := s.store.DeleteOrphanFile(r.Context(), id, a.ID); err == nil && p != "" {
+		if p, err := s.store.DeleteOrphanFile(r.Context(), id, a.ID, a.TenantID); err == nil && p != "" {
 			_ = s.files.Remove(p)
 		}
 		return

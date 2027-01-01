@@ -180,10 +180,10 @@ func (e *Engine) RunUpkeep(ctx context.Context) {
 		// Manual Evolve calls have no soft cutoff.
 		linkUntil := time.Now().Add(3 * time.Second)
 		turn, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := e.pool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep WHERE (tenant_id,agent_id)>($1,$2) ORDER BY tenant_id,agent_id LIMIT 1`, tenant, agent).Scan(&tenant, &agent)
+		err := e.rlspool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep WHERE (tenant_id,agent_id)>($1,$2) ORDER BY tenant_id,agent_id LIMIT 1`, tenant, agent).Scan(&tenant, &agent)
 		if err == pgx.ErrNoRows && tenant != uuid.Nil {
 			// Wrap without wasting every other tick when only one owner is active.
-			err = e.pool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep ORDER BY tenant_id,agent_id LIMIT 1`).Scan(&tenant, &agent)
+			err = e.rlspool.QueryRow(turn, `SELECT tenant_id,agent_id FROM memory_upkeep ORDER BY tenant_id,agent_id LIMIT 1`).Scan(&tenant, &agent)
 		}
 		if err == pgx.ErrNoRows {
 			tenant, agent = uuid.Nil, ""

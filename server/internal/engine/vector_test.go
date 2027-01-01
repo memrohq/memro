@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/memrohq/memro/server/internal/db"
 	"github.com/memrohq/memro/server/internal/domain"
 	"github.com/memrohq/memro/server/internal/embed"
 	"github.com/memrohq/memro/server/internal/testdb"
@@ -60,6 +61,7 @@ func TestFilteredVectorSearch(t *testing.T) {
 	vec := make([]float32, 512)
 	vec[0] = 1
 	q := domain.SearchQuery{AgentID: small.String(), ProjectID: "wanted"}
+	ctx = db.WithRLSScope(ctx, small, q.AgentID, nil)
 	const k = 10
 	ids, _, err := e.semanticIDs(ctx, q, small, vec, k, make(map[uuid.UUID]bool))
 	if err != nil || len(ids) != k {
