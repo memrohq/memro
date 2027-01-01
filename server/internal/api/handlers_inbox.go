@@ -26,6 +26,24 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "Failed to load the inbox")
 		return
 	}
+	presence, err := s.store.FreshPresence(r.Context(), scopeKey, "")
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, "Failed to load the inbox")
+		return
+	}
+	visiblePresence := presence[:0]
+	for _, p := range presence {
+		if p.Resource != "agents/"+p.Session {
+			continue
+		}
+		if agent.RunClaims != nil && (p.RepoID != agent.RunClaims.RepoID || !workspaceRunResourceVisible(p.Resource, p.Intent, agent.RunClaims)) {
+			continue
+		}
+		if project != nil && !project.ShareIntents {
+			p.Status = lifecycleStatusJSON(p.Status)
+		}
+		visiblePresence = append(visiblePresence, p)
+	}
 	var personNotices []store.PersonConflictNotice
 	if agent.UserID != nil && agent.RunClaims == nil {
 		personNotices, err = s.store.CoordinationPersonConflictNotices(r.Context(), scopeKey, *agent.UserID, 100)
@@ -46,7 +64,7 @@ func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
 	// Apply the same project disclosure policy as the active board before
 	// deriving any questions, commands, test failures or approval details.
 	leases = sanitizeProjectLeases(project, leases)
-	items := store.InboxItems(leases, personNotices...)
+	items := store.InboxFromBoard(scopeKey, leases, visiblePresence, personNotices...)
 	if project != nil {
 		name := store.ProjectRepoName(project.CanonicalRepo)
 		for i := range items {
