@@ -43,9 +43,37 @@ type InboxApproval struct {
 // InboxItems lists what agents' status leases are waiting on, approvals first,
 // then the oldest first.
 func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxItem {
+	return InboxFromBoard("", leases, nil, personNotices...)
+}
+
+// InboxFromBoard chooses the current status before deriving items. Otherwise a
+// working or terminal update can leave an older permission prompt actionable.
+// The route to a machine is supplied by sync, never the status display name.
+func InboxFromBoard(scope string, leases []Lease, presence []Presence, personNotices ...PersonConflictNotice) []InboxItem {
+	type source struct {
+		Lease
+		machineID string
+	}
+	cards := make(map[string]source)
+	for _, l := range leases {
+		if old, ok := cards[l.Resource]; !ok || l.HeartbeatAt.After(old.HeartbeatAt) {
+			cards[l.Resource] = source{Lease: l}
+		}
+	}
+	for _, p := range presence {
+		if p.Session == "" || p.Resource != "agents/"+p.Session || p.Machine == "" {
+			continue
+		}
+		if old, ok := cards[p.Resource]; ok && !p.UpdatedAt.After(old.HeartbeatAt) {
+			continue
+		}
+		cards[p.Resource] = source{Lease: Lease{ScopeKey: scope, RepoID: p.RepoID, Resource: p.Resource,
+			HeartbeatAt: p.UpdatedAt, Status: p.Status}, machineID: p.Machine}
+	}
 	items := []InboxItem{}
 	seenConflicts := make(map[string]bool)
-	for _, l := range leases {
+	for _, card := range cards {
+		l := card.Lease
 		session, ok := strings.CutPrefix(l.Resource, "agents/")
 		if !ok || len(l.Status) == 0 {
 			continue
@@ -64,6 +92,8 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 				Tool    string `json:"tool"`
 				Summary string `json:"summary"`
 			} `json:"approval"`
+			SessionID  string          `json:"session_id"`
+			AttemptID  string          `json:"attempt_id"`
 			RunID      string          `json:"run_id"`
 			AgentID    string          `json:"agent_id"`
 			Generation json.RawMessage `json:"generation"`
@@ -81,13 +111,25 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 		if st.State == "finished" || st.State == "stopped" || st.State == "crashed" {
 			continue
 		}
-		base := InboxItem{Session: session, Machine: st.Machine, Task: st.Task, Since: st.StateSince}
+		base := InboxItem{Session: session, Machine: firstNonEmpty(st.Machine, card.machineID), Task: st.Task, Since: st.StateSince}
 		// Optional fields from older clients may have a different shape.
 		// Ignore those fields without losing a pending approval.
 		_ = json.Unmarshal(st.Repo, &base.Repo)
 		var remote json.RawMessage
 		if st.RunID != "" {
-			remote, _ = json.Marshal(map[string]any{"run_id": st.RunID, "agent_id": st.AgentID, "session_id": session, "generation": st.Generation})
+			target := map[string]any{"run_id": st.RunID, "agent_id": st.AgentID, "session_id": session, "generation": st.Generation}
+			if card.machineID == "" {
+				remote, _ = json.Marshal(target) // legacy direct lease
+			} else if st.SessionID == session && st.AgentID != "" {
+				var generation string
+				if json.Unmarshal(st.Generation, &generation) == nil && generation != "" {
+					target["machine_id"] = card.machineID
+					if st.AttemptID != "" {
+						target["attempt_id"] = st.AttemptID
+					}
+					remote, _ = json.Marshal(target)
+				}
+			}
 		}
 		add := func(kind, detail string) {
 			it := base
@@ -133,6 +175,9 @@ func InboxItems(leases []Lease, personNotices ...PersonConflictNotice) []InboxIt
 		}
 		ti, _ := time.Parse(time.RFC3339, items[i].Since)
 		tj, _ := time.Parse(time.RFC3339, items[j].Since)
+		if ti.Equal(tj) {
+			return items[i].Session < items[j].Session
+		}
 		return ti.Before(tj)
 	})
 	return items

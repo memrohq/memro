@@ -6,6 +6,7 @@ package store
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestInboxConflictIdentity(t *testing.T) {
@@ -41,5 +42,34 @@ func TestInboxOptionalConflictMetadataKeepsApproval(t *testing.T) {
 	if len(items) != 2 || items[0].ID != "codex:a|approval|pending" || items[0].Repo != "" ||
 		items[1].Detail != "codex:b: cart.go" || items[1].Since != "2026-12-01T12:00:00Z" {
 		t.Fatalf("unexpected inbox for legacy metadata: %+v", items)
+	}
+}
+
+func TestInboxUsesLatestLiveAgentCard(t *testing.T) {
+	now := time.Now()
+	wait := json.RawMessage(`{"state":"waiting_for_you","machine":"Laptop","run_id":"r1","session_id":"s","agent_id":"a","generation":"g1","attempt_id":"try-2","request_id":"req","action_digest":"digest","approval":{"tool":"Bash","summary":"npm test"}}`)
+	direct := Lease{Resource: "agents/s", HeartbeatAt: now.Add(-time.Second), Status: wait}
+	sync := Presence{Resource: "agents/s", Session: "s", Machine: "runner-1", UpdatedAt: now, Status: wait}
+	file := sync
+	file.Resource = "shop/cart"
+	wrong := sync
+	wrong.Session = "another"
+	items := InboxFromBoard("scope", []Lease{direct}, []Presence{sync, file, wrong})
+	if len(items) != 1 || items[0].Machine != "Laptop" || items[0].Kind != "approval" {
+		t.Fatalf("expected one live prompt, got %+v", items)
+	}
+	var run map[string]string
+	if err := json.Unmarshal(items[0].Remote, &run); err != nil || run["machine_id"] != "runner-1" || run["attempt_id"] != "try-2" || run["session_id"] != "s" {
+		t.Fatalf("incomplete remote target: %s", items[0].Remote)
+	}
+	sync.Status = json.RawMessage(`{"state":"working"}`)
+	if got := InboxFromBoard("scope", []Lease{direct}, []Presence{sync}); len(got) != 0 {
+		t.Fatalf("older approval resurfaced: %+v", got)
+	}
+	sync.Status = wait
+	direct.Status = json.RawMessage(`{"state":"finished"}`)
+	direct.HeartbeatAt = now.Add(time.Second)
+	if got := InboxFromBoard("scope", []Lease{direct}, []Presence{sync}); len(got) != 0 {
+		t.Fatalf("older sync resurfaced: %+v", got)
 	}
 }

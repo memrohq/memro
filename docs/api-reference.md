@@ -731,7 +731,10 @@ status: `approval` (a permission prompt, with `approval.request_id`,
 `action_digest`, `tool`, `summary` and the `remote` run fields that
 `POST /coordination/commands` needs to approve or deny it), `question` (an agent
 waiting for you), `conflict` (a predicted overlap) and `tests_failed`. Approvals
-come first, then the oldest. An item disappears once the agent's status
+come first, then the oldest. The latest status per session comes from a live
+lease or fresh machine sync. For synced approvals, use `remote.machine_id`,
+`run_id`, `agent_id`, `session_id`, `generation` and `attempt_id` when present.
+The display name in `machine` is not a command target. An item disappears once the agent's status
 changes, so an answer from any device clears it everywhere.
 
 The board keeps low-severity symbol matches in `symbol_conflicts` when the

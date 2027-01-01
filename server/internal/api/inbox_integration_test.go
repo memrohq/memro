@@ -146,3 +146,58 @@ func TestInboxHonorsProjectIntentVisibility(t *testing.T) {
 		t.Fatalf("restricted project should preserve the notice without its message: %+v", items)
 	}
 }
+
+func TestInboxSyncedApprovalTargetsExactRequest(t *testing.T) {
+	e := setup(t)
+	email := uniqueEmail("synced-inbox")
+	person, session := e.dashboardSession(email)
+	key := e.createKey(session)
+	user, err := e.st.GetUserByEmail(context.Background(), email, uuid.Nil)
+	if err != nil || user == nil {
+		t.Fatalf("load owner: %v", err)
+	}
+	const machine, window = "runner-1", "claude-code:work"
+	status := map[string]any{
+		"state": "waiting_for_you", "machine": "Office", "agent_id": person.id, "owner_id": user.ID.String(),
+		"run_id": "run-1", "session_id": window, "generation": "generation-1", "attempt_id": "attempt-2",
+		"request_id": "request-1", "action_digest": "digest-1", "approval": map[string]string{"tool": "Bash", "summary": "npm test"},
+	}
+	sync := func() {
+		code, body := e.do(nil, "", "POST", "/coordination/sync", j(map[string]any{
+			"machine_id": machine, "leases": []map[string]any{{"resource": "agents/" + window, "session": window, "status": status}},
+		}), commandBearer(key))
+		e.must(200, code, body, "sync machine")
+	}
+	read := func() []store.InboxItem {
+		code, body := e.do(nil, "", "GET", "/coordination/inbox", nil, commandBearer(session))
+		e.must(200, code, body, "read from another device")
+		var got struct{ Items []store.InboxItem }
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Items
+	}
+	sync()
+	items := read()
+	if len(items) != 1 || items[0].Approval == nil || items[0].Machine != "Office" {
+		t.Fatalf("missing synced request: %+v", items)
+	}
+	var cmd map[string]any
+	if err := json.Unmarshal(items[0].Remote, &cmd); err != nil {
+		t.Fatal(err)
+	}
+	cmd["command_id"], cmd["action"], cmd["expires_at"] = uuid.NewString(), "approve", time.Now().Add(time.Minute).UnixMilli()
+	cmd["request_id"], cmd["action_digest"] = items[0].Approval.RequestID, items[0].Approval.ActionDigest
+	code, body := e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
+	e.must(200, code, body, "answer exact synced prompt")
+	status["request_id"] = "request-2"
+	sync()
+	cmd["command_id"] = uuid.NewString()
+	code, body = e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
+	e.must(409, code, body, "older answer cannot target replacement")
+	status["state"] = "working"
+	sync()
+	if got := read(); len(got) != 0 {
+		t.Fatalf("answered prompt still visible: %+v", got)
+	}
+}
