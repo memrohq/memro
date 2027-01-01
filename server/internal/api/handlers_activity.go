@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/memrohq/memro/server/internal/store"
 )
@@ -14,6 +15,8 @@ import (
 const (
 	maxActivityPerPost = 50
 	maxActivityText    = 2000
+	maxReplyRunes      = 20_000
+	replyTruncated     = "…truncated"
 )
 
 // GET /coordination/settings: whether this account shares agent activity.
@@ -83,7 +86,12 @@ func (s *Server) coordinationActivityPost(w http.ResponseWriter, r *http.Request
 			return
 		}
 		a.Session = coordinationSession(r, agent, a.Session)
-		if len(a.Text) > maxActivityText {
+		if a.Kind == "message" {
+			// Match the hook's Unicode limit after redaction, including the marker.
+			if utf8.RuneCountInString(a.Text) > maxReplyRunes {
+				a.Text = string([]rune(a.Text)[:maxReplyRunes-utf8.RuneCountInString(replyTruncated)]) + replyTruncated
+			}
+		} else if len(a.Text) > maxActivityText {
 			a.Text = strings.ToValidUTF8(a.Text[:maxActivityText], "") // don't split a character
 		}
 	}

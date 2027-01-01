@@ -523,10 +523,14 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	reply := strings.Repeat("🔧", 3000) + "\n\n| Test | Result |\n| --- | --- |\n| API | **pass** |\n\nNext steps."
+	longReply := strings.Repeat("🔧", 20001)
 	line := j(map[string]any{"activity": []map[string]any{
-		{"session": "claude-code:aa", "kind": "prompt", "text": "fix the flaky test"},
+		{"session": "claude-code:aa", "kind": "prompt", "text": strings.Repeat("p", 2100)},
 		{"session": "claude-code:aa", "kind": "step", "text": "Bash npm test"},
-		{"session": "claude-code:aa", "kind": "message", "text": "Tests pass. Should I open a PR?" + strings.Repeat("é", 1500)},
+		{"session": "claude-code:aa", "kind": "message", "text": reply},
+		{"session": "claude-code:aa", "kind": "message", "text": longReply},
+		{"session": "claude-code:aa", "kind": "message", "text": "API_KEY=exampleSecret123"},
 	}})
 	code, b := e.do(&a, "v2", "GET", "/coordination/settings", nil, nil)
 	e.must(200, code, b, "settings")
@@ -551,8 +555,18 @@ func TestActivityIsSharedOnlyWhenTurnedOn(t *testing.T) {
 		return res.Activity
 	}
 	got := list(&a)
-	if len(got) != 3 || got[0].Kind != "prompt" || got[1].Text != "Bash npm test" || got[2].Kind != "message" || len(got[2].Text) > maxActivityTextForTest || !utf8.ValidString(got[2].Text) {
-		t.Fatalf("activity = %+v", got)
+	if len(got) != 5 || got[0].Kind != "prompt" || len(got[0].Text) != 2000 || got[1].Text != "Bash npm test" {
+		t.Fatal("unexpected activity count or prompt/step")
+	}
+	if got[2].Kind != "message" || got[2].Text != reply {
+		t.Errorf("Markdown reply changed in storage or retrieval: got %d bytes, want %d", len(got[2].Text), len(reply))
+	}
+	const marker = "…truncated"
+	if got[3].Text != strings.Repeat("🔧", 20000-utf8.RuneCountInString(marker))+marker {
+		t.Error("oversize reply must end with a visible marker inside the Unicode limit")
+	}
+	if got[4].Text != "API_KEY=[REDACTED]" {
+		t.Error("reply secret was not redacted")
 	}
 	if len(list(&other)) != 0 {
 		t.Fatal("another account must not see this activity")
@@ -582,8 +596,6 @@ func TestWatchOnlyTeamViewerCannotChangeActivitySettings(t *testing.T) {
 		t.Fatalf("rejected update changed the team setting: %s", body)
 	}
 }
-
-const maxActivityTextForTest = 2000
 
 // Only a message a signed-in person sent may answer a memro run agent's prompt
 // (memrod checks from_person), so an agent's key can't approve another agent.

@@ -2521,13 +2521,25 @@ test("project: a repo without a remote keeps its project in .memro/project; outs
     tool_name: "mcp__memro__recall", tool_input: { query: "q" } }, cfg), null, "no project: the call goes through unchanged");
 });
 
+test("Stop shares a redacted Markdown reply in activity while the board stays short", async () => {
+  const reply = "Results\n\n" + "Detailed notes. ".repeat(160)
+    + "\n\n| Suite | Result |\n| --- | --- |\n| API | **pass** |\n\nAPI_KEY=sampleSecret123\nAll done.";
+  serve((route) => route === "/coordination/settings" ? { share_activity: true } : { granted: true, claims: [] });
+  await handle({ hook_event_name: "Stop", session_id: "markdown123", cwd: TEST_DIR, last_assistant_message: reply }, cfg);
+  const messages = calls.filter(c => c.route === "/coordination/activity").flatMap(c => c.body.activity).filter(l => l.kind === "message");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].text, reply.replace("sampleSecret123", "[redacted]"));
+  assert.equal(calls.find(c => c.route === "/coordination/claim" && c.body.status)?.body.status.summary, reply.slice(0, 400));
+  assert.ok(!JSON.stringify(calls).includes("sampleSecret123"));
+});
+
 // What the agent tells the user between tool calls (the lines a terminal shows)
 // reaches the apps' activity feed once, and the final reply isn't sent twice.
 test("activity: the agent's messages between tool calls are shared once each", async () => {
   const transcript = path.join(TEST_DIR, "narration.jsonl");
   const say = (text) => fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n");
   fs.writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: "fix the board" } }) + "\n");
-  serve(() => ({ granted: true }));
+  serve((route) => route === "/coordination/settings" ? { share_activity: true } : { granted: true });
   const base = { session_id: "narrate123456", cwd: TEST_DIR, transcript_path: transcript };
   const tool = (command) => handle({ ...base, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command } }, cfg);
   say("The live stream has no timeout; checking the server's keep-alives.");
