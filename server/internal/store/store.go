@@ -642,7 +642,8 @@ var ErrSkillChanged = errors.New("private skill changed during save")
 // SaveSkill serializes an owner's uploads. Never archive a version promoted
 // while the request was in flight, or leave two private versions on a race.
 func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, limit int, replacing bool) error {
-	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+	ctx = memoryScope(ctx, m.TenantID, m.AgentID)
+	return pgx.BeginFunc(ctx, s.RLS, func(tx pgx.Tx) error {
 		if err := lockShareOwner(ctx, tx, m.AgentID, m.TenantID); err != nil {
 			return err
 		}
@@ -690,8 +691,10 @@ type SkillCursor struct {
 // its team shares, newest first, up to limit.
 func (s *Store) ListSkills(ctx context.Context, agentID string, tenantID uuid.UUID, team *domain.TeamScope, limit int, before *SkillCursor) ([]domain.Memory, error) {
 	args := []any{agentID, tenantID, domain.SkillSource}
+	var teamID *uuid.UUID
 	owner := "(memories.agent_id = $1 AND memories.tenant_id = $2)"
 	if team != nil {
+		teamID = &team.ID
 		owner = "(" + owner + " OR (" + team.SharedSQL("memories.", &args) + "))"
 	}
 	if before != nil {
@@ -699,7 +702,8 @@ func (s *Store) ListSkills(ctx context.Context, agentID string, tenantID uuid.UU
 		owner += fmt.Sprintf(" AND (memories.created_at, memories.id) < ($%d, $%d)", len(args)-1, len(args))
 	}
 	args = append(args, limit)
-	return collectMemories(s.Pool.Query(ctx, `SELECT `+memoryColumns+` FROM memories
+	ctx = memoryTeamScope(ctx, tenantID, agentID, teamID)
+	return collectMemories(s.RLS.Query(ctx, `SELECT `+memoryColumns+` FROM memories
 		WHERE `+owner+` AND metadata->>'source' = $3
 		ORDER BY created_at DESC, id DESC LIMIT $`+fmt.Sprint(len(args)), args...))
 }

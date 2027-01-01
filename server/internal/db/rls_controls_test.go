@@ -252,3 +252,80 @@ func TestRLSOrphanCleanupUsesFileOwner(t *testing.T) {
 		t.Fatalf("orphan: %q, %v", path, err)
 	}
 }
+
+func TestRLSSkills(t *testing.T) {
+	admin, tenant, owner, peer := revisionFixture(t)
+	st := store.New(restrictedPool(t, admin))
+	ctx := t.Context()
+	skill := func() *domain.Memory {
+		return &domain.Memory{ID: uuid.New(), TenantID: tenant, AgentID: owner, MemoryType: domain.Semantic,
+			Visibility: "private", Content: "Check the release", Confidence: 1,
+			Metadata: []byte(`{"source":"memro-skill","skill":{"name":"release"}}`)}
+	}
+	list := func(agent string, team *domain.TeamScope, want uuid.UUID) {
+		t.Helper()
+		rows, err := st.ListSkills(ctx, agent, tenant, team, 10, nil)
+		if err != nil || (want == uuid.Nil && len(rows) != 0) || (want != uuid.Nil && (len(rows) != 1 || rows[0].ID != want)) {
+			t.Fatalf("skills for %s: got %d rows, want %v, err %v", agent, len(rows), want, err)
+		}
+	}
+	first, next := skill(), skill()
+	if err := st.SaveSkill(ctx, first, "release", 1, false); err != nil {
+		t.Fatal(err)
+	}
+	list(owner, nil, first.ID)
+	list(peer, &domain.TeamScope{ID: tenant, Mode: "all"}, uuid.Nil)
+	// A failed quota check after archiving the old version must roll back.
+	if err := st.SaveSkill(ctx, skill(), "release", 0, true); err != store.ErrSkillLimit {
+		t.Fatalf("failed replacement: %v", err)
+	}
+	list(owner, nil, first.ID)
+	if err := st.SaveSkill(ctx, next, "release", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	list(owner, nil, next.ID)
+	if _, err := admin.Exec(ctx, "UPDATE memories SET team_id=$1 WHERE id=$2", tenant, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	list(peer, nil, uuid.Nil)
+	list(peer, &domain.TeamScope{ID: uuid.New(), Mode: "all"}, uuid.Nil)
+	list(peer, &domain.TeamScope{ID: tenant, Mode: "all"}, next.ID)
+}
+
+func TestRLSDuplicateReview(t *testing.T) {
+	admin, tenant, owner, peer := revisionFixture(t)
+	st := store.New(restrictedPool(t, admin))
+	ctx := t.Context()
+	old, next := uuid.New(), uuid.New()
+	if _, err := admin.Exec(ctx, `WITH notes AS (
+		INSERT INTO memories (id,tenant_id,agent_id,content,memory_type,visibility,created_at)
+		VALUES ($1,$3,$4,'first','semantic','private',now()-interval '1 minute'),
+		       ($2,$3,$4,'second','semantic','private',now())
+		RETURNING id,tenant_id,agent_id)
+		INSERT INTO memory_embeddings (memory_id,tenant_id,agent_id,model,dims,embedding)
+		SELECT id,tenant_id,agent_id,'fixture',3,'[1,0,0]'::vector FROM notes`, old, next, tenant, owner); err != nil {
+		t.Fatal(err)
+	}
+	if pairs, err := st.ReviewDuplicates(ctx, next, peer, tenant, "fixture"); err != nil || len(pairs) != 0 {
+		t.Fatalf("peer preview: %v, %v", pairs, err)
+	}
+	if ok, err := st.MergeDuplicate(ctx, next, old, peer, tenant, "fixture"); err != nil || ok {
+		t.Fatalf("peer merge: %v, %v", ok, err)
+	}
+	pairs, err := st.ReviewDuplicates(ctx, next, owner, tenant, "fixture")
+	if err != nil || len(pairs) != 1 || pairs[0].Older != old || pairs[0].Newer != next {
+		t.Fatalf("owner preview: %v, %v", pairs, err)
+	}
+	for _, want := range []bool{true, false} {
+		if ok, err := st.MergeDuplicate(ctx, next, old, owner, tenant, "fixture"); err != nil || ok != want {
+			t.Fatalf("merge: %v, %v, want %v", ok, err, want)
+		}
+	}
+	var live, archived int
+	if err := admin.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM memories WHERE id=$1 AND tenant_id=$3 AND agent_id=$4),
+		(SELECT count(*) FROM memory_archive WHERE id=$2 AND tenant_id=$3 AND agent_id=$4)`,
+		next, old, tenant, owner).Scan(&live, &archived); err != nil || live != 1 || archived != 1 {
+		t.Fatalf("live=%d archived=%d err=%v", live, archived, err)
+	}
+}

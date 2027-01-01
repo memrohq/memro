@@ -46,7 +46,8 @@ const reviewPairs = `SELECT o.id, o.content, n.id, n.content,
            THEN (x.embedding <=> y.embedding) <= 0.05 ELSE false END`
 
 func (s *Store) ReviewDuplicates(ctx context.Context, newest uuid.UUID, agent string, tenant uuid.UUID, model string) ([]DuplicatePair, error) {
-	rows, err := s.Pool.Query(ctx, reviewPairs+" ORDER BY similarity DESC, o.id LIMIT 20", newest, agent, tenant, model)
+	ctx = memoryScope(ctx, tenant, agent)
+	rows, err := s.RLS.Query(ctx, reviewPairs+" ORDER BY similarity DESC, o.id LIMIT 20", newest, agent, tenant, model)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +57,8 @@ func (s *Store) ReviewDuplicates(ctx context.Context, newest uuid.UUID, agent st
 // Re-evaluate both IDs under lock, including ownership and model, then use
 // the normal restorable archive. A concurrent change never substitutes a pair.
 func (s *Store) MergeDuplicate(ctx context.Context, newest, older uuid.UUID, agent string, tenant uuid.UUID, model string) (bool, error) {
-	tx, err := s.Pool.Begin(ctx)
+	ctx = memoryScope(ctx, tenant, agent)
+	tx, err := s.RLS.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
