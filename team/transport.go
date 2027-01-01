@@ -94,7 +94,11 @@ func connect(addr, project string, device tls.Certificate, invite string) (*clie
 	return c, nil
 }
 func (c *client) send(action, path string) (reply, error) {
-	data, _ := json.Marshal(operation{action, path, c.seq})
+	return c.request(operation{Action: action, Path: path})
+}
+func (c *client) request(op operation) (reply, error) {
+	op.Seq = c.seq
+	data, _ := json.Marshal(op)
 	c.seq++
 	req, err := http.NewRequest("POST", c.url, bytes.NewReader(data))
 	if err != nil {
@@ -113,7 +117,7 @@ func (c *client) send(action, path string) (reply, error) {
 		return reply{}, denied
 	}
 	if out.Result == "granted" || out.Result == "held" {
-		if len(out.Claims) != 1 || out.Claims[0].Path != path || !out.Claims[0].Until.After(time.Now()) {
+		if len(out.Claims) != 1 || !validPath(out.Claims[0].Path) || ((op.Action != "start" && op.Action != "renew") && out.Claims[0].Path != op.Path) || !out.Claims[0].Until.After(time.Now()) {
 			return reply{}, denied
 		}
 	}

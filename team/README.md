@@ -1,6 +1,6 @@
-# Offline team claims (experimental)
+# Offline teams (experimental)
 
-This is the first, foreground-only slice of [#706](https://github.com/memrohq/memro/issues/706#issuecomment-8246154294).
+Foreground-only companion for [#706](https://github.com/memrohq/memro/issues/706#issuecomment-8246154294).
 It assumes a trusted host and an untrusted LAN. Everyone uses one project and one
 offline coordinator. The existing Node default and standalone Blood engine
 continue listening on loopback. A separate prebuilt Memro executable handles
@@ -10,8 +10,9 @@ There is no discovery, automatic enrollment or service installation.
 ## Boundary for review
 
 * The host explicitly chooses one assigned RFC 1918 IPv4 address and a port.
-  No wildcard, public interface, default address or alternate bind. Only the
-  claims protocol is available there. The dashboard remains local.
+  No wildcard, public interface, default address or alternate bind. The
+  default protocol shares claims only. The optional [ticket board](#ticket-board)
+  adds approved project metadata. The coordinator dashboard stays local.
 * The host checks its local coordinator's nonce proof and offline mode on the
   same connection it uses for each operation. The local bearer never leaves
   loopback. No redirects, proxy environment or generic HTTP forwarding.
@@ -19,7 +20,7 @@ There is no discovery, automatic enrollment or service installation.
   device fingerprint and alias. A private, single-use invitation pins the
   host identity. A short-lived ticket is bound to the enrolled certificate
   and project. Pair again after expiry, revocation or restart.
-* A member can acquire and release its own exclusive file or directory
+* In the default mode a member can acquire and release its own exclusive file or directory
   claims, check overlap, and list team grants. Shared fields are the project,
   relative path, alias and expiry. Names and paths can be sensitive. Local
   holds can block a path without disclosing the holder or other private data.
@@ -101,6 +102,95 @@ slashes and ASCII letters, numbers, dots, underscores and hyphens within
 components. No absolute paths, traversal or `.git`. One host supports 16
 devices with 32 live claims each. This does not resolve symlinks or case
 aliases. Local hooks on other devices do not participate automatically.
+
+## Ticket board
+
+Use one trusted host per project and a private working directory outside the
+repository. These commands use the same helper as the claims-only walkthrough.
+They do not need a connected account, a cloud service, a model or a new port.
+
+### Review a proposed plan locally
+
+```sh
+memro-team plan --goal "Build a secure login page" --owners ada,ben,cam,dan,eve --project shop --out login.json
+memro-team preview login.json
+memro-team preview login.json --html draft.html
+```
+
+This writes a new, editable draft. Before hosting, edit its placeholder paths
+to match the real repository, check owners and acceptance criteria, and read
+the preview. Add a reviewer or viewer to the `People` object, for example
+`"lee": "reviewer"`. The host can review without a second device.
+
+A login draft gives the form, password verification, session handling,
+endpoint and browser test one owner each. The endpoint waits for verification
+and session handling. The browser test waits for the form and endpoint.
+For other goals the planner proposes a contract, implementation, integration
+and journey test. Separate additional outcomes with semicolons. Owners rotate
+in the order given. This is a deterministic template, with no code inspection.
+Keep the independent `Required` list intact when editing the tickets. Validation
+checks missing IDs, sign-in prerequisites, duplicate titles, overlapping paths,
+invalid owners, unknown dependencies and cycles. It cannot establish that a
+test really passed, or infer an omitted requirement outside the template.
+
+### Host and pair
+
+Start the dedicated offline coordinator as described above. Hosting with
+`--board` approves this plan and explicitly shares the project goal, ticket
+titles, checks, paths, assignments, dependencies, evidence labels, roles,
+device aliases, enrollment status, expiry and recent project events with
+**every paired member**. Review that data first. Keep credentials, private
+notes and sensitive text out. Nothing starts automatically.
+
+```sh
+memro-team host --listen 192.168.1.10:54903 --project shop --board login.json
+```
+
+Members use the normal `join` command. Verify the human and the displayed
+fingerprint through a trusted channel, then use `invite ada ada-laptop FINGERPRINT`
+on the host. Repeat for each device. Host-approved names are local labels,
+not authenticated accounts. Only the host can assign a device to a person.
+The host can `lock` enrollment, `revoke ada-laptop`, or `suspend ada` to
+invalidate all her devices and pending invitations. `restore ada` requires
+new pairing. Pairing still expires after ten minutes. No device key is saved.
+
+| Who | What they can do |
+| --- | --- |
+| All paired members, including viewers | Read `board`, `coverage`, `network`, `activity`, `active` and `check PATH`. Each request fetches current host state. |
+| Worker | Start, renew, pause and submit their own tickets from the device that started work. |
+| Reviewer | Approve work or request changes. Reviewers cannot own work. |
+| Host | Manage membership, assign ready or blocked tickets, review work, export a snapshot. |
+
+### Run one ticket
+
+1. Read `board` for IDs and revisions, and `coverage` for acceptance criteria.
+   The host can use `assign form v1 ben` to change an owner. Refresh after
+   changes. Stale revisions are refused.
+2. For an unchanged plan, Ada enters `start form v1`. Only a confirmed
+   `granted` reply permits editing the returned path. The coordinator checks
+   competing directory and file claims. Manual claim and release are disabled
+   in board mode. A second device must wait even if it belongs to Ada.
+3. Enter `renew form v2` before expiry (at most 60 seconds). Stop editing on
+   disconnect, uncertainty or expiry. Use `pause form v2` to give up the claim
+   or `submit form v2 test-login-42` to release it and request review.
+   Use a short `pr-`, `commit-` or `test-` reference. No command is executed.
+4. The host or reviewer verifies the result independently, then enters
+   `approve form v3` or `changes form v3`. Dependencies unlock only after
+   approval. The host can use `export progress.html` for a new private,
+   read-only Kanban snapshot. Snapshots are never served or automatically
+   updated. Revoking a member cannot recall an existing copy.
+
+This is one authoritative board. Clients request fresh views and submit
+changes over mutually authenticated TLS. They do not queue offline writes
+or synchronize with cloud tasks. A successful update checkpoints the plan,
+owners, reviews, suspensions and last 256 activity events beside the plan in
+`login.json.state`. Keep this file private. The host trusts its local disk.
+After restart, pair again and reacquire claims. In-progress work returns to
+ready. The original grant may still block for up to 60 seconds. A corrupt
+checkpoint or changed plan stops loading. To use a revised plan, create a
+new file and review it separately. After a crash, remove the empty
+`login.json.lock` directory only after confirming no host is running.
+Use `quit` for normal shutdown.
 
 ## Development checks
 

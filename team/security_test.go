@@ -120,7 +120,7 @@ func TestRequestBoundary(t *testing.T) {
 		func(r *http.Request) { r.URL.RawQuery = "token=anything" },
 		func(r *http.Request) { r.Method = "GET" },
 	} {
-		raw, _ := json.Marshal(operation{"release", "src", 1})
+		raw, _ := json.Marshal(operation{Action: "release", Path: "src", Seq: 1})
 		req, _ := http.NewRequest("POST", c.url, bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+c.ticket)
 		req.Header.Set("Content-Type", "application/json")
