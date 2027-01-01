@@ -70,7 +70,23 @@ test build. Neither engine starts the helper automatically.
    Reissue the claim before the displayed expiry to renew (up to 60 seconds).
    Keep clocks synchronized. Check alone never acquires a claim.
 
-Host commands are `revoke ada` and `quit`. Each request uses a fresh mutual
+### Limit a project to five devices
+
+If ten people share the Wi-Fi, invite only the five devices you verified.
+On the host, enter `members` to see paired devices, pending invitations and
+UTC expiry times. A pairing identifies one device for this session. It does
+not prove who is using it or whether it is currently online.
+
+Enter `lock` to cancel all pending invitations and prevent new ones. Check
+the printed roster against your five aliases. Use `revoke ada` to remove an
+unexpected device, even while locked. Locking keeps existing pairings until
+they expire and does not renew them. Use `unlock` to issue fresh invitations
+when needed. Cancelled invitations stay invalid. The host alone has these
+controls. A restart always starts a new invite-only session.
+
+### Removing access
+
+Use `revoke ada` to revoke one device or `quit` to stop. Each request uses a fresh mutual
 TLS connection. Revocation denies further requests immediately and attempts
 to release the device's grants. On disconnect, failed release or host exit,
 outstanding claims may still block for up to 60 seconds. Quit closes the LAN

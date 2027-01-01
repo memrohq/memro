@@ -12,9 +12,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -76,11 +78,63 @@ type gateway struct {
 	members       map[string]*member // client certificate fingerprint, approved at the host
 	now           func() time.Time
 	closed        bool
+	locked        bool
+}
+
+// Only the host terminal can change enrollment. Pair and invite take the
+// same lock, so an invitation is either paired or cancelled at this boundary.
+func (g *gateway) setLocked(locked bool) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.locked = locked
+	cancelled := 0
+	if locked {
+		now := g.now()
+		for fp, m := range g.members {
+			if !m.paired {
+				if now.Before(m.until) {
+					cancelled++
+				}
+				delete(g.members, fp)
+			}
+		}
+	}
+	return cancelled
+}
+
+// A paired device may be disconnected. Never display tickets or fingerprints.
+func (g *gateway) roster() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state := "invite-only"
+	if g.locked {
+		state = "locked"
+	}
+	now := g.now()
+	var rows []string
+	paired := 0
+	for _, m := range g.members {
+		if !now.Before(m.until) {
+			continue
+		}
+		status := "invited"
+		if m.paired {
+			status = "paired"
+			paired++
+		}
+		rows = append(rows, m.name+"  "+status+"  until "+m.until.UTC().Format(time.RFC3339))
+	}
+	sort.Strings(rows)
+	header := fmt.Sprintf("%s, %d paired, %d invited", state, paired, len(rows)-paired)
+	return strings.Join(append([]string{header}, rows...), "\n")
 }
 
 func (g *gateway) invite(name, fp string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.locked {
+		return "", errors.New("enrollment locked")
+	}
 	raw, err := hex.DecodeString(fp)
 	if g.closed || !label.MatchString(name) || err != nil || len(raw) != 32 || hex.EncodeToString(raw) != fp {
 		return "", errors.New("invalid alias or fingerprint")

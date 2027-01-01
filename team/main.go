@@ -93,7 +93,8 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 	g := &gateway{addr: a.String(), project: project, local: c, members: map[string]*member{}, now: time.Now}
 	server := g.serveOn(subnetListener{listener, subnet}, cert)
 	defer server.Close()
-	fmt.Println("Hosting", project, "on", a, "— invite ALIAS DEVICE_FINGERPRINT | revoke ALIAS | quit")
+	const commands = "invite ALIAS DEVICE_FINGERPRINT | members | lock | unlock | revoke ALIAS | quit"
+	fmt.Println("Hosting", project, "on", a, "—", commands)
 	input := make(chan string)
 	go func() {
 		defer close(input)
@@ -121,6 +122,14 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			}
 			parts := strings.Fields(line)
 			switch {
+			case len(parts) == 1 && parts[0] == "members":
+				fmt.Println(g.roster())
+			case len(parts) == 1 && parts[0] == "lock":
+				fmt.Println("Cancelled invitations:", g.setLocked(true))
+				fmt.Println(g.roster())
+			case len(parts) == 1 && parts[0] == "unlock":
+				g.setLocked(false)
+				fmt.Println(g.roster())
 			case len(parts) == 3 && parts[0] == "invite":
 				code, err := g.invite(parts[1], parts[2])
 				if err != nil {
@@ -132,7 +141,7 @@ func host(a netip.AddrPort, project string, scanner *bufio.Scanner) error {
 			case len(parts) == 2 && parts[0] == "revoke":
 				fmt.Println(g.revoke(parts[1]))
 			default:
-				fmt.Println("invite ALIAS DEVICE_FINGERPRINT | revoke ALIAS | quit")
+				fmt.Println(commands)
 			}
 		}
 	}

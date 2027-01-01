@@ -174,3 +174,84 @@ func TestSubnetAndShutdown(t *testing.T) {
 		t.Fatal("listener survived shutdown")
 	}
 }
+
+func TestHostLocksFiveDeviceRoster(t *testing.T) {
+	g, cert, _ := fixture(t, coordinator{})
+	var paired []*client
+	for _, name := range []string{"eve", "dan", "cam", "ben", "ada"} {
+		paired = append(paired, enroll(t, g, cert, name))
+	}
+
+	pending, err := identity("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := fingerprint(pending.Certificate[0])
+	code, err := g.invite("pending", fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite := invitation(g.addr, g.project, cert, code)
+	if roster := g.roster(); !strings.Contains(roster, "pending  invited") || strings.Contains(roster, code) || strings.Contains(roster, fp) {
+		t.Fatal("missing invitation or exposed device data")
+	}
+	if cancelled := g.setLocked(true); cancelled != 1 {
+		t.Fatalf("cancelled %d invitations", cancelled)
+	}
+	roster := g.roster()
+	if !strings.Contains(roster, "locked, 5 paired, 0 invited") || strings.Contains(roster, "pending") ||
+		strings.Index(roster, "ada  paired") < 0 || strings.Index(roster, "ada  paired") >= strings.Index(roster, "eve  paired") {
+		t.Fatalf("unexpected locked roster: %s", roster)
+	}
+	for _, c := range paired {
+		want(t, c, "release", "unowned", "not owned")
+		if strings.Contains(roster, c.ticket) {
+			t.Fatal("roster exposed a ticket")
+		}
+	}
+	// Five more devices can reach the same listener. None is a member.
+	for i := 0; i < 5; i++ {
+		other, err := identity("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connect(g.addr, g.project, other, invite); err == nil {
+			t.Fatal("an uninvited device joined")
+		}
+	}
+	if _, err := g.invite("pending", fp); err == nil {
+		t.Fatal("issued a new invitation while locked")
+	}
+	if _, err := connect(g.addr, g.project, pending, invite); err == nil {
+		t.Fatal("pending invitation survived lock")
+	}
+	if g.revoke("eve") != "revoked" || !strings.Contains(g.roster(), "locked, 4 paired") {
+		t.Fatal("could not revoke while locked")
+	}
+	if _, err := paired[0].send("release", "unowned"); err == nil {
+		t.Fatal("revoked device retained access")
+	}
+	g.setLocked(false)
+	if _, err := connect(g.addr, g.project, pending, invite); err == nil {
+		t.Fatal("unlock restored a cancelled invitation")
+	}
+	enroll(t, g, cert, "pending")
+	if !strings.Contains(g.roster(), "invite-only, 5 paired") {
+		t.Fatal("missing freshly approved device")
+	}
+}
+
+func TestRosterOmitsExpiredDevices(t *testing.T) {
+	now := time.Unix(100, 0)
+	g := gateway{now: func() time.Time { return now }, members: map[string]*member{
+		"a": {name: "old", paired: true, until: now},
+		"b": {name: "late", until: now.Add(-time.Second)},
+		"c": {name: "current", until: now.Add(time.Minute)},
+	}}
+	if got := g.roster(); got != "invite-only, 0 paired, 1 invited\ncurrent  invited  until 1970-01-01T00:02:40Z" {
+		t.Fatalf("unexpected roster: %s", got)
+	}
+	if g.setLocked(true) != 1 || g.setLocked(true) != 0 {
+		t.Fatal("count only live invitations once")
+	}
+}
