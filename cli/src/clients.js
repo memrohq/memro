@@ -276,7 +276,7 @@ const hasClaudeCLI = () => !process.env.MEMRO_NO_CLAUDE_CLI && runClaudeCLI(["--
 
 /** Why a tool on PATH won't start, e.g. when npm skipped Claude Code's install script (#571). */
 export function startProblem(id) {
-  if (id === "claude-code") {
+  if (id === "claude-code" && onPath("claude")) {
     return claudePath() && !runClaudeCLI(["--version"])
       ? "Claude Code is installed but doesn't start. Reinstall it with: npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code"
       : "";

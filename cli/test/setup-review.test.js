@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import "../test-support/workspace-env.js";
-import { features, setupReview, practiceHandoff } from "../src/setup-review.js";
+import { features, setupReview } from "../src/setup-review.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-review-"));
 after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 }));
@@ -50,20 +50,6 @@ test("review explains the destination, scope, selected tools and provider withou
   assert.doesNotMatch(cloud, /Messages/);
   const only = setupReview({ opts: { ...choose("coordination"), offline: true }, targets }).join("\n");
   assert.doesNotMatch(only, /Memory|Search|Cloud|Messages/);
-});
-
-test("setup hands off once on request and keeps the retry command on skip or failure", async () => {
-  const lines = [], collect = text => lines.push(text);
-  const out = { warn: collect, line: collect, command: collect };
-  let runs = 0;
-  await practiceHandoff(true, out, async () => { runs++; });
-  assert.deepEqual(lines, []);
-  await practiceHandoff(false, out, async () => { runs++; });
-  assert.equal(runs, 1);
-  assert.equal(lines.pop(), "npx memro-cli tour");
-  await practiceHandoff(true, out, async () => { throw Error("private path"); });
-  assert.equal(lines.pop(), "npx memro-cli tour");
-  assert.doesNotMatch(lines.join(" "), /private path/);
 });
 
 test("reconnecting changes the installed mode without leaving older hook commands", () => {

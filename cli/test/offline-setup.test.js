@@ -335,7 +335,8 @@ test("Light reconnect discloses saved providers without starting them or printin
   const dir = path.join(env.HOME, ".memro");
   const first = run("connect", "--offline", "--client", "codex");
   assert.match(first, /keyword search/);
-  assert.match(first, /embeddings status/);
+  assert.match(first, /Configuration verified/);
+  assert.doesNotMatch(first, /Local demo|memro-cli (tour|remember|recall|embeddings status)|★/);
   assert.match(first, /run \/hooks once/);
   const settings = path.join(dir, "light-search.json");
   for (const [provider, label] of [["openai", "OpenAI"], ["voyage", "Voyage AI"]]) {
