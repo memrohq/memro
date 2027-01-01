@@ -657,11 +657,19 @@ npx memro-cli@latest connect --project
    coding tool. Clients without a Memro reporting adapter remain available for
    memory.
 
-   The desktop app's **Share agent activity** switch is off by default. When it
-   is on, supported hooks share short progress labels, such as reading files or
-   running a command, so the Agents tab can show the latest step and a timeline.
-   These labels do not include prompts, tool arguments, command output or file
-   contents. Messages sent in the app are queued; supported hooks show them in
+   **Share agent activity** is off by default. When you turn it on, supported
+   hooks send your prompts, progress labels and agent replies to your Memro
+   account or selected team. People who can view that activity can read replies
+   in agent details for 24 hours. Turning sharing off deletes the shared activity.
+   The board keeps its separate short summary (up to 400 characters).
+
+   The hook redacts common credentials before sending a reply. A reply can
+   still include sensitive material the agent quoted, such as code or command
+   output. Replies over 20,000 Unicode characters end with `…truncated`.
+   Offline mode sends no activity. `memro local share off` also disables
+   activity uploads from this machine.
+
+   Messages sent in the app are queued; supported hooks show them in
    the agent's next prompt or when its current turn ends. An idle agent may need
    a new prompt before its terminal can receive a queued message.
    ```bash

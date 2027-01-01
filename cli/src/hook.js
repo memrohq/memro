@@ -889,17 +889,32 @@ export const taskOf = (prompt = "") => {
   return t.length > 200 ? `${t.slice(0, 199)}…` : t;
 };
 
-// Agent activity for the apps (ADR 0043): any hooked agent, in any terminal or
-// orchestrator, shares what the user asked, each step and its reply when the
-// account turns sharing on. The server refuses (403) otherwise; that pauses
-// sending for 10 minutes, account-wide, so hooks don't call on every event.
+// The detail view reads message activity. The board only gets a short summary.
+const REPLY_LIMIT = 20_000;
+const TRUNCATED = "…truncated";
+function activityText({ kind, text }) {
+  const clean = redactTask(String(text));
+  if (kind !== "message") return clean.slice(0, 2000);
+  if (clean.length <= REPLY_LIMIT) return clean;
+  const chars = Array.from(clean);
+  return chars.length <= REPLY_LIMIT ? clean : chars.slice(0, REPLY_LIMIT - TRUNCATED.length).join("") + TRUNCATED;
+}
+
+// A 403 pauses activity for ten minutes. The settings check below also
+// prevents transmitting a full reply just to discover sharing is off.
 const activityOffFile = () => path.join(process.env.MEMRO_HOOKS_DIR || path.join(memroHome(), ".memro", "hooks"), "activity-off");
-export async function shareActivity(cfg, session, lines, post = call) {
-  lines = lines.filter((l) => l.text).map((l) => ({ session, kind: l.kind, text: redactTask(String(l.text)).slice(0, 2000), ...taskContext() }));
-  if (!lines.length) return;
+export async function shareActivity(cfg, session, lines, request = call) {
+  if (!cfg || cfg.localOnly) return;
+  lines = lines.filter(l => l.text);
+  if (!lines.length || !sharesIntents()) return;
   try { if (Date.now() - fs.statSync(activityOffFile()).mtimeMs < 600_000) return; } catch { /* no pause */ }
   try {
-    await post(cfg, "/coordination/activity", { activity: lines }, session);
+    if (lines.some(l => l.kind === "message")) {
+      const settings = await request(cfg, "/coordination/settings", undefined, session);
+      if (settings?.share_activity !== true) return;
+    }
+    const activity = lines.map(l => ({ session, kind: l.kind, text: activityText(l), ...taskContext() }));
+    await request(cfg, "/coordination/activity", { activity }, session);
   } catch (err) {
     if (err.status !== 403) return; // offline or slow: the board still shows the step
     try { fs.mkdirSync(path.dirname(activityOffFile()), { recursive: true }); fs.writeFileSync(activityOffFile(), ""); } catch { /* retry next event */ }
@@ -909,8 +924,8 @@ export async function shareActivity(cfg, session, lines, post = call) {
 /** text, or "" when this session already shared it: the agent's newest message
  * is read after every tool call and again at Stop, and should show once. */
 function sayOnce(session, text) {
-  text = String(text || "").trim();
-  return text && firstSighting(session, `said ${createHash("sha256").update(text).digest("hex").slice(0, 16)}`) ? text : "";
+  text = String(text || "");
+  return text.trim() && firstSighting(session, `said ${createHash("sha256").update(text).digest("hex").slice(0, 16)}`) ? text : "";
 }
 
 /** The agent's newest message to the user, from its transcript. */
@@ -1059,8 +1074,8 @@ function waitingReason(input) {
   return "question";
 }
 
-const lastMessageOf = (input, tool) => redactTask(input.last_assistant_message
-  || lastAssistantText(input.transcript_path || input.rollout_path || input.session_log_path, tool)).slice(0, 400);
+const lastMessageOf = (input, tool) => input.last_assistant_message || transcriptText(input, tool);
+const boardSummary = text => redactTask(text).slice(0, 400);
 
 const branchAt = (cwd) => git(cwd, "rev-parse", "--abbrev-ref", "HEAD");
 const defaultBranchRef = (cwd) => git(cwd, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
@@ -2268,7 +2283,7 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
       return notice ? { systemMessage: notice } : null;
     }
     const currentTask = readTask(session);
-    const summary = lastMessageOf(input, tool);
+    const summary = boardSummary(lastMessageOf(input, tool));
     await postStatus(cfg, session, input.reason === "logout" || input.reason === "cancelled" ? "stopped" : "finished",
       await repoOfAsync(input.cwd), currentTask, input.cwd, tool, { summary, fastEvent: true, eventAt }).catch(() => {});
     const notice = await releaseFiles(cfg, session, { all: true, ending });
@@ -2315,15 +2330,17 @@ export async function handle(input, cfg, tool = "claude-code", workspaceFor, del
     }
     if (typed) writeTask(session, typed);
     const task = readTask(session);
+    const reply = event === "Stop" ? lastMessageOf(input, tool) : "";
+    const summary = event === "Stop" ? boardSummary(reply) : undefined;
     const said = event === "UserPromptSubmit" && humanPrompt(input) ? [{ kind: "prompt", text: String(input.prompt || "").replace(NOT_TYPED, "\n").trim() }]
-      : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: sayOnce(session, input.last_assistant_message || transcriptText(input, tool)) }]
+      : event === "Stop" && !input.stop_hook_active ? [{ kind: "message", text: sayOnce(session, reply) }]
       : [];
     const shared = Promise.all([shareActivity(cfg, session, said),
-      event === "Stop" && !input.stop_hook_active && cfg ? saveTurn(cfg, session, input.cwd, lastMessageOf(input, tool)).catch(() => {}) : null]);
+      event === "Stop" && !input.stop_hook_active && cfg ? saveTurn(cfg, session, input.cwd, summary).catch(() => {}) : null]);
     const status = postStatus(cfg, session, STATES[event], repo, task, input.cwd, tool, {
       eventAt, newPrompt: Boolean(typed),
       waiting_reason: STATES[event] === "waiting_for_you" ? waitingReason(input) : undefined,
-      summary: event === "Stop" ? lastMessageOf(input, tool) : undefined,
+      summary,
       fastEvent: Boolean(STATES[event]) || event === "SessionEnd",
       approval: input.memro_approval,
       workspaceFor,

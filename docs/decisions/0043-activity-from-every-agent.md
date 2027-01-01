@@ -62,3 +62,19 @@ next step.
 - Messages the person sends from the apps are labelled as theirs, and the hook
   adds them to the agent's activity as `prompt` lines when it hands them over;
   the desktop shows a sent message as waiting until then.
+
+## Update 2027-01-02 — full replies in agent details (#870)
+
+The board keeps the short status summary. Agent details use the latest
+`kind: "message"` entry's `text` from `GET /coordination/activity?session=…`.
+The hook preserves Markdown, redacts common credentials and caps each reply
+at 20,000 Unicode code points including the visible `…truncated` suffix when
+needed. The API applies the same message limit. Prompt and step limits stay
+unchanged.
+
+Full replies can include sensitive text quoted by the agent. Before uploading
+a message the hook checks the account or team's current activity setting.
+Only an explicit `share_activity: true` permits the upload. A failed check skips
+that batch. The server checks again in the insert transaction. Offline mode
+and the machine's local sharing opt-out skip activity requests altogether.
+The existing 24-hour view and deletion on opt-out apply to replies.
