@@ -65,18 +65,27 @@ export async function locateGitFile(root: string, file: string) {
 }
 
 const sessionOf = (row: Claim) => row.session_id || row.holder_session;
+function live(c: Claim, now: number) {
+  return c && typeof c.resource === 'string' && !c.released_at &&
+    (!c.expires_at || Date.parse(c.expires_at) > now);
+}
+
+// The web board groups an agent heartbeat and its file claims by session.
+export function sessionCount(claims: Claim[], now = Date.now()) {
+  return new Set(claims.filter(c => live(c, now)).map(sessionOf).filter(Boolean)).size;
+}
+
 export function holder(claims: Claim[], location: Location, session: string, now = Date.now()) {
   return heldFile(claims, location, session, now)?.warning;
 }
 
 export function heldFile(claims: Claim[], location: Location, session: string, now = Date.now()) {
-  const live = claims.filter(c => c && typeof c.resource === 'string' && !c.released_at &&
-    !(Date.parse(c.expires_at || '') <= now) && (!c.repo_id || !location.repo_id || c.repo_id === location.repo_id));
-  const row = live.find(c => sessionOf(c) && sessionOf(c) !== session &&
+  const current = claims.filter(c => live(c, now) && (!c.repo_id || !location.repo_id || c.repo_id === location.repo_id));
+  const row = current.find(c => sessionOf(c) && sessionOf(c) !== session &&
     (location.resource === c.resource || location.resource.startsWith(c.resource + '/')));
   if (!row) return;
   const who = sessionOf(row);
-  const agent = live.find(c => c.resource === 'agents/' + who);
+  const agent = current.find(c => c.resource === 'agents/' + who);
   const machine = agent?.status?.machine || row.machine;
   const task = agent?.status?.task || row.reason || row.intent || '';
   const warning = ('Held by ' + who + (machine ? ' on ' + machine : '') + (task ? ' — ' + task : ''))
@@ -90,6 +99,7 @@ export function heldFile(claims: Claim[], location: Location, session: string, n
 
 export interface Backend {
   active(): Promise<Claim[]>;
+  boardUrl?(project: string): Promise<string>;
   message(to: string, from: string, text: string): Promise<void>;
   recall(resource: string, project: string): Promise<unknown>;
   claim(file: Location, session: string): Promise<(() => Promise<void>) | undefined>;
@@ -117,10 +127,21 @@ export async function localBackend(home = process.env.MEMRO_HOME || homedir()): 
       body: body && JSON.stringify(body),
     });
     if (!res.ok) throw Error('Coordinator unavailable.');
-    return await res.json() as { claims?: Claim[]; granted?: boolean; lease_id?: string; results?: unknown; id?: string };
+    return await res.json() as { claims?: Claim[]; granted?: boolean; lease_id?: string; results?: unknown; id?: string; ticket?: string };
   };
   return {
-    async active() { return (await request('/coordination/active')).claims || []; },
+    async active() {
+      const { claims } = await request('/coordination/active');
+      if (!Array.isArray(claims)) throw Error('Invalid active work response.');
+      return claims;
+    },
+    async boardUrl(project) {
+      const { ticket } = await request('/dashboard/ticket', { project_id: project });
+      if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/.test(ticket) || ticket === token) {
+        throw Error('Invalid board ticket.');
+      }
+      return base + '/dashboard#' + ticket;
+    },
     async message(to, from, text) {
       const queued = await request('/coordination/intent', {
         resource: 'inbox/' + to, session_id: from, intent: text, ttl_seconds: 7200,

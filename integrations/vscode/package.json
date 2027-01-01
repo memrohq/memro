@@ -31,6 +31,10 @@
   "contributes": {
     "commands": [
       {
+        "command": "memro.openLocalBoard",
+        "title": "Memro: Open Local Board"
+      },
+      {
         "command": "memro.localSearch",
         "title": "Search Local SQLite Notes (Experimental)",
         "category": "Memro"
@@ -164,7 +168,7 @@
           "scope": "machine",
           "type": "boolean",
           "default": false,
-          "description": "Warn about active claims in trusted Git workspaces using the local coordinator or your configured Memro account."
+          "description": "Warn when opening or editing a held file in a trusted Git workspace. Show the active session count and open the web board when using a local coordinator. Does not claim files."
         },
         "memro.fileMemories": {
           "scope": "machine",
@@ -186,7 +190,7 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext .ts",
-    "test": "npm run compile && node --test test/coordination.test.cjs"
+    "test": "npm run compile && node --test test/coordination.test.cjs test/editor.test.cjs"
   },
   "devDependencies": {
     "@types/vscode": "^1.85.0",

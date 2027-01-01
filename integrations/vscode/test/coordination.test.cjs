@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { fileContext, messageHolder } = require("../dist/file-context.js");
+const { boardProject, fileContext, messageHolder } = require("../dist/file-context.js");
 const { EditorHolds, heldFile, holder, localBackend, locateFile } = require('../dist/coordination.js');
 
 const fixture = t => {
@@ -88,6 +88,30 @@ test('unverified loopback service never receives a bearer token or file name', a
   assert.match(url, /^http:\/\/127\.0\.0\.1:12345\/health\?nonce=[a-f0-9]+$/);
   assert.equal(init.headers, undefined);
   assert.equal(init.redirect, 'error');
+  await assert.rejects(backend.boardUrl('private'), /Unverified/);
+  assert.equal(probe.mock.calls.length, 2);
+  assert.equal(probe.mock.calls[1].arguments[1].headers, undefined);
+});
+
+test('a dashboard response cannot substitute a URL or echo the coordinator token', async t => {
+  const home = fixture(t);
+  const token = 'a'.repeat(64);
+  const dir = path.join(home, '.memro');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'local.json'), JSON.stringify({ enabled: true, port: 12345, token }));
+  const backend = await localBackend(home);
+  let ticket;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    const nonce = new URL(url).searchParams.get('nonce');
+    if (nonce) return Response.json({ proof: require('node:crypto').createHmac('sha256', token).update(nonce).digest('hex') });
+    assert.equal(url, 'http://127.0.0.1:12345/dashboard/ticket');
+    assert.deepEqual(JSON.parse(init.body), { project_id: 'shop' });
+    return Response.json({ ticket });
+  });
+  for (ticket of [token, 'https://example.org', 'b'.repeat(63), null]) {
+    await assert.rejects(backend.boardUrl('shop'), /Invalid board ticket/);
+  }
 });
 
 test('the CLI coordinator sees an editor hold and a stale release cannot drop a newer hold', async t => {
@@ -179,6 +203,8 @@ test('file hover reads only scoped matches and local rules, including literal pa
     },
   });
   const read = (allowed = true) => fileContext(root, file, backend, () => allowed);
+  assert.equal(await boardProject(root, file), 'pinned-shop');
+  assert.equal(await boardProject(path.dirname(file), file), '');
   assert.deepEqual(await read(false), []);
   assert.deepEqual(await read(), [
     'Rule · Check src/[id].ts first.',
@@ -191,10 +217,12 @@ test('file hover reads only scoped matches and local rules, including literal pa
   fs.unlinkSync(path.join(metadata, 'project'));
   await read();
   assert.match(calls[1][1], /^[0-9a-f]{64}$/);
+  assert.equal(await boardProject(root, file), calls[1][1]);
   git('remote', 'remove', 'origin');
   assert.deepEqual(await read(), ['Rule · Check src/[id].ts first.']);
   if (process.platform !== 'win32') {
     fs.symlinkSync(file, path.join(metadata, 'project'));
+    assert.equal(await boardProject(root, file), '');
     fs.unlinkSync(path.join(metadata, 'rules.md'));
     fs.symlinkSync(file, path.join(metadata, 'rules.md'));
     assert.deepEqual(await read(), []);
