@@ -65,7 +65,11 @@ test build. Neither engine starts the helper automatically.
    screenshots and shared terminal logs. Repeat with a different alias for
    each device, including any host user who wants to join.
 5. Enter `claim src/main.go` on one client, then `claim src` on the other.
-   Expect `granted` then `blocked`. Use `active` to see shared claims,
+   Expect `granted` then `blocked`. A blocked claim or check can include a
+   `blocked_by` entry with the same relative path, device alias and expiry
+   visible in `active`. A private local hold or an unconfirmed lookup stays
+   anonymous. Either way, wait and retry. An expiry time is never a grant.
+   Use `active` to see shared claims,
    `check src/main.go` to confirm ownership and `release src/main.go` to
    let the second client retry. Only edit with a confirmed live grant.
    Reissue the claim before the displayed expiry to renew (up to 60 seconds).
