@@ -2,7 +2,28 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import fs from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 import { spawnSync } from "./child.js";
+
+export function normalizeTaskPaths(value, repo) {
+  return [...new Set(String(value || "").split(",").map((entry) => {
+    let normalized = entry.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+    normalized = normalized.replace(/\/+/g, "/");
+    if (repo && normalized.startsWith(`${repo}/`)) normalized = normalized.slice(repo.length + 1);
+    return normalized;
+  }).filter(Boolean))];
+}
+
+export function overlapLines(overlaps = []) {
+  return overlaps.map((item) => {
+    const actor = item.id || (item.kind === "task" ? "Another task" : "Another agent");
+    const machine = item.machine ? ` on ${item.machine}` : "";
+    const branch = item.branch ? ` (branch ${item.branch})` : "";
+    const title = item.title ? `'${item.title}'` : "other work";
+    const shares = item.shared_paths?.length ? ` — shares ${item.shared_paths.join(", ")}` : " — similar title";
+    return stripVTControlCharacters(`${actor}${machine}${branch} is already doing ${title}${shares}`).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  });
+}
 
 function defaultTargetBranch(cwd) {
   const symbolic = spawnSync("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd, encoding: "utf8" });
@@ -78,6 +99,10 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
     let data;
     try { data = raw ? JSON.parse(raw) : null; } catch { data = { message: raw }; }
     if (!response.ok) {
+      if (response.status === 409 && data?.error === "possible duplicate work" && Array.isArray(data.overlaps)) {
+        const lines = overlapLines(data.overlaps);
+        throw new Error(["Possible duplicate work. Check the existing work before assigning another task.", ...lines].join("\n"));
+      }
       if (response.status === 409 && data?.error === "stale_attempt") throw new Error(`Task attempt changed to ${data.current_attempt_id || "a newer attempt"}; run \`memro task show ${route.split("/")[1]}\` and retry with the current attempt.`);
       if (response.status === 403 && data?.error === "human_session_required") throw new Error("This action needs a signed-in human session; an agent API key cannot answer, review, or recover a task.");
       if (response.status === 400 && data?.error === "dependency_cycle") throw new Error(`Task dependency cycle: ${(data.path || []).join(" -> ")}`);
@@ -105,11 +130,11 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
 
   if (verb === "add") {
     const title = args.shift();
-    if (!title || title.startsWith("--")) throw new Error('Usage: memro task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>] [--assign <session|any:codex|any:claude>] [--review human|agent|none]');
+    if (!title || title.startsWith("--")) throw new Error('Usage: memro task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>] [--paths a,b] [--assign <session|person:UUID|any:codex|any:claude>] [--review human|agent|none]');
     const options = {};
     for (let i = 0; i < args.length; i++) {
       const name = args[i];
-      if (!["--brief", "--repo", "--base", "--after", "--assign", "--review", "--reviewer", "--machine", "--test", "--requires-tool", "--requires-repo", "--requires-can-commit"].includes(name)) throw new Error(`Unexpected task add argument: ${name}`);
+      if (!["--brief", "--repo", "--base", "--paths", "--after", "--assign", "--review", "--reviewer", "--machine", "--test", "--requires-tool", "--requires-repo", "--requires-can-commit"].includes(name)) throw new Error(`Unexpected task add argument: ${name}`);
       if (name === "--requires-can-commit") {
         (options.requires ||= {}).can_commit = true;
         continue;
@@ -117,6 +142,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
       const value = args[++i];
       if (!value || value.startsWith("--")) throw new Error(`${name} needs a value`);
       if (name === "--after") (options.after ||= []).push(value);
+      else if (name === "--paths") (options.paths ||= []).push(value);
       else if (name === "--brief") options.brief = value;
       else if (name === "--repo") options.repo = value;
       else if (name === "--base") options.base = value;
@@ -127,6 +153,14 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
       else if (name === "--test") options.test_command = value;
       else if (name === "--requires-tool") (options.requires ||= {}).tool = value;
       else if (name === "--requires-repo") ((options.requires ||= {}).repos ||= []).push(value);
+    }
+    if (options.paths) {
+      const paths = normalizeTaskPaths(options.paths.join(","), options.repo);
+      const outside = p => /^(?:\/|[a-z]:)/i.test(p) || p.split("/").some(part => part === "." || part === "..");
+      if (!paths.length || paths.some(outside)) {
+        throw new Error("--paths needs repository-relative files or directories, separated by commas");
+      }
+      options.paths = paths;
     }
     if (!options.brief) throw new Error("task add needs --brief <text|@file>");
     if (options.brief.startsWith("@")) options.brief = fs.readFileSync(options.brief.slice(1), "utf8");
