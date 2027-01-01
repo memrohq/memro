@@ -202,20 +202,19 @@ func (s *Server) taskCanReview(a Agent, t *store.Task) bool {
 // taskNotice puts a task change in an agent's inbox (#492), so the agent that
 // created a task hears when it is done and the worker hears its review, without
 // the person relaying it. Only agent sessions have an inbox a hook reads.
-func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text string) {
+func taskNotice(r *http.Request, a Agent, t *store.Task, to, text string) *store.Intent {
 	from := taskSession(r, a)
 	if t == nil || to == "" || to == from || !strings.Contains(to, ":") || strings.HasPrefix(to, "key:") || strings.HasPrefix(to, "sig:") || strings.HasPrefix(to, "any:") {
-		return
+		return nil
 	}
 	title := t.Title
-	if len(title) > 120 {
-		title = title[:120] + "…"
+	if chars := []rune(title); len(chars) > 120 {
+		title = string(chars[:120]) + "…"
 	}
 	if pr := taskPR(t); pr != "" && !strings.Contains(text, pr) {
 		text += " PR: " + pr
 	}
-	// The time keeps each round its own message: the store merges a repeat of
-	// the same text within ten minutes, and the reader skips one it has read.
+	// The time keeps each round its own message: the reader skips text it has already seen.
 	stamp := t.UpdatedAt.UTC().Format("2006-01-02 15:04:05.000000 UTC")
 	msg := safeTaskText(fmt.Sprintf("Task %s (%s) %s", t.ID, title, text))
 	suffix := " (" + stamp + ")"
@@ -223,11 +222,7 @@ func (s *Server) taskNotice(r *http.Request, a Agent, t *store.Task, to, text st
 		msg = strings.ToValidUTF8(msg[:limit], "") + "…"
 	}
 	msg += suffix
-	if _, err := s.store.LogIntent(r.Context(), t.ScopeKey, "inbox/"+to, a.ID, from, msg, 2*time.Hour, false); err != nil {
-		slog.Warn("task notice not delivered", "task", t.ID, "err", err)
-		return
-	}
-	s.changed(t.ScopeKey)
+	return &store.Intent{Resource: "inbox/" + to, AgentID: a.ID, Session: from, Intent: msg}
 }
 
 // taskPR is t's saved PR link, or "".
@@ -463,7 +458,21 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 400, "merge_commit must be a commit SHA")
 		return
 	}
-	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)))
+	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)), func(t *store.Task) *store.Intent {
+		done := "is done"
+		if t.State == "cancelled" {
+			done = "was cancelled"
+		}
+		if pr := taskPR(t); pr != "" {
+			done += ": " + pr
+		} else if req.PRURL != "" {
+			done += ": " + req.PRURL
+		}
+		if note := safeTaskText(req.Note); note != "" {
+			done += ". " + note
+		}
+		return taskNotice(r, a, t, taskCreator(t), done+".")
+	})
 	if errors.Is(err, store.ErrTaskNotFound) {
 		httpError(w, 404, "Task not found")
 		return
@@ -477,19 +486,6 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(t.ScopeKey)
-	done := "is done"
-	if t.State == "cancelled" {
-		done = "was cancelled"
-	}
-	if pr := taskPR(t); pr != "" {
-		done += ": " + pr
-	} else if req.PRURL != "" {
-		done += ": " + req.PRURL
-	}
-	if note := safeTaskText(req.Note); note != "" {
-		done += ". " + note
-	}
-	s.taskNotice(r, a, t, taskCreator(t), done+".")
 	writeRedactedJSON(w, 200, t)
 }
 
@@ -812,7 +808,19 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 	}
 	actor := taskActor(a, worker.Session)
 	scope := coordinationScope(a)
-	t, err := s.store.TransitionTask(r.Context(), scope, id, worker, req.To, note, req.Result, req.AttemptID, actor)
+	t, err := s.store.TransitionTask(r.Context(), scope, id, worker, req.To, note, req.Result, req.AttemptID, actor, func(t *store.Task) *store.Intent {
+		switch t.State {
+		case "review_required":
+			notice := "is ready for review. A person must approve."
+			if t.Review == "agent" {
+				notice = "is ready for review. Request changes with `npx memro-cli task changes " + t.ID + " \"<what to fix>\"`, or ask a person to approve."
+			}
+			return taskNotice(r, a, t, taskCreator(t), notice)
+		case "failed", "completed":
+			return taskNotice(r, a, t, taskCreator(t), t.State+".")
+		}
+		return nil
+	})
 	if errors.Is(err, store.ErrTaskFenced) {
 		httpError(w, 409, "Attempt is stale or fenced")
 		return
@@ -830,16 +838,6 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.changed(scope)
-	switch t.State {
-	case "review_required":
-		notice := "is ready for review. A person must approve."
-		if t.Review == "agent" {
-			notice = "is ready for review. Request changes with `npx memro-cli task changes " + t.ID + " \"<what to fix>\"`, or ask a person to approve."
-		}
-		s.taskNotice(r, a, t, taskCreator(t), notice)
-	case "failed", "completed":
-		s.taskNotice(r, a, t, taskCreator(t), t.State+".")
-	}
 	writeRedactedJSON(w, 200, t)
 }
 func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request) {
@@ -866,7 +864,9 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 	}
 	req.Text = safeTaskText(req.Text)
 	scope := coordinationScope(a)
-	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskWorker(r, a))
+	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskWorker(r, a), func(t *store.Task) *store.Intent {
+		return taskNotice(r, a, t, taskCreator(t), "has a question: "+req.Text)
+	})
 	if errors.Is(err, store.ErrTaskFenced) {
 		httpError(w, 409, "Attempt is stale or fenced")
 		return
@@ -875,12 +875,15 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 		httpError(w, 409, err.Error())
 		return
 	}
-	if err != nil {
+	if errors.Is(err, store.ErrTaskNotFound) {
 		httpError(w, 404, "Task not found")
 		return
 	}
+	if err != nil {
+		taskInternalError(w, "Failed to save task question", err)
+		return
+	}
 	s.changed(scope)
-	s.taskNotice(r, a, t, taskCreator(t), "has a question: "+req.Text)
 	writeRedactedJSON(w, 200, t)
 }
 
@@ -1000,7 +1003,16 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if req.Decision == "changes" {
 		to = "changes_requested"
 	}
-	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)))
+	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)), func(t *store.Task) *store.Intent {
+		verdict := "was approved"
+		if to == "changes_requested" {
+			verdict = "needs changes"
+		}
+		if req.Note != "" {
+			verdict += ": " + req.Note
+		}
+		return taskNotice(r, a, t, taskWorkerSession(t), verdict+".")
+	})
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
 		return
@@ -1014,14 +1026,6 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.changed(scope)
-	verdict := "was approved"
-	if to == "changes_requested" {
-		verdict = "needs changes"
-	}
-	if req.Note != "" {
-		verdict += ": " + req.Note
-	}
-	s.taskNotice(r, a, updated, taskWorkerSession(t), verdict+".")
 	writeRedactedJSON(w, 200, updated)
 }
 func (s *Server) coordinationTaskRecover(w http.ResponseWriter, r *http.Request) {
