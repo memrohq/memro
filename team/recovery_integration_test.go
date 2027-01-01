@@ -102,6 +102,7 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 	// The old host disappeared mid-correction. Its claim still blocks,
 	// but a new pairing (even with the same alias) cannot inherit it.
 	action(t, fresh["ben"], "submit password 5 test-old", "no live assignment")
+	action(t, fresh["ben"], "start password 5", "blocked")
 	action(t, fresh["ben2"], "start password 5", "blocked")
 	old, err := c.active()
 	if err != nil || len(old) != 1 || old[0].Resource != "shop/server/password" {
